@@ -16,6 +16,7 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 | What `check` and `run` start from the configuration file | [What `check` and `run` start](#what-check-and-run-start) |
 | The list of keys and their defaults | [Keys](#keys) |
 | How to write `command` | [Executable paths](#executable-paths), [Braces and placeholders](#braces-and-placeholders) |
+| Sharing a peer definition across vehicles | [Standalone peer definitions (`peer`, `vehicle_sil_peer: 1`)](#standalone-peer-definitions-peer-vehicle_sil_peer-1) |
 | Running without one of the ECUs | [Disabling a participant](#disabling-a-participant-enabled---disable---enable) |
 | Running an ECU from a debugger | [Starting a participant yourself](#starting-a-participant-yourself-manual---manual) |
 | Aligning variable names that differ between executables | [Matching variable names and values](#matching-variable-names-and-values-variables) |
@@ -106,8 +107,9 @@ Keys of each element of `participants`:
 
 | Key | Required | Value | Default |
 |---|---|---|---|
-| `participants[].name` | Yes | Participant name | |
-| `participants[].command` | Yes (optional when `manual: true` and `describe: false`) | Array of the executable and its arguments | |
+| `participants[].name` | Yes (optional when `peer` is given) | Participant name (defaults to `name` in the peer file when `peer` is given) | |
+| `participants[].command` | Yes (optional when `peer` is given, or when `manual: true` and `describe: false`) | Array of the executable and its arguments (cannot be combined with `peer`) | |
+| `participants[].peer` | | Path to a standalone peer definition file (`vehicle_sil_peer: 1`), resolved relative to this configuration file's directory (see [Standalone peer definitions](#standalone-peer-definitions-peer-vehicle_sil_peer-1)) | Direct entry |
 | `participants[].step_ms` | | Step size that the executable reports in its `--describe` output (ms, an integer from 1 to 10^12) | Not checked |
 | `participants[].describe` | | `true`: an ecu_main executable (checked); `false`: any other executable (not checked) | `true` |
 | `participants[].required` | | Whether the simulation waits for this participant (`true` or `false`) | `true` |
@@ -149,7 +151,9 @@ To migrate from format 1 or 2, inspect the file with `python3 -m vehicle_sil_con
 
 **`participants[].name`**: The name must not be empty, must fit on one line (no control characters), must not start with `-`, and must not contain `.` (scenarios and tools split `<participant>.<variable>` at the first `.`; use `_` or `-` instead). `SimulationController` (the participant name of vehicle-sil's controller) is not allowed. For the check, the name is passed to ecu_main executables with `--name`.
 
-**`participants[].command`**: If there are no arguments, a single string is enough. The string is not split at spaces. `command` may be omitted only when `manual: true` and `describe: false` (for example, an external SIL Kit participant started on another computer); an empty `command: []` or `command: ""` is still an error.
+**`participants[].command`**: If there are no arguments, a single string is enough. The string is not split at spaces. `command` cannot be written together with `peer`. It may be omitted only when `peer` is given, or when `manual: true` and `describe: false` (for example, an external SIL Kit participant started on another computer); an empty `command: []` or `command: ""` is still an error.
+
+**`participants[].peer`**: Path to a standalone peer definition file (`vehicle_sil_peer: 1`), resolved relative to the directory of this configuration file. The peer file supplies the default `name` (which may be overridden on the same row) and `command` (resolved relative to the peer file's directory). Cannot be written together with `command`, and `variants.<name>.participants.<participant>.command` cannot override a participant defined by `peer`.
 
 **`participants[].step_ms`**: Checked only if written.
 
@@ -176,7 +180,7 @@ To migrate from format 1 or 2, inspect the file with `python3 -m vehicle_sil_con
 
 ### Editor completion
 
-The JSON Schema is [schema/simulation.schema.json](../schema/simulation.schema.json). In an editor that uses the YAML language server, write `# yaml-language-server: $schema=<path to this file>` at the top of the file to get key completion, descriptions and shape checks. Line 1 of the example above is this line. The path is relative to the directory of the file you are editing.
+The JSON Schema is [schema/simulation.schema.json](../schema/simulation.schema.json) (and [schema/peer.schema.json](../schema/peer.schema.json) for standalone peer definitions). In an editor that uses the YAML language server, write `# yaml-language-server: $schema=<path to this file>` at the top of the file to get key completion, descriptions and shape checks. Line 1 of the example above is this line. The path is relative to the directory of the file you are editing.
 
 | Item | Details |
 |---|---|
@@ -194,7 +198,7 @@ The first element of `command` is the executable.
 
 | Form | Handling |
 |---|---|
-| Relative path | Relative to the directory of the configuration file, not to the directory where you ran the command. |
+| Relative path | Relative to the directory of the configuration file (or, for a participant defined by `peer`, relative to the directory of the peer definition file), not to the directory where you ran the command. |
 | Path that contains `..` | Not normalized (a `..` across a symbolic link is resolved as the OS resolves it). |
 | A name without a separator (`/`, `\`) that is not in the directory of the configuration file (such as `python3`) | Searched for on `PATH` (relative directories in `PATH` are not used). |
 | A file in the directory of the configuration file that cannot be executed (no execute permission) | Not used; `PATH` is searched instead. |
@@ -205,6 +209,48 @@ The first element of `command` is the executable.
 | Batch files (`.bat`, `.cmd`) | An error. Write the executable that the batch file starts. |
 
 When the executable is found on `PATH`, the check reports its location in the note `found-on-path`. The location is a path on that computer, so this note differs from computer to computer. Batch files are an error because they run through cmd.exe, which has different rules for quoting arguments.
+
+### Standalone peer definitions (`peer`, `vehicle_sil_peer: 1`)
+
+To reuse one ECU or tool definition across multiple vehicle configurations without duplicating its executable path, place a standalone peer definition file alongside the peer and reference it from `participants[].peer` in `vehicle_sil_simulation: 3`. Direct entries (`name` + `command`) and `peer` references can be freely mixed in the same vehicle file.
+
+A standalone peer definition uses the shared YAML 1.2 Core contract ([yaml-input-contract.md](yaml-input-contract.md)) and JSON Schema [schema/peer.schema.json](../schema/peer.schema.json), with only these 3 required keys:
+
+| Key | Required | Value |
+|---|---|---|
+| `vehicle_sil_peer` | Yes | Format version (exact unquoted integer `1`) |
+| `name` | Yes | Default participant name (same rules as `participants[].name`) |
+| `command` | Yes | Executable and fixed arguments (string or non-empty array of strings) |
+
+```yaml
+# peers/engine/peer.yaml
+vehicle_sil_peer: 1
+name: Engine
+command: ./vehicle_sil_engine_ecu
+```
+
+```yaml
+# vehicles/truck/simulation.yaml
+vehicle_sil_simulation: 3
+networks:
+  - name: J1939_CAN
+    kind: can
+participants:
+  - peer: ../../peers/engine/peer.yaml
+  - peer: ../../peers/engine/peer.yaml
+    name: Engine2
+    j1939_nodes:
+      - { network: J1939_CAN, address: 0x01, identity_number: 2 }
+  - name: Dashboard
+    command: [./vehicle_sil_dashboard_ecu]
+```
+
+Rules for `peer` references:
+
+- **Path resolution and working directory**: `participants[].peer` is resolved relative to the vehicle configuration file's directory. The peer's `command` executable path and working directory (for `--describe` and `run`) are resolved relative to the peer definition file's directory; direct entries continue to use the vehicle configuration file's directory.
+- **Name override and duplicates**: Omit `name` to use the peer file's `name`, or set `name` on the vehicle row to place multiple instances of the same peer definition. Duplicate effective participant names (including `enabled: false` rows) are rejected before start.
+- **No command override or chaining**: `command` cannot be combined with `peer` on the same row, `variants.<name>.participants.<participant>.command` cannot override a `peer` row (`peer-command-conflict`), and peer files cannot reference other peer files.
+- **Disabled rows**: A missing or invalid peer YAML is always a configuration error even when `enabled: false`, whereas an unbuilt executable on an `enabled: false` row does not block checking or starting the remaining participants.
 
 ### Braces and placeholders
 

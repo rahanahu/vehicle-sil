@@ -68,7 +68,7 @@
 | 項目 | ルール |
 |---|---|
 | 起動の順 | 最大 6 つの実行ファイルを並列に起動します（CPU 数で上限を制限）。指摘と表の並びは設定ファイルの順を保ちます。 |
-| 作業ディレクトリと標準入力 | 作業ディレクトリは設定ファイルのあるディレクトリで、標準入力は空です。 |
+| 作業ディレクトリと標準入力 | 作業ディレクトリは設定ファイルのあるディレクトリ（`peer` で参照した participant は Peer 定義ファイルのあるディレクトリ）で、標準入力は空です。 |
 | 時間の上限 | `--describe-timeout-ms`（既定 10000 ms）を過ぎたら止めます（出力を書き続ける実行ファイルも止めます）。 |
 | その participant のエラーになるもの | 終了コードが 0 でない、時間内に終わらない、JSON でない、形式のバージョンが違う、のどれかです。 |
 | シグナルや例外で終わったとき | 指摘の文に、そう書きます。 |
@@ -83,7 +83,7 @@
 
 | 項目 | ルール |
 |---|---|
-| どの出力を使うか | participant の名前と `command` が同じで、実行ファイルのパス・大きさ・更新時刻が今も同じものです。なければ、その participant の `status` は `"not_described"` で、注記 `not-described` が出ます。実行ファイルを作り直したときもここに入ります。ほかは比べません。コマンドで渡すファイル（`--silkit-config` など）、実行ファイルが読むライブラリや DLL、環境変数、作業ディレクトリが変わっても、出力が変わったことに気づきません。それらを変えたら `--descriptions` なしで照合します。 |
+| どの出力を使うか | participant の名前、`command`、実効作業ディレクトリ（直接記述は設定ファイルのディレクトリ、`peer` 行は Peer 定義ファイルのディレクトリ）が同じで、実行ファイルのパス・大きさ・更新時刻が今も同じものです。なければ、その participant の `status` は `"not_described"` で、注記 `not-described` が出ます。実行ファイルを作り直したときもここに入ります。ほかは比べません。コマンドで渡すファイル（`--silkit-config` など）、実行ファイルが読むライブラリや DLL、環境変数が変わっても、出力が変わったことに気づきません。それらを変えたら `--descriptions` なしで照合します。 |
 | すべての説明が要るルール | `not_described` の participant がいる間は出しません。`--describe` が失敗した participant がいるときと同じです（たとえば、ネットワークに ECU が 1 つだけ、という指摘）。 |
 | `--connect` と、要求ファイルの `connect` | ブリッジを探さず、起動もしません（`connect-tool-missing`、`connect-tool-failed` は出ません）。ほかは、保存した説明で、新しい説明と同じに照合します。`connect-filter` が出ます。`networks[].outside` のブリッジのコマンドには ECU のイーサネットのアドレスが入ります（`not_described` の participant がいる間は `null`）。 |
 | ファイルがない | まだ何も保存していない、とみなします。`describe: true` の participant はすべて `not_described` で、それぞれに注記 `not-described` が出ます。ファイルについての指摘は出ません。 |
@@ -102,7 +102,7 @@
 
 | 比べるもの | 比べないもの |
 |---|---|
-| 共通の部分と、それに重ねた各機種（`--variant` で選んだものに限らず、すべての機種）での、各 participant の `command`（配列の全体）、`describe`、`manual`、`enabled` | `networks`（`kind` と `external` を含む）、`variables`、`role`、`required`、`step_ms` |
+| 共通の部分と、それに重ねた各機種（`--variant` で選んだものに限らず、すべての機種）での、各 participant の `command`（配列の全体）、`peer` の出所と実効基準ディレクトリ（直接記述か `peer` か、解決先 Peer ファイル、基準ディレクトリ）、`describe`、`manual`、`enabled` | `networks`（`kind` と `external` を含む）、`variables`、`role`、`required`、`step_ms` |
 | `describe: false` の participant では、その `network_names` と `j1939_nodes` のために `run` が引数に足すもの（`--map-network`、`--j1939-node`）も | ecu_main の participant（`describe: true`）の `network_names` と `j1939_nodes` |
 | participant の名前と機種の名前（順は比べません） | `params`、`time_step_ms` |
 | `registry_uri` | コメント、キーの順、コマンドが指すファイルや実行ファイル |
@@ -138,6 +138,9 @@
 | `yaml-type` | エラー | 文字列でないマッピングキー、または契約上の型不一致です。 | キーを文字列として引用符で囲むか、YAML 1.2 Core の期待される型で書きます。 |
 | `yaml-limit` | エラー（読めない） | 入力がパーサーの上限（サイズ、ネスト深さ、ノード数、スカラー長）を超えました。 | ファイルの大きさやネスト深さを減らします。 |
 | `not-a-configuration` | エラー（読めない） | 空のファイルか、マッピングでないファイルです。 | `vehicle_sil_simulation: 3`、`networks`、`participants` を持つマッピングを書きます。 |
+| `not-a-peer-definition` | エラー | 参照先の Peer 定義ファイル（`participants[].peer`）が空か、マッピングではありません。 | `vehicle_sil_peer: 1`、`name`、`command` を持つマッピングを書きます。 |
+| `peer-file` | エラー | 参照先の Peer 定義ファイル（`participants[].peer`）がない、ディレクトリ、通常のファイルでない、大きすぎる、開けない、のどれかです。 | `participants[].peer` のパス（車両設定ファイルのディレクトリ基準）を確認します。 |
+| `peer-command-conflict` | エラー | 同じ participant 行に `peer` と `command` を併用したか、機種で `peer` 定義の participant の `command` を上書きしようとしました。 | コマンドは Peer 定義ファイル側で定義するか、`peer` をやめて直接 `name` と `command` で書きます。 |
 | `encoding` | エラー（読めない） | UTF-8 でないファイルです（UTF-16、NUL を含む）。 | UTF-8 で保存します。 |
 | `format-version` | エラー（知らないバージョンは読めない） | `vehicle_sil_simulation` が対応する形式バージョンではありません。 | 旧 YAML を `python3 -m vehicle_sil_control migrate-check <file>` で確認（ビルド済みツールでの `PYTHONPATH` と PyYAML の実行手順は [yaml-input-contract.md](yaml-input-contract.md#既存-yaml-ファイルの移行手順) を参照）したうえで `vehicle_sil_simulation: 3` と書くか、そのファイルの形式を読める vehicle-sil を使います。 |
 | `file` | エラー（読めない） | ファイルがない、ディレクトリ、通常のファイルでない、大きすぎる、開けない、のどれかです。`--text-from-stdin` のときは、標準入力の文が 16 MiB を超えるか、標準入力を読めません。 | パスとファイルを確認します。 |
@@ -479,6 +482,8 @@ failed: 3 errors, 1 warning, 0 notes
 | `networks[]` | ネットワークの配列（設定ファイルの順） |
 | `findings[]` | 指摘の配列（人向けと同じ順） |
 | `file_sha256` | 生の設定ファイルバイト列の小文字 16 進 SHA-256（読めない・未読時は `null`） |
+| `inputs_sha256`、`peer_files[]` | `participants[].peer` を使うときだけ出力。構成ファイルと全参照 Peer ファイルを合わせた SHA-256（`inputs_sha256`）と、`{ "peer", "file", "sha256" }` の決定的な配列（`peer_files[]`） |
+| `compared_inputs_sha256`、`compared_peer_files[]` | `--compare-commands` の比較元ファイルが `participants[].peer` を使うときだけ出力。比較元側の結合 SHA-256（`compared_inputs_sha256`）と `{ "peer", "file", "sha256" }` 配列（`compared_peer_files[]`） |
 | `hot_eligibility` | `vehicle_sil_launch serve` 向け適格性 `{ "eligible": bool, "reason": string\|null, "message": string\|null }`（`reason` は `"usage"`、`"config-unreadable"`、`"scenario-only"`、`"fixed-registry"`、`"manual-participants"`、`"trace-enabled"`、適格時は `null`） |
 
 - `--variant` がない、または名前が違うとき（`result` が `"usage"`）は、`variant` が `null` で、`variants` に選べる名前が出ます。このとき `participants` と `networks` は空、`scenario` は省かれ、`hot_eligibility.reason` は `"usage"` です。
@@ -492,6 +497,7 @@ failed: 3 errors, 1 warning, 0 notes
 |---|---|
 | `name` | participant 名（読めなかったときは `null`） |
 | `line` | 設定ファイルの行 |
+| `peer`、`peer_file` | `participants[].peer` で定義した participant だけ出力。記述された `peer` パスと解決表示パス（`peer_file`） |
 | `command` | 実行ファイルと引数 |
 | `describe`、`required` | 設定ファイルの値 |
 | `enabled` | `--disable` と `--enable` を反映した後の値 |

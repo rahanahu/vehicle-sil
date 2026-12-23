@@ -16,6 +16,7 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 | `check` と `run` が、設定ファイルから何を起動するか | [`check` と `run` が起動するもの](#check-と-run-が起動するもの) |
 | キーの一覧と既定の値 | [キー](#キー) |
 | `command` の書き方 | [実行ファイルのパス](#実行ファイルのパス)、[波括弧とプレースホルダー](#波括弧とプレースホルダー) |
+| Peer 定義を複数の車両で共有する | [独立した Peer 定義（`peer`、`vehicle_sil_peer: 1`）](#独立した-peer-定義peervehicle_sil_peer-1) |
 | ECU を 1 つ除いて動かす | [participant を無効にする](#participant-を無効にするenabled--disable--enable) |
 | ECU をデバッガーから動かす | [participant を自分で起動する](#participant-を自分で起動するmanual--manual) |
 | 実行ファイルごとに違う変数の名前をそろえる | [変数の名前と値を合わせる](#変数の名前と値を合わせるvariables) |
@@ -106,8 +107,9 @@ participants:
 
 | キー | 必須 | 値 | 既定 |
 |---|---|---|---|
-| `participants[].name` | はい | participant 名 | |
-| `participants[].command` | はい（`manual: true` かつ `describe: false` のときは省略可） | 実行ファイルと、その引数の配列 | |
+| `participants[].name` | はい（`peer` 指定時は省略可） | participant 名（`peer` 指定時に省略すると Peer 定義ファイルの `name` を使用） | |
+| `participants[].command` | はい（`peer` 指定時、または `manual: true` かつ `describe: false` のときは省略可） | 実行ファイルと、その引数の配列（`peer` との併用不可） | |
+| `participants[].peer` | | 独立した Peer 定義ファイル（`vehicle_sil_peer: 1`）へのパス。車両設定ファイルのディレクトリ基準で解決します（[独立した Peer 定義](#独立した-peer-定義peervehicle_sil_peer-1)） | 直接記述 |
 | `participants[].step_ms` | | 実行ファイルが `--describe` に出力するステップ幅（ミリ秒、1 以上 10^12 以下の整数） | 照合しません |
 | `participants[].describe` | | `true` は ecu_main の実行ファイル（照合します）、`false` はそれ以外の実行ファイル（照合しません） | `true` |
 | `participants[].required` | | シミュレーションがその participant を待つか（`true` か `false`） | `true` |
@@ -149,7 +151,9 @@ participants:
 
 **`participants[].name`**: 空でなく、1 行で（制御文字なし）、`-` で始まらず、`.` を含まない名前にします（シナリオやツールは `<participant>.<variable>` を最初の `.` で分けるため、代わりに `_` や `-` を使います）。`SimulationController`（vehicle-sil の controller の participant 名）は使えません。照合では、ecu_main の実行ファイルに `--name` で渡します。
 
-**`participants[].command`**: 引数がなければ、文字列 1 つでもかまいません（空白で分けません）。`manual: true` かつ `describe: false` のときだけ `command` を省略できます（ほかの PC で起動する外部 SIL Kit participant など）。空の `command: []` や `command: ""` は引き続きエラーです。
+**`participants[].command`**: 引数がなければ、文字列 1 つでもかまいません（空白で分けません）。`peer` と同時には書けません。`peer` を指定したとき、または `manual: true` かつ `describe: false` のときだけ `command` を省略できます（ほかの PC で起動する外部 SIL Kit participant など）。空の `command: []` や `command: ""` は引き続きエラーです。
+
+**`participants[].peer`**: 独立した Peer 定義ファイル（`vehicle_sil_peer: 1`）へのパスで、この車両設定ファイルのディレクトリ基準で解決します。Peer 定義ファイルが既定の `name`（同じ行の `name` で上書き可）と `command`（Peer 定義ファイルのディレクトリ基準で解決）を提供します。同じ行での `command` との併用および `variants.<機種>.participants.<participant>.command` による上書きはできません。
 
 **`participants[].step_ms`**: 書いたときだけ照合します。
 
@@ -176,7 +180,7 @@ participants:
 
 ### エディターの補完
 
-JSON Schema は [schema/simulation.schema.json](../../schema/simulation.schema.json) です。YAML の言語サーバーを使うエディターでは、ファイルの先頭に `# yaml-language-server: $schema=<このファイルへのパス>` と書くと、キーの補完と説明、形の検査が使えます。上の例の 1 行目がこれです。パスは、書いているファイルのディレクトリを基準にします。
+JSON Schema は [schema/simulation.schema.json](../../schema/simulation.schema.json) です（独立した Peer 定義は [schema/peer.schema.json](../../schema/peer.schema.json)）。YAML の言語サーバーを使うエディターでは、ファイルの先頭に `# yaml-language-server: $schema=<このファイルへのパス>` と書くと、キーの補完と説明、形の検査が使えます。上の例の 1 行目がこれです。パスは、書いているファイルのディレクトリを基準にします。
 
 | 項目 | 内容 |
 |---|---|
@@ -194,7 +198,7 @@ JSON Schema は [schema/simulation.schema.json](../../schema/simulation.schema.j
 
 | 書き方 | 扱い |
 |---|---|
-| 相対パス | 設定ファイルのあるディレクトリを基準にします（コマンドを実行したディレクトリではありません）。 |
+| 相対パス | 設定ファイルのあるディレクトリ（`peer` で参照した participant は Peer 定義ファイルのあるディレクトリ）を基準にします（コマンドを実行したディレクトリではありません）。 |
 | `..` を含むパス | 正規化しません（シンボリックリンクをまたぐ `..` は OS の解釈のまま）。 |
 | 設定ファイルのディレクトリになく、区切り（`/`、`\`）を含まない名前（`python3` など） | `PATH` から探します（`PATH` の相対のディレクトリは使いません）。 |
 | 設定ファイルのディレクトリにあっても実行できないファイル（実行の許可がないもの） | 使わず、`PATH` を探します。 |
@@ -205,6 +209,48 @@ JSON Schema は [schema/simulation.schema.json](../../schema/simulation.schema.j
 | バッチファイル（`.bat`、`.cmd`） | エラーなので、それが起動する実行ファイルを書きます。 |
 
 `PATH` で見つけたときは、注記（`found-on-path`）でその場所を表示します。その PC のパスなので、この注記は PC ごとに違います。バッチファイルがエラーなのは、cmd.exe を通り、引数の引用のルールが違うためです。
+
+### 独立した Peer 定義（`peer`、`vehicle_sil_peer: 1`）
+
+1 つの ECU やツールの定義を複数の車両設定で共有するときは、Peer 側に独立した Peer 定義ファイルを置き、`vehicle_sil_simulation: 3` の `participants[].peer` から参照できます。同じ車両ファイルの中で、従来の直接記述（`name` と `command`）と `peer` 参照を混在させられます。
+
+独立した Peer 定義は共通 YAML 1.2 Core 契約（[yaml-input-contract.md](yaml-input-contract.md)）と JSON Schema [schema/peer.schema.json](../../schema/peer.schema.json) に従い、必須の 3 キーだけを持ちます。
+
+| キー | 必須 | 値 |
+|---|---|---|
+| `vehicle_sil_peer` | はい | 形式のバージョン（引用符なしの整数 `1`） |
+| `name` | はい | 既定の participant 名（`participants[].name` と同じ規則） |
+| `command` | はい | 実行ファイルと固定引数（文字列または空でない文字列の配列） |
+
+```yaml
+# peers/engine/peer.yaml
+vehicle_sil_peer: 1
+name: Engine
+command: ./vehicle_sil_engine_ecu
+```
+
+```yaml
+# vehicles/truck/simulation.yaml
+vehicle_sil_simulation: 3
+networks:
+  - name: J1939_CAN
+    kind: can
+participants:
+  - peer: ../../peers/engine/peer.yaml
+  - peer: ../../peers/engine/peer.yaml
+    name: Engine2
+    j1939_nodes:
+      - { network: J1939_CAN, address: 0x01, identity_number: 2 }
+  - name: Dashboard
+    command: [./vehicle_sil_dashboard_ecu]
+```
+
+`peer` 参照のルールは次のとおりです。
+
+- **パス解決と作業ディレクトリ**: `participants[].peer` は車両設定ファイルのディレクトリ基準で解決します。Peer 側の `command` の実行ファイルパスと作業ディレクトリ（`--describe` と `run`）は Peer 定義ファイルのディレクトリ基準で解決し、直接記述の行は引き続き車両設定ファイルのディレクトリ基準です。
+- **名前の変更と重複**: `name` を省略すると Peer 定義ファイルの `name` を使い、車両側の行に `name` を明示すると同じ Peer 定義から複数台を別名で配置できます。`enabled: false` の行を含めて実効の participant 名が重複すると開始前にエラーになります。
+- **コマンド上書きと再帰参照の禁止**: 同じ行での `peer` と `command` の併用、および `variants.<機種>.participants.<participant>.command` による `peer` 行の上書きは `peer-command-conflict` で拒否されます。Peer 定義ファイルから別の Peer 定義を参照することはできません。
+- **無効行の扱い**: 参照先 Peer YAML の欠落や書式誤りは `enabled: false` の行でも構成エラーとして検出します。一方、`enabled: false` の行の実行ファイルが未ビルドでも、他の有効な participant の照合・起動は妨げません。
 
 ### 波括弧とプレースホルダー
 

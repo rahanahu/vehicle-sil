@@ -70,6 +70,13 @@ struct Checked : config::CheckReport
     /// Combined lowercase hex SHA-256 over the configuration file and all referenced peer files;
     /// empty when `peer_files` is empty or the configuration was unreadable.
     std::string inputs_sha256{};
+    /// Peer definition files referenced by the `--compare-commands` baseline file (deterministic
+    /// sorted order); empty when `--compare-commands` was not given or the baseline uses direct
+    /// participant entries only.
+    std::vector<PeerFileRecord> compared_peer_files{};
+    /// Combined lowercase hex SHA-256 over the `--compare-commands` baseline file and all its
+    /// referenced peer files; empty when `compared_peer_files` is empty.
+    std::string compared_inputs_sha256{};
     /// Resident-launcher eligibility evaluated for this configuration.
     HotEligibility hot_eligibility{};
 

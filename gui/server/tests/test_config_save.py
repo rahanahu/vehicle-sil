@@ -664,3 +664,168 @@ def test_save_config_checks_every_variant_and_forgets_all_variant_descriptions(t
             await svc.cleanup()
 
     asyncio.run(scenario())
+
+
+def test_save_config_peer_stamp_toctou_cache_invalidation_and_root_boundary(tmp_path: Path) -> None:
+    """Peer-referenced vehicle configs bind `stamp` to launcher `inputs_sha256`, refuse saves when only the
+    peer YAML changes (including same-size/mtime and mid-save TOCTOU), invalidate caches on peer edits, and
+    enforce the `--root` trust boundary on launcher-reported `peer_files`."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.launcher import Launcher
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    (root / "peers" / "engine").mkdir(parents=True)
+    (root / "vehicles").mkdir(parents=True)
+    outside.mkdir()
+
+    peer_v1 = "vehicle_sil_peer: 1\nname: Engine\ncommand: [./engine_v1]\n"
+    peer_v2 = "vehicle_sil_peer: 1\nname: Engine\ncommand: [./engine_v2]\n"
+    assert len(peer_v1.encode()) == len(peer_v2.encode())
+    peer_file = root / "peers" / "engine" / "peer.yaml"
+    peer_file.write_text(peer_v1, encoding="utf-8")
+
+    outside_peer = outside / "peer.yaml"
+    outside_peer.write_text(peer_v1, encoding="utf-8")
+
+    sim_v1 = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n  - peer: ../peers/engine/peer.yaml\n"
+    )
+    sim_edited = sim_v1 + "# non-command edit\n"
+    sim_file = root / "vehicles" / "sim.yaml"
+    sim_file.write_text(sim_v1, encoding="utf-8")
+
+    launcher = Launcher(TEXT_LAUNCHER)
+    launcher.usable = True
+    launcher._stamp = ("fake", 1)
+
+    def inputs_digest(sim_bytes: bytes, peer_path: Path) -> str:
+        p_sha = sha(peer_path.read_bytes())
+        return sha(b"v1\0" + sha(sim_bytes).encode() + b"\0" + str(peer_path.resolve()).encode() + b"\0" + p_sha.encode())
+
+    mutate_peer_during_check = {"armed": False}
+    escape_mode = {"peer_entry": None}
+
+    async def runner(argv: list[str], request: Path, descriptions: Path | None, text: bytes | None):
+        if escape_mode["peer_entry"] is not None:
+            entry = escape_mode["peer_entry"]
+            return 0, {
+                "result": "passed",
+                "commands": "same",
+                "participants": [{"name": "Engine", "status": "described"}],
+                "networks": [{"name": "CAN1"}],
+                "findings": [],
+                "file_sha256": sha(text if text is not None else sim_file.read_bytes()),
+                "inputs_sha256": "f" * 64,
+                "peer_files": [entry],
+                "hot_eligibility": {"eligible": True, "reason": None, "message": None},
+            }
+        cur_peer_sha = sha(peer_file.read_bytes())
+        peer_rec = {"peer": "../peers/engine/peer.yaml", "file": "vehicles/../peers/engine/peer.yaml", "sha256": cur_peer_sha}
+        cur_sim_bytes = sim_file.read_bytes()
+        checked_bytes = text if text is not None else cur_sim_bytes
+        res: dict = {
+            "result": "passed",
+            "commands": "same" if "--compare-commands" in argv else None,
+            "participants": [{"name": "Engine", "status": "described"}],
+            "networks": [{"name": "CAN1"}],
+            "findings": [],
+            "file_sha256": sha(checked_bytes),
+            "inputs_sha256": inputs_digest(checked_bytes, peer_file),
+            "peer_files": [peer_rec],
+            "hot_eligibility": {"eligible": True, "reason": None, "message": None},
+        }
+        if "--compare-commands" in argv:
+            res["compared_peer_files"] = [peer_rec]
+            res["compared_inputs_sha256"] = inputs_digest(cur_sim_bytes, peer_file)
+        if mutate_peer_during_check["armed"]:
+            mutate_peer_during_check["armed"] = False
+            st = peer_file.stat()
+            peer_file.write_text(peer_v1, encoding="utf-8")
+            os.utime(peer_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return 0, res
+
+    async def scenario() -> None:
+        svc = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=False)
+        svc_allow = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=True)
+        try:
+            # 1) GET api/config returns combined inputs_sha256 stamp for peer-referencing config.
+            got = await svc.get_config("vehicles/sim.yaml")
+            stamp_v1 = got["stamp"]
+            assert stamp_v1 == inputs_digest(sim_v1.encode(), peer_file)
+            assert stamp_v1 != sha(sim_v1.encode())
+
+            # Warm caches & descriptions via check.
+            await svc.check({"file": "vehicles/sim.yaml"})
+            assert await svc.cached_names("vehicles/sim.yaml", None) == ["Engine"]
+            assert await svc.cached_networks("vehicles/sim.yaml", None) == ["CAN1"]
+            assert await svc.cached_inspection("vehicles/sim.yaml") is not None
+            assert svc.descriptions.made_from(("vehicles/sim.yaml", None)) is not None
+
+            # 2) External edit of ONLY peer.yaml with identical size and restored mtime_ns.
+            st_before = peer_file.stat()
+            peer_file.write_text(peer_v2, encoding="utf-8")
+            os.utime(peer_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            assert (peer_file.stat().st_mtime_ns, peer_file.stat().st_size) == (st_before.st_mtime_ns, st_before.st_size)
+
+            # Caches and descriptions must immediately see peer change (miss).
+            cur_ver = await svc.read_version("vehicles/sim.yaml")
+            assert await svc.cached_names("vehicles/sim.yaml", None, current_version=cur_ver) is None
+            assert await svc.cached_networks("vehicles/sim.yaml", None, current_version=cur_ver) is None
+            assert await svc.cached_inspection("vehicles/sim.yaml", current_version=cur_ver) is None
+            assert not await svc._version_matches_current(
+                svc.descriptions.made_from(("vehicles/sim.yaml", None)), cur_ver,
+            )
+
+            # Saving with old stamp (or raw sim.yaml SHA) MUST be refused 409 config-changed.
+            for bad_stamp in (stamp_v1, sha(sim_v1.encode())):
+                with pytest.raises(Refused) as exc:
+                    await svc.save_config({"file": "vehicles/sim.yaml", "text": sim_edited, "stamp": bad_stamp})
+                assert (exc.value.status, exc.value.code) == (409, "config-changed")
+            assert sim_file.read_text(encoding="utf-8") == sim_v1
+            assert peer_file.read_text(encoding="utf-8") == peer_v2
+
+            # 3) Reload -> legitimate save succeeds, updates ONLY sim.yaml, leaves peer.yaml untouched.
+            reloaded = await svc.get_config("vehicles/sim.yaml")
+            stamp_v2 = reloaded["stamp"]
+            assert stamp_v2 == inputs_digest(sim_v1.encode(), peer_file) and stamp_v2 != stamp_v1
+            saved = await svc.save_config({"file": "vehicles/sim.yaml", "text": sim_edited, "stamp": stamp_v2})
+            assert saved == {"file": "vehicles/sim.yaml", "stamp": inputs_digest(sim_edited.encode(), peer_file)}
+            assert sim_file.read_text(encoding="utf-8") == sim_edited
+            assert peer_file.read_text(encoding="utf-8") == peer_v2
+
+            # 4) TOCTOU edit of peer.yaml while save check is running -> refused 409 config-changed.
+            mutate_peer_during_check["armed"] = True
+            with pytest.raises(Refused) as exc:
+                await svc.save_config({"file": "vehicles/sim.yaml", "text": sim_v1, "stamp": saved["stamp"]})
+            assert (exc.value.status, exc.value.code) == (409, "config-changed")
+            assert sim_file.read_text(encoding="utf-8") == sim_edited
+
+            # 5) --root trust boundary: escaping peer path (relative .., absolute, symlink) refused 400 outside-root.
+            escape_cases = [
+                {"peer": "../../outside/peer.yaml", "file": str(outside_peer), "sha256": sha(peer_v1.encode())},
+                {"peer": str(outside_peer), "file": None, "sha256": None},
+            ]
+            if POSIX:
+                sym = root / "peers" / "escape.yaml"
+                sym.symlink_to(outside_peer)
+                escape_cases.append({"peer": "../peers/escape.yaml", "file": "peers/escape.yaml", "sha256": sha(peer_v1.encode())})
+            fresh_stamp = (await svc_allow.get_config("vehicles/sim.yaml"))["stamp"]
+            for entry in escape_cases:
+                escape_mode["peer_entry"] = entry
+                with pytest.raises(Refused) as exc:
+                    await svc_allow.save_config({"file": "vehicles/sim.yaml", "text": sim_v1, "stamp": fresh_stamp})
+                assert (exc.value.status, exc.value.code) == (400, "outside-root"), entry
+                with pytest.raises(Refused) as exc:
+                    await svc_allow.check({"file": "vehicles/sim.yaml", "text": sim_v1})
+                assert (exc.value.status, exc.value.code) == (400, "outside-root"), entry
+            escape_mode["peer_entry"] = None
+            assert sim_file.read_text(encoding="utf-8") == sim_edited
+        finally:
+            await svc.cleanup()
+            await svc_allow.cleanup()
+
+    asyncio.run(scenario())

@@ -15,11 +15,12 @@ Every YAML file owned by `vehicle-sil` follows one shared input rule based on YA
 
 ## Format identifiers and versions
 
-Each owned YAML file must declare its root format version as an exact unquoted integer (`1.0`, `"1"`, and `true` are rejected with `format-version` for `simulation`/`scenario`/`scenario_template` or `yaml-format-version` for `dashboard`/`project`/`codec`). Legacy headers or unlabeled Codec files are rejected with guidance to inspect them using `python3 -m vehicle_sil_control migrate-check`.
+Each owned YAML file must declare its root format version as an exact unquoted integer (`1.0`, `"1"`, and `true` are rejected with `format-version` for `simulation`/`peer`/`scenario`/`scenario_template` or `yaml-format-version` for `dashboard`/`project`/`codec`). Legacy headers or unlabeled Codec files are rejected with guidance to inspect them using `python3 -m vehicle_sil_control migrate-check`.
 
 | Owned YAML file | Required root header | Schema | Reference |
 |---|---|---|---|
 | Simulation configuration | `vehicle_sil_simulation: 3` | [schema/simulation.schema.json](../schema/simulation.schema.json) | [simulation-config.md](simulation-config.md) |
+| Standalone peer definition | `vehicle_sil_peer: 1` | [schema/peer.schema.json](../schema/peer.schema.json) | [simulation-config.md](simulation-config.md#standalone-peer-definitions-peer-vehicle_sil_peer-1) |
 | Scenario | `vehicle_sil_scenario: 2` | [schema/scenario.schema.json](../schema/scenario.schema.json) | [scenario.md](scenario.md) |
 | Scenario template | `vehicle_sil_scenario_template: 2` | [schema/scenario-template.schema.json](../schema/scenario-template.schema.json) | [scenario.md](scenario.md#step-templates-template-vehicle_sil_scenario_template) |
 | GUI project defaults (`vehicle-sil.yaml`) | `vehicle_sil_project: 2` | [schema/project.schema.json](../schema/project.schema.json) | [gui.md](gui.md#project-configuration-vehicle-silyaml) |
@@ -104,7 +105,7 @@ These checks match standalone unquoted numeric tokens only—identifiers such as
 - **Duplicate keys**: duplicate keys in any mapping are rejected (`yaml-duplicate-key`) after decoding quoted/escaped key strings, reporting both the first and duplicate locations.
 - **Forbidden YAML constructs**: anchors (`&name`), aliases (`*name`), merge keys (`<<`), explicit tags (`!tag`, `!!str`, `!!int`), and complex mapping keys (unquoted leading `?`, `:`, or `-` in flow collections) are rejected.
 - **Encoding and characters**: UTF-8 with at most one leading BOM (`LF` or `CRLF` line endings; standalone `CR` and `NUL` bytes are rejected). Use spaces instead of raw tabs (write `\t` inside double quotes). Raw `NEL` (`U+0085`), `LS` (`U+2028`), `PS` (`U+2029`), lone UTF-16 surrogates, and active `\x80`..`\xFF` escapes inside double quotes are rejected; use direct UTF-8 characters or `\uXXXX` / `\UXXXXXXXX` instead.
-- **Diagnostics**: errors report the file name, 1-based line and Unicode scalar column, field path, raw token, and error code (`yaml-syntax`, `yaml-version`, `yaml-limit`, `yaml-number-spelling`, `yaml-number-range`, `yaml-duplicate-key`, `yaml-type`, `format-version` for `simulation`/`scenario`/`scenario_template`, or `yaml-format-version` for `dashboard`/`project`/`codec`). Note that JSON Schemas and `yaml-language-server` validate structure, keys, and JSON Schema types/ranges, whereas raw-text rules (such as `010`, `1.0` in an integer field, exact 64-bit bounds, and `yaml-duplicate-key`) are enforced by the `vehicle-sil` tools.
+- **Diagnostics**: errors report the file name, 1-based line and Unicode scalar column, field path, raw token, and error code (`yaml-syntax`, `yaml-version`, `yaml-limit`, `yaml-number-spelling`, `yaml-number-range`, `yaml-duplicate-key`, `yaml-type`, `format-version` for `simulation`/`peer`/`scenario`/`scenario_template`, or `yaml-format-version` for `dashboard`/`project`/`codec`). Note that JSON Schemas and `yaml-language-server` validate structure, keys, and JSON Schema types/ranges, whereas raw-text rules (such as `010`, `1.0` in an integer field, exact 64-bit bounds, and `yaml-duplicate-key`) are enforced by the `vehicle-sil` tools.
 
 ## Migrating existing YAML files
 

@@ -1089,6 +1089,20 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
         }
         w.end_array();
     }
+    if (!checked.compared_peer_files.empty())
+    {
+        optional_text("compared_inputs_sha256", checked.compared_inputs_sha256);
+        w.begin_array("compared_peer_files");
+        for (const PeerFileRecord& pf : checked.compared_peer_files)
+        {
+            w.begin_object();
+            w.string("peer", pf.peer);
+            optional_text("file", pf.file);
+            optional_text("sha256", pf.sha256);
+            w.end_object();
+        }
+        w.end_array();
+    }
     const HotEligibility hot =
         (checked.hot_eligibility.eligible || !checked.hot_eligibility.reason.empty())
             ? checked.hot_eligibility

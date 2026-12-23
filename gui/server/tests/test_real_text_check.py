@@ -368,3 +368,231 @@ def test_saving_variants_config_against_real_launcher(tmp_path: Path) -> None:
 
     run_stub_gui(by_default, tmp_path, root=root, launcher=Path(LAUNCHER))
     run_stub_gui(allowed, tmp_path, root=root, launcher=Path(LAUNCHER), command_changes_allowed=True)
+
+
+def test_peer_reference_save_variants_external_peer_edit_and_root_boundary_against_real_launcher(
+    tmp_path: Path,
+) -> None:
+    """Real-launcher E2E verification of peer-referenced vehicle configs:
+    1) Non-command edit saves with --allow-command-changes OFF without running --describe or touching peer.yaml.
+    2) Command change only in an unselected variant is refused (403 commands-changed).
+    3) Same command string switched across base directories (direct <-> peer, peer A <-> peer B) is refused (403).
+    4) External edit of ONLY peer.yaml (even same size + restored mtime_ns) blocks save (409 config-changed)
+       and invalidates cached descriptions; reload + legitimate save succeeds while peer.yaml stays untouched.
+    5) Peer paths escaping --root (via .., absolute path, or symlink) are refused (400 outside-root)."""
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    peer_a_dir = root / "peers" / "engine_a"
+    peer_b_dir = root / "peers" / "engine_b"
+    veh_dir = root / "vehicles"
+    for d in (peer_a_dir, peer_b_dir, veh_dir, outside):
+        d.mkdir(parents=True)
+
+    ecu, mark = tmp_path / "ecu.py", tmp_path / "started.txt"
+    ecu.write_text(ECU, encoding="utf-8")
+
+    # Place identically named launcher wrappers in peer_a_dir, peer_b_dir, and veh_dir so `command: [./run_ecu]`
+    # is literally the same command string while resolving to different base directories!
+    if sys.platform == "win32":
+        wrapper_name = "run_ecu.cmd"
+        # Batch files are rejected by launcher; use python directly with a relative script arg instead.
+        script_a = peer_a_dir / "ecu_local.py"
+        script_b = peer_b_dir / "ecu_local.py"
+        script_v = veh_dir / "ecu_local.py"
+        for sc in (script_a, script_b, script_v):
+            sc.write_text(ECU, encoding="utf-8")
+        py_exe = sys.executable.replace("\\", "/")
+        same_cmd = f"[{py_exe!r}, 'ecu_local.py', {mark.as_posix()!r}, Engine]"
+        same_cmd_v2 = f"[{py_exe!r}, 'ecu_local.py', {mark.as_posix()!r}, MotorX]"
+        dash_cmd = f"[{py_exe!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Dashboard]"
+        dash_cmd_big = f"[{py_exe!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Dashboard, --big]"
+    else:
+        py_exe = sys.executable
+        for d in (peer_a_dir, peer_b_dir, veh_dir):
+            w = d / "run_ecu"
+            w.write_text(f"#!/bin/sh\nexec {py_exe!r} {ecu.as_posix()!r} \"$@\"\n", encoding="utf-8")
+            w.chmod(0o755)
+        same_cmd = f"[./run_ecu, {mark.as_posix()!r}, Engine]"
+        same_cmd_v2 = f"[./run_ecu, {mark.as_posix()!r}, MotorX]"
+        dash_cmd = f"[{py_exe!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Dashboard]"
+        dash_cmd_big = f"[{py_exe!r}, {ecu.as_posix()!r}, {mark.as_posix()!r}, Dashboard, --big]"
+        wrapper_name = "run_ecu"
+    _ = wrapper_name
+
+    peer_a_v1 = f"vehicle_sil_peer: 1\nname: Engine\ncommand: {same_cmd}\n"
+    peer_a_v2 = f"vehicle_sil_peer: 1\nname: MotorX\ncommand: {same_cmd_v2}\n"
+    assert len(peer_a_v1.encode("utf-8")) == len(peer_a_v2.encode("utf-8"))
+    peer_a_file = peer_a_dir / "peer.yaml"
+    peer_b_file = peer_b_dir / "peer.yaml"
+    outside_peer_file = outside / "peer.yaml"
+    peer_a_file.write_text(peer_a_v1, encoding="utf-8")
+    peer_b_file.write_text(peer_a_v1, encoding="utf-8")
+    outside_peer_file.write_text(peer_a_v1, encoding="utf-8")
+
+    def make_sim(
+        *,
+        network: str = "CAN1",
+        engine_entry: str = "  - peer: ../peers/engine_a/peer.yaml",
+        engine_map: str = "",
+        dash_map: str = "",
+        big_dash_cmd: str | None = None,
+    ) -> str:
+        lines = [
+            "vehicle_sil_simulation: 3",
+            "networks:",
+            f"  - name: {network}",
+            "    kind: can",
+            "participants:",
+            engine_entry,
+        ]
+        if engine_map:
+            lines.append(f"    network_names: {{{engine_map}}}")
+        lines += [
+            "  - name: Dashboard",
+            f"    command: {dash_cmd}",
+        ]
+        if dash_map:
+            lines.append(f"    network_names: {{{dash_map}}}")
+        lines += [
+            "variants:",
+            "  small: {}",
+        ]
+        if big_dash_cmd is not None:
+            lines += [
+                "  big:",
+                "    participants:",
+                "      Dashboard:",
+                f"        command: {big_dash_cmd}",
+            ]
+        else:
+            lines.append("  big: {}")
+        return "\n".join(lines) + "\n"
+
+    sim_file = veh_dir / "sim.yaml"
+    saved_v1 = make_sim()
+    sim_file.write_text(saved_v1, encoding="utf-8")
+
+    non_cmd_edit = make_sim(network="BodyCAN", engine_map="BodyCAN: CAN1", dash_map="BodyCAN: CAN1")
+    unselected_variant_cmd_edit = make_sim(
+        network="BodyCAN", engine_map="BodyCAN: CAN1", dash_map="BodyCAN: CAN1", big_dash_cmd=dash_cmd_big,
+    )
+    switch_to_peer_b = make_sim(
+        network="BodyCAN",
+        engine_entry="  - peer: ../peers/engine_b/peer.yaml",
+        engine_map="BodyCAN: CAN1",
+        dash_map="BodyCAN: CAN1",
+    )
+    switch_to_direct = make_sim(
+        network="BodyCAN",
+        engine_entry=f"  - name: Engine\n    command: {same_cmd}",
+        engine_map="BodyCAN: CAN1",
+        dash_map="BodyCAN: CAN1",
+    )
+    escape_rel = make_sim(engine_entry="  - peer: ../../outside/peer.yaml")
+    escape_abs = make_sim(engine_entry=f"  - peer: {outside_peer_file.as_posix()!r}")
+
+    def starts() -> int:
+        return mark.read_text(encoding="utf-8").count("started\n") if mark.exists() else 0
+
+    async def by_default(c: Client) -> None:
+        # 1) Read config -> stamp is combined inputs_sha256 (differs from raw file SHA-256).
+        st, got = await c.get("api/config?file=vehicles/sim.yaml")
+        assert st == 200, got
+        stamp_v1 = got["stamp"]
+        assert stamp_v1 != reply_stamp(saved_v1)
+
+        # Warm descriptions for variant "small".
+        st, chk = await c.post("api/check", {"file": "vehicles/sim.yaml", "variant": "small"})
+        assert st == 200 and chk["check"]["result"] == "passed", chk
+        assert starts() == 2
+
+        # Repeated check reuses descriptions (still 2 starts).
+        st, chk2 = await c.post("api/check", {"file": "vehicles/sim.yaml", "variant": "small"})
+        assert st == 200 and chk2["check"]["result"] == "passed" and starts() == 2, chk2
+
+        # 2) Non-command edit saves cleanly with ZERO extra ECU starts and untouched peer.yaml.
+        st, saved_reply = await c.post("api/config", {
+            "file": "vehicles/sim.yaml", "text": non_cmd_edit, "stamp": stamp_v1,
+        })
+        assert st == 200, saved_reply
+        stamp_after_save = saved_reply["stamp"]
+        assert stamp_after_save != reply_stamp(non_cmd_edit)
+        assert sim_file.read_text(encoding="utf-8") == non_cmd_edit
+        assert peer_a_file.read_text(encoding="utf-8") == peer_a_v1
+        assert starts() == 2
+
+        # 3) Command change ONLY in unselected variant ("big") -> 403 commands-changed, 0 extra starts.
+        st, err = await c.post("api/config", {
+            "file": "vehicles/sim.yaml", "text": unselected_variant_cmd_edit, "stamp": stamp_after_save,
+        })
+        assert st == 403 and err["error"]["code"] == "commands-changed", err
+        assert sim_file.read_text(encoding="utf-8") == non_cmd_edit and starts() == 2
+
+        # 4) Same command string switched to another base dir (peer_a -> peer_b, peer -> direct) -> 403.
+        for switched in (switch_to_peer_b, switch_to_direct):
+            st, err = await c.post("api/config", {
+                "file": "vehicles/sim.yaml", "text": switched, "stamp": stamp_after_save,
+            })
+            assert st == 403 and err["error"]["code"] == "commands-changed", err
+            assert sim_file.read_text(encoding="utf-8") == non_cmd_edit and starts() == 2
+
+        # Warm descriptions after save so we can verify external peer edit invalidates them too.
+        st, chk3 = await c.post("api/check", {"file": "vehicles/sim.yaml", "variant": "small"})
+        assert st == 200 and chk3["check"]["result"] == "passed" and starts() == 4, chk3
+
+        # 5) External edit of ONLY peer.yaml (same size + restored mtime_ns; sim.yaml untouched!).
+        st_peer = peer_a_file.stat()
+        peer_a_file.write_text(peer_a_v2, encoding="utf-8")
+        os.utime(peer_a_file, ns=(st_peer.st_atime_ns, st_peer.st_mtime_ns))
+        assert (peer_a_file.stat().st_mtime_ns, peer_a_file.stat().st_size) == (st_peer.st_mtime_ns, st_peer.st_size)
+
+        # Save with pre-edit stamp MUST be refused with 409 config-changed (NOT silently saved!).
+        next_edit = non_cmd_edit + "# after peer changed\n"
+        st, err = await c.post("api/config", {
+            "file": "vehicles/sim.yaml", "text": next_edit, "stamp": stamp_after_save,
+        })
+        assert st == 409 and err["error"]["code"] == "config-changed", err
+        assert sim_file.read_text(encoding="utf-8") == non_cmd_edit
+        assert peer_a_file.read_text(encoding="utf-8") == peer_a_v2
+
+        # Check must invalidate cached descriptions and see the renamed participant MotorX!
+        st, chk4 = await c.post("api/check", {"file": "vehicles/sim.yaml", "variant": "small"})
+        assert st == 200 and chk4["check"]["result"] == "passed", chk4
+        assert [p["name"] for p in chk4["check"]["participants"]] == ["MotorX", "Dashboard"]
+        assert starts() == 6
+
+        # Reload via GET api/config -> legitimate save now succeeds, and peer.yaml stays byte-identical!
+        st, reloaded = await c.get("api/config?file=vehicles/sim.yaml")
+        assert st == 200 and reloaded["stamp"] != stamp_after_save, reloaded
+        st, saved_ok = await c.post("api/config", {
+            "file": "vehicles/sim.yaml", "text": next_edit, "stamp": reloaded["stamp"],
+        })
+        assert st == 200, saved_ok
+        assert sim_file.read_text(encoding="utf-8") == next_edit
+        assert peer_a_file.read_text(encoding="utf-8") == peer_a_v2
+        assert starts() == 6
+
+    async def allow_changes_root_guard(c: Client) -> None:
+        st, got = await c.get("api/config?file=vehicles/sim.yaml")
+        assert st == 200, got
+        cur_stamp = got["stamp"]
+        escape_texts = [escape_rel, escape_abs]
+        if sys.platform != "win32":
+            sym = root / "peers" / "escape_link.yaml"
+            sym.symlink_to(outside_peer_file)
+            escape_texts.append(make_sim(engine_entry="  - peer: ../peers/escape_link.yaml"))
+        before_text = sim_file.read_text(encoding="utf-8")
+        for bad_text in escape_texts:
+            st, err = await c.post("api/config", {
+                "file": "vehicles/sim.yaml", "text": bad_text, "stamp": cur_stamp,
+            })
+            assert st == 400 and err["error"]["code"] == "outside-root", err
+            st, err = await c.post("api/check", {
+                "file": "vehicles/sim.yaml", "variant": "small", "text": bad_text,
+            })
+            assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert sim_file.read_text(encoding="utf-8") == before_text
+
+    run_stub_gui(by_default, tmp_path, root=root, launcher=Path(LAUNCHER))
+    run_stub_gui(allow_changes_root_guard, tmp_path, root=root, launcher=Path(LAUNCHER),
+                 command_changes_allowed=True)

@@ -75,26 +75,41 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name"],
         "if": {
-          "properties": {
-            "manual": { "const": true },
-            "describe": { "const": false }
-          },
-          "required": ["manual", "describe"]
+          "required": ["peer"]
+        },
+        "then": {
+          "not": { "required": ["command"] }
         },
         "else": {
-          "required": ["command"]
+          "required": ["name"],
+          "if": {
+            "properties": {
+              "manual": { "const": true },
+              "describe": { "const": false }
+            },
+            "required": ["manual", "describe"]
+          },
+          "else": {
+            "required": ["command"]
+          }
         },
         "properties": {
           "name": {
             "$ref": "#/definitions/name",
-            "description": "The participant's name, on one line, not starting with '-', and containing no '.'. An ecu_main executable gets it with --name. SimulationController is taken (the launcher's controller).",
+            "description": "The participant's name, on one line, not starting with '-', and containing no '.'. Optional when peer is given (defaults to the name in the peer definition file). An ecu_main executable gets it with --name. SimulationController is taken (the launcher's controller).",
             "examples": ["Engine"]
           },
           "command": {
             "$ref": "#/definitions/command",
-            "description": "The executable and its arguments. A relative path counts from this file's directory; a name without / is also looked up on PATH. On Windows, .exe may be left out. May be omitted only when manual is true and describe is false (for example, a participant started on another computer)."
+            "description": "The executable and its arguments. A relative path counts from this file's directory; a name without / is also looked up on PATH. On Windows, .exe may be left out. Cannot be written together with peer. May be omitted only when peer is given or when manual is true and describe is false (for example, a participant started on another computer)."
+          },
+          "peer": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!\\.$)(?!\\.\\.$)(?!.*[/\\\\]$)[^\\x00-\\x1f\\x7f]+$(?!\\n)",
+            "description": "Path to a standalone peer definition file (vehicle_sil_peer: 1), resolved relative to this configuration file's directory. Supplies the default participant name (overridable via name) and command (resolved relative to the peer file's directory). Cannot be written together with command, and variants cannot override command on a peer entry.",
+            "examples": ["engine/peer.yaml", "../peers/engine/peer.yaml"]
           },
           "step_ms": {
             "$ref": "#/definitions/millis",
@@ -373,7 +388,7 @@
             "properties": {
               "command": {
                 "$ref": "#/definitions/command",
-                "description": "The executable and its arguments, instead of the common command (the whole of it)."
+                "description": "The executable and its arguments, instead of the common command (the whole of it). Cannot override a participant defined by peer."
               },
               "variables": {
                 "$ref": "#/definitions/variables",

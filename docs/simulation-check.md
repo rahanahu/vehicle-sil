@@ -68,7 +68,7 @@ With `--text-from-stdin`, the scenario text is read from stdin without creating 
 | Item | Rule |
 |---|---|
 | Start order | Up to 6 executables run in parallel (bounded by available CPUs); findings and report rows keep the configuration file's order. |
-| Working directory and stdin | The working directory is the directory of the configuration file. Stdin is empty. |
+| Working directory and stdin | The working directory is the directory of the configuration file (or the peer definition file's directory for a `peer`-referenced participant). Stdin is empty. |
 | Time limit | The executable is stopped after `--describe-timeout-ms` (default 10000 ms), even if it is still writing output. |
 | What makes it an error for that participant | A nonzero exit code, not ending in time, output that is not JSON, or a different format version. |
 | Ended by a signal or an exception | The finding message says so. |
@@ -83,7 +83,7 @@ With `--text-from-stdin`, the scenario text is read from stdin without creating 
 
 | Item | Rule |
 |---|---|
-| Which output is taken | The one saved for the same participant name and the same `command`, if the executable still has the same path, size and time of change. Otherwise the participant's `status` is `"not_described"`, with the note `not-described`. An executable that was built again is such a change. Nothing else is compared: a file that the command names (for example `--silkit-config`), a library or DLL that the executable loads, the environment and the working directory can change its output unnoticed; check without `--descriptions` after changing them. |
+| Which output is taken | The one saved for the same participant name, the same `command`, and the same effective working directory (configuration directory for direct entries, peer file directory for `peer` entries), if the executable still has the same path, size and time of change. Otherwise the participant's `status` is `"not_described"`, with the note `not-described`. An executable that was built again is such a change. Nothing else is compared: a file that the command names (for example `--silkit-config`), a library or DLL that the executable loads, and the environment can change its output unnoticed; check without `--descriptions` after changing them. |
 | Rules that need every description | Not said while a participant is `not_described`, as while the `--describe` of one fails (for example, that only one ECU is on a network). |
 | `--connect`, and `connect` of a request file | No bridge is looked for or run (no `connect-tool-missing` or `connect-tool-failed`). The rest is checked from the saved descriptions as from new ones: `connect-filter`, and the bridge's command in `networks[].outside` with the ECUs' Ethernet addresses (`null` while a participant is `not_described`). |
 | The file does not exist | Nothing is saved yet: every `describe: true` participant is `not_described`, each with the note `not-described`, and there is no other finding about the file. |
@@ -102,7 +102,7 @@ With `--text-from-stdin`, the scenario text is read from stdin without creating 
 
 | Compared | Not compared |
 |---|---|
-| For the common part and for each variant laid over it (every variant, whatever `--variant` chooses): each participant's `command` (the whole list), `describe`, `manual` and `enabled` | `networks` (with `kind` and `external`), `variables`, `role`, `required`, `step_ms` |
+| For the common part and for each variant laid over it (every variant, whatever `--variant` chooses): each participant's `command` (the whole list), `peer` provenance and effective base directory (direct vs `peer`, resolved peer file, base directory), `describe`, `manual` and `enabled` | `networks` (with `kind` and `external`), `variables`, `role`, `required`, `step_ms` |
 | For a participant with `describe: false`, also what `run` adds to its arguments for its `network_names` and `j1939_nodes` (`--map-network`, `--j1939-node`) | `network_names` and `j1939_nodes` of an ecu_main participant (`describe: true`) |
 | The names of the participants, and of the variants (not their order) | `params`, `time_step_ms` |
 | `registry_uri` | Comments, the order of the keys, the files and executables that the commands name |
@@ -138,6 +138,9 @@ Each rule has a fixed name (the code; `code` in JSON) that the output shows. A s
 | `yaml-type` | Error | A non-string mapping key or contract type mismatch. | Quote the key as a string or write a value of the expected YAML 1.2 Core type. |
 | `yaml-limit` | Error (unreadable) | The input exceeds parser safety limits (size, nesting depth, node count, or scalar length). | Reduce the size or nesting depth of the file. |
 | `not-a-configuration` | Error (unreadable) | The file is empty or is not a mapping. | Write a mapping with `vehicle_sil_simulation: 3`, `networks` and `participants`. |
+| `not-a-peer-definition` | Error | A referenced peer file (`participants[].peer`) is empty or is not a mapping. | Write a mapping with `vehicle_sil_peer: 1`, `name` and `command`. |
+| `peer-file` | Error | A referenced peer file (`participants[].peer`) does not exist, is a directory, is not a regular file, is too large, or cannot be opened. | Check the path in `participants[].peer` (resolved relative to the vehicle configuration file's directory). |
+| `peer-command-conflict` | Error | `command` is written together with `peer` on a participant row, or a variant tries to override `command` on a `peer`-defined participant. | Keep the command in the peer definition file, or replace `peer` with a direct `name` + `command` entry. |
 | `encoding` | Error (unreadable) | The file is not UTF-8 (UTF-16, or it contains NUL). | Save the file as UTF-8. |
 | `format-version` | Error (unreadable for an unknown version) | `vehicle_sil_simulation` is not a supported format version. | Write `vehicle_sil_simulation: 3` after inspecting older YAML files with `python3 -m vehicle_sil_control migrate-check <file>` (see [yaml-input-contract.md](yaml-input-contract.md#migrating-existing-yaml-files) for prebuilt-tools `PYTHONPATH` and PyYAML setup), or use a vehicle-sil that can read the format of that file. |
 | `file` | Error (unreadable) | The file does not exist, is a directory, is not a regular file, is too large or cannot be opened. With `--text-from-stdin`: the text on stdin is larger than 16 MiB, or stdin cannot be read. | Check the path and the file. |
@@ -479,6 +482,8 @@ Top-level keys:
 | `networks[]` | Array of networks (in the order of the configuration file) |
 | `findings[]` | Array of findings (in the same order as the human-readable output) |
 | `file_sha256` | Lowercase hex SHA-256 of the raw configuration file bytes (`null` if unreadable or not read) |
+| `inputs_sha256`, `peer_files[]` | Present only when `participants[].peer` is used: combined SHA-256 over the configuration file and all referenced peer files (`inputs_sha256`), and deterministic array of `{ "peer", "file", "sha256" }` entries (`peer_files[]`) |
+| `compared_inputs_sha256`, `compared_peer_files[]` | Present only with `--compare-commands` when the compared baseline file uses `participants[].peer`: combined SHA-256 (`compared_inputs_sha256`) and `{ "peer", "file", "sha256" }` array (`compared_peer_files[]`) of the compared file |
 | `hot_eligibility` | Object `{ "eligible": bool, "reason": string\|null, "message": string\|null }` for `vehicle_sil_launch serve` (`reason` is `"usage"`, `"config-unreadable"`, `"scenario-only"`, `"fixed-registry"`, `"manual-participants"`, `"trace-enabled"`, or `null` when eligible) |
 
 - If `--variant` is missing or names no variant (`result` is `"usage"`), `variant` is `null`, `variants` gives the names you can choose from, `participants` and `networks` are empty, `scenario` is omitted, and `hot_eligibility.reason` is `"usage"`.
@@ -492,6 +497,7 @@ Keys of each element of `participants[]`:
 |---|---|
 | `name` | Participant name (`null` if it could not be read) |
 | `line` | Line in the configuration file |
+| `peer`, `peer_file` | Present only for participants defined via `participants[].peer`: the written `peer` path and the resolved shown path (`peer_file`) |
 | `command` | Executable and arguments |
 | `describe`, `required` | Values from the configuration file |
 | `enabled` | Value after `--disable` and `--enable` are applied |

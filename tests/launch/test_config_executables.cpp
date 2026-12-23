@@ -335,4 +335,9 @@ TEST_CASE(peer_reference_saved_descriptions_and_compare_commands_distinguish_bas
     const Checked missB = check_file(switchB);
     CHECK(missB.participants[0].status == ParticipantStatus::NotDescribed);
     CHECK(missB.commands == CommandsCompared::Changed);
+    CHECK(missB.compared_peer_files.size() == 1);
+    CHECK(missB.compared_inputs_sha256 == savedA.inputs_sha256);
+    const std::string missJson = format_json(missB);
+    CHECK(missJson.find("\"compared_inputs_sha256\": \"" + savedA.inputs_sha256 + "\"") != std::string::npos);
+    CHECK(missJson.find("\"compared_peer_files\": [") != std::string::npos);
 }
