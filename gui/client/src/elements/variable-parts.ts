@@ -3,6 +3,7 @@ import { tryGetLowClient } from '../front-low';
 import { ActionError, watch } from '../index';
 import { WATCH_PERIODS_MS } from '../low';
 import {
+  appliedRangeValue,
   bindMomentary,
   createMomentary,
   hasRange,
@@ -849,7 +850,13 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
         setData(this, 'reason', 'no-range');
       }
       output.textContent = v.value === null ? '-' : `${v.text}${v.unit ? ` ${v.unit}` : ''}`;
-      if (v.value === null || locked || v.writing) input.removeAttribute('aria-valuetext');
+      if (
+        v.value === null ||
+        locked ||
+        v.writing ||
+        (appliedRangeValue(v.condition, v.write_status) !== null && input.valueAsNumber !== v.value)
+      )
+        input.removeAttribute('aria-valuetext');
       else input.setAttribute('aria-valuetext', output.textContent ?? '');
     };
 

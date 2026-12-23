@@ -589,12 +589,15 @@ class ControlBarAlerts {
           >
             <span class="bar-label speed-label" i18n>目標速度</span>
             @for (preset of speedPresets; track preset.id) {
+              @let waiting = speedWaiting() && inSpeedRange(preset.value);
               <button
                 type="button"
                 class="speed-btn"
                 [attr.data-testid]="'header-speed-' + preset.id"
                 [attr.aria-pressed]="isSpeedSelected(preset.value)"
                 [disabled]="!isSpeedEnabled(preset.value)"
+                [style.opacity]="waiting ? 1 : null"
+                [style.cursor]="waiting ? 'progress' : null"
                 appRunAction
                 [appRunActionContext]="isRunActiveOrStarting"
                 (click)="selectSpeed(preset.value, target)"
@@ -644,6 +647,7 @@ class ControlBarAlerts {
           <span
             class="bar-label speed-explanation"
             id="header-speed-reason"
+            [class.sr-only]="speedWaiting()"
             data-testid="header-speed-reason"
             role="status"
             [attr.lang]="speedWhy()?.english ? 'en' : null"
@@ -1031,7 +1035,7 @@ class ControlBarAlerts {
       white-space: nowrap;
     }
 
-    .speed-btn:hover:not(:disabled) {
+    .speed-btn:where(:hover:enabled) {
       background: var(--pw-surface-muted);
       color: var(--pw-text);
     }
@@ -1679,12 +1683,20 @@ export class ControlBar {
     () => this.canChangeSpeed() && this.speedLimits().min !== this.speedLimits().max,
   );
 
-  protected isSpeedEnabled(value: DraftSpeed): boolean {
+  protected readonly speedWaiting = computed(
+    () =>
+      this.isRunActiveOrStarting() &&
+      this.runCommands.status().link === 'online' &&
+      this.time.controls().speed.reason?.code === 'busy',
+  );
+
+  protected inSpeedRange(value: DraftSpeed): boolean {
     const limits = this.speedLimits();
-    return (
-      this.canChangeSpeed() &&
-      (value === 'max' ? limits.fastest : value >= limits.min && value <= limits.max)
-    );
+    return value === 'max' ? limits.fastest : value >= limits.min && value <= limits.max;
+  }
+
+  protected isSpeedEnabled(value: DraftSpeed): boolean {
+    return this.canChangeSpeed() && this.inSpeedRange(value);
   }
 
   protected beginCustomSpeedFocus(): void {

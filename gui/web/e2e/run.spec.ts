@@ -79,6 +79,33 @@ async function centre(locator: Locator): Promise<{ x: number; y: number }> {
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 }
 
+async function holdNextTime(page: Page) {
+  let markSent!: () => void;
+  const sent = new Promise<void>((resolve) => (markSent = resolve));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  await page.route(
+    '**/api/time',
+    async (route) => {
+      markSent();
+      await gate;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  return { sent, release };
+}
+
+async function buttonColors(locator: Locator): Promise<{ backgroundColor: string; color: string }> {
+  return locator.evaluate(async (el) => {
+    // Wait for any 0.01ms reduced-motion CSS transition triggered by hover state changes to settle.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => undefined)));
+    const s = getComputedStyle(el);
+    return { backgroundColor: s.backgroundColor, color: s.color };
+  });
+}
+
 async function holdNextRun(page: Page) {
   let markSent!: () => void;
   const sent = new Promise<void>((resolve) => (markSent = resolve));
@@ -174,9 +201,72 @@ test.describe('run screen', () => {
     await expect(page.getByTestId('outcome')).toContainText('一時停止中');
     expect(await resumeButton(page).boundingBox()).toEqual(place);
 
-    await command(page, page.getByTestId('header-speed-2'), { command: 'speed', value: 2 });
+    const speed1 = page.getByTestId('header-speed-1');
+    const speed2 = page.getByTestId('header-speed-2');
+    const speed5 = page.getByTestId('header-speed-5');
+    const speedReason = page.getByTestId('header-speed-reason');
+
+    await command(page, speed2, { command: 'speed', value: 2 });
     await expect(page.getByTestId('time-speed')).toHaveText('2 倍');
-    await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
+    await expect(speed2).toHaveAttribute('aria-pressed', 'true');
+    await expect(speed2).toBeEnabled();
+
+    // Keeping real mouse on the confirmed preset preserves selected colors (not muted hover)
+    await page.mouse.move(0, 0);
+    await expect.poll(() => speed2.evaluate((el) => el.matches(':hover'))).toBe(false);
+    const awaySelected = await buttonColors(speed2);
+    const unselected = await buttonColors(speed1);
+    expect(awaySelected.backgroundColor).not.toBe(unselected.backgroundColor);
+    expect(awaySelected.color).not.toBe(unselected.color);
+
+    // Unselected preset still receives hover styling
+    await speed1.hover();
+    await expect.poll(() => speed1.evaluate((el) => el.matches(':hover'))).toBe(true);
+    const hoveredUnselected = await buttonColors(speed1);
+    expect(hoveredUnselected.backgroundColor).not.toBe(unselected.backgroundColor);
+
+    await speed2.hover();
+    await expect.poll(() => speed2.evaluate((el) => el.matches(':hover'))).toBe(true);
+    const hoveredSelected = await buttonColors(speed2);
+    await expect(speed2).toHaveAttribute('aria-pressed', 'true');
+    expect(hoveredSelected).toEqual(awaySelected);
+    expect(hoveredSelected.backgroundColor).not.toBe(hoveredUnselected.backgroundColor);
+    await page.mouse.move(0, 0);
+
+    // Deterministic busy hold keeps in-range presets undimmed with sr-only reason & blocks extra sends
+    let busyTimeRequests = 0;
+    const countBusyTime = (r: { url(): string }) => {
+      if (r.url().endsWith('/api/time')) busyTimeRequests += 1;
+    };
+    page.on('request', countBusyTime);
+    try {
+      const { sent, release } = await holdNextTime(page);
+      try {
+        await speed5.click();
+        await sent;
+        for (const btn of [speed1, speed2, speed5]) {
+          await expect(btn).toBeDisabled();
+          await expect(btn).toHaveCSS('opacity', '1');
+          await expect(btn).toHaveCSS('cursor', 'progress');
+        }
+        await expect(speedReason).toHaveClass(/\bsr-only\b/);
+        await expect(speed2).toHaveAttribute('aria-pressed', 'true');
+        await expect(speed5).toHaveAttribute('aria-pressed', 'false');
+
+        const otherPos = await centre(speed1);
+        await page.mouse.click(otherPos.x, otherPos.y);
+        expect(busyTimeRequests).toBe(1);
+      } finally {
+        release();
+      }
+      await expect(page.getByTestId('time-speed')).toHaveText('5 倍');
+      await expect(speed5).toHaveAttribute('aria-pressed', 'true');
+      await expect(speed5).toBeEnabled();
+      await expect(speedReason).not.toHaveClass(/\bsr-only\b/);
+      expect(busyTimeRequests).toBe(1);
+    } finally {
+      page.off('request', countBusyTime);
+    }
 
     const stopReq = page.waitForRequest((r) => r.url().endsWith('/api/stop-session'));
     await press(stopButton(page));

@@ -362,6 +362,29 @@ describe('variable widgets', () => {
       operation(2, 'applied', true, { applied_at_ms: 200 }),
     );
     expect(text(fixture, 'widget-write')).toBe('✓ 0.200 s のステップで反映しました');
+    expect(thumb.value).toBe('60');
+    expect(text(fixture, 'widget-value')).toBe('60.00 %');
+    await deliver(fixture, values(150, false, { 'engine.demand': 40 }));
+    expect(thumb.value).toBe('60');
+    expect(text(fixture, 'widget-value')).toBe('60.00 %');
+    await deliver(fixture, values(200, false, { 'engine.demand': 35 }));
+    expect(thumb.value).toBe('35');
+    expect(text(fixture, 'widget-value')).toBe('35.00 %');
+    // A rejected write reverts to the observed sample rather than keeping the rejected value.
+    release(80);
+    const rejected = writes();
+    expect(rejected.map((r) => r.request.body)).toEqual([
+      { run_id: '1', instance: 'x', writes: { Engine: { 'engine.demand': 80 } } },
+    ]);
+    rejected[0].flush(
+      { error: { code: 'out-of-range', message: 'value out of range', detail: null } },
+      { status: 400, statusText: 'Bad Request' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+    expect(text(fixture, 'widget-error')).toBe('✗ サーバーが断りました: value out of range');
+    expect(thumb.value).toBe('35');
+    expect(text(fixture, 'widget-value')).toBe('35.00 %');
     expect(writes()).toHaveLength(0);
   });
 

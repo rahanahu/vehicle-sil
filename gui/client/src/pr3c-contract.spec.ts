@@ -680,6 +680,20 @@ describe('PR3c contract reproducers and regressions', () => {
         expect((writePosts()[0].request.body as WriteBody).writes).toEqual({
           Engine: { throttle: 60 },
         });
+        writePosts()[0].flush({ run_id: '1', operation: 1 });
+        await rig.deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 520 }));
+        expect(thr.get().write_status.kind).toBe('applied');
+        expect(thr.get().value).toBe(10);
+        expect(input.value).toBe('60');
+        await rig.deliver(
+          makeValuesMsg(1, 510, false, { Engine: { sample_ms: 510, values: { throttle: 20 } } }, 1),
+        );
+        expect(input.value).toBe('60');
+        await rig.deliver(
+          makeValuesMsg(1, 520, false, { Engine: { sample_ms: 520, values: { throttle: 35 } } }, 1),
+        );
+        expect(input.value).toBe('35');
+        expect(writePosts()).toHaveLength(1);
       } finally {
         unbind();
       }

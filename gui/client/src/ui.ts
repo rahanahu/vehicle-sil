@@ -19,6 +19,7 @@ export type {
 } from './momentary';
 
 export {
+  appliedRangeValue,
   IDLE_WRITE_STATUS,
   hasRange,
   missingVariables,

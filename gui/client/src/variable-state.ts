@@ -528,3 +528,17 @@ export function sameEditableSchema(
     a.role === b.role
   );
 }
+
+/** Thumb fallback only while the live ECU sample predates the applied numeric write. */
+export function appliedRangeValue(condition: ValueCondition, status: WriteStatus): number | null {
+  return condition.kind === 'live' &&
+    status.kind === 'applied' &&
+    status.at_ms !== null &&
+    Number.isFinite(status.at_ms) &&
+    Number.isFinite(condition.reading.sampleMs) &&
+    condition.reading.sampleMs < status.at_ms &&
+    typeof status.value === 'number' &&
+    Number.isFinite(status.value)
+    ? status.value
+    : null;
+}

@@ -1,4 +1,5 @@
 import {
+  appliedRangeValue,
   hasRange,
   isWriteError,
   missingVariables,
@@ -9,6 +10,8 @@ import {
   validateVariableNumber,
   valueCondition,
   writeBlock,
+  type ValueCondition,
+  type WriteStatus,
 } from './variable-state';
 import { VariableInfo, VariablesState } from './variables';
 
@@ -546,5 +549,117 @@ describe('the condition of a value and whether it can be written', () => {
         },
       ),
     ).toEqual(['Pump.speed']);
+  });
+
+  it('returns appliedRangeValue only when live sampleMs is strictly before applied at_ms with a finite number', () => {
+    const sampleAt = (sampleMs: number) => ({
+      value: 10,
+      sampleMs,
+      simMs: sampleMs,
+      paused: false,
+    });
+    const liveAt = (sampleMs: number): ValueCondition => ({
+      kind: 'live',
+      reading: sampleAt(sampleMs),
+    });
+    const applied = (
+      at_ms: number | null,
+      value: Extract<WriteStatus, { kind: 'applied' }>['value'],
+    ): WriteStatus => ({
+      kind: 'applied',
+      at_ms,
+      seq: 2,
+      value,
+    });
+
+    const cases: readonly [string, ValueCondition, WriteStatus, number | null][] = [
+      ['sampleMs < at_ms returns applied value', liveAt(130), applied(140, 80), 80],
+      ['sampleMs < at_ms preserves zero', liveAt(130), applied(140, 0), 0],
+      ['sampleMs < at_ms preserves negative finite', liveAt(130), applied(140, -12.5), -12.5],
+      ['sampleMs === at_ms returns null', liveAt(140), applied(140, 80), null],
+      ['sampleMs > at_ms returns null', liveAt(150), applied(140, 80), null],
+      ['at_ms === null returns null', liveAt(100), applied(null, 80), null],
+      ['at_ms Infinity returns null', liveAt(100), applied(Number.POSITIVE_INFINITY, 80), null],
+      ['sampleMs -Infinity returns null', liveAt(Number.NEGATIVE_INFINITY), applied(140, 80), null],
+      ['sampleMs NaN returns null', liveAt(Number.NaN), applied(140, 80), null],
+      [
+        'stale (connection) returns null',
+        { kind: 'stale', reading: sampleAt(100), why: 'connection' },
+        applied(140, 80),
+        null,
+      ],
+      [
+        'stale (peer) returns null',
+        { kind: 'stale', reading: sampleAt(100), why: 'peer' },
+        applied(140, 80),
+        null,
+      ],
+      [
+        'paused returns null',
+        { kind: 'paused', reading: { ...sampleAt(100), paused: true } },
+        applied(140, 80),
+        null,
+      ],
+      ['ended returns null', { kind: 'ended', reading: sampleAt(100) }, applied(140, 80), null],
+      ['missing returns null', { kind: 'missing' }, applied(140, 80), null],
+      ['waiting returns null', { kind: 'waiting' }, applied(140, 80), null],
+      [
+        'unavailable returns null',
+        { kind: 'unavailable', status: 'connecting' },
+        applied(140, 80),
+        null,
+      ],
+      ['idle status returns null', liveAt(100), { kind: 'idle' }, null],
+      ['sending status returns null', liveAt(100), { kind: 'sending', value: 80 }, null],
+      ['queued status returns null', liveAt(100), { kind: 'queued', seq: 1, value: 80 }, null],
+      ['invalid status returns null', liveAt(100), { kind: 'invalid', message: 'bad' }, null],
+      [
+        'dropped status returns null',
+        liveAt(100),
+        { kind: 'dropped', message: 'drop', value: 80 },
+        null,
+      ],
+      [
+        'refused status returns null',
+        liveAt(100),
+        { kind: 'refused', message: 'nope', code: 'out-of-range', value: 80 },
+        null,
+      ],
+      [
+        'failed (not-applied) returns null',
+        liveAt(100),
+        { kind: 'failed', message: 'late', code: 'late', phase: 'not-applied', value: 80 },
+        null,
+      ],
+      [
+        'failed (unknown) returns null',
+        liveAt(100),
+        { kind: 'failed', message: 'unknown', code: 'cancelled', phase: 'unknown', value: 80 },
+        null,
+      ],
+      [
+        'no-answer status returns null',
+        liveAt(100),
+        { kind: 'no-answer', message: 'timeout', code: 'write-timeout', value: 80 },
+        null,
+      ],
+      [
+        'closed status returns null',
+        liveAt(100),
+        { kind: 'closed', message: 'closed', code: 'closed', value: 80 },
+        null,
+      ],
+      ['undefined value returns null', liveAt(100), applied(140, undefined), null],
+      ['null value returns null', liveAt(100), applied(140, null), null],
+      ['boolean value returns null', liveAt(100), applied(140, true), null],
+      ['string value returns null', liveAt(100), applied(140, '80'), null],
+      ['NaN value returns null', liveAt(100), applied(140, Number.NaN), null],
+      ['Infinity value returns null', liveAt(100), applied(140, Number.POSITIVE_INFINITY), null],
+      ['-Infinity value returns null', liveAt(100), applied(140, Number.NEGATIVE_INFINITY), null],
+    ];
+
+    for (const [label, condition, status, expected] of cases) {
+      expect(appliedRangeValue(condition, status), label).toBe(expected);
+    }
   });
 });
