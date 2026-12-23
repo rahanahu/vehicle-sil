@@ -265,6 +265,14 @@ bin/cooler_ecu --describe
 bin/cooler_ecu --local --run-for-ms 1000; echo "exit code $?"
 ```
 
+Windows の PowerShell では次のとおりです（PowerShell の `$?` は真偽値になるため、数値の終了コードは `$LASTEXITCODE` で確認します）。
+
+```powershell
+.\bin\cooler_ecu.exe --describe
+.\bin\cooler_ecu.exe --local --run-for-ms 1000
+echo "exit code $LASTEXITCODE"
+```
+
 ### 確認
 
 `--describe` は、何も実行せず、どこにも接続せずに、ECU の構成を JSON で標準出力に表示します。次は、その出力から、この手順で見るキーだけを抜き出したものです（ほかのキーは省き、変数は 1 行にまとめています）。

@@ -265,6 +265,14 @@ bin/cooler_ecu --describe
 bin/cooler_ecu --local --run-for-ms 1000; echo "exit code $?"
 ```
 
+In Windows PowerShell (`$?` is a boolean in PowerShell; use `$LASTEXITCODE` for the numeric exit code):
+
+```powershell
+.\bin\cooler_ecu.exe --describe
+.\bin\cooler_ecu.exe --local --run-for-ms 1000
+echo "exit code $LASTEXITCODE"
+```
+
 ### Verify the standalone ECU
 
 With `--describe`, the ECU prints its configuration as JSON to stdout. It runs nothing and connects to nothing. Here are the keys this step looks at, taken from that output (other keys are left out, and each variable is put on one line):
