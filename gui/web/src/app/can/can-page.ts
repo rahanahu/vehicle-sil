@@ -773,6 +773,39 @@ export class CanPage {
     return retention ? Math.max(displayed, retention.retained_frames) : displayed;
   });
 
+  /** ライブ時のステータス帯に表示する総フレーム数（同一実行の WS 要約・リング保持統計・表示保持数の整合を取る）。 */
+  protected readonly liveTotalFrames = computed(() => {
+    const summaryTotal = this.summary()?.total_frames;
+    let total =
+      summaryTotal !== undefined && Number.isFinite(summaryTotal) && summaryTotal >= 0
+        ? summaryTotal
+        : 0;
+    if (this.isReplay()) return total;
+    const runId = this.monitor.runId();
+    const sameLiveRingRun =
+      this.externalMonitor() === null &&
+      this.hasServerRingLog() &&
+      runId !== null &&
+      this.queryState().runId === runId;
+    const retention = sameLiveRingRun ? this.serverRetention() : null;
+    if (
+      retention !== null &&
+      Number.isFinite(retention.total_frames) &&
+      retention.total_frames >= 0
+    ) {
+      total = Math.max(total, retention.total_frames);
+    }
+    const buffered = this.liveBufferedFrames();
+    if (
+      Number.isFinite(buffered) &&
+      buffered >= 0 &&
+      (sameLiveRingRun || !this.hasServerRingLog() || this.serverRetention() === null)
+    ) {
+      total = Math.max(total, buffered);
+    }
+    return total;
+  });
+
   /** 絞り込み結果が 0 件のときに表示する母数（ローカル・サーバーともに記録の総件数を表示）。 */
   protected readonly traceEmptyTotalCount = computed(() => {
     if (this.isServerReplay()) return this.replayTotalFrames();
