@@ -636,7 +636,7 @@ void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, co
     }
     if (s.dynamic_scenario_running)
     {
-        ++s.time_epoch;
+        // Ending a dynamic scenario re-enables writes without superseding an accepted time command.
         s.dynamic_scenario_running = false;
         tell(s);
     }

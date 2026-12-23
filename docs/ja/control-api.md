@@ -126,7 +126,7 @@ gRPC のチャネルは、そのアドレスで待ち受けているサーバー
 
 ### シナリオの実行中
 
-シナリオの実行（`--scenario`）中、または動的シナリオ（`--allow-scenarios` の実行における `run_scenario`）が動作している間、クライアントは、読む、待つ、時刻を動かす、止めることができますが、変数を書けません。静的シナリオで `--after-scenario pause`（または `--request` ファイル・`serve` `intent` の `"after_scenario": "pause"`、ランチャーの feature `scenario-handover`）を指定した場合は、シナリオが成功すると同じ Run のまま一時停止して手動制御へ引き継ぎ、書き込みが解放されます。動的シナリオでは、シナリオが終わって `scenario_result` が出るまで `scenario-running`（`"variables cannot be written while a scenario is running: wait for scenario_result before writing"`）で書き込みが拒否され、完了すると自動的に解放されて自由実行へ戻ります（`handed_over` は `false` のままです）。
+シナリオの実行（`--scenario`）中、または動的シナリオ（`--allow-scenarios` の実行における `run_scenario`）が動作している間、クライアントは、読む、待つ、時刻を動かす、止めることができますが、変数を書けません。静的シナリオで `--after-scenario pause`（または `--request` ファイル・`serve` `intent` の `"after_scenario": "pause"`、ランチャーの feature `scenario-handover`）を指定した場合は、シナリオが成功すると同じ Run のまま一時停止して手動制御へ引き継ぎ、書き込みが解放されます。動的シナリオでは、シナリオが終わって `scenario_result` が出るまで `scenario-running`（`"variables cannot be written while a scenario is running: wait for scenario_result before writing"`）で書き込みが拒否され、完了すると自動的に解放されて自由実行へ戻ります（`handed_over` は `false` のままです）。動的シナリオの終了処理では `time_epoch` を進めず、受理済みの時間操作も置き換えないため、動的終了をまたぐ `c.sim.run_until()` や `c.sim.step()` も自分の停止を検証でき、終了前に取得した `if_time_epoch` も動的終了しか挟んでいなければ引き続き有効です（別の時間操作、次の `run_scenario` 開始、静的 `after_scenario: "pause"` の引き継ぎは従来どおり `time_epoch` を進めて失効させます）。`time_epoch` はシナリオの存続を保証しないため、シナリオの結果は `scenario_id` で対応する `scenario_result`（`wait_scenario(scenario_id)` 等）を別途確認してください。
 
 | 呼び出し | シナリオの再生中 | `after_scenario: "pause"` の引き継ぎ後または動的 `scenario_result` 後 |
 |---|---|---|
@@ -813,7 +813,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # pins the c
 | 時間の状態を購読する | `watch(time=True)`（約 100 ms ごとの最新で、短い一時停止は現れないことがあります） |
 
 - `c.sim.time()` と `c.values()` を別々に呼ぶと、その間にシミュレーションが進むことがあり、2 つの間に保証はありません。
-- `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` は、実停止（進行時は `time_epoch` の増加と残存 `pause_target` なしを含む）を検証した後の停止済み `TimeState` を返します。これに対し `c.low.pause(at=T)` はコマンド受付直後の `TimeState` を返し、走行中なら `paused` は偽のまま、または予約時刻が `pause_target` に入ります。
+- `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` は、実停止（進行時は `time_epoch` の増加と残存 `pause_target` なしを含む）を検証した後の停止済み `TimeState` を返します。動的シナリオの完了では `time_epoch` が進まないため、動的終了をまたぐ進行でも別の時間操作・次の動的シナリオ開始・静的引き継ぎが挟まらない限り `time_epoch == start_epoch + 1` で停止を検証できます（シナリオの結果は `scenario_id` で別途確認してください。`time_epoch` はシナリオの存続を保証しません）。これに対し `c.low.pause(at=T)` はコマンド受付直後の `TimeState` を返し、走行中なら `paused` は偽のまま、または予約時刻が `pause_target` に入ります。
 - 開始後の一時停止中に `c.low.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新します。未来の `pause_target > now` がある間、相対 `c.sim.step()`（および一時停止中の `c.write(..., step=...)`）は副作用なしで `future-pause` で拒否されます（`c.sim.pause()` で予約を解除するか、`c.sim.run_until(T)` で明示的に進めてください）。`c.sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `c.sim.run_until(T)` を使います。
 - **時刻丸めと過去指定の規則:** 相対（`Step`）・絶対（`RunUntil`、`Pause(at)`）とも、まず整数ミリ秒に切り上げ（`ceil_ms`）、その後にコントローラーの `time_step` 格子へ切り上げます。`RunUntil(T)` の過去判定は、整数ミリ秒切り上げの**後**、コントローラー格子丸めの**前**に行われます。
   - 一時停止中（時刻 `P`）: 整数ミリ秒切り上げ後に `P` より前の `T` は `INVALID_ARGUMENT`（`out-of-range`、メッセージに現在時刻を含む）で拒否されます（例: `P = 100 ms` で `99 ms` は過去として拒否されますが、`99 ms + 1 ns` は `100 ms` に切り上げられ現在時刻として受理されます）。`T == P` はエラーにならず、シミュレーションは `P` で止まったままその `TimeState` を返します。未来の `T > P` はコントローラー格子に切り上げてその時刻で止まります。

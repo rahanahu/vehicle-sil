@@ -380,7 +380,9 @@ message TimeState {
   sint64 time_step_ns = 8; // controller step size in nanoseconds (0 if unavailable or not yet attached)
   // True while the run is held before step 0 (--start-paused with control server).
   bool holding = 9;
-  // Monotonic epoch incremented on each accepted state-changing time/ownership command.
+  // Monotonic epoch incremented on each accepted state-changing time/ownership command
+  // (including dynamic scenario start, static scenario handover, and first detach; not
+  // incremented by speed, refusals, natural stops, or dynamic scenario end).
   // 0 when unavailable, before the first transition, or when served without TimeCommands.
   uint64 time_epoch = 10;
 }
