@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
 # The vehicle-sil release of this client. A literal, not the package metadata (the tools archive puts the
 # client in place without installing it); scripts/package.py version keeps it equal to CMakeLists.txt.
-__version__ = "0.14.0-rc.1"
+__version__ = "0.14.0"
 
 _SIM_TIME = ["SimTime", "ms", "ns", "s"]
 _CHECK = ["CheckResult", "check_config"]
