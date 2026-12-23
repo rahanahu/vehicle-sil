@@ -11,6 +11,7 @@ import {
   openVariables,
   startRun,
   stopRun,
+  timeCommand,
   widget,
 } from '../support/variables-page';
 
@@ -72,22 +73,86 @@ test('the example dashboard file: its layout, and its panel shows the engine spe
       .poll(() => numberOf(page, 'Engine', 'engine.speed'), { timeout: RUN_TIMEOUT })
       .toBe(1200);
 
+    // スロットルを 20 % から 60 % へ動かし（step 5 を 8 回）、パネルが回転数の変化に追従することを確かめる
+    await throttle.getByRole('slider', { name: 'Throttle' }).scrollIntoViewIfNeeded();
+    await throttle.getByRole('slider', { name: 'Throttle' }).focus();
+    for (let i = 0; i < 8; i += 1) await page.keyboard.press('ArrowRight');
+    await expect
+      .poll(() => numberOf(page, 'Engine', 'engine.speed'), { timeout: RUN_TIMEOUT })
+      .toBe(2000);
+    await expect(panel.getByTestId('rpm-bar-value')).toHaveText('2000 / 4000', {
+      timeout: RUN_TIMEOUT,
+    });
+
     const directory = process.env['VEHICLE_SIL_GUI_SHOTS'];
     if (directory) {
       await page.setViewportSize({ width: 1280, height: 900 });
       await page.locator('mat-sidenav-content').evaluate((element) => element.scrollTo(0, 0));
-      // 写真には値の変化を写す: スロットルを 20 % から 60 % へ動かし（step 5 を 8 回）、回転数が上がりきるのを待つ
-      await throttle.getByRole('slider', { name: 'Throttle' }).focus();
-      for (let i = 0; i < 8; i += 1) await page.keyboard.press('ArrowRight');
-      await expect
-        .poll(() => numberOf(page, 'Engine', 'engine.speed'), { timeout: RUN_TIMEOUT })
-        .toBe(2000);
-      await expect(panel.getByTestId('rpm-bar-value')).toHaveText('2000 / 4000', {
-        timeout: RUN_TIMEOUT,
-      });
       await waitForLayoutSettled(page);
       await page.screenshot({ path: `${directory}/dashboard-1280.png` });
     }
+
+    // Pause を確立して表示値を記録し、Step / Resume なしで ↻ を押しても新しい要素に同じ値が戻ることを確かめる
+    await timeCommand(page, target, 'pause');
+    let pausedAtNs: string | number | null = null;
+    await expect
+      .poll(
+        async () => {
+          const resp = await page.request.get(new URL('api/session', target.base).href, {
+            headers: { Authorization: `Bearer ${target.token}` },
+          });
+          const body = (await resp.json()) as {
+            session: {
+              launcher_state?: { paused?: boolean; paused_at_ns?: string | number | null } | null;
+            } | null;
+          };
+          const ls = body.session?.launcher_state;
+          pausedAtNs = ls?.paused_at_ns ?? null;
+          return ls?.paused === true && pausedAtNs !== null;
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toBe(true);
+    await expect(widget(page, 'Engine', 'engine.speed')).toContainText('止まっている時刻', {
+      timeout: RUN_TIMEOUT,
+    });
+    const pausedRpmText = ((await panel.getByTestId('rpm-bar-value').textContent()) ?? '').trim();
+    expect(pausedRpmText).toBe('2000 / 4000');
+
+    const oldPanelHandle = await panel.locator('rpm-bar').elementHandle();
+    expect(oldPanelHandle).not.toBeNull();
+    await panel.locator('rpm-bar').evaluate((el) => {
+      el.setAttribute('data-test-instance', 'before-pause-reload');
+    });
+    await panel.getByTestId('panel-reload').click();
+    await expect(panel.getByTestId('panel-reload')).toBeEnabled({ timeout: RUN_TIMEOUT });
+    await expect(panel.getByTestId('panel-problem')).toHaveCount(0);
+    await expect
+      .poll(() => oldPanelHandle!.evaluate((el) => el.isConnected), { timeout: RUN_TIMEOUT })
+      .toBe(false);
+    await oldPanelHandle!.dispose();
+    await expect(panel.locator('rpm-bar')).not.toHaveAttribute(
+      'data-test-instance',
+      'before-pause-reload',
+    );
+    await expect(panel.locator('rpm-bar > style[data-vsil-panel-style]')).toHaveCount(1);
+    await expect(panel.locator('rpm-bar meter')).toHaveCount(1);
+    await expect(panel.locator('rpm-bar output')).toHaveCount(1);
+    await expect(panel.getByTestId('rpm-bar-value')).toHaveText(pausedRpmText, {
+      timeout: RUN_TIMEOUT,
+    });
+
+    const afterSession = (await (
+      await page.request.get(new URL('api/session', target.base).href, {
+        headers: { Authorization: `Bearer ${target.token}` },
+      })
+    ).json()) as {
+      session: {
+        launcher_state?: { paused?: boolean; paused_at_ns?: string | number | null } | null;
+      } | null;
+    };
+    expect(afterSession.session?.launcher_state?.paused).toBe(true);
+    expect(afterSession.session?.launcher_state?.paused_at_ns).toBe(pausedAtNs);
   } finally {
     await stopRun(page, target, RUN_TIMEOUT);
   }

@@ -370,7 +370,10 @@ def test_chunk_resolution_manifest_gate_and_security_rejections(tmp_path: Path, 
 
     # 5. Symlinks rejected for chunk files, FILES entries, chunks/ directory, and manifest
     sym_chunk = "chunks/chunk-SYMLINK1.mjs"
-    (directory / sym_chunk).symlink_to(directory / valid_a)
+    try:
+        (directory / sym_chunk).symlink_to(directory / valid_a)
+    except OSError:
+        return  # Windows without symlink privilege (WinError 1314)
     sym_entry = "vehicle-sil-gui-panel.mjs"
     (directory / sym_entry).unlink(missing_ok=True)
     (directory / sym_entry).symlink_to(directory / CLIENT)
@@ -414,9 +417,13 @@ def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeyp
     sym_chunk = "chunks/chunk-SYMLINK1.mjs"
     (directory / registered).write_text("export const shared = 42;\n", encoding="utf-8")
     (directory / unlisted).write_text("export const stale = 0;\n", encoding="utf-8")
-    (directory / sym_chunk).symlink_to(directory / registered)
+    has_symlinks = True
+    try:
+        (directory / sym_chunk).symlink_to(directory / registered)
+    except OSError:
+        has_symlinks = False  # Windows without symlink privilege (WinError 1314)
     (directory / client_files.MANIFEST_NAME).write_text(
-        json.dumps({"chunks": [registered, sym_chunk]}),
+        json.dumps({"chunks": [registered, *([sym_chunk] if has_symlinks else [])]}),
         encoding="utf-8",
     )
 
@@ -432,10 +439,9 @@ def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeyp
                 assert headers["Content-Security-Policy"] == CSP
                 assert headers["X-Content-Type-Options"] == "nosniff"
 
-            for denied_path in (
+            denied_paths = [
                 f"/vsil/{unlisted}",
                 f"/vsil/{client_files.MANIFEST_NAME}",
-                f"/vsil/{sym_chunk}",
                 "/vsil/chunks/../secret.mjs",
                 "/vsil/chunks/%2e%2e/secret.mjs",
                 "/vsil/chunks/..%2fsecret.mjs",
@@ -443,7 +449,10 @@ def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeyp
                 "/vsil/chunks/chunk-short.mjs",
                 "/vsil/chunks/sub/chunk-AbCdEf12.mjs",
                 "/vsil/chunks/chunk-AbCdEf12.mjs%00",
-            ):
+            ]
+            if has_symlinks:
+                denied_paths.append(f"/vsil/{sym_chunk}")
+            for denied_path in denied_paths:
                 status, body, _ = await fetch(ts, denied_path)
                 assert status == 404, (denied_path, body[:120])
                 assert b"SECRETDATA" not in body
@@ -451,14 +460,56 @@ def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeyp
 
             assert caplog.records == []
 
-            outside = tmp_path / "outside-chunks"
-            outside.mkdir()
-            (outside / "chunk-AbCdEf12.mjs").write_text("export const leak = 1;\n", encoding="utf-8")
-            shutil.rmtree(chunks_dir)
-            chunks_dir.symlink_to(outside)
-            status, body, _ = await fetch(ts, f"/vsil/{registered}")
-            assert status == 404
-            assert b"leak = 1" not in body
+            if has_symlinks:
+                outside = tmp_path / "outside-chunks"
+                outside.mkdir()
+                (outside / "chunk-AbCdEf12.mjs").write_text("export const leak = 1;\n", encoding="utf-8")
+                shutil.rmtree(chunks_dir)
+                chunks_dir.symlink_to(outside)
+                status, body, _ = await fetch(ts, f"/vsil/{registered}")
+                assert status == 404
+                assert b"leak = 1" not in body
+
+    asyncio.run(main())
+
+
+def test_stale_chunk_load_failure_surfaces_recovery_and_recovers_after_rebuild(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """When a stale entrypoint requests a chunk from a different generation, HTTP 404 surfaces the rebuild/unpack
+    recovery procedure without disclosing local paths or spamming stderr, and rebuilding serves the new chunk."""
+    directory = built(tmp_path / "gui-client")
+    chunks_dir = directory / "chunks"
+    chunks_dir.mkdir()
+    current = "chunks/chunk-AbCdEf12.mjs"
+    (directory / current).write_text("export const v = 1;\n", encoding="utf-8")
+    (directory / client_files.MANIFEST_NAME).write_text(
+        json.dumps({"chunks": [current]}),
+        encoding="utf-8",
+    )
+    _, ts = serving(directory, monkeypatch=monkeypatch)
+
+    async def main() -> None:
+        async with ts:
+            stale_status, stale_body, _ = await fetch(ts, "/vsil/chunks/chunk-OLDGEN01.mjs")
+            assert stale_status == 404
+            stale_msg = json.loads(stale_body)["error"]["message"]
+            assert "npm --prefix gui/web run build" in stale_msg
+            assert "npm ci && npm run build:client" in stale_msg
+            assert "tools archive" in stale_msg
+            assert str(directory) not in stale_msg
+            # Internal manifest stays HTTP 404 and unregistered chunks do not spam server logs.
+            assert (await fetch(ts, f"/vsil/{client_files.MANIFEST_NAME}"))[0] == 404
+            assert caplog.records == []
+
+            regenerated = "chunks/chunk-NEWGEN01.mjs"
+            (directory / regenerated).write_text("export const fresh = 99;\n", encoding="utf-8")
+            (directory / client_files.MANIFEST_NAME).write_text(
+                json.dumps({"chunks": [current, regenerated]}),
+                encoding="utf-8",
+            )
+            regen_status, regen_body, _ = await fetch(ts, f"/vsil/{regenerated}")
+            assert regen_status == 200 and regen_body == (directory / regenerated).read_bytes()
 
     asyncio.run(main())
 

@@ -42,8 +42,8 @@ if _SCRIPT_DIR not in sys.path:
 import verify_common  # noqa: E402
 
 
-def _load_launcher_compat() -> tuple[str, Any]:
-    """Load the stdlib-only launcher compatibility contract from vehicle_sil_gui."""
+def _load_gui_contracts() -> tuple[str, Any, Any]:
+    """Load stdlib-only launcher compatibility and /vsil/ client file contracts from vehicle_sil_gui."""
     gui_src = str(ROOT / "gui" / "server" / "src")
     added = gui_src not in sys.path
     if added:
@@ -51,7 +51,8 @@ def _load_launcher_compat() -> tuple[str, Any]:
     try:
         pkg = importlib.import_module("vehicle_sil_gui")
         compat = importlib.import_module("vehicle_sil_gui.launcher_compat")
-        return str(pkg.__version__), compat
+        client_files = importlib.import_module("vehicle_sil_gui.client_files")
+        return str(pkg.__version__), compat, client_files
     finally:
         if added:
             try:
@@ -60,7 +61,7 @@ def _load_launcher_compat() -> tuple[str, Any]:
                 pass
 
 
-GUI_VERSION, _COMPAT = _load_launcher_compat()
+GUI_VERSION, _COMPAT, _CLIENT_FILES = _load_gui_contracts()
 REQUIRED_FEATURES = _COMPAT.REQUIRED_FEATURES
 check_version_payload = _COMPAT.check_version_payload
 concise_incompatibility = _COMPAT.concise_incompatibility
@@ -277,14 +278,64 @@ def bridge_dirs(launcher: Path) -> list[Path]:
     return [build / "bridges" / d for d, exe in BRIDGES if (build / "bridges" / d / f"{exe}{suffix}").is_file()]
 
 
+WEB_BUILD_COMMANDS = (
+    "  npm --prefix gui/web ci\n"
+    "  npm --prefix gui/web run build\n"
+    "(needs Node.js and npm; scripts/doctor.py says whether this computer has the versions)"
+)
+
+
+def _check_client_bundles(root: Path) -> None:
+    """Verify build/gui-client has the core/panel entrypoints, valid vsil-manifest.json, and registered chunks."""
+    client_dir = root / "build" / "gui-client"
+    required_entries = (
+        ("vehicle-sil-gui-panel.mjs", "the panel entrypoint"),
+        ("vehicle-sil-gui-client.mjs", "the client library"),
+        ("vehicle-sil-gui-elements.mjs", "the client elements"),
+    )
+    for name, what in required_entries:
+        if _CLIENT_FILES.resolve_file(client_dir, name) is None:
+            raise Missing(
+                f"{what} is not built ({shown(client_dir / name, root)} is not there). "
+                f"Build it, then run this again:\n{WEB_BUILD_COMMANDS}"
+            )
+    manifest_path = client_dir / _CLIENT_FILES.MANIFEST_NAME
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise Missing(
+            f"the client/panel manifest is not built ({shown(manifest_path, root)} is not there). "
+            f"Build it, then run this again:\n{WEB_BUILD_COMMANDS}"
+        )
+    try:
+        base = client_dir.resolve(strict=True)
+        raw = _CLIENT_FILES._read_regular_file(manifest_path, base)
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError, RecursionError):
+        data = None
+    chunks = data.get("chunks") if isinstance(data, dict) else None
+    if not isinstance(chunks, list) or any(
+        not isinstance(item, str) or _CLIENT_FILES.CHUNK_NAME_RE.fullmatch(item) is None
+        for item in chunks
+    ):
+        raise Missing(
+            f"the client/panel manifest is invalid ({shown(manifest_path, root)}). "
+            f"Rebuild it, then run this again:\n{WEB_BUILD_COMMANDS}"
+        )
+    for chunk in chunks:
+        if _CLIENT_FILES.resolve_file(client_dir, chunk) is None:
+            raise Missing(
+                f"a client/panel chunk is missing ({shown(client_dir / chunk, root)} is not there). "
+                f"Rebuild it, then run this again:\n{WEB_BUILD_COMMANDS}"
+            )
+
+
 def find_web(root: Path) -> Path:
     index = root / "gui" / "web" / "dist" / "browser" / "index.html"
     timeline = root / "build" / "gui-timeline" / "vehicle-sil-timeline.js"
     for path, what in ((index, "the screen"), (timeline, "the timeline viewer")):
         if not path.is_file():
             raise Missing(f"{what} is not built ({shown(path, root)} is not there). Build it, then run this again:\n"
-                          "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n"
-                          "(needs Node.js and npm; scripts/doctor.py says whether this computer has the versions)")
+                          f"{WEB_BUILD_COMMANDS}")
+    _check_client_bundles(root)
     return index.parent
 
 
