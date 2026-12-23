@@ -7,6 +7,7 @@
 
 #include <silkit/experimental/participant/ParticipantExtensions.hpp>
 #include <silkit/experimental/services/orchestration/ISystemController.hpp>
+#include <silkit/services/orchestration/string_utils.hpp>
 
 #include <algorithm>
 #include <condition_variable>
@@ -29,6 +30,17 @@ std::int64_t wall_ns() noexcept
 bool has_any_state(const PeerStatus& status) noexcept
 {
     return status.state.has_value();
+}
+
+bool reached_communication_ready_or_ended(const PeerStatus& status) noexcept
+{
+    if (!status.state)
+    {
+        return false;
+    }
+    return *status.state == orch::ParticipantState::CommunicationInitialized
+           || *status.state == orch::ParticipantState::ReadyToRun
+           || *status.state == orch::ParticipantState::Running || has_finished(status);
 }
 
 void check_speed(const std::optional<double>& speed)
@@ -545,6 +557,14 @@ void SimulationController::run_window(std::chrono::steady_clock::time_point dead
         }
         if (w.cancelled)
         {
+            if (options_.autonomous_participants)
+            {
+                // In autonomous-participants mode, entering ReadyToRun releases the autonomous
+                // participants to start; never advance once start() has given up.
+                lock.unlock();
+                runtime_->wake_waiters();
+                return;
+            }
             // It opened after start() had given up: the function is not called, but the window
             // is completed, so that every participant gets to its first step and can be stopped
             // in order.
@@ -577,12 +597,27 @@ void SimulationController::run_window(std::chrono::steady_clock::time_point dead
     {
         error = "unknown exception";
     }
+    bool cancelled = false;
     {
         const std::lock_guard lock(w.mutex);
         w.error = std::move(error);
         w.running = false;
+        cancelled = w.cancelled;
     }
     w.cv.notify_all();
+    if (options_.autonomous_participants)
+    {
+        const bool any_required_left =
+            std::any_of(options_.required_participants.begin(), options_.required_participants.end(),
+                        [this](const std::string& name) { return has_finished(runtime_->peer_status(name)); });
+        if (cancelled || runtime_->stop_requested() || any_required_left)
+        {
+            // Do not release autonomous participants to ReadyToRun/Running when start was cancelled
+            // or a required participant left before start.
+            runtime_->wake_waiters();
+            return;
+        }
+    }
     // In every case: nobody's first step runs before this.
     runtime_->complete_communication_ready();
 }
@@ -660,17 +695,94 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
         }
     }
 
-    std::vector<std::string> required = options_.required_participants;
-    required.push_back(options_.participant_name);
-    system_controller_->SetWorkflowConfiguration(orch::WorkflowConfiguration{required});
+    const auto first_left_before_start = [this]() -> std::string {
+        for (const auto& name : options_.required_participants)
+        {
+            const PeerStatus status = runtime_->peer_status(name);
+            if (has_finished(status))
+            {
+                return "required participant '" + name + "' left the simulation before it started (state " +
+                       orch::to_string(*status.state) + ")";
+            }
+        }
+        return {};
+    };
+
+    if (options_.autonomous_participants)
+    {
+        // Wait until every required autonomous participant has finished service discovery and
+        // subscription setup (CommunicationInitialized) before publishing the controller-only
+        // workflow, so every synchronized participant knows all peers before step 0.
+        for (const auto& name : options_.required_participants)
+        {
+            while (!runtime_->wait_for_peer(name, reached_communication_ready_or_ended, std::min(remaining(), kSlice)))
+            {
+                if (give_up)
+                {
+                    if (std::string why = give_up(); !why.empty())
+                    {
+                        throw std::runtime_error("SimulationController: the start was given up: " + why);
+                    }
+                }
+                if (std::string left = first_left_before_start(); !left.empty())
+                {
+                    throw std::runtime_error("SimulationController: " + left);
+                }
+                if (remaining() > std::chrono::milliseconds(0))
+                {
+                    continue;
+                }
+                throw std::runtime_error("SimulationController: required participant '" + name +
+                                         "' did not reach CommunicationInitialized within " +
+                                         std::to_string(timeout.count()) + " ms");
+            }
+            if (give_up)
+            {
+                if (std::string why = give_up(); !why.empty())
+                {
+                    throw std::runtime_error("SimulationController: the start was given up: " + why);
+                }
+            }
+            if (std::string left = first_left_before_start(); !left.empty())
+            {
+                throw std::runtime_error("SimulationController: " + left);
+            }
+        }
+    }
+
+    std::vector<std::string> workflow;
+    if (options_.autonomous_participants)
+    {
+        workflow.push_back(options_.participant_name);
+    }
+    else
+    {
+        workflow = options_.required_participants;
+        workflow.push_back(options_.participant_name);
+    }
+    system_controller_->SetWorkflowConfiguration(orch::WorkflowConfiguration{workflow});
 
     if (window_ && !window_->thread.joinable())
     {
         window_->thread = std::thread([this, deadline] { run_window(deadline); });
     }
+    std::function<std::string()> start_give_up = give_up;
+    if (options_.autonomous_participants)
+    {
+        start_give_up = [give_up, first_left_before_start]() -> std::string {
+            if (give_up)
+            {
+                if (std::string why = give_up(); !why.empty())
+                {
+                    return why;
+                }
+            }
+            return first_left_before_start();
+        };
+    }
     try
     {
-        runtime_->start(remaining(), give_up);
+        runtime_->start(remaining(), start_give_up);
     }
     catch (...)
     {

@@ -172,6 +172,12 @@ struct SimulationControllerOptions
     /// at stop_at itself).
     std::optional<TimeControlOptions> time_control;
     std::chrono::milliseconds shutdown_timeout{5000};
+    /// When true, required_participants are still waited for before start and monitored by
+    /// failed_participant(), while only this controller itself is passed to SIL Kit's
+    /// SetWorkflowConfiguration() (for autonomous virtual-time participants coordinating their
+    /// initial batch preparation through ParticipantRuntimeOptions::wait_for_controller_ready).
+    /// Default (false): every required participant is included in the coordinated workflow.
+    bool autonomous_participants = false;
 };
 
 /// What a start window function is given (SimulationController::set_start_window()).

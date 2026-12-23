@@ -190,6 +190,9 @@ struct PeerOptions
     /// failed step is not reported here (no later step runs to report it): read failed() and
     /// error() instead. Without an agent, nothing is monitored.
     bool monitor = true;
+    /// As ParticipantRuntimeOptions::wait_for_controller_ready (only with LifecycleMode::Autonomous
+    /// and virtual_time set). Empty (default): disabled.
+    std::optional<std::string> wait_for_controller_ready{};
 };
 
 struct J1939ChannelOptions

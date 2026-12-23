@@ -44,6 +44,11 @@ bool is_terminal_or_stopping(orch::ParticipantState state) noexcept
     }
 }
 
+bool is_controller_ready(const PeerStatus& status) noexcept
+{
+    return status.state == orch::ParticipantState::ReadyToRun || status.state == orch::ParticipantState::Running;
+}
+
 /// Only tests set one (participant_runtime_probe.hpp).
 std::atomic<const detail::StartProbe*> g_start_probe{nullptr};
 
@@ -196,6 +201,21 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
             pacer_.emplace(*vt.real_time_factor); // validates the factor
         }
     }
+    if (options_.wait_for_controller_ready)
+    {
+        if (options_.wait_for_controller_ready->empty())
+        {
+            throw std::invalid_argument("wait_for_controller_ready must not be empty");
+        }
+        if (options_.lifecycle_mode != LifecycleMode::Autonomous)
+        {
+            throw std::invalid_argument("wait_for_controller_ready requires LifecycleMode::Autonomous");
+        }
+        if (!options_.virtual_time)
+        {
+            throw std::invalid_argument("wait_for_controller_ready requires virtual_time");
+        }
+    }
 
     auto config = SilKit::Config::ParticipantConfigurationFromString(merged_participant_configuration(
         options_.participant_configuration, options_.participant_name, options_.registry_uri, options_.listen_on_network));
@@ -219,14 +239,42 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
         // Always: also a participant that is given no handler has SIL Kit take its errors from
         // here on (open_error_reporting()). set_communication_ready_handler() and
         // set_communication_ready_handler_async() replace this one.
-        lifecycle_->SetCommunicationReadyHandler([this] {
-            open_error_reporting();
-            const std::lock_guard gate(communication_ready_gate_);
-            if (!communication_ready_disabled_)
-            {
-                run_added_communication_ready();
-            }
-        });
+        if (options_.wait_for_controller_ready)
+        {
+            lifecycle_->SetCommunicationReadyHandlerAsync([this] {
+                open_error_reporting();
+                const std::lock_guard gate(communication_ready_gate_);
+                const bool disabled = communication_ready_disabled_;
+                if (!disabled)
+                {
+                    run_added_communication_ready();
+                }
+                const std::lock_guard lock(communication_ready_mutex_);
+                communication_ready_state_ = CommunicationReady::Open;
+                if (disabled || controller_hold_released_)
+                {
+                    communication_ready_state_ = CommunicationReady::Completed;
+                    try
+                    {
+                        lifecycle_->CompleteCommunicationReadyHandlerAsync();
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                }
+            });
+        }
+        else
+        {
+            lifecycle_->SetCommunicationReadyHandler([this] {
+                open_error_reporting();
+                const std::lock_guard gate(communication_ready_gate_);
+                if (!communication_ready_disabled_)
+                {
+                    run_added_communication_ready();
+                }
+            });
+        }
 
         if (options_.virtual_time)
         {
@@ -306,6 +354,11 @@ void ParticipantRuntime::set_step_handler(StepHandler handler)
 
 void ParticipantRuntime::set_communication_ready_handler(std::function<void()> handler)
 {
+    if (options_.wait_for_controller_ready)
+    {
+        throw std::logic_error(
+            "ParticipantRuntime::set_communication_ready_handler() cannot be used with wait_for_controller_ready");
+    }
     if (started())
     {
         throw std::logic_error("ParticipantRuntime::set_communication_ready_handler() must be called before start()");
@@ -362,6 +415,11 @@ void ParticipantRuntime::run_added_communication_ready()
 
 void ParticipantRuntime::set_communication_ready_handler_async(std::function<void()> handler)
 {
+    if (options_.wait_for_controller_ready)
+    {
+        throw std::logic_error(
+            "ParticipantRuntime::set_communication_ready_handler_async() cannot be used with wait_for_controller_ready");
+    }
     if (started())
     {
         throw std::logic_error("ParticipantRuntime::set_communication_ready_handler_async() must be called before start()");
@@ -416,6 +474,62 @@ bool ParticipantRuntime::complete_communication_ready() noexcept
     return true;
 }
 
+bool ParticipantRuntime::release_controller_hold() noexcept
+{
+    const std::lock_guard lock(communication_ready_mutex_);
+    controller_hold_released_ = true;
+    if (communication_ready_state_ != CommunicationReady::Open)
+    {
+        return false;
+    }
+    communication_ready_state_ = CommunicationReady::Completed;
+    try
+    {
+        lifecycle_->CompleteCommunicationReadyHandlerAsync(); // queues the transition on the SIL Kit thread
+    }
+    catch (const std::exception&)
+    {
+        // Only queues a task; nothing to recover if even that fails.
+    }
+    return true;
+}
+
+bool ParticipantRuntime::controller_hold_released() const
+{
+    const std::lock_guard lock(communication_ready_mutex_);
+    return controller_hold_released_;
+}
+
+void ParticipantRuntime::cancel_controller_hold() noexcept
+{
+    {
+        const std::lock_guard gate(step_gate_);
+        steps_disabled_ = true;
+    }
+    pre_start_aborted_.store(true, std::memory_order_release);
+    {
+        const std::lock_guard lock(control_mutex_);
+        if (!stop_requested_)
+        {
+            stop_requested_ = true;
+            try
+            {
+                stop_reason_ = "start cancelled before controller ready";
+            }
+            catch (const std::exception&)
+            {
+            }
+        }
+    }
+    stop_cv_.notify_all();
+    notify_stop_observer();
+    if (!has_failed() && !failed_before_start_.load(std::memory_order_acquire)
+        && !is_terminal_or_stopping(lifecycle_->State()))
+    {
+        static_cast<void>(release_controller_hold());
+    }
+}
+
 void ParticipantRuntime::set_peer_status_observer(std::function<void(const std::string&, const PeerStatus&)> observer)
 {
     if (started())
@@ -448,6 +562,12 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
     // control_mutex_.
     start_probe(detail::StartProbePoint::AfterStartLifecycle);
     open_error_reporting();
+    if (options_.wait_for_controller_ready && !controller_hold_released())
+    {
+        // Catch a controller ReadyToRun/Running status missed during AddParticipantStatusHandler()
+        // registration (SIL Kit v5.0.8 race; see resync_peers()).
+        resync_peers();
+    }
 
     const auto deadline = timeout == kNoStartLimit ? std::chrono::steady_clock::time_point::max()
                                                    : std::chrono::steady_clock::now() + timeout;
@@ -528,6 +648,10 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
                 && !step_entered_.load(std::memory_order_acquire)
                 && !starting_entered_.load(std::memory_order_acquire))
             {
+                if (options_.wait_for_controller_ready)
+                {
+                    cancel_controller_hold();
+                }
                 throw std::runtime_error("SIL Kit lifecycle of '" + options_.participant_name +
                                          "': the start was given up, state: " + orch::to_string(current) + ": " + why);
             }
@@ -535,6 +659,10 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline)
         {
+            if (options_.wait_for_controller_ready)
+            {
+                cancel_controller_hold();
+            }
             throw StartTimeoutError("SIL Kit lifecycle of '" + options_.participant_name
                                      + "' did not reach Running within " + std::to_string(timeout.count())
                                      + " ms, state: " + orch::to_string(current));
@@ -543,13 +671,23 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         // periodic rechecks or while SIL Kit's starting handler is running in ReadyToRun. Otherwise
         // a coarse 1 s cap: kNoStartLimit makes `deadline` time_point::max(), which a libstdc++
         // without pthread_cond_clockwait (MinGW) converts to system_clock and could overflow.
+        const bool waiting_for_controller = options_.wait_for_controller_ready && !controller_hold_released();
         const auto waitUntil = (give_up || (startingEntered && current == orch::ParticipantState::ReadyToRun))
                                    ? std::min(deadline, now + std::chrono::milliseconds(5))
+                               : waiting_for_controller
+                                   ? std::min(deadline, now + std::chrono::milliseconds(200))
                                    : std::min(deadline, now + std::chrono::seconds(1));
-        std::unique_lock lock(peers_mutex_);
-        peers_cv_.wait_until(lock, waitUntil, [&] {
-            return peer_generation_ != peerGen || wake_generation_ != wakeGen;
-        });
+        bool woken = false;
+        {
+            std::unique_lock lock(peers_mutex_);
+            woken = peers_cv_.wait_until(lock, waitUntil, [&] {
+                return peer_generation_ != peerGen || wake_generation_ != wakeGen;
+            });
+        }
+        if (!woken && waiting_for_controller && !controller_hold_released())
+        {
+            resync_peers();
+        }
     }
 }
 
@@ -629,7 +767,18 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
         return !stop_delivered_.load(std::memory_order_acquire) && !has_failed()
                && !failed_before_start_.load(std::memory_order_acquire);
     };
-    if (pre_running_without_stop() && !communication_ready_)
+    bool controller_hold_completing = false;
+    if (options_.wait_for_controller_ready && pre_running_without_stop())
+    {
+        pre_start_aborted_.store(true, std::memory_order_release);
+        if (!is_terminal_or_stopping(lifecycle_->State()))
+        {
+            static_cast<void>(release_controller_hold());
+        }
+        const std::lock_guard lock(communication_ready_mutex_);
+        controller_hold_completing = communication_ready_state_ == CommunicationReady::Completed;
+    }
+    if (pre_running_without_stop() && !communication_ready_ && !controller_hold_completing)
     {
         return;
     }
@@ -1336,6 +1485,11 @@ void ParticipantRuntime::on_status(const orch::ParticipantStatus& status, bool r
             }
         }
     }
+    if (options_.wait_for_controller_ready && status.participantName == *options_.wait_for_controller_ready
+        && is_controller_ready(PeerStatus{status.state}))
+    {
+        static_cast<void>(release_controller_hold());
+    }
     // This participant's own status comes here too: a stop requested after a step failure
     // waited for the Error (deliver_stop()), and one requested before Running waits for Running.
     // start() passes that one on while it waits, and the first step does with virtual time; when
@@ -1365,7 +1519,7 @@ void ParticipantRuntime::on_status(const orch::ParticipantStatus& status, bool r
         }
         if (status.state == orch::ParticipantState::Error || status.state == orch::ParticipantState::Running)
         {
-            deliver_stop(false);
+            deliver_stop(pre_start_aborted_.load(std::memory_order_acquire));
         }
     }
 }

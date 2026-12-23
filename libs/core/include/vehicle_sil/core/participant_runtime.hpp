@@ -122,6 +122,11 @@ struct ParticipantRuntimeOptions
     LifecycleMode lifecycle_mode = LifecycleMode::Autonomous;
     /// Empty: no time synchronisation; the participant runs in wall-clock time.
     std::optional<VirtualTimeOptions> virtual_time{};
+    /// Opt-in initial-batch preparation hold for Autonomous virtual-time participants: holds
+    /// SIL Kit's asynchronous CommunicationReady until the named controller participant reaches
+    /// ReadyToRun or Running, then completes once. Empty (default): disabled.
+    /// Only valid with LifecycleMode::Autonomous and virtual_time set (std::invalid_argument otherwise).
+    std::optional<std::string> wait_for_controller_ready{};
 };
 
 /// Called once per simulation step with the step's start time and size. It runs on a SIL Kit
@@ -456,6 +461,15 @@ private:
     StepHold step_hold_;
     /// Runs added_communication_ready_ (the SIL Kit thread).
     void run_added_communication_ready();
+    /// Completes an open initial-batch CommunicationReady hold once (or marks it released so it
+    /// completes immediately when CommunicationReady opens). Returns true if an Open hold was
+    /// completed by this call.
+    bool release_controller_hold() noexcept;
+    /// Disables steps, requests immediate stop upon Running, and releases any pending initial-batch
+    /// CommunicationReady hold after a pre-start cancellation or timeout.
+    void cancel_controller_hold() noexcept;
+    /// True once the initial-batch hold has been released.
+    [[nodiscard]] bool controller_hold_released() const;
     /// From here on report_failure() gives a failure to SIL Kit at once; one kept until now is
     /// reported. Called by start() after StartLifecycle(), and at the head of SIL Kit's
     /// CommunicationReady handler: SIL Kit calls that only after StartLifecycle(), possibly before
@@ -464,13 +478,15 @@ private:
     void open_error_reporting() noexcept;
     std::vector<std::function<void()>> added_communication_ready_; ///< add_communication_ready_handler()
     std::function<void()> communication_ready_; ///< set_communication_ready_handler_async()
-    std::mutex communication_ready_mutex_;      ///< guards communication_ready_state_
+    mutable std::mutex communication_ready_mutex_; ///< guards communication_ready_state_ and controller_hold_released_
     enum class CommunicationReady
     {
         NotCalled, ///< the asynchronous handler has not been called
         Open,      ///< it was called and is not completed
         Completed,
     } communication_ready_state_ = CommunicationReady::NotCalled;
+    bool controller_hold_released_ = false;
+    std::atomic<bool> pre_start_aborted_{false};
     std::mutex peer_observer_mutex_; ///< guards peer_observer_; held while it is called
     std::function<void(const std::string&, const PeerStatus&)> peer_observer_;
     std::mutex stop_observer_mutex_; ///< guards stop_observer_; held while it is called

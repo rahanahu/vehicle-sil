@@ -422,6 +422,11 @@ Simulation::Simulation(std::optional<SilKitOptions> silkit)
     {
         throw std::invalid_argument(std::string(kWho) + "other_participants need a controller of this process");
     }
+    if (options.autonomous_batch_start && options.controller)
+    {
+        throw std::invalid_argument(std::string(kWho) +
+                                    "autonomous_batch_start requires controller = false (an external controller)");
+    }
     for (std::size_t i = 0; i < options.other_participants.size(); ++i)
     {
         const auto& name = options.other_participants[i];
@@ -521,7 +526,15 @@ Ecu& Simulation::add_ecu(std::string name, SimDuration step)
     {
         o.j1939_nodes = nodes->second; // this ECU's only: see SilKitOptions::j1939_nodes
     }
-    o.lifecycle = LifecycleMode::Coordinated;
+    if (s.options.autonomous_batch_start)
+    {
+        o.lifecycle = LifecycleMode::Autonomous;
+        o.wait_for_controller_ready = kControllerName;
+    }
+    else
+    {
+        o.lifecycle = LifecycleMode::Coordinated;
+    }
     o.virtual_time = VirtualTimeOptions{step, std::nullopt, std::nullopt};
     // Within the start timeout: a name still held by an earlier process is waited for no longer.
     o.name_in_use_wait = std::min(o.name_in_use_wait, s.options.start_timeout);
