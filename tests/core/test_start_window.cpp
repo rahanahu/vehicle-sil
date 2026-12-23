@@ -463,6 +463,7 @@ TEST_CASE(autonomous_batch_start_validates_options_and_handler_exclusivity)
 
             tr.join();
             CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+            CHECK(eventually([&] { return steps.load() >= 1; }, 30s));
             CHECK_EQ(steps.load(), 1);
             r.stop("done");
             controller.stop("done");
@@ -491,6 +492,7 @@ TEST_CASE(autonomous_batch_start_validates_options_and_handler_exclusivity)
         controller.start(scaled_timeout(60s));
         tr.join();
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(eventually([&] { return steps.load() >= 1; }, 30s));
         CHECK_EQ(steps.load(), 1);
         r.stop("done");
         controller.stop("done");
@@ -700,6 +702,7 @@ TEST_CASE(autonomous_batch_start_releases_cleanly_on_timeout_and_give_up_and_all
         controller.start(scaled_timeout(60s));
         ta.join();
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(eventually([&] { return first_ms.load() != -1; }, 30s));
         CHECK_EQ(first_ms.load(), 0);
         a.stop("done");
         controller.stop("done");

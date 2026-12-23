@@ -446,6 +446,7 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                     static_cast<void>(peerRt.wait_until_finished(kEndWait, [this, &peerRt, &any_peer_stop_requested] {
                         return peerRt.steps_completed() > 0 || any_peer_failed() || any_peer_stop_requested()
                                || peerRt.was_aborted()
+                               || peerRt.state() == orch::ParticipantState::Aborting
                                || peerRt.peer_status(kControllerName).state == orch::ParticipantState::Error;
                     }));
                 }
@@ -456,14 +457,21 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 }
                 if (!peerRt.try_claim_owner_stop("SimulationController ended"))
                 {
-                    if (peerRt.was_aborted() && !peerRt.stop_requested() && !peers[j]->failed())
+                    if (!peerRt.stop_requested() && !peers[j]->failed())
                     {
+                        // Wait for StartLifecycle()'s future before reading was_aborted(): SIL Kit
+                        // transitions lifecycle_->State() to Aborting before invoking SetAbortHandler,
+                        // and guarantees SetAbortHandler completes before fulfilling the future.
                         states[j] = peers[j]->wait(kEndWait);
-                        ended[j] = true;
-                        continue;
+                        if (peerRt.was_aborted() && !peerRt.stop_requested() && !peers[j]->failed()
+                            && states[j] != orch::ParticipantState::Error)
+                        {
+                            ended[j] = true;
+                            continue;
+                        }
                     }
                     failure = true;
-                    if (!peers[j]->failed())
+                    if (!peers[j]->failed() && states[j] != orch::ParticipantState::Error)
                     {
                         others.push_back(names[j] + ": stopped itself before the simulation ended");
                     }
