@@ -8,7 +8,10 @@
 #include "vehicle_sil/simulation/ecu_main.hpp"
 
 #include <chrono>
+#include <cstddef>
+#include <filesystem>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,6 +36,7 @@ struct CommandLine
     std::optional<std::string> registry_uri;
     std::optional<std::string> name;
     std::optional<std::string> silkit_config;
+    std::optional<std::string> initial_inputs; ///< --initial-inputs
     std::optional<std::chrono::milliseconds> run_for;
     std::optional<std::chrono::milliseconds> start_timeout;
     /// --map-network, in the order given: the simulation's name and the executable's.
@@ -56,6 +60,21 @@ bool asks_for_help(const std::vector<std::string_view>& args);
 
 /// The command line `args` (without argv[0]); UsageError if it is not one that ecu_main() takes.
 CommandLine parse(const std::vector<std::string_view>& args);
+
+/// Matches `narrow_args` (argv[1..argc-1]) as an ordered subsequence of `wide_args`
+/// (CommandLineToArgvW[1..count-1]) and returns the wide value paired with `--initial-inputs`.
+/// Returns std::nullopt when `narrow_args` does not match `wide_args` (e.g. synthetic in-process
+/// argv) or when multiple distinct wide values match ambiguously.
+std::optional<std::wstring_view> resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
+                                                                 std::span<const std::wstring_view> wide_args);
+
+/// Resolves the --initial-inputs path as std::filesystem::path. On Windows, uses the process's
+/// original wide command line when `argv` matches it (including when main() strips ECU-specific
+/// arguments), falling back to `*command_line.initial_inputs` only for synthetic in-process argv.
+std::filesystem::path initial_inputs_path(int argc, const char* const* argv, const CommandLine& command_line);
+
+/// Formats `path` as UTF-8 for diagnostics (without code-page conversion loss on Windows).
+std::string path_utf8(const std::filesystem::path& path);
 
 #ifdef _WIN32
 /// The value of the first `option` (--map-network, --j1939-node) of this process's command line

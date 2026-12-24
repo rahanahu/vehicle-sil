@@ -56,6 +56,7 @@ The last word that `last_word_wait` waits on tells the launcher about cancelled 
 | `--map-network <simulation name>=<executable name>` | Only with `--registry-uri`. Connects the network that the ECU's code created as `<executable name>` to the SIL Kit network `<simulation name>` (see [Renaming networks](#renaming-networks---map-network)). |
 | `--j1939-node <network>=<settings>` | Only with `--registry-uri`. Changes the address and NAME fields of a J1939 node of the ECU for this run (see [Changing J1939 node addresses and NAMEs](#changing-j1939-node-addresses-and-names---j1939-node)). |
 | `--sample-every-step` | Only with `--registry-uri`. Sends the values of the ECU's variables after every ECU step, whatever the code's `sample_period` is (see [Exposing variables](#exposing-variables---registry-uri)). |
+| `--initial-inputs <path>` | Only with `--registry-uri` (without `--no-control`). Applies startup input values from a binary `control::wire` command file once during setup, before the standard control transport starts and before the first step. |
 | `--local --run-for-ms <ms>` | Runs this ECU alone on in-process virtual buses for `<ms>` milliseconds of virtual time (an integer of 1 or more). |
 | `--name <name>` | Participant name used instead of `EcuMainOptions::name` (ASCII or UTF-8). |
 | `--help` (`-h`) | Writes the usage to stdout and exits with 0. |
@@ -76,6 +77,7 @@ Exactly one of `--describe`, `--registry-uri` and `--local` is required. Notes o
 | `--silkit-config` | Not allowed with `--local` (exit code 4). |
 | `--map-network` | Give it once for each network, as many times as needed. |
 | `--j1939-node` | Give it once for each node, as many times as needed. |
+| `--initial-inputs` | Not allowed with `--describe`, `--local`, or `--no-control`, nor given twice or with an empty path (exit code 4). Missing, unreadable, oversized (> 64 KiB), or malformed files, invalid/duplicate/failing writes, or an application-attached custom transport fail setup with exit code 3 before the standard control Hello or first step. |
 | `--local` | Use it to try the ECU on its own. |
 | `--name` | Also changes `name` in `--describe`. |
 | `--name` | Only the name changes. The J1939 NAME, the addresses and the variable names stay the same. |
@@ -90,7 +92,7 @@ The exit codes are the same as those of the other tools.
 |---|---|
 | 0 | Done (`--describe` wrote the JSON, the `--registry-uri` simulation ended, `--local` ran for the full time) |
 | 1 | The ECU failed while running (an exception in a step; `SimulationError`) |
-| 3 | Setup failed (an exception in the constructor of `App`, an error in `EcuMainOptions`, the registry cannot be reached, the simulation does not start, stdout cannot be written, the ECU has no network with the executable name of a `--map-network`, a `--j1939-node` that no node takes) |
+| 3 | Setup failed (an exception in the constructor of `App`, an error in `EcuMainOptions`, the registry cannot be reached, the simulation does not start, stdout cannot be written, the ECU has no network with the executable name of a `--map-network`, a `--j1939-node` that no node takes, or `--initial-inputs` fails to read, validate, or apply) |
 | 4 | Usage error |
 | 130 | Under `--registry-uri`, the ECU was asked to stop (see [When asked to stop](#when-asked-to-stop---registry-uri)) |
 
@@ -101,13 +103,13 @@ The following give exit code 4. The ECU starts nothing and writes the usage to s
 | None of `--describe`, `--registry-uri` and `--local` | Also with no arguments at all. |
 | 2 or more of the 3 | |
 | An unknown argument | The form `--name=X` is an unknown argument too (separate the value with a space). |
-| `--name`, `--registry-uri`, `--run-for-ms` or `--start-timeout-ms` without a value | The value also counts as missing when the next argument starts with `--`. |
+| `--name`, `--registry-uri`, `--run-for-ms`, `--start-timeout-ms` or `--initial-inputs` without a value | The value also counts as missing when the next argument starts with `--`. |
 | An empty value | |
 | A `--name` that is neither ASCII nor UTF-8 | For example, a name in a Windows code page. The message shows the bytes in hexadecimal. |
 | An argument given twice | `--map-network` and `--j1939-node` are exceptions (see [Renaming networks](#renaming-networks---map-network) and [Changing J1939 node addresses and NAMEs](#changing-j1939-node-addresses-and-names---j1939-node)). |
 | An error in the value of `--map-network` | See [Renaming networks](#renaming-networks---map-network). |
 | An error in the value of `--j1939-node`, or 2 of them that clash | See [Changing J1939 node addresses and NAMEs](#changing-j1939-node-addresses-and-names---j1939-node). |
-| `--map-network`, `--j1939-node` or `--sample-every-step` without `--registry-uri` | |
+| `--map-network`, `--j1939-node`, `--sample-every-step` or `--initial-inputs` without `--registry-uri` | `--initial-inputs` is also rejected with `--no-control`. |
 | `--local` without `--run-for-ms`, or `--run-for-ms` without `--local` | |
 | `--start-timeout-ms` without `--registry-uri` | |
 | A `--run-for-ms` or `--start-timeout-ms` that is not an integer, is 0 or exceeds 10^12 | |
@@ -525,7 +527,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `control.wire_version` | The message format version (an integer) |
 | `control.wire_revision` | The revision of that format the executable writes (an integer). A launcher of another revision of the same version reads and writes the variables as usual; the check notes an older executable (`control-link-revision`), because what later revisions added does not arrive from it (revision 1: the availability of the variables) |
 | `control.sample_period_ns` | How often the control agent samples its variables, in integer nanoseconds (`AgentOptions::sample_period`; `0`: every step; `null` if not reported). The check notes an ECU whose step is shorter than this positive period (`coarse-sample-period`) |
-| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. An `ecu_main` executable writes the same list whatever its arguments |
+| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. `"initial-inputs"`: it accepts `--initial-inputs` (included only when `control` is non-null; omitted with `--no-control` or an application-attached transport) |
 
 How to read JSON in which a key is missing:
 
@@ -657,7 +659,8 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
     "j1939-node",
     "sample-every-step",
     "describe-availability",
-    "autonomous-batch-start"
+    "autonomous-batch-start",
+    "initial-inputs"
   ]
 }
 ```

@@ -16,12 +16,16 @@
 #include "ecu_main_stop_on_signal.hpp"
 #include "ecu_main_text.hpp"
 
+#include <cstddef>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace vehicle_sil {
@@ -41,9 +45,11 @@ using ecu_main_detail::CommandLine;
 using ecu_main_detail::DescribeStdout;
 using ecu_main_detail::hex_bytes;
 using ecu_main_detail::in_quotes;
+using ecu_main_detail::initial_inputs_path;
 using ecu_main_detail::kDefaultStartTimeout;
 using ecu_main_detail::one_line;
 using ecu_main_detail::parse;
+using ecu_main_detail::path_utf8;
 using ecu_main_detail::program_name;
 using ecu_main_detail::StopOnSignal;
 using ecu_main_detail::usage;
@@ -98,6 +104,86 @@ std::string silkit_configuration(const std::string& file, const std::string& nam
     {
         throw std::invalid_argument(where + e.what());
     }
+}
+
+/// Reads and validates a binary control::wire CommandMessage file for --initial-inputs.
+control::wire::CommandMessage read_initial_inputs(const std::filesystem::path& path)
+{
+    const std::string where =
+        std::string(ecu_executable::kInitialInputsArgument) + " " + in_quotes(path_utf8(path)) + ": ";
+    std::error_code status_error;
+    const std::filesystem::file_status st = std::filesystem::status(path, status_error);
+    if (status_error)
+    {
+        throw std::runtime_error(where + "cannot open file: " + status_error.message());
+    }
+    if (std::filesystem::is_directory(st))
+    {
+        throw std::runtime_error(where + "path is a directory, not a file");
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+    {
+        throw std::runtime_error(where + "cannot open file");
+    }
+    constexpr std::size_t kReadLimit = control::wire::kMaxMessageBytes + 1;
+    control::wire::Bytes bytes(kReadLimit);
+    std::size_t total = 0;
+    while (total < kReadLimit)
+    {
+        in.read(reinterpret_cast<char*>(bytes.data() + total), static_cast<std::streamsize>(kReadLimit - total));
+        const std::streamsize got = in.gcount();
+        if (got > 0)
+        {
+            total += static_cast<std::size_t>(got);
+        }
+        if (in.bad() || (in.fail() && !in.eof()))
+        {
+            throw std::runtime_error(where + "could not read file (I/O error)");
+        }
+        if (in.eof())
+        {
+            break;
+        }
+        if (got == 0)
+        {
+            throw std::runtime_error(where + "could not read file");
+        }
+    }
+    bytes.resize(total);
+    if (bytes.size() > control::wire::kMaxMessageBytes)
+    {
+        throw std::invalid_argument(where + "file exceeds the " + std::to_string(control::wire::kMaxMessageBytes) +
+                                    "-byte limit");
+    }
+    control::wire::CommandMessage message;
+    if (const control::wire::Error err = control::wire::decode_command(bytes, message); err)
+    {
+        throw std::invalid_argument(where + "invalid initial-inputs message: " + err.text);
+    }
+    if (message.session != 0)
+    {
+        throw std::invalid_argument(where + "initial-inputs command must have session 0, not " +
+                                    std::to_string(message.session));
+    }
+    if (message.command.seq != 0)
+    {
+        throw std::invalid_argument(where + "initial-inputs command must have seq 0, not " +
+                                    std::to_string(message.command.seq));
+    }
+    if (message.command.at.has_value())
+    {
+        throw std::invalid_argument(where + "initial-inputs command must not set a target time (at)");
+    }
+    if (message.command.late != control::LatePolicy::Reject)
+    {
+        throw std::invalid_argument(where + "initial-inputs command must use LatePolicy::Reject");
+    }
+    if (message.command.writes.empty())
+    {
+        throw std::invalid_argument(where + "initial-inputs command must contain at least one write");
+    }
+    return message;
 }
 
 /// `what` of a SimulationError of the ECU `name` without the "<name>: " it starts with.
@@ -374,6 +460,16 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
                 throw std::invalid_argument(unused_j1939_node_text(unused.front()));
             }
         }
+        if (c.initial_inputs)
+        {
+            if (ecu->agent().transports() > 0)
+            {
+                throw std::invalid_argument(
+                    "--initial-inputs cannot be used when the application attaches its own control transport");
+            }
+            const control::wire::CommandMessage initial = read_initial_inputs(initial_inputs_path(argc, argv, c));
+            control::detail::apply_initial_inputs(ecu->agent(), initial.command.writes);
+        }
     }
     catch (const std::exception& e)
     {
@@ -418,12 +514,17 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
                                                static_cast<int>(control::wire::kRevision),
                                                ecu->agent().options().sample_period};
         }
-        // What this executable takes from whoever starts it (the same for every way to call it).
+        // What this executable takes from whoever starts it ("initial-inputs" only when standard
+        // control is offered).
         description.features = {std::string(ecu_executable::kFeatureMapNetwork),
                                  std::string(ecu_executable::kFeatureJ1939Node),
                                  std::string(ecu_executable::kFeatureSampleEveryStep),
                                  std::string(ecu_executable::kFeatureDescribeAvailability),
                                  std::string(ecu_executable::kFeatureAutonomousBatchStart)};
+        if (description.control.has_value())
+        {
+            description.features.emplace_back(ecu_executable::kFeatureInitialInputs);
+        }
         if (!describe_out->write(to_json(description)))
         {
             return fail(name, kExitSetupFailed, "could not write the description to stdout (is it closed?)");

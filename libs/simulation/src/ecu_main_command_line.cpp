@@ -7,18 +7,21 @@
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/ecu/j1939_node_argument.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
-#include <algorithm>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -38,7 +41,8 @@ constexpr auto kMaxMillis = static_cast<std::uint64_t>(ecu_executable::kMaxMilli
 /// The options that take a value.
 constexpr std::string_view kValueOptions[] = {"--registry-uri", "--name", "--run-for-ms", "--start-timeout-ms",
                                               "--silkit-config", ecu_executable::kMapNetworkArgument,
-                                              ecu_executable::kJ1939NodeArgument};
+                                              ecu_executable::kJ1939NodeArgument,
+                                              ecu_executable::kInitialInputsArgument};
 
 /// An example of --map-network with what it means, for the messages.
 constexpr const char* kMapNetworkExample =
@@ -115,6 +119,7 @@ std::string usage(const std::string& program, const EcuMainOptions& options)
            "       " + pad + "                      [--j1939-node <network>=<setting>:<value>[,...]]...\n"
            "       " + pad + "                      [--sample-every-step]\n"
            "       " + pad + "                      [--autonomous-batch-start]\n"
+           "       " + pad + "                      [--initial-inputs <path>]\n"
            "       " + pad + " --local --run-for-ms <ms> [--name <name>]\n"
            "       " + pad + " --help\n"
            "the ECU " + in_quotes(options.name) + ", step " + duration_text(options.step) + "\n"
@@ -141,6 +146,8 @@ std::string usage(const std::string& program, const EcuMainOptions& options)
            "                          gives it to the ECUs whose values a scenario reads\n"
            "  --autonomous-batch-start  with --registry-uri: join as an autonomous virtual-time participant\n"
            "                          and hold initial CommunicationReady until SimulationController is ready\n"
+           "  --initial-inputs <path> with --registry-uri (without --no-control): apply startup input values\n"
+           "                          from a binary control command file before the first step\n"
            "  --local                 run this ECU alone on local virtual buses, for --run-for-ms\n"
            "  --run-for-ms <ms>       how long --local runs (virtual time, > 0)\n"
            "  --name <name>           the participant name instead of " + in_quotes(options.name) + "; only the name\n"
@@ -238,6 +245,14 @@ CommandLine parse(const std::vector<std::string_view>& args)
             if (c.silkit_config->empty())
             {
                 throw UsageError("--silkit-config needs a path that is not empty (e.g. --silkit-config engine.silkit.yaml)");
+            }
+        }
+        else if (arg == ecu_executable::kInitialInputsArgument)
+        {
+            c.initial_inputs = value("the path of an initial-inputs file", "initial.bin");
+            if (c.initial_inputs->empty())
+            {
+                throw UsageError("--initial-inputs needs a path that is not empty (e.g. --initial-inputs initial.bin)");
             }
         }
         else if (arg == ecu_executable::kMapNetworkArgument)
@@ -382,58 +397,302 @@ CommandLine parse(const std::vector<std::string_view>& args)
         throw UsageError("--silkit-config is for --registry-uri: --local runs the ECU on local virtual buses, without "
                          "SIL Kit; leave --silkit-config out");
     }
+    if (c.initial_inputs && !c.registry_uri)
+    {
+        throw UsageError(c.describe
+                             ? "--initial-inputs is for --registry-uri: --describe runs nothing; leave "
+                               "--initial-inputs out"
+                             : "--initial-inputs is for --registry-uri: --local runs the ECU alone on local virtual "
+                               "buses, without SIL Kit; leave --initial-inputs out");
+    }
+    if (c.initial_inputs && c.no_control)
+    {
+        throw UsageError("--initial-inputs cannot be used with --no-control: standard control must be enabled; "
+                         "leave one of them out");
+    }
     return c;
+}
+
+namespace {
+
+bool is_ascii_wide(std::wstring_view text)
+{
+    using UnsignedWchar = std::make_unsigned_t<wchar_t>;
+    return std::all_of(text.begin(), text.end(),
+                       [](wchar_t c) { return static_cast<UnsignedWchar>(c) < 0x80u; });
+}
+
+bool equals_ascii(std::string_view narrow, std::wstring_view wide)
+{
+    using UnsignedWchar = std::make_unsigned_t<wchar_t>;
+    return narrow.size() == wide.size() &&
+           std::equal(narrow.begin(), narrow.end(), wide.begin(), [](char a, wchar_t w) {
+               const auto ua = static_cast<UnsignedWchar>(static_cast<unsigned char>(a));
+               const auto uw = static_cast<UnsignedWchar>(w);
+               return ua < 0x80u && ua == uw;
+           });
+}
+
+bool narrow_value_matches_wide(std::string_view narrow, std::wstring_view wide)
+{
+    if (is_ascii_wide(wide))
+    {
+        return equals_ascii(narrow, wide);
+    }
+    if (narrow.empty())
+    {
+        return false;
+    }
+    using UnsignedWchar = std::make_unsigned_t<wchar_t>;
+    std::size_t pos = 0;
+    for (const wchar_t wc : wide)
+    {
+        const auto uw = static_cast<UnsignedWchar>(wc);
+        if (uw < 0x80u)
+        {
+            const std::size_t found = narrow.find(static_cast<char>(uw), pos);
+            if (found == std::string_view::npos)
+            {
+                return false;
+            }
+            pos = found + 1;
+        }
+    }
+    return true;
+}
+
+struct NarrowUnit
+{
+    std::string_view first;
+    std::optional<std::string_view> second;
+};
+
+bool matches_subsequence(std::span<const NarrowUnit> units, std::span<const std::wstring_view> wide)
+{
+    std::size_t w = 0;
+    for (const NarrowUnit& unit : units)
+    {
+        bool matched = false;
+        if (!unit.second)
+        {
+            while (w < wide.size())
+            {
+                if (equals_ascii(unit.first, wide[w]))
+                {
+                    ++w;
+                    matched = true;
+                    break;
+                }
+                ++w;
+            }
+        }
+        else
+        {
+            while (w + 1 < wide.size())
+            {
+                if (equals_ascii(unit.first, wide[w]) && narrow_value_matches_wide(*unit.second, wide[w + 1]))
+                {
+                    w += 2;
+                    matched = true;
+                    break;
+                }
+                ++w;
+            }
+        }
+        if (!matched)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+#ifdef _WIN32
+struct LocalFreeDeleter
+{
+    void operator()(wchar_t** ptr) const noexcept
+    {
+        if (ptr != nullptr)
+        {
+            LocalFree(ptr);
+        }
+    }
+};
+
+using WideArgv = std::unique_ptr<wchar_t*[], LocalFreeDeleter>;
+
+bool matches_process_argv(int argc, const char* const* argv, const wchar_t* const* wide, int count)
+{
+    if (argv == nullptr || count != argc)
+    {
+        return false;
+    }
+    for (int i = 1; i < count; ++i)
+    {
+        if (argv[i] == nullptr)
+        {
+            return false;
+        }
+        const std::wstring_view w = wide[i];
+        if (is_ascii_wide(w) && !equals_ascii(argv[i], w))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string wide_to_utf8(std::wstring_view value)
+{
+    if (value.empty())
+    {
+        return {};
+    }
+    const int length = static_cast<int>(value.size());
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), length, nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+    {
+        return {};
+    }
+    std::string text(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), length, text.data(), size, nullptr, nullptr);
+    return text;
+}
+#endif
+
+} // namespace
+
+std::optional<std::wstring_view> resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
+                                                                 std::span<const std::wstring_view> wide_args)
+{
+    std::vector<NarrowUnit> units;
+    units.reserve(narrow_args.size());
+    std::optional<std::size_t> target_unit;
+    for (std::size_t i = 0; i < narrow_args.size(); ++i)
+    {
+        const std::string_view arg = narrow_args[i];
+        if (takes_value(arg))
+        {
+            if (i + 1 >= narrow_args.size() || narrow_args[i + 1].substr(0, 2) == "--")
+            {
+                return std::nullopt;
+            }
+            if (arg == ecu_executable::kInitialInputsArgument)
+            {
+                if (target_unit)
+                {
+                    return std::nullopt;
+                }
+                target_unit = units.size();
+            }
+            units.push_back(NarrowUnit{arg, narrow_args[++i]});
+        }
+        else
+        {
+            units.push_back(NarrowUnit{arg, std::nullopt});
+        }
+    }
+    if (!target_unit)
+    {
+        return std::nullopt;
+    }
+
+    const NarrowUnit& target = units[*target_unit];
+    const std::span<const NarrowUnit> prefix(units.data(), *target_unit);
+    const std::span<const NarrowUnit> suffix(units.data() + *target_unit + 1, units.size() - *target_unit - 1);
+
+    std::optional<std::wstring_view> resolved;
+    for (std::size_t j = 0; j + 1 < wide_args.size(); ++j)
+    {
+        if (!equals_ascii(target.first, wide_args[j]) || !narrow_value_matches_wide(*target.second, wide_args[j + 1]))
+        {
+            continue;
+        }
+        if (!matches_subsequence(prefix, wide_args.subspan(0, j)) ||
+            !matches_subsequence(suffix, wide_args.subspan(j + 2)))
+        {
+            continue;
+        }
+        if (resolved && *resolved != wide_args[j + 1])
+        {
+            return std::nullopt;
+        }
+        resolved = wide_args[j + 1];
+    }
+    return resolved;
 }
 
 #ifdef _WIN32
 std::optional<std::string> value_not_ascii(int argc, const char* const* argv, std::wstring_view option)
 {
     int count = 0;
-    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (wide == nullptr)
+    const WideArgv wide(CommandLineToArgvW(GetCommandLineW(), &count));
+    if (!wide)
     {
         return std::nullopt;
     }
-    const auto is_ascii = [](std::wstring_view text) {
-        return std::all_of(text.begin(), text.end(), [](wchar_t c) { return c < 0x80; });
-    };
-    bool same = argv != nullptr && count == argc;
-    for (int i = 1; same && i < count; ++i)
-    {
-        const std::wstring_view w = wide[i];
-        if (argv[i] == nullptr)
-        {
-            same = false;
-        }
-        else if (is_ascii(w))
-        {
-            const std::string_view a = argv[i];
-            same = a.size() == w.size() &&
-                   std::equal(a.begin(), a.end(), w.begin(), [](char x, wchar_t y) { return static_cast<wchar_t>(static_cast<unsigned char>(x)) == y; });
-        }
-    }
+    const bool same = matches_process_argv(argc, argv, wide.get(), count);
     std::optional<std::string> found;
     for (int i = 1; same && !found && i + 1 < count; ++i)
     {
         if (std::wstring_view(wide[i]) == option)
         {
             const std::wstring_view value = wide[++i];
-            if (!is_ascii(value))
+            if (!is_ascii_wide(value))
             {
-                const int length = static_cast<int>(value.size());
-                const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), length, nullptr, 0, nullptr, nullptr);
-                std::string text(static_cast<std::size_t>(size > 0 ? size : 0), '\0');
-                if (size > 0)
-                {
-                    WideCharToMultiByte(CP_UTF8, 0, value.data(), length, text.data(), size, nullptr, nullptr);
-                }
-                found = std::move(text);
+                found = wide_to_utf8(value);
             }
         }
     }
-    LocalFree(wide);
     return found;
 }
+
+std::filesystem::path initial_inputs_path(int argc, const char* const* argv, const CommandLine& command_line)
+{
+    if (argc > 1 && argv != nullptr)
+    {
+        std::vector<std::string_view> narrow_args;
+        narrow_args.reserve(static_cast<std::size_t>(argc - 1));
+        bool valid_argv = true;
+        for (int i = 1; i < argc; ++i)
+        {
+            if (argv[i] == nullptr)
+            {
+                valid_argv = false;
+                break;
+            }
+            narrow_args.emplace_back(argv[i]);
+        }
+        if (valid_argv)
+        {
+            int count = 0;
+            const WideArgv wide(CommandLineToArgvW(GetCommandLineW(), &count));
+            if (wide && count > 1)
+            {
+                std::vector<std::wstring_view> wide_args;
+                wide_args.reserve(static_cast<std::size_t>(count - 1));
+                for (int i = 1; i < count; ++i)
+                {
+                    wide_args.emplace_back(wide[i]);
+                }
+                if (const auto resolved = resolve_initial_inputs_wide_arg(narrow_args, wide_args))
+                {
+                    return std::filesystem::path(*resolved);
+                }
+            }
+        }
+    }
+    return std::filesystem::path(command_line.initial_inputs.value_or(std::string{}));
+}
+
+std::string path_utf8(const std::filesystem::path& path) { return wide_to_utf8(path.native()); }
+#else
+std::filesystem::path initial_inputs_path(int, const char* const*, const CommandLine& command_line)
+{
+    return std::filesystem::path(command_line.initial_inputs.value_or(std::string{}));
+}
+
+std::string path_utf8(const std::filesystem::path& path) { return path.string(); }
 #endif
 
 } // namespace vehicle_sil::ecu_main_detail
