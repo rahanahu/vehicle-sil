@@ -3,9 +3,38 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string_view>
 
 /// Internal to the library and its tests; not installed, not part of the API.
 namespace vehicle_sil::detail {
+
+/// Environment variable set by RunParticipants ("1" iff it provisioned a dedicated cooperative-stop
+/// stdin pipe for this managed autonomous standard ECU; "0" otherwise). Read exclusively by
+/// ecu_main(), never by direct public Simulation(SilKitOptions) callers.
+inline constexpr std::string_view kCooperativeStopStdinVariable = "VEHICLE_SIL_COOPERATIVE_STOP_STDIN";
+
+/// True iff kCooperativeStopStdinVariable is explicitly set to "1" in the process environment.
+[[nodiscard]] bool cooperative_stop_stdin_from_environment() noexcept;
+
+/// Consumes kCooperativeStopStdinVariable while single-threaded at ecu_main() startup: if the
+/// variable is present in the environment, clears it immediately (POSIX unsetenv / Win32
+/// _putenv_s("")) so child processes spawned by a managed ECU never inherit it, and returns true
+/// iff its value was "1". Leaves the environment untouched when the variable is unset.
+[[nodiscard]] bool consume_cooperative_stop_stdin_from_environment() noexcept;
+
+/// Scoped opt-in for the next Simulation(SilKitOptions) constructed on the current thread. Used
+/// exclusively by ecu_main() when launched by RunParticipants with a dedicated stdin stop pipe.
+class ScopedCooperativeStopStdin
+{
+public:
+    explicit ScopedCooperativeStopStdin(bool enabled) noexcept;
+    ~ScopedCooperativeStopStdin();
+    ScopedCooperativeStopStdin(const ScopedCooperativeStopStdin&) = delete;
+    ScopedCooperativeStopStdin& operator=(const ScopedCooperativeStopStdin&) = delete;
+
+private:
+    bool previous_ = false;
+};
 
 /// For tests: how long a Simulation without a controller of its own waits, after a failure, for
 /// the controller elsewhere to abort (5 s unless set). Applies to the runs of this process that

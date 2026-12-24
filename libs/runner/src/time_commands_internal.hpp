@@ -74,6 +74,8 @@ struct TimeCommandsAccess
     static void end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result);
     /// Monotonic sequence incremented on every gate/pause WaitSignal notification (lock-free acquire).
     [[nodiscard]] static std::uint64_t gate_wake_seq(const TimeCommands& commands) noexcept;
+    /// True once an accepted "stop" command has been recorded on `commands` (lock-free acquire).
+    [[nodiscard]] static bool stop_requested(const TimeCommands& commands) noexcept;
     /// Registers or clears a leaf-lock wake callback invoked on every WaitSignal notification.
     /// Never acquires TimeCommands::State::mutex; clearing waits for any in-flight callback.
     static void set_gate_wake(TimeCommands& commands, std::function<void()> wake);
@@ -93,6 +95,11 @@ struct RunControlsAccess
     static std::optional<PeerStopRequest> take_pending_peer_stop(RunControls& controls);
     static void finish_peer_stop(RunControls& controls);
 };
+
+/// Invokes a rejected PeerStopRequest's `on_decision` and `on_complete` callbacks outside any
+/// lock, each at most once. If `on_decision` throws, `on_complete` is still attempted once before
+/// rethrowing the first exception so neither callback nor cleanup is lost.
+void notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection code, std::string detail);
 
 inline void attach_controller(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
                               std::optional<double> speed)

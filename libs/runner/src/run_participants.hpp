@@ -247,12 +247,16 @@ public:
     /// `run.exit` / `Ending::Exited` and emits participant_ended once.
     [[nodiscard]] std::optional<process::ExitStatus> poll_child_exit_now(std::size_t i);
 
-    /// Whether a single individual peer operation is currently in flight.
-    [[nodiscard]] bool has_active_peer_stop() const noexcept { return active_op_.has_value(); }
+    /// Whether a single individual peer operation is currently in flight (not yet handed over).
+    [[nodiscard]] bool has_active_peer_stop() const noexcept
+    {
+        return active_op_.has_value() && !active_op_->handed_over;
+    }
     /// Whether the active individual peer stop is already draining exit/reap/disconnect confirmation.
     [[nodiscard]] bool active_peer_stop_confirming() const noexcept
     {
-        return active_op_.has_value() && (active_op_->forced_requested || active_op_->observed_exit.has_value());
+        return active_op_.has_value() && !active_op_->handed_over &&
+               (active_op_->forced_requested || active_op_->observed_exit.has_value());
     }
     /// Current deadline of the in-flight individual peer operation, if any.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> active_peer_stop_deadline() const noexcept;
@@ -274,7 +278,8 @@ public:
     };
     /// Advances the in-flight individual stop non-blockingly on one RunWatch tick.
     [[nodiscard]] ActiveStopStep step_active_peer_stop(SimulationController& controller, control::Hub& hub,
-                                                       std::chrono::steady_clock::time_point now);
+                                                       std::chrono::steady_clock::time_point now,
+                                                       const std::function<bool()>& global_stop_pending = {});
 
     /// Hands over an in-flight individual stop once when global Stop/end arrives before completion.
     [[nodiscard]] std::optional<std::pair<PeerStopOutcome, std::function<void(const PeerStopOutcome&)>>>
@@ -339,6 +344,7 @@ private:
         std::chrono::steady_clock::time_point deadline{};
         std::chrono::steady_clock::time_point force_deadline{};
         bool forced_requested = false;
+        bool handed_over = false;
         std::optional<process::ExitStatus> observed_exit{};
         PeerStopDecision decision{};
         std::function<void(const PeerStopOutcome&)> on_complete{};

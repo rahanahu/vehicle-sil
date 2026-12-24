@@ -148,6 +148,9 @@ public:
     [[nodiscard]] int count() const noexcept { return count_.load(); }
     /// The source of the first request; 0 if nothing has asked.
     [[nodiscard]] int first() const noexcept { return first_.load(); }
+    /// True once any stop request has been claimed (including while request_first()'s `before`
+    /// callback runs with first() != 0 and count() == 0).
+    [[nodiscard]] bool requested() const noexcept { return first_.load() != 0 || count_.load() > 0; }
 
 private:
     static_assert(std::atomic<int>::is_always_lock_free, "a signal handler needs lock-free counters");

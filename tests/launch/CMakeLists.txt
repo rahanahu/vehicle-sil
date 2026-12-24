@@ -677,6 +677,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   # and runner internals for observing gate_wake_seq deterministically.
   target_include_directories(vehicle_sil_launch_control_test PRIVATE
                              ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/core/src
                              ${PROJECT_SOURCE_DIR}/libs/process/src
                              ${PROJECT_SOURCE_DIR}/libs/runner/src)
   vehicle_sil_target_defaults(vehicle_sil_launch_control_test)

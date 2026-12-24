@@ -416,6 +416,11 @@ public:
     [[nodiscard]] PeerStatus peer_status(const std::string& participant_name) const;
     /// Whether SIL Kit's system monitor currently reports `participant_name` as connected.
     [[nodiscard]] bool is_peer_connected(const std::string& participant_name) const noexcept;
+    /// Positive confirmation that `participant_name` is disconnected from SIL Kit: returns true
+    /// iff `monitor_` is valid, `IsParticipantConnected(participant_name)` succeeds without
+    /// throwing and returns false, AND the tracked `PeerStatus` is not Running. Any null monitor
+    /// or query exception returns false (unconfirmed).
+    [[nodiscard]] bool is_peer_disconnected_confirmed(const std::string& participant_name) const noexcept;
     /// The names of the participants peer_status() knows a state of (this one's too), in order.
     [[nodiscard]] std::vector<std::string> peer_names() const;
 
@@ -520,10 +525,19 @@ private:
     /// under a single `peers_mutex_` lock, checking `preferred_order` first.
     [[nodiscard]] std::optional<std::string> first_finished_required_peer(
         const std::vector<std::string>& preferred_order) const;
-    /// Controller-only: under `peers_mutex_`, verifies no monitored required peer finished and
-    /// `target` is Running, then clears `target`'s `must_stay_running` once.
+    /// Controller-only: under `(control_mutex_, peers_mutex_)` (fixed lock order, no nested
+    /// re-locking, no I/O or callbacks), verifies controller is Running without stop/failure, no
+    /// monitored required peer finished, `target` is Running, and finally `global_stop_pending`
+    /// (when set) is false, then clears `target`'s `must_stay_running` once without restore.
     [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
-        const std::string& target, const std::vector<std::string>& preferred_order);
+        const std::string& target, const std::vector<std::string>& preferred_order,
+        const std::function<bool()>& global_stop_pending = {});
+    /// Controller-only: under `(control_mutex_, peers_mutex_)`, orders individual stop completion
+    /// right before committing `Stopped`/`ForcedStop` against controller stop/failure, other
+    /// required peer departure, and finally `global_stop_pending` (when set).
+    [[nodiscard]] PeerStopAcceptResult check_individual_stop_commit(
+        const std::vector<std::string>& preferred_order,
+        const std::function<bool()>& global_stop_pending = {}) const;
 
     struct PeerRecord
     {

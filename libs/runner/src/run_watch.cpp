@@ -267,66 +267,34 @@ void RunWatch::note_timing(SimulationController& controller)
 
 RunWatch::Watched RunWatch::watch(SimulationController& controller)
 {
-    const auto reject_peer_stop = [](PeerStopRequest&& req, PeerStopRejection code, std::string detail) {
-        PeerStopDecision decision;
-        decision.accepted = false;
-        decision.rejection = code;
-        decision.participant = req.participant;
-        decision.connection_id = req.connection_id;
-        decision.incarnation = req.incarnation;
-        decision.detail = detail;
-        if (req.on_decision)
-        {
-            req.on_decision(decision);
-        }
-        if (req.on_complete)
-        {
-            PeerStopOutcome out;
-            out.completion = PeerStopCompletion::Rejected;
-            out.decision = std::move(decision);
-            out.detail = std::move(detail);
-            req.on_complete(out);
-        }
-    };
+    // RAII fallback for unexpected bypass only: strictly internal state cleanup, never invokes
+    // user callbacks from an implicitly-noexcept destructor. Normal and exception exits both run
+    // the explicit finalization block below.
     struct PeerStopIntakeGuard
     {
         RunControls& controls;
         RunParticipants& participants;
-        const std::function<void(PeerStopRequest&&, PeerStopRejection, std::string)>& reject;
         bool active = false;
-        PeerStopIntakeGuard(RunControls& c, RunParticipants& p,
-                            const std::function<void(PeerStopRequest&&, PeerStopRejection, std::string)>& r) :
-          controls(c), participants(p), reject(r)
-        {
-        }
+        PeerStopIntakeGuard(RunControls& c, RunParticipants& p) : controls(c), participants(p) {}
         ~PeerStopIntakeGuard()
         {
             if (!active)
             {
                 return;
             }
-            if (auto dropped = RunControlsAccess::close_peer_stop_intake(controls))
-            {
-                reject(std::move(*dropped), PeerStopRejection::NotRunning,
-                       "the simulation is stopping or has ended");
-            }
-            if (auto handed = participants.hand_over_active_peer_stop())
+            static_cast<void>(RunControlsAccess::close_peer_stop_intake(controls));
+            if (participants.hand_over_active_peer_stop())
             {
                 RunControlsAccess::finish_peer_stop(controls);
-                if (handed->second)
-                {
-                    handed->second(handed->first);
-                }
             }
         }
         PeerStopIntakeGuard(const PeerStopIntakeGuard&) = delete;
         PeerStopIntakeGuard& operator=(const PeerStopIntakeGuard&) = delete;
     };
-    const std::function<void(PeerStopRequest&&, PeerStopRejection, std::string)> reject_fn = reject_peer_stop;
-    PeerStopIntakeGuard peerStopGuard(ctx_.controls, participants_, reject_fn);
+    PeerStopIntakeGuard peerStopGuard(ctx_.controls, participants_);
     if (ctx_.plan.autonomous_batch_start && hub_ != nullptr)
     {
-        RunControlsAccess::open_peer_stop_intake(ctx_.controls);
+        // Intake is opened once in RunStart::wait_for_start() before Phase::Running.
         peerStopGuard.active = true;
     }
 
@@ -344,6 +312,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     // first: a write to an ECU that has just gone fails its step, and the cause is the ECU.
     bool forScenario = false;
     bool processFailed = false;
+    bool leftSimulationFailure = false;
     bool initialCheck = true;
     std::uint64_t seenGateWake = 0;
     // F can win before Shutdown is visible to wait_until_finished(). A later operator
@@ -377,7 +346,11 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         return !controller.runtime().stop_requested() &&
                controller.runtime().state() == orch::ParticipantState::Running;
     };
-    watch.failed = [this, &controller, &processFailed, &seenGateWake, controller_running, &reject_peer_stop] {
+    const auto global_stop_claimed = [this] {
+        return ctx_.controls.stops().requested() || TimeCommandsAccess::stop_requested(ctx_.commands);
+    };
+    watch.failed = [this, &controller, &processFailed, &leftSimulationFailure, &seenGateWake, controller_running,
+                    global_stop_claimed] {
         if (processFailed)
         {
             return true; // seen in this round already
@@ -496,22 +469,48 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (ctx_.plan.autonomous_batch_start && hub_ != nullptr)
         {
+            const auto left_failure_reason = [&](const std::string& name) {
+                const auto st = controller.runtime().peer_status(name).state;
+                const LeftParticipant lp{name, st ? orch::to_string(*st) : std::string("unknown"),
+                                         st == orch::ParticipantState::Error};
+                FailureCheck immediate(std::chrono::milliseconds(0));
+                if (auto f = immediate.check(lp, now))
+                {
+                    return f->reason;
+                }
+                return std::string("left the simulation");
+            };
+            const auto record_left_failure = [&](const std::string& name) {
+                if (outcome_.end.failed_participant.empty())
+                {
+                    outcome_.end.failed_participant = name;
+                    outcome_.end.failure_reason = left_failure_reason(name);
+                    leftSimulationFailure = true;
+                }
+                processFailed = true;
+            };
             // Preceding required SIL Kit departure wins over any pending individual stop.
+            // Record the known required fault immediately rather than deferring to the next
+            // FailureCheck scan where stop_at could intervene.
             if (const auto left = FailureCheck::left_participant(controller))
             {
+                if (controller_running())
+                {
+                    record_left_failure(left->name);
+                }
                 if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
                 {
                     RunControlsAccess::finish_peer_stop(ctx_.controls);
-                    reject_peer_stop(std::move(*req), PeerStopRejection::PrecedingFault,
-                                     "required participant '" + left->name + "' already left the simulation");
+                    notify_peer_stop_rejected(std::move(*req), PeerStopRejection::PrecedingFault,
+                                              "required participant '" + left->name + "' already left the simulation");
                 }
-                return false;
+                return processFailed;
             }
             if (participants_.has_active_peer_stop())
             {
-                if (ctx_.interrupts() == 0 && controller_running())
+                if (!global_stop_claimed() && controller_running())
                 {
-                    auto step = participants_.step_active_peer_stop(controller, *hub_, now);
+                    auto step = participants_.step_active_peer_stop(controller, *hub_, now, global_stop_claimed);
                     if (step.finished)
                     {
                         RunControlsAccess::finish_peer_stop(ctx_.controls);
@@ -520,17 +519,30 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                         {
                             notes_.publish_findings(outcome_, false);
                         }
+                        if (step.run_failed)
+                        {
+                            if (outcome_.end.failed_participant.empty())
+                            {
+                                outcome_.end.failed_participant = std::move(step.failure_participant);
+                                outcome_.end.failure_reason = std::move(step.failure_reason);
+                            }
+                            processFailed = true;
+                        }
                         if (step.on_complete && step.completed_outcome)
                         {
                             step.on_complete(*step.completed_outcome);
                         }
                         if (step.run_failed)
                         {
-                            outcome_.end.failed_participant = std::move(step.failure_participant);
-                            outcome_.end.failure_reason = std::move(step.failure_reason);
-                            processFailed = true;
                             return true;
                         }
+                    }
+                    else if (step.run_failed)
+                    {
+                        // Another required peer failed right before individual completion commit:
+                        // record that known fault immediately and leave active_op_ for HandedOver.
+                        record_left_failure(step.failure_participant);
+                        return true;
                     }
                 }
             }
@@ -540,9 +552,9 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                 {
                     const auto reject_and_release = [&](PeerStopRejection code, std::string detail) {
                         RunControlsAccess::finish_peer_stop(ctx_.controls);
-                        reject_peer_stop(std::move(*req), code, std::move(detail));
+                        notify_peer_stop_rejected(std::move(*req), code, std::move(detail));
                     };
-                    if (ctx_.interrupts() > 0 || !controller_running())
+                    if (global_stop_claimed() || !controller_running())
                     {
                         reject_and_release(PeerStopRejection::NotRunning,
                                            "global stop or run end arrived before individual stop acceptance");
@@ -567,7 +579,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                             const ParticipantRun& run = outcome_.participants[*slot];
                             if (run.required)
                             {
-                                outcome_.end.failed_participant = run.name;
+                                if (outcome_.end.failed_participant.empty())
+                                {
+                                    outcome_.end.failed_participant = run.name;
+                                }
                                 processFailed = true;
                                 reject_and_release(PeerStopRejection::PrecedingFault,
                                                    "participant '" + run.name + "' already " + exit_text(*early_exit));
@@ -591,7 +606,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                             }
                             else
                             {
-                                const PeerStopAcceptResult acc = controller.accept_individual_stop(req->participant);
+                                const PeerStopAcceptResult acc =
+                                    controller.accept_individual_stop(req->participant, global_stop_claimed);
                                 if (acc.status == PeerStopAcceptStatus::Accepted)
                                 {
                                     PeerStopDecision decision;
@@ -613,9 +629,14 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                                 else if (acc.status == PeerStopAcceptStatus::OtherRequiredFailed ||
                                          acc.status == PeerStopAcceptStatus::TargetAlreadyLeft)
                                 {
+                                    // Record known required peer departure immediately before
+                                    // notifying user callbacks so stop_at or a throwing callback
+                                    // cannot erase the already-observed fault.
+                                    record_left_failure(acc.failed_peer);
                                     reject_and_release(PeerStopRejection::PrecedingFault,
                                                        "required participant '" + acc.failed_peer +
                                                            "' already left the simulation");
+                                    return true;
                                 }
                                 else if (acc.status == PeerStopAcceptStatus::ControllerNotRunning)
                                 {
@@ -650,7 +671,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                          *ctx_.plan.timeout;
         outcome_.end.timed_out_while_holding = start_.hold_timed_out();
     }
-    watch.before_abort = [this](const WatchResult& why) {
+    watch.before_abort = [this, &leftSimulationFailure](const WatchResult& why) {
         std::string clause;
         if (why.end == WatchEnd::TimedOut)
         {
@@ -661,9 +682,12 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         else
         {
             const std::string who = why.failure ? why.failure->participant : outcome_.end.failed_participant;
-            notes_.note_failed(outcome_, who, why.failure ? "left_simulation" : "process_ended");
-            out_.say("participant '" + who + "' failed" + (why.failure ? ": it " + why.failure->reason : std::string{}) +
-                "; aborting the simulation");
+            const bool is_left = why.failure.has_value() || leftSimulationFailure;
+            const std::string& left_reason = why.failure ? why.failure->reason : outcome_.end.failure_reason;
+            notes_.note_failed(outcome_, who, is_left ? "left_simulation" : "process_ended");
+            out_.say("participant '" + who + "' failed" +
+                     (is_left && !left_reason.empty() ? ": it " + left_reason : std::string{}) +
+                     "; aborting the simulation");
             // Who failed and why, as settle() keeps it.
             if (why.failure && outcome_.end.failed_participant.empty())
             {
@@ -796,11 +820,68 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                                               : std::string_view("the scenario is over"));
     };
     target.abort = [&controller] { controller.abort(); };
-    const WatchResult watched = watch_simulation(target, watch);
-    if (const std::string line = stand_still_.stopping(sim_ms(controller, controller.time_state()), std::chrono::steady_clock::now());
-        !line.empty())
+    WatchResult watched;
+    std::exception_ptr watch_exception;
+    try
     {
-        out_.say(line);
+        watched = watch_simulation(target, watch);
+        if (const std::string line =
+                stand_still_.stopping(sim_ms(controller, controller.time_state()), std::chrono::steady_clock::now());
+            !line.empty())
+        {
+            out_.say(line);
+        }
+    }
+    catch (...)
+    {
+        watch_exception = std::current_exception();
+    }
+    if (peerStopGuard.active)
+    {
+        // Disarm RAII guard and finalize internal state first so any throwing user callback
+        // (including on_decision(Accepted) throwing inside watch_simulation!) still attempts
+        // pending rejection / HandedOver on_complete once outside locks, without std::terminate
+        // or duplicate notifications.
+        peerStopGuard.active = false;
+        auto dropped = RunControlsAccess::close_peer_stop_intake(ctx_.controls);
+        auto handed = participants_.hand_over_active_peer_stop();
+        if (handed)
+        {
+            RunControlsAccess::finish_peer_stop(ctx_.controls);
+        }
+        if (dropped)
+        {
+            try
+            {
+                notify_peer_stop_rejected(std::move(*dropped), PeerStopRejection::NotRunning,
+                                          "the simulation is stopping or has ended");
+            }
+            catch (...)
+            {
+                if (!watch_exception)
+                {
+                    watch_exception = std::current_exception();
+                }
+            }
+        }
+        if (handed && handed->second)
+        {
+            try
+            {
+                handed->second(handed->first);
+            }
+            catch (...)
+            {
+                if (!watch_exception)
+                {
+                    watch_exception = std::current_exception();
+                }
+            }
+        }
+    }
+    if (watch_exception)
+    {
+        std::rethrow_exception(watch_exception);
     }
     return Watched{watched, forScenario};
 }

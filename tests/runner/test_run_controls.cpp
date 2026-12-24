@@ -2010,13 +2010,33 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
         CHECK(!r.accepted_for_watch && r.rejection == PeerStopRejection::InvalidRequest);
     }
 
-    // 2. Closed intake -> UnsupportedRun.
+    // 2. Closed intake -> UnsupportedRun; throwing on_decision MUST still invoke on_complete(Rejected) once.
     {
+        int decided = 0, completed = 0;
+        bool caught = false;
         PeerStopRequest req;
         req.participant = "Member";
         req.connection_id = 7;
-        const PeerStopIntake r = t.controls.request_peer_stop(std::move(req));
-        CHECK(!r.accepted_for_watch && r.rejection == PeerStopRejection::UnsupportedRun);
+        req.on_decision = [&](const PeerStopDecision& d) {
+            ++decided;
+            CHECK(!d.accepted && d.rejection == PeerStopRejection::UnsupportedRun);
+            throw std::runtime_error("decision callback boom");
+        };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            ++completed;
+            CHECK(o.completion == PeerStopCompletion::Rejected);
+        };
+        try
+        {
+            static_cast<void>(t.controls.request_peer_stop(std::move(req)));
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = std::string_view(e.what()) == "decision callback boom";
+        }
+        CHECK(caught);
+        CHECK_EQ(decided, 1);
+        CHECK_EQ(completed, 1);
     }
 
     // 3. Open intake: 1st accepted and wakes watcher; concurrent 2nd rejected immediately (Busy, no queue).
@@ -2052,7 +2072,9 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
         RunControlsAccess::finish_peer_stop(t.controls);
     }
 
-    // 4. After finish_peer_stop, next request succeeds; once global stop arrives, intake rejects with NotRunning.
+    // 4. After finish_peer_stop, next request succeeds; once global stop is claimed (even during
+    //    StopRequests::request_first's before() window where first == -2 and count == 0!), intake
+    //    immediately rejects with NotRunning.
     {
         PeerStopRequest req4;
         req4.participant = "Member";
@@ -2063,7 +2085,21 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
         CHECK(dropped->participant == "Member");
 
         RunControlsAccess::open_peer_stop_intake(t.controls);
-        t.stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+        bool checked_during_before = false;
+        const bool claimed = t.stops.request_first(vehicle_sil::runner::stop_source::kEndOfInput, [&] {
+            CHECK_EQ(t.stops.first(), vehicle_sil::runner::stop_source::kEndOfInput);
+            CHECK_EQ(t.stops.count(), 0);
+            CHECK(t.stops.requested());
+            PeerStopRequest mid;
+            mid.participant = "Member";
+            mid.connection_id = 7;
+            const PeerStopIntake rmid = t.controls.request_peer_stop(std::move(mid));
+            CHECK(!rmid.accepted_for_watch && rmid.rejection == PeerStopRejection::NotRunning);
+            checked_during_before = true;
+        });
+        CHECK(claimed);
+        CHECK(checked_during_before);
+        CHECK_EQ(t.stops.count(), 1);
         PeerStopRequest req5;
         req5.participant = "Member";
         req5.connection_id = 7;

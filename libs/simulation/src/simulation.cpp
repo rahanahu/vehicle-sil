@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -51,6 +52,7 @@ constexpr std::chrono::seconds kEndWait{10};
 /// Simulation::SilKitRun::wait_for_the_abort()). The tools of this project look every 50 ms and
 /// abort when a participant is in Error. Tests shorten it (detail::set_abort_wait()).
 std::atomic<std::chrono::milliseconds::rep> abort_wait_ms{5000};
+thread_local bool g_scoped_cooperative_stop_stdin = false;
 
 std::string join(const std::vector<std::string>& parts)
 {
@@ -86,6 +88,7 @@ struct Simulation::SilKitRun
     std::vector<std::unique_ptr<Peer>> peers;
     SimTime now{};
     bool ran = false;
+    bool watch_cooperative_stop_stdin = false;
 
     SilKitRun() = default;
     SilKitRun(const SilKitRun&) = delete;
@@ -386,7 +389,7 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         return std::any_of(peers.begin(), peers.end(),
                            [](const auto& p) { return p->runtime().stop_requested(); });
     };
-    const bool watch_stdin_eof = detail::stdin_is_dedicated_pipe();
+    const bool watch_stdin_eof = watch_cooperative_stop_stdin && detail::stdin_is_dedicated_pipe();
     const auto run_cooperative_shutdown = [&](std::string_view stop_reason, bool wait_first_step) {
         for (std::size_t j = 0; j < peers.size(); ++j)
         {
@@ -579,6 +582,39 @@ void set_abort_wait(std::chrono::milliseconds wait) noexcept
     abort_wait_ms.store(wait.count(), std::memory_order_relaxed);
 }
 
+bool cooperative_stop_stdin_from_environment() noexcept
+{
+    const char* const value = std::getenv(kCooperativeStopStdinVariable.data());
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+bool consume_cooperative_stop_stdin_from_environment() noexcept
+{
+    const char* const value = std::getenv(kCooperativeStopStdinVariable.data());
+    if (value == nullptr)
+    {
+        return false;
+    }
+    const bool enabled = std::string_view(value) == "1";
+#ifdef _WIN32
+    static_cast<void>(_putenv_s(kCooperativeStopStdinVariable.data(), ""));
+#else
+    static_cast<void>(::unsetenv(kCooperativeStopStdinVariable.data()));
+#endif
+    return enabled;
+}
+
+ScopedCooperativeStopStdin::ScopedCooperativeStopStdin(bool enabled) noexcept :
+  previous_(g_scoped_cooperative_stop_stdin)
+{
+    g_scoped_cooperative_stop_stdin = enabled;
+}
+
+ScopedCooperativeStopStdin::~ScopedCooperativeStopStdin()
+{
+    g_scoped_cooperative_stop_stdin = previous_;
+}
+
 bool stdin_is_dedicated_pipe() noexcept
 {
 #ifdef _WIN32
@@ -666,6 +702,8 @@ Simulation::Simulation(std::optional<SilKitOptions> silkit)
         }
     }
     silkit_->options = std::move(options);
+    silkit_->watch_cooperative_stop_stdin =
+        silkit_->options.autonomous_batch_start && !silkit_->options.controller && g_scoped_cooperative_stop_stdin;
     silkit_->uri = silkit_->options.registry_uri;
     if (silkit_->uri.empty())
     {

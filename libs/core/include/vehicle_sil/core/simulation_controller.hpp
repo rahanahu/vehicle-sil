@@ -285,11 +285,19 @@ public:
     /// participant that has left the simulation (Error, or a stopping or terminal state), if any.
     [[nodiscard]] std::optional<std::string> failed_participant() const;
 
-    /// In autonomous_participants mode, atomically checks under ParticipantRuntime::peers_mutex_
-    /// that the controller is Running, no monitored required peer has already left, and
-    /// `participant` is Running, then lifts `participant`'s required-running monitoring obligation
-    /// once. Returns the arbitration outcome without affecting other monitored peers.
-    [[nodiscard]] PeerStopAcceptResult accept_individual_stop(const std::string& participant);
+    /// In autonomous_participants mode, atomically checks under `(control_mutex_, peers_mutex_)`
+    /// that the controller is Running without stop/failure, no monitored required peer has already
+    /// left, `participant` is Running, and `global_stop_pending` (when set) is false, then lifts
+    /// `participant`'s required-running monitoring obligation once without restore. Returns the
+    /// arbitration outcome without affecting other monitored peers.
+    [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
+        const std::string& participant, const std::function<bool()>& global_stop_pending = {});
+
+    /// In autonomous_participants mode, orders individual stop completion right before committing
+    /// `Stopped`/`ForcedStop` against controller stop/failure, other required peer departure, and
+    /// `global_stop_pending` (when set) under `(control_mutex_, peers_mutex_)`.
+    [[nodiscard]] PeerStopAcceptResult check_individual_stop_commit(
+        const std::function<bool()>& global_stop_pending = {}) const;
 
     /// Whether `participant` is currently required to stay running by PeerRecord monitoring.
     [[nodiscard]] bool is_peer_required_running(const std::string& participant) const;

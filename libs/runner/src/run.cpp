@@ -672,6 +672,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     }
 
     bool ran = false;
+    std::exception_ptr run_exception;
     // Drain live CAN before any settled paused `state` event is emitted from any thread
     // (RunStart::wait_for_start, stdin/gRPC pause while held, after_scenario handover, or
     // RunWatch polls). Cleared under TimeCommands' mutex before untap() / RunnerImpl destruction.
@@ -687,60 +688,109 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
             BeforePausedStateGuard(const BeforePausedStateGuard&) = delete;
             BeforePausedStateGuard& operator=(const BeforePausedStateGuard&) = delete;
         } const beforePausedState(ctx_.controls, [this] { watch_.drain_live_can(); });
+        // Strictly internal state cleanup fallback; never invokes user callbacks from an
+        // implicitly-noexcept destructor. Explicit drain below notifies any pending/active
+        // request when exiting right after Phase::Running (before RunWatch::watch() enters).
         struct PeerStopIntakeCleanupGuard
         {
             RunControls& controls;
-            explicit PeerStopIntakeCleanupGuard(RunControls& c) : controls(c) {}
+            detail::RunParticipants& participants;
+            bool active = true;
+            PeerStopIntakeCleanupGuard(RunControls& c, detail::RunParticipants& p) : controls(c), participants(p) {}
             ~PeerStopIntakeCleanupGuard()
             {
-                if (auto dropped = detail::RunControlsAccess::close_peer_stop_intake(controls))
+                if (!active)
                 {
-                    PeerStopDecision decision;
-                    decision.accepted = false;
-                    decision.rejection = PeerStopRejection::NotRunning;
-                    decision.participant = dropped->participant;
-                    decision.connection_id = dropped->connection_id;
-                    decision.incarnation = dropped->incarnation;
-                    decision.detail = "the simulation is stopping or has ended";
-                    if (dropped->on_decision)
-                    {
-                        dropped->on_decision(decision);
-                    }
-                    if (dropped->on_complete)
-                    {
-                        PeerStopOutcome out;
-                        out.completion = PeerStopCompletion::Rejected;
-                        out.decision = std::move(decision);
-                        out.detail = out.decision.detail;
-                        dropped->on_complete(out);
-                    }
+                    return;
+                }
+                static_cast<void>(detail::RunControlsAccess::close_peer_stop_intake(controls));
+                if (participants.hand_over_active_peer_stop())
+                {
+                    detail::RunControlsAccess::finish_peer_stop(controls);
                 }
             }
             PeerStopIntakeCleanupGuard(const PeerStopIntakeCleanupGuard&) = delete;
             PeerStopIntakeCleanupGuard& operator=(const PeerStopIntakeCleanupGuard&) = delete;
-        } const peerStopCleanup{ctx_.controls};
+        } peerStopCleanup{ctx_.controls, participants_};
         // The bridges of --connect first, each Running in SIL Kit before an ECU starts: a frame an
         // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
         // take part in the coordinated start (it runs in real time), so it does not hold it up.
-        if (participants_.start_children(uri, RunParticipants::Which::Bridges) &&
-            start_.wait_for_bridges(*connection->controller) &&
-            fault_sim_.start(uri, participants_.ensure_socket_dir(), outcome_) &&
-            participants_.start_children(uri, RunParticipants::Which::Others))
+        try
         {
-            ctx_.controls.set_phase(Phase::Waiting);
-            if (start_.wait_for_start(*connection->controller, *connection->transport))
+            if (participants_.start_children(uri, RunParticipants::Which::Bridges) &&
+                start_.wait_for_bridges(*connection->controller) &&
+                fault_sim_.start(uri, participants_.ensure_socket_dir(), outcome_) &&
+                participants_.start_children(uri, RunParticipants::Which::Others))
             {
-                ran = true;
-                scenario_.start(*connection->controller, outcome_);
-                const RunWatch::Watched watched = watch_.watch(*connection->controller);
-                interrupts_at_end_ = watch_.settle(*connection->controller, watched);
-                if (outcome_.end.simulation != SimulationEnd::Aborted && outcome_.end.interrupted_by.empty())
+                ctx_.controls.set_phase(Phase::Waiting);
+                if (start_.wait_for_start(*connection->controller, *connection->transport))
                 {
-                    participants_.note_bridges_ended_with_run();
+                    ran = true;
+                    scenario_.start(*connection->controller, outcome_);
+                    const RunWatch::Watched watched = watch_.watch(*connection->controller);
+                    interrupts_at_end_ = watch_.settle(*connection->controller, watched);
+                    if (outcome_.end.simulation != SimulationEnd::Aborted && outcome_.end.interrupted_by.empty())
+                    {
+                        participants_.note_bridges_ended_with_run();
+                    }
+                    control_.note_late_values(outcome_, *connection->transport);
+                    control_.note_late_maps(outcome_);
                 }
-                control_.note_late_values(outcome_, *connection->transport);
-                control_.note_late_maps(outcome_);
             }
+        }
+        catch (...)
+        {
+            // Preserve the exact exception for rethrow AFTER child reaping and SIL Kit teardown so
+            // throwing user callbacks neither std::terminate nor skip end_children().
+            run_exception = std::current_exception();
+            if ((ran || connection->controller->runtime().started()) &&
+                !connection->controller->runtime().stop_requested())
+            {
+                connection->controller->abort();
+            }
+        }
+        // Explicitly finalize any peer-stop intake/active op that was not already drained by
+        // RunWatch::watch() (e.g., an exception right after Phase::Running before watch() began).
+        peerStopCleanup.active = false;
+        auto dropped_peer_stop = detail::RunControlsAccess::close_peer_stop_intake(ctx_.controls);
+        auto handed_peer_stop = participants_.hand_over_active_peer_stop();
+        if (handed_peer_stop)
+        {
+            detail::RunControlsAccess::finish_peer_stop(ctx_.controls);
+        }
+        if (dropped_peer_stop)
+        {
+            try
+            {
+                detail::notify_peer_stop_rejected(std::move(*dropped_peer_stop), PeerStopRejection::NotRunning,
+                                                  "the simulation is stopping or has ended");
+            }
+            catch (...)
+            {
+                if (!run_exception)
+                {
+                    run_exception = std::current_exception();
+                }
+            }
+        }
+        if (handed_peer_stop && handed_peer_stop->second)
+        {
+            try
+            {
+                handed_peer_stop->second(handed_peer_stop->first);
+            }
+            catch (...)
+            {
+                if (!run_exception)
+                {
+                    run_exception = std::current_exception();
+                }
+            }
+        }
+        if (run_exception && (ran || connection->controller->runtime().started()) &&
+            !connection->controller->runtime().stop_requested())
+        {
+            connection->controller->abort();
         }
     }
     // No time command from here on, also if the simulation did not start: a stop accepted from
@@ -749,7 +799,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // its clause).
     connection->hub->mark_run_ending();
     ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
-    if (!ran)
+    if (!ran || run_exception)
     {
         watch_.finish_live_can();
         // As RunWatch::settle() does: an interrupt from here on comes while the participants end (a stop
@@ -757,8 +807,11 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         interrupts_at_end_ = ctx_.interrupts();
     }
     // What is known for good when the simulation is over (why it ended), before the
-    // participants end.
-    publish_findings(false);
+    // participants end. Skip on escaping exception (watch_.settle() did not run).
+    if (!run_exception)
+    {
+        publish_findings(false);
+    }
     ctx_.controls.set_phase(Phase::Stopping);
     const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms);
     participants_.end_children(ran || start_.before_start_failed(), interrupts_at_end_, &fault_sim_);
@@ -768,8 +821,9 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // with stop_at_ms or Stop). Share the single existing stop_timeout_ms deadline that started
     // with end_children(); an extra interrupt only skips additional waiting, never judgment of
     // already-observed exit facts. Preserve any already-known failure, timeout, or abort cause.
-    if (ran && ctx_.plan.autonomous_batch_start && outcome_.end.failed_participant.empty() && !outcome_.end.timed_out &&
-        outcome_.start.before_start_error.empty() && outcome_.end.simulation != SimulationEnd::Aborted)
+    if (!run_exception && ran && ctx_.plan.autonomous_batch_start && outcome_.end.failed_participant.empty() &&
+        !outcome_.end.timed_out && outcome_.start.before_start_error.empty() &&
+        outcome_.end.simulation != SimulationEnd::Aborted)
     {
         namespace orch = SilKit::Services::Orchestration;
         const UnconfirmedShutdownCheck check{
@@ -822,6 +876,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     }
     // From here on the connection is the closing thread's: nothing of it is named after this.
     close_connection(std::move(connection));
+    if (run_exception)
+    {
+        std::rethrow_exception(run_exception);
+    }
     return outcome_;
 }
 

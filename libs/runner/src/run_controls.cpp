@@ -221,8 +221,8 @@ void detail::RunControlsAccess::open_peer_stop_intake(RunControls& controls)
 {
     controls.time_.look([&controls](const TimeFacts& facts) {
         const Phase p = controls.phase_.load();
-        if (controls.stops_.count() == 0 && (p == Phase::Waiting || p == Phase::Running) &&
-            facts.situation.stage == ControlStage::Attached)
+        if (!controls.stops_.requested() && !detail::TimeCommandsAccess::stop_requested(controls.time_) &&
+            (p == Phase::Waiting || p == Phase::Running) && facts.situation.stage == ControlStage::Attached)
         {
             controls.peer_stop_intake_open_ = true;
         }
@@ -269,14 +269,54 @@ void detail::RunControlsAccess::finish_peer_stop(RunControls& controls)
     controls.time_.look([&controls](const TimeFacts&) { controls.peer_stop_busy_ = false; });
 }
 
+void detail::notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection code, std::string detail)
+{
+    PeerStopDecision decision;
+    decision.accepted = false;
+    decision.rejection = code;
+    decision.participant = std::move(req.participant);
+    decision.connection_id = req.connection_id;
+    decision.incarnation = std::move(req.incarnation);
+    decision.detail = detail;
+    std::exception_ptr first_error;
+    if (req.on_decision)
+    {
+        try
+        {
+            req.on_decision(decision);
+        }
+        catch (...)
+        {
+            first_error = std::current_exception();
+        }
+    }
+    if (req.on_complete)
+    {
+        PeerStopOutcome out;
+        out.completion = PeerStopCompletion::Rejected;
+        out.decision = std::move(decision);
+        out.detail = std::move(detail);
+        try
+        {
+            req.on_complete(out);
+        }
+        catch (...)
+        {
+            if (!first_error)
+            {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error)
+    {
+        std::rethrow_exception(first_error);
+    }
+}
+
 PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
 {
     PeerStopIntake intake;
-    std::function<void(const PeerStopDecision&)> on_decision;
-    std::function<void(const PeerStopOutcome&)> on_complete;
-    std::string participant = request.participant;
-    const control::ConnectionId connection_id = request.connection_id;
-    std::string incarnation = request.incarnation;
 
     time_.look([&](const TimeFacts& facts) {
         if (request.participant.empty() || request.connection_id == 0)
@@ -285,7 +325,8 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
             intake.detail = "individual stop requires a non-empty participant name and non-zero connection_id";
             return;
         }
-        if (stops_.count() > 0 || phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
+        if (stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+            phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
         {
             intake.rejection = PeerStopRejection::NotRunning;
             intake.detail = "the simulation is not running or a global stop has already been requested";
@@ -315,27 +356,7 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
 
     if (!intake.accepted_for_watch)
     {
-        on_decision = std::move(request.on_decision);
-        on_complete = std::move(request.on_complete);
-        PeerStopDecision decision;
-        decision.accepted = false;
-        decision.rejection = intake.rejection;
-        decision.participant = std::move(participant);
-        decision.connection_id = connection_id;
-        decision.incarnation = std::move(incarnation);
-        decision.detail = intake.detail;
-        if (on_decision)
-        {
-            on_decision(decision);
-        }
-        if (on_complete)
-        {
-            PeerStopOutcome outcome;
-            outcome.completion = PeerStopCompletion::Rejected;
-            outcome.decision = std::move(decision);
-            outcome.detail = intake.detail;
-            on_complete(outcome);
-        }
+        detail::notify_peer_stop_rejected(std::move(request), intake.rejection, intake.detail);
     }
     return intake;
 }

@@ -184,13 +184,18 @@ public:
     /// `timeout` (or fails), marks the destructor non-blocking so teardown never hangs.
     [[nodiscard]] TreeReapResult wait_tree_reaped(std::chrono::milliseconds timeout) noexcept;
 
-    /// True once the output reader thread has seen both stdout and stderr close and has delivered
-    /// all lines. Non-blocking; unlike finish_output(0ms), does not cancel reading early.
+    /// True once the output reader thread has seen both stdout and stderr reach clean EOF and has
+    /// delivered all lines (zero poll/read OS errors and no early finish_output cancellation).
+    /// Non-blocking; unlike finish_output(0ms), does not cancel reading early.
     [[nodiscard]] bool output_closed() const noexcept;
 
-    /// Waits up to `timeout` until both output streams have closed (every process that holds
-    /// them has ended) and every line has been passed on; then stops reading either way. true if
-    /// they closed. Idempotent.
+    /// True once the output reader thread exited without clean EOF on both streams (OS poll/read
+    /// error or early finish_output cancellation). Non-blocking.
+    [[nodiscard]] bool output_failed() const noexcept;
+
+    /// Waits up to `timeout` until the output reader thread exits (clean EOF or OS error), or stops
+    /// reading early at `timeout`; then joins the reader thread. Returns true iff both streams
+    /// reached clean EOF with all lines delivered and zero OS read/poll errors. Idempotent.
     bool finish_output(std::chrono::milliseconds timeout);
 
     /// The process ID.
@@ -214,7 +219,8 @@ private:
     bool abandon_dtor_wait_ = false;
     mutable std::mutex mutex_;
     std::condition_variable closed_;
-    bool output_closed_ = false; ///< guarded by mutex_
+    bool reader_done_ = false;      ///< guarded by mutex_: reader thread exited (EOF, error, or wake)
+    bool output_eof_clean_ = false; ///< guarded by mutex_: both stdout/stderr reached clean EOF
     std::thread reader_;
 #ifdef _WIN32
     void* process_ = nullptr; // HANDLE

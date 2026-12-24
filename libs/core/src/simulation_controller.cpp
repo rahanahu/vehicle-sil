@@ -1030,13 +1030,24 @@ std::optional<std::string> SimulationController::failed_participant() const
     return std::nullopt;
 }
 
-PeerStopAcceptResult SimulationController::accept_individual_stop(const std::string& participant)
+PeerStopAcceptResult SimulationController::accept_individual_stop(
+    const std::string& participant, const std::function<bool()>& global_stop_pending)
 {
     if (!options_.autonomous_participants)
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
-    return runtime_->accept_individual_stop(participant, options_.required_participants);
+    return runtime_->accept_individual_stop(participant, options_.required_participants, global_stop_pending);
+}
+
+PeerStopAcceptResult SimulationController::check_individual_stop_commit(
+    const std::function<bool()>& global_stop_pending) const
+{
+    if (!options_.autonomous_participants)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    return runtime_->check_individual_stop_commit(options_.required_participants, global_stop_pending);
 }
 
 bool SimulationController::is_peer_required_running(const std::string& participant) const

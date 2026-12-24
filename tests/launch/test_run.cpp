@@ -2986,4 +2986,25 @@ TEST_CASE(cooperative_and_forced_individual_stop_assess_and_format)
         CHECK(std::none_of(pre_reap_findings.begin(), pre_reap_findings.end(),
                            [](const Finding& f) { return f.code == "participant-forced-stop"; }));
     }
+
+    // 6. Cooperative (non-forced) handover whose output/tree reap failed in end_children()
+    //    (forced_individual_stop=false AND reap_unconfirmed=true): MUST emit Error and FAIL (exit 1, 0 warnings).
+    {
+        RunOutcome o = passed_run();
+        o.end.simulation = SimulationEnd::Interrupted;
+        o.end.interrupted_by = "stop command";
+        o.end.interrupted_kind = StopKind::Operator;
+        o.participants.push_back(
+            ParticipantRun{"Meter", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Exited});
+        o.participants.back().exit = ExitStatus{0, std::nullopt};
+        o.participants.back().forced_individual_stop = false;
+        o.participants.back().reap_unconfirmed = true;
+
+        const RunReport normal = report_of(o, /*strict=*/false);
+        CHECK_EQ(normal.errors(), 1u);
+        CHECK_EQ(normal.warnings(), 0u);
+        CHECK(normal.result() == RunResult::Failed);
+        CHECK_EQ(normal.exit_code(), 1);
+        CHECK(format_run_json(normal).find("\"reap_unconfirmed\": true") != std::string::npos);
+    }
 }

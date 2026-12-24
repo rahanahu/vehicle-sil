@@ -214,6 +214,7 @@ void Process::read_output()
     HANDLE pipes[2] = {out_, err_};
     LineSplitter* splitters[2] = {&out, &err};
     char buffer[4096];
+    bool io_error = false;
     while (pipes[0] != nullptr || pipes[1] != nullptr)
     {
         {
@@ -233,7 +234,11 @@ void Process::read_output()
             DWORD available = 0;
             if (!PeekNamedPipe(pipes[i], nullptr, 0, nullptr, &available, nullptr))
             {
-                splitters[i]->finish(); // every writer has closed it
+                if (GetLastError() != ERROR_BROKEN_PIPE)
+                {
+                    io_error = true;
+                }
+                splitters[i]->finish();
                 CloseHandle(pipes[i]);
                 pipes[i] = nullptr;
                 continue;
@@ -243,7 +248,18 @@ void Process::read_output()
                 continue;
             }
             DWORD got = 0;
-            if (!ReadFile(pipes[i], buffer, available < sizeof(buffer) ? available : sizeof(buffer), &got, nullptr) || got == 0)
+            if (!ReadFile(pipes[i], buffer, available < sizeof(buffer) ? available : sizeof(buffer), &got, nullptr))
+            {
+                if (GetLastError() != ERROR_BROKEN_PIPE)
+                {
+                    io_error = true;
+                }
+                splitters[i]->finish();
+                CloseHandle(pipes[i]);
+                pipes[i] = nullptr;
+                continue;
+            }
+            if (got == 0)
             {
                 splitters[i]->finish();
                 CloseHandle(pipes[i]);
@@ -259,6 +275,7 @@ void Process::read_output()
             closed_.wait_for(lock, std::chrono::milliseconds(10), [this] { return stop_reading_; });
         }
     }
+    const bool clean_eof = !io_error && pipes[0] == nullptr && pipes[1] == nullptr;
     for (int i = 0; i < 2; ++i)
     {
         if (pipes[i] != nullptr)
@@ -268,16 +285,16 @@ void Process::read_output()
         }
     }
     const std::lock_guard lock(mutex_);
-    output_closed_ = true;
+    output_eof_clean_ = clean_eof;
+    reader_done_ = true;
     closed_.notify_all();
 }
 
 bool Process::finish_output(std::chrono::milliseconds timeout)
 {
-    bool closed = false;
     {
         std::unique_lock lock(mutex_);
-        closed = closed_.wait_for(lock, timeout, [this] { return output_closed_; });
+        static_cast<void>(closed_.wait_for(lock, timeout, [this] { return reader_done_; }));
         stop_reading_ = true;
         closed_.notify_all();
     }
@@ -285,7 +302,8 @@ bool Process::finish_output(std::chrono::milliseconds timeout)
     {
         reader_.join();
     }
-    return closed;
+    const std::lock_guard lock(mutex_);
+    return output_eof_clean_;
 }
 
 std::optional<ExitStatus> Process::poll() { return wait_for(std::chrono::milliseconds(0)); }
@@ -719,6 +737,7 @@ namespace detail {
 
 namespace {
 std::atomic<PosixKillHook> g_posix_kill_hook{nullptr};
+std::atomic<PosixPollHook> g_posix_poll_hook{nullptr};
 } // namespace
 
 ScopedPosixKillHook::ScopedPosixKillHook(PosixKillHook hook) noexcept :
@@ -729,6 +748,16 @@ ScopedPosixKillHook::ScopedPosixKillHook(PosixKillHook hook) noexcept :
 ScopedPosixKillHook::~ScopedPosixKillHook()
 {
     g_posix_kill_hook.store(previous_, std::memory_order_release);
+}
+
+ScopedPosixPollHook::ScopedPosixPollHook(PosixPollHook hook) noexcept :
+  previous_(g_posix_poll_hook.exchange(hook, std::memory_order_acq_rel))
+{
+}
+
+ScopedPosixPollHook::~ScopedPosixPollHook()
+{
+    g_posix_poll_hook.store(previous_, std::memory_order_release);
 }
 
 } // namespace detail
@@ -745,6 +774,17 @@ int posix_kill(pid_t pid, int sig) noexcept
     }
 #endif
     return ::kill(pid, sig);
+}
+
+int posix_output_poll(pollfd* fds, nfds_t nfds, int timeout) noexcept
+{
+#ifdef VEHICLE_SIL_ENABLE_PROCESS_TEST_HOOKS
+    if (const auto hook = detail::g_posix_poll_hook.load(std::memory_order_acquire))
+    {
+        return hook(fds, nfds, timeout);
+    }
+#endif
+    return ::poll(fds, nfds, timeout);
 }
 
 } // namespace
@@ -900,16 +940,18 @@ void Process::read_output()
     int fds[2] = {out_, err_};
     LineSplitter* splitters[2] = {&out, &err};
     char buffer[4096];
+    bool io_error = false;
     bool woken = false;
     while (!woken && (fds[0] >= 0 || fds[1] >= 0))
     {
         pollfd waits[3] = {{fds[0], POLLIN, 0}, {fds[1], POLLIN, 0}, {wake_read_, POLLIN, 0}};
-        if (::poll(waits, 3, -1) < 0)
+        if (posix_output_poll(waits, 3, -1) < 0)
         {
             if (errno == EINTR)
             {
                 continue;
             }
+            io_error = true;
             break;
         }
         for (int i = 0; i < 2; ++i)
@@ -918,20 +960,41 @@ void Process::read_output()
             {
                 continue;
             }
+            if ((waits[i].revents & POLLNVAL) != 0)
+            {
+                io_error = true;
+                splitters[i]->finish();
+                ::close(fds[i]);
+                fds[i] = -1;
+                continue;
+            }
             const ssize_t got = ::read(fds[i], buffer, sizeof(buffer));
             if (got > 0)
             {
                 splitters[i]->append(buffer, static_cast<std::size_t>(got));
             }
-            else if (got == 0 || (errno != EINTR && errno != EAGAIN))
+            else if (got == 0)
             {
                 splitters[i]->finish();
                 ::close(fds[i]);
                 fds[i] = -1;
             }
+            else if (errno != EINTR && errno != EAGAIN)
+            {
+                io_error = true;
+                splitters[i]->finish();
+                ::close(fds[i]);
+                fds[i] = -1;
+            }
+        }
+        if ((waits[2].revents & (POLLERR | POLLNVAL)) != 0)
+        {
+            io_error = true;
+            break;
         }
         woken = waits[2].revents != 0;
     }
+    const bool clean_eof = !io_error && fds[0] < 0 && fds[1] < 0;
     for (int i = 0; i < 2; ++i)
     {
         if (fds[i] >= 0)
@@ -941,20 +1004,21 @@ void Process::read_output()
         }
     }
     const std::lock_guard lock(mutex_);
-    output_closed_ = true;
+    output_eof_clean_ = clean_eof;
+    reader_done_ = true;
     closed_.notify_all();
 }
 
 bool Process::finish_output(std::chrono::milliseconds timeout)
 {
-    bool closed = false;
+    bool done = false;
     {
         std::unique_lock lock(mutex_);
-        closed = closed_.wait_for(lock, timeout, [this] { return output_closed_; });
+        done = closed_.wait_for(lock, timeout, [this] { return reader_done_; });
     }
     if (reader_.joinable())
     {
-        if (!closed)
+        if (!done)
         {
             const char wake = 1;
             ssize_t ignored = ::write(wake_write_, &wake, 1);
@@ -962,7 +1026,8 @@ bool Process::finish_output(std::chrono::milliseconds timeout)
         }
         reader_.join();
     }
-    return closed;
+    const std::lock_guard lock(mutex_);
+    return output_eof_clean_;
 }
 
 std::optional<ExitStatus> Process::poll()
@@ -1196,7 +1261,13 @@ DescendantsCheck Process::check_descendants() noexcept
 bool Process::output_closed() const noexcept
 {
     const std::lock_guard lock(mutex_);
-    return output_closed_;
+    return output_eof_clean_;
+}
+
+bool Process::output_failed() const noexcept
+{
+    const std::lock_guard lock(mutex_);
+    return reader_done_ && !output_eof_clean_;
 }
 
 bool Process::others_running()

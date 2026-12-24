@@ -4,6 +4,7 @@
 // participant that holds its communication-ready handler open keeps everyone before the first
 // step until it completes; the controller's start window runs a function there; the observer of
 // the other participants' lifecycle states.
+#include "participant_runtime_probe.hpp"
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
 
@@ -1695,8 +1696,16 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
         CHECK(controller.runtime().is_peer_connected("B"));
 
+        // Preceding global stop predicate (e.g. StopRequests claimed with first != 0, count == 0
+        // or TimeCommands::apply("stop")) MUST reject at the peers_mutex_ commitment point and
+        // preserve B's must_stay_running obligation.
+        const PeerStopAcceptResult rejectedByGlobal =
+            controller.accept_individual_stop("B", [] { return true; });
+        CHECK(rejectedByGlobal.status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.is_peer_required_running("B"));
+
         // Accept individual stop for B: lifts ONLY B's obligation.
-        const PeerStopAcceptResult accB = controller.accept_individual_stop("B");
+        const PeerStopAcceptResult accB = controller.accept_individual_stop("B", [] { return false; });
         CHECK(accB.status == PeerStopAcceptStatus::Accepted);
         CHECK(controller.is_peer_required_running("A"));
         CHECK(!controller.is_peer_required_running("B"));
@@ -1712,6 +1721,35 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
             "B", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Shutdown; },
             scaled_timeout(30s)));
         CHECK(!controller.failed_participant().has_value());
+
+        // Positive Monitor disconnect confirmation: a query exception MUST leave disconnect
+        // unconfirmed (false), and once recovered it returns true for disconnected B.
+        {
+            const vehicle_sil::detail::MonitorConnectedProbe throwing_probe =
+                [](const std::string& who, bool real_connected) -> bool {
+                if (who == "B")
+                {
+                    throw std::runtime_error("injected monitor query failure");
+                }
+                return real_connected;
+            };
+            vehicle_sil::detail::set_monitor_connected_probe(&throwing_probe);
+            CHECK(!controller.runtime().is_peer_disconnected_confirmed("B"));
+            vehicle_sil::detail::set_monitor_connected_probe(nullptr);
+            const auto disc_deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+            while (!controller.runtime().is_peer_disconnected_confirmed("B") &&
+                   std::chrono::steady_clock::now() < disc_deadline)
+            {
+                std::this_thread::sleep_for(5ms);
+            }
+            CHECK(controller.runtime().is_peer_disconnected_confirmed("B"));
+            CHECK(!controller.runtime().is_peer_disconnected_confirmed("A"));
+        }
+
+        // Individual completion commit check orders against global stop pending (last under lock).
+        CHECK(controller.check_individual_stop_commit([] { return true; }).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.check_individual_stop_commit([] { return false; }).status == PeerStopAcceptStatus::Accepted);
 
         // Advance to 20ms: A and C continue seamlessly without B.
         controller.run_until(SimTime{} + 20ms);
@@ -1779,6 +1817,11 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
         CHECK(accA.status == PeerStopAcceptStatus::TargetAlreadyLeft);
         CHECK(accA.failed_peer == "A");
         CHECK(controller.is_peer_required_running("A"));
+
+        // Individual completion commit check also catches another required peer failure (A).
+        const PeerStopAcceptResult commitRes = controller.check_individual_stop_commit([] { return false; });
+        CHECK(commitRes.status == PeerStopAcceptStatus::OtherRequiredFailed);
+        CHECK(commitRes.failed_peer == "A");
 
         controller.abort();
         a.stop("cleanup");

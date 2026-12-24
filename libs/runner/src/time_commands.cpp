@@ -130,7 +130,7 @@ struct TimeCommands::State
     /// Borrowed stop requests of the enclosing RunControls (outlives TimeCommands); read lock-free.
     const StopRequests* stops = nullptr;
     /// True once a "stop" command has been accepted through TimeCommands::apply().
-    bool stop_requested = false;
+    std::atomic<bool> stop_requested{false};
 };
 
 namespace {
@@ -139,7 +139,8 @@ namespace {
 /// the attached controller (stop_requested or T + 1 ns stop-sync cutoff at published time >= T).
 template <typename S> bool has_stop_request(const S& s) noexcept
 {
-    if (s.stop_requested || (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0)))
+    if (s.stop_requested.load(std::memory_order_acquire) ||
+        (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0)))
     {
         return true;
     }
@@ -337,6 +338,10 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
             detail::TimeCommandsAccess::cancel_stop_sync(*s.controller);
         }
     }
+    if (out.accepted && name == "stop")
+    {
+        s.stop_requested.store(true, std::memory_order_release);
+    }
     if (s.on_command)
     {
         s.on_command(out, source);
@@ -354,7 +359,6 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     // in the order of the other commands. Wake hold_before_start() so it sees the stop at once.
     if (name == "stop")
     {
-        s.stop_requested = true;
         ++s.hold_wake_generation;
         s.cv.notify_all();
         return out;
@@ -679,6 +683,11 @@ void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, co
 std::uint64_t detail::TimeCommandsAccess::gate_wake_seq(const TimeCommands& commands) noexcept
 {
     return commands.state_->wait_signal->gate_wake_seq.load(std::memory_order_acquire);
+}
+
+bool detail::TimeCommandsAccess::stop_requested(const TimeCommands& commands) noexcept
+{
+    return commands.state_->stop_requested.load(std::memory_order_acquire);
 }
 
 void detail::TimeCommandsAccess::set_gate_wake(TimeCommands& commands, std::function<void()> wake)

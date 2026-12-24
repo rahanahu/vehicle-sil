@@ -939,3 +939,122 @@ TEST_CASE(process_posix_eperm_and_unconfirmed_reap_never_misclassify_or_hang)
     }
 #endif
 }
+
+TEST_CASE(process_output_poll_error_never_reports_clean_eof)
+{
+#ifndef _WIN32
+    // 1. 3 unread lines (2 stdout + 1 stderr) left in pipe when poll fails with ENOMEM:
+    //    finish_output() MUST return false, stay false on repeated calls, and mark output_failed().
+    {
+        static std::atomic<int> g_poll_calls{0};
+        static std::atomic<bool> g_injected{false};
+        g_poll_calls.store(0, std::memory_order_release);
+        g_injected.store(false, std::memory_order_release);
+
+        const auto hook = +[](struct pollfd* fds, nfds_t nfds, int timeout) noexcept -> int {
+            const int call = g_poll_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (call == 2)
+            {
+                // Wait until unread output data is actually ready on stdout/stderr, then inject
+                // ENOMEM without consuming it so 3 undelivered lines remain in the pipes.
+                const int rc = ::poll(fds, nfds, 5000);
+                if (rc > 0)
+                {
+                    for (nfds_t i = 0; i < nfds; ++i)
+                    {
+                        fds[i].revents = 0;
+                    }
+                }
+                g_injected.store(true, std::memory_order_release);
+                errno = ENOMEM;
+                return -1;
+            }
+            return ::poll(fds, nfds, timeout);
+        };
+
+        Lines lines;
+        ProcessOptions opts = lines.options();
+        opts.input = true;
+        {
+            vehicle_sil::process::detail::ScopedPosixPollHook guard(hook);
+            Process p(kHelper,
+                      {"--out", "ready\n", "--read-stdin", "--out", "u1\n", "--out", "u2\n", "--err", "e1\n"},
+                      std::move(opts));
+            CHECK(lines.wait_for("out: ready"));
+            CHECK(p.close_input());
+            CHECK(p.wait_for(scaled_timeout(30s)) == (ExitStatus{0, std::nullopt}));
+            CHECK(g_injected.load(std::memory_order_acquire));
+            CHECK(!p.finish_output(scaled_timeout(5s)));
+            CHECK(!p.output_closed());
+            CHECK(p.output_failed());
+            // Idempotent second call must still report failure, never clean EOF.
+            CHECK(!p.finish_output(scaled_timeout(1s)));
+        }
+        const auto snapshot = lines.take();
+        CHECK(std::find(snapshot.begin(), snapshot.end(), "out: ready") != snapshot.end());
+        CHECK(std::find(snapshot.begin(), snapshot.end(), "out: u1") == snapshot.end());
+        CHECK(std::find(snapshot.begin(), snapshot.end(), "out: u2") == snapshot.end());
+        CHECK(std::find(snapshot.begin(), snapshot.end(), "err: e1") == snapshot.end());
+    }
+
+    // 2. Explicit cancellation via finish_output(0ms) while output pipes are still open:
+    //    returns false, output_failed() == true, and repeat finish_output() stays false.
+    {
+        Lines lines;
+        ProcessOptions opts = lines.options();
+        opts.input = true;
+        Process p(kHelper,
+                  {"--out", "ready\n", "--read-stdin", "--out", "c1\n", "--out", "c2\n", "--err", "c3\n"},
+                  std::move(opts));
+        CHECK(lines.wait_for("out: ready"));
+        CHECK(!p.finish_output(0ms));
+        CHECK(!p.output_closed());
+        CHECK(p.output_failed());
+        CHECK(p.close_input());
+        // Writing to the closed pipe may end the child with SIGPIPE or exit 0.
+        CHECK(p.wait_for(scaled_timeout(30s)).has_value());
+        // Repeat call after child exited must NEVER flip false -> true.
+        CHECK(!p.finish_output(scaled_timeout(1s)));
+        CHECK(!p.output_closed());
+        CHECK(p.output_failed());
+    }
+
+    // 3. Control: normal 3-line delivery (2 stdout + 1 stderr) and delayed 3-line delivery both
+    //    deliver all 3 lines cleanly with finish_output() == true (idempotent).
+    {
+        Lines lines;
+        Process p(kHelper, {"--out", "n1\n", "--out", "n2\n", "--err", "n3\n"}, lines.options());
+        CHECK(p.wait_for(scaled_timeout(30s)) == (ExitStatus{0, std::nullopt}));
+        CHECK(p.finish_output(scaled_timeout(5s)));
+        CHECK(p.output_closed());
+        CHECK(!p.output_failed());
+        CHECK(p.finish_output(scaled_timeout(1s)));
+        const auto got = lines.take();
+        CHECK_EQ(got.size(), 3u);
+        CHECK(std::find(got.begin(), got.end(), "out: n1") != got.end());
+        CHECK(std::find(got.begin(), got.end(), "out: n2") != got.end());
+        CHECK(std::find(got.begin(), got.end(), "err: n3") != got.end());
+    }
+    {
+        Lines lines;
+        ProcessOptions opts = lines.options();
+        opts.input = true;
+        Process p(kHelper,
+                  {"--out", "gate\n", "--read-stdin", "--out", "d1\n", "--out", "d2\n", "--err", "d3\n"},
+                  std::move(opts));
+        CHECK(lines.wait_for("out: gate"));
+        CHECK(p.close_input());
+        CHECK(p.wait_for(scaled_timeout(30s)) == (ExitStatus{0, std::nullopt}));
+        CHECK(p.finish_output(scaled_timeout(5s)));
+        CHECK(p.output_closed());
+        CHECK(!p.output_failed());
+        const auto got = lines.take();
+        CHECK_EQ(got.size(), 5u);
+        CHECK(std::find(got.begin(), got.end(), "out: gate") != got.end());
+        CHECK(std::find(got.begin(), got.end(), "out: stdin 0") != got.end());
+        CHECK(std::find(got.begin(), got.end(), "out: d1") != got.end());
+        CHECK(std::find(got.begin(), got.end(), "out: d2") != got.end());
+        CHECK(std::find(got.begin(), got.end(), "err: d3") != got.end());
+    }
+#endif
+}
