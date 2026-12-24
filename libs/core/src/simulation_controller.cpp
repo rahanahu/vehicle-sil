@@ -189,9 +189,7 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
                             return;
                         }
                         static_cast<void>(runtime_->request_scheduled_stop(
-                            "SimulationController: stop_at reached", [this, stop_wall_ns] {
-                                wall_stop_ns_.store(stop_wall_ns, std::memory_order_release);
-                            }));
+                            "SimulationController: stop_at reached", wall_stop_ns_, stop_wall_ns));
                     });
                 }
                 else if (now.time_since_epoch() == stop_at)
@@ -942,6 +940,7 @@ void SimulationController::stop(std::string_view reason) noexcept
 void SimulationController::abort() noexcept
 {
     end_gate(); // the run ends here, not when the abort has gone round
+    runtime_->mark_aborted();
     try
     {
         system_controller_->AbortSimulation();

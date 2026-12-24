@@ -322,6 +322,67 @@ std::chrono::milliseconds fault_close_timeout(std::chrono::milliseconds fallback
 
 } // namespace
 
+std::optional<UnconfirmedShutdownCandidate> find_unconfirmed_shutdown_exit(
+    const std::vector<ParticipantRun>& participants, std::chrono::steady_clock::time_point stop_deadline,
+    const UnconfirmedShutdownCheck& ops)
+{
+    namespace orch = SilKit::Services::Orchestration;
+    const auto reached_terminal = [](const PeerStatus& s) noexcept {
+        return s.state == orch::ParticipantState::Shutdown || s.state == orch::ParticipantState::Error;
+    };
+    const auto now_fn = ops.now ? ops.now : [] { return std::chrono::steady_clock::now(); };
+    std::optional<UnconfirmedShutdownCandidate> candidate;
+    for (const ParticipantRun& run : participants)
+    {
+        if (!run.enabled || !run.required || run.manual || stops_run(run))
+        {
+            continue;
+        }
+        if (run.ending != Ending::Exited || !run.exit || run.exit->code != 0 || run.exit->signal)
+        {
+            continue;
+        }
+        PeerStatus status = ops.peer_status(run.name);
+        if (!reached_terminal(status))
+        {
+            ops.refresh_peer_statuses();
+            status = ops.peer_status(run.name);
+        }
+        if (!reached_terminal(status) && !ops.cut_short())
+        {
+            constexpr auto kSlice = std::chrono::milliseconds(50);
+            while (!ops.cut_short())
+            {
+                const auto now = now_fn();
+                if (now >= stop_deadline)
+                {
+                    break;
+                }
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(stop_deadline - now);
+                if (ops.wait_for_peer(run.name, reached_terminal,
+                                      std::min(std::max(remaining, std::chrono::milliseconds(1)), kSlice)))
+                {
+                    break;
+                }
+            }
+            status = ops.peer_status(run.name);
+        }
+        if (status.state == orch::ParticipantState::Shutdown)
+        {
+            continue;
+        }
+        if (status.state == orch::ParticipantState::Error)
+        {
+            return UnconfirmedShutdownCandidate{run.name, status};
+        }
+        if (!candidate)
+        {
+            candidate = UnconfirmedShutdownCandidate{run.name, status};
+        }
+    }
+    return candidate;
+}
+
 RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, RunControls& controls) :
   plan_(std::move(plan)), observers_(std::move(observers)),
   ctx_{plan_.config(), plan_.check, plan_, observers_, events, plan_.scenario(), controls, controls.time()},
@@ -678,73 +739,26 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         outcome_.start.before_start_error.empty() && outcome_.end.simulation != SimulationEnd::Aborted)
     {
         namespace orch = SilKit::Services::Orchestration;
-        const auto reached_terminal = [](const PeerStatus& s) noexcept {
-            return s.state == orch::ParticipantState::Shutdown || s.state == orch::ParticipantState::Error;
+        const UnconfirmedShutdownCheck check{
+            .peer_status = [&](const std::string& name) { return connection->controller->runtime().peer_status(name); },
+            .refresh_peer_statuses = [&] { connection->controller->runtime().refresh_peer_statuses(); },
+            .wait_for_peer = [&](const std::string& name, const std::function<bool(const PeerStatus&)>& pred,
+                                 std::chrono::milliseconds timeout) {
+                return connection->controller->runtime().wait_for_peer(name, pred, timeout);
+            },
+            .cut_short = [&] { return ctx_.interrupts() > interrupts_at_end_; },
+            .now = [] { return std::chrono::steady_clock::now(); },
         };
-        std::string candidate_name;
-        PeerStatus candidate_status;
-        for (const ParticipantRun& run : outcome_.participants)
+        if (const auto candidate = find_unconfirmed_shutdown_exit(outcome_.participants, stop_deadline, check))
         {
-            if (!run.enabled || !run.required || run.manual || stops_run(run))
-            {
-                continue;
-            }
-            if (run.ending != Ending::Exited || !run.exit || run.exit->code != 0 || run.exit->signal)
-            {
-                continue;
-            }
-            PeerStatus status = connection->controller->runtime().peer_status(run.name);
-            if (!reached_terminal(status))
-            {
-                connection->controller->runtime().refresh_peer_statuses();
-                status = connection->controller->runtime().peer_status(run.name);
-            }
-            if (!reached_terminal(status) && ctx_.interrupts() <= interrupts_at_end_)
-            {
-                constexpr auto kSlice = std::chrono::milliseconds(50);
-                while (ctx_.interrupts() <= interrupts_at_end_)
-                {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= stop_deadline)
-                    {
-                        break;
-                    }
-                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(stop_deadline - now);
-                    if (connection->controller->runtime().wait_for_peer(
-                            run.name, reached_terminal,
-                            std::min(std::max(remaining, std::chrono::milliseconds(1)), kSlice)))
-                    {
-                        break;
-                    }
-                }
-                status = connection->controller->runtime().peer_status(run.name);
-            }
-            if (status.state == orch::ParticipantState::Shutdown)
-            {
-                continue;
-            }
-            if (status.state == orch::ParticipantState::Error)
-            {
-                candidate_name = run.name;
-                candidate_status = status;
-                break;
-            }
-            if (candidate_name.empty())
-            {
-                candidate_name = run.name;
-                candidate_status = status;
-            }
-        }
-        if (!candidate_name.empty())
-        {
-            outcome_.end.failed_participant = candidate_name;
+            outcome_.end.failed_participant = candidate->name;
             outcome_.end.failure_reason =
                 "exited with code 0 without confirmed SIL Kit Shutdown (last observed state: " +
-                (candidate_status.state ? std::string(orch::to_string(*candidate_status.state))
-                                        : std::string("unknown")) +
+                (candidate->status.state ? std::string(orch::to_string(*candidate->status.state))
+                                         : std::string("unknown")) +
                 ")";
-            notes_.note_failed(outcome_, candidate_name, "process_ended");
-            out_.say("participant '" + candidate_name + "' " + outcome_.end.failure_reason);
+            notes_.note_failed(outcome_, candidate->name, "process_ended");
+            out_.say("participant '" + candidate->name + "' " + outcome_.end.failure_reason);
         }
     }
     // Their output is read to the end: the line connect-failed and connect-lost quote.

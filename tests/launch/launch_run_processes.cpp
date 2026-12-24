@@ -1806,6 +1806,11 @@ void autonomous_batch_start(const Options& o)
             };
             const std::int64_t epochBeforeT = event_int(c3, "time_epoch");
             require(wait_file_exists(dir / "B.at50", 30s), "B entered step 50 ms");
+            // Wait until SimulationController has also entered step T = 50 ms (now_ns_ == 50 ms)
+            // and serve published the resulting cutoff state before sending commands.
+            static_cast<void>(live.wait_for_after(
+                {"\"event\":\"command\"", "\"id\":3"},
+                {"\"event\":\"state\"", "\"phase\":\"running\"", "\"pause\":{\"ok\":false,\"reason\":\"not-running\""}));
 
             // While step T = 50 ms is executing (before F = 50 ms + 1 ns):
             live.write("{\"command\":\"pause\",\"id\":4}\n");
@@ -1849,6 +1854,9 @@ void autonomous_batch_start(const Options& o)
             const std::string c1 = live.wait_for({"\"event\":\"command\"", "\"id\":1"});
             require(contains(c1, "\"accepted\":true"), "resume accepted:\n" + c1);
             require(wait_file_exists(dir / "B.at50", 30s), "B entered step 50 ms (manual stop case)");
+            static_cast<void>(live.wait_for_after(
+                {"\"event\":\"command\"", "\"id\":1"},
+                {"\"event\":\"state\"", "\"phase\":\"running\"", "\"pause\":{\"ok\":false,\"reason\":\"not-running\""}));
 
             live.write("{\"command\":\"stop\",\"id\":2}\n");
             const std::string c2 = live.wait_for({"\"event\":\"command\"", "\"id\":2"});
@@ -2163,12 +2171,16 @@ void autonomous_batch_failures(const Options& o)
         require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
     }
 
-    // 8. Defect 2 regression: an extra interrupt while end_children() waits for a lingering
-    //    participant must only cut extra waiting short, NEVER skip Shutdown judgment of an
-    //    already-reaped required ECU that did _exit(0) (Error already observable) — and paired
-    //    control case must NEVER falsely blame a healthy ECU that cleanly shut down and exited 0.
+    // 8. Defect 2 regression (post-reap Fix B): an extra interrupt while end_children() waits for
+    //    a lingering participant must only cut extra waiting short, NEVER skip Shutdown judgment of
+    //    an already-reaped required ECU that did _exit(0) without confirmed SIL Kit Shutdown — and
+    //    paired control case must NEVER falsely blame a healthy ECU that cleanly shut down and
+    //    exited 0. Using exit-on-stop 0 lets SimulationController deterministically finish T + 1 ns
+    //    as reached_stop_at and then aborts B's process before B delivers SIL Kit Shutdown,
+    //    guaranteeing RunnerImpl::run()'s post-reap check runs on every execution.
     //    (a) Extra operator Stop command during end_children() (all platforms): abrupt B fails
-    //        (exit 1, result=failed, participant-failed naming B), healthy B stays stopped (exit 0).
+    //        (exit 1, result=failed, simulation=reached_stop_at, participant-failed naming B with
+    //        "without confirmed SIL Kit Shutdown"), healthy B stays stopped (exit 0).
     for (const bool abrupt_b : {true, false})
     {
         const fs::path dir = scenario_dir(
@@ -2182,7 +2194,7 @@ void autonomous_batch_failures(const Options& o)
             "    command: [" + ecu(o) + "]\n"
             "  - name: Stuck\n"
             "    command: [" + ecu(o) + "]\n",
-            {{"B", abrupt_b ? "step-ms 10 pid mark-at-ms 50 B.fired slow-at-ms 50 150 exit-at-ms 50 0" : "step-ms 10 pid"},
+            {{"B", abrupt_b ? "step-ms 10 pid mark-at-ms 50 B.fired exit-on-stop 0" : "step-ms 10 pid"},
              {"Stuck", "step-ms 10 pid hang-after-end stop-exit 0"}});
         fs::remove(dir / "B.pid");
         fs::remove(dir / "B.fired");
@@ -2205,22 +2217,15 @@ void autonomous_batch_failures(const Options& o)
             require(status.has_value() && status->code == 1,
                     "abrupt _exit(0) + extra operator Stop must fail (exit 1):\n" + result);
             require(contains(result, "\"result\":\"failed\"") &&
+                        contains(result, "\"simulation\":\"reached_stop_at\"") &&
                         contains(result, "\"code\":\"participant-failed\"") &&
                         contains(result, "\"participant\":\"B\"") &&
+                        contains(result, "without confirmed SIL Kit Shutdown") &&
                         contains(result, "\"code\":\"stopped\"") &&
-                        contains(result, "\"exit_code\":0"),
-                    "abrupt _exit(0) + extra operator Stop preserves participant-failed(B), exit_code 0, and stopped:\n" +
+                        contains(result, "\"exit_code\":0") &&
+                        !contains(result, "the launcher aborted the simulation"),
+                    "abrupt _exit(0) + extra operator Stop must exercise post-reap check without claiming abort:\n" +
                         result);
-            if (contains(result, "\"simulation\":\"reached_stop_at\""))
-            {
-                require(!contains(result, "the launcher aborted the simulation"),
-                        "post-reap discovery must not falsely claim abort:\n" + result);
-            }
-            else
-            {
-                require(contains(result, "\"simulation\":\"aborted\""),
-                        "abrupt B + extra Stop must be reached_stop_at or aborted:\n" + result);
-            }
         }
         else
         {
@@ -2235,8 +2240,8 @@ void autonomous_batch_failures(const Options& o)
         require(all_gone(dir, {"B.pid", "Stuck.pid"}, 30s), "children reaped");
     }
     //    (b) Extra SIGINT / Ctrl+Break during end_children(): preserves existing exit code 130 and
-    //        interrupted reason while recording Error finding participant-failed for abrupt B (and
-    //        0 errors / no participant-failed for healthy B).
+    //        interrupted reason while recording Error finding participant-failed via post-reap Fix B
+    //        for abrupt B (and 0 errors / no participant-failed for healthy B).
     if (can_request_stop())
     {
         for (const bool abrupt_b : {true, false})
@@ -2252,7 +2257,7 @@ void autonomous_batch_failures(const Options& o)
                 "    command: [" + ecu(o) + "]\n"
                 "  - name: Stuck\n"
                 "    command: [" + ecu(o) + "]\n",
-                {{"B", abrupt_b ? "step-ms 10 pid mark-at-ms 50 B.fired slow-at-ms 50 150 exit-at-ms 50 0" : "step-ms 10 pid"},
+                {{"B", abrupt_b ? "step-ms 10 pid mark-at-ms 50 B.fired exit-on-stop 0" : "step-ms 10 pid"},
                  {"Stuck", "step-ms 10 pid hang-after-end stop-exit 0"}});
             fs::remove(dir / "B.pid");
             fs::remove(dir / "B.fired");
@@ -2278,11 +2283,8 @@ void autonomous_batch_failures(const Options& o)
                 std::unique_lock lock(mutex);
                 require(changed.wait_for(
                             lock, scaled_timeout(120s),
-                            [&] {
-                                return contains(err, "[vehicle_sil_launch] the simulation ended\n") ||
-                                       (abrupt_b && contains(err, "[vehicle_sil_launch] the simulation was aborted:"));
-                            }),
-                        "simulation did not enter stopping:\n" + err);
+                            [&] { return contains(err, "[vehicle_sil_launch] the simulation ended\n"); }),
+                        "simulation did not reach normal end before stopping:\n" + err);
             }
             const long bPid = read_pid((dir / "B.pid").string(), 30s);
             require(wait_gone(bPid, 30s), "B process exited before extra interrupt");
@@ -2308,22 +2310,15 @@ void autonomous_batch_failures(const Options& o)
                 require(fs::exists(dir / "B.fired"), "abrupt B 50 ms step fired (SIGINT case)");
                 require(contains(jsonOut, "\"result\": \"interrupted\"") &&
                             contains(jsonOut, "\"errors\": 1") &&
+                            contains(jsonOut, "\"simulation\": \"reached_stop_at\"") &&
                             contains(jsonOut, "\"code\": \"participant-failed\"") &&
                             contains(jsonOut, "\"participant\": \"B\"") &&
+                            contains(jsonOut, "without confirmed SIL Kit Shutdown") &&
                             contains(jsonOut, "\"code\": \"interrupted\"") &&
-                            contains(jsonOut, "\"exit_code\": 0"),
-                        "abrupt _exit(0) + extra SIGINT preserves participant-failed(B), errors=1, exit_code 0, and interrupted:\n" +
+                            contains(jsonOut, "\"exit_code\": 0") &&
+                            !contains(jsonOut, "the launcher aborted the simulation"),
+                        "abrupt _exit(0) + extra SIGINT must exercise post-reap check without claiming abort:\n" +
                             jsonOut);
-                if (contains(jsonOut, "\"simulation\": \"reached_stop_at\""))
-                {
-                    require(!contains(jsonOut, "the launcher aborted the simulation"),
-                            "post-reap discovery + SIGINT must not falsely claim abort:\n" + jsonOut);
-                }
-                else
-                {
-                    require(contains(jsonOut, "\"simulation\": \"aborted\""),
-                            "abrupt B + extra SIGINT must be reached_stop_at or aborted:\n" + jsonOut);
-                }
             }
             else
             {

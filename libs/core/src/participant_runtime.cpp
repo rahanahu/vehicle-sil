@@ -49,6 +49,28 @@ bool is_controller_ready(const PeerStatus& status) noexcept
     return status.state == orch::ParticipantState::ReadyToRun || status.state == orch::ParticipantState::Running;
 }
 
+struct CompleteSimulationStepOnExit
+{
+    orch::ITimeSyncService* time_sync;
+    bool enabled = true; // false: a StepHold keeps the step until release_step()
+
+    ~CompleteSimulationStepOnExit()
+    {
+        if (!enabled)
+        {
+            return;
+        }
+        try
+        {
+            time_sync->CompleteSimulationStep();
+        }
+        catch (const std::exception&)
+        {
+            // Only queues a task; nothing to recover if even that fails.
+        }
+    }
+};
+
 /// Only tests set one (participant_runtime_probe.hpp).
 std::atomic<const detail::StartProbe*> g_start_probe{nullptr};
 
@@ -844,7 +866,9 @@ void ParticipantRuntime::set_final_state(orch::ParticipantState state)
     }
 }
 
-bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_if_failed) noexcept
+bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_if_failed,
+                                           std::atomic<std::int64_t>* wall_stop_ns,
+                                           std::int64_t stop_wall_ns) noexcept
 {
     const std::lock_guard lock(control_mutex_);
     if (stop_requested_ || (reject_if_failed && failed_))
@@ -852,6 +876,10 @@ bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_
         return false;
     }
     stop_requested_ = true;
+    if (wall_stop_ns != nullptr)
+    {
+        wall_stop_ns->store(stop_wall_ns, std::memory_order_release);
+    }
     try
     {
         stop_reason_ = reason;
@@ -863,26 +891,32 @@ bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_
     return true;
 }
 
-bool ParticipantRuntime::request_scheduled_stop(std::string_view reason,
-                                                const std::function<void()>& on_claimed) noexcept
+bool ParticipantRuntime::request_scheduled_stop(std::string_view reason, std::atomic<std::int64_t>& wall_stop_ns,
+                                                std::int64_t stop_wall_ns) noexcept
 {
     if (lifecycle_->State() != orch::ParticipantState::Running)
     {
         return false;
     }
-    if (!claim_stop_reason(reason, /*reject_if_failed=*/true))
+    if (!claim_stop_reason(reason, /*reject_if_failed=*/true, &wall_stop_ns, stop_wall_ns))
     {
         return false;
-    }
-    if (on_claimed)
-    {
-        on_claimed();
     }
     stop_cv_.notify_all(); // ends a pacing wait early
     wake_waiters();
     notify_stop_observer();
     deliver_stop(false);
     return true;
+}
+
+void ParticipantRuntime::mark_aborted() noexcept
+{
+    // Suppress competing Stop() delivery before publishing stop_requested_ so no concurrent
+    // on_step() / deliver_stop() can send lifecycle_->Stop() ahead of AbortSimulation().
+    stop_delivered_.store(true, std::memory_order_release);
+    static_cast<void>(claim_stop_reason("SimulationController aborted", /*reject_if_failed=*/false));
+    stop_cv_.notify_all();
+    wake_waiters();
 }
 
 void ParticipantRuntime::request_stop(std::string_view reason) noexcept
@@ -1193,26 +1227,7 @@ void ParticipantRuntime::report_failure(std::string_view reason) noexcept
 
 void ParticipantRuntime::run_async_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration)
 {
-    struct CompleteOnExit
-    {
-        SilKit::Services::Orchestration::ITimeSyncService* time_sync;
-        bool enabled = true; // false: a StepHold keeps the step until release_step()
-        ~CompleteOnExit()
-        {
-            if (!enabled)
-            {
-                return;
-            }
-            try
-            {
-                time_sync->CompleteSimulationStep();
-            }
-            catch (const std::exception&)
-            {
-                // Only queues a task; nothing to recover if even that fails.
-            }
-        }
-    } complete{time_sync_};
+    CompleteSimulationStepOnExit complete{time_sync_};
     complete.enabled = on_step(now, duration);
 }
 
@@ -1283,21 +1298,7 @@ void ParticipantRuntime::fail_unexpected_stop_sync_step(std::chrono::nanoseconds
                                                         std::chrono::nanoseconds expected_duration,
                                                         bool unexpected_order)
 {
-    struct CompleteOnExit
-    {
-        SilKit::Services::Orchestration::ITimeSyncService* time_sync;
-        ~CompleteOnExit()
-        {
-            try
-            {
-                time_sync->CompleteSimulationStep();
-            }
-            catch (const std::exception&)
-            {
-                // Only queues a task; nothing to recover if even that fails.
-            }
-        }
-    } const complete{time_sync_};
+    const CompleteSimulationStepOnExit complete{time_sync_};
     {
         const std::lock_guard gate(step_gate_);
         if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()

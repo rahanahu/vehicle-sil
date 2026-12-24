@@ -69,6 +69,8 @@
 //   exit-before-start <code>         after connecting to SIL Kit and before StartLifecycle (not for --describe),
 //                                    exits at once with <code>
 //   exit-on-file <file> <code>       after step 0, watches for <file> and calls std::_Exit(<code>) once it exists
+//   exit-on-stop <code>              registers a runtime stop observer that calls std::_Exit(<code>) before
+//                                    delivering SIL Kit Stop/Shutdown (exercises post-reap unconfirmed-Shutdown check)
 //   clean-stop-on-file <file>        after step 0, watches for <file> and calls Peer::request_stop() once it exists
 //   clean-stop-at-ms <t>             in its step at <t> ms, calls Peer::request_stop() (voluntary clean Shutdown)
 //   mark-at-ms <t> <file>            in its step at <t> ms (before faults), writes "<t>\n" atomically to <file>
@@ -472,6 +474,12 @@ public:
             {
                 in >> exit_on_file_ >> exit_on_file_code_;
             }
+            else if (word == "exit-on-stop")
+            {
+                int code = 0;
+                in >> code;
+                exit_on_stop_ = code;
+            }
             else if (word == "clean-stop-on-file")
             {
                 in >> clean_stop_on_file_;
@@ -531,6 +539,10 @@ public:
         if (for_run && exit_before_start_)
         {
             std::_Exit(*exit_before_start_);
+        }
+        if (for_run && exit_on_stop_ && peer_ != nullptr)
+        {
+            peer_->runtime().set_stop_observer([code = *exit_on_stop_] { std::_Exit(code); });
         }
         if (parallel_vars_ && log_writes_)
         {
@@ -767,6 +779,7 @@ private:
     std::int64_t last_step_ms_ = -1;
     std::int64_t step_count_ = 0;
     std::optional<int> exit_before_start_;
+    std::optional<int> exit_on_stop_;
     std::string exit_on_file_;
     int exit_on_file_code_ = 0;
     std::string clean_stop_on_file_;

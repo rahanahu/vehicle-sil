@@ -1195,3 +1195,115 @@ TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid
         CHECK_EQ(controller.runtime().steps_completed(), 4u);
     }
 }
+
+TEST_CASE(autonomous_batch_start_abort_during_stop_sync_never_sets_wall_time_to_stop_at)
+{
+    const InProcessRegistry registry;
+    // 1. Deterministic abort while B holds step T = 20 ms via StepHold (keeping B's SIL Kit I/O
+    //    thread free so AbortSimulation delivers cleanly): immediately releasing B after abort()
+    //    must NEVER let F = T + 1 ns populate wall_time_to_stop_at(), and stop() must not hang.
+    for (int round = 0; round < 5; ++round)
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.stop_at = 20ms;
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        std::atomic<bool> b_held{false};
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_hold([&](SimTime now, SimDuration) {
+            if (now == SimTime{} + 20ms)
+            {
+                b_held.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(eventually([&] {
+            return b_held.load(std::memory_order_acquire) && controller.runtime().now() == SimTime{} + 20ms;
+        }, 30s));
+        CHECK(!controller.wall_time_to_stop_at().has_value());
+        CHECK(!controller.runtime().stop_requested());
+
+        controller.abort();
+        CHECK(controller.runtime().stop_requested());
+        CHECK(!controller.wall_time_to_stop_at().has_value());
+        b.release_step();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("done");
+        b.stop("done");
+        controller.stop("cleanup after abort");
+        CHECK(!controller.wall_time_to_stop_at().has_value());
+    }
+
+    // 2. Concurrent race: release B from StepHold at T = 20 ms and call controller.abort() across
+    //    varied micro-delays. Whenever wall_time_to_stop_at() is still empty on abort() return,
+    //    F = T + 1 ns must NEVER populate it later before Shutdown.
+    const std::chrono::microseconds delays[] = {0us, 0us, 20us, 50us, 100us, 100us, 150us, 200us};
+    for (const auto delay : delays)
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.stop_at = 20ms;
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        std::atomic<bool> b_held{false};
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_hold([&](SimTime now, SimDuration) {
+            if (now == SimTime{} + 20ms)
+            {
+                b_held.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(eventually([&] {
+            return b_held.load(std::memory_order_acquire) && controller.runtime().now() == SimTime{} + 20ms;
+        }, 30s));
+        CHECK(!controller.wall_time_to_stop_at().has_value());
+
+        b.release_step();
+        if (delay > 0us)
+        {
+            std::this_thread::sleep_for(delay);
+        }
+        controller.abort();
+        const bool wall_empty_after_abort = !controller.wall_time_to_stop_at().has_value();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("done");
+        b.stop("done");
+        controller.stop("cleanup after abort");
+        if (wall_empty_after_abort)
+        {
+            CHECK(!controller.wall_time_to_stop_at().has_value());
+        }
+    }
+}

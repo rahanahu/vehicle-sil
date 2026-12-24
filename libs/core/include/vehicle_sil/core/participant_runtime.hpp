@@ -416,12 +416,22 @@ public:
 private:
     friend class SimulationController;
     /// Claims the first stop reason under control_mutex_. When `reject_if_failed` is true, also
-    /// returns false if a failure has already been reported.
-    bool claim_stop_reason(std::string_view reason, bool reject_if_failed) noexcept;
+    /// returns false if a failure has already been reported. When `wall_stop_ns` is non-null and
+    /// this call claims the stop, stores `stop_wall_ns` into `*wall_stop_ns` under control_mutex_
+    /// so concurrent abort()/stop() callers observe a consistent claim-and-timestamp pair.
+    bool claim_stop_reason(std::string_view reason, bool reject_if_failed,
+                           std::atomic<std::int64_t>* wall_stop_ns = nullptr,
+                           std::int64_t stop_wall_ns = -1) noexcept;
     /// Controller-only (called from the F = T + 1 ns stop-sync callback under step_gate_):
-    /// claims a scheduled stop only if lifecycle is Running and no prior stop or failure occurred,
-    /// invokes `on_claimed` outside control_mutex_ before notifications/delivery, then delivers stop.
-    bool request_scheduled_stop(std::string_view reason, const std::function<void()>& on_claimed) noexcept;
+    /// claims a scheduled stop only if lifecycle is Running and no prior stop, abort, or failure
+    /// occurred, stores `stop_wall_ns` into `wall_stop_ns` under control_mutex_, then notifies
+    /// observers and delivers stop outside control_mutex_.
+    bool request_scheduled_stop(std::string_view reason, std::atomic<std::int64_t>& wall_stop_ns,
+                                std::int64_t stop_wall_ns) noexcept;
+    /// Controller-only (called from SimulationController::abort() before AbortSimulation()):
+    /// synchronously marks stop delivered and claims the stop slot so a concurrent F = T + 1 ns
+    /// stop-sync callback cannot claim a scheduled stop or send a competing lifecycle Stop().
+    void mark_aborted() noexcept;
     /// Gives a requested stop to the lifecycle once it can take it (Running, Paused, Error). A
     /// request waits for the first step with virtual time unless `now`. After a failure, `now`
     /// waits for the Error until `deadline`; otherwise it keeps the request.
