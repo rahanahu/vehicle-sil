@@ -1044,7 +1044,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             continue;
         }
-        const std::filesystem::path& participantBase = p.base_dir.empty() ? base : p.base_dir;
+        const std::filesystem::path& participantBase = p.base_dir.empty() ? absBase : p.base_dir;
         const std::string baseDesc =
             p.peer.empty() ? "the directory of the configuration file"
                            : "the directory of the peer definition file '" + p.peer + "'";

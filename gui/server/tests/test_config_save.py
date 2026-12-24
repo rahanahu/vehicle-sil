@@ -1427,26 +1427,42 @@ def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path
     resolved_peers = (root / "peers").resolve()
     resolved_outside = outside.resolve()
 
-    # 1. Inside-root circular symlinks (self, mutual relative, mutual absolute, directory loop)
+    # 1. Inside-root circular symlinks (self, mutual relative, mutual absolute, directory loop, self-growing loops)
     (root / "peers" / "self.yaml").symlink_to("self.yaml")
     (root / "peers" / "mut_a.yaml").symlink_to("mut_b.yaml")
     (root / "peers" / "mut_b.yaml").symlink_to("mut_a.yaml")
     (root / "peers" / "abs_a.yaml").symlink_to(resolved_peers / "abs_b.yaml")
     (root / "peers" / "abs_b.yaml").symlink_to(resolved_peers / "abs_a.yaml")
     (root / "peers" / "dir_loop").symlink_to("dir_loop")
+    (root / "peers" / "grow").symlink_to("grow/x")
+    (root / "peers" / "grow_dd").symlink_to("grow_dd/..")
+    (root / "peers" / "reg.yaml").write_text("vehicle_sil_peer: 1\n", encoding="utf-8")
 
-    # 2. Outside-root circular symlinks (relative and absolute targets)
+    # 2. Outside-root circular symlinks (relative and absolute targets) + completed-expansion escape reuse
     (outside / "out_self.yaml").symlink_to("out_self.yaml")
     (root / "peers" / "to_out_rel.yaml").symlink_to("../../outside/out_self.yaml")
     (root / "peers" / "to_out_abs.yaml").symlink_to(resolved_outside / "out_self.yaml")
+    (root / "peers" / "real_dir").mkdir()
+    (root / "peers" / "dir_alias").symlink_to("real_dir")
+    (root / "peers" / "real_dir" / "reenter_out.yaml").symlink_to("../dir_alias/../../../outside/out_self.yaml")
 
-    # 3. Bounce circular symlinks: root -> outside -> root (relative, absolute, and directory bounce)
+    # 3. Bounce circular symlinks: root -> outside -> root (relative, absolute, directory bounce, and missing/reg prefix)
     (root / "peers" / "bounce_rel.yaml").symlink_to("../../outside/bounce_rel_out.yaml")
     (outside / "bounce_rel_out.yaml").symlink_to("../root/peers/bounce_rel.yaml")
     (root / "peers" / "bounce_abs.yaml").symlink_to(resolved_outside / "bounce_abs_out.yaml")
     (outside / "bounce_abs_out.yaml").symlink_to(resolved_peers / "bounce_abs.yaml")
     (root / "peers" / "bounce_dir").symlink_to("../../outside/bounce_dir_out")
     (outside / "bounce_dir_out").symlink_to("../root/peers/bounce_dir")
+    (root / "peers" / "sym_missing_bounce.yaml").symlink_to("no_such_dir/../bounce_rel.yaml")
+
+    # 4. In-root vs outside-root unreadable chmod 000 directories (PermissionError fallback)
+    noacc_in = root / "peers" / "noacc"
+    noacc_in.mkdir()
+    (noacc_in / "p.yaml").write_text("vehicle_sil_peer: 1\n", encoding="utf-8")
+    noacc_out = outside / "noacc"
+    noacc_out.mkdir()
+    (noacc_out / "p.yaml").write_text("vehicle_sil_peer: 1\n", encoding="utf-8")
+    (root / "peers" / "noacc_link").symlink_to("../../outside/noacc")
 
     sim_text = (
         "vehicle_sil_simulation: 3\n"
@@ -1485,12 +1501,19 @@ def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path
 
     async def scenario() -> None:
         svc = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=True)
+        noacc_in.chmod(0)
+        noacc_out.chmod(0)
         try:
             in_root_cases = [
                 "peers/self.yaml",
                 "peers/mut_a.yaml",
                 "peers/abs_a.yaml",
                 "peers/dir_loop/child.yaml",
+                "peers/grow",
+                "peers/grow/child.yaml",
+                "peers/grow_dd",
+                "peers/missing_dir/../self.yaml",
+                "peers/noacc/p.yaml",
             ]
             for peer_rel in in_root_cases:
                 entry = {"peer": peer_rel, "file": None, "sha256": None}
@@ -1512,6 +1535,12 @@ def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path
                 "peers/bounce_rel.yaml",
                 "peers/bounce_abs.yaml",
                 "peers/bounce_dir/child.yaml",
+                "peers/missing_dir/../bounce_rel.yaml",
+                "peers/reg.yaml/../bounce_rel.yaml",
+                "peers/sym_missing_bounce.yaml",
+                "peers/missing_dir/../bounce_dir/child.yaml",
+                "peers/dir_alias/reenter_out.yaml",
+                "peers/noacc_link/p.yaml",
             ]
             for peer_rel in outside_cases:
                 entry = {"peer": peer_rel, "file": None, "sha256": None}
@@ -1527,6 +1556,8 @@ def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path
                     await svc.save_config({"file": "sim.yaml", "text": sim_text, "stamp": stamp})
                 assert (exc.value.status, exc.value.code) == (400, "outside-root")
         finally:
+            noacc_in.chmod(0o700)
+            noacc_out.chmod(0o700)
             await svc.cleanup()
 
     asyncio.run(scenario())

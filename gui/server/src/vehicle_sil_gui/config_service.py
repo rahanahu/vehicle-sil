@@ -1910,6 +1910,11 @@ class ConfigService:
             return None
         return resolved, file_stat, digest
 
+    @staticmethod
+    def _is_symlink_loop_error(exc: OSError) -> bool:
+        eloop = getattr(errno, "ELOOP", None)
+        return (eloop is not None and exc.errno == eloop) or getattr(exc, "winerror", None) == 1921
+
     def _resolve_in_root_loop(self, candidate: Path) -> Path | None:
         """Verifies a circular symlink stays strictly within `self.root.root` on every hop."""
         root = self.root.root
@@ -1919,9 +1924,11 @@ class ConfigService:
             return None
         cur = root
         remaining = list(rel.parts)
-        visited: set[tuple[Path, tuple[str, ...]]] = set()
+        active: list[tuple[Path, int]] = []
         hops = 0
         while remaining:
+            while active and len(remaining) <= active[-1][1]:
+                active.pop()
             part = remaining.pop(0)
             if part in ("", "."):
                 continue
@@ -1938,10 +1945,9 @@ class ConfigService:
             if not is_link:
                 cur = nxt
                 continue
-            state = (nxt, tuple(remaining))
-            if state in visited:
+            if any(link == nxt for link, _ in active):
                 return nxt
-            visited.add(state)
+            active.append((nxt, len(remaining)))
             hops += 1
             if hops > 64:
                 return None
@@ -1962,30 +1968,38 @@ class ConfigService:
                 remaining = list(target.parts) + remaining
         return cur if cur.is_relative_to(root) else None
 
+    def _resolve_strict_or_loop(self, path: Path) -> tuple[Path, bool] | None:
+        """Resolves `path` with `os.path.realpath(..., strict=True)`, checking loops via `_resolve_in_root_loop`."""
+        try:
+            resolved = Path(os.path.realpath(path, strict=True))
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return None
+        except OSError as exc:
+            if self._is_symlink_loop_error(exc):
+                loop_resolved = self._resolve_in_root_loop(path)
+                return (path, True) if loop_resolved is None else (loop_resolved, False)
+            return path, True
+        except ValueError:
+            return path, True
+        return resolved, not resolved.is_relative_to(self.root.root)
+
     def _resolve_peer_candidate(self, relative: str, entry: dict) -> tuple[Path, bool]:
         """Resolves a launcher-reported `peer_files` entry relative to `self.root.root` and flags root escapes."""
         candidate, rejected = self._peer_candidate_path(relative, entry.get("file"), entry.get("peer"))
         if rejected or candidate is None:
             raw = entry.get("peer") if isinstance(entry.get("peer"), str) else str(entry.get("file") or "")
             return Path(raw) if raw else self.root.root, True
+        direct = self._resolve_strict_or_loop(candidate)
+        if direct is not None:
+            return direct
         try:
-            resolved = candidate.resolve(strict=True)
-        except (FileNotFoundError, NotADirectoryError):
-            try:
-                resolved = candidate.resolve(strict=False)
-            except (OSError, RuntimeError, ValueError):
-                return candidate, True
-        except RuntimeError:
-            loop_resolved = self._resolve_in_root_loop(candidate)
-            return (candidate, True) if loop_resolved is None else (loop_resolved, False)
-        except OSError as exc:
-            if exc.errno == getattr(errno, "ELOOP", None):
-                loop_resolved = self._resolve_in_root_loop(candidate)
-                return (candidate, True) if loop_resolved is None else (loop_resolved, False)
+            loose = Path(os.path.realpath(candidate, strict=False))
+        except (OSError, ValueError):
             return candidate, True
-        except ValueError:
-            return candidate, True
-        return resolved, not resolved.is_relative_to(self.root.root)
+        if not loose.is_relative_to(self.root.root):
+            return loose, True
+        rechecked = self._resolve_strict_or_loop(loose)
+        return (loose, False) if rechecked is None else rechecked
 
     def _ensure_peer_files_in_root(
         self,

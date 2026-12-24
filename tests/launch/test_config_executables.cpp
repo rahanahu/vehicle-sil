@@ -671,3 +671,100 @@ TEST_CASE(direct_write_descriptions_pins_pre_describe_working_directory_across_s
     }
 #endif
 }
+
+TEST_CASE(direct_relative_executables_pin_pre_describe_base_across_symlink_retarget)
+{
+#ifndef _WIN32
+    // With kMaxDescribeConcurrency = 6, participant P7 runs only after at least one of P1..P6
+    // completes and retargets current -> B. Relative command[0] ("./p7.sh") must stay pinned to A's
+    // canonical directory instead of resolving through the retargeted current symlink to B/p7.sh.
+    const fs::path root = scratch("direct_rel_exe_symlink_retarget");
+    const fs::path dirA = root / "A";
+    const fs::path dirB = root / "B";
+    fs::create_directories(dirA);
+    fs::create_directories(dirB);
+
+    const fs::path current = root / "current";
+    fs::create_symlink(dirA, current);
+
+    const auto make_exec = [](const fs::path& file, const std::string& body) {
+        std::ofstream(file) << body;
+        fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
+    };
+
+    const std::string dirBStr = process::utf8_from_path(fs::absolute(dirB));
+    const std::string curStr = process::utf8_from_path(fs::absolute(current));
+    const std::string swapper =
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "name=\"$1\"\n"
+        "printf '{\"vehicle_sil_ecu\":1,\"name\":\"%s\",\"step_ns\":10000000,\"networks\":[{\"name\":\"CAN1\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}]}\\n' \"$name\"\n"
+        "ln -s \"" +
+        dirBStr + "\" \"" + curStr + ".next.$$\"\n"
+        "if ! mv -Tf \"" +
+        curStr + ".next.$$\" \"" + curStr + "\" 2>/dev/null; then\n"
+        "    rm -f \"" +
+        curStr + ".next.$$\"\n"
+        "    ln -sfn \"" +
+        dirBStr + "\" \"" + curStr + "\"\n"
+        "fi\n";
+
+    // P1..P6 swap current -> B before exiting; P7 fails in A (20ms) and would falsely pass in B (10ms).
+    make_exec(dirA / "p_swap.sh", swapper);
+    make_exec(dirB / "p_swap.sh", swapper);
+    make_exec(dirA / "p7.sh",
+              "#!/bin/sh\n"
+              "printf '{\"vehicle_sil_ecu\":1,\"name\":\"P7\",\"step_ns\":20000000,\"networks\":[{\"name\":\"CAN1\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}]}\\n'\n");
+    make_exec(dirB / "p7.sh",
+              "#!/bin/sh\n"
+              "printf '{\"vehicle_sil_ecu\":1,\"name\":\"P7\",\"step_ns\":10000000,\"networks\":[{\"name\":\"CAN1\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}]}\\n'\n");
+
+    std::string sim = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\nparticipants:\n";
+    for (int i = 1; i <= 6; ++i)
+    {
+        sim += "  - name: P" + std::to_string(i) + "\n    step_ms: 10\n    command: [\"./p_swap.sh\", \"P" +
+               std::to_string(i) + "\"]\n";
+    }
+    sim += "  - name: P7\n    step_ms: 10\n    command: [\"./p7.sh\"]\n";
+    std::ofstream(dirA / "sim.yaml") << sim;
+    std::ofstream(dirB / "sim.yaml") << sim;
+
+    const fs::path snapshot = root / "snapshot.json";
+    RunRequest writeReq;
+    writeReq.host.config = process::utf8_from_path(current / "sim.yaml");
+    writeReq.host.write_descriptions = process::utf8_from_path(snapshot);
+    const Checked checked = check_file(writeReq);
+
+    CHECK(fs::equivalent(current, dirB));
+    CHECK(!checked.passed());
+    CHECK(lines(checked.findings).find("step-mismatch") != std::string::npos);
+    CHECK(checked.participants.size() == 7);
+    CHECK(fs::equivalent(checked.participants[6].executable, dirA / "p7.sh"));
+
+    const SavedDescriptions parsed = read_saved_descriptions(snapshot);
+    CHECK(parsed.problem.empty() && parsed.entries.size() == 7);
+    const std::string canonA = canonical_directory_utf8(dirA);
+    for (const SavedDescription& entry : parsed.entries)
+    {
+        CHECK(entry.working_directory == canonA);
+    }
+
+    // Saved snapshot from A reuses all 7 entries (including P7 -> step-mismatch) on A/sim.yaml,
+    // and never leaks onto B/sim.yaml.
+    RunRequest reuseA;
+    reuseA.host.config = process::utf8_from_path(dirA / "sim.yaml");
+    reuseA.host.descriptions = process::utf8_from_path(snapshot);
+    const Checked hitA = check_file(reuseA);
+    CHECK(!hitA.passed());
+    CHECK(lines(hitA.findings).find("step-mismatch") != std::string::npos);
+    CHECK(hitA.participants.size() == 7);
+    CHECK(hitA.participants[6].status == ParticipantStatus::Described);
+
+    RunRequest reuseB;
+    reuseB.host.config = process::utf8_from_path(dirB / "sim.yaml");
+    reuseB.host.descriptions = process::utf8_from_path(snapshot);
+    const Checked missB = check_file(reuseB);
+    CHECK(missB.participants.size() == 7);
+    CHECK(missB.participants[6].status == ParticipantStatus::NotDescribed);
+#endif
+}
