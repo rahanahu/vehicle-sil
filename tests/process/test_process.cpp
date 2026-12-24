@@ -797,9 +797,9 @@ TEST_CASE(process_forced_stop_and_bounded_reap_confirms_frozen_tree)
     CHECK(p.output_closed());
 }
 
-#ifndef _WIN32
 TEST_CASE(process_posix_eperm_and_unconfirmed_reap_never_misclassify_or_hang)
 {
+#ifndef _WIN32
     static std::atomic<pid_t> g_target_pid{0};
     static std::atomic<int> g_mode{0}; // 1: EPERM on probe (sig==0), 2: EPERM on all, 3: swallow SIGKILL
 
@@ -937,5 +937,5 @@ TEST_CASE(process_posix_eperm_and_unconfirmed_reap_never_misclassify_or_hang)
         }
         CHECK(dtorElapsed < 2000ms);
     }
-}
 #endif
+}

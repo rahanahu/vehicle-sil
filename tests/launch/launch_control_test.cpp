@@ -20,7 +20,15 @@
 #include "vehicle_sil/process/child_process.hpp"
 #include "process_test_hooks.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <csignal>
 #include <sys/wait.h>
@@ -2086,9 +2094,31 @@ bool is_zombie_linux(pid_t pid) noexcept
 }
 #endif
 
-void wait_pid_gone_posix(long pid, std::chrono::milliseconds timeout)
+#endif
+
+void wait_pid_gone(long pid, std::chrono::milliseconds timeout)
 {
     const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+#ifdef _WIN32
+    if (pid <= 0)
+    {
+        return;
+    }
+    HANDLE h = ::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (h == nullptr)
+    {
+        return;
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::max(std::chrono::steady_clock::duration::zero(), deadline - std::chrono::steady_clock::now()));
+    const DWORD wait_rc = ::WaitForSingleObject(h, static_cast<DWORD>(remaining.count()));
+    ::CloseHandle(h);
+    if (wait_rc == WAIT_OBJECT_0)
+    {
+        return;
+    }
+    throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
+#else
     while (std::chrono::steady_clock::now() < deadline)
     {
         if (!process_alive_posix(pid))
@@ -2098,8 +2128,8 @@ void wait_pid_gone_posix(long pid, std::chrono::milliseconds timeout)
         std::this_thread::sleep_for(5ms);
     }
     throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
-}
 #endif
+}
 
 control::LatestValues connected_peer_of(const control::Hub& hub, const std::string& name)
 {
@@ -2436,11 +2466,7 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
             const auto lvB = connected_peer_of(*h, "B");
             // Trigger B's unexpected exit and wait until OS confirms B exited BEFORE sending Stop.
             write_trigger_file(sub / "b.go");
-#ifndef _WIN32
-            wait_pid_gone_posix(pidB, 30s);
-#else
-            static_cast<void>(pidB);
-#endif
+            wait_pid_gone(pidB, 30s);
             const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             require(outB.completion == runner::PeerStopCompletion::Rejected,
                     "early_exit_" + std::to_string(code) + ": B stop must be rejected");
@@ -2503,11 +2529,7 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
             write_trigger_file(sub / "b.selfstop");
-#ifndef _WIN32
-            wait_pid_gone_posix(pidB, 30s);
-#else
-            static_cast<void>(pidB);
-#endif
+            wait_pid_gone(pidB, 30s);
             const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             require(outB.completion == runner::PeerStopCompletion::Rejected, "self_stop: B stop must be rejected");
         });
@@ -2572,11 +2594,7 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
             const auto lvB = connected_peer_of(*h, "B");
             // Kill A first and wait until A is actually gone, then fire B individual stop AND global Stop together!
             write_trigger_file(sub / "a.die");
-#ifndef _WIN32
-            wait_pid_gone_posix(pidA, 30s);
-#else
-            static_cast<void>(pidA);
-#endif
+            wait_pid_gone(pidA, 30s);
             std::promise<runner::PeerStopOutcome> b_done;
             auto b_fut = b_done.get_future();
             runner::PeerStopRequest req;
@@ -2957,11 +2975,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
                 "surviving grandchild must FAIL:\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 "surviving grandchild must set ParticipantRun::reap_unconfirmed");
-#ifndef _WIN32
-        wait_pid_gone_posix(grandchild_pid, 10s);
-#else
-        static_cast<void>(grandchild_pid);
-#endif
+        wait_pid_gone(grandchild_pid, 10s);
     }
 
 #ifndef _WIN32
@@ -3045,7 +3059,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
             while (::waitpid(static_cast<pid_t>(pidB), &status, 0) < 0 && errno == EINTR)
             {
             }
-            wait_pid_gone_posix(pidB, 10s);
+            wait_pid_gone(pidB, 10s);
         }
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
@@ -3811,99 +3825,103 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
         EventCapture cap;
-        launch::EventStreamOptions eopts;
-        eopts.heartbeat = 0ms;
-        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
-        runner::StopRequests stops;
-        runner::RunControls::Observers cobs;
-        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
-        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
-        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
-        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
-
-        std::shared_ptr<control::Hub> hub;
-        std::mutex hub_mu;
-        std::condition_variable hub_cv;
-        launch::RunRequest asked = sim_of(sub);
-        asked.intent.start_paused = true;
-        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
-
         static std::atomic<pid_t> g_p12d_target{0};
         static std::atomic<bool> g_p12d_sent{false};
         static runner::StopRequests* g_p12d_stops = nullptr;
         static runner::RunControls* g_p12d_controls = nullptr;
-        g_p12d_target.store(0);
-        g_p12d_sent.store(false);
-        g_p12d_stops = &stops;
-        g_p12d_controls = &controls;
+        std::optional<launch::RunReport> report_opt;
+        {
+            launch::EventStreamOptions eopts;
+            eopts.heartbeat = 0ms;
+            launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+            runner::StopRequests stops;
+            runner::RunControls::Observers cobs;
+            cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+            cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+            cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
 
-        const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
-            const pid_t t = g_p12d_target.load(std::memory_order_acquire);
-            if (t > 0 && (p == -t || p == t))
-            {
-                if (sig == SIGKILL && p == -t && !g_p12d_sent.exchange(true))
+            std::shared_ptr<control::Hub> hub;
+            std::mutex hub_mu;
+            std::condition_variable hub_cv;
+            launch::RunRequest asked = sim_of(sub);
+            asked.intent.start_paused = true;
+            asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+            g_p12d_target.store(0);
+            g_p12d_sent.store(false);
+            g_p12d_stops = &stops;
+            g_p12d_controls = &controls;
+
+            const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
+                const pid_t t = g_p12d_target.load(std::memory_order_acquire);
+                if (t > 0 && (p == -t || p == t))
                 {
-                    const int rc = ::kill(p, sig);
-                    if (g_p12d_stops != nullptr)
+                    if (sig == SIGKILL && p == -t && !g_p12d_sent.exchange(true))
                     {
-                        g_p12d_stops->request(runner::stop_source::kStopCommand);
+                        const int rc = ::kill(p, sig);
+                        if (g_p12d_stops != nullptr)
+                        {
+                            g_p12d_stops->request(runner::stop_source::kStopCommand);
+                        }
+                        if (g_p12d_controls != nullptr)
+                        {
+                            g_p12d_controls->publish();
+                        }
+                        return rc;
                     }
-                    if (g_p12d_controls != nullptr)
+                    if (g_p12d_sent.load(std::memory_order_acquire) && p == -t)
                     {
-                        g_p12d_controls->publish();
+                        errno = EPERM;
+                        return -1;
                     }
-                    return rc;
                 }
-                if (g_p12d_sent.load(std::memory_order_acquire) && p == -t)
+                return ::kill(p, sig);
+            });
+
+            runner::PeerStopOutcome outB;
+            std::thread driver([&] {
+                cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+                std::shared_ptr<control::Hub> h;
                 {
-                    errno = EPERM;
-                    return -1;
+                    std::unique_lock lock(hub_mu);
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p12d: hub missing");
+                    h = hub;
                 }
-            }
-            return ::kill(p, sig);
-        });
+                const long pidB = read_pid_file(sub / "B.pid");
+                const auto lvB = connected_peer_of(*h, "B");
+                require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p12d: SIGSTOP B failed");
+                g_p12d_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+                outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            });
 
-        runner::PeerStopOutcome outB;
-        std::thread driver([&] {
-            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
-            std::shared_ptr<control::Hub> h;
-            {
-                std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p12d: hub missing");
-                h = hub;
-            }
-            const long pidB = read_pid_file(sub / "B.pid");
-            const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p12d: SIGSTOP B failed");
-            g_p12d_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
-            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
-        });
+            launch::RunLent lent;
+            lent.controls = &controls;
+            lent.events = &stream;
+            runner::RunObservers watching;
+            watching.write_line = [](std::string_view) {};
+            watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                {
+                    const std::lock_guard lock(hub_mu);
+                    hub = h;
+                }
+                hub_cv.notify_all();
+            };
+            report_opt.emplace(launch::run_file(asked, watching, lent));
+            driver.join();
+            g_p12d_target.store(0, std::memory_order_release);
+            g_p12d_stops = nullptr;
+            g_p12d_controls = nullptr;
+        }
 
-        launch::RunLent lent;
-        lent.controls = &controls;
-        lent.events = &stream;
-        runner::RunObservers watching;
-        watching.write_line = [](std::string_view) {};
-        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
-            {
-                const std::lock_guard lock(hub_mu);
-                hub = h;
-            }
-            hub_cv.notify_all();
-        };
-        const launch::RunReport report = launch::run_file(asked, watching, lent);
-        driver.join();
-        g_p12d_target.store(0, std::memory_order_release);
-        g_p12d_stops = nullptr;
-        g_p12d_controls = nullptr;
-
+        const launch::RunReport& report = *report_opt;
         const std::string text = launch::format_run_text(report);
         require(g_p12d_sent.load(), "p12d: SIGKILL hook did not fire");
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
                 "p12d: handed-over forced stop with reap_unconfirmed must FAIL (0 warnings):\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 "p12d: expected reap_unconfirmed == true:\n" + text);
-        for (const std::string& line : cap.lines)
+        for (const std::string& line : cap.snapshot())
         {
             require(line.find("\"participant-forced-stop\"") == std::string::npos,
                     "p12d: premature live participant-forced-stop warning emitted: " + line);
