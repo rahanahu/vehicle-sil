@@ -16,6 +16,7 @@ upstream library is kept here as a `git format-patch` file named
 | SIL Kit | `sil-kit/0008` | Network simulation: exposes `(participantName, controllerName, networkName)` metadata for a `ControllerDescriptor` via `INetworkSimulator::GetControllerMetadata`; see "Patches to SIL Kit" in `docs/dependencies.md` |
 | SIL Kit | `sil-kit/0009` | System controller: destroys the participant before `SilKitController` so VAsio I/O callbacks do not read destroyed controller state on teardown (`launch_can_monitor.coordinated_sync` under ASan); see "Patches to SIL Kit" in `docs/dependencies.md` |
 | SIL Kit | `sil-kit/0010` | Time synchronization: the removal of a synchronized participant reads the time sync policy under its mutex, so it does not race with `StartLifecycle()` (`launch_run.manual_stranger` under TSan); see "Patches to SIL Kit" in `docs/dependencies.md` |
+| SIL Kit | `sil-kit/0011` | Time synchronization: resolves hop-on against the minimum known non-negative peer time before announcing the first step and resends announced-but-unexecuted steps on peer discovery (prevents `0 ms` past-stamped frames or `10 ms` skips at a 1-period boundary); see "Patches to SIL Kit" in `docs/dependencies.md` |
 
 `cmake/VehicleSilDependencies.cmake` copies a submodule that has patches into
 the build tree, applies the patches to the copy and builds the copy.

@@ -234,6 +234,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | 0008 | ネットワークシミュレーターを作る participant（`vehicle_sil_can_bus_simulator`） | `INetworkSimulator::GetControllerMetadata` がなく、シミュレーターが `ControllerDescriptor` から `(participantName, controllerName, networkName)` を解決できない（participant や controller 名で対象を絞る CAN 遮断ルールが一致しない） |
 | 0009 | `sil-kit-system-controller`（`launch_can_monitor.coordinated_sync` が起動する） | AddressSanitizer 有効時に、`WaitForFinalState()` が戻った直後に coordinated の peer が切断されると、`sil-kit-system-controller` が終了時に `stack-use-after-scope` で異常終了することがある |
 | 0010 | 仮想時間の同期をする participant（launcher のコントローラーと実行の ECU） | 同期している participant が抜けるのと同時に lifecycle を始めると、SIL Kit の時間同期のポリシーを共通のロックなしに読み書きする（データ競合。ThreadSanitizer が報告する） |
+| 0011 | 仮想時間の同期をして実行中シミュレーションへ途中参加する participant（および別参加者の参加時に初報済み・未実行のステップを保持している既存 participant） | 既存の peer が最初の正の 1 周期（`timePoint == duration`、例: 5 ms）を保持中に autonomous の participant が途中参加すると、その peer が除外されて 0 ms から開始し過去タイムスタンプのフレームを送るか、別 peer の後続提案（例: 10 ms）へ飛び越す。また、初報済み・未実行の peer を後から発見した参加者へ初報が再送されない |
 
 `vehicle_sil_launch run` が立てる registry と、vehicle-sil のビルドで作った実行ファイルには、全部のパッチが適用されています。
 
@@ -522,7 +523,7 @@ required でない coordinated の participant が、この順になります。
 
 ## SIL Kit へのパッチ
 
-`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8` に `git format-patch` で作ったもので、固定コミットの `v5.0.9` にそのまま適用でき、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010 は上流の単体テストを含みます。
+`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（0001〜0010）および `v5.0.9`（0011）に `git format-patch` で作ったもので、固定コミットの `v5.0.9` に順番にそのまま適用でき、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010 は上流の単体テストを、0011 は上流の単体テストと統合テストの両方を含みます。
 
 | パッチ | 直すもの |
 |---|---|
@@ -536,8 +537,9 @@ required でない coordinated の participant が、この順になります。
 | [0008](#0008-ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する) | ネットワークシミュレーターでコントローラーのサービス記述子メタデータを公開する |
 | [0009](#0009-sil-kit-system-controller-で-silkitcontroller-より先に-participant-を破棄する) | `sil-kit-system-controller` で `SilKitController` より先に participant を破棄する |
 | [0010](#0010-participant-が抜けるときに時間同期のポリシーを-mutex-の下で読む) | participant が抜けるときに、時間同期のポリシーを mutex の下で読む |
+| [0011](#0011-最初のシミュレーションステップを通知する前に途中参加時刻を確定する) | 最初のシミュレーションステップを通知する前に途中参加時刻を確定し、初報済み・未実行のステップも再送する |
 
-**上流への報告**: いずれも未報告です。0001〜0010 が対象とする箇所はいずれも上流の `main` に残っています（v5.0.9 更新時に確認）。
+**上流への報告**: いずれも未報告です。0001〜0011 が対象とする箇所はいずれも上流の `main` に残っています（v5.0.9 更新時に確認）。
 
 ### 0001: LIN の Master が dynamic response のノードを数えない
 
@@ -638,6 +640,24 @@ required でない coordinated の participant が、この順になります。
 **上流の再現テスト**: `Test_TimeSyncService.peer_removal_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy`（パッチに含む）。修正がないと、ThreadSanitizer の下で毎回この競合を報告します。
 
 **検証**: ThreadSanitizer の下で上流の単体テストを実行して確認しています（新しいテストは、修正なしで 5 回中 5 回競合を報告し、修正ありで 10 回中 0 回。`Test_TimeSyncService.*` と `Test_LifecycleService.*` は成功）。あわせて vehicle-sil の `linux-clang-tsan` のテストを確認しています。
+
+### 0011: 最初のシミュレーションステップを通知する前に途中参加時刻を確定する
+
+**内容**: 公開 API、C ABI、VAsio のワイヤプロトコルを変更せずに、`TimeConfiguration::IsHopOn()` と `TimeSyncService`（`SynchronizedPolicy` およびサービス検出ハンドラー）を修正します。
+
+- `TimeConfiguration::IsHopOn()` は `timePoint <= duration` の peer を除外する代わりに、既知の非負 `timePoint`（`>= 0ns`）の最小値を選びます。その最小値が正なら途中参加し、通知済み peer がないか最小値が `0ns` なら通常の `0ns` を維持します。未通知の既知 peer（`-1ns`）は引き続き `OtherParticipantHasLowerTimepoint()` で進行を止めます。
+- `SynchronizedPolicy::RequestNextStep()` は最初の `NextSimTask` を通知する前に `IsHopOn()`（および `AbortHopOnForCoordinatedParticipants()`）を評価し、`IsTimeAdvancePossible()` は `HasAnnouncedStep()` より前の進行を禁止します。壁時計結合は `_firstStepStarted` で開始し、正時刻の途中参加が未開始の壁時計同期点で停止しないようにします。
+- リモートの `ServiceCreated` 検出時に、`TimeSyncService` は 0010 と同様に `_timeSyncPolicyMx` の下で `_timeSyncPolicy` を読み、`HasAnnouncedStep()` が真であれば初報済み・未実行の段階を含めて `CurrentSimStep()`（実行中）または `NextSimStep()`（待機中）を再送します。
+
+**vehicle-sil が必要とする理由**: コントローラーが最初の正の 1 周期（例: ステップ幅 5 ms で 5 ms）を保持しているときに autonomous の仮想時間 participant が途中参加すると、上流の SIL Kit 5.0.9 は `timePoint == duration` のコントローラーを候補から落としていました。ほかに peer がいなければ 0 ms から開始して過去タイムスタンプの CAN フレーム（`timestamp < 受信側 Now`）を送り、すでに 5 ms を完了して 10 ms を提案した別 peer がいれば 10 ms へ飛び越して 5 ms を欠落させていました。また、初報済み・未実行の peer を後から発見した参加者へ初報が再送されませんでした。
+
+**未修正の外部 participant との混在時の制限**: 正の時刻を提案済みの既存未修正 participant とは相互運用できます。ただし、未修正の外部 participant が 1 周期境界に後から参加して `0 ms` を通知した場合、未通知の修正済み参加者も `0 ms` から開始し得ます（`0 ms` を一律に無視すると通常の `0 ms` 共同開始が壊れるためです）。
+
+**上流の再現テスト**: パッチ内の `ITest_HopOnBoundary.first_step_matches_an_executing_peer_at_one_period`、`ITest_HopOnBoundary.later_proposal_cannot_override_an_earlier_open_step`、および `Test_TimeSyncService` 単体テスト（`hop_on_picks_minimum_non_negative_peer_at_one_period_boundary`、`hop_on_before_first_step_executes_resends_announced_step_on_peer_discovery`、`coordinated_participant_aborts_before_announcing_on_one_period_hop_on`、`peer_discovery_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy`、`wall_clock_coupled_hop_on_executes_first_step`）。
+
+**検証**: 上流の統合テスト（`ITest_HopOnBoundary.*` は 0001〜0010 で 10 回中 10 回失敗し `0 ms` / `10 ms` となり、0011 適用後は 10 回中 10 回成功。`ITest_HopOnHopOff.*` も成功）、上流の単体テスト（`Test_TimeSyncService.*` と `Test_LifecycleService.*`、Clang ThreadSanitizer を含む）、および vehicle-sil の `core.hop_on_boundary_*` 回帰テスト（Release と Clang ThreadSanitizer を含む）で確認しています。
+
+**上流への報告**: 未報告です。
 
 ## 上流を更新する手順
 

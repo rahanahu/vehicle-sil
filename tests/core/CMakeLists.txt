@@ -8,6 +8,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_core_tests
   NO_BATCH_SOURCES
     test_communication_ready_gate.cpp
     test_deadline_waiter.cpp
+    test_hop_on_boundary.cpp
     test_participant_configuration.cpp
     test_participant_create.cpp
     test_participant_start.cpp
@@ -20,6 +21,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_core_tests
     test_communication_ready_gate.cpp
     test_deadline_waiter.cpp
     test_failure_check.cpp
+    test_hop_on_boundary.cpp
     test_participant_create.cpp
     test_participant_configuration.cpp
     test_participant_start.cpp

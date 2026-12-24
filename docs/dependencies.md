@@ -234,6 +234,7 @@ The consumer's SIL Kit does not have the patches of "Patches to SIL Kit" applied
 | 0008 | The participant that creates the network simulator (`vehicle_sil_can_bus_simulator`) | `INetworkSimulator::GetControllerMetadata` is unavailable, so the simulator cannot resolve `(participantName, controllerName, networkName)` for a `ControllerDescriptor` (targeted CAN fault rules cannot match controllers by participant or controller name). |
 | 0009 | `sil-kit-system-controller` (used by `launch_can_monitor.coordinated_sync`) | Under AddressSanitizer, `sil-kit-system-controller` can abort at shutdown with `stack-use-after-scope` when a coordinated peer disconnects after `WaitForFinalState()` returns. |
 | 0010 | Participants with virtual time synchronization (the launcher's controller and the ECUs of a run) | A participant that starts its lifecycle while a synchronized participant leaves reads and writes SIL Kit's time sync policy without a common lock (a data race; ThreadSanitizer reports it). |
+| 0011 | Participants with virtual time synchronization that join a running simulation (and existing participants that may hold an announced-but-unexecuted step when another joins) | An autonomous participant joining while an existing peer holds its first positive step (at `timePoint == duration`, e.g. 5 ms) ignores that peer and either starts at 0 ms (sending past-stamped frames) or jumps to another peer's later proposal (e.g. 10 ms). A latecomer discovering an announced-but-unexecuted peer also receives no resend of that peer's initial proposal. |
 
 The registry that `vehicle_sil_launch run` starts, and the executables built with vehicle-sil, have all patches applied.
 
@@ -522,7 +523,7 @@ Nothing tells the joining participant that the other one is gone.
 
 ## Patches to SIL Kit
 
-The patches in `patches/sil-kit/` were created with `git format-patch` on upstream tag `v5.0.8`, apply cleanly to `v5.0.9` (the pinned commit), and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006, 0007, 0008 and 0010 include upstream unit tests.
+The patches in `patches/sil-kit/` were created with `git format-patch` on upstream tag `v5.0.8` (0001–0010) and `v5.0.9` (0011), apply cleanly in order to `v5.0.9` (the pinned commit), and follow the upstream style (clang-format). 0001 includes an upstream integration test, 0006, 0007, 0008 and 0010 include upstream unit tests, and 0011 includes both upstream unit and integration tests.
 
 | Patch | What it fixes |
 |---|---|
@@ -536,8 +537,9 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on upstre
 | [0008](#0008-expose-controller-service-descriptor-metadata-in-the-network-simulator) | Exposes controller service descriptor metadata in the network simulator |
 | [0009](#0009-destroy-the-participant-before-silkitcontroller-in-sil-kit-system-controller) | Destroys the participant before `SilKitController` in `sil-kit-system-controller` |
 | [0010](#0010-read-the-time-sync-policy-under-its-mutex-when-a-participant-leaves) | Reads the time sync policy under its mutex when a participant leaves |
+| [0011](#0011-resolve-hop-on-before-announcing-the-first-simulation-step) | Resolves hop-on before announcing the first simulation step and resends announced-but-unexecuted steps |
 
-**Reported upstream**: None of them yet. The code that 0001–0010 address remains present on upstream `main` (checked at the v5.0.9 update).
+**Reported upstream**: None of them yet. The code that 0001–0011 address remains present on upstream `main` (checked at the v5.0.9 update).
 
 ### 0001: The LIN master does not count dynamic-response nodes
 
@@ -638,6 +640,24 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on upstre
 **Upstream reproduction test**: `Test_TimeSyncService.peer_removal_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy` (in the patch). Under ThreadSanitizer it reports the race on every run without the fix.
 
 **Verification**: Verified with the upstream unit tests under ThreadSanitizer (the new test: 5 of 5 runs report the race without the fix, 0 of 10 with it; `Test_TimeSyncService.*` and `Test_LifecycleService.*` pass) and with the `linux-clang-tsan` tests of vehicle-sil.
+
+### 0011: Resolve hop-on before announcing the first simulation step
+
+**Description**: Updates `TimeConfiguration::IsHopOn()` and `TimeSyncService` (`SynchronizedPolicy` and the service-discovery handler) without changing public APIs, the C ABI, or the VAsio wire protocol:
+
+- `TimeConfiguration::IsHopOn()` picks the minimum known non-negative peer `timePoint` (`>= 0ns`) instead of filtering out peers with `timePoint <= duration`. When that minimum is positive, the participant hops on to it; when there are no announced peers or the minimum is `0ns`, it keeps `0ns`. Known peers that have not yet advertised (`-1ns`) still block execution through `OtherParticipantHasLowerTimepoint()`.
+- `SynchronizedPolicy::RequestNextStep()` resolves `IsHopOn()` (and `AbortHopOnForCoordinatedParticipants()`) before sending the first `NextSimTask`, `IsTimeAdvancePossible()` forbids advancing before `HasAnnouncedStep()`, and wall-clock coupling starts on `_firstStepStarted` so positive-time hop-on does not block on an unstarted wall-clock sync point.
+- On remote `ServiceCreated` discovery, `TimeSyncService` reads `_timeSyncPolicy` under `_timeSyncPolicyMx` (matching 0010) and resends `CurrentSimStep()` (if executing) or `NextSimStep()` (if waiting) whenever `HasAnnouncedStep()` is true, including participants that have already announced their first step while waiting to execute it.
+
+**Why vehicle-sil needs it**: When an autonomous virtual-time participant joins while the controller holds the first positive period open (for example 5 ms with a 5 ms step), upstream SIL Kit 5.0.9 dropped the controller's `timePoint == duration` proposal. Without another peer, the joiner started at 0 ms and emitted past-stamped CAN frames (`timestamp < receiver Now`); with another peer that had already completed 5 ms and proposed 10 ms, the joiner jumped to 10 ms and skipped 5 ms. Latecomers discovering an announced-but-unexecuted peer also received no initial proposal resend.
+
+**Mixed-mode limitation with unmodified external participants**: Existing unmodified participants that have already proposed a positive time interoperate with patched joiners. However, an unmodified external participant that joins late at a 1-period boundary and advertises `0 ms` can still cause an unannounced patched joiner to start at `0 ms`: ignoring `0 ms` unconditionally would break normal `0 ms` joint startup.
+
+**Upstream reproduction test**: `ITest_HopOnBoundary.first_step_matches_an_executing_peer_at_one_period`, `ITest_HopOnBoundary.later_proposal_cannot_override_an_earlier_open_step`, and the `Test_TimeSyncService` unit tests (`hop_on_picks_minimum_non_negative_peer_at_one_period_boundary`, `hop_on_before_first_step_executes_resends_announced_step_on_peer_discovery`, `coordinated_participant_aborts_before_announcing_on_one_period_hop_on`, `peer_discovery_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy`, `wall_clock_coupled_hop_on_executes_first_step`) in the patch.
+
+**Verification**: Verified with the upstream integration tests (`ITest_HopOnBoundary.*` fails 10 of 10 runs on 0001–0010 with `0 ms` and `10 ms`, passes 10 of 10 with 0011; `ITest_HopOnHopOff.*` passes), upstream unit tests (`Test_TimeSyncService.*` and `Test_LifecycleService.*`, including under Clang ThreadSanitizer), and the vehicle-sil `core.hop_on_boundary_*` regression tests (including Release and Clang ThreadSanitizer).
+
+**Reported upstream**: Not yet.
 
 ## Updating the upstream version
 

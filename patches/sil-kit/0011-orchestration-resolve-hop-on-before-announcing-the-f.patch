@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rahanahu <rahanahu@gmail.com>
+Date: Fri, 25 Dec 2026 02:38:21 +0900
+Subject: [PATCH] orchestration: resolve hop-on before announcing the first
+ simulation step
+
+TimeConfiguration::IsHopOn() previously considered only peers whose
+timePoint strictly exceeded their step duration (`timePoint > duration`).
+When a participant joined while an existing peer held its first positive
+step (for example `timePoint == duration == 5ms`), that peer was ignored:
+the joiner started at 0ms when no other peer had proposed a later step,
+or jumped to 10ms when another peer had already proposed 10ms, producing
+past-stamped messages or skipping the open 5ms step.
+
+In addition, SynchronizedPolicy evaluated hop-on inside
+AdvanceTimeAndExecuteSimStep() only after RequestNextStep() had already
+announced 0ns and IsTimeAdvancePossible() had checked advance conditions,
+and TimeSyncService only resent its NextSimTask to newly discovered peers
+once CurrentSimStep().timePoint >= 0ns (omitting participants that had
+already announced their first step while waiting to execute it).
+
+Fix all three in the distributed time-sync state machine:
+- Select the minimum known non-negative peer timePoint in
+  TimeConfiguration::IsHopOn(); hop on when it is positive, otherwise
+  keep 0ns. Unannounced peers (`-1ns`) still block execution via
+  OtherParticipantHasLowerTimepoint().
+- Resolve IsHopOn() (and AbortHopOnForCoordinatedParticipants()) inside
+  SynchronizedPolicy::RequestNextStep() before announcing the first step,
+  forbid advancing before HasAnnouncedStep(), and start wall-clock
+  coupling on `_firstStepStarted` so positive-time hop-on does not block
+  on an unstarted wall-clock sync point.
+- On remote ServiceCreated discovery, read `_timeSyncPolicy` under
+  `_timeSyncPolicyMx` (matching the peer-removal synchronization) and
+  resend CurrentSimStep() / NextSimStep() whenever HasAnnouncedStep() is
+  true, including announced-but-unexecuted participants.
+---
+ SilKit/IntegrationTests/ITest_HopOnHopOff.cpp |  72 +++++++++
+ .../orchestration/Test_TimeSyncService.cpp    | 145 ++++++++++++++++++
+ .../orchestration/TimeConfiguration.cpp       |  20 +--
+ .../orchestration/TimeSyncService.cpp         |  47 ++++--
+ 4 files changed, 258 insertions(+), 26 deletions(-)
+
+diff --git a/SilKit/IntegrationTests/ITest_HopOnHopOff.cpp b/SilKit/IntegrationTests/ITest_HopOnHopOff.cpp
+index 087d85b3..1a653bcc 100644
+--- a/SilKit/IntegrationTests/ITest_HopOnHopOff.cpp
++++ b/SilKit/IntegrationTests/ITest_HopOnHopOff.cpp
+@@ -541,4 +541,76 @@ TEST_F(ITest_HopOnHopOff, test_HopOnHopOff_Autonomous_To_Autonomous)
+     StopRegistry();
+ }
+ 
++
++// Hold async steps open. Do not rely on wall-clock delays or the order of I/O threads.
++class HopOnProbe
++{
++public:
++    using Time = std::chrono::nanoseconds;
++
++    HopOnProbe(const std::string& uri, const std::string& name, Time holdAt, bool deferReady = false)
++        : participant{SilKit::CreateParticipant(ParticipantConfigurationFromString("{}"), name, uri)}
++        , lifecycle{participant->CreateLifecycleService({OperationMode::Autonomous})}
++        , time{lifecycle->CreateTimeSyncService()}
++    {
++        if (deferReady)
++        {
++            lifecycle->SetCommunicationReadyHandlerAsync([this] { ready.set_value(); });
++        }
++        time->SetSimulationStepHandlerAsync([this, holdAt](Time now, Time) {
++            if (now < holdAt)
++            {
++                time->CompleteSimulationStep();
++                return;
++            }
++            held.set_value(now);
++        }, 5ms);
++        done = lifecycle->StartLifecycle();
++    }
++
++    ~HopOnProbe()
++    {
++        lifecycle->Stop("test complete");
++        EXPECT_EQ(done.wait_for(5s), std::future_status::ready);
++    }
++
++    auto HeldTime() -> Time
++    {
++        auto result = held.get_future();
++        return result.wait_for(5s) == std::future_status::ready ? result.get() : Time::min();
++    }
++
++    std::promise<void> ready;
++    std::promise<Time> held;
++    std::future<ParticipantState> done;
++    std::unique_ptr<SilKit::IParticipant> participant;
++    ILifecycleService* lifecycle;
++    ITimeSyncService* time;
++};
++
++TEST(ITest_HopOnBoundary, first_step_matches_an_executing_peer_at_one_period)
++{
++    auto registry = SilKit::Vendor::Vector::CreateSilKitRegistry(ParticipantConfigurationFromString("{}"));
++    const auto uri = registry->StartListening("silkit://127.0.0.1:0");
++    HopOnProbe a{uri, "A", 5ms};
++    ASSERT_EQ(a.HeldTime(), 5ms);
++    HopOnProbe b{uri, "B", 0ms};
++    EXPECT_EQ(b.HeldTime(), 5ms);
++}
++
++TEST(ITest_HopOnBoundary, later_proposal_cannot_override_an_earlier_open_step)
++{
++    auto registry = SilKit::Vendor::Vector::CreateSilKitRegistry(ParticipantConfigurationFromString("{}"));
++    const auto uri = registry->StartListening("silkit://127.0.0.1:0");
++    HopOnProbe a{uri, "A", 5ms, true};
++    ASSERT_EQ(a.ready.get_future().wait_for(5s), std::future_status::ready);
++    HopOnProbe x{uri, "X", 10ms, true};
++    ASSERT_EQ(x.ready.get_future().wait_for(5s), std::future_status::ready);
++    x.lifecycle->CompleteCommunicationReadyHandlerAsync();
++    a.lifecycle->CompleteCommunicationReadyHandlerAsync();
++    ASSERT_EQ(a.HeldTime(), 5ms);
++    HopOnProbe b{uri, "B", 0ms};
++    EXPECT_EQ(b.HeldTime(), 5ms);
++}
++
+ } // anonymous namespace
+diff --git a/SilKit/source/services/orchestration/Test_TimeSyncService.cpp b/SilKit/source/services/orchestration/Test_TimeSyncService.cpp
+index 820962e9..255aaa5b 100644
+--- a/SilKit/source/services/orchestration/Test_TimeSyncService.cpp
++++ b/SilKit/source/services/orchestration/Test_TimeSyncService.cpp
+@@ -408,6 +408,151 @@ TEST_F(Test_TimeSyncService, peer_removal_while_the_lifecycle_starts_does_not_ra
+     EXPECT_EQ(std::find(synchronized.begin(), synchronized.end(), "Hopper"), synchronized.end());
+ }
+ 
++TEST_F(Test_TimeSyncService, hop_on_picks_minimum_non_negative_peer_at_one_period_boundary)
++{
++    std::vector<std::chrono::nanoseconds> simulationStepNows;
++    lifecycleService->SetLifecycleConfiguration(LifecycleConfiguration{OperationMode::Autonomous});
++    timeSyncService->SetSimulationStepHandlerAsync(
++        [&simulationStepNows](auto now, auto) { simulationStepNows.emplace_back(now); }, 5ms);
++
++    lifecycleService->SetTimeSyncActive(true);
++    auto* config = timeSyncService->GetTimeConfiguration();
++    config->AddSynchronizedParticipant("P1");
++    config->AddSynchronizedParticipant("P2");
++    config->OnReceiveNextSimStep("P1", {5ms, 5ms});
++    config->OnReceiveNextSimStep("P2", {10ms, 5ms});
++
++    (void)lifecycleService->StartLifecycle();
++
++    ASSERT_EQ(sentNextSimTasks.size(), 1u);
++    EXPECT_EQ(sentNextSimTasks[0].timePoint, 5ms);
++    ASSERT_EQ(simulationStepNows.size(), 1u);
++    EXPECT_EQ(simulationStepNows[0], 5ms);
++}
++
++TEST_F(Test_TimeSyncService, hop_on_before_first_step_executes_resends_announced_step_on_peer_discovery)
++{
++    using SilKit::Core::Discovery::ServiceDiscoveryEvent;
++
++    ASSERT_EQ(serviceDiscoveryHandlers.size(), 1u);
++
++    std::vector<std::chrono::nanoseconds> simulationStepNows;
++    lifecycleService->SetLifecycleConfiguration(LifecycleConfiguration{OperationMode::Autonomous});
++    timeSyncService->SetSimulationStepHandlerAsync(
++        [&simulationStepNows](auto now, auto) { simulationStepNows.emplace_back(now); }, 5ms);
++
++    // P1 holds 5ms; P2 is known but has not announced yet.
++    auto* config = timeSyncService->GetTimeConfiguration();
++    config->AddSynchronizedParticipant("P1");
++    config->AddSynchronizedParticipant("P2");
++    config->OnReceiveNextSimStep("P1", {5ms, 5ms});
++
++    lifecycleService->SetTimeSyncActive(true);
++    (void)lifecycleService->StartLifecycle();
++
++    // Announced 5ms, waiting for P2 before executing step 1.
++    ASSERT_EQ(sentNextSimTasks.size(), 1u);
++    EXPECT_EQ(sentNextSimTasks[0].timePoint, 5ms);
++    EXPECT_TRUE(simulationStepNows.empty());
++
++    // A latecomer discovers this participant before its first step has executed: resend 5ms.
++    serviceDiscoveryHandlers[0](ServiceDiscoveryEvent::Type::ServiceCreated, MakeTimeSyncServiceDescriptor());
++    ASSERT_EQ(sentNextSimTasks.size(), 2u);
++    EXPECT_EQ(sentNextSimTasks[1].timePoint, 5ms);
++    EXPECT_TRUE(simulationStepNows.empty());
++
++    // Once both P2 and Hopper advertise 5ms, the first step executes at 5ms.
++    NiceMock<MockServiceEndpoint> peer2{"P2", "N1", "C1"};
++    NiceMock<MockServiceEndpoint> hopper{"Hopper", "N1", "C1"};
++    timeSyncService->ReceiveMsg(&peer2, {5ms, 5ms});
++    EXPECT_TRUE(simulationStepNows.empty());
++    timeSyncService->ReceiveMsg(&hopper, {5ms, 5ms});
++    ASSERT_EQ(simulationStepNows.size(), 1u);
++    EXPECT_EQ(simulationStepNows[0], 5ms);
++}
++
++TEST_F(Test_TimeSyncService, coordinated_participant_aborts_before_announcing_on_one_period_hop_on)
++{
++    std::vector<std::chrono::nanoseconds> simulationStepNows;
++    timeSyncService->SetSimulationStepHandlerAsync(
++        [&simulationStepNows](auto now, auto) { simulationStepNows.emplace_back(now); }, 5ms);
++
++    EXPECT_CALL(participant.mockSystemController, AbortSimulation()).Times(1);
++
++    lifecycleService->SetTimeSyncActive(true);
++    (void)lifecycleService->StartLifecycle();
++
++    auto* config = timeSyncService->GetTimeConfiguration();
++    config->AddSynchronizedParticipant("P1");
++    config->OnReceiveNextSimStep("P1", {5ms, 5ms});
++
++    lifecycleService->NewSystemState(SystemState::ServicesCreated);
++    lifecycleService->NewSystemState(SystemState::CommunicationInitializing);
++    lifecycleService->NewSystemState(SystemState::CommunicationInitialized);
++    lifecycleService->NewSystemState(SystemState::ReadyToRun);
++    lifecycleService->NewSystemState(SystemState::Running);
++
++    EXPECT_TRUE(sentNextSimTasks.empty());
++    EXPECT_TRUE(simulationStepNows.empty());
++}
++
++TEST_F(Test_TimeSyncService, peer_discovery_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy)
++{
++    using SilKit::Core::Discovery::ServiceDiscoveryEvent;
++
++    ASSERT_EQ(serviceDiscoveryHandlers.size(), 1u);
++    timeSyncService->SetSimulationStepHandler([](auto, auto) {}, 1ms);
++
++    // Mirror the removal test: ServiceCreated on the I/O thread overlaps with StartLifecycle() setting up
++    // the time sync policy on the caller thread. ThreadSanitizer verifies that reading the policy and
++    // HasAnnouncedStep() is ordered by _timeSyncPolicyMx.
++    std::atomic<bool> created{false};
++    std::thread ioWorker{[this, &created] {
++        serviceDiscoveryHandlers[0](ServiceDiscoveryEvent::Type::ServiceCreated, MakeTimeSyncServiceDescriptor());
++        created.store(true, std::memory_order_relaxed);
++    }};
++    while (!created.load(std::memory_order_relaxed))
++    {
++        std::this_thread::yield();
++    }
++    lifecycleService->SetTimeSyncActive(true);
++    (void)lifecycleService->StartLifecycle();
++    ioWorker.join();
++
++    const auto synchronized = timeSyncService->GetTimeConfiguration()->GetSynchronizedParticipantNames();
++    EXPECT_NE(std::find(synchronized.begin(), synchronized.end(), "Hopper"), synchronized.end());
++    EXPECT_TRUE(sentNextSimTasks.empty());
++}
++
++TEST_F(Test_TimeSyncService, wall_clock_coupled_hop_on_executes_first_step)
++{
++    timeSyncService.reset();
++    lifecycleService.reset();
++    lifecycleService = std::make_unique<LifecycleService>(&participant);
++    lifecycleService->SetLifecycleConfiguration(LifecycleConfiguration{OperationMode::Autonomous});
++    timeSyncService =
++        std::make_unique<TimeSyncService>(&participant, &timeProvider, healthCheckConfig, lifecycleService.get(), 1.0);
++    lifecycleService->SetTimeSyncService(timeSyncService.get());
++
++    std::vector<std::chrono::nanoseconds> simulationStepNows;
++    timeSyncService->SetSimulationStepHandlerAsync(
++        [&simulationStepNows](auto now, auto) { simulationStepNows.emplace_back(now); }, 5ms);
++
++    auto* config = timeSyncService->GetTimeConfiguration();
++    config->AddSynchronizedParticipant("P1");
++    config->OnReceiveNextSimStep("P1", {5ms, 5ms});
++
++    lifecycleService->SetTimeSyncActive(true);
++    (void)lifecycleService->StartLifecycle();
++
++    ASSERT_EQ(sentNextSimTasks.size(), 1u);
++    EXPECT_EQ(sentNextSimTasks[0].timePoint, 5ms);
++    ASSERT_EQ(simulationStepNows.size(), 1u);
++    EXPECT_EQ(simulationStepNows[0], 5ms);
++
++    timeSyncService->StopTime();
++}
++
+ // A remote TimeSyncService descriptor advertising (or not) that it requests dynamic simulation step
+ // sizes. timeSyncActive is intentionally left unset because the dynamic-step reaction is independent
+ // of the time-sync membership handling.
+diff --git a/SilKit/source/services/orchestration/TimeConfiguration.cpp b/SilKit/source/services/orchestration/TimeConfiguration.cpp
+index df3072b1..28119687 100644
+--- a/SilKit/source/services/orchestration/TimeConfiguration.cpp
++++ b/SilKit/source/services/orchestration/TimeConfiguration.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include "services/orchestration/TimeConfiguration.hpp"
++#include <optional>
+ #include "services/logging/LoggerMessage.hpp"
+ 
+ namespace SilKit {
+@@ -236,22 +237,21 @@ bool TimeConfiguration::IsHopOn()
+ 
+     if (_currentTask.timePoint == -1ns) // On initial time
+     {
+-        std::chrono::nanoseconds minimalOtherTime = std::chrono::nanoseconds::max();
++        // A participant joining at a boundary must not overtake the slowest known peer.
++        // Peers that have not advertised yet still block execution via OtherParticipantHasLowerTimepoint.
++        std::optional<std::chrono::nanoseconds> minimalOtherTime;
+         for (const auto& otherTask : _otherNextTasks)
+         {
+-            // Any other participant has already advanced further that its duration -> HopOn
+-            if (otherTask.second.timePoint > otherTask.second.duration)
++            const auto time = otherTask.second.timePoint;
++            if (time >= 0ns && (!minimalOtherTime || time < *minimalOtherTime))
+             {
+-                _hoppedOn = true;
+-                if (otherTask.second.timePoint < minimalOtherTime)
+-                {
+-                    minimalOtherTime = otherTask.second.timePoint;
+-                }
++                minimalOtherTime = time;
+             }
+         }
+-        if (_hoppedOn)
++        if (minimalOtherTime && *minimalOtherTime > 0ns)
+         {
+-            _myNextTask.timePoint = minimalOtherTime;
++            _hoppedOn = true;
++            _myNextTask.timePoint = *minimalOtherTime;
+             _logger->MakeMessage(Logging::Level::Debug, TopicOf(*this))
+                 .SetMessage("Simulation time already advanced. Starting at {}ns", _myNextTask.timePoint.count())
+                 .Dispatch();
+diff --git a/SilKit/source/services/orchestration/TimeSyncService.cpp b/SilKit/source/services/orchestration/TimeSyncService.cpp
+index dc2dd52e..92c7e5c6 100644
+--- a/SilKit/source/services/orchestration/TimeSyncService.cpp
++++ b/SilKit/source/services/orchestration/TimeSyncService.cpp
+@@ -42,6 +42,10 @@ public:
+     virtual ~ITimeSyncPolicy() = default;
+     virtual void Initialize() = 0;
+     virtual void RequestNextStep() = 0;
++    virtual bool HasAnnouncedStep() const
++    {
++        return false;
++    }
+     virtual void SetSimStepCompleted() = 0;
+     virtual auto IsExecutingSimStep() -> bool = 0;
+     virtual void ReceiveNextSimTask(const Core::IServiceEndpoint* from, const NextSimTask& task) = 0;
+@@ -92,12 +96,23 @@ public:
+         return _isExecutingSimStep;
+     }
+ 
++    bool HasAnnouncedStep() const override
++    {
++        return _lastSentNextSimTask >= 0ns;
++    }
++
+     void RequestNextStep() override
+     {
+         // ensure that calls to Stop()/Pause() in a SimTask won't send out a new step and eventually call the SimTask again
+         if (_controller.State() == ParticipantState::Running && !_controller.StopRequested()
+             && !_controller.PauseRequested())
+         {
++            // Resolve the first proposal before advertising it. Existing participants
++            // have had the opportunity to reply during the ServicesCreated barrier.
++            if (!HasAnnouncedStep() && _configuration->IsHopOn() && _controller.AbortHopOnForCoordinatedParticipants())
++            {
++                return;
++            }
+             if (_lastSentNextSimTask
+                 != _configuration->NextSimStep().timePoint) // Prevent sending same step more than once
+             {
+@@ -173,7 +188,7 @@ private:
+     bool IsTimeAdvancePossible()
+     {
+         // Deferred execution of this callback was initiated, but simulation stopped/paused in the meantime
+-        if (_controller.State() != ParticipantState::Running)
++        if (!HasAnnouncedStep() || _controller.State() != ParticipantState::Running)
+         {
+             return false;
+         }
+@@ -199,7 +214,7 @@ private:
+         }
+ 
+         // With real-time sync, the time advance is not possible if less then current real-time.
+-        if (_controller.IsCoupledToWallClock())
++        if (_firstStepStarted && _controller.IsCoupledToWallClock())
+         {
+             if (_configuration->NextSimStep().timePoint > _controller.GetCurrentWallClockSyncPoint())
+             {
+@@ -252,17 +267,9 @@ private:
+     {
+         if (_controller.State() == ParticipantState::Paused || _controller.State() == ParticipantState::Running)
+         {
+-            if (!_hopOnEvaluated)
++            if (!_firstStepStarted)
+             {
+-                _hopOnEvaluated = true;
+-                if (_configuration->IsHopOn())
+-                {
+-                    if (_controller.AbortHopOnForCoordinatedParticipants())
+-                    {
+-                        // Prevent that the sim task is triggered
+-                        return;
+-                    }
+-                }
++                _firstStepStarted = true;
+                 if (_controller.IsCoupledToWallClock())
+                 {
+                     // Start the wall clock coupling thread, possibly with an offset in case of an hop-on.
+@@ -283,7 +290,7 @@ private:
+     std::chrono::nanoseconds _lastSentNextSimTask{-1ns};
+     Core::IParticipantInternal* _participant;
+     TimeConfiguration* _configuration;
+-    bool _hopOnEvaluated = false;
++    bool _firstStepStarted = false;
+ };
+ 
+ TimeSyncService::TimeSyncService(Core::IParticipantInternal* participant, ITimeProvider* timeProvider,
+@@ -386,8 +393,16 @@ TimeSyncService::TimeSyncService(Core::IParticipantInternal* participant, ITimeP
+ 
+                         _timeConfiguration.AddSynchronizedParticipant(descriptorParticipantName);
+ 
+-                        // If our time has advanced, we just added a late-joining participant.
+-                        if (_timeConfiguration.CurrentSimStep().timePoint >= 0ns)
++                        // Even a participant waiting to execute its first step may already
++                        // have sent a proposal before this peer subscribed. Read the policy
++                        // under its mutex because StartLifecycle() may be setting it up on
++                        // another thread.
++                        ITimeSyncPolicy* timeSyncPolicy{nullptr};
++                        {
++                            std::lock_guard<decltype(_timeSyncPolicyMx)> lock{_timeSyncPolicyMx};
++                            timeSyncPolicy = _timeSyncPolicy.get();
++                        }
++                        if (timeSyncPolicy != nullptr && timeSyncPolicy->HasAnnouncedStep())
+                         {
+                             // Resend our NextSimTask again because it is not assured that the late-joiner has seen our last update.
+                             // At this point, the late-joiner will receive it because its TimeSyncPolicy is configured when the
+@@ -396,7 +411,7 @@ TimeSyncService::TimeSyncService(Core::IParticipantInternal* participant, ITimeP
+                                 .SetMessage("Participant is joining an already running simulation. Resending our NextSimTask.")
+                                 .Dispatch();
+ 
+-                            if (GetTimeSyncPolicy()->IsExecutingSimStep())
++                            if (timeSyncPolicy->IsExecutingSimStep())
+                             {
+                                 _logger->MakeMessage(Logging::Level::Debug, TopicOf(*this))
+                                     .SetMessage("Sending currently executing simulation step")
