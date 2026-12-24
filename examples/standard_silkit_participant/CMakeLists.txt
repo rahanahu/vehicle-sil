@@ -3,7 +3,7 @@
 # Standalone build against an official Vector SIL Kit SDK (zero vehicle-sil dependencies):
 #   cmake -S examples/standard_silkit_participant -B /tmp/build-std-peer -G Ninja \
 #     -DCMAKE_BUILD_TYPE=Release \
-#     -DCMAKE_PREFIX_PATH=/path/to/SilKit-5.0.8-.../SilKit
+#     -DCMAKE_PREFIX_PATH=/path/to/SilKit-5.0.9-.../SilKit
 #   cmake --build /tmp/build-std-peer
 #
 # When included from the vehicle-sil top-level CMake build, the existing SilKit::SilKit target

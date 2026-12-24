@@ -17,14 +17,14 @@ vehicle-sil のヘッダーやライブラリを一切使わず、標準の [Vec
 
 ## 公式 Vector SIL Kit SDK でビルドする
 
-公式の Vector SIL Kit リリースアーカイブ（例: `SilKit-5.0.8-ubuntu-24.04-x86_64-gcc.zip`）を展開し、`include/`、`lib/`、`lib/cmake/SilKit/SilKitConfig.cmake` を含む `SilKit/` ディレクトリを用意します。
+公式の Vector SIL Kit リリースアーカイブ（例: `SilKit-5.0.9-ubuntu-24.04-x86_64-gcc.zip`）を展開し、`include/`、`lib/`、`lib/cmake/SilKit/SilKitConfig.cmake` を含む `SilKit/` ディレクトリを用意します。
 
 vehicle-sil のビルドツリーの外で、展開した SDK を指定してサンプルを configure・ビルドします。
 
 ```sh
 cmake -S examples/standard_silkit_participant -B /tmp/build-std-peer -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=/path/to/SilKit-5.0.8-ubuntu-24.04-x86_64-gcc/SilKit
+  -DCMAKE_PREFIX_PATH=/path/to/SilKit-5.0.9-ubuntu-24.04-x86_64-gcc/SilKit
 cmake --build /tmp/build-std-peer
 ```
 

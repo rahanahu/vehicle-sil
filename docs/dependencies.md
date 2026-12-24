@@ -18,7 +18,7 @@ vehicle-sil includes the upstream library SIL Kit as a Git submodule, pinned to 
 
 | Library | Path | Pinned commit | Origin | License |
 |---|---|---|---|---|
-| Vector SIL Kit | `external/sil-kit` | `52ad61d5399483c395585d5feee89d2e89fc74b1` | Tag `v5.0.8` | MIT |
+| Vector SIL Kit | `external/sil-kit` | `eefec0bd6ab999195094b5f27fb55617fdabadd5` | Tag `v5.0.9` | MIT |
 
 SIL Kit has submodules of its own (`ThirdParty/asio`, `fmt`, `spdlog`, `googletest`), so you need `git submodule update --init --recursive`. FetchContent does this automatically.
 
@@ -218,7 +218,7 @@ Patches are applied with `--ignore-whitespace`, so they also apply to a submodul
 
 ### When the consumer already defines `SilKit::SilKit`
 
-If the consumer already defines `SilKit::SilKit`, SIL Kit is not added. Only v5.0.8 is verified. Older SIL Kit versions lack some of the behavior that vehicle-sil relies on (see "[SIL Kit versions that can be mixed](#sil-kit-versions-that-can-be-mixed)").
+If the consumer already defines `SilKit::SilKit`, SIL Kit is not added. Only v5.0.9 is verified. Older SIL Kit versions lack some of the behavior that vehicle-sil relies on (see "[SIL Kit versions that can be mixed](#sil-kit-versions-that-can-be-mixed)").
 
 The consumer's SIL Kit does not have the patches of "Patches to SIL Kit" applied. A patch takes effect only if it is applied to the SIL Kit of the process in the table below. The same applies when another tool (CANoe, the `sil-kit-registry` that ships with SIL Kit and others) plays the role of that process.
 
@@ -257,7 +257,7 @@ With `VEHICLE_SIL_STATIC=ON`, SIL Kit becomes a static library, and static linki
 |---|---|
 | `SilKit::SilKit` | SIL Kit itself. A shared library by default (static with `VEHICLE_SIL_STATIC=ON`). In Debug it is `libSilKitd.so` / `SilKitd.dll`. The output directory is `${CMAKE_BINARY_DIR}/$<CONFIG>`. |
 | `sil-kit-registry` | The registry executable. It links SIL Kit statically, so it needs no shared library. |
-| `rapidyaml` | The YAML/JSON parser that SIL Kit builds from `ThirdParty/rapidyaml` (MIT; static library). `vehicle_sil::can_netsim` and `vehicle_sil::launch` use it to read configuration files, and `vehicle_sil::core` uses it to add vehicle-sil's defaults to the SIL Kit configuration it is given (`merged_participant_configuration()`). |
+| `rapidyaml` | The YAML/JSON parser that SIL Kit builds from `SilKitConfig/ThirdParty/rapidyaml` (MIT; static library). `vehicle_sil::can_netsim` and `vehicle_sil::launch` use it to read configuration files, and `vehicle_sil::core` uses it to add vehicle-sil's defaults to the SIL Kit configuration it is given (`merged_participant_configuration()`). |
 
 When SIL Kit is not added from the submodule (the consumer already defines `SilKit::SilKit`), there is no `rapidyaml` target, so `vehicle_sil::can_netsim`, `vehicle_sil_can_bus_simulator`, `vehicle_sil::launch` and `vehicle_sil_launch` are not created. `vehicle_sil::core` is created, but uses the SIL Kit configuration it is given as it is: it adds no defaults and does not check the name, the registry URI or `DynamicSimulationStep` (see "SIL Kit configuration defaults" in [internals/core.md](internals/core.md#sil-kit-configuration-defaults)).
 
@@ -398,7 +398,7 @@ A LIN controller in Sleep discards received frames (`LinTransmission`), the go-t
 
 A dynamic-response slave receives every frame, with the status it was sent with, regardless of its Rx configuration. `SilKitLinPort` passes on the frames that are Ok (except the go-to-sleep frame), and `LinSlave` passes on only the subscribed IDs.
 
-`SendDynamicResponse` sends the other controllers an update that makes the response of that ID `TxUnconditional`. The v5.0.8 master counted this as a responding node in `SendFrameHeader`, so once 2 dynamic-response slaves had each responded once to the same ID, it stopped sending that header and reported `LIN_RX_ERROR` instead. Patch 0001 makes it not count dynamic-response nodes (see "Patches to SIL Kit").
+`SendDynamicResponse` sends the other controllers an update that makes the response of that ID `TxUnconditional`. The upstream master (including v5.0.8 and v5.0.9) counted this as a responding node in `SendFrameHeader`, so once 2 dynamic-response slaves had each responded once to the same ID, it stopped sending that header and reported `LIN_RX_ERROR` instead. Patch 0001 makes it not count dynamic-response nodes (see "Patches to SIL Kit").
 
 When 2 nodes respond to the same header, the master receives both responses as `LIN_RX_OK` (`LIN_TX_OK` for a frame the master sends). Trivial simulation does not treat the collision as an error (upstream's tests also list this as a known issue). `LinMaster` reports Error when a second response arrives in one slot.
 
@@ -410,7 +410,7 @@ The SIL Kit `SendMsg` only queues the transmission as a task on the I/O thread. 
 
 ## SIL Kit versions that can be mixed
 
-Only v5.0.8 is verified, for the consumer's `SilKit::SilKit`, for participants on other computers and for registries started outside vehicle-sil alike. Since 4.0.5, SIL Kit guarantees that participants of different versions can connect, but some of the behavior vehicle-sil relies on came in later versions. The table below is taken from the SIL Kit change log; it has not been tested with older versions.
+Only v5.0.9 is verified, for the consumer's `SilKit::SilKit`, for participants on other computers and for registries started outside vehicle-sil alike. Since 4.0.5, SIL Kit guarantees that participants of different versions can connect, but some of the behavior vehicle-sil relies on came in later versions. The table below is taken from the SIL Kit change log; it has not been tested with older versions.
 
 | Version | Behavior introduced | With an older version |
 |---|---|---|
@@ -522,7 +522,7 @@ Nothing tells the joining participant that the other one is gone.
 
 ## Patches to SIL Kit
 
-The patches in `patches/sil-kit/` were created with `git format-patch` on the upstream tag `v5.0.8` (the pinned commit) and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006, 0007, 0008 and 0010 include upstream unit tests.
+The patches in `patches/sil-kit/` were created with `git format-patch` on upstream tag `v5.0.8`, apply cleanly to `v5.0.9` (the pinned commit), and follow the upstream style (clang-format). 0001 includes an upstream integration test, and 0006, 0007, 0008 and 0010 include upstream unit tests.
 
 | Patch | What it fixes |
 |---|---|
@@ -537,7 +537,7 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on the up
 | [0009](#0009-destroy-the-participant-before-silkitcontroller-in-sil-kit-system-controller) | Destroys the participant before `SilKitController` in `sil-kit-system-controller` |
 | [0010](#0010-read-the-time-sync-policy-under-its-mutex-when-a-participant-leaves) | Reads the time sync policy under its mutex when a participant leaves |
 
-**Reported upstream**: None of them yet. The code that 0001, 0002, 0004 and 0005 change is the same on upstream `main` (for 0003, 0006, 0007, 0008, 0009 and 0010, upstream `main` has not been checked).
+**Reported upstream**: None of them yet. The code that 0001–0010 address remains present on upstream `main` (checked at the v5.0.9 update).
 
 ### 0001: The LIN master does not count dynamic-response nodes
 

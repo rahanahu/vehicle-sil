@@ -36,7 +36,7 @@ SILKIT_LICENSES = [
 ]
 # rapidyaml is one amalgamated header; the notices of what it holds (rapidyaml, c4core, fast_float, debugbreak, ...)
 # are comments in it.
-RAPIDYAML = "ThirdParty/rapidyaml/rapidyaml.hpp"
+RAPIDYAML = "SilKitConfig/ThirdParty/rapidyaml/rapidyaml.hpp"
 # What a Linux executable of the archive may need besides the libraries in bin/.
 LINUX_SYSTEM_LIBRARIES = {
     "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2",
