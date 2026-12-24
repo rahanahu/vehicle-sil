@@ -345,17 +345,17 @@ index d2fabd74..081de785 100644
  
  } // namespace
 diff --git a/SilKit/source/capi/Test_CapiSymbols.cpp b/SilKit/source/capi/Test_CapiSymbols.cpp
-index 8f061240..e08be114 100644
+index 8f061240..714a5522 100644
 --- a/SilKit/source/capi/Test_CapiSymbols.cpp
 +++ b/SilKit/source/capi/Test_CapiSymbols.cpp
-@@ -127,6 +127,7 @@ TEST(Test_CapiSymbols, DISABLED_link_all_public_symbols)
+@@ -126,6 +126,7 @@ TEST(Test_CapiSymbols, DISABLED_link_all_public_symbols)
+     (void)SilKit_Participant_GetLogger(nullptr, nullptr);
      (void)SilKit_GetLastErrorString();
      (void)SilKit_Experimental_NetworkSimulator_Create(nullptr, nullptr);
-     (void)SilKit_Experimental_NetworkSimulator_Start(nullptr);
 +    (void)SilKit_Experimental_NetworkSimulator_GetControllerMetadata(nullptr, 0, nullptr, nullptr, nullptr);
+     (void)SilKit_Experimental_NetworkSimulator_Start(nullptr);
      (void)SilKit_Experimental_NetworkSimulator_SimulateNetwork(nullptr, "", SilKit_NetworkType_Undefined, nullptr,
                                                                 nullptr);
- }
 diff --git a/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp b/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp
 index 33ce2d94..d2de16b5 100644
 --- a/SilKit/source/experimental/netsim/NetworkSimulatorInternal.cpp
