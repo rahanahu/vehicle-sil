@@ -362,15 +362,6 @@ public:
     /// VirtualTimeOptions::end are not counted).
     [[nodiscard]] std::uint64_t steps_completed() const noexcept { return steps_completed_.load(std::memory_order_acquire); }
 
-    /// true if SIL Kit delivered ParticipantState::Aborting to this participant. Thread safe.
-    [[nodiscard]] bool was_aborted() const noexcept { return aborted_.load(std::memory_order_acquire); }
-
-    /// Atomically checks that no prior stop, failure, or stopping/terminal lifecycle state has
-    /// occurred on this participant and, if clear, claims stop_requested_ with `reason` on behalf
-    /// of the owner thread before calling stop(). Returns false if a prior stop/failure/terminal
-    /// state was already present. Thread safe; never throws.
-    [[nodiscard]] bool try_claim_owner_stop(std::string_view reason) noexcept;
-
     /// true once request_stop() has been called, or stop() after start(). Thread safe.
     [[nodiscard]] bool stop_requested() const;
 
@@ -470,20 +461,12 @@ private:
     StepHold step_hold_;
     /// Runs added_communication_ready_ (the SIL Kit thread).
     void run_added_communication_ready();
-    /// Completes an open CommunicationReady handler once when all active gates are satisfied.
-    /// Caller must hold communication_ready_mutex_. Returns true if transitioned Open -> Completed.
-    bool complete_communication_ready_locked() noexcept;
-    /// Completes an open initial-batch CommunicationReady hold once (or marks it released so it
-    /// completes once CommunicationReady opens). Returns true if transitioned Open -> Completed.
-    bool release_controller_hold() noexcept;
-    /// Forces release of both the controller hold and any caller async CommunicationReady gate
-    /// when aborting/stopping before Running. Returns true if CommunicationReady is Completed.
-    bool force_release_controller_hold() noexcept;
+    /// Completes an open CommunicationReady handler once when CallerCompleted (or Open when forced
+    /// on pre-start cancellation/stop). Returns true if CommunicationReady is Completed.
+    bool try_complete_communication_ready(bool force) noexcept;
     /// Disables steps, requests immediate stop upon Running, and releases any pending initial-batch
     /// CommunicationReady hold after a pre-start cancellation or timeout.
     void cancel_controller_hold() noexcept;
-    /// True once the initial-batch hold has been released.
-    [[nodiscard]] bool controller_hold_released() const;
     /// From here on report_failure() gives a failure to SIL Kit at once; one kept until now is
     /// reported. Called by start() after StartLifecycle(), and at the head of SIL Kit's
     /// CommunicationReady handler: SIL Kit calls that only after StartLifecycle(), possibly before
@@ -491,20 +474,16 @@ private:
     /// run, where SIL Kit drops it.
     void open_error_reporting() noexcept;
     std::vector<std::function<void()>> added_communication_ready_; ///< add_communication_ready_handler()
-    std::function<void()> communication_ready_sync_; ///< set_communication_ready_handler() when chained with wait_for_controller_ready
-    std::function<void()> communication_ready_; ///< set_communication_ready_handler_async()
-    mutable std::mutex communication_ready_mutex_; ///< guards communication_ready_state_, controller_hold_released_, caller_async_*
+    std::function<void()> communication_ready_; ///< set_communication_ready_handler[_async]()
+    bool communication_ready_is_async_ = false; ///< set before start(): caller expects complete_communication_ready()
+    mutable std::mutex communication_ready_mutex_; ///< guards communication_ready_state_
     enum class CommunicationReady
     {
-        NotCalled, ///< the asynchronous handler has not been called
-        Open,      ///< it was called and is not completed
+        NotCalled,       ///< the asynchronous handler has not been called
+        Open,            ///< it was called and awaits caller/controller completion
+        CallerCompleted, ///< caller completed (or no caller async handler); awaits controller readiness
         Completed,
     } communication_ready_state_ = CommunicationReady::NotCalled;
-    bool controller_hold_released_ = false;
-    bool caller_async_communication_ready_ = false;
-    bool caller_async_completed_ = false;
-    std::atomic<bool> pre_start_aborted_{false};
-    std::atomic<bool> aborted_{false};
     std::mutex peer_observer_mutex_; ///< guards peer_observer_; held while it is called
     std::function<void(const std::string&, const PeerStatus&)> peer_observer_;
     std::mutex stop_observer_mutex_; ///< guards stop_observer_; held while it is called
@@ -533,8 +512,8 @@ private:
 
     std::mutex communication_ready_gate_;      // held while the CommunicationReady handlers run
     bool communication_ready_disabled_ = false; // guarded by communication_ready_gate_; set by stop()
-    std::mutex step_gate_;       // held while the step handler runs
-    bool steps_disabled_ = false; // guarded by step_gate_; set by stop()
+    std::mutex step_gate_;                     // held while the step handler runs
+    std::atomic<bool> steps_disabled_{false};  // written under step_gate_ by stop()/cancel_controller_hold()
     mutable std::mutex control_mutex_; // guards stop_requested_, and writes of step_error_ (only the step thread writes it)
     std::condition_variable stop_cv_;
     bool stop_requested_ = false;

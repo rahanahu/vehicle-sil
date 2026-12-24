@@ -817,8 +817,8 @@ TEST_CASE(autonomous_batch_start_async_communication_ready_give_up_before_open_s
 
     // Deterministic pre-open abort check: pause inside add_communication_ready_handler (before
     // CommunicationReady opens and before the caller async handler can run), trigger give_up()
-    // so cancel_controller_hold() sets pre_start_aborted_, then release the barrier and stop().
-    // SetCommunicationReadyHandlerAsync must re-check pre_start_aborted_, complete early, skip
+    // so cancel_controller_hold() sets steps_disabled_, then release the barrier and stop().
+    // SetCommunicationReadyHandlerAsync must re-check steps_disabled_, complete early, skip
     // the caller async handler (opened == false), and reach Shutdown with 0 steps even under TSan.
     {
         std::mutex barrier_mutex;

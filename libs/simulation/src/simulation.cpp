@@ -408,8 +408,10 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 failure = true;
                 return others;
             }
-            if (rt.was_aborted() && !rt.stop_requested() && !peers[i]->failed())
+            if (!rt.stop_requested() && !peers[i]->failed() && states[i] == orch::ParticipantState::Shutdown)
             {
+                // An autonomous participant with !stop_requested() and !failed() only reaches
+                // Shutdown via SIL Kit's native AbortSimulation() path.
                 ended[i] = true;
                 continue;
             }
@@ -445,7 +447,6 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 {
                     static_cast<void>(peerRt.wait_until_finished(kEndWait, [this, &peerRt, &any_peer_stop_requested] {
                         return peerRt.steps_completed() > 0 || any_peer_failed() || any_peer_stop_requested()
-                               || peerRt.was_aborted()
                                || peerRt.state() == orch::ParticipantState::Aborting
                                || peerRt.peer_status(kControllerName).state == orch::ParticipantState::Error;
                     }));
@@ -455,26 +456,33 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                     failure = true;
                     return others;
                 }
-                if (!peerRt.try_claim_owner_stop("SimulationController ended"))
+                // Acceptance boundary: after observing Controller's normal end and before calling
+                // Peer::stop(), check existing stop_requested(), failure, and own lifecycle state.
+                if (peerRt.stop_requested())
                 {
-                    if (!peerRt.stop_requested() && !peers[j]->failed())
-                    {
-                        // Wait for StartLifecycle()'s future before reading was_aborted(): SIL Kit
-                        // transitions lifecycle_->State() to Aborting before invoking SetAbortHandler,
-                        // and guarantees SetAbortHandler completes before fulfilling the future.
-                        states[j] = peers[j]->wait(kEndWait);
-                        if (peerRt.was_aborted() && !peerRt.stop_requested() && !peers[j]->failed()
-                            && states[j] != orch::ParticipantState::Error)
-                        {
-                            ended[j] = true;
-                            continue;
-                        }
-                    }
+                    states[j] = peers[j]->wait(kEndWait);
                     failure = true;
-                    if (!peers[j]->failed() && states[j] != orch::ParticipantState::Error)
+                    if (!peers[j]->failed())
                     {
                         others.push_back(names[j] + ": stopped itself before the simulation ended");
                     }
+                    return others;
+                }
+                if (has_finished(PeerStatus{peerRt.state()}))
+                {
+                    states[j] = peers[j]->wait(kEndWait);
+                    if (peers[j]->failed() || states[j] == orch::ParticipantState::Error)
+                    {
+                        failure = true;
+                        return others;
+                    }
+                    if (!peerRt.stop_requested() && states[j] == orch::ParticipantState::Shutdown)
+                    {
+                        ended[j] = true;
+                        continue;
+                    }
+                    failure = true;
+                    others.push_back(names[j] + ": stopped itself before the simulation ended");
                     return others;
                 }
                 peers[j]->stop("SimulationController ended");

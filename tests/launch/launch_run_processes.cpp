@@ -1561,6 +1561,101 @@ void autonomous_batch_start(const Options& o)
                 "paused-at-0 Stop executes 0 extra steps:\n" + tl);
         require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped");
     }
+
+    // 4. Defect 1 regression: normal stop_at_ms auto-end while watch.failed() is blocked on output
+    //    between reading controller state and look_at_children(false) must still pass (never
+    //    misclassify a healthy child exiting 0 as participant-failed / aborted).
+    {
+        const fs::path dir = scenario_dir(
+            o, twoSimYaml,
+            {{"A", "step-ms 10 pid chatter 100"},
+             {"B", "step-ms 10 pid slow-at-ms 60 200"}});
+        for (int round = 0; round < 3; ++round)
+        {
+            fs::remove(dir / "A.pid");
+            fs::remove(dir / "B.pid");
+            std::mutex mutex;
+            std::condition_variable changed;
+            bool running = false;
+#ifdef __linux__
+            bool releaseStderr = false;
+#endif
+            std::string jsonOut;
+            std::string err;
+            vehicle_sil::process::ProcessOptions options;
+            options.working_directory = dir;
+            options.on_line = [&](vehicle_sil::process::Stream stream, std::string_view line) {
+                std::unique_lock lock(mutex);
+                if (stream == vehicle_sil::process::Stream::Output)
+                {
+                    jsonOut += std::string(line) + "\n";
+                    return;
+                }
+                err += std::string(line) + "\n";
+                if (!running && contains(err, "[vehicle_sil_launch] simulation running\n"))
+                {
+                    running = true;
+                    changed.notify_all();
+#ifdef __linux__
+                    // Hold stderr reading so A's chatter fills the stderr pipe and blocks
+                    // watch.failed() between reading controller state and look_at_children(false)
+                    // while stop_at_ms=100 completes and both healthy children exit 0.
+                    changed.wait(lock, [&] { return releaseStderr; });
+#endif
+                }
+            };
+            vehicle_sil::process::Process launcher(
+                o.launch, fixture_run_arguments(dir, {"run", "--json", "--stop-at-ms", "100", "sim.yaml"}),
+                std::move(options));
+            {
+                std::unique_lock lock(mutex);
+                require(changed.wait_for(lock, scaled_timeout(120s), [&] { return running; }),
+                        "simulation did not reach running:\n" + err);
+            }
+#ifdef __linux__
+            const auto exited_or_zombie = [](long pid) {
+                std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+                if (!stat)
+                {
+                    return true;
+                }
+                std::string text;
+                std::getline(stat, text);
+                const std::size_t rparen = text.rfind(')');
+                if (rparen == std::string::npos || rparen + 2 >= text.size())
+                {
+                    return false;
+                }
+                return text[rparen + 2] == 'Z';
+            };
+            const long aPid = read_pid((dir / "A.pid").string(), 30s);
+            const long bPid = read_pid((dir / "B.pid").string(), 30s);
+            const auto waitDeadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+            while (std::chrono::steady_clock::now() < waitDeadline &&
+                   !(exited_or_zombie(aPid) && exited_or_zombie(bPid)))
+            {
+                std::this_thread::sleep_for(10ms);
+            }
+            {
+                const std::lock_guard lock(mutex);
+                releaseStderr = true;
+            }
+            changed.notify_all();
+#endif
+            const auto status = launcher.wait_for(scaled_timeout(120s));
+            launcher.finish_output(10s);
+            require(status.has_value() && status->code == 0,
+                    "normal auto-end under stderr backpressure must exit 0 (round " + std::to_string(round) +
+                        "):\n" + jsonOut);
+            const std::lock_guard lock(mutex);
+            require(contains(jsonOut, "\"result\": \"passed\"") &&
+                        contains(jsonOut, "\"simulation\": \"reached_stop_at\"") &&
+                        !contains(jsonOut, "\"code\": \"participant-failed\""),
+                    "normal auto-end under stderr backpressure result (round " + std::to_string(round) +
+                        "):\n" + jsonOut);
+            require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped cleanly");
+        }
+    }
 }
 
 void autonomous_batch_failures(const Options& o)
@@ -1775,5 +1870,154 @@ void autonomous_batch_failures(const Options& o)
                 "early departure must abort with timing.sim_ms < 1000 (" + mode + ", got " +
                     std::to_string(reached) + " ms):\n" + res.standard_output);
         require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
+    }
+
+    // 8. Defect 2 regression: an extra interrupt while end_children() waits for a lingering
+    //    participant must only cut extra waiting short, NEVER skip Shutdown judgment of an
+    //    already-reaped required ECU that did _exit(0) (Error already observable) — and paired
+    //    control case must NEVER falsely blame a healthy ECU that cleanly shut down and exited 0.
+    //    (a) Extra operator Stop command during end_children() (all platforms): abrupt B fails
+    //        (exit 1, result=failed, participant-failed naming B), healthy B stays stopped (exit 0).
+    for (const bool abrupt_b : {true, false})
+    {
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 50\n"
+            "# run-option --participant-stop-timeout-ms 60000\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: B\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Stuck\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"B", abrupt_b ? "step-ms 10 pid slow-at-ms 50 150 exit-at-ms 50 0" : "step-ms 10 pid"},
+             {"Stuck", "step-ms 10 pid hang-after-end stop-exit 0"}});
+        fs::remove(dir / "B.pid");
+        fs::remove(dir / "Stuck.pid");
+        fs::remove(dir / "Stuck.hanging");
+        Live live(o, dir,
+                  {"serve", "--once", "--stdin-commands", "--stop-at-ms", "50",
+                   "--participant-stop-timeout-ms", "60000", "sim.yaml"});
+        live.wait_for({"\"phase\":\"stopping\""});
+        const long bPid = read_pid((dir / "B.pid").string(), 30s);
+        require(wait_gone(bPid, 30s), "B process exited before extra Stop");
+        wait_hanging(dir, "Stuck");
+        live.wait_for({"\"event\":\"participant\"", "\"name\":\"B\"", "\"state\":\"ended\""});
+        live.write("{\"command\":\"stop\",\"id\":1}\n");
+        const auto [status, lines] = live.finish();
+        const std::string& result = lines.back();
+        if (abrupt_b)
+        {
+            require(status.has_value() && status->code == 1,
+                    "abrupt _exit(0) + extra operator Stop must fail (exit 1):\n" + result);
+            require(contains(result, "\"result\":\"failed\"") &&
+                        contains(result, "\"simulation\":\"reached_stop_at\"") &&
+                        contains(result, "\"code\":\"participant-failed\"") &&
+                        contains(result, "\"participant\":\"B\"") &&
+                        contains(result, "\"code\":\"stopped\"") &&
+                        contains(result, "\"exit_code\":0"),
+                    "abrupt _exit(0) + extra operator Stop preserves participant-failed(B), exit_code 0, and stopped:\n" +
+                        result);
+        }
+        else
+        {
+            require(status.has_value() && status->code == 0,
+                    "healthy B + extra operator Stop during end_children must exit 0:\n" + result);
+            require(contains(result, "\"result\":\"stopped\"") &&
+                        contains(result, "\"simulation\":\"reached_stop_at\"") &&
+                        contains(result, "\"code\":\"stopped\"") &&
+                        !contains(result, "\"code\":\"participant-failed\""),
+                    "healthy B + extra operator Stop must not falsely blame B:\n" + result);
+        }
+        require(all_gone(dir, {"B.pid", "Stuck.pid"}, 30s), "children reaped");
+    }
+    //    (b) Extra SIGINT / Ctrl+Break during end_children(): preserves existing exit code 130 and
+    //        interrupted reason while recording Error finding participant-failed for abrupt B (and
+    //        0 errors / no participant-failed for healthy B).
+    if (can_request_stop())
+    {
+        for (const bool abrupt_b : {true, false})
+        {
+            const fs::path dir = scenario_dir(
+                o,
+                "vehicle_sil_simulation: 3\n"
+                "# run-option --stop-at-ms 50\n"
+                "# run-option --participant-stop-timeout-ms 60000\n"
+                "networks: []\n"
+                "participants:\n"
+                "  - name: B\n"
+                "    command: [" + ecu(o) + "]\n"
+                "  - name: Stuck\n"
+                "    command: [" + ecu(o) + "]\n",
+                {{"B", abrupt_b ? "step-ms 10 pid slow-at-ms 50 150 exit-at-ms 50 0" : "step-ms 10 pid"},
+                 {"Stuck", "step-ms 10 pid hang-after-end stop-exit 0"}});
+            fs::remove(dir / "B.pid");
+            fs::remove(dir / "Stuck.pid");
+            fs::remove(dir / "Stuck.hanging");
+            std::mutex mutex;
+            std::condition_variable changed;
+            std::string jsonOut;
+            std::string err;
+            vehicle_sil::process::ProcessOptions options;
+            options.working_directory = dir;
+            options.on_line = [&](vehicle_sil::process::Stream stream, std::string_view line) {
+                const std::lock_guard lock(mutex);
+                (stream == vehicle_sil::process::Stream::Output ? jsonOut : err) += std::string(line) + "\n";
+                changed.notify_all();
+            };
+            vehicle_sil::process::Process launcher(
+                o.launch,
+                fixture_run_arguments(dir, {"run", "--json", "--stop-at-ms", "50",
+                                            "--participant-stop-timeout-ms", "60000", "sim.yaml"}),
+                std::move(options));
+            {
+                std::unique_lock lock(mutex);
+                require(changed.wait_for(lock, scaled_timeout(120s),
+                                         [&] { return contains(err, "[vehicle_sil_launch] the simulation ended\n"); }),
+                        "simulation did not reach stop_at_ms:\n" + err);
+            }
+            const long bPid = read_pid((dir / "B.pid").string(), 30s);
+            require(wait_gone(bPid, 30s), "B process exited before extra interrupt");
+            wait_hanging(dir, "Stuck");
+            {
+                std::unique_lock lock(mutex);
+                require(changed.wait_for(lock, scaled_timeout(30s),
+                                         [&] { return contains(err, "[vehicle_sil_launch] B exited with code 0\n"); }),
+                        "launcher did not reap B before extra interrupt:\n" + err);
+            }
+#ifdef _WIN32
+            require(launcher.request_stop(), "Ctrl+Break could not be sent");
+#else
+            ::kill(static_cast<pid_t>(launcher.id()), SIGINT);
+#endif
+            const auto status = launcher.wait_for(scaled_timeout(120s));
+            launcher.finish_output(10s);
+            const std::lock_guard lock(mutex);
+            require(status.has_value() && status->code == 130,
+                    "extra signal interrupt during end_children preserves exit 130:\n" + jsonOut);
+            if (abrupt_b)
+            {
+                require(contains(jsonOut, "\"result\": \"interrupted\"") &&
+                            contains(jsonOut, "\"errors\": 1") &&
+                            contains(jsonOut, "\"simulation\": \"reached_stop_at\"") &&
+                            contains(jsonOut, "\"code\": \"participant-failed\"") &&
+                            contains(jsonOut, "\"participant\": \"B\"") &&
+                            contains(jsonOut, "\"code\": \"interrupted\"") &&
+                            contains(jsonOut, "\"exit_code\": 0"),
+                        "abrupt _exit(0) + extra SIGINT preserves participant-failed(B), errors=1, exit_code 0, and interrupted:\n" +
+                            jsonOut);
+            }
+            else
+            {
+                require(contains(jsonOut, "\"result\": \"interrupted\"") &&
+                            contains(jsonOut, "\"errors\": 0") &&
+                            contains(jsonOut, "\"simulation\": \"reached_stop_at\"") &&
+                            contains(jsonOut, "\"code\": \"interrupted\"") &&
+                            !contains(jsonOut, "\"code\": \"participant-failed\""),
+                        "healthy B + extra SIGINT must not falsely blame B:\n" + jsonOut);
+            }
+            require(all_gone(dir, {"B.pid", "Stuck.pid"}, 30s), "children reaped");
+        }
     }
 }

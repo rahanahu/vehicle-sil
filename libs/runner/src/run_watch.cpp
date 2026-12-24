@@ -299,19 +299,15 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         forScenario = true;
         return true;
     };
-    watch.failed = [this, &controller, &processFailed, &seenGateWake] {
+    const auto controller_running = [&controller] {
+        return !controller.runtime().stop_requested() &&
+               controller.runtime().state() == orch::ParticipantState::Running;
+    };
+    watch.failed = [this, &controller, &processFailed, &seenGateWake, controller_running] {
         if (processFailed)
         {
             return true; // seen in this round already
         }
-        // A required participant whose process failed, or a bridge of --connect whose process
-        // ended, fails the run at once; a required one that exited
-        // with 0 may have stopped the simulation (the controller sees that a moment later).
-        // Once the simulation stops, participants leave on purpose (a coordinated participant
-        // ends only after the controller has stopped): their exit codes are judged after it.
-        // (The time gate stands still in Running: a process that ends while the simulation is
-        // paused fails the run as well.)
-        const bool running = controller.runtime().state() == orch::ParticipantState::Running;
         // Sample gate_wake_seq before note_time() so any gate stop during or after note_time()
         // wakes the next wait cycle immediately without lost wakeups.
         seenGateWake = TimeCommandsAccess::gate_wake_seq(ctx_.commands);
@@ -325,7 +321,15 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         out_.outside_due(now);
         recorder_.drain();
         const TimeState time = controller.time_state();
-        if (!running)
+        // A required participant whose process failed, or a bridge of --connect whose process
+        // ended, fails the run at once; a required one that exited
+        // with 0 may have stopped the simulation (the controller sees that a moment later).
+        // Once the simulation stops (stop_requested() or leaving Running), participants leave on
+        // purpose: their exit codes are judged after it. Read after recorder_.drain() so a normal
+        // stop_at_ms transition during drain/events is not judged under stale running == true.
+        // (The time gate stands still in Running: a process that ends while the simulation is
+        // paused fails the run as well.)
+        if (!controller_running())
         {
             // It moved again just before it stopped (a simulation that ends soon after).
             if (const std::string line = stand_still_.stopping(sim_ms(controller, time), now);
@@ -384,6 +388,12 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             known.push_back(run.exit.has_value());
         }
         static_cast<void>(participants_.look_at_children(false));
+        if (!controller_running())
+        {
+            // Controller entered global stop while children were inspected: merge into post-reap
+            // judgment (end_children + post-reap Shutdown check / assess_run) instead of Aborted.
+            return false;
+        }
         for (std::size_t i = 0; i < known.size(); ++i)
         {
             const ParticipantRun& run = outcome_.participants[i];

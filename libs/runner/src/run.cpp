@@ -666,11 +666,14 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // participants end.
     publish_findings(false);
     ctx_.controls.set_phase(Phase::Stopping);
+    const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms);
     participants_.end_children(ran || start_.before_start_failed(), interrupts_at_end_, &fault_sim_);
     participants_.end_manual(*connection->controller, ran || start_.before_start_failed(), interrupts_at_end_);
     // In autonomous batch-start mode, verify that every required managed ECU that naturally exited
     // with code 0 after a started run also reached SIL Kit Shutdown (catches sudden _exit(0) racing
-    // with stop_at_ms or Stop). Preserve any already-known failure, timeout, or abort cause.
+    // with stop_at_ms or Stop). Share the single existing stop_timeout_ms deadline that started
+    // with end_children(); an extra interrupt only skips additional waiting, never judgment of
+    // already-observed exit facts. Preserve any already-known failure, timeout, or abort cause.
     if (ran && ctx_.plan.autonomous_batch_start && outcome_.end.failed_participant.empty() && !outcome_.end.timed_out &&
         outcome_.start.before_start_error.empty() && outcome_.end.simulation != SimulationEnd::Aborted)
     {
@@ -678,7 +681,6 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         const auto reached_terminal = [](const PeerStatus& s) noexcept {
             return s.state == orch::ParticipantState::Shutdown || s.state == orch::ParticipantState::Error;
         };
-        const std::chrono::milliseconds confirm_limit(ctx_.plan.stop_timeout_ms);
         for (const ParticipantRun& run : outcome_.participants)
         {
             if (!run.enabled || !run.required || run.manual || stops_run(run))
@@ -690,18 +692,22 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 continue;
             }
             PeerStatus status = connection->controller->runtime().peer_status(run.name);
-            if (status.state != orch::ParticipantState::Shutdown && ctx_.interrupts() <= interrupts_at_end_)
+            if (!reached_terminal(status))
             {
-                const auto deadline = std::chrono::steady_clock::now() + confirm_limit;
+                connection->controller->runtime().refresh_peer_statuses();
+                status = connection->controller->runtime().peer_status(run.name);
+            }
+            if (!reached_terminal(status) && ctx_.interrupts() <= interrupts_at_end_)
+            {
                 constexpr auto kSlice = std::chrono::milliseconds(50);
                 while (ctx_.interrupts() <= interrupts_at_end_)
                 {
                     const auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline)
+                    if (now >= stop_deadline)
                     {
                         break;
                     }
-                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(stop_deadline - now);
                     if (connection->controller->runtime().wait_for_peer(
                             run.name, reached_terminal,
                             std::min(std::max(remaining, std::chrono::milliseconds(1)), kSlice)))
@@ -711,11 +717,11 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 }
                 status = connection->controller->runtime().peer_status(run.name);
             }
-            if (ctx_.interrupts() > interrupts_at_end_)
-            {
-                break;
-            }
-            if (status.state != orch::ParticipantState::Shutdown)
+            const bool cut_short = ctx_.interrupts() > interrupts_at_end_;
+            const bool failed_shutdown =
+                cut_short ? (status.state == orch::ParticipantState::Error)
+                          : (status.state != orch::ParticipantState::Shutdown);
+            if (failed_shutdown)
             {
                 outcome_.end.failed_participant = run.name;
                 outcome_.end.failure_reason =
