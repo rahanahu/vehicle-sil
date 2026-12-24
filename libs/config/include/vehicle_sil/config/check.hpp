@@ -227,6 +227,44 @@ j1939_nodes_unsupported(const ParticipantConfig& participant, const ReportedEcu&
                                                       std::string_view launcher_version,
                                                       std::span<const std::string> outside = {});
 
+/// Resolved identity of one Vector XL virtual CAN channel from `--list-targets --json`
+/// (`targets[].can`). Pure value type so `libs/config` stays free of XL SDK dependencies.
+struct XlVirtualChannelIdentity
+{
+    std::uint32_t number = 0;     ///< 1-based selector number (`targets[].can.number`)
+    std::uint32_t hw_type = 0;    ///< `targets[].can.hw_type`
+    std::uint32_t hw_index = 0;   ///< `targets[].can.hw_index`
+    std::uint32_t serial = 0;     ///< `targets[].can.serial` (0 is valid)
+    std::uint32_t hw_channel = 0; ///< `targets[].can.hw_channel`
+
+    /// Local Virtual CAN bus sharing scope key: `(hw_type, hw_index)`.
+    [[nodiscard]] std::string bus_scope() const
+    {
+        return "xl-virtual-" + std::to_string(hw_type) + "-" + std::to_string(hw_index);
+    }
+
+    /// `--expect-xl` argument value: `<hw_type>,<hw_index>,<serial>,<hw_channel>`.
+    [[nodiscard]] std::string expect_xl_argument() const
+    {
+        return std::to_string(hw_type) + "," + std::to_string(hw_index) + "," +
+               std::to_string(serial) + "," + std::to_string(hw_channel);
+    }
+
+    friend bool operator==(const XlVirtualChannelIdentity&, const XlVirtualChannelIdentity&) = default;
+};
+
+/// Result of enumerating Vector XL virtual CAN channels once during check_connections().
+struct XlVirtualResolution
+{
+    /// Non-empty when listing failed or a virtual channel entry in the list was malformed,
+    /// incomplete, or inconsistent.
+    std::string error{};
+    /// Selectable virtual CAN channel entries in driver enumeration order.
+    std::vector<XlVirtualChannelIdentity> channels{};
+
+    friend bool operator==(const XlVirtualResolution&, const XlVirtualResolution&) = default;
+};
+
 /// A network that --connect connects to a real bus, as the check made it out.
 struct NetworkOutside
 {
@@ -239,6 +277,11 @@ struct NetworkOutside
     /// connecting this network (a connect-* error), or if the frames that pass are not known (a
     /// participant has no description).
     std::optional<std::vector<std::string>> arguments{};
+    /// Resolved bus sharing scope used by check_connections() when comparing distinct targets
+    /// (e.g. "xl-virtual-<hw_type>-<hw_index>" for list-resolved Vector XL virtual channels, or
+    /// "xl-virtual-unknown" when checked offline without XL). Empty when compared by
+    /// connect_device_key() alone.
+    std::string resolved_device{};
 
     friend bool operator==(const NetworkOutside&, const NetworkOutside&) = default;
 };
@@ -265,6 +308,10 @@ struct ConnectTools
     /// One run of the tool with the arguments (bridge_arguments() and --describe --name <bridge>;
     /// list_arguments()), in bridge_working_directory().
     std::function<DescribeRun(const std::filesystem::path&, const std::vector<std::string>&)> describe;
+    /// Resolves Vector XL virtual CAN channels from `vehicle_sil_vector_xl_bridge --list-targets --json`.
+    /// Invoked at most once per check_connections(), only when 2 or more distinct valid XL virtual
+    /// channel selectors are requested. Empty: bus scope is treated as unknown (conservative).
+    std::function<XlVirtualResolution(const std::filesystem::path&)> resolve_xl_virtual{};
     /// The OS whose backends a target can name and whose default it takes (read_connect_target()).
     Os os = kThisOs;
 };

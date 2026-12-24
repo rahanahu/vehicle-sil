@@ -48,7 +48,7 @@ vehicle_sil_vector_xl_bridge --registry-uri silkit://127.0.0.1:8500 --network J1
 When the bridge is connected, it prints 3 lines of this form:
 
 ```
-[bridge] XL channel: virtual 1 = "<channel name>" (hwType=<n>, serial=<n>)
+[bridge] XL channel: virtual 1 = "<channel name>" (hwType=<n>, hwIndex=<n>, hwChannel=<n>, serial=<n>)
 [bridge] XL port open, init access: <yes|no>, bit rate unchanged
 [bridge] bridging SIL Kit network 'J1939_CAN1' (participant 'VectorXlBridge', silkit://127.0.0.1:8500) <-> XL '<channel name>'; Ctrl+C to stop
 ```
@@ -77,7 +77,7 @@ If something goes wrong, find the symptom in this table.
 
 ```
 vehicle_sil_vector_xl_bridge --list-targets [--json]
-vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name> --xl-target <virtual|physical> --xl-channel <n> [--bitrate <bit/s>] [--name <name>] [--start-timeout-ms <ms>] [--stats-every-ms <ms>] [--rx-queue-size <n>] [--tx-timeout-ms <ms>] [--bus-off-restart-ms <ms>] [--no-bus-monitor]
+vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name> --xl-target <virtual|physical> --xl-channel <n> [--expect-xl <hw_type,hw_index,serial,hw_channel>] [--bitrate <bit/s>] [--name <name>] [--start-timeout-ms <ms>] [--stats-every-ms <ms>] [--rx-queue-size <n>] [--tx-timeout-ms <ms>] [--bus-off-restart-ms <ms>] [--no-bus-monitor]
 vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|physical> --xl-channel <n> [options]
 ```
 
@@ -88,6 +88,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 | `--registry-uri <uri>` | Address of the SIL Kit registry (required). |
 | `--xl-target <virtual\|physical>` | `virtual` selects Vector Virtual CAN (`XL_HWTYPE_VIRTUAL`); `physical` selects the CAN channels of all other hardware, such as CANcase and VN16xx (required). |
 | `--xl-channel <n>` | 1-based channel number among the CAN channels of that target (required). |
+| `--expect-xl <t,i,s,c>` | Require the selected channel in the startup enumeration to match `hw_type,hw_index,serial,hw_channel` (four unsigned decimal integers; `serial=0` is valid) and to be unique among selectable channels of `--xl-target`. Fails before opening the XL port on mismatch or ambiguity so you can re-select the target. `vehicle_sil_launch` passes this automatically for list-resolved virtual channels. |
 | `--bitrate <bit/s>` | Sets the bit rate of the XL channel, 15000–1000000 bit/s (the range of `xlCanSetChannelBitrate`). |
 | `--network <name>` | Name of the SIL Kit CAN network (required; there is no default, so that the bridge never joins a network by mistake). |
 | `--name <name>` | Participant name (default `VectorXlBridge`). |
@@ -156,7 +157,7 @@ When you start the bridge by hand, you choose the channel and the device on this
 | `targets[].label` | The channel name from the driver. |
 | `targets[].detail` | The target and number, then what the line of the text shows. |
 | `targets[].usable` | Always `true`, also for a channel in use. |
-| `targets[].in_use`, `in_use_by`, `in_use_count` | As in the contract. The channels of Vector Virtual CAN are one bus: a bridge on any of them makes all of them in use. |
+| `targets[].in_use`, `in_use_by`, `in_use_count` | As in the contract. Channels on the same local Vector Virtual CAN device (`hw_type`, `hw_index`) share one in-use scope; channels on different virtual devices do not mark each other in use. |
 | `targets[].can` | `target`, `number`, `name`, `hw_type`, `hw_index`, `hw_channel`, `serial` and `transceiver` (`null` where the driver gives none). |
 | `notes` | Empty. |
 
@@ -229,10 +230,10 @@ The form of the line is in "[Link line](bridge-contract.md#link-line)" in bridge
 
 ## Device in use by another bridge
 
-This bridge places and counts the mark of "[Device in use by another bridge](bridge-contract.md#device-in-use-by-another-bridge)" in bridge-contract.md. Its device is a CAN channel of Vector hardware, identified by the hardware type, index, serial number and channel that the XL driver reports (`xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`), or Vector Virtual CAN, whose channels are all one device (`xl-virtual`). Two channels of one Vector device are two devices. The warning of this bridge:
+This bridge places and counts the mark of "[Device in use by another bridge](bridge-contract.md#device-in-use-by-another-bridge)" in bridge-contract.md. Its device is a CAN channel of Vector hardware, identified by the hardware type, index, serial number and channel that the XL driver reports (`xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`), or a local Vector Virtual CAN device, identified by hardware type and index (`xl-virtual-<hwType>-<hwIndex>`). Channels on the same virtual device are conservatively grouped into one sharing scope (even if Vector's channel connection setting is turned off), while channels on different virtual devices are separate scopes. Two channels of one physical Vector device are two devices. When upgrading from an earlier release, stop older running bridges so that all running bridges use the same release and mark identity format. The warning of this bridge:
 
 ```
-[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN, whose channels are all one bus) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
+[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=1 hwIndex=0) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
 ```
 
 ## Physical CAN and virtual time
@@ -454,11 +455,11 @@ The XL backend has 2 parts.
 - The fake also simulates these XL constraints: transmit receipt settings and the bit rate need init access, the transmit DLC is 0–8, the receive queue holds 1 fewer than the given size, and receiving returns one event per call.
 - The conversions in `xl_backend_vector.cpp` (the mapping of functions, constants and struct members) are not covered by automated tests.
 - The `no-answers` scenario of `tests/vector_xl/xl_bridge_it_launcher` sends to a channel with no node behind it, with `--stats-every-ms 100`: the statistics line comes while the bridge runs, only where it changed, with every key in order, and `ext_to_silkit=0`; the link line comes before the startup line, and a value is printed once. The hint when nothing came is checked in unit tests only (`bridge_runtime.nothing_came_hint_*`), with the time given by the test.
-- The `device-shared` scenario starts bridges on Vector Virtual CAN: with the default scope of the fake driver two bridges do not find each other; with one scope a bridge on `virtual:2` and one on `virtual:1` find each other at the start and while running, the first warns, the list says both virtual channels are in use, and `shared` goes back to 0 once the first ends. The marks themselves (Linux and Windows, in one process) are checked by `bridge_runtime.device_mark_*`.
+- The `device-shared` scenario starts bridges on Vector Virtual CAN: with the default scope of the fake driver two bridges do not find each other; with one scope bridges on the same virtual device (`hwType`, `hwIndex`) find each other at the start and while running, the first warns, the list reports only that virtual device's channels as in use while channels on another virtual device stay unused, and `shared` goes back to 0 once the first ends. The `expect-xl` scenario verifies pre-open 4-tuple and uniqueness checks. The marks themselves (Linux and Windows, in one process) are checked by `bridge_runtime.device_mark_*`.
 
 ### Verified (Windows 11, Vector Virtual CAN and VN5620)
 
-On Windows 11 in MSYS2 UCRT64, the build with the XL Driver Library and the channel listing are verified. Channels 1 and 2 of Vector Virtual CAN are connected to the same virtual bus; on them, sending and receiving between separate SIL Kit networks, init access with `--bitrate` and the handling of transmit receipts are verified. Sending and receiving between separate SIL Kit networks is also verified with the 2 physical channels of a VN5620 connected in a loopback.
+On Windows 11 in MSYS2 UCRT64, the build with the XL Driver Library and the channel listing are verified. Channels on the same Vector Virtual CAN device (`hwIndex=0`, channels 1 and 2) share one virtual bus when connected in Vector settings, while channels on different virtual devices (`hwIndex=0` vs `hwIndex=1`, e.g. channels 1 and 3) are separate; sending and receiving between separate SIL Kit networks, init access with `--bitrate`, transmit receipts, and per-device in-use marks are verified. Sending and receiving between separate SIL Kit networks is also verified with the 2 physical channels of a VN5620 connected in a loopback.
 
 The VN5620 loopback also verified the following:
 

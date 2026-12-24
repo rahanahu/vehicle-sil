@@ -329,8 +329,8 @@ The bridges and `vehicle_sil_can_bus_simulator` write their stdout and stderr te
 Two bridges that open the same device receive each other's frames: two networks, or two runs, mix there. Each bridge puts a mark on the device it opens and counts the marks of the other vehicle-sil bridges on it, once at startup and then once a second while it runs, so a bridge started later is found by the one that was there first, too. The mark excludes nobody: a bridge that finds others warns and goes on. A bridge of your own should place the same mark and count the same way, so that the three bridges of this repository find it and it finds them.
 
 ```
-[bridge] link bus=active device=552dd508e2f03efe marked=1 shared=1 peers=4321
-[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN, whose channels are all one bus) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
+[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1 peers=4321
+[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=1 hwIndex=0) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
 ```
 
 | Key of the link line | Meaning |
@@ -342,7 +342,7 @@ Two bridges that open the same device receive each other's frames: two networks,
 
 - The first count is in the first link line (before the SIL Kit lifecycle starts). The warning comes whenever a new bridge came (`shared` grows, or a process ID that was not there before appears, also when the count stayed because another bridge ended), with the process IDs of the bridges that came, and has the words ` is also used by another vehicle-sil bridge` (the launcher finds the warning by them); a link line comes whenever a key changes, also when another bridge ends.
 - The lists say `in_use: true`, `in_use_by` and `in_use_count` for a device with marks (see "[Lists of devices](#lists-of-devices)").
-- The device is the port to a bus: an Ethernet interface, a CAN interface, a CAN channel of Vector hardware, or Vector Virtual CAN (all its channels are one device). Two channels of one Vector device are two devices.
+- The device is the port to a bus: an Ethernet interface, a CAN interface, a CAN channel of Vector hardware, or a local Vector Virtual CAN device (channels with the same `hwType` and `hwIndex` share one device scope; channels on different virtual devices are separate). Two channels of one physical Vector device are two devices. Stop older bridge versions when upgrading so all running bridges use the same release and mark identity.
 
 | The mark finds | The mark does not find |
 |---|---|
@@ -371,7 +371,7 @@ On Linux a process ID in `peers` is the one in the PID namespace of the bridge t
   | Ethernet interface | The interface's name (Linux), the pcap name (Npcap). `packet` and `pcap` on one interface are the same device |
   | SocketCAN interface | The interface's name |
   | Channel of Vector hardware | `xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`, as the XL driver reports them |
-  | Vector Virtual CAN | `xl-virtual` |
+  | Vector Virtual CAN | `xl-virtual-<hwType>-<hwIndex>`, scoped per local virtual device |
 
   Where the identity has a character other than ASCII letters, digits and `._:@+-`, or the whole name would exceed 107 bytes, `<identity>` is the `device` hash instead. The 107 bytes are the name without the NUL in front (`sun_path` has 108). They count the whole name `vehicle-sil/device/<kind>/<identity>/<pid>/<random>`, with `<pid>` taken as 10 digits whatever the process ID is, so that the form of the name does not depend on the process ID. The identity is used as it is only when `len("vehicle-sil/device/<kind>/") + len(<identity>) + 1 + 27 <= 107`.
 - `<device>` is the `device` key: the 64-bit FNV-1a hash of the bytes of the string `<kind>/<identity>` (UTF-8; an identity is ASCII in practice), with the usual offset basis `0xcbf29ce484222325` and prime `0x100000001b3` (for each byte: XOR it in, then multiply, modulo 2^64). It is written as the 64-bit value itself in 16 lowercase hexadecimal digits with leading zeros (`%016llx`), the most significant digit first.

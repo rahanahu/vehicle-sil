@@ -269,6 +269,12 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
 {
     WatchOptions watch;
     watch.poll = ctx_.plan.poll;
+    if (ctx_.plan.autonomous_batch_start)
+    {
+        // In autonomous batch-start mode, a required participant leaving SIL Kit never stops the
+        // controller; treat any departure while Running as immediate failure (no 5 s coordinated grace).
+        watch.leave_grace = std::chrono::milliseconds(0);
+    }
     // A scenario that is over stops the simulation in order, as an interrupt does (which
     // comes first if both are there).
     // A required participant that has failed comes before the scenario, whichever is seen
@@ -280,6 +286,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     watch.interrupted = [this, &forScenario, &watch, &controller] {
         if (ctx_.interrupts() > 0)
         {
+            if (ctx_.plan.autonomous_batch_start && (watch.failed() || FailureCheck::left_participant(controller)))
+            {
+                return false; // do not erase a required participant failure observed just before Stop
+            }
             return true;
         }
         if (!scenario_.over() || watch.failed() || FailureCheck::left_participant(controller))
@@ -289,19 +299,15 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         forScenario = true;
         return true;
     };
-    watch.failed = [this, &controller, &processFailed, &seenGateWake] {
+    const auto controller_running = [&controller] {
+        return !controller.runtime().stop_requested() &&
+               controller.runtime().state() == orch::ParticipantState::Running;
+    };
+    watch.failed = [this, &controller, &processFailed, &seenGateWake, controller_running] {
         if (processFailed)
         {
             return true; // seen in this round already
         }
-        // A required participant whose process failed, or a bridge of --connect whose process
-        // ended, fails the run at once; a required one that exited
-        // with 0 may have stopped the simulation (the controller sees that a moment later).
-        // Once the simulation stops, participants leave on purpose (a coordinated participant
-        // ends only after the controller has stopped): their exit codes are judged after it.
-        // (The time gate stands still in Running: a process that ends while the simulation is
-        // paused fails the run as well.)
-        const bool running = controller.runtime().state() == orch::ParticipantState::Running;
         // Sample gate_wake_seq before note_time() so any gate stop during or after note_time()
         // wakes the next wait cycle immediately without lost wakeups.
         seenGateWake = TimeCommandsAccess::gate_wake_seq(ctx_.commands);
@@ -315,7 +321,15 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         out_.outside_due(now);
         recorder_.drain();
         const TimeState time = controller.time_state();
-        if (!running)
+        // A required participant whose process failed, or a bridge of --connect whose process
+        // ended, fails the run at once; a required one that exited
+        // with 0 may have stopped the simulation (the controller sees that a moment later).
+        // Once the simulation stops (stop_requested() or leaving Running), participants leave on
+        // purpose: their exit codes are judged after it. Read after recorder_.drain() so a normal
+        // stop_at_ms transition during drain/events is not judged under stale running == true.
+        // (The time gate stands still in Running: a process that ends while the simulation is
+        // paused fails the run as well.)
+        if (!controller_running())
         {
             // It moved again just before it stopped (a simulation that ends soon after).
             if (const std::string line = stand_still_.stopping(sim_ms(controller, time), now);
@@ -374,12 +388,22 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             known.push_back(run.exit.has_value());
         }
         static_cast<void>(participants_.look_at_children(false));
+        if (!controller_running())
+        {
+            // Controller entered global stop while children were inspected: merge into post-reap
+            // judgment (end_children + post-reap Shutdown check / assess_run) instead of Aborted.
+            return false;
+        }
         for (std::size_t i = 0; i < known.size(); ++i)
         {
             const ParticipantRun& run = outcome_.participants[i];
             // A bridge of --connect whatever its exit code: one that was asked to stop from outside
             // ends with 0, and the network is not connected any more all the same.
-            if (!known[i] && ((run.required && failed_exit(run)) || (stops_run(run) && run.exit)))
+            // In autonomous batch-start mode, a required participant exiting (even with code 0) while
+            // the controller is still Running cannot stop the simulation and is an unexpected departure.
+            if (!known[i] &&
+                ((run.required && (failed_exit(run) || (ctx_.plan.autonomous_batch_start && run.exit))) ||
+                 (stops_run(run) && run.exit)))
             {
                 outcome_.end.failed_participant = run.name;
                 processFailed = true;
@@ -495,9 +519,17 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (ctx_.scenario == nullptr)
         {
-            return controller.wait_until_finished(timeout, [this, &seenGateWake] {
-                return ctx_.interrupts() > 0 ||
-                       TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake;
+            return controller.wait_until_finished(timeout, [this, &controller, &seenGateWake] {
+                if (ctx_.interrupts() > 0 ||
+                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+                {
+                    return true;
+                }
+                if (const auto left = FailureCheck::left_participant(controller))
+                {
+                    return left->error || ctx_.plan.autonomous_batch_start;
+                }
+                return false;
             });
         }
         if (ctx_.interrupts() > 0 || TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)

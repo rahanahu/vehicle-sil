@@ -126,7 +126,7 @@ When a `Peer` stops (`stop()` and destruction), it sets the pending writes to `C
 
 | Function | Step in which it is called | Where the rule is |
 |---|---|---|
-| `every(period, fn)` | The first step at or after each of the times 0, period, 2 period, … (at most once per step) | `vehicle_sil::periodic()` (`core/periodic.hpp`) |
+| `every(period, fn)` | Virtual-time `Peer`: the peer's first received step `t0`, then the first step at or after `t0 + period`, `t0 + 2 * period`, …; real-time `Peer` and `LocalBench`: from 0 (at most once per step; `fn` receives absolute `now`) | `vehicle_sil::detail::periodic_from_first_step()` / `vehicle_sil::periodic()` (`core/periodic.hpp`) |
 | `at(time, fn)` | The first step whose start time is at or after `time`, once only | `vehicle_sil::once_at()` (same header) |
 
 Each rule lives in one place, shared by the ECUs of `Peer` and `LocalBench`.
@@ -426,7 +426,7 @@ What the setup functions create when `Peer` implements them:
 | `Ecu::lin_master(network, schedule, options)`, `Ecu::lin_slave(network, options)` | A SIL Kit LIN controller named after the LIN network, a `SilKitLinPort` and the LIN node |
 | `Ecu::ethernet(network)` | A SIL Kit Ethernet controller named after the network, an `eth::SilKitEthPort` and an `eth::Channel` |
 | `on_step(fn)` | A function called in every step |
-| `every(period, fn)` | A function called in the first step at or after each of the times 0, period, 2 period, … (at most once per step; the rule of `vehicle_sil::periodic()`) |
+| `every(period, fn)` | Virtual time: a function called in the peer's first received step `t0`, then in the first step at or after `t0 + period`, `t0 + 2 * period`, … (at most once per step; `fn` receives absolute `now`). Real time: from 0 (`vehicle_sil::periodic()`) |
 | `at(time, fn)` | A function called once, in the first step at or after `time` (the rule of `vehicle_sil::once_at()`) |
 
 Setup (`j1939`, `can`, `lin_*`, `ethernet`, `on_step`, `every`, `emplace`) is allowed only before `start()` (after it, `std::logic_error`). Attach nodes, handlers, protocol parts, Observers and `TapPort` listeners before `start()` too. Nodes can also be added from inside a step, under the rules of `Network::add_node()`.

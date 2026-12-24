@@ -2219,11 +2219,15 @@ TEST_CASE(connect_target_shared_warns_when_two_networks_use_one_device)
                "both networks are mixed there: connect them to different channels (adapters) if they must stay apart, or "
                "make them one network in the file if they are one bus\n");
 
-    // CAN: one physical channel is one device; two are two; all virtual channels are one bus.
+    // CAN: physical channels differ by number; distinct virtual selectors without an XL resolver
+    // keep the conservative unknown-bus-scope warning.
     const Setup c = two_cans();
     check_text(shared_lines(c, {{"C1", "physical:1"}, {"C2", "physical:2"}}), "");
     CHECK(shared_lines(c, {{"C1", "physical:1"}, {"C2", "physical:1"}}).rfind("W connect-target-shared: ", 0) == 0);
-    CHECK(shared_lines(c, {{"C1", "virtual:1"}, {"C2", "virtual:2"}}).find("Vector Virtual CAN channels") != std::string::npos);
+    CHECK(shared_lines(c, {{"C1", "physical:01"}, {"C2", "xl:physical:1"}}).rfind("W connect-target-shared: ", 0) == 0);
+    const std::string unknownVirtual = shared_lines(c, {{"C1", "virtual:1"}, {"C2", "virtual:2"}});
+    CHECK(unknownVirtual.find("Vector Virtual CAN channels") != std::string::npos);
+    CHECK(unknownVirtual.find("unknown without querying the XL driver") != std::string::npos);
     check_text(shared_lines(c, {{"C1", "virtual:1"}, {"C2", "physical:1"}}), "");
 }
 
@@ -2238,6 +2242,13 @@ TEST_CASE(connect_target_shared_compares_the_name_without_the_backend)
     CHECK(shared_lines(c, {{"C1", "can0"}, {"C2", "socketcan:can0"}}, Os::Linux).rfind("W connect-target-shared: ", 0) == 0);
     check_text(shared_lines(c, {{"C1", "can0"}, {"C2", "can1"}}, Os::Linux), "");
     check_text(shared_lines(c, {{"C1", "can0"}, {"C2", "virtual:1"}}, Os::Linux), "");
+    // SocketCAN interface named "virtual" must NOT collide with xl:virtual:1 and must NOT display as Vector Virtual CAN.
+    check_text(shared_lines(c, {{"C1", "xl:virtual:1"}, {"C2", "socketcan:virtual"}}, Os::Linux), "");
+    check_text(shared_lines(c, {{"C1", "xl:virtual:1"}, {"C2", "virtual"}}, Os::Linux), "");
+    const std::string scVirtual = shared_lines(c, {{"C1", "virtual"}, {"C2", "socketcan:virtual"}}, Os::Linux);
+    CHECK(scVirtual.rfind("W connect-target-shared: ", 0) == 0);
+    CHECK(scVirtual.find("the same target 'virtual'") != std::string::npos);
+    CHECK(scVirtual.find("Vector Virtual CAN") == std::string::npos);
 }
 
 TEST_CASE(connect_shared_loop_is_an_error_for_can_and_ethernet)
@@ -2248,6 +2259,7 @@ TEST_CASE(connect_shared_loop_is_an_error_for_can_and_ethernet)
     const std::string eth = shared_lines(e, {{"A", "eth0"}, {"B", "eth0"}});
     CHECK(eth.rfind("E connect-shared-loop: networks 'A' and 'B': ", 0) == 0);
     CHECK(eth.find("different adapters") != std::string::npos);
+    CHECK(eth.find("bridge's guard against that cuts the external device off") != std::string::npos);
     CHECK(eth.find("MacSideTable") == std::string::npos);
     CHECK(eth.find("connect-target-shared") == std::string::npos);
     check_text(shared_lines(e, {{"A", "eth0"}, {"B", "eth1"}}), "");
@@ -2258,6 +2270,8 @@ TEST_CASE(connect_shared_loop_is_an_error_for_can_and_ethernet)
     const std::string can = shared_lines(c, {{"C1", "virtual:1"}, {"C2", "virtual:2"}});
     CHECK(can.rfind("E connect-shared-loop: networks 'C1' and 'C2': ", 0) == 0);
     CHECK(can.find("goes round between the real bus and the simulation") != std::string::npos);
+    CHECK(can.find("CAN bridge cannot detect or disconnect that loop") != std::string::npos);
+    CHECK(can.find("cuts the external device off") == std::string::npos);
     CHECK(can.find("describe: false") == std::string::npos);
     c.unchecked("Hidden", 20);
     CHECK(shared_lines(c, {{"C1", "virtual:1"}, {"C2", "virtual:2"}}).find("Hidden has describe: false") != std::string::npos);
@@ -2285,6 +2299,264 @@ TEST_CASE(connect_shared_loop_is_an_error_for_can_and_ethernet)
     const ConnectTools tools = fake.tools();
     const ConnectCheck check = check_connections(c.config, c.results, {{"C1", "physical:1"}, {"C2", "physical:1"}}, &tools);
     CHECK(outside_text(check).find("(no command)") != std::string::npos);
+}
+
+TEST_CASE(xl_virtual_bus_scope_uses_hw_type_and_hw_index_not_order_or_serial)
+{
+    // Interleaved layout: A1 (idx=0,ch=0), B1 (idx=1,ch=0), A2 (idx=0,ch=1), B2 (idx=1,ch=1).
+    // All serials are 0 (or duplicated across distinct devices): bus scope is strictly (hw_type, hw_index).
+    const XlVirtualResolution interleaved{
+        {},
+        {
+            XlVirtualChannelIdentity{1, 1, 0, 0, 0}, // A1
+            XlVirtualChannelIdentity{2, 1, 1, 0, 0}, // B1 (same serial=0, different hw_index)
+            XlVirtualChannelIdentity{3, 1, 0, 0, 1}, // A2
+            XlVirtualChannelIdentity{4, 1, 1, 0, 1}, // B2
+        }};
+
+    // 1. Distinct devices (A1=virtual:1, B1=virtual:2) joined by Gateway: NO shared/loop error or warning,
+    //    both commands stay populated with --expect-xl, enumeration runs once.
+    {
+        Setup joined = two_cans();
+        joined.described(participant("Gateway", 12),
+                         ecu("Gateway", 10ms, {NetworkDescription{"C1", NetworkUse::Raw, {}},
+                                               NetworkDescription{"C2", NetworkUse::Raw, {}}}));
+        FakeTools fake;
+        fake.xl_virtual = interleaved;
+        const ConnectTools tools = fake.tools();
+        const ConnectCheck check = check_connections(joined.config, joined.results,
+                                                     {{"C1", "virtual:01"}, {"C2", "xl:virtual:2"}}, &tools);
+        CHECK(check.findings.empty());
+        CHECK(fake.xl_virtual_calls == 1u);
+        CHECK(check.outside.size() == 2u);
+        CHECK(check.outside[0].resolved_device == "xl-virtual-1-0");
+        CHECK(check.outside[1].resolved_device == "xl-virtual-1-1");
+        CHECK(outside_text(check).find("--expect-xl 1,0,0,0") != std::string::npos);
+        CHECK(outside_text(check).find("--expect-xl 1,1,0,0") != std::string::npos);
+    }
+
+    // 2. Duplicate non-zero serial across distinct devices (serial=100 on both hw_index=0 and hw_index=1):
+    //    still treated as distinct buses because serial is NOT the bus scope key.
+    {
+        Setup joined = two_cans();
+        joined.described(participant("Gateway", 12),
+                         ecu("Gateway", 10ms, {NetworkDescription{"C1", NetworkUse::Raw, {}},
+                                               NetworkDescription{"C2", NetworkUse::Raw, {}}}));
+        FakeTools fake;
+        fake.xl_virtual = XlVirtualResolution{
+            {},
+            {
+                XlVirtualChannelIdentity{1, 1, 0, 100, 0},
+                XlVirtualChannelIdentity{2, 1, 1, 100, 0},
+            }};
+        const ConnectTools tools = fake.tools();
+        const ConnectCheck check =
+            check_connections(joined.config, joined.results, {{"C1", "virtual:1"}, {"C2", "virtual:2"}}, &tools);
+        CHECK(check.findings.empty());
+        CHECK(fake.xl_virtual_calls == 1u);
+        CHECK(outside_text(check).find("--expect-xl 1,0,100,0") != std::string::npos);
+        CHECK(outside_text(check).find("--expect-xl 1,1,100,0") != std::string::npos);
+    }
+
+    // 3. Same device different channels (A1=virtual:1, A2=virtual:3):
+    //    - Unjoined -> connect-target-shared once, both commands stay (with --expect-xl); --strict fails on warning.
+    //    - Joined (direct or via chain) -> connect-shared-loop, BOTH commands cleared.
+    {
+        const Setup unjoined = two_cans();
+        FakeTools fake;
+        fake.xl_virtual = interleaved;
+        const ConnectTools tools = fake.tools();
+        const ConnectCheck check =
+            check_connections(unjoined.config, unjoined.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &tools);
+        CHECK(fake.xl_virtual_calls == 1u);
+        CHECK(check.findings.size() == 1u);
+        CHECK(check.findings[0].severity == Severity::Warning && check.findings[0].code == "connect-target-shared");
+        CHECK(check.findings[0].message.find("same virtual device (hwType=1, hwIndex=0") != std::string::npos);
+        CHECK(check.outside[0].arguments.has_value() && check.outside[1].arguments.has_value());
+        CHECK(check.outside[0].resolved_device == "xl-virtual-1-0");
+        CHECK(check.outside[1].resolved_device == "xl-virtual-1-0");
+        CheckReport strictReport;
+        strictReport.config = unjoined.config;
+        strictReport.strict = true;
+        strictReport.findings = check.findings;
+        CHECK(!strictReport.passed());
+    }
+    {
+        // Chain: C1 - G1 - MID - G2 - C2 with A1=virtual:1 and A2=virtual:3.
+        Setup chain = two_cans();
+        chain.network("MID", NetworkKind::Can, 5);
+        chain.described(participant("G1", 12), ecu("G1", 10ms, {NetworkDescription{"C1", NetworkUse::Raw, {}},
+                                                                NetworkDescription{"MID", NetworkUse::Raw, {}}}));
+        chain.described(participant("G2", 13), ecu("G2", 10ms, {NetworkDescription{"MID", NetworkUse::Raw, {}},
+                                                                NetworkDescription{"C2", NetworkUse::Raw, {}}}));
+        FakeTools fake;
+        fake.xl_virtual = interleaved;
+        const ConnectTools tools = fake.tools();
+        const ConnectCheck check =
+            check_connections(chain.config, chain.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &tools);
+        CHECK(fake.xl_virtual_calls == 1u);
+        CHECK(check.findings.size() == 1u);
+        CHECK(check.findings[0].severity == Severity::Error && check.findings[0].code == "connect-shared-loop");
+        CHECK(!check.outside[0].arguments.has_value() && !check.outside[1].arguments.has_value());
+    }
+
+    // 4. 3+ networks (A1, B1, A2): only the A pair gets shared/loop; enumeration runs ONCE; B has zero false findings.
+    {
+        Setup three = two_cans();
+        three.network("C3", NetworkKind::Can, 5);
+        three.described(participant("EcuC3", 12), ecu("EcuC3", 10ms, {NetworkDescription{"C3", NetworkUse::Raw, {}}}));
+        three.described(participant("GwA", 13), ecu("GwA", 10ms, {NetworkDescription{"C1", NetworkUse::Raw, {}},
+                                                                  NetworkDescription{"C3", NetworkUse::Raw, {}}}));
+        FakeTools fake;
+        fake.xl_virtual = interleaved;
+        const ConnectTools tools = fake.tools();
+        const ConnectCheck check = check_connections(
+            three.config, three.results, {{"C1", "virtual:1"}, {"C2", "virtual:2"}, {"C3", "virtual:3"}}, &tools);
+        CHECK(fake.xl_virtual_calls == 1u);
+        CHECK(check.findings.size() == 1u);
+        CHECK(check.findings[0].code == "connect-shared-loop");
+        CHECK(check.findings[0].message.find("networks 'C1' and 'C3'") != std::string::npos);
+        CHECK(check.findings[0].message.find("'C2'") == std::string::npos);
+        CHECK(!check.outside[0].arguments.has_value()); // C1 cleared
+        CHECK(check.outside[1].arguments.has_value());  // C2 (B1) preserved with --expect-xl
+        CHECK(!check.outside[2].arguments.has_value()); // C3 cleared
+        CHECK(outside_text(check).find("C2 vehicle_sil_vector_xl_bridge") != std::string::npos);
+        CHECK(outside_text(check).find("--expect-xl 1,1,0,0") != std::string::npos);
+    }
+
+    // 5. No extra enumeration for single virtual selector, duplicate identical selector only,
+    //    physical-only, or unspecified/none.
+    {
+        const Setup c = two_cans();
+        FakeTools fake;
+        fake.xl_virtual = interleaved;
+        const ConnectTools tools = fake.tools();
+        (void)check_connections(c.config, c.results, {{"C1", "virtual:1"}}, &tools);
+        (void)check_connections(c.config, c.results, {{"C1", "virtual:01"}, {"C2", "xl:virtual:1"}}, &tools);
+        (void)check_connections(c.config, c.results, {{"C1", "physical:1"}, {"C2", "physical:2"}}, &tools);
+        (void)check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "none"}}, &tools);
+        (void)check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "physical:1"}}, &tools);
+        CHECK(fake.xl_virtual_calls == 0u);
+    }
+
+    // 6. Offline / file-only / saved-descriptions (tools == nullptr): no XL required, explicit unknown bus scope,
+    //    existing conservative connect-shared-loop / connect-target-shared preserved.
+    {
+        Setup joined = two_cans();
+        joined.described(participant("Gateway", 12),
+                         ecu("Gateway", 10ms, {NetworkDescription{"C1", NetworkUse::Raw, {}},
+                                               NetworkDescription{"C2", NetworkUse::Raw, {}}}));
+        const ConnectCheck offlineJoined =
+            check_connections(joined.config, joined.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, nullptr);
+        CHECK(offlineJoined.findings.size() == 1u);
+        CHECK(offlineJoined.findings[0].severity == Severity::Error &&
+              offlineJoined.findings[0].code == "connect-shared-loop");
+        CHECK(offlineJoined.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+        CHECK(!offlineJoined.outside[0].arguments.has_value() && !offlineJoined.outside[1].arguments.has_value());
+
+        const ConnectCheck fileOnly =
+            check_connections(joined.config, {}, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, nullptr);
+        CHECK(fileOnly.findings.size() == 1u);
+        CHECK(fileOnly.findings[0].severity == Severity::Warning &&
+              fileOnly.findings[0].code == "connect-target-shared");
+        CHECK(fileOnly.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+
+        // Direct C++ caller passing non-null ConnectTools with find == nullptr: no connect-tool-missing
+        // error is emitted, so virtual bus scope must be Unknown (preserving conservative warnings/loops)
+        // rather than ToolBroken, and resolve_xl_virtual must not be called with an empty path.
+        FakeTools fakeNoFind;
+        fakeNoFind.xl_virtual = interleaved;
+        ConnectTools noFindTools = fakeNoFind.tools();
+        noFindTools.find = nullptr;
+        const ConnectCheck noFindJoined =
+            check_connections(joined.config, joined.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &noFindTools);
+        CHECK(fakeNoFind.xl_virtual_calls == 0u);
+        CHECK(noFindJoined.findings.size() == 1u);
+        CHECK(noFindJoined.findings[0].severity == Severity::Error &&
+              noFindJoined.findings[0].code == "connect-shared-loop");
+        CHECK(noFindJoined.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+        CHECK(noFindJoined.outside[0].resolved_device == "xl-virtual-unknown");
+        CHECK(noFindJoined.outside[1].resolved_device == "xl-virtual-unknown");
+        CHECK(!noFindJoined.outside[0].arguments.has_value() && !noFindJoined.outside[1].arguments.has_value());
+
+        const Setup unjoined = two_cans();
+        const ConnectCheck noFindUnjoined =
+            check_connections(unjoined.config, unjoined.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &noFindTools);
+        CHECK(fakeNoFind.xl_virtual_calls == 0u);
+        CHECK(noFindUnjoined.findings.size() == 1u);
+        CHECK(noFindUnjoined.findings[0].severity == Severity::Warning &&
+              noFindUnjoined.findings[0].code == "connect-target-shared");
+        CHECK(noFindUnjoined.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+        CHECK(noFindUnjoined.outside[0].resolved_device == "xl-virtual-unknown");
+        CHECK(noFindUnjoined.outside[1].resolved_device == "xl-virtual-unknown");
+    }
+
+    // 7. Enumeration failure / missing channel / duplicate number / duplicate 4-tuple:
+    //    fail with explicit cause and clear ALL XL virtual commands (never treat as independent).
+    {
+        const Setup c = two_cans();
+        // Enumeration error (e.g. driver-missing)
+        {
+            FakeTools fake;
+            fake.xl_virtual = XlVirtualResolution{"vehicle_sil_vector_xl_bridge could not list targets (driver-missing): "
+                                                  "cannot open the Vector XL driver",
+                                                  {}};
+            const ConnectTools tools = fake.tools();
+            const ConnectCheck check =
+                check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &tools);
+            CHECK(fake.xl_virtual_calls == 1u);
+            CHECK(lines(check.findings).find("connect-tool-failed") != std::string::npos);
+            CHECK(lines(check.findings).find("driver-missing") != std::string::npos);
+            CHECK(!check.outside[0].arguments.has_value() && !check.outside[1].arguments.has_value());
+        }
+        // Missing requested channel
+        {
+            FakeTools fake;
+            fake.xl_virtual = XlVirtualResolution{{}, {XlVirtualChannelIdentity{1, 1, 0, 100, 0}}};
+            const ConnectTools tools = fake.tools();
+            const ConnectCheck check =
+                check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &tools);
+            CHECK(lines(check.findings).find("virtual:3 was not found") != std::string::npos);
+            CHECK(!check.outside[0].arguments.has_value() && !check.outside[1].arguments.has_value());
+        }
+        // Duplicate selector number in list
+        {
+            FakeTools fake;
+            fake.xl_virtual = XlVirtualResolution{
+                {}, {XlVirtualChannelIdentity{1, 1, 0, 100, 0}, XlVirtualChannelIdentity{1, 1, 1, 101, 0}}};
+            const ConnectTools tools = fake.tools();
+            const ConnectCheck check =
+                check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "virtual:2"}}, &tools);
+            CHECK(lines(check.findings).find("duplicate Vector Virtual CAN channel number 1") != std::string::npos);
+            CHECK(!check.outside[0].arguments.has_value() && !check.outside[1].arguments.has_value());
+        }
+        // Duplicate 4-tuple across selectable virtual channels
+        {
+            FakeTools fake;
+            fake.xl_virtual = XlVirtualResolution{
+                {},
+                {XlVirtualChannelIdentity{1, 1, 0, 0, 0}, XlVirtualChannelIdentity{2, 1, 0, 0, 0},
+                 XlVirtualChannelIdentity{3, 1, 1, 0, 0}}};
+            const ConnectTools tools = fake.tools();
+            const ConnectCheck check =
+                check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &tools);
+            CHECK(lines(check.findings).find("ambiguous Vector Virtual CAN channel identity") != std::string::npos);
+            CHECK(!check.outside[0].arguments.has_value() && !check.outside[1].arguments.has_value());
+        }
+        // Tool missing: preserves connect-tool-missing without calling resolve_xl_virtual or emitting false loop.
+        {
+            FakeTools fake;
+            fake.missing = {"vehicle_sil_vector_xl_bridge"};
+            fake.xl_virtual = interleaved;
+            const ConnectTools tools = fake.tools();
+            const ConnectCheck check =
+                check_connections(c.config, c.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &tools);
+            CHECK(fake.xl_virtual_calls == 0u);
+            CHECK(lines(check.findings).find("connect-tool-missing") != std::string::npos);
+            CHECK(lines(check.findings).find("connect-target-shared") == std::string::npos);
+            CHECK(lines(check.findings).find("connect-shared-loop") == std::string::npos);
+        }
+    }
 }
 
 TEST_CASE(check_connections_without_tools_looks_for_and_runs_nothing)

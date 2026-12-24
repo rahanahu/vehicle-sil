@@ -44,6 +44,33 @@ bool is_terminal_or_stopping(orch::ParticipantState state) noexcept
     }
 }
 
+bool is_controller_ready(const PeerStatus& status) noexcept
+{
+    return status.state == orch::ParticipantState::ReadyToRun || status.state == orch::ParticipantState::Running;
+}
+
+struct CompleteSimulationStepOnExit
+{
+    orch::ITimeSyncService* time_sync;
+    bool enabled = true; // false: a StepHold keeps the step until release_step()
+
+    ~CompleteSimulationStepOnExit()
+    {
+        if (!enabled)
+        {
+            return;
+        }
+        try
+        {
+            time_sync->CompleteSimulationStep();
+        }
+        catch (const std::exception&)
+        {
+            // Only queues a task; nothing to recover if even that fails.
+        }
+    }
+};
+
 /// Only tests set one (participant_runtime_probe.hpp).
 std::atomic<const detail::StartProbe*> g_start_probe{nullptr};
 
@@ -196,6 +223,21 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
             pacer_.emplace(*vt.real_time_factor); // validates the factor
         }
     }
+    if (options_.wait_for_controller_ready)
+    {
+        if (options_.wait_for_controller_ready->empty())
+        {
+            throw std::invalid_argument("wait_for_controller_ready must not be empty");
+        }
+        if (options_.lifecycle_mode != LifecycleMode::Autonomous)
+        {
+            throw std::invalid_argument("wait_for_controller_ready requires LifecycleMode::Autonomous");
+        }
+        if (!options_.virtual_time)
+        {
+            throw std::invalid_argument("wait_for_controller_ready requires virtual_time");
+        }
+    }
 
     auto config = SilKit::Config::ParticipantConfigurationFromString(merged_participant_configuration(
         options_.participant_configuration, options_.participant_name, options_.registry_uri, options_.listen_on_network));
@@ -219,14 +261,66 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
         // Always: also a participant that is given no handler has SIL Kit take its errors from
         // here on (open_error_reporting()). set_communication_ready_handler() and
         // set_communication_ready_handler_async() replace this one.
-        lifecycle_->SetCommunicationReadyHandler([this] {
-            open_error_reporting();
-            const std::lock_guard gate(communication_ready_gate_);
-            if (!communication_ready_disabled_)
-            {
-                run_added_communication_ready();
-            }
-        });
+        if (options_.wait_for_controller_ready)
+        {
+            lifecycle_->SetCommunicationReadyHandlerAsync([this] {
+                open_error_reporting();
+                {
+                    const std::lock_guard gate(communication_ready_gate_);
+                    const bool skip =
+                        communication_ready_disabled_ || steps_disabled_.load(std::memory_order_acquire);
+                    if (!skip)
+                    {
+                        run_added_communication_ready();
+                        if (!communication_ready_is_async_ && communication_ready_)
+                        {
+                            communication_ready_();
+                        }
+                    }
+                    bool run_caller_async = false;
+                    {
+                        const std::lock_guard lock(communication_ready_mutex_);
+                        if (skip || steps_disabled_.load(std::memory_order_acquire))
+                        {
+                            communication_ready_state_ = CommunicationReady::Completed;
+                            try
+                            {
+                                lifecycle_->CompleteCommunicationReadyHandlerAsync();
+                            }
+                            catch (const std::exception&)
+                            {
+                            }
+                        }
+                        else if (communication_ready_is_async_)
+                        {
+                            communication_ready_state_ = CommunicationReady::Open;
+                            run_caller_async = static_cast<bool>(communication_ready_);
+                        }
+                        else
+                        {
+                            communication_ready_state_ = CommunicationReady::CallerCompleted;
+                        }
+                    }
+                    if (run_caller_async)
+                    {
+                        communication_ready_();
+                    }
+                }
+                // Notify owner thread in start() (or stop()) so completion or shutdown proceeds promptly.
+                wake_waiters();
+            });
+        }
+        else
+        {
+            lifecycle_->SetCommunicationReadyHandler([this] {
+                open_error_reporting();
+                const std::lock_guard gate(communication_ready_gate_);
+                if (!communication_ready_disabled_)
+                {
+                    run_added_communication_ready();
+                }
+            });
+        }
 
         if (options_.virtual_time)
         {
@@ -242,27 +336,7 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
             // messages before it.
             time_sync_->SetSimulationStepHandlerAsync(
                 [this](std::chrono::nanoseconds now, std::chrono::nanoseconds duration) {
-                    struct CompleteOnExit
-                    {
-                        SilKit::Services::Orchestration::ITimeSyncService* time_sync;
-                        bool enabled = true; // false: a StepHold keeps the step until release_step()
-                        ~CompleteOnExit()
-                        {
-                            if (!enabled)
-                            {
-                                return;
-                            }
-                            try
-                            {
-                                time_sync->CompleteSimulationStep();
-                            }
-                            catch (const std::exception&)
-                            {
-                                // Only queues a task; nothing to recover if even that fails.
-                            }
-                        }
-                    } complete{time_sync_};
-                    complete.enabled = on_step(now, duration);
+                    run_async_step(now, duration);
                 },
                 options_.virtual_time->step);
         }
@@ -309,6 +383,12 @@ void ParticipantRuntime::set_communication_ready_handler(std::function<void()> h
     if (started())
     {
         throw std::logic_error("ParticipantRuntime::set_communication_ready_handler() must be called before start()");
+    }
+    if (options_.wait_for_controller_ready)
+    {
+        communication_ready_ = std::move(handler);
+        communication_ready_is_async_ = false;
+        return;
     }
     lifecycle_->SetCommunicationReadyHandler([this, handler = std::move(handler)] {
         open_error_reporting();
@@ -366,6 +446,12 @@ void ParticipantRuntime::set_communication_ready_handler_async(std::function<voi
     {
         throw std::logic_error("ParticipantRuntime::set_communication_ready_handler_async() must be called before start()");
     }
+    if (options_.wait_for_controller_ready)
+    {
+        communication_ready_ = std::move(handler);
+        communication_ready_is_async_ = true;
+        return;
+    }
     communication_ready_ = std::move(handler);
     lifecycle_->SetCommunicationReadyHandlerAsync([this] {
         open_error_reporting();
@@ -399,8 +485,55 @@ void ParticipantRuntime::set_communication_ready_handler_async(std::function<voi
 
 bool ParticipantRuntime::complete_communication_ready() noexcept
 {
+    const bool controller_ready =
+        !options_.wait_for_controller_ready || is_controller_ready(peer_status(*options_.wait_for_controller_ready));
+    bool completed = false;
+    {
+        const std::lock_guard lock(communication_ready_mutex_);
+        if (communication_ready_state_ != CommunicationReady::Open)
+        {
+            return false;
+        }
+        completed = true;
+        if (!controller_ready)
+        {
+            communication_ready_state_ = CommunicationReady::CallerCompleted;
+        }
+        else
+        {
+            communication_ready_state_ = CommunicationReady::Completed;
+            try
+            {
+                lifecycle_->CompleteCommunicationReadyHandlerAsync(); // queues the transition on the SIL Kit thread
+            }
+            catch (const std::exception&)
+            {
+                // Only queues a task; nothing to recover if even that fails.
+            }
+        }
+    }
+    if (completed && options_.wait_for_controller_ready)
+    {
+        wake_waiters();
+    }
+    return completed;
+}
+
+bool ParticipantRuntime::try_complete_communication_ready(bool force) noexcept
+{
     const std::lock_guard lock(communication_ready_mutex_);
-    if (communication_ready_state_ != CommunicationReady::Open)
+    if (communication_ready_state_ == CommunicationReady::Completed)
+    {
+        return true;
+    }
+    const bool ready = force ? (communication_ready_state_ == CommunicationReady::Open
+                                || communication_ready_state_ == CommunicationReady::CallerCompleted)
+                             : (communication_ready_state_ == CommunicationReady::CallerCompleted);
+    if (!ready)
+    {
+        return false;
+    }
+    if (force && is_terminal_or_stopping(lifecycle_->State()))
     {
         return false;
     }
@@ -414,6 +547,21 @@ bool ParticipantRuntime::complete_communication_ready() noexcept
         // Only queues a task; nothing to recover if even that fails.
     }
     return true;
+}
+
+void ParticipantRuntime::cancel_controller_hold() noexcept
+{
+    {
+        const std::lock_guard gate(step_gate_);
+        steps_disabled_.store(true, std::memory_order_release);
+    }
+    static_cast<void>(claim_stop_reason("start cancelled before controller ready", /*reject_if_failed=*/false));
+    stop_cv_.notify_all();
+    notify_stop_observer();
+    if (!has_failed() && !failed_before_start_.load(std::memory_order_acquire))
+    {
+        static_cast<void>(try_complete_communication_ready(/*force=*/true));
+    }
 }
 
 void ParticipantRuntime::set_peer_status_observer(std::function<void(const std::string&, const PeerStatus&)> observer)
@@ -448,6 +596,12 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
     // control_mutex_.
     start_probe(detail::StartProbePoint::AfterStartLifecycle);
     open_error_reporting();
+    if (options_.wait_for_controller_ready && !is_controller_ready(peer_status(*options_.wait_for_controller_ready)))
+    {
+        // Catch a controller ReadyToRun/Running status missed during AddParticipantStatusHandler()
+        // registration (SIL Kit v5.0.8 race; see resync_peers()).
+        resync_peers();
+    }
 
     const auto deadline = timeout == kNoStartLimit ? std::chrono::steady_clock::time_point::max()
                                                    : std::chrono::steady_clock::now() + timeout;
@@ -461,6 +615,12 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
             const std::lock_guard lock(peers_mutex_);
             peerGen = peer_generation_;
             wakeGen = wake_generation_;
+        }
+        if (options_.wait_for_controller_ready && is_controller_ready(peer_status(*options_.wait_for_controller_ready)))
+        {
+            // Owner-thread completion: completes once regardless of whether CommunicationReady or
+            // Controller ReadyToRun/Running arrived first.
+            static_cast<void>(try_complete_communication_ready(/*force=*/false));
         }
         // A short simulation can pass through Running between two polls (to Stopping or on to
         // Shutdown); a step handler call (virtual time) or the starting handler (otherwise)
@@ -528,6 +688,10 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
                 && !step_entered_.load(std::memory_order_acquire)
                 && !starting_entered_.load(std::memory_order_acquire))
             {
+                if (options_.wait_for_controller_ready)
+                {
+                    cancel_controller_hold();
+                }
                 throw std::runtime_error("SIL Kit lifecycle of '" + options_.participant_name +
                                          "': the start was given up, state: " + orch::to_string(current) + ": " + why);
             }
@@ -535,6 +699,10 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline)
         {
+            if (options_.wait_for_controller_ready)
+            {
+                cancel_controller_hold();
+            }
             throw StartTimeoutError("SIL Kit lifecycle of '" + options_.participant_name
                                      + "' did not reach Running within " + std::to_string(timeout.count())
                                      + " ms, state: " + orch::to_string(current));
@@ -546,10 +714,12 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         const auto waitUntil = (give_up || (startingEntered && current == orch::ParticipantState::ReadyToRun))
                                    ? std::min(deadline, now + std::chrono::milliseconds(5))
                                    : std::min(deadline, now + std::chrono::seconds(1));
-        std::unique_lock lock(peers_mutex_);
-        peers_cv_.wait_until(lock, waitUntil, [&] {
-            return peer_generation_ != peerGen || wake_generation_ != wakeGen;
-        });
+        {
+            std::unique_lock lock(peers_mutex_);
+            peers_cv_.wait_until(lock, waitUntil, [&] {
+                return peer_generation_ != peerGen || wake_generation_ != wakeGen;
+            });
+        }
     }
 }
 
@@ -569,7 +739,7 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
         {
             {
                 const std::lock_guard gate(self.step_gate_);
-                self.steps_disabled_ = true;
+                self.steps_disabled_.store(true, std::memory_order_release);
             }
             // Waits for a StepHold that is deciding, and keeps later ones from running.
             {
@@ -590,20 +760,7 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
     {
         return;
     }
-    {
-        const std::lock_guard lock(control_mutex_);
-        if (!stop_requested_)
-        {
-            stop_requested_ = true;
-            try
-            {
-                stop_reason_ = reason;
-            }
-            catch (const std::exception&)
-            {
-            }
-        }
-    }
+    static_cast<void>(claim_stop_reason(reason, /*reject_if_failed=*/false));
     stop_cv_.notify_all();
     notify_stop_observer();
     {
@@ -614,7 +771,7 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
         // that, a step that started right after the gate was let go and failed would report
         // its error behind the Stop() that deliver_stop() queued from Running.
         const std::lock_guard gate(step_gate_);
-        steps_disabled_ = true;
+        steps_disabled_.store(true, std::memory_order_release);
     }
     // One deadline for the Error (deliver_stop()) and the Shutdown below.
     const auto deadline = std::chrono::steady_clock::now() + options_.shutdown_timeout;
@@ -629,7 +786,12 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
         return !stop_delivered_.load(std::memory_order_acquire) && !has_failed()
                && !failed_before_start_.load(std::memory_order_acquire);
     };
-    if (pre_running_without_stop() && !communication_ready_)
+    bool controller_hold_completing = false;
+    if (options_.wait_for_controller_ready && pre_running_without_stop())
+    {
+        controller_hold_completing = try_complete_communication_ready(/*force=*/true);
+    }
+    if (pre_running_without_stop() && !communication_ready_ && !controller_hold_completing)
     {
         return;
     }
@@ -704,24 +866,64 @@ void ParticipantRuntime::set_final_state(orch::ParticipantState state)
     }
 }
 
-void ParticipantRuntime::request_stop(std::string_view reason) noexcept
+bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_if_failed,
+                                           std::atomic<std::int64_t>* wall_stop_ns,
+                                           std::int64_t stop_wall_ns) noexcept
 {
+    const std::lock_guard lock(control_mutex_);
+    if (stop_requested_ || (reject_if_failed && failed_))
     {
-        const std::lock_guard lock(control_mutex_);
-        if (!stop_requested_)
-        {
-            stop_requested_ = true;
-            try
-            {
-                stop_reason_ = reason;
-            }
-            catch (const std::exception&)
-            {
-                // The reason is informative; an empty one is fine.
-            }
-        }
+        return false;
+    }
+    stop_requested_ = true;
+    if (wall_stop_ns != nullptr)
+    {
+        wall_stop_ns->store(stop_wall_ns, std::memory_order_release);
+    }
+    try
+    {
+        stop_reason_ = reason;
+    }
+    catch (const std::exception&)
+    {
+        // The reason is informative; an empty one is fine.
+    }
+    return true;
+}
+
+bool ParticipantRuntime::request_scheduled_stop(std::string_view reason, std::atomic<std::int64_t>& wall_stop_ns,
+                                                std::int64_t stop_wall_ns) noexcept
+{
+    if (lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return false;
+    }
+    if (!claim_stop_reason(reason, /*reject_if_failed=*/true, &wall_stop_ns, stop_wall_ns))
+    {
+        return false;
     }
     stop_cv_.notify_all(); // ends a pacing wait early
+    wake_waiters();
+    notify_stop_observer();
+    deliver_stop(false);
+    return true;
+}
+
+void ParticipantRuntime::mark_aborted() noexcept
+{
+    // Suppress competing Stop() delivery before publishing stop_requested_ so no concurrent
+    // on_step() / deliver_stop() can send lifecycle_->Stop() ahead of AbortSimulation().
+    stop_delivered_.store(true, std::memory_order_release);
+    static_cast<void>(claim_stop_reason("SimulationController aborted", /*reject_if_failed=*/false));
+    stop_cv_.notify_all();
+    wake_waiters();
+}
+
+void ParticipantRuntime::request_stop(std::string_view reason) noexcept
+{
+    static_cast<void>(claim_stop_reason(reason, /*reject_if_failed=*/false));
+    stop_cv_.notify_all(); // ends a pacing wait early
+    wake_waiters();
     notify_stop_observer();
     deliver_stop(false);
 }
@@ -1023,6 +1225,253 @@ void ParticipantRuntime::report_failure(std::string_view reason) noexcept
     }
 }
 
+void ParticipantRuntime::run_async_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration)
+{
+    CompleteSimulationStepOnExit complete{time_sync_};
+    complete.enabled = on_step(now, duration);
+}
+
+void ParticipantRuntime::arm_initial_start_sync_step()
+{
+    constexpr auto kSyncTime = std::chrono::nanoseconds(1);
+    const auto logical_step = options_.virtual_time->step;
+    time_sync_->SetSimulationStepHandlerAsync(
+        [this, logical_step, handled = false](std::chrono::nanoseconds now,
+                                              std::chrono::nanoseconds duration) mutable {
+            constexpr auto kExpectedNow = std::chrono::nanoseconds(0);
+            constexpr auto kExpectedDuration = std::chrono::nanoseconds(1);
+            auto* const self = this;
+            const auto step = logical_step;
+            if (handled)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, kExpectedDuration,
+                                                     /*unexpected_order=*/true);
+                return;
+            }
+            handled = true;
+            if (now != kExpectedNow || duration != kExpectedDuration)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, kExpectedDuration,
+                                                     /*unexpected_order=*/false);
+                return;
+            }
+            try
+            {
+                self->run_async_step(now, step);
+            }
+            catch (...)
+            {
+                // Never leak exceptions out of SIL Kit's I/O thread; do not read lambda captures
+                // after run_async_step(), which may have replaced this handler.
+            }
+        },
+        kSyncTime);
+}
+
+void ParticipantRuntime::arm_start_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step)
+{
+    constexpr auto kSyncTime = std::chrono::nanoseconds(1);
+    const auto remaining = to_silkit_time(stop_at) - kSyncTime;
+    time_sync_->SetSimulationStepHandlerAsync(
+        [this, stop_at, remaining, on_sync_step = std::move(on_sync_step),
+         handled = false](std::chrono::nanoseconds now, std::chrono::nanoseconds duration) mutable {
+            constexpr auto kExpectedNow = std::chrono::nanoseconds(1);
+            auto* const self = this;
+            const auto target_stop_at = stop_at;
+            const auto expected_duration = remaining;
+            if (handled)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, expected_duration,
+                                                     /*unexpected_order=*/true);
+                return;
+            }
+            handled = true;
+            if (now != kExpectedNow || duration != expected_duration)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, expected_duration,
+                                                     /*unexpected_order=*/false);
+                return;
+            }
+            // Move/copy all needed state onto the stack before on_start_sync_step() calls
+            // arm_stop_sync_step() and destroys this lambda closure.
+            auto callback = std::move(on_sync_step);
+            self->on_start_sync_step(target_stop_at, std::move(callback));
+        },
+        remaining);
+}
+
+void ParticipantRuntime::on_start_sync_step(SimTime stop_at,
+                                            std::function<void(std::int64_t)> on_sync_step) noexcept
+{
+    const CompleteSimulationStepOnExit complete{time_sync_};
+    bool failed = false;
+    {
+        const std::lock_guard gate(step_gate_);
+        if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+            || failed_before_start_.load(std::memory_order_acquire) || has_failed() || stop_requested())
+        {
+            return;
+        }
+        try
+        {
+            arm_stop_sync_step(stop_at, std::move(on_sync_step));
+        }
+        catch (const std::exception& e)
+        {
+            failed = true;
+            try
+            {
+                const std::string detail = *e.what() != '\0' ? e.what() : "exception without message";
+                fail_step("failed to arm stop-sync step at t=1 ns: " + detail);
+            }
+            catch (...)
+            {
+                report_failure("failed to arm stop-sync step at t=1 ns");
+            }
+            if (!stop_delivered_.load(std::memory_order_acquire))
+            {
+                deliver_stop(false);
+            }
+        }
+        catch (...)
+        {
+            failed = true;
+            try
+            {
+                fail_step("failed to arm stop-sync step at t=1 ns: unknown exception");
+            }
+            catch (...)
+            {
+                report_failure("failed to arm stop-sync step at t=1 ns");
+            }
+            if (!stop_delivered_.load(std::memory_order_acquire))
+            {
+                deliver_stop(false);
+            }
+        }
+    }
+    if (failed)
+    {
+        wake_waiters();
+    }
+}
+
+void ParticipantRuntime::arm_stop_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step)
+{
+    const auto stop_ns = to_silkit_time(stop_at);
+    const auto sync_ns = stop_ns + std::chrono::nanoseconds(1);
+    const auto logical_step = options_.virtual_time->step;
+    time_sync_->SetSimulationStepHandlerAsync(
+        [this, stop_ns, sync_ns, logical_step, on_sync_step = std::move(on_sync_step),
+         t_wall_ns = std::int64_t{-1}](std::chrono::nanoseconds now, std::chrono::nanoseconds duration) mutable {
+            constexpr auto kSyncStep = std::chrono::nanoseconds(1);
+            if (t_wall_ns == -1)
+            {
+                if (now == stop_ns && duration == kSyncStep)
+                {
+                    t_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+                    try
+                    {
+                        run_async_step(now, logical_step);
+                    }
+                    catch (...)
+                    {
+                        // Never leak exceptions out of SIL Kit's I/O thread.
+                    }
+                    return;
+                }
+                fail_unexpected_stop_sync_step(now, duration, stop_ns, kSyncStep, /*unexpected_order=*/false);
+                return;
+            }
+            if (t_wall_ns >= 0)
+            {
+                if (now == sync_ns && duration == kSyncStep)
+                {
+                    const std::int64_t wall = std::exchange(t_wall_ns, -2);
+                    on_stop_sync_step(wall, on_sync_step);
+                    return;
+                }
+                t_wall_ns = -2;
+                fail_unexpected_stop_sync_step(now, duration, sync_ns, kSyncStep, /*unexpected_order=*/false);
+                return;
+            }
+            fail_unexpected_stop_sync_step(now, duration, sync_ns, kSyncStep, /*unexpected_order=*/true);
+        },
+        std::chrono::nanoseconds(1));
+}
+
+void ParticipantRuntime::on_stop_sync_step(std::int64_t stop_wall_ns,
+                                           const std::function<void(std::int64_t)>& callback) noexcept
+{
+    const std::lock_guard gate(step_gate_);
+    if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+        || failed_before_start_.load(std::memory_order_acquire) || has_failed() || stop_requested())
+    {
+        return;
+    }
+    if (callback)
+    {
+        try
+        {
+            callback(stop_wall_ns);
+        }
+        catch (...)
+        {
+            // A stop-sync callback must not throw out of SIL Kit's I/O thread.
+        }
+    }
+}
+
+void ParticipantRuntime::fail_unexpected_stop_sync_step(std::chrono::nanoseconds raw_now,
+                                                        std::chrono::nanoseconds raw_duration,
+                                                        std::chrono::nanoseconds expected_now,
+                                                        std::chrono::nanoseconds expected_duration,
+                                                        bool unexpected_order) noexcept
+{
+    const CompleteSimulationStepOnExit complete{time_sync_};
+    bool failed = false;
+    {
+        const std::lock_guard gate(step_gate_);
+        if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+            || failed_before_start_.load(std::memory_order_acquire) || has_failed() || stop_requested())
+        {
+            return;
+        }
+        failed = true;
+        try
+        {
+            std::string message;
+            if (unexpected_order)
+            {
+                message = "SIL Kit delivered an unexpected step at t=" + std::to_string(raw_now.count())
+                          + " ns (duration " + std::to_string(raw_duration.count()) + " ns) after stop-sync step";
+            }
+            else
+            {
+                message = "SIL Kit delivered an unexpected stop-sync step at t=" + std::to_string(raw_now.count())
+                          + " ns (duration " + std::to_string(raw_duration.count()) + " ns), expected t="
+                          + std::to_string(expected_now.count()) + " ns (duration "
+                          + std::to_string(expected_duration.count()) + " ns)";
+            }
+            fail_step(std::move(message));
+        }
+        catch (...)
+        {
+            report_failure("SIL Kit delivered an unexpected stop-sync step");
+        }
+        if (!stop_delivered_.load(std::memory_order_acquire))
+        {
+            deliver_stop(false);
+        }
+    }
+    if (failed)
+    {
+        wake_waiters();
+    }
+}
+
 bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration)
 {
     const auto wallStart = pacer_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1034,6 +1483,16 @@ bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nano
     now_ns_.store(now.count(), std::memory_order_release);
     if (!step_entered_.load(std::memory_order_relaxed))
     {
+        if (options_.wait_for_controller_ready && now != std::chrono::nanoseconds::zero())
+        {
+            const std::lock_guard gate(step_gate_);
+            if (!steps_disabled_.load(std::memory_order_acquire) && step_error_.empty()
+                && !failed_before_start_.load(std::memory_order_acquire))
+            {
+                fail_step("SIL Kit started autonomous batch participant '" + options_.participant_name
+                          + "' at t=" + std::to_string(now.count()) + " ns, expected t=0 ns");
+            }
+        }
         step_entered_.store(true, std::memory_order_release);
         wake_waiters();
     }
@@ -1041,12 +1500,15 @@ bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nano
     {
         deliver_stop(false); // a stop requested before Running: this step is the first chance
     }
+    bool step_ok = true;
+    bool wake_after_step = false;
     {
         const std::lock_guard gate(step_gate_);
         // Only this thread writes step_error_, so reading it here needs no lock.
         // A participant that failed before it began (start() throws) does not run its steps if
         // SIL Kit lets it go on meanwhile.
-        if (steps_disabled_ || !step_error_.empty() || failed_before_start_.load(std::memory_order_acquire))
+        if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+            || failed_before_start_.load(std::memory_order_acquire))
         {
             return true;
         }
@@ -1079,10 +1541,22 @@ bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nano
             }
             if (!ok)
             {
-                return true;
+                step_ok = false;
+                wake_after_step = true;
             }
-            steps_completed_.fetch_add(1, std::memory_order_acq_rel);
+            else
+            {
+                wake_after_step = (steps_completed_.fetch_add(1, std::memory_order_acq_rel) == 0);
+            }
         }
+    }
+    if (wake_after_step)
+    {
+        wake_waiters();
+    }
+    if (!step_ok)
+    {
+        return true;
     }
     if (pacer_)
     {
@@ -1365,7 +1839,7 @@ void ParticipantRuntime::on_status(const orch::ParticipantStatus& status, bool r
         }
         if (status.state == orch::ParticipantState::Error || status.state == orch::ParticipantState::Running)
         {
-            deliver_stop(false);
+            deliver_stop(options_.wait_for_controller_ready && steps_disabled_.load(std::memory_order_acquire));
         }
     }
 }

@@ -231,6 +231,18 @@ struct AgentOptions
     SimDuration sample_period = std::chrono::milliseconds(10);
 };
 
+class Agent;
+
+namespace detail {
+
+/// Internal startup-only helper for ecu_main(): completes the schema, validates and converts every
+/// write with Agent::check() (rejecting empty lists, Outputs, unknown names, type/range errors, and
+/// duplicate resolved targets before calling any setter), then invokes each registered setter once
+/// in order. Call only during startup before the first step and before attaching any transport.
+void apply_initial_inputs(Agent& agent, std::span<const Write> writes);
+
+} // namespace detail
+
 /// The control agent of one ECU (vehicle_sil::Ecu::agent(): the ECU makes it, declares its
 /// variables on it, and drives it from its steps).
 ///
@@ -536,6 +548,7 @@ private:
     std::function<void()> complete_; ///< bind_driver(); run by complete_schema()
     std::atomic<std::size_t> transports_{0}; ///< TransportLease objects on this agent
     friend class TransportLease;
+    friend void detail::apply_initial_inputs(Agent& agent, std::span<const Write> writes);
 
     mutable std::mutex transport_mutex_; ///< serialises the transport side; never taken by the step thread
     std::mutex wakeup_mutex_; ///< guards wakeup_ (submit() and clear_wakeup())

@@ -21,6 +21,60 @@
 
 namespace vehicle_sil::runner {
 
+namespace {
+
+bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunPlan& plan)
+{
+    if (plan.scenario() != nullptr)
+    {
+        return false;
+    }
+    if (!plan.external_registry_uri.empty() || !plan.faults.empty() || !check.outside.empty())
+    {
+        return false;
+    }
+    if (check.time_lock.locked || config::registry_on_network(*check.config))
+    {
+        return false;
+    }
+    bool any_enabled = false;
+    bool any_required = false;
+    for (std::size_t i = 0; i < check.config->participants.size(); ++i)
+    {
+        const config::ParticipantConfig& p = check.config->participants[i];
+        if (!p.enabled)
+        {
+            continue;
+        }
+        any_enabled = true;
+        if (p.required)
+        {
+            any_required = true;
+        }
+        if (p.manual || p.role != config::ParticipantRole::Ecu || !p.describe)
+        {
+            return false;
+        }
+        if (i >= check.participants.size() || check.participants[i].status != config::ParticipantStatus::Described ||
+            !check.participants[i].ecu)
+        {
+            return false;
+        }
+        const config::SeenEcu seen(p, *check.participants[i].ecu);
+        if (!seen.step() || *seen.step() <= SimDuration::zero())
+        {
+            return false;
+        }
+        if (!seen.takes(ecu_executable::kFeatureAutonomousBatchStart))
+        {
+            return false;
+        }
+    }
+    return any_enabled && any_required;
+}
+
+} // namespace
+
 RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck* scenario, std::filesystem::path base,
                  const RunChoices& choices, const RunLimits& limits, bool control_server)
 {
@@ -296,6 +350,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.strict = choices.strict;
     plan.control_server = control_server;
     plan.holds_before_start = choices.start_paused && control_server;
+    plan.autonomous_batch_start = can_use_autonomous_batch_start(check, plan);
     plan.log_dir = choices.log_dir;
     plan.timeline = process::path_from_utf8(choices.timeline);
     plan.timeline_shown = choices.timeline;
@@ -348,7 +403,8 @@ RunOutcome planned_outcome(const RunPlan& plan)
     }
     for (const config::NetworkOutside& o : check.outside)
     {
-        outcome.outside.push_back(RunOutside{o.network, o.target, o.participant, std::nullopt, std::nullopt, o.tool});
+        outcome.outside.push_back(
+            RunOutside{o.network, o.target, o.participant, std::nullopt, std::nullopt, o.tool, o.resolved_device});
     }
     return outcome;
 }

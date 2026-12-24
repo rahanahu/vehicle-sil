@@ -222,6 +222,23 @@ void free_run_samples(const Options& o)
                 contains(starting_line(unionErr, "Other"), "--sample-every-step"),
             "union of samples and --record + --timeline:\n" + unionErr);
 
+    // 3b. Pure-SIL autonomous stop_at_ms=50 includes the final 50 ms sample (51 points: 0..50 ms).
+    const Captured autoRun = launch(
+        o,
+        {"run", "sim.yaml", "--disable", "Legacy", "--disable", "Raw", "--record", "Fast.ticks", "--timeline",
+         "tl_auto.json", "--json"},
+        dir);
+    expect_code(autoRun, 0, "pure-SIL autonomous stop_at_ms=50 recording Fast.ticks");
+    const std::string autoTl = read_text(dir / "tl_auto.json");
+    const std::string fastKey = "\"variable\": \"Fast.ticks\"";
+    const std::size_t fastPos = autoTl.find(fastKey);
+    require(fastPos != std::string::npos, "Fast.ticks series present in timeline:\n" + autoTl);
+    const std::size_t nextSeries = autoTl.find("\"variable\": \"", fastPos + fastKey.size());
+    const std::string fastTicks =
+        nextSeries == std::string::npos ? autoTl.substr(fastPos) : autoTl.substr(fastPos, nextSeries - fastPos);
+    require(contains(fastTicks, "\"samples\": 51,\n      \"first_ms\": 0,\n      \"last_ms\": 50,"),
+            "autonomous stop_at_ms=50 records final 50 ms sample (51 samples 0..50 ms):\n" + fastTicks);
+
     // 4. Pre-run rejections: empty list, static scenario + samples, unknown, disabled, describe: false, unsupported.
     write_file(dir / "req_empty.json", R"({"vehicle_sil_run_request": 1, "samples": []})");
     expect_code(launch(o, {"check", "--request", "req_empty.json", "sim.yaml", "--json"}, dir), 4, "samples empty list");

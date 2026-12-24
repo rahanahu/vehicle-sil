@@ -18,6 +18,7 @@
 #include "run_scenario.hpp"
 #include "run_start.hpp"
 #include "run_watch.hpp"
+#include "runner_impl.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
@@ -335,4 +336,371 @@ TEST_CASE(run_output_outside_shared_clears_foreign_timer_when_sharing_ends_withi
     CHECK(!output.outside_shared(t0 + 13000ms, own, 3000ms).has_value());
     CHECK(output.outside_shared(t0 + 14000ms, own, 3000ms) == std::optional<std::size_t>{1});
     CHECK(output.take_link(1, t0 + 14000ms).shared_stop == OutsideLink::SharedStop::AfterDelay);
+}
+
+TEST_CASE(run_output_outside_shared_handles_unreported_bridge_by_resolved_device_at_start_and_runtime)
+{
+    const auto make_two_bridge_check = [](std::string resolved_a, std::string resolved_b) {
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig member;
+        member.name = "Talker";
+        member.manual = false;
+        member.describe = false;
+        check.config->participants.push_back(member);
+        check.participants.emplace_back();
+        for (const char* name : {"CAN_A", "CAN_B"})
+        {
+            NetworkConfig net;
+            net.name = name;
+            net.kind = NetworkKind::Can;
+            check.config->networks.push_back(net);
+        }
+        NetworkOutside out_a{"CAN_A", "vehicle_sil_vector_xl_bridge", "/t/xl", "virtual:1", "bridge.CAN_A",
+                             std::nullopt, std::move(resolved_a)};
+        NetworkOutside out_b{"CAN_B", "vehicle_sil_vector_xl_bridge", "/t/xl", "virtual:3", "bridge.CAN_B",
+                             std::nullopt, std::move(resolved_b)};
+        check.outside = {std::move(out_a), std::move(out_b)};
+        return check;
+    };
+
+    const std::vector<OutsideOwn> own = {
+        OutsideOwn{false, 0},
+        OutsideOwn{true, 1001},
+        OutsideOwn{true, 1002},
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 1. A shared (PID-less Windows report) + distinct-device B unreported:
+    //    startup strict gate (0ms) rejects BEFORE ECU starts with outside-device-shared error.
+    {
+        const CheckReport check = make_two_bridge_check("xl-virtual-1-0", "xl-virtual-1-1");
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+        RunOutcome outcome = planned_outcome(plan);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1");
+        // Bridge 2 (CAN_B) is alive in `own`, has not emitted its link line yet.
+        CHECK(output.outside_shared(t0, own, 0ms) == std::optional<std::size_t>{1});
+        const OutsideLink link_a = output.take_link(1, t0);
+        CHECK(link_a.shared_stop == OutsideLink::SharedStop::AtStart);
+
+        outcome.end.simulation = SimulationEnd::NotStarted;
+        outcome.participants[0].ending = Ending::NotStarted; // ECU never started
+        outcome.outside[0].link = link_a;
+        const std::vector<Finding> findings = assess_run(outcome);
+        CHECK(findings.size() == 1u);
+        if (!findings.empty())
+        {
+            CHECK(findings[0].severity == Severity::Error);
+            CHECK(findings[0].code == "outside-device-shared");
+            CHECK(findings[0].network == "CAN_A");
+        }
+        CHECK(outcome.participants[0].ending == Ending::NotStarted);
+    }
+
+    // 2. Same condition with A NOT shared (shared=0) -> normal startup allowed.
+    {
+        const CheckReport check = make_two_bridge_check("xl-virtual-1-0", "xl-virtual-1-1");
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=0");
+        CHECK(!output.outside_shared(t0, own, 0ms).has_value());
+        CHECK(output.take_link(1, t0).shared_stop == OutsideLink::SharedStop::None);
+    }
+
+    // 3. Adjacent runtime path (3 s grace window): A becomes shared while distinct-device B is
+    //    unreported; timer starts at t0, stays continuous when B later reports a distinct device,
+    //    and trips at t0 + 3000ms with SharedStop::AfterDelay.
+    {
+        const CheckReport check = make_two_bridge_check("xl-virtual-1-0", "xl-virtual-1-1");
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1");
+        CHECK(!output.outside_shared(t0, own, 3000ms).has_value());
+        // Follow one step beyond the transition: B delivers its distinct-device link line at t0 + 1s.
+        output.on_line(2, "[bridge] link bus=active device=fc73bd5dedc48ea0 marked=1 shared=0");
+        CHECK(!output.outside_shared(t0 + 2999ms, own, 3000ms).has_value());
+        CHECK(output.outside_shared(t0 + 3000ms, own, 3000ms) == std::optional<std::size_t>{1});
+        CHECK(output.take_link(1, t0 + 3000ms).shared_stop == OutsideLink::SharedStop::AfterDelay);
+    }
+
+    // 4. Same-device own-run unreported bridge AND unresolved bridge -> NOT falsely rejected!
+    for (const auto& [dev_a, dev_b] : std::vector<std::pair<std::string, std::string>>{
+             {"xl-virtual-1-0", "xl-virtual-1-0"},
+             {"xl-virtual-1-0", ""},
+             {"xl-virtual-1-0", "xl-virtual-unknown"},
+             {"", "xl-virtual-1-1"},
+             {"", ""},
+         })
+    {
+        const CheckReport check = make_two_bridge_check(dev_a, dev_b);
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1");
+        CHECK(!output.outside_shared(t0, own, 0ms).has_value());
+        CHECK(!output.outside_shared(t0 + 5000ms, own, 3000ms).has_value());
+        CHECK(output.take_link(1, t0 + 5000ms).shared_stop == OutsideLink::SharedStop::None);
+    }
+}
+
+TEST_CASE(find_unconfirmed_shutdown_exit_prefers_error_and_respects_interrupt_and_deadline)
+{
+    namespace orch = SilKit::Services::Orchestration;
+
+    const auto exited_zero = [](std::string name) {
+        ParticipantRun p;
+        p.name = std::move(name);
+        p.enabled = true;
+        p.required = true;
+        p.manual = false;
+        p.ending = Ending::Exited;
+        p.exit = process::ExitStatus{.code = 0, .signal = std::nullopt};
+        return p;
+    };
+    const auto status_of = [](std::optional<orch::ParticipantState> state) { return PeerStatus{state}; };
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Helper: run find_unconfirmed_shutdown_exit() with cut_short = true (extra interrupt already
+    // arrived during end_children: 0 wait_for_peer calls allowed, refresh still runs for non-terminal).
+    const auto run_cut_short = [&](const std::vector<ParticipantRun>& participants,
+                                   const std::map<std::string, PeerStatus>& states, int& refreshes, int& waits) {
+        refreshes = 0;
+        waits = 0;
+        UnconfirmedShutdownCheck ops;
+        ops.peer_status = [&](const std::string& name) {
+            const auto it = states.find(name);
+            return it == states.end() ? PeerStatus{} : it->second;
+        };
+        ops.refresh_peer_statuses = [&] { ++refreshes; };
+        ops.wait_for_peer = [&](const std::string&, const std::function<bool(const PeerStatus&)>&,
+                                std::chrono::milliseconds) {
+            ++waits;
+            return false;
+        };
+        ops.cut_short = [] { return true; };
+        ops.now = [t0] { return t0; };
+        return find_unconfirmed_shutdown_exit(participants, t0 + 5s, ops);
+    };
+
+    const std::vector<ParticipantRun> ab = {exited_zero("A"), exited_zero("B")};
+    int refreshes = 0;
+    int waits = 0;
+
+    // 1. A=Shutdown, B=Error -> B (Error), 0 refreshes, 0 waits.
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(orch::ParticipantState::Shutdown)}, {"B", status_of(orch::ParticipantState::Error)}},
+            refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "B");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Error));
+        CHECK_EQ(refreshes, 0);
+        CHECK_EQ(waits, 0);
+    }
+
+    // 2. A=unknown, B=Error -> B (Error wins over earlier unconfirmed A); 0 waits under extra interrupt.
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(std::nullopt)}, {"B", status_of(orch::ParticipantState::Error)}}, refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "B");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Error));
+        CHECK_EQ(refreshes, 1);
+        CHECK_EQ(waits, 0);
+    }
+
+    // 3. A=Running, B=Error -> B (Error wins over earlier Running A).
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(orch::ParticipantState::Running)}, {"B", status_of(orch::ParticipantState::Error)}},
+            refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "B");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Error));
+        CHECK_EQ(refreshes, 1);
+        CHECK_EQ(waits, 0);
+    }
+
+    // 4. A=Shutdown, B=unknown -> B (unknown); A=Shutdown, B=Running -> B (Running).
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(orch::ParticipantState::Shutdown)}, {"B", status_of(std::nullopt)}}, refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "B");
+        CHECK(!res->status.state.has_value());
+        CHECK_EQ(refreshes, 1);
+        CHECK_EQ(waits, 0);
+    }
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(orch::ParticipantState::Shutdown)}, {"B", status_of(orch::ParticipantState::Running)}},
+            refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "B");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Running));
+        CHECK_EQ(refreshes, 1);
+        CHECK_EQ(waits, 0);
+    }
+
+    // 5. A=unknown, B=unknown -> A (first unconfirmed candidate preserved with its state);
+    //    A=Running, B=unknown -> A (Running).
+    {
+        const auto res =
+            run_cut_short(ab, {{"A", status_of(std::nullopt)}, {"B", status_of(std::nullopt)}}, refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "A");
+        CHECK(!res->status.state.has_value());
+        CHECK_EQ(refreshes, 2);
+        CHECK_EQ(waits, 0);
+    }
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(orch::ParticipantState::Running)}, {"B", status_of(std::nullopt)}}, refreshes, waits);
+        CHECK(res.has_value());
+        CHECK(res->name == "A");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Running));
+        CHECK_EQ(refreshes, 2);
+        CHECK_EQ(waits, 0);
+    }
+
+    // 6. A=Shutdown, B=Shutdown -> none.
+    {
+        const auto res = run_cut_short(
+            ab, {{"A", status_of(orch::ParticipantState::Shutdown)}, {"B", status_of(orch::ParticipantState::Shutdown)}},
+            refreshes, waits);
+        CHECK(!res.has_value());
+        CHECK_EQ(refreshes, 0);
+        CHECK_EQ(waits, 0);
+    }
+
+    // 7. Live deadline (no extra interrupt): waits in <= 50 ms slices only while !cut_short && now < stop_deadline.
+    {
+        auto fake_now = t0;
+        const auto deadline = t0 + 120ms;
+        std::vector<std::chrono::milliseconds> wait_slices;
+        UnconfirmedShutdownCheck ops;
+        ops.peer_status = [&](const std::string&) { return status_of(orch::ParticipantState::Running); };
+        ops.refresh_peer_statuses = [] {};
+        ops.wait_for_peer = [&](const std::string&, const std::function<bool(const PeerStatus&)>&,
+                                std::chrono::milliseconds timeout) {
+            wait_slices.push_back(timeout);
+            fake_now += timeout;
+            return false;
+        };
+        ops.cut_short = [] { return false; };
+        ops.now = [&] { return fake_now; };
+
+        const auto res = find_unconfirmed_shutdown_exit({exited_zero("A")}, deadline, ops);
+        CHECK(res.has_value());
+        CHECK(res->name == "A");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Running));
+        CHECK(wait_slices == std::vector<std::chrono::milliseconds>({50ms, 50ms, 20ms}));
+    }
+
+    // 8. Live deadline cut short mid-wait, and live wait succeeding into Shutdown (A) before Error (B).
+    {
+        auto fake_now = t0;
+        const auto deadline = t0 + 500ms;
+        bool interrupt_arrived = false;
+        int wait_calls = 0;
+        UnconfirmedShutdownCheck ops;
+        ops.peer_status = [&](const std::string&) { return status_of(orch::ParticipantState::Running); };
+        ops.refresh_peer_statuses = [] {};
+        ops.wait_for_peer = [&](const std::string&, const std::function<bool(const PeerStatus&)>&,
+                                std::chrono::milliseconds timeout) {
+            ++wait_calls;
+            fake_now += timeout;
+            interrupt_arrived = true;
+            return false;
+        };
+        ops.cut_short = [&] { return interrupt_arrived; };
+        ops.now = [&] { return fake_now; };
+
+        const auto res = find_unconfirmed_shutdown_exit(ab, deadline, ops);
+        CHECK(res.has_value());
+        CHECK(res->name == "A");
+        CHECK_EQ(wait_calls, 1); // stopped waiting once cut_short flipped true, still judged B without waiting
+    }
+    {
+        auto fake_now = t0;
+        const auto deadline = t0 + 500ms;
+        std::map<std::string, PeerStatus> states = {
+            {"A", status_of(orch::ParticipantState::Running)},
+            {"B", status_of(orch::ParticipantState::Running)},
+        };
+        int wait_calls = 0;
+        UnconfirmedShutdownCheck ops;
+        ops.peer_status = [&](const std::string& name) { return states[name]; };
+        ops.refresh_peer_statuses = [] {};
+        ops.wait_for_peer = [&](const std::string& name, const std::function<bool(const PeerStatus&)>& pred,
+                                std::chrono::milliseconds) {
+            ++wait_calls;
+            states[name] = status_of(name == "A" ? orch::ParticipantState::Shutdown : orch::ParticipantState::Error);
+            return pred(states[name]);
+        };
+        ops.cut_short = [] { return false; };
+        ops.now = [&] { return fake_now; };
+
+        const auto res = find_unconfirmed_shutdown_exit(ab, deadline, ops);
+        CHECK(res.has_value());
+        CHECK(res->name == "B");
+        CHECK(res->status.state == std::optional(orch::ParticipantState::Error));
+        CHECK_EQ(wait_calls, 2);
+    }
+
+    // 9. Existing participant filters: disabled, optional, manual, stops_run bridge, non-Exited,
+    //    non-zero exit code, and signal exit are all skipped.
+    {
+        std::vector<ParticipantRun> filtered;
+        auto add = [&](std::string name, auto tweak) {
+            ParticipantRun p = exited_zero(std::move(name));
+            tweak(p);
+            filtered.push_back(std::move(p));
+        };
+        add("Disabled", [](ParticipantRun& p) { p.enabled = false; });
+        add("Optional", [](ParticipantRun& p) { p.required = false; });
+        add("Manual", [](ParticipantRun& p) { p.manual = true; });
+        add("Bridge", [](ParticipantRun& p) { p.for_network = "CAN"; });
+        add("Killed", [](ParticipantRun& p) { p.ending = Ending::Killed; });
+        add("NonZero", [](ParticipantRun& p) { p.exit = process::ExitStatus{.code = 42, .signal = std::nullopt}; });
+        add("Signaled", [](ParticipantRun& p) { p.exit = process::ExitStatus{.code = 0, .signal = 9}; });
+
+        const auto res = run_cut_short(filtered, {}, refreshes, waits);
+        CHECK(!res.has_value());
+        CHECK_EQ(refreshes, 0);
+        CHECK_EQ(waits, 0);
+    }
 }

@@ -733,7 +733,7 @@ void Agent::on_step_end(SimTime now)
         sampled = &sample(now);
         if (options_.sample_period > SimDuration::zero())
         {
-            // The next multiple of the period after `now`, as Peer::every() counts.
+            // The next multiple of the period after `now`, counted from the run origin (SimTime{}).
             const auto periods = now.time_since_epoch() / options_.sample_period + 1;
             next_sample_ = SimTime{} + options_.sample_period * periods;
         }
@@ -864,5 +864,70 @@ void Agent::finish()
     }
     waiting_.clear();
 }
+
+namespace detail {
+
+void apply_initial_inputs(Agent& agent, std::span<const Write> writes)
+{
+    if (agent.transports() > 0)
+    {
+        throw std::logic_error("initial inputs: cannot apply because the agent already has a transport");
+    }
+    {
+        const std::lock_guard lock(agent.finish_mutex_);
+        if (agent.stepped_.load(std::memory_order_acquire) || agent.last_pre_step_.has_value() || agent.finished_)
+        {
+            throw std::logic_error("initial inputs: can only be applied before the first step");
+        }
+    }
+    if (writes.empty())
+    {
+        throw std::invalid_argument("initial inputs: no writes");
+    }
+    agent.complete_schema();
+
+    std::vector<std::pair<std::size_t, Value>> resolved;
+    resolved.reserve(writes.size());
+    {
+        std::vector<std::uint8_t> seen(agent.infos_.size(), 0);
+        bool writes_parameter = false;
+        for (std::size_t i = 0; i < writes.size(); ++i)
+        {
+            std::pair<std::size_t, Value> entry;
+            if (auto error = agent.check(writes[i], entry, writes_parameter))
+            {
+                throw std::invalid_argument("initial input #" + std::to_string(i) + ": " + *error);
+            }
+            if (seen[entry.first] != 0)
+            {
+                throw std::invalid_argument("initial input #" + std::to_string(i) + ": " +
+                                            agent.infos_[entry.first].name + ": duplicate initial input");
+            }
+            seen[entry.first] = 1;
+            resolved.push_back(std::move(entry));
+        }
+    }
+
+    for (std::size_t i = 0; i < resolved.size(); ++i)
+    {
+        const auto& [var_index, value] = resolved[i];
+        try
+        {
+            agent.variables_[var_index].set(value);
+        }
+        catch (const std::exception& e)
+        {
+            throw std::runtime_error("initial input #" + std::to_string(i) + " (" + agent.infos_[var_index].name +
+                                     "): a setter threw: " + e.what());
+        }
+        catch (...)
+        {
+            throw std::runtime_error("initial input #" + std::to_string(i) + " (" + agent.infos_[var_index].name +
+                                     "): a setter threw an exception that is not a std::exception");
+        }
+    }
+}
+
+} // namespace detail
 
 } // namespace vehicle_sil::control

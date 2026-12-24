@@ -3366,3 +3366,140 @@ TEST_CASE(control_hub_latest_of_connection_id_across_lifecycle_and_run_end)
         CHECK(!live[3].connected && live[3].connection_id == ConnectionId{0});
     }
 }
+
+TEST_CASE(control_hub_bound_write_prepared_before_restart)
+{
+    Hub hub;
+    FakePeer peer_a("A", "a1", hub);
+    FakePeer old_b("B", "b1", hub);
+    peer_a.connect();
+    old_b.connect();
+
+    // Caller prepared the write while observing A and old B.
+    const std::map<std::string, ConnectionId> expected{
+        {"A", peer_a.connection},
+        {"B", old_b.connection},
+    };
+
+    // B restarts under the same participant name before the write reaches the hub.
+    FakePeer new_b("B", "b2", hub);
+    new_b.level = 12.5;
+    new_b.lamp = false;
+    new_b.connect();
+    CHECK(old_b.link->closed);
+    CHECK(new_b.connection != 0 && new_b.connection != old_b.connection);
+
+    const auto seq = hub.write_bound(
+        req({{"A", "level", 40.0}, {"B", "level", 75.0}, {"B", "lamp", true}}),
+        expected);
+    auto op = *hub.operation(seq);
+    CHECK(target(op, "A").status == TargetStatus::Sent);
+    {
+        const auto tb = target(op, "B");
+        CHECK(tb.status == TargetStatus::Invalid);
+        CHECK(!tb.reason.empty());
+        CHECK(tb.applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(!tb.failed_write.has_value());
+    }
+    {
+        const std::lock_guard lock(new_b.link->mutex);
+        CHECK(new_b.link->queue.empty());
+    }
+    {
+        const std::lock_guard lock(old_b.link->mutex);
+        CHECK(old_b.link->queue.empty());
+    }
+
+    peer_a.step(at(10ms));
+    new_b.step(at(10ms));
+    op = *hub.operation(seq);
+    CHECK(op.done());
+    {
+        const auto ta = target(op, "A");
+        CHECK(ta.status == TargetStatus::Applied);
+        CHECK(ta.applied_writes == std::optional<std::uint32_t>{1});
+        CHECK(!ta.failed_write.has_value());
+    }
+    {
+        const auto tb = target(op, "B");
+        CHECK(tb.status == TargetStatus::Invalid);
+        CHECK(tb.applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(!tb.failed_write.has_value());
+    }
+    CHECK_EQ(peer_a.level, 40.0);
+    CHECK_EQ(new_b.level, 12.5);
+    CHECK(!new_b.lamp);
+
+    // The next legitimate bound write using new B's connection succeeds.
+    const auto next_seq = hub.write_bound(
+        req({{"B", "level", 55.0}, {"B", "lamp", true}}),
+        {{"B", new_b.connection}});
+    CHECK(status_of(hub, next_seq, "B") == TargetStatus::Sent);
+    new_b.step(at(20ms));
+    const auto next_op = *hub.operation(next_seq);
+    CHECK(next_op.done());
+    {
+        const auto tb = target(next_op, "B");
+        CHECK(tb.status == TargetStatus::Applied);
+        CHECK(tb.applied_writes == std::optional<std::uint32_t>{2});
+        CHECK(!tb.failed_write.has_value());
+    }
+    CHECK_EQ(new_b.level, 55.0);
+    CHECK(new_b.lamp);
+}
+
+TEST_CASE(control_hub_bound_write_never_falls_back)
+{
+    Hub hub;
+    FakePeer peer_b("B", "b1", hub);
+    peer_b.level = 7.0;
+    peer_b.connect();
+    const ConnectionId old_conn = peer_b.connection;
+
+    // Reconnect the same incarnation: ConnectionId changes while incarnation remains "b1".
+    peer_b.connect();
+    const ConnectionId new_conn = peer_b.connection;
+    CHECK(new_conn != 0 && new_conn != old_conn);
+    CHECK(hub.peers().at(0).incarnation == "b1");
+
+    const auto check_rejected = [&](const std::map<std::string, ConnectionId>& expected) {
+        const auto seq = hub.write_bound(req({{"B", "level", 25.0}, {"B", "lamp", true}}), expected);
+        const auto op = *hub.operation(seq);
+        CHECK(op.done());
+        const auto tb = target(op, "B");
+        CHECK(tb.status == TargetStatus::Invalid);
+        CHECK(!tb.reason.empty());
+        CHECK(tb.applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(!tb.failed_write.has_value());
+        {
+            const std::lock_guard lock(peer_b.link->mutex);
+            CHECK(peer_b.link->queue.empty());
+        }
+        CHECK_EQ(peer_b.level, 7.0);
+        CHECK(!peer_b.lamp);
+    };
+
+    // Stale connection ID, empty map, missing target key, and ConnectionId{0} must all reject
+    // without ever falling back to unbound write().
+    check_rejected({{"B", old_conn}});
+    check_rejected({});
+    check_rejected({{"Other", new_conn}});
+    check_rejected({{"B", ConnectionId{0}}});
+
+    // A bound write with the current ConnectionId succeeds.
+    const auto ok_seq = hub.write_bound(
+        req({{"B", "level", 25.0}, {"B", "lamp", true}}),
+        {{"B", new_conn}});
+    CHECK(status_of(hub, ok_seq, "B") == TargetStatus::Sent);
+    peer_b.step(at(10ms));
+    const auto ok_op = *hub.operation(ok_seq);
+    CHECK(ok_op.done());
+    {
+        const auto tb = target(ok_op, "B");
+        CHECK(tb.status == TargetStatus::Applied);
+        CHECK(tb.applied_writes == std::optional<std::uint32_t>{2});
+        CHECK(!tb.failed_write.has_value());
+    }
+    CHECK_EQ(peer_b.level, 25.0);
+    CHECK(peer_b.lamp);
+}

@@ -46,6 +46,8 @@ std::string bridge_usage()
            "  --network <name>         SIL Kit CAN network (no default)\n"
            "  --xl-target <target>     virtual: Vector Virtual CAN, physical: CAN hardware (CANcase, VN16xx)\n"
            "  --xl-channel <n>         1-based channel number within the target, see --list-targets\n"
+           "  --expect-xl <t,i,s,c>    require the selected channel to match hw_type,hw_index,serial,hw_channel\n"
+           "                           and be unique among selectable channels of the target before opening\n"
            "  --bitrate <bit/s>        configure the XL channel bit rate, 15000..1000000 (needs init access);\n"
            "                           without it the channel keeps its configuration\n"
            "  --rx-queue-size <n>      XL receive queue size in events, power of two, 16..32768 (16384)\n"
@@ -102,7 +104,7 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
         const std::string_view key = arg.substr(2);
         const bool known = key == "registry-uri" || key == "name" || key == "start-timeout-ms" ||
                            key == "stats-every-ms" || key == "network" || key == "xl-target" ||
-                           key == "xl-channel" || key == "bitrate" || key == "rx-queue-size" ||
+                           key == "xl-channel" || key == "expect-xl" || key == "bitrate" || key == "rx-queue-size" ||
                            key == "bus-off-restart-ms" || key == "tx-timeout-ms";
         if (!known)
         {
@@ -165,6 +167,16 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args)
                 throw BridgeUsageError("--xl-channel is 1-based");
             }
             haveChannel = true;
+        }
+        else if (key == "expect-xl")
+        {
+            const auto expected = parse_expected_xl_channel(value);
+            if (!expected)
+            {
+                throw BridgeUsageError("--expect-xl must be <hw_type>,<hw_index>,<serial>,<hw_channel>, got: " +
+                                       std::string(value));
+            }
+            options.expect_xl = *expected;
         }
         else if (key == "bitrate")
         {

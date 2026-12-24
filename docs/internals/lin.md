@@ -210,7 +210,7 @@ With the 8 bytes set by `LinSlave::set_slave_response(now, data)`, the slave res
 | `LinSlave::request_wakeup()` (while asleep) | A wakeup pulse is sent in the next `step()` |
 | A wakeup pulse sent by a slave at time T | The master receives it in its first step after T and wakes up |
 | A slave receives a go-to-sleep command | It goes to sleep |
-| The bus is silent for `LinSlaveOptions::bus_idle_timeout` (default 4 s; `std::nullopt` disables it) | The slave goes to sleep |
+| The bus is silent for `LinSlaveOptions::bus_idle_timeout` (default 4 s, counted from the first `step(now)` before any bus activity; `std::nullopt` disables it) | The slave goes to sleep |
 | A slave receives a wakeup pulse or a header | It wakes up |
 | A request that does not fit the state (wakeup while awake, sleep while asleep) | Discarded |
 | Sleep and wakeup requested in the same step while asleep | Only the wakeup happens |

@@ -199,9 +199,10 @@ int run(const BridgeOptions& options)
     }
     const std::vector<XlChannelInfo> channels = driver->channels();
 
-    const XlChannelInfo channel = select_channel(channels, options.target, options.channel);
-    log(kTag, "XL channel: %s %u = \"%s\" (hwType=%u, serial=%u)", std::string(to_string(options.target)).c_str(),
-        options.channel, channel.name.c_str(), channel.hw_type, channel.serial_number);
+    const XlChannelInfo channel = select_channel(channels, options.target, options.channel, options.expect_xl);
+    log(kTag, "XL channel: %s %u = \"%s\" (hwType=%u, hwIndex=%u, hwChannel=%u, serial=%u)",
+        std::string(to_string(options.target)).c_str(), options.channel, channel.name.c_str(), channel.hw_type,
+        channel.hw_index, channel.hw_channel, channel.serial_number);
     const std::string xlChannel = "XL '" + channel.name + "'";
     // The mark on the bus behind the channel is placed once the port is open (and goes after the port
     // is closed: it is declared first); the first count is in the first link line.
@@ -235,7 +236,10 @@ int run(const BridgeOptions& options)
             options.bitrate ? (", bit rate " + std::to_string(*options.bitrate)).c_str() : ", bit rate unchanged");
         share.emplace(
             bridge_runtime::DeviceMark::place(bridge_runtime::kCanDevice, driver->device_identity(channel)),
-            channel.is_virtual ? xlChannel + " (Vector Virtual CAN, whose channels are all one bus)" : xlChannel);
+            channel.is_virtual
+                ? xlChannel + " (Vector Virtual CAN device hwType=" + std::to_string(channel.hw_type) +
+                      " hwIndex=" + std::to_string(channel.hw_index) + ")"
+                : xlChannel);
 
         // Start forwarding before the lifecycle reaches Running: peers may start sending as soon as
         // they see this participant Running, and the SIL Kit handler must be ready by then. The

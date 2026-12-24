@@ -14,6 +14,7 @@
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/launch/checked.hpp"
+#include "vehicle_sil/launch/connections.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/config/time_plan.hpp"
@@ -243,8 +244,13 @@ Executables executables_for(const RunHost& host, const std::filesystem::path& di
 {
     if (host.descriptions.empty())
     {
-        return Executables{describe_by_running(host.describe_timeout, directory),
-                           bridge_tools(host.tool_directory, host.describe_timeout), {}};
+        config::ConnectTools bridges = bridge_tools(host.tool_directory, host.describe_timeout);
+        bridges.resolve_xl_virtual = [describe = bridges.describe](const std::filesystem::path& tool) {
+            return resolve_xl_virtual_from_list(
+                interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge",
+                               describe(tool, list_arguments(NetworkKind::Can, "xl"))));
+        };
+        return Executables{describe_by_running(host.describe_timeout, directory), std::move(bridges), {}};
     }
     SavedDescriptions saved = read_saved_descriptions(process::path_from_utf8(host.descriptions));
     return Executables{describe_from_saved(std::move(saved.entries)), std::nullopt, std::move(saved.problem)};

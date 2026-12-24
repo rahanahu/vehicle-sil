@@ -194,6 +194,10 @@ struct RunPlan
     bool live_can = false;
     /// True when a control server is attached (RunHost::control or lent RunLent::control_endpoint).
     bool control_server = false;
+    /// Derived once by plan_run(): pure SIL without static scenario where every enabled participant
+    /// is a launcher-managed standard virtual-time ECU supporting --autonomous-batch-start.
+    /// Shared across controller workflow separation, child startup arguments, watch, and post-reap checks.
+    bool autonomous_batch_start = false;
     /// Valid NetworkKind::Can network names from config.networks, in config order.
     std::vector<std::string> can_networks{};
     /// Merged selective CAN fault rules for this run in deterministic order

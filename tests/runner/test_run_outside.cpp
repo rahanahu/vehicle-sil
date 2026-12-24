@@ -374,6 +374,93 @@ TEST_CASE(foreign_sharing_counts_without_the_pids_the_runs_own_live_marked_bridg
     CHECK(foreign_sharing(0, all, {{true, 100}, {true, 0}, {}}).count == 1);
 }
 
+TEST_CASE(foreign_sharing_excludes_unreported_bridge_only_when_both_have_distinct_resolved_devices)
+{
+    const auto with_scope = [](OutsideSharing s, std::string tool, std::string resolved) {
+        s.tool = std::move(tool);
+        s.resolved_device = std::move(resolved);
+        return s;
+    };
+    const std::vector<OutsideOwn> own{{true, 100}, {true, 101}, {}};
+
+    // 1. A shared (PID-less Windows report) + distinct resolved-device B unreported -> foreign detected.
+    {
+        std::vector<OutsideSharing> all{
+            with_scope(sharing_of("devA", true, 1), kXl, "xl-virtual-1-0"),
+            with_scope(OutsideSharing{}, kXl, "xl-virtual-1-1"),
+            {},
+        };
+        const OutsideForeign out = foreign_sharing(0, all, own);
+        CHECK(out.count == 1u && out.pids.empty());
+
+        // Same condition with A NOT shared -> 0.
+        all[0] = with_scope(sharing_of("devA", true, 0), kXl, "xl-virtual-1-0");
+        CHECK(foreign_sharing(0, all, own).count == 0u);
+    }
+
+    // 2. Same-device own-run unreported bridge -> NOT falsely rejected (returns 0 until reported).
+    {
+        const std::vector<OutsideSharing> all{
+            with_scope(sharing_of("devA", true, 1), kXl, "xl-virtual-1-0"),
+            with_scope(OutsideSharing{}, kXl, "xl-virtual-1-0"),
+            {},
+        };
+        CHECK(foreign_sharing(0, all, own).count == 0u);
+    }
+
+    // 3. Unresolved bridge (empty or "xl-virtual-unknown") on either side -> legacy conservative 0.
+    for (const std::string& unresolved : {std::string{}, std::string("xl-virtual-unknown")})
+    {
+        const std::vector<OutsideSharing> b_unresolved{
+            with_scope(sharing_of("devA", true, 1), kXl, "xl-virtual-1-0"),
+            with_scope(OutsideSharing{}, kXl, unresolved),
+            {},
+        };
+        CHECK(foreign_sharing(0, b_unresolved, own).count == 0u);
+
+        const std::vector<OutsideSharing> a_unresolved{
+            with_scope(sharing_of("devA", true, 1), kXl, unresolved),
+            with_scope(OutsideSharing{}, kXl, "xl-virtual-1-1"),
+            {},
+        };
+        CHECK(foreign_sharing(0, a_unresolved, own).count == 0u);
+    }
+
+    // 4. Different tool namespace -> conservative 0 even if resolved_device strings differ.
+    {
+        const std::vector<OutsideSharing> diff_tool{
+            with_scope(sharing_of("devA", true, 1), kXl, "xl-virtual-1-0"),
+            with_scope(OutsideSharing{}, kEth, "eth-1"),
+            {},
+        };
+        CHECK(foreign_sharing(0, diff_tool, own).count == 0u);
+    }
+
+    // 5. Once B reports, actually-reported device wins over resolved_device.
+    {
+        const std::vector<OutsideSharing> reported_same{
+            with_scope(sharing_of("devA", true, 1), kXl, "xl-virtual-1-0"),
+            with_scope(sharing_of("devA", true, 1), kXl, "xl-virtual-1-1"),
+            {},
+        };
+        CHECK(foreign_sharing(0, reported_same, own).count == 0u);
+    }
+
+    // 6. Three bridges: A on dev0, B unreported on distinct dev1, C reported marked on dev0 -> C is
+    //    deducted while unreported B is excluded.
+    {
+        const std::vector<OutsideOwn> three_own{{true, 100}, {true, 101}, {true, 102}};
+        std::vector<OutsideSharing> all{
+            with_scope(sharing_of("dev0", true, 2), kXl, "xl-virtual-1-0"),
+            with_scope(OutsideSharing{}, kXl, "xl-virtual-1-1"),
+            with_scope(sharing_of("dev0", true, 2), kXl, "xl-virtual-1-0"),
+        };
+        CHECK(foreign_sharing(0, all, three_own).count == 1u);
+        all[0] = with_scope(sharing_of("dev0", true, 1), kXl, "xl-virtual-1-0");
+        CHECK(foreign_sharing(0, all, three_own).count == 0u);
+    }
+}
+
 TEST_CASE(shared_text_names_the_bridges_and_their_pids)
 {
     CHECK(vehicle_sil::runner::detail::shared_text({1, {4321}}) == "another vehicle-sil bridge (process 4321)");

@@ -7,6 +7,7 @@
 // registry that cannot be reached, a start that times out (--start-timeout-ms) or fails, the
 // ECU's variables offered to a hub over SIL Kit (and --no-control), --map-network and --j1939-node
 // on a run, and the template form passing its arguments to the application.
+#include "ecu_main_command_line.hpp"
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
 
@@ -16,10 +17,13 @@
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
+#include "vehicle_sil/peer/peer.hpp"
 #include "vehicle_sil/simulation/ecu_main.hpp"
 #include "vehicle_sil/simulation/simulation.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,13 +32,16 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
+#include <span>
 #include <system_error>
 #include <memory>
 #include <thread>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -166,7 +173,8 @@ vehicle_sil::EcuDescription offered(vehicle_sil::EcuDescription description)
     description.control = vehicle_sil::ControlOffer{"silkit", vehicle_sil::control::wire::kVersion,
                                                      vehicle_sil::control::wire::kRevision,
                                                      vehicle_sil::control::AgentOptions{}.sample_period};
-    description.features = {"map-network", "j1939-node", "sample-every-step", "describe-availability"};
+    description.features = {"map-network", "j1939-node", "sample-every-step", "describe-availability",
+                            "autonomous-batch-start", "initial-inputs"};
     return description;
 }
 
@@ -499,13 +507,21 @@ TEST_CASE(ecu_main_describe_writes_the_json_of_the_ecu)
     // The executable says that it takes --map-network, --j1939-node, --sample-every-step and
     // reports availability capability in --describe, last and whatever else is given.
     CHECK(vehicle_sil::ecu_executable::kFeatureDescribeAvailability == "describe-availability");
-    const std::string features =
+    CHECK(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart == "autonomous-batch-start");
+    CHECK(vehicle_sil::ecu_executable::kFeatureInitialInputs == "initial-inputs");
+    const std::string features_with_initial =
         "  \"features\": [\n    \"map-network\",\n    \"j1939-node\",\n    \"sample-every-step\",\n"
-        "    \"describe-availability\"\n  ]\n}\n";
-    require(r.out.size() > features.size() && r.out.compare(r.out.size() - features.size(), features.size(), features) == 0,
+        "    \"describe-availability\",\n    \"autonomous-batch-start\",\n    \"initial-inputs\"\n  ]\n}\n";
+    const std::string features_without_initial =
+        "  \"features\": [\n    \"map-network\",\n    \"j1939-node\",\n    \"sample-every-step\",\n"
+        "    \"describe-availability\",\n    \"autonomous-batch-start\"\n  ]\n}\n";
+    require(r.out.size() > features_with_initial.size() &&
+                r.out.compare(r.out.size() - features_with_initial.size(), features_with_initial.size(),
+                              features_with_initial) == 0,
             "the features", r);
     const Result quiet = call({"--describe", "--no-control", "--name", "Other"});
-    require(quiet.code == 0 && contains(quiet.out, "  \"control\": null,\n" + features), "the features without control", quiet);
+    require(quiet.code == 0 && contains(quiet.out, "  \"control\": null,\n" + features_without_initial),
+            "the features without control omit initial-inputs", quiet);
 }
 
 TEST_CASE(ecu_main_name_replaces_the_ecus_name)
@@ -1482,4 +1498,1201 @@ TEST_CASE(ecu_main_local_runs_tx_completion_driven_ecu)
     CHECK_EQ(finalEthStats.frames_sent, 3u);
     CHECK_EQ(finalEthStats.frames_dropped, 1u);
     CHECK_EQ(finalEthStats.outstanding, 0u);
+}
+
+TEST_CASE(ecu_main_autonomous_batch_start_cli_validation_and_silkit_run)
+{
+    // Usage mentions --autonomous-batch-start.
+    {
+        const Result help = call({"--help"});
+        require(help.code == 0, "help exit 0", help);
+        require(contains(help.out, "[--autonomous-batch-start]\n") &&
+                    contains(help.out, "  --autonomous-batch-start  with --registry-uri:"),
+                "usage documents --autonomous-batch-start", help);
+    }
+
+    // Bad combinations fail with exit code 4 (never treated as startup success).
+    for (const auto& [args, expected] : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--describe", "--autonomous-batch-start"},
+              "--autonomous-batch-start is for --registry-uri: --describe runs nothing; leave --autonomous-batch-start out"},
+             {{"--local", "--run-for-ms", "10", "--autonomous-batch-start"},
+              "--autonomous-batch-start is for --registry-uri: --local runs the ECU alone on local virtual buses, "
+              "without SIL Kit; leave --autonomous-batch-start out"},
+             {{"--registry-uri", "silkit://localhost:8500", "--autonomous-batch-start", "--autonomous-batch-start"},
+              "\"--autonomous-batch-start\" is given twice; give it once"},
+             {{"--registry-uri", "silkit://localhost:8500", "--autonomous-batch-start=1"},
+              "unknown argument \"--autonomous-batch-start=1\" (see the usage below)"},
+         })
+    {
+        Probe probe;
+        const Result r = call(args, probe);
+        require(r.code == 4, "exit 4 for " + expected, r);
+        require(first_line(r.err) == "error: Engine: " + expected, "error line for " + expected, r);
+        CHECK_EQ(probe.made, 0);
+    }
+
+    // SilKitOptions rejects autonomous_batch_start with controller = true.
+    CHECK(vehicle_sil::unit::throws<std::invalid_argument>([] {
+        vehicle_sil::Simulation sim(vehicle_sil::SilKitOptions{.controller = true, .autonomous_batch_start = true});
+    }));
+
+    const auto wait_for_cond = [](const auto& pred) {
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+        while (!pred() && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(5ms);
+        }
+        return pred();
+    };
+
+    // End-to-end ecu_main --registry-uri --autonomous-batch-start with SimulationController::autonomous_participants:
+    // 1. Normal controller.stop() stops ECU via owner thread with exit code 0 (zero OS signals).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Engine"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
+
+        std::atomic<std::int64_t> first_ms{-1};
+        std::atomic<int> steps{0};
+        std::atomic<int> exit_code{-1};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu.on_step([&](SimTime now) {
+                    std::int64_t expected = -1;
+                    first_ms.compare_exchange_strong(
+                        expected, std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+                    ++steps;
+                });
+            }));
+        });
+
+        controller.start(scaled_timeout(60s));
+        const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
+        const bool sawStep0 = wait_for_cond([&] { return steps.load() >= 1; });
+        controller.run_until(SimTime{} + 50ms);
+        const auto p50 = controller.wait_until_paused(scaled_timeout(30s));
+        const bool sawStep50 = wait_for_cond([&] { return steps.load() >= 6; });
+
+        controller.stop("test done");
+        ecu_thread.join();
+        CHECK(p0 == std::optional(SimTime{}));
+        CHECK(sawStep0);
+        CHECK_EQ(first_ms.load(), 0);
+        CHECK(p50 == std::optional(SimTime{} + 50ms));
+        CHECK(sawStep50);
+        CHECK_EQ(steps.load(), 6); // 0, 10, 20, 30, 40, 50 ms
+        CHECK_EQ(exit_code.load(), 0);
+    }
+
+    // 2. Voluntary peer.request_stop() while Controller is Running fails the ECU (exit 1, never 0).
+    // Trigger request_stop() inside on_step() on the ECU's own execution context instead of leaking
+    // a raw Peer* across threads (which would race with ~Simulation() once watch returns).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Engine"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
+
+        std::atomic<bool> self_stopped{false};
+        std::atomic<int> exit_code{-1};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                auto& peer = dynamic_cast<vehicle_sil::Peer&>(ecu);
+                ecu.on_step([&self_stopped, &peer](SimTime now) {
+                    if (now >= SimTime{} + 10ms && !self_stopped.exchange(true))
+                    {
+                        peer.request_stop("voluntary self-stop");
+                    }
+                });
+            }));
+        });
+
+        controller.start(scaled_timeout(60s));
+        const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
+        controller.run_until(SimTime{} + 20ms);
+        ecu_thread.join();
+        controller.stop("cleanup");
+        CHECK(p0 == std::optional(SimTime{}));
+        CHECK(self_stopped.load());
+        CHECK_EQ(exit_code.load(), 1);
+    }
+
+    // 3. controller.abort() while Running ends a healthy ECU via SIL Kit's native AbortSimulation path
+    //    (exits 0 like Coordinated so the launcher does not falsely blame a healthy peer, and does not hang).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Engine"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
+
+        std::atomic<int> exit_code{-1};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu.on_step([](SimTime) {});
+            }));
+        });
+
+        controller.start(scaled_timeout(60s));
+        const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
+        controller.abort();
+        ecu_thread.join();
+        CHECK(p0 == std::optional(SimTime{}));
+        CHECK_EQ(exit_code.load(), 0);
+    }
+
+    // 4. SimulationController entering Error while Running fails the ECU (exit 1, does not hang).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::ParticipantRuntimeOptions c;
+        c.participant_name = "SimulationController";
+        c.registry_uri = registry.uri;
+        c.lifecycle_mode = vehicle_sil::LifecycleMode::Autonomous;
+        c.virtual_time = vehicle_sil::VirtualTimeOptions{.step = 10ms};
+        vehicle_sil::ParticipantRuntime fake_controller(c);
+        fake_controller.set_step_handler([](SimTime, vehicle_sil::SimDuration) {});
+
+        std::atomic<int> exit_code{-1};
+        std::atomic<bool> stepped{false};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu.on_step([&](SimTime) { stepped.store(true, std::memory_order_release); });
+            }));
+        });
+
+        // Match SimulationController::start()'s pre-start wait so fake_controller does not
+        // advance past 0 ms before Engine finishes service discovery and subscription setup.
+        const bool engine_ready = fake_controller.wait_for_peer(
+            "Engine",
+            [](const vehicle_sil::PeerStatus& status) {
+                return status.state == SilKit::Services::Orchestration::ParticipantState::CommunicationInitialized;
+            },
+            scaled_timeout(60s));
+        fake_controller.start(scaled_timeout(60s));
+        const bool didStep = wait_for_cond([&] { return stepped.load(std::memory_order_acquire); });
+        fake_controller.report_failure("simulated controller crash");
+        ecu_thread.join();
+        fake_controller.stop("cleanup");
+        CHECK(engine_ready);
+        CHECK(didStep);
+        CHECK_EQ(exit_code.load(), 1);
+    }
+}
+
+namespace {
+
+std::string write_wire_bytes(const ConfigurationFiles& files, const std::string& filename,
+                             const vehicle_sil::control::wire::Bytes& bytes)
+{
+    const std::filesystem::path path = files.directory / filename;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    CHECK(out.good());
+    return path.string();
+}
+
+std::string write_initial_command(const ConfigurationFiles& files, const std::string& filename,
+                                  const vehicle_sil::control::wire::CommandMessage& msg)
+{
+    vehicle_sil::control::wire::Bytes bytes;
+    CHECK(vehicle_sil::control::wire::encode_command(msg, bytes));
+    return write_wire_bytes(files, filename, bytes);
+}
+
+std::string write_initial_writes(const ConfigurationFiles& files, const std::string& filename,
+                                 std::vector<vehicle_sil::control::Write> writes)
+{
+    vehicle_sil::control::wire::CommandMessage msg;
+    msg.session = 0;
+    msg.command.seq = 0;
+    msg.command.at = std::nullopt;
+    msg.command.late = vehicle_sil::control::LatePolicy::Reject;
+    msg.command.writes = std::move(writes);
+    return write_initial_command(files, filename, msg);
+}
+
+} // namespace
+
+TEST_CASE(ecu_main_initial_inputs_cli_and_file_validation)
+{
+    // Usage documents --initial-inputs.
+    {
+        const Result help = call({"--help"});
+        require(help.code == 0, "help exit 0", help);
+        require(contains(help.out, "[--initial-inputs <path>]\n") &&
+                    contains(help.out, "  --initial-inputs <path> with --registry-uri (without --no-control):"),
+                "usage documents --initial-inputs", help);
+    }
+
+    // --describe omits "initial-inputs" when the application attaches its own control transport.
+    {
+        const Result custom_transport = call_with({"--describe"}, [](Ecu& ecu) {
+            auto lease = std::make_shared<vehicle_sil::control::TransportLease>(ecu.agent());
+            ecu.on_step([lease](SimTime) {});
+        });
+        require(custom_transport.code == 0 && contains(custom_transport.out, "  \"control\": null,\n") &&
+                    !contains(custom_transport.out, "\"initial-inputs\""),
+                "the features with custom transport omit initial-inputs", custom_transport);
+    }
+
+    // Invalid CLI combinations exit with 4 before calling set_up().
+    for (const auto& [args, expected] : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--registry-uri", "silkit://localhost:8500", "--initial-inputs"},
+              "--initial-inputs needs the path of an initial-inputs file after it (e.g. --initial-inputs initial.bin)"},
+             {{"--initial-inputs", "--registry-uri", "silkit://localhost:8500"},
+              "--initial-inputs needs the path of an initial-inputs file after it (e.g. --initial-inputs initial.bin), "
+              "not the option \"--registry-uri\""},
+             {{"--registry-uri", "silkit://localhost:8500", "--initial-inputs", ""},
+              "--initial-inputs needs a path that is not empty (e.g. --initial-inputs initial.bin)"},
+             {{"--registry-uri", "silkit://localhost:8500", "--initial-inputs", "a.bin", "--initial-inputs", "b.bin"},
+              "\"--initial-inputs\" is given twice; give it once"},
+             {{"--registry-uri", "silkit://localhost:8500", "--initial-inputs=a.bin"},
+              "unknown argument \"--initial-inputs=a.bin\" (write the value after a space: --initial-inputs a.bin)"},
+             {{"--describe", "--initial-inputs", "a.bin"},
+              "--initial-inputs is for --registry-uri: --describe runs nothing; leave --initial-inputs out"},
+             {{"--local", "--run-for-ms", "10", "--initial-inputs", "a.bin"},
+              "--initial-inputs is for --registry-uri: --local runs the ECU alone on local virtual buses, without SIL Kit; "
+              "leave --initial-inputs out"},
+             {{"--registry-uri", "silkit://localhost:8500", "--no-control", "--initial-inputs", "a.bin"},
+              "--initial-inputs cannot be used with --no-control: standard control must be enabled; leave one of them out"},
+         })
+    {
+        Probe probe;
+        const Result r = call(args, probe);
+        require(r.code == 4, "exit 4 for " + expected, r);
+        require(first_line(r.err) == "error: Engine: " + expected, "error line for " + expected, r);
+        CHECK_EQ(probe.made, 0);
+    }
+
+    // Missing/unreadable/directory/corrupt/oversized/bad-header files and custom transport exit with 3,
+    // without publishing standard Agent Hello or running any step.
+    const ConfigurationFiles files;
+    const std::string valid_file = write_initial_writes(files, "valid.bin", {{"in.a", true}});
+
+    vehicle_sil::control::wire::Bytes valid_bytes;
+    {
+        vehicle_sil::control::wire::CommandMessage msg;
+        msg.command.writes = {{"in.a", true}};
+        CHECK(vehicle_sil::control::wire::encode_command(msg, valid_bytes));
+    }
+    vehicle_sil::control::wire::Bytes truncated = valid_bytes;
+    truncated.resize(truncated.size() - 2);
+    vehicle_sil::control::wire::Bytes trailing = valid_bytes;
+    trailing.push_back(0x00);
+    vehicle_sil::control::wire::Bytes rev2_standalone = valid_bytes;
+    rev2_standalone[7] = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+    vehicle_sil::control::wire::Bytes rev2_true_then_false;
+    vehicle_sil::control::wire::Bytes rev2_false_then_true;
+    {
+        vehicle_sil::control::wire::CommandMessage conn_true;
+        conn_true.command.writes = {{"ecu.connected", true}};
+        vehicle_sil::control::wire::CommandMessage conn_false;
+        conn_false.command.writes = {{"ecu.connected", false}};
+        vehicle_sil::control::wire::Bytes true_bytes;
+        vehicle_sil::control::wire::Bytes false_bytes;
+        CHECK(vehicle_sil::control::wire::encode_command(conn_true, true_bytes));
+        CHECK(vehicle_sil::control::wire::encode_command(conn_false, false_bytes));
+        rev2_true_then_false = true_bytes;
+        rev2_true_then_false[7] = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+        rev2_true_then_false.insert(rev2_true_then_false.end(), false_bytes.begin(), false_bytes.end());
+        rev2_false_then_true = false_bytes;
+        rev2_false_then_true[7] = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+        rev2_false_then_true.insert(rev2_false_then_true.end(), true_bytes.begin(), true_bytes.end());
+    }
+    vehicle_sil::control::wire::Bytes wrong_kind;
+    vehicle_sil::control::wire::encode_session(vehicle_sil::control::wire::Kind::Ready, 0, wrong_kind);
+    vehicle_sil::control::wire::Bytes oversized(vehicle_sil::control::wire::kMaxMessageBytes + 1, 0x55);
+
+    vehicle_sil::control::wire::CommandMessage bad_session;
+    bad_session.session = 1;
+    bad_session.command.writes = {{"in.a", true}};
+    vehicle_sil::control::wire::CommandMessage bad_seq;
+    bad_seq.command.seq = 1;
+    bad_seq.command.writes = {{"in.a", true}};
+    vehicle_sil::control::wire::CommandMessage bad_at;
+    bad_at.command.at = SimTime{};
+    bad_at.command.writes = {{"in.a", true}};
+    vehicle_sil::control::wire::CommandMessage bad_late;
+    bad_late.command.late = vehicle_sil::control::LatePolicy::ApplyNext;
+    bad_late.command.writes = {{"in.a", true}};
+    vehicle_sil::control::wire::CommandMessage bad_empty;
+    bad_empty.command.writes = {};
+
+    const std::vector<std::pair<std::string, std::string>> bad_files{
+        {"missing", (files.directory / "does_not_exist.bin").string()},
+        {"directory", files.directory.string()},
+        {"empty_file", write_wire_bytes(files, "empty.bin", {})},
+        {"corrupt", files.write("corrupt.bin", "not-a-wire-message")},
+        {"truncated", write_wire_bytes(files, "truncated.bin", truncated)},
+        {"trailing", write_wire_bytes(files, "trailing.bin", trailing)},
+        {"rev2_standalone", write_wire_bytes(files, "rev2_standalone.bin", rev2_standalone)},
+        {"rev2_true_then_false", write_wire_bytes(files, "rev2_true_then_false.bin", rev2_true_then_false)},
+        {"rev2_false_then_true", write_wire_bytes(files, "rev2_false_then_true.bin", rev2_false_then_true)},
+        {"wrong_kind", write_wire_bytes(files, "wrong_kind.bin", wrong_kind)},
+        {"oversized", write_wire_bytes(files, "oversized.bin", oversized)},
+        {"session_nonzero", write_initial_command(files, "bad_session.bin", bad_session)},
+        {"seq_nonzero", write_initial_command(files, "bad_seq.bin", bad_seq)},
+        {"has_at", write_initial_command(files, "bad_at.bin", bad_at)},
+        {"late_apply_next", write_initial_command(files, "bad_late.bin", bad_late)},
+        {"empty_writes", write_initial_command(files, "bad_empty.bin", bad_empty)},
+    };
+
+    const vehicle_sil::unit::InProcessRegistry registry;
+    vehicle_sil::ParticipantRuntimeOptions hub_opts;
+    hub_opts.participant_name = "ObserverHub";
+    hub_opts.registry_uri = registry.uri;
+    vehicle_sil::ParticipantRuntime hub_runtime(hub_opts);
+    vehicle_sil::control::Hub hub;
+    vehicle_sil::control_silkit::HubTransport hub_transport(hub, hub_runtime);
+
+    for (const auto& [label, path] : bad_files)
+    {
+        int setter_calls = 0;
+        int steps = 0;
+        int tx = 0;
+        bool val = false;
+        const Result r = call_with({"--registry-uri", registry.uri, "--name", "BadFile_" + label, "--initial-inputs", path},
+                                   [&](Ecu& ecu) {
+                                       ecu.input(
+                                           "in.a", [&val] { return val; },
+                                           [&val, &setter_calls](bool v) {
+                                               ++setter_calls;
+                                               val = v;
+                                           });
+                                       auto& ch = ecu.can("CAN");
+                                       ecu.every(10ms, [&ch, &steps, &tx](SimTime) {
+                                           ++steps;
+                                           ++tx;
+                                           static_cast<void>(
+                                               ch.send(vehicle_sil::can::Frame{0x305, vehicle_sil::can::IdFormat::Standard, 1, {1}}));
+                                       });
+                                   });
+        require(r.code == 3 && lines(r.err) == 1, label + ": exit 3 and 1 line", r);
+        if (label.rfind("rev2_", 0) == 0)
+        {
+            require(contains(r.err, "revision"), label + ": error names unsupported wire revision", r);
+        }
+        CHECK_EQ(setter_calls, 0);
+        CHECK_EQ(steps, 0);
+        CHECK_EQ(tx, 0);
+    }
+
+    // Custom Transport attached in set_up must be rejected with exit 3 (never silently ignored).
+    for (const std::string& path : {valid_file, (files.directory / "also_missing.bin").string()})
+    {
+        int setter_calls = 0;
+        int steps = 0;
+        bool val = false;
+        const Result r = call_with({"--registry-uri", registry.uri, "--name", "CustomTransportEcu", "--initial-inputs", path},
+                                   [&](Ecu& ecu) {
+                                       ecu.input(
+                                           "in.a", [&val] { return val; },
+                                           [&val, &setter_calls](bool v) {
+                                               ++setter_calls;
+                                               val = v;
+                                           });
+                                       auto lease = std::make_shared<vehicle_sil::control::TransportLease>(ecu.agent());
+                                       ecu.on_step([lease, &steps](SimTime) { ++steps; });
+                                   });
+        require(r.code == 3 && lines(r.err) == 1 && contains(r.err, "transport"),
+                "custom transport rejected with exit 3", r);
+        CHECK_EQ(setter_calls, 0);
+        CHECK_EQ(steps, 0);
+    }
+    CHECK(hub.peers().empty());
+}
+
+TEST_CASE(ecu_main_initial_inputs_applies_before_first_rx_tx_and_sample_and_defaults_when_omitted)
+{
+    namespace can = vehicle_sil::can;
+    namespace control = vehicle_sil::control;
+
+    constexpr std::int64_t kLargeInt = (std::int64_t{1} << 53) + 1; // 9007199254740993 > 2^53
+
+    struct ObservedRun
+    {
+        bool saw_rx = false;
+        bool rx_a = false;
+        bool rx_b = false;
+        std::int64_t rx_big = 0;
+        std::int64_t rx_param = 0;
+        bool saw_step0 = false;
+        bool step0_a = false;
+        bool step0_b = false;
+        std::vector<can::TimedFrame> sender_received;
+        std::optional<bool> first_sample_a;
+        std::optional<bool> first_sample_b;
+        std::optional<std::int64_t> first_sample_big;
+        std::optional<std::int64_t> first_sample_param;
+        std::optional<std::int64_t> first_sample_composite;
+        SimTime first_sample_time{};
+        bool saw_first_sample = false;
+    };
+
+    const auto run_child = [](const std::optional<std::string>& initial_file) {
+        ObservedRun obs;
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Sender", "Target"};
+        c.stop_at = 30ms;
+        c.time_control = vehicle_sil::TimeControlOptions{};
+        vehicle_sil::SimulationController controller(std::move(c));
+
+        control::Hub hub;
+        std::mutex sample_mu;
+        std::shared_ptr<const control::Snapshot> first_snapshot;
+        hub.set_values_tap([&](const std::string& participant, const std::string&,
+                               const std::shared_ptr<const control::Snapshot>& sample) {
+            if (participant != "Target")
+            {
+                return;
+            }
+            const std::lock_guard lock(sample_mu);
+            if (!first_snapshot)
+            {
+                first_snapshot = sample;
+            }
+        });
+        vehicle_sil::control_silkit::HubTransport hub_transport(hub, controller.runtime());
+        controller.set_start_window([&](const vehicle_sil::StartWindow& window) {
+            const auto report =
+                hub_transport.wait_for_hellos({"Target"}, window.deadline(), [&window] { return window.cancelled(); });
+            if (std::find(report.connected.begin(), report.connected.end(), "Target") == report.connected.end())
+            {
+                throw std::runtime_error("Target control hub never became ready");
+            }
+        });
+
+        std::string sender_error;
+        std::thread sender_thread([&] {
+            try
+            {
+                vehicle_sil::Simulation sim(
+                    vehicle_sil::SilKitOptions{.registry_uri = registry.uri, .controller = false, .start_timeout = scaled_timeout(60s)});
+                auto& sender = sim.add_ecu("Sender", 10ms);
+                auto& ch = sender.can("CAN");
+                ch.on_frame([&obs](const can::TimedFrame& f) {
+                    if (f.frame.id == 0x300)
+                    {
+                        obs.sender_received.push_back(f);
+                    }
+                });
+                sender.every(10ms, [&ch](SimTime now) {
+                    if (now == SimTime{})
+                    {
+                        static_cast<void>(ch.send(can::Frame{0x200, can::IdFormat::Standard, 1, {0x5A}}));
+                    }
+                });
+                sim.run();
+            }
+            catch (const std::exception& e)
+            {
+                sender_error = e.what();
+            }
+        });
+
+        std::string start_error;
+        std::thread starter([&] {
+            try
+            {
+                controller.start(scaled_timeout(60s));
+            }
+            catch (const std::exception& e)
+            {
+                start_error = e.what();
+            }
+        });
+
+        const std::string target_start_timeout_ms =
+            std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(scaled_timeout(60s)).count());
+        std::vector<std::string> args{"--registry-uri",  registry.uri, "--name", "Target",
+                                      "--start-timeout-ms", target_start_timeout_ms, "--sample-every-step"};
+        if (initial_file)
+        {
+            args.push_back("--initial-inputs");
+            args.push_back(*initial_file);
+        }
+        bool in_a = false;
+        bool in_b = false;
+        std::int64_t in_big = 0;
+        std::int64_t param_gain = 1;
+        std::int64_t composite = 0;
+
+        const Result r = call_with(
+            args,
+            [&](Ecu& ecu) {
+                ecu.input("in.a", &in_a);
+                ecu.input("in.b", &in_b);
+                ecu.input("in.big", &in_big);
+                ecu.input("param.gain", &param_gain, {.parameter = true});
+                ecu.output("out.composite", &composite);
+                auto& ch = ecu.can("CAN");
+                ch.on_frame([&](const can::TimedFrame& f) {
+                    if (f.frame.id == 0x200 && !obs.saw_rx)
+                    {
+                        obs.saw_rx = true;
+                        obs.rx_a = in_a;
+                        obs.rx_b = in_b;
+                        obs.rx_big = in_big;
+                        obs.rx_param = param_gain;
+                    }
+                });
+                ecu.every(10ms, [&](SimTime now) {
+                    composite = (in_a ? 1 : 0) | (in_b ? 2 : 0);
+                    if (now == SimTime{})
+                    {
+                        obs.saw_step0 = true;
+                        obs.step0_a = in_a;
+                        obs.step0_b = in_b;
+                        static_cast<void>(ch.send(can::Frame{0x300, can::IdFormat::Standard, 2,
+                                                             {static_cast<std::uint8_t>(composite),
+                                                              static_cast<std::uint8_t>(param_gain)}}));
+                    }
+                });
+            },
+            EcuMainOptions{.name = "Target", .step = 10ms, .last_word_wait = scaled_timeout(60s)});
+
+        starter.join();
+        sender_thread.join();
+        hub.set_values_tap({});
+        require(r.code == 0, "Target exited 0", r);
+        require(start_error.empty(), "controller started: " + start_error, r);
+        require(sender_error.empty(), "sender ran: " + sender_error, r);
+        if (first_snapshot)
+        {
+            for (const auto& peer : hub.peers())
+            {
+                if (peer.participant != "Target")
+                {
+                    continue;
+                }
+                for (std::size_t i = 0; i < peer.schema.size() && i < first_snapshot->values.size(); ++i)
+                {
+                    const auto& name = peer.schema[i].name;
+                    if (name == "in.a")
+                    {
+                        obs.first_sample_a = std::get<bool>(first_snapshot->values[i]);
+                    }
+                    else if (name == "in.b")
+                    {
+                        obs.first_sample_b = std::get<bool>(first_snapshot->values[i]);
+                    }
+                    else if (name == "in.big")
+                    {
+                        obs.first_sample_big = std::get<std::int64_t>(first_snapshot->values[i]);
+                    }
+                    else if (name == "param.gain")
+                    {
+                        obs.first_sample_param = std::get<std::int64_t>(first_snapshot->values[i]);
+                    }
+                    else if (name == "out.composite")
+                    {
+                        obs.first_sample_composite = std::get<std::int64_t>(first_snapshot->values[i]);
+                    }
+                }
+                obs.first_sample_time = first_snapshot->time;
+                obs.saw_first_sample = true;
+            }
+        }
+        return obs;
+    };
+
+    const ConfigurationFiles files;
+    const std::string init_file = write_initial_writes(
+        files, "two_on.bin", {{"in.a", true}, {"in.b", true}, {"in.big", kLargeInt}, {"param.gain", std::int64_t{7}}});
+
+    // 1. Both inputs ON + >2^53 int64 + Parameter: first RX, first periodic step, first CAN frame, and first sample match.
+    const ObservedRun with_init = run_child(init_file);
+    CHECK(with_init.saw_rx);
+    CHECK(with_init.rx_a && with_init.rx_b);
+    CHECK_EQ(with_init.rx_big, kLargeInt);
+    CHECK_EQ(with_init.rx_param, std::int64_t{7});
+    CHECK(with_init.saw_step0 && with_init.step0_a && with_init.step0_b);
+    CHECK(!with_init.sender_received.empty());
+    CHECK_EQ(with_init.sender_received.front().frame.data[0], std::uint8_t{3});
+    CHECK_EQ(with_init.sender_received.front().frame.data[1], std::uint8_t{7});
+    CHECK(with_init.saw_first_sample);
+    CHECK(with_init.first_sample_time == SimTime{});
+    CHECK(with_init.first_sample_a == std::optional<bool>{true});
+    CHECK(with_init.first_sample_b == std::optional<bool>{true});
+    CHECK(with_init.first_sample_big == std::optional<std::int64_t>{kLargeInt});
+    CHECK(with_init.first_sample_param == std::optional<std::int64_t>{7});
+    CHECK(with_init.first_sample_composite == std::optional<std::int64_t>{3});
+
+    // 2. Next fresh child omitting --initial-inputs starts with default values everywhere.
+    const ObservedRun without_init = run_child(std::nullopt);
+    CHECK(without_init.saw_rx);
+    CHECK(!without_init.rx_a && !without_init.rx_b);
+    CHECK_EQ(without_init.rx_big, std::int64_t{0});
+    CHECK_EQ(without_init.rx_param, std::int64_t{1});
+    CHECK(without_init.saw_step0 && !without_init.step0_a && !without_init.step0_b);
+    CHECK(!without_init.sender_received.empty());
+    CHECK_EQ(without_init.sender_received.front().frame.data[0], std::uint8_t{0});
+    CHECK_EQ(without_init.sender_received.front().frame.data[1], std::uint8_t{1});
+    CHECK(without_init.saw_first_sample);
+    CHECK(without_init.first_sample_time == SimTime{});
+    CHECK(without_init.first_sample_a == std::optional<bool>{false});
+    CHECK(without_init.first_sample_b == std::optional<bool>{false});
+    CHECK(without_init.first_sample_big == std::optional<std::int64_t>{0});
+    CHECK(without_init.first_sample_param == std::optional<std::int64_t>{1});
+    CHECK(without_init.first_sample_composite == std::optional<std::int64_t>{0});
+}
+
+TEST_CASE(ecu_main_initial_inputs_rejects_second_entry_and_setter_throw_without_hello_or_tx)
+{
+    namespace can = vehicle_sil::can;
+    namespace control = vehicle_sil::control;
+
+    const ConfigurationFiles files;
+    const vehicle_sil::unit::InProcessRegistry registry;
+
+    vehicle_sil::ParticipantRuntimeOptions hub_opts;
+    hub_opts.participant_name = "WatchHub";
+    hub_opts.registry_uri = registry.uri;
+    vehicle_sil::ParticipantRuntime hub_runtime(hub_opts);
+    control::Hub hub;
+    vehicle_sil::control_silkit::HubTransport hub_transport(hub, hub_runtime);
+
+    // Part A: 2nd entry type/range/unknown/Output/duplicate -> 0 setters called, 0 steps/TX, 0 Hello, exit 3.
+    const std::vector<std::pair<std::string, std::vector<control::Write>>> invalid_second_cases{
+        {"type_mismatch", {{"in.a", true}, {"in.num", true}}},
+        {"out_of_range", {{"in.a", true}, {"in.pct", 101.0}}},
+        {"unknown_name", {{"in.a", true}, {"in.unknown", true}}},
+        {"output_var", {{"in.a", true}, {"out.val", std::int64_t{1}}}},
+        {"duplicate_name", {{"in.a", true}, {"in.a", false}}},
+    };
+    for (const auto& [label, writes] : invalid_second_cases)
+    {
+        const std::string file = write_initial_writes(files, label + ".bin", writes);
+        int setter_a_calls = 0;
+        int steps = 0;
+        int tx = 0;
+        bool in_a = false;
+        std::int64_t in_num = 0;
+        double in_pct = 0.0;
+        std::int64_t out_val = 0;
+        const Result r = call_with(
+            {"--registry-uri", registry.uri, "--name", "Target", "--initial-inputs", file},
+            [&](Ecu& ecu) {
+                ecu.input(
+                    "in.a", [&in_a] { return in_a; },
+                    [&in_a, &setter_a_calls](bool v) {
+                        ++setter_a_calls;
+                        in_a = v;
+                    });
+                ecu.input("in.num", &in_num);
+                ecu.input("in.pct", &in_pct, {.min = 0.0, .max = 100.0});
+                ecu.output("out.val", &out_val);
+                auto& ch = ecu.can("CAN");
+                ecu.every(10ms, [&ch, &steps, &tx](SimTime) {
+                    ++steps;
+                    ++tx;
+                    static_cast<void>(ch.send(can::Frame{0x301, can::IdFormat::Standard, 1, {1}}));
+                });
+            });
+        require(r.code == 3 && lines(r.err) == 1 && contains(r.err, "#1"), label + ": exit 3 with #1", r);
+        CHECK_EQ(setter_a_calls, 0);
+        CHECK_EQ(steps, 0);
+        CHECK_EQ(tx, 0);
+        CHECK(hub.peers().empty());
+    }
+
+    // Part B: 2nd setter throws (std::exception and non-std::exception) -> 1st side effect allowed,
+    // 0 subsequent setters, 0 Hello, 0 steps/TX, exit 3, and fresh restart with same name succeeds.
+    for (const bool throw_std : {true, false})
+    {
+        const std::string file = write_initial_writes(
+            files, throw_std ? "throw_std.bin" : "throw_nonstd.bin", {{"in.1", true}, {"in.2", true}, {"in.3", true}});
+        int calls_1 = 0;
+        int calls_3 = 0;
+        int steps = 0;
+        int tx = 0;
+        bool v1 = false;
+        bool v2 = false;
+        bool v3 = false;
+        const Result r = call_with(
+            {"--registry-uri", registry.uri, "--name", "Target", "--initial-inputs", file},
+            [&](Ecu& ecu) {
+                ecu.input(
+                    "in.1", [&v1] { return v1; },
+                    [&v1, &calls_1](bool v) {
+                        ++calls_1;
+                        v1 = v;
+                    });
+                ecu.input(
+                    "in.2", [&v2] { return v2; },
+                    [throw_std](bool) {
+                        if (throw_std)
+                        {
+                            throw std::runtime_error("boom");
+                        }
+                        throw 42;
+                    });
+                ecu.input(
+                    "in.3", [&v3] { return v3; },
+                    [&v3, &calls_3](bool v) {
+                        ++calls_3;
+                        v3 = v;
+                    });
+                auto& ch = ecu.can("CAN");
+                ecu.every(10ms, [&ch, &steps, &tx](SimTime) {
+                    ++steps;
+                    ++tx;
+                    static_cast<void>(ch.send(can::Frame{0x302, can::IdFormat::Standard, 1, {1}}));
+                });
+            });
+        require(r.code == 3 && lines(r.err) == 1 && contains(r.err, "#1") && contains(r.err, "in.2"),
+                "setter throw exits 3 with position and variable name", r);
+        CHECK_EQ(calls_1, 1);
+        CHECK(v1);
+        CHECK_EQ(calls_3, 0);
+        CHECK_EQ(steps, 0);
+        CHECK_EQ(tx, 0);
+        CHECK(hub.peers().empty());
+    }
+
+    // Restart with the same name ("Target") on the same registry succeeds.
+    {
+        const std::string ok_file = write_initial_writes(files, "restart_ok.bin", {{"in.1", true}, {"in.3", true}});
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Target"};
+        c.stop_at = 20ms;
+        c.time_control = vehicle_sil::TimeControlOptions{};
+        vehicle_sil::SimulationController controller(std::move(c));
+        controller.set_start_window([&](const vehicle_sil::StartWindow& window) {
+            const auto report =
+                hub_transport.wait_for_hellos({"Target"}, window.deadline(), [&window] { return window.cancelled(); });
+            if (std::find(report.connected.begin(), report.connected.end(), "Target") == report.connected.end())
+            {
+                throw std::runtime_error("Target control hub never became ready on restart");
+            }
+        });
+        std::string start_error;
+        std::thread starter([&] {
+            try
+            {
+                controller.start(scaled_timeout(60s));
+            }
+            catch (const std::exception& e)
+            {
+                start_error = e.what();
+            }
+        });
+        const std::string target_start_timeout_ms =
+            std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(scaled_timeout(60s)).count());
+        bool v1 = false;
+        bool v3 = false;
+        int steps = 0;
+        const Result r = call_with(
+            {"--registry-uri", registry.uri, "--name", "Target", "--start-timeout-ms", target_start_timeout_ms,
+             "--initial-inputs", ok_file, "--sample-every-step"},
+            [&](Ecu& ecu) {
+                ecu.input("in.1", &v1);
+                ecu.input("in.3", &v3);
+                ecu.on_step([&steps](SimTime) { ++steps; });
+            },
+            EcuMainOptions{.name = "Target", .step = 10ms, .last_word_wait = scaled_timeout(60s)});
+        starter.join();
+        require(r.code == 0, "restart after setter failure succeeds", r);
+        require(start_error.empty(), "controller started on restart: " + start_error, r);
+        CHECK(v1 && v3);
+        CHECK(steps >= 2);
+        CHECK(!hub.peers().empty());
+    }
+}
+
+TEST_CASE(ecu_main_initial_inputs_ecu_connected_false_vs_operational_t0_disconnect)
+{
+    namespace can = vehicle_sil::can;
+    namespace control = vehicle_sil::control;
+
+    struct DisconnectResult
+    {
+        std::vector<can::TimedFrame> sender_received;
+        std::vector<can::TimedFrame> target_received;
+    };
+
+    const auto run_disconnect = [](bool pre_start) {
+        DisconnectResult res;
+        const ConfigurationFiles files;
+        const std::string disc_file = write_initial_writes(files, "disc.bin", {{"ecu.connected", false}});
+
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Sender", "Target"};
+        c.stop_at = 4ns;
+        vehicle_sil::SimulationController controller(std::move(c));
+
+        control::Hub hub;
+        vehicle_sil::control_silkit::HubTransport hub_transport(hub, controller.runtime());
+        if (!pre_start)
+        {
+            controller.set_start_window([&](const vehicle_sil::StartWindow& window) {
+                const auto report = hub_transport.wait_for_hellos({"Target"}, window.deadline(),
+                                                                  [&window] { return window.cancelled(); });
+                if (std::find(report.connected.begin(), report.connected.end(), "Target") == report.connected.end())
+                {
+                    throw std::runtime_error("Target control hub never became ready");
+                }
+                control::OperationRequest req;
+                req.writes.push_back(control::PeerWrite{.peer = "Target", .name = "ecu.connected", .value = false});
+                req.at = SimTime{};
+                req.late = control::LatePolicy::Reject;
+                const std::uint64_t seq = hub.write(std::move(req));
+                const auto queued = hub.wait_queued(seq, scaled_timeout(30s));
+                if (!queued || queued->targets.size() != 1 ||
+                    queued->targets[0].status != control::TargetStatus::Queued)
+                {
+                    throw std::runtime_error("t=0 ecu.connected=false did not queue before start");
+                }
+            });
+        }
+
+        std::string sender_error;
+        std::thread sender_thread([&] {
+            try
+            {
+                vehicle_sil::Simulation sim(
+                    vehicle_sil::SilKitOptions{.registry_uri = registry.uri, .controller = false, .start_timeout = scaled_timeout(60s)});
+                auto& sender = sim.add_ecu("Sender", 1ns);
+                auto& ch = sender.can("CAN");
+                ch.on_frame([&res](const can::TimedFrame& f) {
+                    if (f.frame.id == 0x201)
+                    {
+                        res.sender_received.push_back(f);
+                    }
+                });
+                sender.on_step([&ch](SimTime now) {
+                    if (now == SimTime{})
+                    {
+                        static_cast<void>(ch.send(can::Frame{0x101, can::IdFormat::Standard, 1, {0x00}}));
+                    }
+                    else if (now == SimTime{} + 1ns)
+                    {
+                        static_cast<void>(ch.send(can::Frame{0x102, can::IdFormat::Standard, 1, {0x01}}));
+                    }
+                });
+                sim.run();
+            }
+            catch (const std::exception& e)
+            {
+                sender_error = e.what();
+            }
+        });
+
+        std::string start_error;
+        std::thread starter([&] {
+            try
+            {
+                controller.start(scaled_timeout(60s));
+            }
+            catch (const std::exception& e)
+            {
+                start_error = e.what();
+            }
+        });
+
+        const std::string target_start_timeout_ms =
+            std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(scaled_timeout(60s)).count());
+        std::vector<std::string> args{"--registry-uri", registry.uri, "--name", "Target", "--start-timeout-ms",
+                                      target_start_timeout_ms};
+        if (pre_start)
+        {
+            args.push_back("--initial-inputs");
+            args.push_back(disc_file);
+        }
+        const Result r = call_with(
+            args,
+            [&](Ecu& ecu) {
+                auto& ch = ecu.can("CAN");
+                ch.on_frame([&res](const can::TimedFrame& f) { res.target_received.push_back(f); });
+                ecu.on_step([&ch](SimTime now) {
+                    if (now == SimTime{})
+                    {
+                        static_cast<void>(ch.send(can::Frame{0x201, can::IdFormat::Standard, 1, {0xAA}}));
+                    }
+                });
+            },
+            EcuMainOptions{.name = "Target", .step = 1ns, .last_word_wait = scaled_timeout(60s)});
+
+        starter.join();
+        sender_thread.join();
+        require(r.code == 0, "Target exited 0", r);
+        require(start_error.empty(), "controller/hub started: " + start_error, r);
+        require(sender_error.empty(), "sender ran: " + sender_error, r);
+        return res;
+    };
+
+    // Pre-start ecu.connected=false via --initial-inputs blocks BOTH TX and t=0 RX (and 1 ns RX).
+    const DisconnectResult pre_start = run_disconnect(true);
+    CHECK(pre_start.sender_received.empty());
+    CHECK(pre_start.target_received.empty());
+
+    // Operational t=0 ecu.connected=false blocks TX and 1 ns RX, while preserving t=0 RX.
+    const DisconnectResult operational = run_disconnect(false);
+    CHECK(operational.sender_received.empty());
+    CHECK_EQ(operational.target_received.size(), std::size_t{1});
+    CHECK_EQ(operational.target_received.front().frame.id, std::uint32_t{0x101});
+    CHECK(operational.target_received.front().time == SimTime{});
+}
+
+TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
+{
+    using vehicle_sil::ecu_main_detail::WidePathMatch;
+    using vehicle_sil::ecu_main_detail::resolve_initial_inputs_wide_arg;
+
+    // (a1) Unchanged main(argc, argv) with CP1252-mangled '??' narrow path and Japanese/space wide path.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\Users\\??\\my dir\\??.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\Users\\\u7530\u4E2D\\my dir\\\u521D\u671F.bin"};
+        const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                        "C:\\Users\\??\\my dir\\??.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\my dir\\\u521D\u671F.bin");
+    }
+
+    // (a2) Unchanged main(argc, argv) under CP932 (Shift-JIS), UTF-8, and CP1252 best-fit (ā -> a).
+    {
+        // CP932 bytes for 初期 (0x8F 0x89 0x8A 0xFA).
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\\x8F\x89\x8A\xFA.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u521D\u671F.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\run\\\u521D\u671F.bin");
+    }
+    {
+        // UTF-8 bytes for 初期 (\xE5\x88\x9D\xE6\x9C\x9F).
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\\xE5\x88\x9D\xE6\x9C\x9F.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u521D\u671F.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\run\\\u521D\u671F.bin");
+    }
+    {
+        // Best-fit mapping: U+0101 ('ā') -> 'a'.
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\a.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u0101.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\run\\\u0101.bin");
+    }
+
+    // (b1) ECU-specific flags stripped before --initial-inputs (e.g. bench_ecu --bench-id 1).
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\Users\\??\\run\\??.bin"};
+        const std::vector<std::wstring_view> wide{L"--bench-id",
+                                                  L"1",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500",
+                                                  L"--initial-inputs",
+                                                  L"C:\\Users\\\u7530\u4E2D\\run\\\u521D\u671F.bin"};
+        const std::vector<std::string_view> wide_narrow{"--bench-id",
+                                                        "1",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\run\\??.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\run\\\u521D\u671F.bin");
+    }
+
+    // (b2) ECU-specific flags stripped before, between, and after --initial-inputs.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\temp\\???.bin", "--name", "Ecu1"};
+        const std::vector<std::wstring_view> wide{L"--custom-mode",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500",
+                                                  L"--ecu-between",
+                                                  L"val",
+                                                  L"--initial-inputs",
+                                                  L"C:\\temp\\\u65E5\u672C\u8A9E.bin",
+                                                  L"--sample-every-step",
+                                                  L"--name",
+                                                  L"Ecu1",
+                                                  L"--extra",
+                                                  L"42"};
+        const std::vector<std::string_view> wide_narrow{"--custom-mode",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500",
+                                                        "--ecu-between",
+                                                        "val",
+                                                        "--initial-inputs",
+                                                        "C:\\temp\\???.bin",
+                                                        "--sample-every-step",
+                                                        "--name",
+                                                        "Ecu1",
+                                                        "--extra",
+                                                        "42"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\temp\\\u65E5\u672C\u8A9E.bin");
+    }
+
+    // (c1) Synthetic in-process argv under a host CTest command line without --initial-inputs -> UseNarrow.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\test\\valid.bin"};
+        const std::vector<std::wstring_view> wide{L"--filter", L"ecu_main_initial_inputs"};
+        const std::vector<std::string_view> wide_narrow{"--filter", "ecu_main_initial_inputs"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::UseNarrow);
+    }
+
+    // (c2) Synthetic in-process argv with SAME --registry-uri and different ASCII path (C:\run\other.bin,
+    // C:\run\input.bin) while host wide argv has C:\run\初期.bin -> UseNarrow (never adopts 初期.bin!).
+    for (const std::string_view synthetic_path : {"C:\\run\\other.bin", "C:\\run\\input.bin"})
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   synthetic_path};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u521D\u671F.bin"};
+        for (const std::string_view cp_path :
+             {"C:\\run\\??.bin", "C:\\run\\\x8F\x89\x8A\xFA.bin", "C:\\run\\\xE5\x88\x9D\xE6\x9C\x9F.bin"})
+        {
+            const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:8500",
+                                                            "--initial-inputs", cp_path};
+            const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+            CHECK(m.kind == WidePathMatch::Kind::UseNarrow);
+        }
+    }
+
+    // (c3) Synthetic in-process argv with identical ASCII path under a different --registry-uri -> UseNarrow.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\valid.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:9999", L"--initial-inputs",
+                                                  L"C:\\run\\valid.bin"};
+        const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:9999", "--initial-inputs",
+                                                        "C:\\run\\valid.bin"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::UseNarrow);
+    }
+
+    // (d1) ECU-specific flag precedes --initial-inputs with value "--initial-inputs" (disambiguated by token value).
+    {
+        const std::vector<std::string_view> narrow{"--initial-inputs", "C:\\Users\\??\\init.bin", "--registry-uri",
+                                                   "silkit://127.0.0.1:8500"};
+        const std::vector<std::wstring_view> wide{L"--ecu-tag",
+                                                  L"--initial-inputs",
+                                                  L"--initial-inputs",
+                                                  L"C:\\Users\\\u7530\u4E2D\\init.bin",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500"};
+        const std::vector<std::string_view> wide_narrow{"--ecu-tag",
+                                                        "--initial-inputs",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\init.bin");
+    }
+
+    // (d2) ECU-specific flag precedes --registry-uri with duplicate "--initial-inputs" + path (disambiguated by order).
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\Users\\??\\init.bin"};
+        const std::vector<std::wstring_view> wide{L"--ecu-opt",
+                                                  L"--initial-inputs",
+                                                  L"C:\\Users\\\u4F50\u85E4\\init.bin",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500",
+                                                  L"--initial-inputs",
+                                                  L"C:\\Users\\\u7530\u4E2D\\init.bin"};
+        const std::vector<std::string_view> wide_narrow{"--ecu-opt",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\init.bin");
+    }
+
+    // (e1) Ambiguous duplicate kanji wide paths both mapping to "??" -> Ambiguous (never guess or use narrow).
+    {
+        const std::vector<std::string_view> narrow{"--initial-inputs", "C:\\Users\\??\\init.bin", "--registry-uri",
+                                                   "silkit://127.0.0.1:8500"};
+        const std::vector<std::wstring_view> wide{L"--ecu-opt",
+                                                  L"--initial-inputs",
+                                                  L"C:\\Users\\\u4F50\u85E4\\init.bin",
+                                                  L"--initial-inputs",
+                                                  L"C:\\Users\\\u7530\u4E2D\\init.bin",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500"};
+        const std::vector<std::string_view> wide_narrow{"--ecu-opt",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
+    }
+
+    // (e2) Ambiguous duplicate best-fit wide paths (ā.bin and ă.bin both -> a.bin) -> Ambiguous.
+    {
+        const std::vector<std::string_view> narrow{"--initial-inputs", "C:\\run\\a.bin", "--registry-uri",
+                                                   "silkit://127.0.0.1:8500"};
+        const std::vector<std::wstring_view> wide{L"--ecu-opt",
+                                                  L"--initial-inputs",
+                                                  L"C:\\run\\\u0101.bin",
+                                                  L"--initial-inputs",
+                                                  L"C:\\run\\\u0103.bin",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500"};
+        const std::vector<std::string_view> wide_narrow{"--ecu-opt",
+                                                        "--initial-inputs",
+                                                        "C:\\run\\a.bin",
+                                                        "--initial-inputs",
+                                                        "C:\\run\\a.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
+    }
+
+    // (e3) 0 full-subsequence matches with lossy best-fit value match (ā.bin -> a.bin) -> Ambiguous
+    // so we never silently open a codepage-converted different existing file on disk.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\a.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:9999", L"--initial-inputs",
+                                                  L"C:\\run\\\u0101.bin"};
+        const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:9999", "--initial-inputs",
+                                                        "C:\\run\\a.bin"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
+    }
 }

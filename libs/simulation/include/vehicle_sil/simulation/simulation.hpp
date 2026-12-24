@@ -66,6 +66,11 @@ struct SilKitOptions
     /// PeerOptions::j1939_nodes says; from run() and run_for(), before anything is started, for
     /// a name that is not an ECU of this simulation and for entries that no node took.
     std::map<std::string, std::vector<ecu_executable::J1939NodeOverride>> j1939_nodes{};
+    /// Opt-in startup mode (only with `controller = false`; std::invalid_argument otherwise):
+    /// ECUs added with add_ecu() join as Autonomous virtual-time participants holding their initial
+    /// CommunicationReady until SimulationController reaches ReadyToRun or Running. Default (false):
+    /// Coordinated workflow.
+    bool autonomous_batch_start = false;
 };
 
 /// A run failed. what(): "<ecu>: <why>" of each ECU (or other participant) that failed,

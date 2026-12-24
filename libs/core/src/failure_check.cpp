@@ -51,6 +51,12 @@ std::optional<ParticipantFailure> FailureCheck::check(const std::optional<LeftPa
     }
     if (now - *left_since_ >= grace_)
     {
+        if (grace_ == std::chrono::steady_clock::duration::zero())
+        {
+            return ParticipantFailure{left->name, left->state,
+                                      "left the simulation unexpectedly (state " + left->state
+                                          + "); see its log for why it stopped"};
+        }
         return ParticipantFailure{left->name, left->state,
                                   "left the simulation (state " + left->state + ") and the simulation did not end within "
                                       + duration_text(grace_) + "; see its log for why it stopped"};

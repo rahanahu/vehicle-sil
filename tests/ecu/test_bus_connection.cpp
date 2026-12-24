@@ -523,3 +523,148 @@ TEST_CASE(bus_connection_declare_buses_is_atomic_on_direct_agent_name_clash)
     CHECK_EQ(connected_count, std::size_t{1});
     CHECK_EQ(tx_count, std::size_t{1});
 }
+
+TEST_CASE(bus_connection_pre_start_disconnect_blocks_tx_and_time_zero_rx_unlike_operational_t0_disconnect)
+{
+    using namespace std::chrono_literals;
+    namespace control = vehicle_sil::control;
+    namespace lin = vehicle_sil::lin;
+
+    const can::TimedFrame can_t0{SimTime{}, can::Frame{0x123, can::IdFormat::Standard, 1, {0x11}}};
+    const can::TimedFrame can_t1ns{SimTime{1ns}, can::Frame{0x123, can::IdFormat::Standard, 1, {0x22}}};
+    std::array<std::uint8_t, eth::kHeaderBytes> eth_bytes{};
+    const eth::TimedFrame eth_t0{SimTime{}, *eth::Frame::from(eth_bytes)};
+    const eth::TimedFrame eth_t1ns{SimTime{1ns}, *eth::Frame::from(eth_bytes)};
+
+    // 1. Pre-start disconnect (before begin_step): blocks TX and both t=0 and t=1ns RX, with no
+    //    change timestamp or reconnect callback.
+    {
+        BusConnection pre;
+        int reconnects = 0;
+        pre.set_on_reconnect([&] { ++reconnects; });
+
+        pre.set(false);
+        CHECK(!pre.connected());
+        CHECK(!pre.connected_for(SimTime{}));
+        CHECK(!pre.connected_for(SimTime{1ns}));
+        CHECK_EQ(reconnects, 0);
+
+        DrainingCanPort raw_can;
+        DrainingEthPort raw_eth;
+        RecordingLinPort raw_lin;
+        RecordingLinListener lin_listener;
+        GatedCanPort gate_can(raw_can, pre);
+        GatedEthPort gate_eth(raw_eth, pre);
+        vehicle_sil::detail::GatedLinPort gate_lin(raw_lin, pre, lin::LinRole::Slave);
+        gate_lin.set_listener(&lin_listener);
+
+        raw_can.inbox = {can_t0, can_t1ns};
+        raw_eth.inbox = {eth_t0, eth_t1ns};
+        CHECK(gate_can.send(can_t0) == can::SendResult::Failed);
+        CHECK(gate_eth.send(eth_t0) == eth::SendResult::Failed);
+        std::size_t can_rx = 0, eth_rx = 0;
+        CHECK_EQ(gate_can.release_before(SimTime{1ms}, [&](const can::TimedFrame&) { ++can_rx; }), 0u);
+        CHECK_EQ(gate_eth.release_before(SimTime{1ms}, [&](const eth::TimedFrame&) { ++eth_rx; }), 0u);
+        CHECK_EQ(can_rx, 0u);
+        CHECK_EQ(eth_rx, 0u);
+        raw_lin.listener->on_header(SimTime{}, 0x11);
+        CHECK(lin_listener.headers.empty());
+
+        // Entering the first step at t=0 preserves pre-start disconnect for both TX and t=0 RX.
+        pre.begin_step(SimTime{});
+        CHECK(!pre.connected());
+        CHECK(!pre.connected_for(SimTime{}));
+        CHECK(!pre.connected_for(SimTime{1ns}));
+
+        // Reconnecting operationally at t=0 fires on_reconnect once, enables TX immediately, keeps
+        // t=0 RX blocked (previous_ == false), and enables RX at 1 ns.
+        pre.set(true);
+        CHECK_EQ(reconnects, 1);
+        CHECK(pre.connected());
+        CHECK(!pre.connected_for(SimTime{}));
+        CHECK(pre.connected_for(SimTime{1ns}));
+    }
+
+    // 2. Pre-start false -> true toggle before begin_step: no reconnect fired, returns to default.
+    {
+        BusConnection toggle;
+        int reconnects = 0;
+        toggle.set_on_reconnect([&] { ++reconnects; });
+        toggle.set(false);
+        toggle.set(true);
+        CHECK_EQ(reconnects, 0);
+        CHECK(toggle.connected());
+        CHECK(toggle.connected_for(SimTime{}));
+        toggle.begin_step(SimTime{});
+        toggle.set(false);
+        CHECK(!toggle.connected());
+        CHECK(toggle.connected_for(SimTime{}));
+        CHECK(!toggle.connected_for(SimTime{1ns}));
+    }
+
+    // 3. Operational disconnect at t=0 (after begin_step(0)): blocks TX, KEEPS t=0 RX, blocks 1 ns RX.
+    //    Proves pre-start is tracked by unset now_, never by timestamp == 0.
+    {
+        BusConnection op;
+        int reconnects = 0;
+        op.set_on_reconnect([&] { ++reconnects; });
+        op.begin_step(SimTime{});
+        op.set(false);
+
+        CHECK(!op.connected());
+        CHECK(op.connected_for(SimTime{}));
+        CHECK(!op.connected_for(SimTime{1ns}));
+
+        DrainingCanPort raw_can;
+        GatedCanPort gate_can(raw_can, op);
+        raw_can.inbox = {can_t0, can_t1ns};
+        CHECK(gate_can.send(can_t0) == can::SendResult::Failed);
+        std::vector<SimTime> received_times;
+        CHECK_EQ(gate_can.release_before(SimTime{1ms}, [&](const can::TimedFrame& f) { received_times.push_back(f.time); }),
+                 1u);
+        CHECK((received_times == std::vector<SimTime>{SimTime{}}));
+
+        // Same-step false -> true at t=0 does not fire on_reconnect.
+        op.set(true);
+        CHECK_EQ(reconnects, 0);
+        CHECK(op.connected());
+        CHECK(op.connected_for(SimTime{}));
+        CHECK(op.connected_for(SimTime{1ns}));
+    }
+
+    // 4. Late-start ECU whose first step is at t=50ms: pre-start disconnect blocks t=50ms RX too;
+    //    operational reconnect at t=50ms fires on_reconnect and opens RX after 50ms.
+    {
+        BusConnection late;
+        int reconnects = 0;
+        late.set_on_reconnect([&] { ++reconnects; });
+        late.set(false);
+        late.begin_step(SimTime{50ms});
+        CHECK(!late.connected());
+        CHECK(!late.connected_for(SimTime{}));
+        CHECK(!late.connected_for(SimTime{50ms}));
+        CHECK(!late.connected_for(SimTime{50ms} + 1ns));
+
+        late.set(true);
+        CHECK_EQ(reconnects, 1);
+        CHECK(late.connected());
+        CHECK(!late.connected_for(SimTime{50ms}));
+        CHECK(late.connected_for(SimTime{50ms} + 1ns));
+    }
+
+    // 5. Through Agent + BusConnection::declare + detail::apply_initial_inputs: ecu.connected=false
+    //    blocks TX and t=0 RX before begin_step() and at first step t=0.
+    {
+        BusConnection conn;
+        control::Agent agent;
+        conn.declare(agent);
+        const std::array<control::Write, 1> writes = {{{std::string(vehicle_sil::detail::kConnectedVariable), false}}};
+        control::detail::apply_initial_inputs(agent, writes);
+        CHECK(!conn.connected());
+        CHECK(!conn.connected_for(SimTime{}));
+        CHECK(!conn.connected_for(SimTime{1ns}));
+        conn.begin_step(SimTime{});
+        CHECK(!conn.connected());
+        CHECK(!conn.connected_for(SimTime{}));
+    }
+}

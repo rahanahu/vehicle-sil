@@ -8,7 +8,10 @@
 #include "vehicle_sil/simulation/ecu_main.hpp"
 
 #include <chrono>
+#include <cstddef>
+#include <filesystem>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,10 +31,12 @@ struct CommandLine
     bool describe = false;
     bool local = false;
     bool no_control = false;
-    bool sample_every_step = false; ///< --sample-every-step
+    bool sample_every_step = false;      ///< --sample-every-step
+    bool autonomous_batch_start = false; ///< --autonomous-batch-start
     std::optional<std::string> registry_uri;
     std::optional<std::string> name;
     std::optional<std::string> silkit_config;
+    std::optional<std::string> initial_inputs; ///< --initial-inputs
     std::optional<std::chrono::milliseconds> run_for;
     std::optional<std::chrono::milliseconds> start_timeout;
     /// --map-network, in the order given: the simulation's name and the executable's.
@@ -55,6 +60,33 @@ bool asks_for_help(const std::vector<std::string_view>& args);
 
 /// The command line `args` (without argv[0]); UsageError if it is not one that ecu_main() takes.
 CommandLine parse(const std::vector<std::string_view>& args);
+
+struct WidePathMatch
+{
+    enum class Kind
+    {
+        UseWide,
+        UseNarrow,
+        Ambiguous,
+    };
+
+    Kind kind = Kind::UseNarrow;
+    std::wstring_view wide; ///< set iff kind == Kind::UseWide
+};
+
+/// Resolves `--initial-inputs` in `narrow_args` against `wide_args` using each wide argument's
+/// narrow code-page conversion (`wide_narrow`, parallel to `wide_args`).
+WidePathMatch resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
+                                              std::span<const std::wstring_view> wide_args,
+                                              std::span<const std::string_view> wide_narrow);
+
+/// Resolves the --initial-inputs path as std::filesystem::path. On Windows, uses the process's
+/// original wide command line when `argv` matches it unambiguously, throws std::invalid_argument
+/// on ambiguous or lossy-colliding wide matches, and falls back to narrow only for synthetic argv.
+std::filesystem::path initial_inputs_path(int argc, const char* const* argv, const CommandLine& command_line);
+
+/// Formats `path` as UTF-8 for diagnostics (without code-page conversion loss on Windows).
+std::string path_utf8(const std::filesystem::path& path);
 
 #ifdef _WIN32
 /// The value of the first `option` (--map-network, --j1939-node) of this process's command line
