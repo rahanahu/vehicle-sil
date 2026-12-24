@@ -314,27 +314,7 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
             // messages before it.
             time_sync_->SetSimulationStepHandlerAsync(
                 [this](std::chrono::nanoseconds now, std::chrono::nanoseconds duration) {
-                    struct CompleteOnExit
-                    {
-                        SilKit::Services::Orchestration::ITimeSyncService* time_sync;
-                        bool enabled = true; // false: a StepHold keeps the step until release_step()
-                        ~CompleteOnExit()
-                        {
-                            if (!enabled)
-                            {
-                                return;
-                            }
-                            try
-                            {
-                                time_sync->CompleteSimulationStep();
-                            }
-                            catch (const std::exception&)
-                            {
-                                // Only queues a task; nothing to recover if even that fails.
-                            }
-                        }
-                    } complete{time_sync_};
-                    complete.enabled = on_step(now, duration);
+                    run_async_step(now, duration);
                 },
                 options_.virtual_time->step);
         }
@@ -553,20 +533,7 @@ void ParticipantRuntime::cancel_controller_hold() noexcept
         const std::lock_guard gate(step_gate_);
         steps_disabled_.store(true, std::memory_order_release);
     }
-    {
-        const std::lock_guard lock(control_mutex_);
-        if (!stop_requested_)
-        {
-            stop_requested_ = true;
-            try
-            {
-                stop_reason_ = "start cancelled before controller ready";
-            }
-            catch (const std::exception&)
-            {
-            }
-        }
-    }
+    static_cast<void>(claim_stop_reason("start cancelled before controller ready", /*reject_if_failed=*/false));
     stop_cv_.notify_all();
     notify_stop_observer();
     if (!has_failed() && !failed_before_start_.load(std::memory_order_acquire))
@@ -771,20 +738,7 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
     {
         return;
     }
-    {
-        const std::lock_guard lock(control_mutex_);
-        if (!stop_requested_)
-        {
-            stop_requested_ = true;
-            try
-            {
-                stop_reason_ = reason;
-            }
-            catch (const std::exception&)
-            {
-            }
-        }
-    }
+    static_cast<void>(claim_stop_reason(reason, /*reject_if_failed=*/false));
     stop_cv_.notify_all();
     notify_stop_observer();
     {
@@ -890,23 +844,50 @@ void ParticipantRuntime::set_final_state(orch::ParticipantState state)
     }
 }
 
+bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_if_failed) noexcept
+{
+    const std::lock_guard lock(control_mutex_);
+    if (stop_requested_ || (reject_if_failed && failed_))
+    {
+        return false;
+    }
+    stop_requested_ = true;
+    try
+    {
+        stop_reason_ = reason;
+    }
+    catch (const std::exception&)
+    {
+        // The reason is informative; an empty one is fine.
+    }
+    return true;
+}
+
+bool ParticipantRuntime::request_scheduled_stop(std::string_view reason,
+                                                const std::function<void()>& on_claimed) noexcept
+{
+    if (lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return false;
+    }
+    if (!claim_stop_reason(reason, /*reject_if_failed=*/true))
+    {
+        return false;
+    }
+    if (on_claimed)
+    {
+        on_claimed();
+    }
+    stop_cv_.notify_all(); // ends a pacing wait early
+    wake_waiters();
+    notify_stop_observer();
+    deliver_stop(false);
+    return true;
+}
+
 void ParticipantRuntime::request_stop(std::string_view reason) noexcept
 {
-    {
-        const std::lock_guard lock(control_mutex_);
-        if (!stop_requested_)
-        {
-            stop_requested_ = true;
-            try
-            {
-                stop_reason_ = reason;
-            }
-            catch (const std::exception&)
-            {
-                // The reason is informative; an empty one is fine.
-            }
-        }
-    }
+    static_cast<void>(claim_stop_reason(reason, /*reject_if_failed=*/false));
     stop_cv_.notify_all(); // ends a pacing wait early
     wake_waiters();
     notify_stop_observer();
@@ -1208,6 +1189,142 @@ void ParticipantRuntime::report_failure(std::string_view reason) noexcept
     {
         // Already in a state that cannot report errors; the simulation is ending anyway.
     }
+}
+
+void ParticipantRuntime::run_async_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration)
+{
+    struct CompleteOnExit
+    {
+        SilKit::Services::Orchestration::ITimeSyncService* time_sync;
+        bool enabled = true; // false: a StepHold keeps the step until release_step()
+        ~CompleteOnExit()
+        {
+            if (!enabled)
+            {
+                return;
+            }
+            try
+            {
+                time_sync->CompleteSimulationStep();
+            }
+            catch (const std::exception&)
+            {
+                // Only queues a task; nothing to recover if even that fails.
+            }
+        }
+    } complete{time_sync_};
+    complete.enabled = on_step(now, duration);
+}
+
+void ParticipantRuntime::arm_stop_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step)
+{
+    const auto stop_ns = to_silkit_time(stop_at);
+    const auto sync_ns = stop_ns + std::chrono::nanoseconds(1);
+    const auto logical_step = options_.virtual_time->step;
+    time_sync_->SetSimulationStepHandlerAsync(
+        [this, stop_ns, sync_ns, logical_step, on_sync_step = std::move(on_sync_step),
+         t_wall_ns = std::int64_t{-1}](std::chrono::nanoseconds now, std::chrono::nanoseconds duration) mutable {
+            constexpr auto kSyncStep = std::chrono::nanoseconds(1);
+            if (t_wall_ns == -1)
+            {
+                if (now == stop_ns && duration == kSyncStep)
+                {
+                    t_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+                    run_async_step(now, logical_step);
+                    return;
+                }
+                fail_unexpected_stop_sync_step(now, duration, stop_ns, kSyncStep, /*unexpected_order=*/false);
+                return;
+            }
+            if (t_wall_ns >= 0)
+            {
+                if (now == sync_ns && duration == kSyncStep)
+                {
+                    const std::int64_t wall = std::exchange(t_wall_ns, -2);
+                    on_stop_sync_step(wall, on_sync_step);
+                    return;
+                }
+                t_wall_ns = -2;
+                fail_unexpected_stop_sync_step(now, duration, sync_ns, kSyncStep, /*unexpected_order=*/false);
+                return;
+            }
+            fail_unexpected_stop_sync_step(now, duration, sync_ns, kSyncStep, /*unexpected_order=*/true);
+        },
+        std::chrono::nanoseconds(1));
+}
+
+void ParticipantRuntime::on_stop_sync_step(std::int64_t stop_wall_ns,
+                                           const std::function<void(std::int64_t)>& callback) noexcept
+{
+    const std::lock_guard gate(step_gate_);
+    if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+        || failed_before_start_.load(std::memory_order_acquire) || has_failed() || stop_requested())
+    {
+        return;
+    }
+    if (callback)
+    {
+        try
+        {
+            callback(stop_wall_ns);
+        }
+        catch (...)
+        {
+            // A stop-sync callback must not throw out of SIL Kit's I/O thread.
+        }
+    }
+}
+
+void ParticipantRuntime::fail_unexpected_stop_sync_step(std::chrono::nanoseconds raw_now,
+                                                        std::chrono::nanoseconds raw_duration,
+                                                        std::chrono::nanoseconds expected_now,
+                                                        std::chrono::nanoseconds expected_duration,
+                                                        bool unexpected_order)
+{
+    struct CompleteOnExit
+    {
+        SilKit::Services::Orchestration::ITimeSyncService* time_sync;
+        ~CompleteOnExit()
+        {
+            try
+            {
+                time_sync->CompleteSimulationStep();
+            }
+            catch (const std::exception&)
+            {
+                // Only queues a task; nothing to recover if even that fails.
+            }
+        }
+    } const complete{time_sync_};
+    {
+        const std::lock_guard gate(step_gate_);
+        if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+            || failed_before_start_.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        std::string message;
+        if (unexpected_order)
+        {
+            message = "SIL Kit delivered an unexpected step at t=" + std::to_string(raw_now.count())
+                      + " ns (duration " + std::to_string(raw_duration.count()) + " ns) after stop-sync step";
+        }
+        else
+        {
+            message = "SIL Kit delivered an unexpected stop-sync step at t=" + std::to_string(raw_now.count())
+                      + " ns (duration " + std::to_string(raw_duration.count()) + " ns), expected t="
+                      + std::to_string(expected_now.count()) + " ns (duration "
+                      + std::to_string(expected_duration.count()) + " ns)";
+        }
+        fail_step(std::move(message));
+        if (!stop_delivered_.load(std::memory_order_acquire))
+        {
+            deliver_stop(false);
+        }
+    }
+    wake_waiters();
 }
 
 bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration)

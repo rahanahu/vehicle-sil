@@ -180,6 +180,8 @@ struct PeerStatus
 /// The destructor stops the lifecycle and disconnects. Anything that holds a pointer to a
 /// controller of this participant (e.g. vehicle_sil::can::SilKitCanPort, vehicle_sil::lin::LinMaster)
 /// must be closed or destroyed first.
+class SimulationController;
+
 class ParticipantRuntime
 {
 public:
@@ -412,6 +414,14 @@ public:
                        std::chrono::milliseconds timeout);
 
 private:
+    friend class SimulationController;
+    /// Claims the first stop reason under control_mutex_. When `reject_if_failed` is true, also
+    /// returns false if a failure has already been reported.
+    bool claim_stop_reason(std::string_view reason, bool reject_if_failed) noexcept;
+    /// Controller-only (called from the F = T + 1 ns stop-sync callback under step_gate_):
+    /// claims a scheduled stop only if lifecycle is Running and no prior stop or failure occurred,
+    /// invokes `on_claimed` outside control_mutex_ before notifications/delivery, then delivers stop.
+    bool request_scheduled_stop(std::string_view reason, const std::function<void()>& on_claimed) noexcept;
     /// Gives a requested stop to the lifecycle once it can take it (Running, Paused, Error). A
     /// request waits for the first step with virtual time unless `now`. After a failure, `now`
     /// waits for the Error until `deadline`; otherwise it keeps the request.
@@ -420,6 +430,21 @@ private:
     [[nodiscard]] bool has_failed() const;
     /// @param replayed true for statuses re-read by resync_peers(): they never overwrite a newer one.
     void on_status(const SilKit::Services::Orchestration::ParticipantStatus& status, bool replayed);
+    /// Member wrapper for SIL Kit's asynchronous simulation step handler so re-registration inside
+    /// the step handler never dereferences captures of a destroyed lambda on return.
+    void run_async_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration);
+    /// Controller-only (called from step T - d on SIL Kit's I/O thread): re-registers the async
+    /// step handler with 1 ns duration so step T runs with logical step size and F = T + 1 ns
+    /// invokes `on_sync_step` with T's entry steady_clock timestamp without completing F.
+    void arm_stop_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step);
+    /// Handles F = T + 1 ns under step_gate_ without invoking on_step() or completing the step.
+    void on_stop_sync_step(std::int64_t stop_wall_ns,
+                           const std::function<void(std::int64_t)>& callback) noexcept;
+    /// Routes an unexpected timestamp, duration, or callback order in the armed stop-sync handler
+    /// to the existing step-failure path.
+    void fail_unexpected_stop_sync_step(std::chrono::nanoseconds raw_now, std::chrono::nanoseconds raw_duration,
+                                        std::chrono::nanoseconds expected_now,
+                                        std::chrono::nanoseconds expected_duration, bool unexpected_order);
     /// @returns true to complete the step now, false if the StepHold holds it.
     bool on_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration);
     /// Runs the step handler; on an exception records step_error_, reports a SIL Kit error and

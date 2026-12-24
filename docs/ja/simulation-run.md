@@ -46,7 +46,7 @@
 
 手順 4: `--connect` があると、先につなぐネットワークごとのブリッジを起動し、動き出すのを待ちます（[バスを外につなぐ](simulation-connect.md)）。`manual` の participant は起動せず、起動するコマンドを書きます。起動する participant の作業ディレクトリは設定ファイルのあるディレクトリで、標準入力は空です。
 
-手順 5: 始める前に、変数を公開する ECU との接続を待ちます（[ECU の変数との接続](#ecu-の変数との接続control_link)の「始まる前の待ち」。ふつうは待ちません）。`--control` と `--start-paused` を付けたときは、どの participant も時刻 0 のステップを始める前で止まり、`resume`、`step` か `run_until` のコマンドを待ちます（[control-api.md](control-api.md) の「始まる前に書く」）。`stop_at_ms` があれば、仮想時間がそこに達したところで止めます。なければ、participant が止めるか、Ctrl+C まで動きます。
+手順 5: 始める前に、変数を公開する ECU との接続を待ちます（[ECU の変数との接続](#ecu-の変数との接続control_link)の「始まる前の待ち」。ふつうは待ちません）。`--control` と `--start-paused` を付けたときは、どの participant も時刻 0 のステップを始める前で止まり、`resume`、`step` か `run_until` のコマンドを待ちます（[control-api.md](control-api.md) の「始まる前に書く」）。`stop_at_ms` があれば、仮想時間がそこに達したところで止めます（静的シナリオなしの純 SIL 自律一括起動では、`stop_at_ms` に始まるステップまで含めて完了を待ってから止めます）。なければ、participant が止めるか、Ctrl+C まで動きます。
 
 手順 6: participant を終了させる順序は[止め方](#止め方)にあります。
 
@@ -116,7 +116,7 @@
 | 一時停止していないのに、仮想時間が 10 秒進まない | 標準エラーに 1 行書いて、待ち続けます。 | なし |
 | 協調参加の participant が `stop_at_ms` より前にシミュレーションを止めた | そのまま終わります（静的 `--scenario`、外部・ネットワーク Registry、`manual`、ブリッジ / `--connect`、故障注入、実時間または標準外 participant を含む協調経路）。 | `ended-before-stop-at`（注記。`--strict` でも失敗にしません） |
 
-participant がシミュレーションから抜けたかどうかは、controller から見て判断します。静的シナリオがなく有効な participant がすべてランチャー管理下の標準仮想 ECU（`"autonomous-batch-start"` 対応の `ecu_main`）である純 SIL 実行では、`stop_at_ms` の有無にかかわらず自律一括起動方式で起動します。全 ECU の初回ステップを `0 ms` で揃え、controller の通常終了に合わせて自然終了します。一方、必須 ECU が予定外に離脱した場合（外部からの直接 `SIGTERM` や予定外の終了 0 など）は `ended-before-stop-at` ではなく `participant-failed` でシミュレーションを中断します（`stop_at_ms` や `Stop` と競合して回収時に判明した場合は、観測した `end` / `simulation` を保ったまま `result: "failed"` と `participant-failed` または `exit-code` を出します）。失敗抽出は `result` と `findings[]`（対象と `code`）を確認し、`stop_at_ms` 未達の抽出には `ended-before-stop-at` だけに頼らず `stop_at_ms` と到達仮想時刻（`timing.sim_ms`）も確認してください。中断されても、ほかの ECU は自分で終わります（終了コード 0）。`required: false` の participant は、始まるときも待ちません。
+participant がシミュレーションから抜けたかどうかは、controller から見て判断します。静的シナリオがなく有効な participant がすべてランチャー管理下の標準仮想 ECU（`"autonomous-batch-start"` 対応の `ecu_main`）である純 SIL 実行では、`stop_at_ms` の有無にかかわらず自律一括起動方式で起動します。全 ECU の初回ステップを `0 ms` で揃え、controller の通常終了に合わせて自然終了します。一方、必須 ECU が予定外に離脱した場合（外部からの直接 `SIGTERM` や予定外の終了 0 など）は `ended-before-stop-at` ではなく `participant-failed` でシミュレーションを中断します（`stop_at_ms` や `Stop` と競合して回収時に判明した場合は、観測した `end` / `simulation` を保ったまま `result: "failed"` と `participant-failed` または `exit-code` を出します）。この方式で `stop_at_ms`（`T`）を指定した場合は、公開時刻や出力を `T` のまま保ちつつ、`T` に始まる ECU のステップも含めて完了を待ちます（たとえば 10 ms 周期の ECU は `stop_at_ms: 100` で 0〜100 ms の 11 回、`stop_at_ms: 95` で 0〜90 ms の 10 回）。内部では `T + 1 ns` を同期確認に使うため、ちょうど `T + 1 ns` に始まるステップを持つ participant では、その追加処理と副作用が停止前に実行され得ます。仮想時刻が `T` に入った後は、新しい時間操作（`pause`、`resume`、`step`、`run_until`、`speed`）と新規の動的 `run_scenario` は `not-running` で拒否され（`time_epoch` は進みません）、`stop` と割込は引き続き受け付けます。終了時刻付近の予定外離脱は通知順によって `simulation` が `aborted` にも `reached_stop_at` にもなり得るため、終了理由の文字列だけで合否を決めず、`result` と `findings[]`（対象と `code`）を確認し、`stop_at_ms` 未達の抽出には `ended-before-stop-at` だけに頼らず `stop_at_ms` と到達仮想時刻（`timing.sim_ms`）も確認してください。中断されても、ほかの ECU は自分で終わります（終了コード 0）。`required: false` の participant は、始まるときも待ちません。
 
 一時停止している間も、participant の失敗、止める要求、`--timeout-ms` は同じように扱います。
 
@@ -142,7 +142,7 @@ manual は、利用者が自分で起動する participant です（[participant
 
 ### `--timeout-ms` の数え方
 
-`--timeout-ms <ms>` を付けると、シミュレーションが始まってから `<ms>` の実時間で終わらなければ中断し、エラー（`timeout`）にします。既定は上限なしです。ステップの中で止まった ECU がいると仮想時間が進まず、`stop_at_ms` があっても終わらないので、CI などではこの引数を使います。
+`--timeout-ms <ms>` を付けると、シミュレーションが始まってから `<ms>` の実時間で終わらなければ中断し、エラー（`timeout`）にします。既定は上限なしです。仮想時刻の `stop_at_ms` には実時間の上限がないため、ステップ（`stop_at_ms` の最終ステップを含む）の中で固まった ECU がいると仮想時間が進まず終了に届かないので、CI などでは `--timeout-ms` を使います。
 
 | 場合 | 数え方 |
 |---|---|

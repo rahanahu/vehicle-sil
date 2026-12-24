@@ -177,6 +177,40 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
             {
                 wall_start_ns_.store(wall_ns(), std::memory_order_release);
             }
+            if (uses_stop_sync_step())
+            {
+                const SimDuration stop_at = *options_.stop_at;
+                const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
+                if (now.time_since_epoch() == stop_at - step)
+                {
+                    runtime_->arm_stop_sync_step(SimTime{stop_at}, [this](std::int64_t stop_wall_ns) {
+                        if (failed_participant().has_value())
+                        {
+                            return;
+                        }
+                        static_cast<void>(runtime_->request_scheduled_stop(
+                            "SimulationController: stop_at reached", [this, stop_wall_ns] {
+                                wall_stop_ns_.store(stop_wall_ns, std::memory_order_release);
+                            }));
+                    });
+                }
+                else if (now.time_since_epoch() == stop_at)
+                {
+                    if (failed_participant().has_value())
+                    {
+                        return;
+                    }
+                    if (gate_)
+                    {
+                        {
+                            const std::lock_guard lock(gate_->mutex);
+                            gate_->model.begin_last_step(now, Gate::Wall::now());
+                        }
+                        gate_->wake();
+                    }
+                }
+                return;
+            }
             if (options_.stop_at && now.time_since_epoch() >= *options_.stop_at
                 && wall_stop_ns_.load(std::memory_order_acquire) < 0)
             {
@@ -225,6 +259,22 @@ SimulationController::~SimulationController()
         gate_->wake();
         gate_->thread.join();
     }
+}
+
+bool SimulationController::uses_stop_sync_step() const noexcept
+{
+    if (!options_.autonomous_participants || !options_.stop_at)
+    {
+        return false;
+    }
+    const SimDuration stop_at = *options_.stop_at;
+    const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
+    return on_step_grid(stop_at, step) && stop_at <= SimDuration::max() - std::chrono::nanoseconds(2);
+}
+
+bool SimulationController::stop_sync_cutoff_reached() const noexcept
+{
+    return uses_stop_sync_step() && runtime_->now().time_since_epoch() >= *options_.stop_at;
 }
 
 SimulationController::Gate& SimulationController::gate() const

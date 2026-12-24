@@ -992,3 +992,206 @@ TEST_CASE(autonomous_batch_start_failed_participant_detects_running_and_paused_d
         CHECK(!controller.failed_participant().has_value());
     }
 }
+
+TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid_and_manual_stop)
+{
+    // 1. T == d (stop_at = 1 ms, time_control.step = 1 ms): Controller arms 1 ns stop-sync at step 0,
+    //    defers scheduled stop until B finishes step 1 ms, keeps published time at 1 ms and
+    //    steps_completed() == 2 (0 ms and 1 ms only, never counting F = 1 ms + 1 ns).
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.stop_at = 1ms;
+        c.time_control = TimeControlOptions{.step = 1ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 1ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 1ms));
+        std::mutex steps_mutex;
+        std::vector<std::int64_t> times_a;
+        std::vector<std::int64_t> times_b;
+        std::mutex gate_mutex;
+        std::condition_variable gate_cv;
+        bool b_in_final = false;
+        bool release_b = false;
+
+        a.set_step_handler([&](SimTime now, SimDuration) {
+            const std::lock_guard lock(steps_mutex);
+            times_a.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+        });
+        b.set_step_handler([&](SimTime now, SimDuration) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            {
+                const std::lock_guard lock(steps_mutex);
+                times_b.push_back(ms);
+            }
+            if (ms == 1)
+            {
+                std::unique_lock lock(gate_mutex);
+                b_in_final = true;
+                gate_cv.notify_all();
+                gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return release_b; });
+            }
+        });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        {
+            std::unique_lock lock(gate_mutex);
+            CHECK(gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_in_final; }));
+        }
+        CHECK(eventually([&] { return controller.runtime().now() == SimTime{} + 1ms; }, 30s));
+        CHECK(!controller.wall_time_to_stop_at().has_value());
+        CHECK(controller.runtime().state() == orch::ParticipantState::Running);
+        CHECK(!controller.runtime().stop_requested());
+        {
+            const std::lock_guard lock(gate_mutex);
+            release_b = true;
+        }
+        gate_cv.notify_all();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("done");
+        b.stop("done");
+        CHECK(controller.wall_time_to_stop_at().has_value());
+        CHECK(controller.runtime().now() == SimTime{} + 1ms);
+        CHECK_EQ(controller.runtime().steps_completed(), 2u);
+        {
+            const std::lock_guard lock(steps_mutex);
+            CHECK(times_a == std::vector<std::int64_t>({0, 1}));
+            CHECK(times_b == std::vector<std::int64_t>({0, 1}));
+        }
+    }
+
+    // 2. Without time_control (d = stop_at = 50 ms): still runs T + 1 ns stop-sync so A (10 ms)
+    //    runs 0..50 (6 steps) and B (25 ms) runs 0..50 (3 steps), with controller steps_completed() == 2.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.stop_at = 50ms;
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 25ms));
+        std::mutex steps_mutex;
+        std::vector<std::int64_t> times_a;
+        std::vector<std::int64_t> times_b;
+        a.set_step_handler([&](SimTime now, SimDuration) {
+            const std::lock_guard lock(steps_mutex);
+            times_a.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+        });
+        b.set_step_handler([&](SimTime now, SimDuration) {
+            const std::lock_guard lock(steps_mutex);
+            times_b.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+        });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("done");
+        b.stop("done");
+        CHECK(controller.wall_time_to_stop_at().has_value());
+        CHECK(controller.runtime().now() == SimTime{} + 50ms);
+        CHECK_EQ(controller.runtime().steps_completed(), 2u);
+        {
+            const std::lock_guard lock(steps_mutex);
+            CHECK(times_a == std::vector<std::int64_t>({0, 10, 20, 30, 40, 50}));
+            CHECK(times_b == std::vector<std::int64_t>({0, 25, 50}));
+        }
+    }
+
+    // 3. Manual stop winning while B is inside final step T = 50 ms: wall_time_to_stop_at() stays
+    //    empty even after B finishes step T and SIL Kit shuts down cleanly.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.stop_at = 50ms;
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        std::mutex gate_mutex;
+        std::condition_variable gate_cv;
+        bool b_in_final = false;
+        bool release_b = false;
+
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([&](SimTime now, SimDuration) {
+            if (now == SimTime{} + 50ms)
+            {
+                std::unique_lock lock(gate_mutex);
+                b_in_final = true;
+                gate_cv.notify_all();
+                gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return release_b; });
+            }
+        });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        {
+            std::unique_lock lock(gate_mutex);
+            CHECK(gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_in_final; }));
+        }
+        CHECK(eventually([&] { return controller.runtime().now() == SimTime{} + 50ms; }, 30s));
+        controller.runtime().request_stop("manual stop during final step");
+        {
+            const std::lock_guard lock(gate_mutex);
+            release_b = true;
+        }
+        gate_cv.notify_all();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("done");
+        b.stop("done");
+        CHECK(!controller.wall_time_to_stop_at().has_value());
+        CHECK(controller.runtime().now() == SimTime{} + 50ms);
+    }
+
+    // 4. Off-grid stop_at (25 ms with 10 ms time_control step): falls back to stopping at first
+    //    controller step >= 25 ms (30 ms) without engaging T + 1 ns stop-sync.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.stop_at = 25ms;
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        a.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("done");
+        CHECK(controller.wall_time_to_stop_at().has_value());
+        CHECK(controller.runtime().now() == SimTime{} + 30ms);
+        CHECK_EQ(controller.runtime().steps_completed(), 4u);
+    }
+}

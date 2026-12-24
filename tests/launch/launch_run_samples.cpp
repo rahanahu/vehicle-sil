@@ -210,17 +210,27 @@ void free_run_samples(const Options& o)
                 contains(allOut, "\"time_step_ms\": 1,") && !contains(allOut, "sample-every-step-mismatch"),
             "Raw stays required: false and time_step_ms unchanged:\n" + allOut);
 
-    // 3. Union with --record + --timeline: samples=["Fast"] + --record Other.level --timeline tl.json -> BOTH get it!
+    // 3. Union with --record + --timeline: samples=["Fast"] + --record Other.level --timeline tl.json -> BOTH get it,
+    //    and pure-SIL autonomous stop_at_ms=50 includes the final 50 ms sample (51 points: 0..50 ms).
     const Captured unionRun = launch(
         o,
-        {"run", "--request", "req_fast.json", "sim.yaml", "--disable", "Legacy", "--record", "Other.level",
-         "--timeline", "tl.json", "--json"},
+        {"run", "--request", "req_fast.json", "sim.yaml", "--disable", "Legacy", "--disable", "Raw", "--record",
+         "Fast.ticks", "--record", "Other.level", "--timeline", "tl.json", "--json"},
         dir);
     expect_code(unionRun, 0, "union of samples: [Fast] and --record Other.level --timeline");
     const std::string unionErr = lf(unionRun.standard_error);
     require(contains(starting_line(unionErr, "Fast"), "--sample-every-step") &&
                 contains(starting_line(unionErr, "Other"), "--sample-every-step"),
             "union of samples and --record + --timeline:\n" + unionErr);
+    const std::string unionTl = read_text(dir / "tl.json");
+    const std::string fastKey = "\"variable\": \"Fast.ticks\"";
+    const std::size_t fastPos = unionTl.find(fastKey);
+    require(fastPos != std::string::npos, "Fast.ticks series present in timeline:\n" + unionTl);
+    const std::size_t nextSeries = unionTl.find("\"variable\": \"", fastPos + fastKey.size());
+    const std::string fastTicks =
+        nextSeries == std::string::npos ? unionTl.substr(fastPos) : unionTl.substr(fastPos, nextSeries - fastPos);
+    require(contains(fastTicks, "\"samples\": 51,\n      \"first_ms\": 0,\n      \"last_ms\": 50,"),
+            "autonomous stop_at_ms=50 records final 50 ms sample (51 samples 0..50 ms):\n" + fastTicks);
 
     // 4. Pre-run rejections: empty list, static scenario + samples, unknown, disabled, describe: false, unsupported.
     write_file(dir / "req_empty.json", R"({"vehicle_sil_run_request": 1, "samples": []})");

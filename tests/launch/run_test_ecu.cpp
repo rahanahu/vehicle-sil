@@ -71,6 +71,8 @@
 //   exit-on-file <file> <code>       after step 0, watches for <file> and calls std::_Exit(<code>) once it exists
 //   clean-stop-on-file <file>        after step 0, watches for <file> and calls Peer::request_stop() once it exists
 //   clean-stop-at-ms <t>             in its step at <t> ms, calls Peer::request_stop() (voluntary clean Shutdown)
+//   mark-at-ms <t> <file>            in its step at <t> ms (before faults), writes "<t>\n" atomically to <file>
+//   gate-at-ms <t> <in> <go>         in its step at <t> ms, writes "<t>\n" atomically to <in> and waits until <go> exists
 //   glitch <t>              declares the output "healthy": true, but false in the one step of the ECU
 //                           that begins at <t> ms (with a step of 1 ms, shorter than the 10 ms between
 //                           two samples of an ECU that sends them as its code says)
@@ -478,6 +480,37 @@ public:
             {
                 in >> clean_stop_at_;
             }
+            else if (word == "mark-at-ms")
+            {
+                in >> mark_at_ >> mark_file_;
+            }
+            else if (word == "gate-at-ms")
+            {
+                in >> gate_at_ >> gate_entered_file_ >> gate_release_file_;
+            }
+        }
+        if (mark_at_ >= 0 && !mark_file_.empty())
+        {
+            ecu.on_step([this](vehicle_sil::SimTime now) {
+                const long long ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                if (ms == mark_at_)
+                {
+                    vehicle_sil::test::write_text_atomic(mark_file_, std::to_string(ms) + "\n");
+                }
+            });
+        }
+        if (gate_at_ >= 0 && !gate_entered_file_.empty() && !gate_release_file_.empty())
+        {
+            ecu.on_step([this](vehicle_sil::SimTime now) {
+                const long long ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                if (ms == gate_at_)
+                {
+                    vehicle_sil::test::write_text_atomic(gate_entered_file_, std::to_string(ms) + "\n");
+                    static_cast<void>(wait_for_file(gate_release_file_));
+                }
+            });
         }
         if (step_variables_)
         {
@@ -744,6 +777,11 @@ private:
     long long exit_at_ = -1;
     int exit_code_ = 0;
     long long clean_stop_at_ = -1;
+    long long mark_at_ = -1;
+    std::string mark_file_;
+    long long gate_at_ = -1;
+    std::string gate_entered_file_;
+    std::string gate_release_file_;
     long long throw_at_ = -1;
     long long hang_at_ = -1;
     long long slow_ = 0;
