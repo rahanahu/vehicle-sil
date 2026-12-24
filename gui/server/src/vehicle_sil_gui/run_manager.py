@@ -1083,10 +1083,12 @@ class RunManager:
                 "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
-        await self._configs.ensure_peer_boundary(config.relative)
         disable = tuple(req.disable or ())
         enable = tuple(req.enable or ())
         manual = tuple(req.manual or ())
+        await self._configs.ensure_peer_boundary(
+            config.relative, variant=req.variant, disable=disable, enable=enable, manual=manual,
+        )
 
         async def cached_hot_decision() -> HotDecision | None:
             return await self._configs.cached_hot_decision(
@@ -1241,7 +1243,8 @@ class RunManager:
             self.not_closing()
             # Last await is above: from here to launcher start no other request runs (TOCTOU guard).
             self._configs.validate_connect_targets(
-                r.config.relative, r.intent.get("connect", {}), r.known_networks, r.checked_stamp, r.checked_sha256,
+                r.config.relative, r.intent.get("connect", {}), r.known_networks,
+                r.checked_stamp, r.checked_sha256, checked_version=r.checked_version,
             )
             request = make_request_file(r.intent)
             stack.callback(control.remove, request)

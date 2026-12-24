@@ -361,3 +361,103 @@ TEST_CASE(peer_reference_saved_descriptions_and_compare_commands_distinguish_bas
     CHECK(missJson.find("\"compared_inputs_sha256\": \"" + savedA.inputs_sha256 + "\"") != std::string::npos);
     CHECK(missJson.find("\"compared_peer_files\": [") != std::string::npos);
 }
+
+TEST_CASE(peer_reference_same_target_set_symlink_retarget_changes_inputs_sha256)
+{
+    const fs::path root = scratch("peer_ref_retarget_set");
+    const fs::path dirA = root / "A";
+    const fs::path dirB = root / "B";
+    fs::create_directories(dirA);
+    fs::create_directories(dirB);
+
+    const fs::path helperSrc(VEHICLE_SIL_PROCESS_HELPER);
+    const std::string exeName = std::string("ecu") + helperSrc.extension().string();
+    fs::copy_file(helperSrc, dirA / exeName, fs::copy_options::overwrite_existing);
+    fs::copy_file(helperSrc, dirB / exeName, fs::copy_options::overwrite_existing);
+#ifndef _WIN32
+    fs::permissions(dirA / exeName, fs::perms::owner_all);
+    fs::permissions(dirB / exeName, fs::perms::owner_all);
+#endif
+
+    // Byte-for-byte identical peer.yaml in A and B, resolving to different executables/cwds.
+    const std::string identicalPeer =
+        "vehicle_sil_peer: 1\nname: Engine\ncommand: [./" + exeName + ", --out-file, desc.json]\n";
+    {
+        std::ofstream(dirA / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":5000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(dirB / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":20000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(dirA / "peer.yaml") << identicalPeer;
+        std::ofstream(dirB / "peer.yaml") << identicalPeer;
+    }
+
+    // Shared reference (Left + Left2 both writing A/peer.yaml) stays deduplicated to 1 entry.
+    {
+        std::ofstream(root / "shared.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - name: Left\n    peer: A/peer.yaml\n"
+               "  - name: Left2\n    peer: A/peer.yaml\n"
+               "  - name: Right\n    peer: B/peer.yaml\n";
+    }
+    RunRequest sharedReq;
+    sharedReq.host.config = process::utf8_from_path(root / "shared.yaml");
+    CheckOptions fileOnly;
+    fileOnly.file_only = true;
+    const Checked sharedChecked = check_file(sharedReq, fileOnly);
+    CHECK(sharedChecked.passed());
+    CHECK(sharedChecked.peer_files.size() == 2);
+    CHECK(sharedChecked.peer_files[0].peer == "A/peer.yaml");
+    CHECK(sharedChecked.peer_files[1].peer == "B/peer.yaml");
+
+#ifndef _WIN32
+    // Left -> A/peer.yaml, Left2 -> A/peer.yaml, Right -> B/peer.yaml, Rear -> rear.yaml (symlink -> A/peer.yaml).
+    const fs::path rearLink = root / "rear.yaml";
+    fs::create_symlink(dirA / "peer.yaml", rearLink);
+    {
+        std::ofstream(root / "sim.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - name: Left\n    peer: A/peer.yaml\n"
+               "  - name: Left2\n    peer: A/peer.yaml\n"
+               "  - name: Right\n    peer: B/peer.yaml\n"
+               "  - name: Rear\n    peer: rear.yaml\n";
+    }
+
+    const fs::path descFile = root / "descriptions.json";
+    RunRequest beforeReq;
+    beforeReq.host.config = process::utf8_from_path(root / "sim.yaml");
+    beforeReq.host.write_descriptions = process::utf8_from_path(descFile);
+    const Checked before = check_file(beforeReq);
+    CHECK(before.peer_files.size() == 3);
+    CHECK(before.peer_files[0].peer == "A/peer.yaml");
+    CHECK(before.peer_files[1].peer == "B/peer.yaml");
+    CHECK(before.peer_files[2].peer == "rear.yaml");
+    CHECK(before.peer_files[2].resolved_path == before.peer_files[0].resolved_path);
+    CHECK(before.peer_files[0].sha256 == before.peer_files[1].sha256);
+    CHECK(before.inputs_sha256.size() == 64);
+    CHECK(fs::equivalent(before.participants[3].executable, dirA / exeName));
+
+    // Retarget ONLY rear.yaml from A/peer.yaml to B/peer.yaml (sim.yaml untouched, identical peer bytes!).
+    fs::remove(rearLink);
+    fs::create_symlink(dirB / "peer.yaml", rearLink);
+
+    RunRequest afterReq;
+    afterReq.host.config = process::utf8_from_path(root / "sim.yaml");
+    const Checked after = check_file(afterReq);
+    CHECK(after.peer_files.size() == 3);
+    CHECK(after.peer_files[2].peer == "rear.yaml");
+    CHECK(after.peer_files[2].resolved_path == after.peer_files[1].resolved_path);
+    CHECK(after.inputs_sha256 != before.inputs_sha256);
+    CHECK(fs::equivalent(after.participants[3].executable, dirB / exeName));
+
+    // Saved descriptions from before must NOT reuse A's description for Rear after retargeting to B.
+    RunRequest cachedReq;
+    cachedReq.host.config = process::utf8_from_path(root / "sim.yaml");
+    cachedReq.host.descriptions = process::utf8_from_path(descFile);
+    const Checked cached = check_file(cachedReq);
+    CHECK(cached.participants[3].status == ParticipantStatus::NotDescribed);
+#endif
+}

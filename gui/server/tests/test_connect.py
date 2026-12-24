@@ -484,3 +484,182 @@ def test_a_list_that_is_not_one_is_said_so_and_names_no_target(tmp_path: Path) -
         assert (status, reply["error"]["code"]) == (502, "launcher-output"), reply
         refused(*await c.post("api/check", {"file": FILE, "connect": {"ETH_EXT": "fake0"}}), "target-not-listed")
     run_stub_gui(main, tmp_path, launcher=stand_in(tmp_path, broken))
+
+
+def test_peer_only_edit_same_stamp_and_symlink_retarget_invalidate_connect_targets(tmp_path: Path) -> None:
+    """After POST api/connections on a peer-referencing config, editing ONLY a peer YAML (normal edit,
+    same-size + restored mtime_ns, or symlink retarget to identical bytes) refuses connect selection on
+    api/check and api/run (400 target-not-listed) until api/connections is re-fetched; mid-run peer
+    TOCTOU between resolve_run and _launch_run is also refused."""
+    from aiohttp.test_utils import TestServer
+    import aiohttp
+    import hashlib
+    from conftest import Gui
+    from vehicle_sil_gui import __version__
+    from vehicle_sil_gui.launcher import Launcher, REQUIRED_FEATURES
+    from vehicle_sil_gui.server import GuiServer, Options
+
+    root = tmp_path / "root"
+    (root / "A").mkdir(parents=True)
+    (root / "B").mkdir(parents=True)
+
+    peer_v1 = "vehicle_sil_peer: 1\nname: EngineA\ncommand: [./ecu_v1]\n"
+    peer_v2 = "vehicle_sil_peer: 1\nname: EngineB\ncommand: [./ecu_v2]\n"
+    assert len(peer_v1.encode("utf-8")) == len(peer_v2.encode("utf-8"))
+
+    peer_a = root / "A" / "peer.yaml"
+    peer_b = root / "B" / "peer.yaml"
+    peer_a.write_text(peer_v1, encoding="utf-8")
+    peer_b.write_text(peer_v1, encoding="utf-8")
+    if POSIX:
+        rear_link = root / "rear.yaml"
+        rear_link.symlink_to(peer_a)
+        sim_text = (
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - name: ETH_EXT\n    kind: ethernet\n"
+            "participants:\n"
+            "  - name: Left\n    peer: A/peer.yaml\n"
+            "  - name: Right\n    peer: B/peer.yaml\n"
+            "  - name: Rear\n    peer: rear.yaml\n"
+        )
+        peer_list = ["A/peer.yaml", "B/peer.yaml", "rear.yaml"]
+    else:
+        sim_text = (
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - name: ETH_EXT\n    kind: ethernet\n"
+            "participants:\n"
+            "  - name: Left\n    peer: A/peer.yaml\n"
+            "  - name: Right\n    peer: B/peer.yaml\n"
+        )
+        peer_list = ["A/peer.yaml", "B/peer.yaml"]
+    (root / "sim.yaml").write_text(sim_text, encoding="utf-8")
+
+    launcher_script = tmp_path / "peer_connect_launcher.py"
+    launcher_script.write_text(
+        "import hashlib, json, pathlib, sys\n"
+        "a = sys.argv[1:]\n"
+        "if a == ['version', '--json']:\n"
+        "    print(json.dumps({'vehicle_sil_launch': 1, 'vehicle_sil': " + json.dumps(__version__) + ", "
+        "'events': 4, 'features': " + json.dumps([*REQUIRED_FEATURES, 'timeline', 'run-stop-at', 'check-file-only']) + "}))\n"
+        "    sys.exit(0)\n"
+        "if a[:1] == ['connections']:\n"
+        "    print(json.dumps({'vehicle_sil_connections': 1, 'result': 'listed', 'networks': [{'name': 'ETH_EXT', "
+        "'list': {'targets': [{'value': 'fake0', 'usable': True}]}}]}))\n"
+        "    sys.exit(0)\n"
+        "if a[:1] == ['check']:\n"
+        "    path = pathlib.Path(a[-1])\n"
+        "    raw = path.read_bytes()\n"
+        "    sha = hashlib.sha256(raw).hexdigest()\n"
+        f"    peer_names = {peer_list!r}\n"
+        "    peers = []\n"
+        "    for p in peer_names:\n"
+        "        pb = (path.parent / p).read_bytes()\n"
+        "        peers.append({'peer': p, 'file': p, 'sha256': hashlib.sha256(pb).hexdigest()})\n"
+        "    print(json.dumps({'vehicle_sil_check': 2, 'result': 'passed', "
+        "'participants': [{'name': 'Left', 'status': 'described'}], "
+        "'networks': [{'name': 'ETH_EXT'}], 'findings': [], 'file_sha256': sha, 'peer_files': peers, "
+        "'hot_eligibility': {'eligible': False, 'reason': 'fixed-registry', 'message': 'fixed'}}))\n"
+        "    sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    async def main() -> None:
+        launcher = Launcher(launcher_script)
+        await launcher.probe()
+        assert launcher.usable, launcher.problems
+        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token"))
+        test_server = TestServer(server.app(), host="127.0.0.1")
+        await test_server.start_server()
+        assert test_server.port is not None
+        server.hosts = {f"127.0.0.1:{test_server.port}"}
+        server.origins = {f"http://127.0.0.1:{test_server.port}"}
+        gui = Gui(proc=None, port=test_server.port, token="test-token",
+                  url=f"http://127.0.0.1:{test_server.port}/#token=test-token", stderr=tmp_path / ".err")
+        orig_launch = server.runs._launch_run
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_launch(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await orig_launch(*args, **kwargs)
+
+        try:
+            async with aiohttp.ClientSession() as http:
+                c = Client(gui, http)
+                list_req = {"file": "sim.yaml", "network": "ETH_EXT"}
+                check_req = {"file": "sim.yaml", "connect": {"ETH_EXT": "fake0"}}
+
+                # Initial list -> check accepts fake0.
+                await listed(c, list_req)
+                st, rep = await c.post("api/check", check_req)
+                assert st == 200, rep
+
+                # 1. Normal edit of ONLY peer_a (sim.yaml untouched) -> refused on check & run.
+                peer_a.write_text(peer_v1 + "# edited\n", encoding="utf-8")
+                for ep in ("api/check", "api/run"):
+                    err = refused(*await c.post(ep, check_req), "target-not-listed")
+                    assert "sim.yaml has changed since 'ETH_EXT' was listed" in err["message"]
+
+                # Re-list -> accepted again.
+                await listed(c, list_req)
+                st, rep = await c.post("api/check", check_req)
+                assert st == 200, rep
+
+                # 2. Same-size + restored mtime_ns edit of ONLY peer_a -> refused on check & run.
+                peer_a.write_text(peer_v1, encoding="utf-8")
+                await listed(c, list_req)
+                st_before = peer_a.stat()
+                peer_a.write_text(peer_v2, encoding="utf-8")
+                os.utime(peer_a, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                assert (peer_a.stat().st_mtime_ns, peer_a.stat().st_size) == (st_before.st_mtime_ns, st_before.st_size)
+                assert hashlib.sha256(peer_a.read_bytes()).hexdigest() != hashlib.sha256(peer_v1.encode()).hexdigest()
+                for ep in ("api/check", "api/run"):
+                    err = refused(*await c.post(ep, check_req), "target-not-listed")
+                    assert "sim.yaml has changed since 'ETH_EXT' was listed" in err["message"]
+
+                # Re-list -> accepted again.
+                await listed(c, list_req)
+                st, rep = await c.post("api/check", check_req)
+                assert st == 200, rep
+
+                # 3. POSIX symlink retarget of rear.yaml from A/peer.yaml to B/peer.yaml (identical bytes!) -> refused.
+                if POSIX:
+                    peer_a.write_text(peer_v1, encoding="utf-8")
+                    peer_b.write_text(peer_v1, encoding="utf-8")
+                    await listed(c, list_req)
+                    st, rep = await c.post("api/check", check_req)
+                    assert st == 200, rep
+
+                    rear_link.unlink()
+                    rear_link.symlink_to(peer_b)
+                    for ep in ("api/check", "api/run"):
+                        err = refused(*await c.post(ep, check_req), "target-not-listed")
+                        assert "sim.yaml has changed since 'ETH_EXT' was listed" in err["message"]
+
+                    await listed(c, list_req)
+                    st, rep = await c.post("api/check", check_req)
+                    assert st == 200, rep
+
+                # 4. TOCTOU: peer_a edited (same-size + restored mtime_ns) during api/run before _launch_run -> refused.
+                peer_a.write_text(peer_v1, encoding="utf-8")
+                await listed(c, list_req)
+                st_before = peer_a.stat()
+                server.runs._launch_run = slow_launch  # type: ignore[method-assign]
+                starting = asyncio.ensure_future(c.post("api/run", check_req))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5.0)
+                    peer_a.write_text(peer_v2, encoding="utf-8")
+                    os.utime(peer_a, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                finally:
+                    release.set()
+                err_toctou = refused(*await asyncio.wait_for(starting, timeout=5.0), "target-not-listed")
+                assert "sim.yaml has changed since this run was checked" in err_toctou["message"]
+                st, body = await c.get("api/session")
+                assert body["session"] is None
+        finally:
+            release.set()
+            await server.shutdown()
+            await test_server.close()
+
+    asyncio.run(main())

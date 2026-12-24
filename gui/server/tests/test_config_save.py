@@ -1035,3 +1035,131 @@ def test_peer_reference_cache_propagation_describe_recovery_toctou_and_symlink_u
             await svc.cleanup()
 
     asyncio.run(scenario())
+
+
+def test_peer_byte_hint_skips_windows_paths_and_catches_yaml_escapes() -> None:
+    """Direct-only configs with Windows backslashes skip file-only preflight; YAML escapes of `peer` still trigger it."""
+    from vehicle_sil_gui.config_service import _may_reference_peers
+
+    for direct in (
+        b"vehicle_sil_simulation: 3\nparticipants:\n  - name: E\n    command: ['C:\\Users\\dev\\ecu.exe']\n",
+        b'vehicle_sil_simulation: 3\nparticipants:\n  - name: E\n    command: ["C:\\\\tools\\\\bin\\\\ecu.exe"]\n',
+        b"vehicle_sil_simulation: 3\n# \\\\server\\share\\x64\\ecu.exe\n",
+    ):
+        assert not _may_reference_peers(direct), direct
+
+    for escaped in (
+        b'participants:\n  - peer: a/peer.yaml\n',
+        b'participants:\n  - "\\x70eer": a/peer.yaml\n',
+        b'participants:\n  - "pe\\x65r": a/peer.yaml\n',
+        b'participants:\n  - "\\u0070eer": a/peer.yaml\n',
+        b'participants:\n  - "\\U00000070eer": a/peer.yaml\n',
+        b'participants:\n  - "pe\\\ner": a/peer.yaml\n',
+    ):
+        assert _may_reference_peers(escaped), escaped
+
+
+@pytest.mark.skipif(not POSIX, reason="requires POSIX symlinks")
+def test_save_and_cache_detect_symlink_retarget_within_identical_peer_set(tmp_path: Path) -> None:
+    """When Left->A/peer.yaml, Right->B/peer.yaml, Rear->rear.yaml (symlink->A/peer.yaml) all have identical bytes,
+    retargeting rear.yaml to B/peer.yaml invalidates caches and refuses stale-stamp saves with 409 config-changed."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.launcher import Launcher
+
+    root = tmp_path / "root"
+    (root / "A").mkdir(parents=True)
+    (root / "B").mkdir(parents=True)
+    peer_body = "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu]\n"
+    peer_a = root / "A" / "peer.yaml"
+    peer_b = root / "B" / "peer.yaml"
+    peer_a.write_text(peer_body, encoding="utf-8")
+    peer_b.write_text(peer_body, encoding="utf-8")
+    rear_link = root / "rear.yaml"
+    rear_link.symlink_to(peer_a)
+
+    sim_text = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n"
+        "  - name: Left\n    peer: A/peer.yaml\n"
+        "  - name: Left2\n    peer: A/peer.yaml\n"
+        "  - name: Right\n    peer: B/peer.yaml\n"
+        "  - name: Rear\n    peer: rear.yaml\n"
+    )
+    sim_file = root / "sim.yaml"
+    sim_file.write_text(sim_text, encoding="utf-8")
+
+    launcher = Launcher(TEXT_LAUNCHER)
+    launcher.usable = True
+    launcher._stamp = ("fake", 1)
+
+    def build_peer_records() -> tuple[list[dict], str]:
+        recs = []
+        payload = bytearray(b"vehicle_sil_inputs_v1\0" + sha(sim_file.read_bytes()).encode() + b"\0")
+        for p in ("A/peer.yaml", "B/peer.yaml", "rear.yaml"):
+            resolved = (root / p).resolve()
+            digest = sha(resolved.read_bytes())
+            recs.append({"peer": p, "file": p, "sha256": digest})
+            payload += p.encode() + b"\0" + str(resolved).encode() + b"\0" + digest.encode() + b"\0"
+        return recs, sha(bytes(payload))
+
+    async def runner(argv: list[str], request: Path, descriptions: Path | None, text: bytes | None):
+        recs, compared_sha = build_peer_records()
+        checked_bytes = text if text is not None else sim_file.read_bytes()
+        payload = bytearray(b"vehicle_sil_inputs_v1\0" + sha(checked_bytes).encode() + b"\0")
+        for r in recs:
+            resolved = (root / r["file"]).resolve()
+            payload += r["peer"].encode() + b"\0" + str(resolved).encode() + b"\0" + r["sha256"].encode() + b"\0"
+        res: dict = {
+            "result": "passed",
+            "commands": "same" if "--compare-commands" in argv else None,
+            "participants": [{"name": n, "status": "described"} for n in ("Left", "Left2", "Right", "Rear")],
+            "networks": [{"name": "CAN1"}],
+            "findings": [],
+            "file_sha256": sha(checked_bytes),
+            "inputs_sha256": sha(bytes(payload)),
+            "peer_files": recs,
+            "hot_eligibility": {"eligible": True, "reason": None, "message": None},
+        }
+        if "--compare-commands" in argv:
+            res["compared_peer_files"] = recs
+            res["compared_inputs_sha256"] = compared_sha
+        return 0, res
+
+    async def scenario() -> None:
+        svc = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=False)
+        try:
+            got_a = await svc.get_config("sim.yaml")
+            await svc.check({"file": "sim.yaml"})
+            assert await svc.cached_names("sim.yaml", None) == ["Left", "Left2", "Right", "Rear"]
+            assert await svc.cached_inspection("sim.yaml") is not None
+
+            # Retarget ONLY rear.yaml from A/peer.yaml to B/peer.yaml (identical bytes, sim.yaml untouched).
+            rear_link.unlink()
+            rear_link.symlink_to(peer_b)
+
+            # Caches and descriptions immediately miss.
+            cur_ver = await svc.read_version("sim.yaml")
+            assert await svc.cached_names("sim.yaml", None, current_version=cur_ver) is None
+            assert await svc.cached_networks("sim.yaml", None, current_version=cur_ver) is None
+            assert await svc.cached_inspection("sim.yaml", current_version=cur_ver) is None
+            assert not await svc._version_matches_current(svc.descriptions.made_from(("sim.yaml", None)), cur_ver)
+
+            # Stale stamp save MUST be refused 409 config-changed.
+            edited = sim_text + "# edit\n"
+            with pytest.raises(Refused) as exc:
+                await svc.save_config({"file": "sim.yaml", "text": edited, "stamp": got_a["stamp"]})
+            assert (exc.value.status, exc.value.code) == (409, "config-changed")
+            assert sim_file.read_text(encoding="utf-8") == sim_text
+
+            # Reload -> legitimate save succeeds.
+            got_b = await svc.get_config("sim.yaml")
+            assert got_b["stamp"] != got_a["stamp"]
+            saved = await svc.save_config({"file": "sim.yaml", "text": edited, "stamp": got_b["stamp"]})
+            assert saved["file"] == "sim.yaml"
+            assert sim_file.read_text(encoding="utf-8") == edited
+        finally:
+            await svc.cleanup()
+
+    asyncio.run(scenario())

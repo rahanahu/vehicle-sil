@@ -522,7 +522,9 @@ std::string compute_inputs_sha256(std::string_view file_sha256, const std::vecto
     payload.push_back('\0');
     for (const PeerFileRecord& pf : peers)
     {
-        payload.append(!pf.resolved_path.empty() ? pf.resolved_path : pf.peer);
+        payload.append(pf.peer);
+        payload.push_back('\0');
+        payload.append(pf.resolved_path);
         payload.push_back('\0');
         payload.append(!pf.sha256.empty() ? pf.sha256 : "unreadable");
         payload.push_back('\0');
@@ -567,8 +569,7 @@ config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, s
             rec.sha256 = detail::sha256_hex(doc->text);
         }
         const auto exists = std::find_if(out.begin(), out.end(), [&](const PeerFileRecord& r) {
-            return (!rec.resolved_path.empty() && r.resolved_path == rec.resolved_path) ||
-                   (rec.resolved_path.empty() && r.resolved_path.empty() && r.peer == rec.peer);
+            return r.peer == rec.peer && r.file == rec.file && r.resolved_path == rec.resolved_path;
         });
         if (exists == out.end())
         {
@@ -581,11 +582,15 @@ config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, s
 void sort_peer_records(std::vector<PeerFileRecord>& records)
 {
     std::sort(records.begin(), records.end(), [](const PeerFileRecord& a, const PeerFileRecord& b) {
+        if (a.peer != b.peer)
+        {
+            return a.peer < b.peer;
+        }
         if (a.resolved_path != b.resolved_path)
         {
             return a.resolved_path < b.resolved_path;
         }
-        return a.peer < b.peer;
+        return a.file < b.file;
     });
 }
 

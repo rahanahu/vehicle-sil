@@ -711,3 +711,176 @@ def test_peer_reference_pre_describe_root_boundary_recovery_and_symlink_against_
             assert st == 200 and saved_link["file"] == "link.yaml", saved_link
 
     run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlinks and executable shell wrappers")
+def test_peer_reference_same_target_set_symlink_retarget_and_connect_guard_against_real_launcher(
+    tmp_path: Path,
+) -> None:
+    """Real-launcher E2E verification for:
+    1) Left->A/peer.yaml, Left2->A/peer.yaml, Right->B/peer.yaml, Rear->rear.yaml (symlink->A/peer.yaml)
+       with identical bytes in A/peer.yaml and B/peer.yaml: retargeting rear.yaml to B/peer.yaml invalidates
+       caches/descriptions, refuses stale-stamp saves with 409 config-changed, reloads cleanly, and keeps
+       shared unchanged references (Left/Left2) working.
+    2) Connect-target validation against real launcher file-only/check metadata rejects peer-only edits
+       (normal, same-size + restored mtime_ns, and rear.yaml symlink retarget) and accepts after re-listing."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.refusal import Refused
+
+    root = tmp_path / "root"
+    dir_a = root / "A"
+    dir_b = root / "B"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+
+    mark = tmp_path / "started.txt"
+    ecu_script = tmp_path / "ecu_step.py"
+    ecu_script.write_text(
+        'import json, sys\n'
+        'step_ns = int(sys.argv[1])\n'
+        'mark_path = sys.argv[2]\n'
+        'with open(mark_path, "a", encoding="utf-8") as f:\n'
+        '    f.write("started\\n")\n'
+        'if "--describe" in sys.argv:\n'
+        '    name = sys.argv[sys.argv.index("--name") + 1]\n'
+        '    print(json.dumps({"vehicle_sil_ecu": 1, "name": name, "step_ns": step_ns, "features": ["map-network"],\n'
+        '                      "networks": [{"name": "CAN1", "kind": "can", "use": "raw", "nodes": []}]}))\n',
+        encoding="utf-8",
+    )
+    py_exe = sys.executable
+    for d, step_ns in ((dir_a, 5_000_000), (dir_b, 20_000_000)):
+        wrapper = d / "ecu"
+        wrapper.write_text(
+            f"#!/bin/sh\nexec {py_exe!r} {ecu_script.as_posix()!r} {step_ns} {mark.as_posix()!r} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+    identical_peer = "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu]\n"
+    peer_a = dir_a / "peer.yaml"
+    peer_b = dir_b / "peer.yaml"
+    peer_a.write_text(identical_peer, encoding="utf-8")
+    peer_b.write_text(identical_peer, encoding="utf-8")
+    rear_link = root / "rear.yaml"
+    rear_link.symlink_to(peer_a)
+
+    sim_text = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n"
+        "  - name: Left\n    peer: A/peer.yaml\n"
+        "  - name: Left2\n    peer: A/peer.yaml\n"
+        "  - name: Right\n    peer: B/peer.yaml\n"
+        "  - name: Rear\n    peer: rear.yaml\n"
+    )
+    sim_file = root / "sim.yaml"
+    sim_file.write_text(sim_text, encoding="utf-8")
+
+    def starts() -> int:
+        return mark.read_text(encoding="utf-8").count("started\n") if mark.exists() else 0
+
+    async def talk(c: Client) -> None:
+        # 1) Initial GET & check: 3 peer_files (Left/Left2 deduplicated, rear.yaml preserved), Rear runs A's 5ms ecu.
+        st, got_a = await c.get("api/config?file=sim.yaml")
+        assert st == 200, got_a
+        stamp_a = got_a["stamp"]
+
+        st, chk1 = await c.post("api/check", {"file": "sim.yaml"})
+        assert st == 200 and chk1["check"]["result"] == "passed", chk1
+        assert [p["peer"] for p in chk1["check"]["peer_files"]] == ["A/peer.yaml", "B/peer.yaml", "rear.yaml"]
+        by_name = {p["name"]: p for p in chk1["check"]["participants"]}
+        assert by_name["Rear"]["reported"]["step_ns"] == 5_000_000
+        assert starts() == 4
+
+        # Cached check reuses descriptions (0 extra ECU starts).
+        st, chk2 = await c.post("api/check", {"file": "sim.yaml"})
+        assert st == 200 and chk2["check"]["result"] == "passed" and starts() == 4, chk2
+
+        # Legitimate non-command edit with shared unchanged reference succeeds cleanly.
+        edit1 = sim_text + "# shared unchanged\n"
+        st, saved1 = await c.post("api/config", {"file": "sim.yaml", "text": edit1, "stamp": stamp_a})
+        assert st == 200, saved1
+        stamp_after_edit1 = saved1["stamp"]
+
+        # Warm descriptions again after save.
+        st, chk3 = await c.post("api/check", {"file": "sim.yaml"})
+        assert st == 200 and chk3["check"]["result"] == "passed" and starts() == 8, chk3
+
+        # 2) Retarget ONLY rear.yaml -> B/peer.yaml (identical bytes, sim.yaml untouched!).
+        rear_link.unlink()
+        rear_link.symlink_to(peer_b)
+
+        # Stale stamp save MUST be refused with 409 config-changed.
+        edit2 = edit1 + "# after retarget\n"
+        st, err = await c.post("api/config", {"file": "sim.yaml", "text": edit2, "stamp": stamp_after_edit1})
+        assert st == 409 and err["error"]["code"] == "config-changed", err
+        assert sim_file.read_text(encoding="utf-8") == edit1
+
+        # Check MUST invalidate cached descriptions and pick up B's 20ms ecu for Rear!
+        st, chk4 = await c.post("api/check", {"file": "sim.yaml"})
+        assert st == 200 and chk4["check"]["result"] == "passed", chk4
+        by_name4 = {p["name"]: p for p in chk4["check"]["participants"]}
+        assert by_name4["Rear"]["reported"]["step_ns"] == 20_000_000
+        assert starts() == 12
+
+        # Reload via GET api/config -> new stamp, legitimate save succeeds.
+        st, got_b = await c.get("api/config?file=sim.yaml")
+        assert st == 200 and got_b["stamp"] != stamp_after_edit1, got_b
+        st, saved2 = await c.post("api/config", {"file": "sim.yaml", "text": edit2, "stamp": got_b["stamp"]})
+        assert st == 200, saved2
+        assert sim_file.read_text(encoding="utf-8") == edit2
+
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
+
+    # 3) Connect-target guard with the real launcher's connections + check --file-only version snapshot.
+    async def check_connect_guard() -> None:
+        from vehicle_sil_gui.contracts import ConnectionsRequest
+
+        launcher = Launcher(Path(LAUNCHER))
+        await launcher.probe()
+        launcher.usable = True
+        if launcher.stamp is None:
+            lst = Path(LAUNCHER).stat()
+            launcher._stamp = (lst.st_mtime_ns, lst.st_size)
+        svc = ConfigService(root, launcher, command_changes_allowed=False)
+        try:
+            async def refresh_listed() -> None:
+                await svc.connections(ConnectionsRequest(file="sim.yaml", network="CAN1"), "sim.yaml")
+                entry = svc._targets[("sim.yaml", "CAN1")]
+                assert len(entry) == 4 and entry[3] is not None and len(entry[3].peer_files) == 3
+                # Keep the real ConfigVersion produced by _list_targets while supplying a deterministic target name.
+                svc._targets[("sim.yaml", "CAN1")] = (entry[0], entry[1], ("vcan0",), entry[3])
+
+            await refresh_listed()
+            svc.validate_connect_targets("sim.yaml", {"CAN1": "vcan0"}, ["CAN1"])
+
+            # Retarget rear.yaml back to A/peer.yaml (identical bytes, sim.yaml untouched) -> refused!
+            rear_link.unlink()
+            rear_link.symlink_to(peer_a)
+            with pytest.raises(Refused) as exc:
+                svc.validate_connect_targets("sim.yaml", {"CAN1": "vcan0"}, ["CAN1"])
+            assert (exc.value.status, exc.value.code) == (400, "target-not-listed")
+
+            # Re-list -> accepted!
+            await refresh_listed()
+            svc.validate_connect_targets("sim.yaml", {"CAN1": "vcan0"}, ["CAN1"])
+
+            # Same-size + restored mtime_ns edit of ONLY peer_a -> refused!
+            peer_alt = "vehicle_sil_peer: 1\nname: MotorX\ncommand: [./ecu]\n"
+            assert len(peer_alt.encode("utf-8")) == len(identical_peer.encode("utf-8"))
+            st_p = peer_a.stat()
+            peer_a.write_text(peer_alt, encoding="utf-8")
+            os.utime(peer_a, ns=(st_p.st_atime_ns, st_p.st_mtime_ns))
+            with pytest.raises(Refused) as exc:
+                svc.validate_connect_targets("sim.yaml", {"CAN1": "vcan0"}, ["CAN1"])
+            assert (exc.value.status, exc.value.code) == (400, "target-not-listed")
+
+            # Re-list -> accepted!
+            await refresh_listed()
+            svc.validate_connect_targets("sim.yaml", {"CAN1": "vcan0"}, ["CAN1"])
+        finally:
+            await svc.cleanup()
+
+    asyncio.run(check_connect_guard())
