@@ -157,7 +157,6 @@ private:
 
     struct PendingRequest
     {
-        std::uint64_t tx_token = 0;   ///< Local RawChannel::send() token (distinct from payload byte).
         std::uint8_t correlation = 0; ///< 1-byte correlation value carried in payload[0].
         SimTime send_time{};          ///< Step time when the request was issued.
         SimTime deadline{};           ///< Exclusive upper bound: send_time + response_timeout.
@@ -176,7 +175,6 @@ private:
             return;
         }
         pending_ = PendingRequest{
-            .tx_token = kRequestTxToken,
             .correlation = correlation,
             .send_time = now,
             .deadline = now + options_.response_timeout,
@@ -189,7 +187,7 @@ private:
         {
             return;
         }
-        if (event.token != pending_->tx_token || event.id != kRequestId || event.send_time != pending_->send_time)
+        if (event.token != kRequestTxToken || event.id != kRequestId || event.send_time != pending_->send_time)
         {
             return;
         }

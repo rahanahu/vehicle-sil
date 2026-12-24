@@ -51,9 +51,11 @@ public:
 std::atomic<int> g_stop_requested{0};
 static_assert(std::atomic<int>::is_always_lock_free);
 
-extern "C" void on_stop_signal(int)
+extern "C" {
+static void on_stop_signal(int)
 {
     g_stop_requested.store(1, std::memory_order_relaxed);
+}
 }
 
 #ifdef _WIN32
