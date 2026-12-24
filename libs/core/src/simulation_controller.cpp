@@ -317,18 +317,46 @@ void SimulationController::run_gate()
     std::unique_lock lock(g.mutex);
     while (!g.quit)
     {
-        const bool failed_hold = options_.autonomous_participants && failed_participant().has_value();
-        const auto at = failed_hold ? std::nullopt : g.model.release_at();
+        auto at = g.model.release_at();
         if (!at)
         {
             g.waiter.wait(lock);
             continue;
         }
-        const auto wall = Gate::Wall::now();
+        auto wall = Gate::Wall::now();
         if (wall < *at)
         {
             g.waiter.wait_until(lock, *at);
             continue;
+        }
+        if (options_.autonomous_participants && !g.model.ended())
+        {
+            // Check peer failure without holding gate_->mutex: callers of wait_for_peer() hold
+            // ParticipantRuntime::peers_mutex_ across their predicate and may query time_state().
+            lock.unlock();
+            const bool failed_hold = failed_participant().has_value();
+            lock.lock();
+            if (g.quit)
+            {
+                break;
+            }
+            if (failed_hold && !g.model.ended())
+            {
+                g.waiter.wait(lock);
+                continue;
+            }
+            at = g.model.release_at();
+            if (!at)
+            {
+                g.waiter.wait(lock);
+                continue;
+            }
+            wall = Gate::Wall::now();
+            if (wall < *at)
+            {
+                g.waiter.wait_until(lock, *at);
+                continue;
+            }
         }
         g.model.released(wall);
         const std::int64_t vt = trace::enabled() ? to_ns(g.model.now()) : -1;

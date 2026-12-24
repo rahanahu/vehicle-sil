@@ -1299,3 +1299,116 @@ TEST_CASE(autonomous_batch_start_abort_during_stop_sync_never_sets_wall_time_to_
         }
     }
 }
+
+TEST_CASE(autonomous_batch_start_run_gate_and_wait_for_peer_time_state_avoid_lock_inversion)
+{
+    // Regression: SimulationController::run_gate() must not hold gate_->mutex while calling
+    // failed_participant() (which acquires ParticipantRuntime::peers_mutex_), because a caller
+    // querying controller.time_state() inside runtime().wait_for_peer()'s predicate acquires
+    // peers_mutex_ -> gate_->mutex.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.stop_at = 20ms;
+        c.time_control = TimeControlOptions{.step = 2ms, .start_paused = false, .speed = 1.0};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 2ms));
+        std::atomic<int> steps_a{0};
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+
+        std::atomic<bool> stop_reader{false};
+        std::atomic<int> predicate_calls{0};
+        std::thread reader([&] {
+            while (!stop_reader.load(std::memory_order_acquire) || predicate_calls.load(std::memory_order_acquire) == 0)
+            {
+                const bool matched = controller.runtime().wait_for_peer(
+                    "A",
+                    [&](const PeerStatus&) {
+                        static_cast<void>(controller.time_state());
+                        predicate_calls.fetch_add(1, std::memory_order_release);
+                        return true;
+                    },
+                    scaled_timeout(5s));
+                if (!matched)
+                {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        const auto end = controller.wait_until_finished(scaled_timeout(30s));
+        stop_reader.store(true, std::memory_order_release);
+        reader.join();
+        a.stop("done");
+
+        CHECK(end == std::optional(orch::ParticipantState::Shutdown));
+        CHECK(predicate_calls.load(std::memory_order_acquire) > 0);
+        CHECK(controller.time_state().paced_steps > 0u);
+        CHECK(steps_a.load() >= 11);
+        CHECK(controller.wall_time_to_stop_at().has_value());
+    }
+
+    // Exercise the autonomous failed-participant freeze path in run_gate() concurrently with
+    // wait_for_peer() calling time_state(), followed by set_speed() wakeup and abort() shutdown.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = false, .speed = 1.0};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 5ms));
+        std::atomic<int> steps_a{0};
+        std::atomic<int> steps_b{0};
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+        b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(eventually([&] { return steps_a.load() >= 1 && steps_b.load() >= 1; }, 30s));
+
+        b.stop("departed during paced run");
+        std::atomic<int> wait_predicate_calls{0};
+        CHECK(controller.runtime().wait_for_peer(
+            "B",
+            [&](const PeerStatus& status) {
+                static_cast<void>(controller.time_state());
+                wait_predicate_calls.fetch_add(1, std::memory_order_release);
+                return has_finished(status);
+            },
+            scaled_timeout(30s)));
+        CHECK(wait_predicate_calls.load(std::memory_order_acquire) > 0);
+        CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+
+        // Wake run_gate() with an immediate release_at() while B is departed, then abort cleanly.
+        controller.set_speed(std::nullopt);
+        CHECK(controller.runtime().wait_for_peer(
+            "A",
+            [&](const PeerStatus&) {
+                static_cast<void>(controller.time_state());
+                return true;
+            },
+            scaled_timeout(5s)));
+
+        controller.abort();
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("cleanup");
+        controller.stop("cleanup");
+    }
+}
