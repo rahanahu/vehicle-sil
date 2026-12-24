@@ -335,8 +335,8 @@ TEST_CASE(a_configuration_of_the_callers_gets_the_defaults_for_what_it_leaves_ou
     CHECK(contains(loopback, R"("tcp://127.0.0.1:0"])"));
     CHECK(!contains(loopback, "0.0.0.0"));
     CHECK(contains(loopback, kFixedStep));
-    CHECK(contains(loopback, R"("Logging": {"Sinks": [{"Type": "Stdout","Level": "Warn"}]})"));
-    // The caller's text itself stays: also what SIL Kit's JSON does not write (the sink's format).
+    CHECK(contains(loopback, R"("Logging": {"Sinks": [{"Type": "Stdout","Level": "Warn","Format": "Json"}]})"));
+    // The caller's text itself stays intact (including formatting and sink options).
     const std::string text = merged_participant_configuration(kLogging, "Engine", "silkit://127.0.0.1:8500");
     CHECK(text.rfind(kLogging, 0) == 0);
     CHECK(occurrences(text, "Middleware") == 1 && occurrences(text, "Experimental") == 1);

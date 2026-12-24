@@ -1726,6 +1726,41 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
             self.assertIsNone(gui_env[stripped], stripped)
         self.assertEqual(gui_env["PYTHONUTF8"], "1")
 
+    def test_stage_licenses_extracts_silkit_and_rapidyaml_notices(self) -> None:
+        silkit = ROOT / "external" / "sil-kit"
+        if not (silkit / "LICENSE").is_file():
+            self.skipTest("external/sil-kit submodule is not initialized")
+
+        prebuilt = self.dir / "prebuilt-silkit-lic"
+        (prebuilt / "licenses" / "grpc").mkdir(parents=True)
+        (prebuilt / "licenses" / "msys2").mkdir(parents=True)
+        web_lic = self.dir / "3rdpartylicenses.txt"
+        web_lic.write_text("MIT\n", encoding="utf-8")
+        out_lic = self.dir / "staged-licenses"
+
+        with mock.patch.object(pkg_common, "LOG_DIR", self.dir / "logs"):
+            step = pkg_common.Step("test", "silkit-licenses")
+            try:
+                pkg_deps.stage_licenses(
+                    step,
+                    self.dir / "unused-build",
+                    out_lic,
+                    web_lic,
+                    bundled=[],
+                    allow_missing=False,
+                    prebuilt=prebuilt,
+                )
+            finally:
+                step.close()
+
+        for rel in pkg_deps.SILKIT_LICENSES:
+            self.assertTrue((out_lic / "sil-kit" / rel).is_file(), f"missing staged SIL Kit license: {rel}")
+        ryml_notices = out_lic / "sil-kit" / "ThirdParty" / "rapidyaml-notices.txt"
+        self.assertTrue(ryml_notices.is_file())
+        text = ryml_notices.read_text(encoding="utf-8")
+        self.assertIn("rapidyaml", text)
+        self.assertIn("Copyright", text)
+
 
 if __name__ == "__main__":
     unittest.main()

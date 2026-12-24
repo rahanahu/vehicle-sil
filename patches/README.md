@@ -39,7 +39,7 @@ contains it.
 
 ## Creating or updating the patches
 
-The pinned commit is the tag `v5.0.8`, the upstream style is its
+The pinned commit is the tag `v5.0.9`, the upstream style is its
 `.clang-format`, and the upstream tests are built with
 `-DSILKIT_BUILD_TESTS=ON` (`SilKitUnitTests`, `SilKitIntegrationTests`).
 
@@ -48,13 +48,13 @@ Work in a separate clone, not in the submodule:
 ```sh
 git clone external/sil-kit <work>
 cd <work>
-git checkout -b vehicle-sil-patches v5.0.8
+git checkout -b vehicle-sil-patches v5.0.9
 git submodule update --init                       # SIL Kit's third-party submodules
 git am <vehicle-sil>/patches/sil-kit/*.patch      # the current series
 # edit, commit (one commit per patch), run the upstream tests:
 #   cmake -B build -DSILKIT_BUILD_TESTS=ON && cmake --build build && ctest --test-dir build
 # format like upstream: clang-format (.clang-format)
-git format-patch --zero-commit --no-signature v5.0.8..vehicle-sil-patches \
+git format-patch --zero-commit --no-signature v5.0.9..vehicle-sil-patches \
   -o <vehicle-sil>/patches/sil-kit
 ```
 

@@ -17,14 +17,14 @@ The runnable sample is in [examples/standard_silkit_participant/](../../examples
 
 ## Build with the official Vector SIL Kit SDK
 
-Download and extract an official Vector SIL Kit release archive (for example `SilKit-5.0.8-ubuntu-24.04-x86_64-gcc.zip`) whose `SilKit/` directory contains `include/`, `lib/`, and `lib/cmake/SilKit/SilKitConfig.cmake`.
+Download and extract an official Vector SIL Kit release archive (for example `SilKit-5.0.9-ubuntu-24.04-x86_64-gcc.zip`) whose `SilKit/` directory contains `include/`, `lib/`, and `lib/cmake/SilKit/SilKitConfig.cmake`.
 
 Configure and build the sample outside the vehicle-sil build tree, pointing CMake at the extracted SDK:
 
 ```sh
 cmake -S examples/standard_silkit_participant -B /tmp/build-std-peer -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=/path/to/SilKit-5.0.8-ubuntu-24.04-x86_64-gcc/SilKit
+  -DCMAKE_PREFIX_PATH=/path/to/SilKit-5.0.9-ubuntu-24.04-x86_64-gcc/SilKit
 cmake --build /tmp/build-std-peer
 ```
 

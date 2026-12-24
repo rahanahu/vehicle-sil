@@ -348,7 +348,7 @@ An executable linked with `VEHICLE_SIL_STATIC=ON` contains SIL Kit, the code tha
 |---|---|---|
 | vehicle-sil | `LICENSE` (MIT) | The vehicle-sil libraries are static libraries, so ship this with ECU executables built without `VEHICLE_SIL_STATIC` too. |
 | SIL Kit | `external/sil-kit/LICENSE` | — |
-| Code that SIL Kit compiles in | `external/sil-kit/ThirdParty/LICENSES.rst`, the license files of fmt, spdlog and asio under `external/sil-kit/ThirdParty/`, and the notice inside `external/sil-kit/ThirdParty/rapidyaml/rapidyaml.hpp` | — |
+| Code that SIL Kit compiles in | `external/sil-kit/ThirdParty/LICENSES.rst`, the license files of fmt, spdlog and asio under `external/sil-kit/ThirdParty/`, and the notice inside `external/sil-kit/SilKitConfig/ThirdParty/rapidyaml/rapidyaml.hpp` | — |
 | libstdc++, libgcc (Linux, Windows) | Nothing | The GCC Runtime Library Exception requires no notice for programs compiled with GCC. |
 | winpthreads, mingw-w64 C runtime (MinGW on Windows) | The files that MSYS2 installs in `/ucrt64/share/licenses/winpthreads/` and `/ucrt64/share/licenses/crt/` | The C runtime and the startup code are in every MinGW executable, with or without `VEHICLE_SIL_STATIC`. |
 

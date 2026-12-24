@@ -348,7 +348,7 @@ Windows で `VEHICLE_SIL_STATIC=ON` のときは、コピーするランタイ�
 |---|---|---|
 | vehicle-sil | `LICENSE`（MIT） | vehicle-sil のライブラリは静的ライブラリなので、`VEHICLE_SIL_STATIC` を付けない ECU の実行ファイルにも添えます。 |
 | SIL Kit | `external/sil-kit/LICENSE` | — |
-| SIL Kit がコンパイルして取り込むコード | `external/sil-kit/ThirdParty/LICENSES.rst`、`external/sil-kit/ThirdParty/` の下にある fmt、spdlog、asio のライセンスのファイル、`external/sil-kit/ThirdParty/rapidyaml/rapidyaml.hpp` の中の表示 | — |
+| SIL Kit がコンパイルして取り込むコード | `external/sil-kit/ThirdParty/LICENSES.rst`、`external/sil-kit/ThirdParty/` の下にある fmt、spdlog、asio のライセンスのファイル、`external/sil-kit/SilKitConfig/ThirdParty/rapidyaml/rapidyaml.hpp` の中の表示 | — |
 | libstdc++、libgcc（Linux、Windows） | なし | GCC Runtime Library Exception は、GCC でコンパイルしたプログラムに表示を求めません。 |
 | winpthreads、mingw-w64 の C ランタイム（Windows の MinGW） | MSYS2 が `/ucrt64/share/licenses/winpthreads/` と `/ucrt64/share/licenses/crt/` にインストールするファイル | C ランタイムとスタートアップコードは、`VEHICLE_SIL_STATIC` を付けなくても、MinGW のすべての実行ファイルに入っています。 |
 

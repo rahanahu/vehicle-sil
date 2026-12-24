@@ -18,7 +18,7 @@ vehicle-sil は上流ライブラリの SIL Kit を Git サブモジュールと
 
 | ライブラリ | パス | 固定コミット | 由来 | ライセンス |
 |---|---|---|---|---|
-| Vector SIL Kit | `external/sil-kit` | `52ad61d5399483c395585d5feee89d2e89fc74b1` | タグ `v5.0.8` | MIT |
+| Vector SIL Kit | `external/sil-kit` | `eefec0bd6ab999195094b5f27fb55617fdabadd5` | タグ `v5.0.9` | MIT |
 
 SIL Kit は自身のサブモジュール（`ThirdParty/asio`、`fmt`、`spdlog`、`googletest`）を持つため、`git submodule update --init --recursive` が必要です。FetchContent はこれを自動で行います。
 
@@ -218,7 +218,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 
 ### 利用側が `SilKit::SilKit` を定義しているとき
 
-利用側がすでに `SilKit::SilKit` を定義している場合は追加しません。確認しているのは v5.0.8 だけです。それより古い SIL Kit には、vehicle-sil が頼っている挙動の一部がありません（「[混ぜてよい SIL Kit のバージョン](#混ぜてよい-sil-kit-のバージョン)」）。
+利用側がすでに `SilKit::SilKit` を定義している場合は追加しません。確認しているのは v5.0.9 だけです。それより古い SIL Kit には、vehicle-sil が頼っている挙動の一部がありません（「[混ぜてよい SIL Kit のバージョン](#混ぜてよい-sil-kit-のバージョン)」）。
 
 利用側の SIL Kit には「SIL Kit へのパッチ」が適用されていません。パッチは、下の表のプロセスの SIL Kit に適用されているときだけ効きます。ほかのツール（CANoe、SIL Kit に付いてくる `sil-kit-registry` など）がそのプロセスを受け持つ構成でも、同じことが起きます。
 
@@ -257,7 +257,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 |---|---|
 | `SilKit::SilKit` | SIL Kit 本体で、既定では共有ライブラリ（`VEHICLE_SIL_STATIC=ON` では静的）、Debug では `libSilKitd.so` / `SilKitd.dll` になり、出力先は `${CMAKE_BINARY_DIR}/$<CONFIG>` です。 |
 | `sil-kit-registry` | レジストリの実行ファイルで、SIL Kit を静的にリンクしているので、共有ライブラリは不要です。 |
-| `rapidyaml` | SIL Kit が `ThirdParty/rapidyaml` からビルドする YAML/JSON パーサー（MIT。静的ライブラリ）で、`vehicle_sil::can_netsim` と `vehicle_sil::launch` が設定ファイルの読み込みに使い、`vehicle_sil::core` が、渡された SIL Kit の構成に vehicle-sil の既定を追加するのに使います（`merged_participant_configuration()`）。 |
+| `rapidyaml` | SIL Kit が `SilKitConfig/ThirdParty/rapidyaml` からビルドする YAML/JSON パーサー（MIT。静的ライブラリ）で、`vehicle_sil::can_netsim` と `vehicle_sil::launch` が設定ファイルの読み込みに使い、`vehicle_sil::core` が、渡された SIL Kit の構成に vehicle-sil の既定を追加するのに使います（`merged_participant_configuration()`）。 |
 
 SIL Kit をサブモジュールから追加しないとき（利用側が `SilKit::SilKit` を定義済み）は `rapidyaml` のターゲットがないので、`vehicle_sil::can_netsim`、`vehicle_sil_can_bus_simulator`、`vehicle_sil::launch`、`vehicle_sil_launch` を作りません。`vehicle_sil::core` は作りますが、渡された SIL Kit の構成をそのまま使います（既定を追加せず、名前、registry の URI、`DynamicSimulationStep` の検査もしない。[internals/core.md](../internals/core.md#sil-kit-configuration-defaults) の「SIL Kit configuration defaults」）。
 
@@ -398,7 +398,7 @@ Sleep の LIN コントローラは、受信したフレーム（`LinTransmissio
 
 dynamic response の Slave には、Rx の設定と関係なく、すべてのフレームが送信どおりの状態で届きます。`SilKitLinPort` は Ok のもの（go-to-sleep フレームを除く）を渡し、`LinSlave` は購読した ID だけを渡します。
 
-`SendDynamicResponse` は、その ID の応答を `TxUnconditional` とする更新をほかのコントローラに配信します。v5.0.8 の Master は、`SendFrameHeader` でこれを応答するノードとして数えるので、2 つの dynamic response の Slave が同じ ID に一度ずつ応答すると、以後そのヘッダーを送信せずに `LIN_RX_ERROR` を通知していました。パッチ 0001 で、dynamic response のノードを数えないようにしています（「SIL Kit へのパッチ」）。
+`SendDynamicResponse` は、その ID の応答を `TxUnconditional` とする更新をほかのコントローラに配信します。上流（v5.0.8 および v5.0.9 を含む）の Master は、`SendFrameHeader` でこれを応答するノードとして数えるので、2 つの dynamic response の Slave が同じ ID に一度ずつ応答すると、以後そのヘッダーを送信せずに `LIN_RX_ERROR` を通知していました。パッチ 0001 で、dynamic response のノードを数えないようにしています（「SIL Kit へのパッチ」）。
 
 2 つのノードが同じヘッダーに応答すると、Master には両方の応答が `LIN_RX_OK`（Master が送るフレームなら `LIN_TX_OK`）で届きます。trivial simulation は衝突をエラーにしません（上流のテストにも既知の問題として書かれています）。`LinMaster` は、1 つのスロットに 2 つ目の応答が届いたら Error とします。
 
@@ -410,7 +410,7 @@ SIL Kit の `SendMsg` は、送信を I/O スレッドのタスクとして積�
 
 ## 混ぜてよい SIL Kit のバージョン
 
-確認しているのは v5.0.8 だけです（利用側の `SilKit::SilKit`、ほかの PC の participant、外で立てた registry のどれについても）。SIL Kit は 4.0.5 から、バージョンの違う participant どうしが接続できることを保証していますが、vehicle-sil が頼っている挙動には、それより後のバージョンで入ったものがあります。下は SIL Kit の変更履歴から拾ったもので、古いバージョンと組んでテストしてはいません。
+確認しているのは v5.0.9 だけです（利用側の `SilKit::SilKit`、ほかの PC の participant、外で立てた registry のどれについても）。SIL Kit は 4.0.5 から、バージョンの違う participant どうしが接続できることを保証していますが、vehicle-sil が頼っている挙動には、それより後のバージョンで入ったものがあります。下は SIL Kit の変更履歴から拾ったもので、古いバージョンと組んでテストしてはいません。
 
 | バージョン | 入った挙動 | 古いバージョンと組むと |
 |---|---|---|
@@ -522,7 +522,7 @@ required でない coordinated の participant が、この順になります。
 
 ## SIL Kit へのパッチ
 
-`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（固定コミット）に `git format-patch` で作ったもので、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010 は上流の単体テストを含みます。
+`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8` に `git format-patch` で作ったもので、固定コミットの `v5.0.9` にそのまま適用でき、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010 は上流の単体テストを含みます。
 
 | パッチ | 直すもの |
 |---|---|
@@ -537,7 +537,7 @@ required でない coordinated の participant が、この順になります。
 | [0009](#0009-sil-kit-system-controller-で-silkitcontroller-より先に-participant-を破棄する) | `sil-kit-system-controller` で `SilKitController` より先に participant を破棄する |
 | [0010](#0010-participant-が抜けるときに時間同期のポリシーを-mutex-の下で読む) | participant が抜けるときに、時間同期のポリシーを mutex の下で読む |
 
-**上流への報告**: いずれも未報告です。0001、0002、0004、0005 は上流の `main` でも同じコードです（0003、0006、0007、0008、0009、0010 は上流の `main` を確認していません）。
+**上流への報告**: いずれも未報告です。0001〜0010 が対象とする箇所はいずれも上流の `main` に残っています（v5.0.9 更新時に確認）。
 
 ### 0001: LIN の Master が dynamic response のノードを数えない
 
