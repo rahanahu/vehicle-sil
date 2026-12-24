@@ -17,6 +17,7 @@ add_library(vehicle_sil_launch_lib STATIC
   src/usecases/execution_runtime.cpp
   src/usecases/init.cpp
   src/usecases/monitor.cpp
+  src/usecases/peer_start.cpp
   src/usecases/run_file.cpp
   src/usecases/serve.cpp
   src/usecases/sha256.cpp

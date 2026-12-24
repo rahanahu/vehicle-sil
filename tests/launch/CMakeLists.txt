@@ -9,6 +9,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
   NO_BATCH_SOURCES
     test_config_executables.cpp
     test_connect_tool.cpp
+    test_peer_start.cpp
   NO_TSAN_BATCH_SOURCES
     test_batch.cpp
     test_can_monitor.cpp
@@ -16,6 +17,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_check_reports.cpp
     test_events.cpp
     test_execution_runtime.cpp
+    test_peer_start.cpp
     test_request.cpp
     test_request_file.cpp
     test_run.cpp
@@ -36,6 +38,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_events.cpp
     test_execution_runtime.cpp
     test_init.cpp
+    test_peer_start.cpp
     test_request.cpp
     test_request_file.cpp
     test_run.cpp

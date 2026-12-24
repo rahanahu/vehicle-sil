@@ -8,15 +8,27 @@
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 
 #include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vehicle_sil::launch::detail {
+
+/// Normalizes a canonical resolved path for `compute_inputs_sha256` so C++ and Python match on POSIX and Windows.
+[[nodiscard]] std::string canonical_inputs_path(const std::filesystem::path& path);
+
+/// Computes the combined SHA-256 over the main configuration digest and all referenced peer files.
+[[nodiscard]] std::string compute_inputs_sha256(std::string_view file_sha256,
+                                                const std::vector<PeerFileRecord>& peers);
+
+/// Sorts peer file records into deterministic canonical order.
+void sort_peer_records(std::vector<PeerFileRecord>& records);
 
 /// Maximum number of concurrent --describe processes started by one check_file() call.
 inline constexpr std::size_t kMaxDescribeConcurrency = 6;
@@ -35,6 +47,48 @@ struct DescribeSlot
     std::optional<config::DescribeRun> run{};
     std::optional<ExecutableStamp> after{};
 };
+
+struct PreparedSingleDescribe
+{
+    config::ParticipantResult result{};
+    std::optional<config::Finding> finding{};
+    std::vector<std::string> arguments{};
+    std::string working_directory{};
+    bool should_describe = false;
+};
+
+/// Shared Phase A preparation for one participant: resolves executable, validates executable
+/// status, emits found-on-path note when applicable, and prepares --describe arguments and
+/// canonical working directory. Used by both batch check_file() and individual peer start.
+[[nodiscard]] PreparedSingleDescribe prepare_participant_describe(const config::ParticipantConfig& participant,
+                                                                  const std::filesystem::path& default_base,
+                                                                  const std::string& default_working_directory);
+
+/// Completes an ExecutableIdentity when OS-level file identity metadata is unavailable by
+/// hashing that single target executable with SHA-256. Returns empty string on success, else a
+/// diagnostic message (never hashes when `identity.has_os_identity` is already true).
+[[nodiscard]] std::string finalize_executable_identity(ExecutableIdentity& identity);
+
+/// Captures ExecutableIdentity for one target executable (using OS identity first, falling back
+/// to single-target SHA-256 only when OS identity is unavailable).
+[[nodiscard]] std::optional<ExecutableIdentity> capture_executable_identity(const std::filesystem::path& executable,
+                                                                            const std::string& working_directory,
+                                                                            std::string* error_out = nullptr);
+
+struct SingleDescribeOutcome
+{
+    config::ParticipantResult result{};
+    std::vector<config::Finding> findings{};
+    std::string working_directory{};
+    std::optional<ExecutableIdentity> identity_before{};
+    std::optional<ExecutableIdentity> identity_after{};
+};
+
+/// Resolves, verifies pre/post ExecutableIdentity, runs live --describe (never saved
+/// descriptions), and interprets the description for a single participant.
+[[nodiscard]] SingleDescribeOutcome describe_single_participant(const config::ParticipantConfig& participant,
+                                                                const std::filesystem::path& default_base,
+                                                                const DescribeSource& describe);
 
 /// Number of workers for `task_count` runnable tasks given `hardware_threads`
 /// (typically std::thread::hardware_concurrency()). Returns `task_count` when `task_count <= 1`.

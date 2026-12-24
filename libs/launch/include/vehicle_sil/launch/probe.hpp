@@ -143,6 +143,43 @@ struct ExecutableStamp
 /// The stamp of `executable`; empty if the file system cannot tell its size or time.
 [[nodiscard]] std::optional<ExecutableStamp> executable_stamp(const std::filesystem::path& executable);
 
+namespace detail {
+
+/// Detailed executable file identity captured for individual peer start only (never persisted in
+/// saved descriptions and never computed across batch checks). Combines ExecutableStamp with the
+/// effective working directory and OS-level file identity/change-time metadata (POSIX dev/ino/
+/// mtime/ctime; Windows volume serial/file index/last-write/change time) to detect same-size,
+/// same-mtime replacements and in-place overwrites without hashing every executable by default.
+struct ExecutableIdentity
+{
+    ExecutableStamp stamp{};
+    std::string working_directory{};
+    bool has_os_identity = false;
+    std::uint64_t volume_or_dev = 0;
+    std::uint64_t file_id_high = 0;
+    std::uint64_t file_id_low = 0;
+    std::int64_t mtime_sec = 0;
+    std::int64_t mtime_nsec = 0;
+    std::int64_t ctime_sec = 0;
+    std::int64_t ctime_nsec = 0;
+    /// Populated only when `!has_os_identity` as a single-target fallback hash.
+    std::string content_sha256{};
+
+    friend bool operator==(const ExecutableIdentity&, const ExecutableIdentity&) = default;
+};
+
+/// Captures the ExecutableIdentity of `executable` paired with its canonical `working_directory`.
+/// Returns std::nullopt if the file cannot be resolved or inspected.
+[[nodiscard]] std::optional<ExecutableIdentity> executable_identity(const std::filesystem::path& executable,
+                                                                    const std::string& working_directory);
+
+/// Reads raw bytes of a single executable file up to `max_bytes` for fallback content hashing when
+/// OS-level file identity is unavailable. Returns empty string on success, else an error reason.
+[[nodiscard]] std::string read_executable_bytes(const std::filesystem::path& executable, std::string& out,
+                                                std::uintmax_t max_bytes = std::uintmax_t{256} << 20);
+
+} // namespace detail
+
 /// PeerFileReader resolving `participants[].peer` paths relative to `directory` (the vehicle
 /// configuration file's directory). Reads regular UTF-8 files up to 16 MiB and populates
 /// PeerDocument with shown path, canonical resolved path, and effective base directory.
