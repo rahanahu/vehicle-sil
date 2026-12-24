@@ -681,6 +681,8 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         const auto reached_terminal = [](const PeerStatus& s) noexcept {
             return s.state == orch::ParticipantState::Shutdown || s.state == orch::ParticipantState::Error;
         };
+        std::string candidate_name;
+        PeerStatus candidate_status;
         for (const ParticipantRun& run : outcome_.participants)
         {
             if (!run.enabled || !run.required || run.manual || stops_run(run))
@@ -717,20 +719,32 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 }
                 status = connection->controller->runtime().peer_status(run.name);
             }
-            const bool cut_short = ctx_.interrupts() > interrupts_at_end_;
-            const bool failed_shutdown =
-                cut_short ? (status.state == orch::ParticipantState::Error)
-                          : (status.state != orch::ParticipantState::Shutdown);
-            if (failed_shutdown)
+            if (status.state == orch::ParticipantState::Shutdown)
             {
-                outcome_.end.failed_participant = run.name;
-                outcome_.end.failure_reason =
-                    "exited with code 0 without confirmed SIL Kit Shutdown (last observed state: " +
-                    (status.state ? std::string(orch::to_string(*status.state)) : std::string("unknown")) + ")";
-                notes_.note_failed(outcome_, run.name, "process_ended");
-                out_.say("participant '" + run.name + "' " + outcome_.end.failure_reason);
+                continue;
+            }
+            if (status.state == orch::ParticipantState::Error)
+            {
+                candidate_name = run.name;
+                candidate_status = status;
                 break;
             }
+            if (candidate_name.empty())
+            {
+                candidate_name = run.name;
+                candidate_status = status;
+            }
+        }
+        if (!candidate_name.empty())
+        {
+            outcome_.end.failed_participant = candidate_name;
+            outcome_.end.failure_reason =
+                "exited with code 0 without confirmed SIL Kit Shutdown (last observed state: " +
+                (candidate_status.state ? std::string(orch::to_string(*candidate_status.state))
+                                        : std::string("unknown")) +
+                ")";
+            notes_.note_failed(outcome_, candidate_name, "process_ended");
+            out_.say("participant '" + candidate_name + "' " + outcome_.end.failure_reason);
         }
     }
     // Their output is read to the end: the line connect-failed and connect-lost quote.

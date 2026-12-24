@@ -2020,4 +2020,80 @@ void autonomous_batch_failures(const Options& o)
             require(all_gone(dir, {"B.pid", "Stuck.pid"}, 30s), "children reaped");
         }
     }
+
+    // 9. Post-reap Shutdown check with two required healthy ECUs (A & B) plus a lingering Stuck ECU
+    //    when an extra operator Stop arrives during end_children():
+    //    - A Shutdown + B Shutdown: extra interrupt alone creates zero new participant-failed findings.
+    //    - Known primary cause / non-zero exit 42 (B exits 42 while Running): preserves primary cause
+    //      and actual exit_code 42 without blaming healthy A.
+    {
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 50\n"
+            "# run-option --participant-stop-timeout-ms 60000\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: A\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: B\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Stuck\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"A", "step-ms 5 pid"},
+             {"B", "step-ms 10 pid"},
+             {"Stuck", "step-ms 10 pid hang-after-end stop-exit 0"}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        fs::remove(dir / "Stuck.pid");
+        fs::remove(dir / "Stuck.hanging");
+        Live live(o, dir,
+                  {"serve", "--once", "--stdin-commands", "--stop-at-ms", "50",
+                   "--participant-stop-timeout-ms", "60000", "sim.yaml"});
+        live.wait_for({"\"phase\":\"stopping\""});
+        const long aPid = read_pid((dir / "A.pid").string(), 30s);
+        const long bPid = read_pid((dir / "B.pid").string(), 30s);
+        require(wait_gone(aPid, 30s) && wait_gone(bPid, 30s), "A and B exited cleanly before extra Stop");
+        wait_hanging(dir, "Stuck");
+        live.wait_for({"\"event\":\"participant\"", "\"name\":\"A\"", "\"state\":\"ended\""});
+        live.wait_for({"\"event\":\"participant\"", "\"name\":\"B\"", "\"state\":\"ended\""});
+        live.write("{\"command\":\"stop\",\"id\":1}\n");
+        const auto [status, lines] = live.finish();
+        const std::string& result = lines.back();
+        require(status.has_value() && status->code == 0,
+                "A/B both Shutdown + extra Stop must exit 0:\n" + result);
+        require(contains(result, "\"result\":\"stopped\"") &&
+                    contains(result, "\"simulation\":\"reached_stop_at\"") &&
+                    contains(result, "\"code\":\"stopped\"") &&
+                    !contains(result, "\"code\":\"participant-failed\""),
+                "A/B both Shutdown + extra Stop must not create participant-failed:\n" + result);
+        require(all_gone(dir, {"A.pid", "B.pid", "Stuck.pid"}, 30s), "children reaped");
+    }
+    {
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 50\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: A\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: B\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"A", "step-ms 5 pid"}, {"B", "step-ms 10 pid exit-at-ms 30 42"}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        const Captured res = launch(o, {"run", "--json", "sim.yaml"}, dir);
+        expect_code(res, 1, "B non-zero exit 42 while Running fails with exit 1");
+        const std::string runPart = res.standard_output.substr(0, res.standard_output.find("  \"check\": {"));
+        require(contains(runPart, "\"result\": \"failed\"") &&
+                    contains(runPart, "\"errors\": 1") &&
+                    contains(runPart, "\"simulation\": \"aborted\"") &&
+                    contains(runPart, "\"code\": \"participant-failed\"") &&
+                    contains(runPart, "\"participant\": \"B\"") &&
+                    contains(runPart, "\"exit_code\": 42") &&
+                    !contains(runPart, "\"participant\": \"A\""),
+                "non-zero exit 42 preserves primary cause and actual exit_code 42:\n" + res.standard_output);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped");
+    }
 }

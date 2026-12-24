@@ -881,3 +881,114 @@ TEST_CASE(autonomous_batch_start_async_communication_ready_give_up_before_open_s
         CHECK(r.wait_until_finished(scaled_timeout(5s)) == std::optional(orch::ParticipantState::Shutdown));
     }
 }
+
+TEST_CASE(autonomous_batch_start_failed_participant_detects_running_and_paused_departure_but_ignores_global_stop)
+{
+    // Control regressions for SimulationController::failed_participant() in autonomous batch-start mode:
+    // 1. Paused simulation stays in ParticipantState::Running with !stop_requested(): required peer B
+    //    leaving during Pause must still be reported as "B", then ignored once global stop begins.
+    // 2. Actively Running (unpaused) simulation: required peer B leaving must be reported as "B".
+    // 3. Normal stop_at global stop with healthy A and B reaching Shutdown must return std::nullopt.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(controller.runtime().state() == orch::ParticipantState::Running);
+        CHECK(!controller.runtime().stop_requested());
+        CHECK(!controller.failed_participant().has_value());
+
+        b.stop("paused departure");
+        CHECK(eventually([&] {
+            return controller.runtime().peer_status("B").state == orch::ParticipantState::Shutdown;
+        }, 30s));
+        CHECK(controller.runtime().state() == orch::ParticipantState::Running);
+        CHECK(!controller.runtime().stop_requested());
+        CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+
+        controller.stop("global stop after paused departure");
+        a.stop("cleanup");
+        CHECK(!controller.failed_participant().has_value());
+    }
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        std::atomic<int> steps_a{0};
+        std::atomic<int> steps_b{0};
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+        b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(eventually([&] { return steps_a.load() > 0 && steps_b.load() > 0; }, 30s));
+        b.stop("running departure");
+        CHECK(eventually([&] {
+            return controller.runtime().peer_status("B").state == orch::ParticipantState::Shutdown;
+        }, 30s));
+        CHECK(controller.runtime().state() == orch::ParticipantState::Running);
+        CHECK(!controller.runtime().stop_requested());
+        CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+
+        a.stop("cleanup");
+        controller.stop("cleanup");
+        CHECK(!controller.failed_participant().has_value());
+    }
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.stop_at = 100ms;
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = false};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        a.stop("following stop_at");
+        b.stop("following stop_at");
+        CHECK(eventually([&] {
+            return controller.runtime().peer_status("A").state == orch::ParticipantState::Shutdown &&
+                   controller.runtime().peer_status("B").state == orch::ParticipantState::Shutdown;
+        }, 30s));
+        CHECK(!controller.failed_participant().has_value());
+    }
+}

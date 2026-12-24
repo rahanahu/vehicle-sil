@@ -914,6 +914,11 @@ std::optional<std::string> SimulationController::failed_participant() const
         // Error, or already stopped and shut down (a failed peer may get there quickly).
         if (has_finished(runtime_->peer_status(name)))
         {
+            if (options_.autonomous_participants &&
+                (runtime_->state() != orch::ParticipantState::Running || runtime_->stop_requested()))
+            {
+                return std::nullopt;
+            }
             return name;
         }
     }
