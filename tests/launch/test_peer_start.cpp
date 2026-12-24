@@ -1807,3 +1807,191 @@ TEST_CASE(peer_start_initial_inputs_parity_with_control_agent_and_mapped_schema)
         CHECK(std::get<double>((*writes)[1].value) == 5.0);
     }
 }
+
+TEST_CASE(peer_start_active_role_bridge_occupant_rejects_before_describe_and_on_revalidate)
+{
+    const fs::path root = scratch("active_role_bridge");
+    const fs::path vehicle_dir = root / "vehicle";
+    const fs::path ecu_a_exe = copy_helper(vehicle_dir, "ecu_a");
+    const fs::path ecu_d_exe = copy_helper(vehicle_dir, "ecu_d");
+    const fs::path bridge_exe = copy_helper(vehicle_dir, "xl_bridge");
+
+    write_text(vehicle_dir / "a_desc.json", make_can_ecu_json("A", 10, "VehicleCAN"));
+    write_text(vehicle_dir / "d_desc.json", make_can_ecu_json("D", 10, "CAN0"));
+    write_text(vehicle_dir / "bridge_desc.json",
+               "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                   "\",\"name\":\"XlBridge\",\"step_ns\":null,\"features\":[],"
+                   "\"networks\":[{\"name\":\"VehicleCAN\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}]}");
+
+    const fs::path active_bridge_cfg = vehicle_dir / "with_bridge.yaml";
+    write_text(active_bridge_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: VehicleCAN, kind: can }\n"
+               "participants:\n"
+               "  - name: XlBridge\n"
+               "    role: bridge\n"
+               "    required: false\n"
+               "    command: [./" +
+                   bridge_exe.filename().string() +
+                   ", --out-file, bridge_desc.json, --network, VehicleCAN, --xl-target, physical, --xl-channel, '1']\n"
+                   "  - name: A\n"
+                   "    command: [./" +
+                   ecu_a_exe.filename().string() +
+                   ", --out-file, a_desc.json]\n"
+                   "  - name: D\n"
+                   "    command: [./" +
+                   ecu_d_exe.filename().string() +
+                   ", --out-file, d_desc.json]\n"
+                   "    enabled: false\n");
+
+    RunRequest batch_req;
+    batch_req.host.config = process::utf8_from_path(active_bridge_cfg);
+    batch_req.intent.strict = true;
+    const Checked batch = check_file(batch_req);
+    CHECK(batch.passed());
+    CHECK(batch.time_lock.locked);
+    CHECK_EQ(batch.time_lock.bridges.size(), std::size_t{1});
+    CHECK(batch.outside.empty());
+
+    const ActiveOccupant occ_bridge{batch.config->participants[0], batch.participants[0]};
+    const ActiveOccupant occ_a{batch.config->participants[1], batch.participants[1]};
+    const std::vector<ActiveOccupant> bridge_and_a{occ_bridge, occ_a};
+    const std::vector<ActiveOccupant> only_a{occ_a};
+
+    // 1. Active role: bridge occupant (outside empty) -> rejected BEFORE --describe (0 describes).
+    {
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.expected_run_id = "run-bridge";
+        req.current_run_id = "run-bridge";
+        req.run_config = &*batch.config;
+        req.run_participant_base = batch.participant_base;
+        req.occupants = bridge_and_a;
+        req.registered_name = "D";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, batch.participant_base));
+        const IndividualStartPreparation prep = prepare_individual_start(req, opts);
+        CHECK(prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(prep.findings, "external-bus-connected", Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    }
+
+    // 2. Bridge inactive during prepare ([A] only -> Ready, 1 describe), then joins occupants
+    //    before spawn ([XlBridge, A]) -> revalidate_prepared_individual_start rejects.
+    {
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.expected_run_id = "run-bridge";
+        req.current_run_id = "run-bridge";
+        req.run_config = &*batch.config;
+        req.run_participant_base = batch.participant_base;
+        req.occupants = only_a;
+        req.registered_name = "D";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, batch.participant_base));
+        const IndividualStartPreparation prep = prepare_individual_start(req, opts);
+        CHECK(prep.ready());
+        CHECK_EQ(spy.calls, std::size_t{1});
+
+        IndividualRevalidationContext rev;
+        rev.expected_run_id = "run-bridge";
+        rev.current_run_id = "run-bridge";
+        rev.vehicle_config = &*batch.config;
+        rev.default_base = batch.participant_base;
+        rev.occupants = only_a;
+        CHECK(revalidate_prepared_individual_start(*prep.prepared, rev).ok);
+
+        rev.occupants = bridge_and_a;
+        const IndividualRevalidationResult blocked = revalidate_prepared_individual_start(*prep.prepared, rev);
+        CHECK(!blocked.ok);
+        CHECK(has_code(blocked.findings, "external-bus-connected", Severity::Error));
+
+        // 4. After XlBridge is reaped (removed from occupants), revalidation and a fresh Start succeed.
+        rev.occupants = only_a;
+        CHECK(revalidate_prepared_individual_start(*prep.prepared, rev).ok);
+
+        DescribeSpy retry_spy;
+        IndividualStartOptions retry_opts;
+        retry_opts.describe = retry_spy.wrap(describe_by_running(5000ms, batch.participant_base));
+        const IndividualStartPreparation retried = prepare_individual_start(req, retry_opts);
+        CHECK(retried.ready());
+        CHECK_EQ(retry_spy.calls, std::size_t{1});
+    }
+
+    // 3. Unstarted role: bridge definition (enabled: false, not in occupants) does NOT block
+    //    initial individual Start for D or existing pure-SIL Run Start.
+    const fs::path disabled_bridge_cfg = vehicle_dir / "disabled_bridge.yaml";
+    write_text(disabled_bridge_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: VehicleCAN, kind: can }\n"
+               "participants:\n"
+               "  - name: XlBridge\n"
+               "    role: bridge\n"
+               "    required: false\n"
+               "    enabled: false\n"
+               "    command: [./" +
+                   bridge_exe.filename().string() +
+                   ", --out-file, bridge_desc.json, --network, VehicleCAN, --xl-target, physical, --xl-channel, '1']\n"
+                   "  - name: A\n"
+                   "    command: [./" +
+                   ecu_a_exe.filename().string() +
+                   ", --out-file, a_desc.json]\n"
+                   "  - name: D\n"
+                   "    command: [./" +
+                   ecu_d_exe.filename().string() +
+                   ", --out-file, d_desc.json]\n"
+                   "    enabled: false\n");
+    {
+        DescribeSpy spy;
+        IndividualStartRequest initial_req;
+        initial_req.vehicle_config_path = process::utf8_from_path(disabled_bridge_cfg);
+        initial_req.registered_name = "D";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, vehicle_dir));
+        const IndividualStartPreparation prep = prepare_individual_start(initial_req, opts);
+        CHECK(prep.ready());
+        CHECK_EQ(spy.calls, std::size_t{1});
+        CHECK(prep.resolved_assignments == (std::vector<BusAssignment>{{"CAN0", "VehicleCAN"}}));
+
+        IndividualRevalidationContext rev;
+        rev.vehicle_config = &*prep.prepared->run_fixed_config;
+        rev.default_base = prep.prepared->run_participant_base;
+        CHECK(revalidate_prepared_individual_start(*prep.prepared, rev).ok);
+    }
+
+    // 5. Existing --connect (`outside` non-empty) rejection stays intact (0 describes & revalidate fail).
+    {
+        const std::vector<std::string> outside{"VehicleCAN"};
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.expected_run_id = "run-bridge";
+        req.current_run_id = "run-bridge";
+        req.run_config = &*batch.config;
+        req.run_participant_base = batch.participant_base;
+        req.occupants = only_a;
+        req.outside = outside;
+        req.registered_name = "D";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, batch.participant_base));
+        const IndividualStartPreparation prep = prepare_individual_start(req, opts);
+        CHECK(prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(prep.findings, "external-bus-connected", Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+
+        req.outside = {};
+        const IndividualStartPreparation ready = prepare_individual_start(req);
+        CHECK(ready.ready());
+        IndividualRevalidationContext rev;
+        rev.expected_run_id = "run-bridge";
+        rev.current_run_id = "run-bridge";
+        rev.vehicle_config = &*batch.config;
+        rev.default_base = batch.participant_base;
+        rev.occupants = only_a;
+        rev.outside = outside;
+        const IndividualRevalidationResult blocked = revalidate_prepared_individual_start(*ready.prepared, rev);
+        CHECK(!blocked.ok);
+        CHECK(has_code(blocked.findings, "external-bus-connected", Severity::Error));
+    }
+}

@@ -101,6 +101,19 @@ void check_run_level_eligibility(const IndividualStartContext& ctx, std::string_
                   "individual Start is not supported while a network is connected to an external bus", 0, who,
                   ctx.outside.front());
     }
+    else if (const auto bridge = std::find_if(
+                 ctx.occupants.begin(), ctx.occupants.end(),
+                 [](const ActiveOccupant& occ) { return occ.effective_participant.role == ParticipantRole::Bridge; });
+             bridge != ctx.occupants.end())
+    {
+        const std::string bridge_label = bridge->effective_participant.name.empty()
+                                             ? std::string{}
+                                             : " ('" + bridge->effective_participant.name + "')";
+        add_error(findings, "external-bus-connected",
+                  "individual Start is not supported while a bridge participant" + bridge_label +
+                      " is active in the run",
+                  0, who);
+    }
     const bool config_has_registry =
         ctx.vehicle_config != nullptr && ctx.vehicle_config->registry_uri.has_value() &&
         !ctx.vehicle_config->registry_uri->empty();

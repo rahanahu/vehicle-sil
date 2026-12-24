@@ -908,3 +908,134 @@ TEST_CASE(peer_start_config_scoped_c_plan_conflicts_occupancy_and_strict_warning
         CHECK(evaluate_individual_start(ctx, req, target_d, false, d_desc).ready());
     }
 }
+
+TEST_CASE(peer_start_config_active_bridge_occupant_and_outside_run_eligibility)
+{
+    SimulationConfig vehicle;
+    vehicle.networks = {make_bus("VehicleCAN", NetworkKind::Can, 1)};
+
+    ParticipantConfig bridge_row = make_row("XlBridge", /*enabled=*/false);
+    bridge_row.role = ParticipantRole::Bridge;
+    bridge_row.required = false;
+    bridge_row.command = {"./xl_bridge", "--network", "VehicleCAN", "--xl-target", "physical", "--xl-channel", "1"};
+    vehicle.participants.push_back(bridge_row);
+
+    const ParticipantConfig ecu_a = make_row("A", /*enabled=*/true);
+    vehicle.participants.push_back(ecu_a);
+
+    const ParticipantConfig ecu_d = make_row("D", /*enabled=*/false);
+    vehicle.participants.push_back(ecu_d);
+
+    const ParticipantResult a_desc =
+        make_described("A", 10ms, {NetworkDescription{"VehicleCAN", NetworkUse::Raw, {}}});
+    const ParticipantResult d_desc =
+        make_described("D", 10ms, {NetworkDescription{"CAN0", NetworkUse::Raw, {}}});
+
+    ParticipantConfig active_bridge_row = bridge_row;
+    active_bridge_row.enabled = true;
+    const ParticipantResult bridge_desc =
+        make_described("XlBridge", std::nullopt, {NetworkDescription{"VehicleCAN", NetworkUse::Raw, {}}},
+                       /*features=*/{}, /*with_control=*/false);
+
+    // 1. Unstarted role: bridge row in vehicle_config only (not in occupants):
+    //    both initial individual Start (empty occupants) and existing Run (occupants = {A}) allow D,
+    //    while starting XlBridge itself remains rejected as ineligible-peer.
+    {
+        IndividualStartContext initial_ctx;
+        initial_ctx.vehicle_config = &vehicle;
+        initial_ctx.has_run = false;
+        initial_ctx.launcher_version = "0.15.0";
+        CHECK(check_individual_target_eligibility(initial_ctx, IndividualStartTarget{"D"}).ok());
+        CHECK(evaluate_individual_start(initial_ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc).ready());
+        CHECK(has_code(check_individual_target_eligibility(initial_ctx, IndividualStartTarget{"XlBridge"}).findings,
+                       "ineligible-peer", Severity::Error));
+
+        const std::vector<ActiveOccupant> only_a = {ActiveOccupant{ecu_a, a_desc}};
+        IndividualStartContext run_ctx = initial_ctx;
+        run_ctx.has_run = true;
+        run_ctx.occupants = only_a;
+        CHECK(check_individual_target_eligibility(run_ctx, IndividualStartTarget{"D"}).ok());
+        CHECK(evaluate_individual_start(run_ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc).ready());
+    }
+
+    // 2. Active role: bridge in occupants with empty outside (--connect empty):
+    //    rejected BEFORE describe (check_individual_target_eligibility) and on re-evaluation
+    //    (evaluate_individual_start) with external-bus-connected.
+    {
+        const std::vector<ActiveOccupant> with_bridge = {
+            ActiveOccupant{active_bridge_row, bridge_desc},
+            ActiveOccupant{ecu_a, a_desc},
+        };
+        IndividualStartContext ctx;
+        ctx.vehicle_config = &vehicle;
+        ctx.has_run = true;
+        ctx.occupants = with_bridge;
+        ctx.launcher_version = "0.15.0";
+
+        const TargetEligibility elig = check_individual_target_eligibility(ctx, IndividualStartTarget{"D"});
+        CHECK(!elig.ok());
+        CHECK(has_code(elig.findings, "external-bus-connected", Severity::Error));
+
+        const IndividualStartEvaluation ev =
+            evaluate_individual_start(ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc);
+        CHECK(ev.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(ev.findings, "external-bus-connected", Severity::Error));
+
+        // Even a non-described (describe: false) active bridge occupant is rejected cleanly.
+        ParticipantConfig nodesc_bridge = active_bridge_row;
+        nodesc_bridge.describe = false;
+        ParticipantResult not_checked;
+        not_checked.status = ParticipantStatus::NotChecked;
+        const std::vector<ActiveOccupant> with_nodesc_bridge = {
+            ActiveOccupant{nodesc_bridge, not_checked},
+            ActiveOccupant{ecu_a, a_desc},
+        };
+        ctx.occupants = with_nodesc_bridge;
+        CHECK(has_code(check_individual_target_eligibility(ctx, IndividualStartTarget{"D"}).findings,
+                       "external-bus-connected", Severity::Error));
+        CHECK(has_code(evaluate_individual_start(ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc).findings,
+                       "external-bus-connected", Severity::Error));
+    }
+
+    // 3. Bridge starts after initial check -> re-evaluation rejects; after bridge is reaped
+    //    (removed from occupants), D is allowed again.
+    {
+        const std::vector<ActiveOccupant> only_a = {ActiveOccupant{ecu_a, a_desc}};
+        const std::vector<ActiveOccupant> with_bridge = {
+            ActiveOccupant{active_bridge_row, bridge_desc},
+            ActiveOccupant{ecu_a, a_desc},
+        };
+        IndividualStartContext ctx;
+        ctx.vehicle_config = &vehicle;
+        ctx.has_run = true;
+        ctx.occupants = only_a;
+        ctx.launcher_version = "0.15.0";
+        CHECK(evaluate_individual_start(ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc).ready());
+
+        ctx.occupants = with_bridge;
+        CHECK(has_code(evaluate_individual_start(ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc).findings,
+                       "external-bus-connected", Severity::Error));
+
+        ctx.occupants = only_a;
+        CHECK(evaluate_individual_start(ctx, IndividualStartTarget{"D"}, ecu_d, true, d_desc).ready());
+    }
+
+    // 4. Existing --connect (ctx.outside non-empty) rejection remains intact.
+    {
+        const std::vector<std::string> outside = {"VehicleCAN"};
+        const std::vector<ActiveOccupant> only_a = {ActiveOccupant{ecu_a, a_desc}};
+        IndividualStartContext ctx;
+        ctx.vehicle_config = &vehicle;
+        ctx.has_run = true;
+        ctx.occupants = only_a;
+        ctx.outside = outside;
+        ctx.launcher_version = "0.15.0";
+
+        const TargetEligibility elig = check_individual_target_eligibility(ctx, IndividualStartTarget{"D"});
+        CHECK(!elig.ok());
+        CHECK(has_code(elig.findings, "external-bus-connected", Severity::Error));
+        CHECK(std::any_of(elig.findings.begin(), elig.findings.end(), [](const Finding& f) {
+            return f.code == "external-bus-connected" && f.network == "VehicleCAN";
+        }));
+    }
+}
