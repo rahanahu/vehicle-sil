@@ -88,6 +88,7 @@ if(TARGET vehicle_sil_engine_ecu)
     WORK_DIR ${CMAKE_CURRENT_BINARY_DIR}/ecu_main
     SCENARIOS
       describe
+      initial_inputs
       j1939_node
       local
       signal

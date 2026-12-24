@@ -56,6 +56,7 @@ int main(int argc, char** argv)
 | `--map-network <シミュレーションの名前>=<実行ファイルの名前>` | `--registry-uri` のときだけ使えます。ECU のコードが `<実行ファイルの名前>` で作ったネットワークを、SIL Kit のネットワーク `<シミュレーションの名前>` につなぎます（[ネットワークの名前を替える](#ネットワークの名前を替える--map-network)）。 |
 | `--j1939-node <ネットワーク>=<設定>` | `--registry-uri` のときだけ使えます。この実行で、ECU の J1939 のノードのアドレスと NAME の欄を替えます（[J1939 のノードのアドレスと NAME を替える](#j1939-のノードのアドレスと-name-を替える--j1939-node)）。 |
 | `--sample-every-step` | `--registry-uri` のときだけ。コードの `sample_period` にかかわらず、ECU のステップごとに変数の値を送信します（[変数を公開する](#変数を公開する--registry-uri)）。 |
+| `--initial-inputs <path>` | `--registry-uri` のときだけ（`--no-control` との併用不可）。標準の制御トランスポート生成前かつ初回ステップ前に、バイナリの `control::wire` コマンドファイルから起動時の入力値を一度だけ適用します。 |
 | `--local --run-for-ms <ms>` | この ECU だけを、プロセス内の仮想バスの上で、仮想時間で `<ms>` ミリ秒（1 以上の整数）動かします。 |
 | `--name <name>` | `EcuMainOptions::name` の代わりの participant 名です（ASCII か UTF-8）。 |
 | `--help`（`-h`） | 使い方を標準出力に書いて、0 で終了します。 |
@@ -76,6 +77,7 @@ int main(int argc, char** argv)
 | `--silkit-config` | `--local` には付けられません（終了コード 4）。 |
 | `--map-network` | ネットワークごとに 1 回ずつ、何回でも書けます。 |
 | `--j1939-node` | ノードごとに 1 回ずつ、何回でも書けます。 |
+| `--initial-inputs` | `--describe`、`--local`、`--no-control` との併用、重複指定、空パスは終了コード 4 です。ファイルの欠落・読込不可・上限超過（64 KiB 超）・不正形式、不正・重複・失敗する書き込み、またはアプリ独自トランスポートがある場合は、標準の制御 Hello や初回ステップの前に終了コード 3 で失敗します。 |
 | `--local` | ECU を単体で確認するときに使います。 |
 | `--name` | `--describe` の `name` にも反映されます。 |
 | `--name` | 変わるのは名前だけで、J1939 の NAME、アドレス、変数の名前は同じです。 |
@@ -90,7 +92,7 @@ int main(int argc, char** argv)
 |---|---|
 | 0 | 終わった（`--describe` は JSON を書いた。`--registry-uri` はシミュレーションが終わった。`--local` は時間まで動いた） |
 | 1 | 実行中に ECU が失敗した（ステップの例外。`SimulationError`） |
-| 3 | 準備に失敗した（`App` のコンストラクターの例外、`EcuMainOptions` のエラー、registry に接続できない、シミュレーションが始まらない、標準出力に書けない、`--map-network` の実行ファイルの名前のネットワークを ECU が持たない、どのノードにも当たらない `--j1939-node`） |
+| 3 | 準備に失敗した（`App` のコンストラクターの例外、`EcuMainOptions` のエラー、registry に接続できない、シミュレーションが始まらない、標準出力に書けない、`--map-network` の実行ファイルの名前のネットワークを ECU が持たない、どのノードにも当たらない `--j1939-node`、`--initial-inputs` の読込・検証・適用に失敗した） |
 | 4 | 引数のエラー |
 | 130 | `--registry-uri` で、停止を求められた（[止まるよう求められたとき](#止まるよう求められたとき--registry-uri)） |
 
@@ -101,13 +103,13 @@ int main(int argc, char** argv)
 | `--describe`、`--registry-uri`、`--local` のどれもない | 引数がないときも同じです。 |
 | 3 つのうち 2 つ以上がある | |
 | 知らない引数 | `--name=X` の形も知らない引数です（値は空白で区切ります）。 |
-| 値のない `--name`、`--registry-uri`、`--run-for-ms`、`--start-timeout-ms` | 次が `--` で始まる引数のときも、値がないとみなします。 |
+| 値のない `--name`、`--registry-uri`、`--run-for-ms`、`--start-timeout-ms`、`--initial-inputs` | 次が `--` で始まる引数のときも、値がないとみなします。 |
 | 空の値 | |
 | ASCII でも UTF-8 でもない `--name` | Windows のコードページの名前などで、メッセージにバイト列を 16 進で表示します。 |
 | 同じ引数の 2 回目 | `--map-network` と `--j1939-node` は別です（[ネットワークの名前を替える](#ネットワークの名前を替える--map-network)、[J1939 のノードのアドレスと NAME を替える](#j1939-のノードのアドレスと-name-を替える--j1939-node)）。 |
 | `--map-network` の値のエラー | [ネットワークの名前を替える](#ネットワークの名前を替える--map-network) にあります。 |
 | `--j1939-node` の値のエラー、ぶつかる 2 つの `--j1939-node` | [J1939 のノードのアドレスと NAME を替える](#j1939-のノードのアドレスと-name-を替える--j1939-node) にあります。 |
-| `--registry-uri` のない `--map-network`、`--j1939-node`、`--sample-every-step` | |
+| `--registry-uri` のない `--map-network`、`--j1939-node`、`--sample-every-step`、`--initial-inputs` | `--initial-inputs` は `--no-control` との併用も拒否します。 |
 | `--run-for-ms` のない `--local`、`--local` のない `--run-for-ms` | |
 | `--registry-uri` のない `--start-timeout-ms` | |
 | 整数でない、0 の、または 10^12 を超える `--run-for-ms` と `--start-timeout-ms` | |
@@ -525,7 +527,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `control.wire_version` | メッセージの形式のバージョン（整数） |
 | `control.wire_revision` | 実行ファイルが書く、その形式の改訂番号（整数）。同じバージョンで改訂の違うランチャーも、変数をふつうに読み書きします。古い実行ファイルからは後の改訂で足したもの（改訂 1: 変数の利用状態）が届かないので、check が注記します（`control-link-revision`） |
 | `control.sample_period_ns` | 制御エージェントが変数をサンプリングする周期（整数ナノ秒、`AgentOptions::sample_period`、`0` は毎ステップ、未報告なら `null`）。正の周期よりステップ幅が短い ECU には check が注記します（`coarse-sample-period`） |
-| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を受け取ります。`ecu_main` の実行ファイルは、どの引数で呼んでも同じ一覧を出します |
+| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を受け取ります。`"initial-inputs"` は `--initial-inputs` を受け取ることを示し、`control` が非 `null` のときだけ含まれます（`--no-control` やアプリ独自トランスポートがあるときは省略） |
 
 キーのない JSON の読み方は次のとおりです。
 
@@ -657,7 +659,8 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
     "j1939-node",
     "sample-every-step",
     "describe-availability",
-    "autonomous-batch-start"
+    "autonomous-batch-start",
+    "initial-inputs"
   ]
 }
 ```

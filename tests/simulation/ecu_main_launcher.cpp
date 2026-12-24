@@ -22,7 +22,9 @@
 
 #include "vehicle_sil/cli/args.hpp"
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
+#include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/process/process.hpp"
 
@@ -31,8 +33,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
-#include <mutex>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <memory>
 #include <string>
@@ -165,7 +169,14 @@ void describe(const Options& o)
             "dashboard --describe --name Dashboard2 wrote:\n" + renamed);
     require(contains(renamed, "\"name\": \"dashboard.engine_speed\""), "the dashboard's variable is missing:\n" + renamed);
     require(contains(renamed, "\"sample_period_ns\": 5000000"), "the dashboard's sample_period_ns is missing:\n" + renamed);
+    require(contains(renamed, "\"initial-inputs\""), "dashboard --describe announces initial-inputs:\n" + renamed);
     log("CHECK dashboard --describe --name Dashboard2 -> ok");
+
+    const auto [noCtrlCode, noCtrl] = run(o, o.engine, {"--describe", "--no-control"}, "engine-describe-no-control");
+    require(noCtrlCode == 0, "engine --describe --no-control exited " + std::to_string(noCtrlCode) + ":\n" + noCtrl);
+    require(contains(noCtrl, "  \"control\": null,\n") && !contains(noCtrl, "\"initial-inputs\""),
+            "engine --describe --no-control omits initial-inputs:\n" + noCtrl);
+    log("CHECK engine --describe --no-control omits initial-inputs -> ok");
 }
 
 void local(const Options& o)
@@ -275,6 +286,225 @@ void j1939_node(const Options& o)
     require(first == 0 && second == 1,
             variable + ": Engine " + std::to_string(first) + ", Engine2 " + std::to_string(second) + " (expected 0 and 1)");
     log("CHECK --j1939-node puts the second engine's node at 0x01 -> ok");
+}
+
+fs::path write_command_file(const fs::path& path, std::vector<vehicle_sil::control::Write> writes)
+{
+    vehicle_sil::control::wire::CommandMessage message;
+    message.session = 0;
+    message.command.seq = 0;
+    message.command.at = std::nullopt;
+    message.command.late = vehicle_sil::control::LatePolicy::Reject;
+    message.command.writes = std::move(writes);
+    vehicle_sil::control::wire::Bytes bytes;
+    require(vehicle_sil::control::wire::encode_command(message, bytes), "encode_command failed");
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    require(out.good(), "could not write " + path.string());
+    return path;
+}
+
+void initial_inputs(const Options& o)
+{
+    const fs::path throttle_file = write_command_file(o.work_dir / "throttle_100.bin", {{"engine.throttle", 100.0}});
+    const fs::path disconnected_file = write_command_file(o.work_dir / "disconnected.bin", {{"ecu.connected", false}});
+    const fs::path bad_type_file = write_command_file(o.work_dir / "bad_type.bin", {{"engine.throttle", true}});
+    const fs::path corrupt_file = o.work_dir / "corrupt.bin";
+    {
+        std::ofstream out(corrupt_file, std::ios::binary);
+        out << "not-vscw";
+        require(out.good(), "could not write corrupt.bin");
+    }
+    const auto write_raw_file = [](const fs::path& path, const vehicle_sil::control::wire::Bytes& bytes) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        require(out.good(), "could not write " + path.string());
+        return path;
+    };
+    const auto encode_single = [](vehicle_sil::control::Write w) {
+        vehicle_sil::control::wire::CommandMessage msg;
+        msg.command.writes = {std::move(w)};
+        vehicle_sil::control::wire::Bytes bytes;
+        require(vehicle_sil::control::wire::encode_command(msg, bytes), "encode_command failed");
+        return bytes;
+    };
+    const auto rev_next = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+    auto rev2_standalone_bytes = encode_single({"ecu.connected", true});
+    rev2_standalone_bytes[7] = rev_next;
+    auto rev2_true_false_bytes = rev2_standalone_bytes;
+    {
+        const auto second = encode_single({"ecu.connected", false});
+        rev2_true_false_bytes.insert(rev2_true_false_bytes.end(), second.begin(), second.end());
+    }
+    auto rev2_false_true_bytes = encode_single({"ecu.connected", false});
+    rev2_false_true_bytes[7] = rev_next;
+    {
+        const auto second = encode_single({"ecu.connected", true});
+        rev2_false_true_bytes.insert(rev2_false_true_bytes.end(), second.begin(), second.end());
+    }
+    const fs::path rev2_standalone_file = write_raw_file(o.work_dir / "rev2_standalone.bin", rev2_standalone_bytes);
+    const fs::path rev2_true_false_file = write_raw_file(o.work_dir / "rev2_true_false.bin", rev2_true_false_bytes);
+    const fs::path rev2_false_true_file = write_raw_file(o.work_dir / "rev2_false_true.bin", rev2_false_true_bytes);
+
+    const auto run_pair = [&](const std::string& tag, const std::optional<fs::path>& init_file) {
+        const fs::path run_dir = o.work_dir / tag;
+        fs::create_directories(run_dir);
+        RegistryProcess registry(o.registry, run_dir);
+        const std::string& uri = registry.uri();
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = uri;
+        c.required_participants = {"Engine", "Dashboard"};
+        c.stop_at = 600ms;
+        c.time_control = vehicle_sil::TimeControlOptions{};
+        vehicle_sil::SimulationController controller(std::move(c));
+
+        vehicle_sil::control::Hub hub;
+        std::mutex mu;
+        std::shared_ptr<const vehicle_sil::control::Snapshot> first_snapshot;
+        hub.set_values_tap([&](const std::string& participant, const std::string&,
+                               const std::shared_ptr<const vehicle_sil::control::Snapshot>& sample) {
+            if (participant != "Engine")
+            {
+                return;
+            }
+            const std::lock_guard lock(mu);
+            if (!first_snapshot)
+            {
+                first_snapshot = sample;
+            }
+        });
+        vehicle_sil::control_silkit::HubTransport transport(hub, controller.runtime());
+        controller.set_start_window([&](const vehicle_sil::StartWindow& window) {
+            const auto report =
+                transport.wait_for_hellos({"Engine"}, window.deadline(), [&window] { return window.cancelled(); });
+            if (std::find(report.connected.begin(), report.connected.end(), "Engine") == report.connected.end())
+            {
+                throw std::runtime_error(tag + ": Engine control hub never became ready");
+            }
+        });
+
+        const std::string start_timeout_ms = std::to_string(o.timeout.count());
+        std::vector<std::string> engine_args{"--registry-uri", uri, "--start-timeout-ms", start_timeout_ms,
+                                             "--sample-every-step"};
+        if (init_file)
+        {
+            engine_args.push_back("--initial-inputs");
+            engine_args.push_back(init_file->string());
+        }
+        const auto deadline = std::chrono::steady_clock::now() + o.timeout;
+        ChildProcess engine(o.engine, engine_args, run_dir / "engine.log");
+        ChildProcess dashboard(o.dashboard, {"--registry-uri", uri, "--start-timeout-ms", start_timeout_ms},
+                               run_dir / "dashboard.log");
+        controller.start(o.timeout);
+        const auto end = controller.wait_until_finished(o.timeout);
+        const auto engineCode = wait_or_kill(engine, deadline);
+        const auto dashboardCode = wait_or_kill(dashboard, deadline);
+        hub.set_values_tap({});
+        if (end != SilKit::Services::Orchestration::ParticipantState::Shutdown || engineCode != 0 || dashboardCode != 0)
+        {
+            dump_log(run_dir / "engine.log");
+            dump_log(run_dir / "dashboard.log");
+            throw std::runtime_error(tag + ": shutdown failed or exit codes: engine " + exit_code_text(engineCode) +
+                                     ", dashboard " + exit_code_text(dashboardCode));
+        }
+        std::optional<double> first_throttle;
+        std::shared_ptr<const vehicle_sil::control::Snapshot> snap;
+        {
+            const std::lock_guard lock(mu);
+            snap = first_snapshot;
+        }
+        require(snap != nullptr, tag + ": hub received no Engine sample");
+        require(snap->time == vehicle_sil::SimTime{},
+                tag + ": first Engine sample time expected 0 ns, got " +
+                    std::to_string(snap->time.time_since_epoch().count()) + " ns");
+        for (const auto& peer : hub.peers())
+        {
+            if (peer.participant != "Engine")
+            {
+                continue;
+            }
+            for (std::size_t i = 0; i < peer.schema.size() && i < snap->values.size(); ++i)
+            {
+                if (peer.schema[i].name == "engine.throttle")
+                {
+                    if (const auto* v = std::get_if<double>(&snap->values[i]))
+                    {
+                        first_throttle = *v;
+                    }
+                }
+            }
+        }
+        return std::pair<std::optional<double>, std::string>{first_throttle, lf(read_file(run_dir / "dashboard.log"))};
+    };
+
+    // 1. With --initial-inputs engine.throttle=100: first sample is 100 and Dashboard receives 2050 rpm by 500 ms.
+    const auto [initThrottle, initDash] = run_pair("with_init", throttle_file);
+    require(initThrottle && *initThrottle == 100.0,
+            "first Engine sample throttle expected 100.0, got " +
+                (initThrottle ? std::to_string(*initThrottle) : std::string("none")));
+    require(initDash == "t=0 ms engine speed 0 rpm (0 messages)\n"
+                        "t=500 ms engine speed 2050 rpm (5 messages)\n",
+            "with_init dashboard output:\n" + initDash);
+    log("CHECK real child with --initial-inputs sees throttle=100 from step 0 -> ok");
+
+    // 2. Next fresh child omitting --initial-inputs starts with default throttle=20 (1200 rpm at 500 ms).
+    const auto [defaultThrottle, defaultDash] = run_pair("without_init", std::nullopt);
+    require(defaultThrottle && *defaultThrottle == 20.0,
+            "fresh Engine sample throttle expected 20.0, got " +
+                (defaultThrottle ? std::to_string(*defaultThrottle) : std::string("none")));
+    require(defaultDash == "t=0 ms engine speed 0 rpm (0 messages)\n"
+                           "t=500 ms engine speed 1200 rpm (5 messages)\n",
+            "without_init dashboard output:\n" + defaultDash);
+    log("CHECK fresh child omitting --initial-inputs uses default throttle=20 -> ok");
+
+    // 3. With --initial-inputs ecu.connected=false: Dashboard receives 0 messages.
+    const auto [discThrottle, discDash] = run_pair("disconnected", disconnected_file);
+    require(discThrottle.has_value(), "disconnected Engine still reports control samples");
+    require(discDash == "t=0 ms engine speed 0 rpm (0 messages)\n"
+                        "t=500 ms engine speed 0 rpm (0 messages)\n",
+            "disconnected dashboard output:\n" + discDash);
+    log("CHECK real child with --initial-inputs ecu.connected=false blocks initial TX -> ok");
+
+    // 4. Child failure exit codes (3 for missing/corrupt/invalid/future-revision file, 4 for bad CLI combinations).
+    {
+        const fs::path fail_dir = o.work_dir / "failures";
+        fs::create_directories(fail_dir);
+        RegistryProcess registry(o.registry, fail_dir);
+        const std::string& uri = registry.uri();
+        vehicle_sil::ParticipantRuntimeOptions obs_opts;
+        obs_opts.participant_name = "ObserverHub";
+        obs_opts.registry_uri = uri;
+        vehicle_sil::ParticipantRuntime obs_runtime(obs_opts);
+        vehicle_sil::control::Hub obs_hub;
+        vehicle_sil::control_silkit::HubTransport obs_transport(obs_hub, obs_runtime);
+        for (const auto& [label, path] : std::vector<std::pair<std::string, fs::path>>{
+                 {"missing", o.work_dir / "missing.bin"},
+                 {"corrupt", corrupt_file},
+                 {"bad_type", bad_type_file},
+                 {"rev2_standalone", rev2_standalone_file},
+                 {"rev2_true_false", rev2_true_false_file},
+                 {"rev2_false_true", rev2_false_true_file}})
+        {
+            const auto [code, out] =
+                run(o, o.engine, {"--registry-uri", uri, "--initial-inputs", path.string()}, "fail-" + label);
+            require(code == 3, "fail-" + label + " expected exit 3, got " + std::to_string(code) + ":\n" + out);
+            if (label.rfind("rev2_", 0) == 0)
+            {
+                require(contains(out, "revision"), "fail-" + label + " should mention revision:\n" + out);
+            }
+        }
+        require(obs_hub.peers().empty(), "failed children must not publish standard Agent Hello");
+        for (const auto& [label, args] : std::vector<std::pair<std::string, std::vector<std::string>>>{
+                 {"describe", {"--describe", "--initial-inputs", throttle_file.string()}},
+                 {"local", {"--local", "--run-for-ms", "10", "--initial-inputs", throttle_file.string()}},
+                 {"no_control", {"--registry-uri", uri, "--no-control", "--initial-inputs", throttle_file.string()}},
+             })
+        {
+            const auto [code, out] = run(o, o.engine, args, "usage-" + label);
+            require(code == 4, "usage-" + label + " expected exit 4, got " + std::to_string(code) + ":\n" + out);
+        }
+        log("CHECK real child failure exit codes (3 setup, 4 usage) -> ok");
+    }
 }
 
 void usage(const Options& o)
@@ -454,6 +684,10 @@ int main(int argc, char** argv)
         else if (o.scenario == "j1939_node")
         {
             j1939_node(o);
+        }
+        else if (o.scenario == "initial_inputs")
+        {
+            initial_inputs(o);
         }
         else if (o.scenario == "usage")
         {
