@@ -14,8 +14,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -98,13 +100,15 @@ private:
 struct CanReceiver
 {
     can::ICanController* controller = nullptr;
+    std::optional<SilKit::Services::HandlerId> handler_id;
     mutable std::mutex mutex;
     std::vector<ObservedCanFrame> frames;
 
     CanReceiver(ParticipantRuntime& runtime, const std::string& controller_name, const std::string& network_name)
     {
         controller = runtime.participant().CreateCanController(controller_name, network_name);
-        controller->AddFrameHandler(
+        runtime.add_communication_ready_handler([ctrl = controller] { ctrl->Start(); });
+        handler_id = controller->AddFrameHandler(
             [this, &runtime](can::ICanController*, const can::CanFrameEvent& event) {
                 if (event.frame.canId != kProbeCanId || event.frame.dataField.empty())
                 {
@@ -118,7 +122,21 @@ struct CanReceiver
                 });
             },
             static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
-        runtime.add_communication_ready_handler([ctrl = controller] { ctrl->Start(); });
+    }
+
+    ~CanReceiver()
+    {
+        if (controller && handler_id)
+        {
+            try
+            {
+                controller->RemoveFrameHandler(*handler_id);
+            }
+            catch (...)
+            {
+                // Best-effort cleanup during unwinding.
+            }
+        }
     }
 
     [[nodiscard]] std::vector<ObservedCanFrame> snapshot() const
@@ -162,18 +180,47 @@ void run_single_join_can_case(SimDuration hold_at, bool with_existing_x)
     CanReceiver rx(controller.runtime(), "CanC", "CAN1");
 
     std::unique_ptr<ParticipantRuntime> x;
+    std::exception_ptr x_start_error;
     std::thread start_x;
     if (with_existing_x)
     {
         x = std::make_unique<ParticipantRuntime>(autonomous_batch_options("X", registry.uri, 5ms));
         x->set_step_handler([](SimTime, SimDuration) {});
-        start_x = std::thread([&] { x->start(scaled_timeout(60s)); });
+        start_x = std::thread([&] {
+            try
+            {
+                x->start(scaled_timeout(60s), [&] { return x->stop_requested() ? std::string("cleanup") : std::string(); });
+            }
+            catch (...)
+            {
+                x_start_error = std::current_exception();
+            }
+        });
     }
 
-    controller.start(scaled_timeout(60s));
+    try
+    {
+        controller.start(scaled_timeout(60s));
+    }
+    catch (...)
+    {
+        if (x)
+        {
+            x->request_stop("cleanup");
+        }
+        if (start_x.joinable())
+        {
+            start_x.join();
+        }
+        throw;
+    }
     if (start_x.joinable())
     {
         start_x.join();
+    }
+    if (x_start_error)
+    {
+        std::rethrow_exception(x_start_error);
     }
 
     CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{hold_at}));
@@ -184,14 +231,15 @@ void run_single_join_can_case(SimDuration hold_at, bool with_existing_x)
         CHECK(eventually([&] { return x->steps_completed() >= expected_x_steps; }, 30s));
     }
 
+    // Callback state must outlive ParticipantRuntime so ~ParticipantRuntime() stops SIL Kit before destruction.
+    std::mutex steps_mutex;
+    std::vector<ObservedStep> b_steps;
+    std::uint8_t accum = 0;
     ParticipantRuntime b(autonomous_options("B", registry.uri, 5ms));
     can::ICanController* can_b = b.participant().CreateCanController("CanB", "CAN1");
     b.add_communication_ready_handler([can_b] { can_b->Start(); });
 
-    std::mutex steps_mutex;
-    std::vector<ObservedStep> b_steps;
-    std::uint8_t accum = 0;
-    b.set_step_handler([&](SimTime now, SimDuration) {
+    b.set_step_handler([&, can_b](SimTime now, SimDuration) {
         accum = static_cast<std::uint8_t>(accum + 11u);
         send_probe_frame(can_b, accum);
         const std::lock_guard lock(steps_mutex);
@@ -299,17 +347,19 @@ TEST_CASE(hop_on_boundary_two_joiners_both_orders_and_latecomer_resend)
         controller->start(scaled_timeout(60s));
         CHECK(controller->wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{5ms}));
 
-        ParticipantRuntime b(autonomous_options("B", registry.uri, 5ms));
-        ParticipantRuntime d(autonomous_options("D", registry.uri, 10ms));
+        // Callback state must outlive b, d, and e so ~ParticipantRuntime() stops SIL Kit before destruction.
         std::atomic<bool> b_ready{false};
         std::atomic<bool> d_ready{false};
-        b.set_communication_ready_handler_async([&] { b_ready.store(true, std::memory_order_release); });
-        d.set_communication_ready_handler_async([&] { d_ready.store(true, std::memory_order_release); });
-
         std::mutex steps_mutex;
         std::vector<std::int64_t> times_b;
         std::vector<std::int64_t> times_d;
         std::vector<std::int64_t> times_e;
+
+        ParticipantRuntime b(autonomous_options("B", registry.uri, 5ms));
+        ParticipantRuntime d(autonomous_options("D", registry.uri, 10ms));
+        b.set_communication_ready_handler_async([&] { b_ready.store(true, std::memory_order_release); });
+        d.set_communication_ready_handler_async([&] { d_ready.store(true, std::memory_order_release); });
+
         b.set_step_handler([&](SimTime now, SimDuration) {
             const std::lock_guard lock(steps_mutex);
             times_b.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
@@ -319,13 +369,16 @@ TEST_CASE(hop_on_boundary_two_joiners_both_orders_and_latecomer_resend)
             times_d.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
         });
 
+        std::exception_ptr b_start_error;
+        std::exception_ptr d_start_error;
         std::thread start_b([&] {
             try
             {
                 b.start(scaled_timeout(60s));
             }
-            catch (const std::exception&)
+            catch (...)
             {
+                b_start_error = std::current_exception();
             }
         });
         std::thread start_d([&] {
@@ -333,8 +386,9 @@ TEST_CASE(hop_on_boundary_two_joiners_both_orders_and_latecomer_resend)
             {
                 d.start(scaled_timeout(60s));
             }
-            catch (const std::exception&)
+            catch (...)
             {
+                d_start_error = std::current_exception();
             }
         });
         struct JoinGuard
@@ -378,9 +432,15 @@ TEST_CASE(hop_on_boundary_two_joiners_both_orders_and_latecomer_resend)
         ParticipantRuntime* second = release_b_first ? &d : &b;
         std::thread& first_thread = release_b_first ? start_b : start_d;
         std::thread& second_thread = release_b_first ? start_d : start_b;
+        std::exception_ptr& first_error = release_b_first ? b_start_error : d_start_error;
+        std::exception_ptr& second_error = release_b_first ? d_start_error : b_start_error;
 
         CHECK(first->complete_communication_ready());
         first_thread.join();
+        if (first_error)
+        {
+            std::rethrow_exception(first_error);
+        }
         CHECK(controller->runtime().wait_for_peer(first->name(), is_running, scaled_timeout(30s)));
         CHECK_EQ(first->steps_completed(), 0u);
 
@@ -394,9 +454,9 @@ TEST_CASE(hop_on_boundary_two_joiners_both_orders_and_latecomer_resend)
 
         // Latecomer E joins while `first` has announced 5 ms but has not yet executed any step.
         // Hold E at 5 ms, then at 15 ms, so the remaining peers advance in lockstep to 15 ms.
-        ParticipantRuntime e(autonomous_options("E", registry.uri, 5ms));
         std::atomic<std::int64_t> hold_limit_ms{5};
         std::atomic<std::int64_t> e_holding_ms{-1};
+        ParticipantRuntime e(autonomous_options("E", registry.uri, 5ms));
         e.set_step_handler([&](SimTime now, SimDuration) {
             const std::lock_guard lock(steps_mutex);
             times_e.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
@@ -418,6 +478,10 @@ TEST_CASE(hop_on_boundary_two_joiners_both_orders_and_latecomer_resend)
         // Release `second`: all three must execute their first step at 5 ms.
         CHECK(second->complete_communication_ready());
         second_thread.join();
+        if (second_error)
+        {
+            std::rethrow_exception(second_error);
+        }
 
         CHECK(eventually([&] {
             const std::lock_guard lock(steps_mutex);
@@ -461,8 +525,8 @@ TEST_CASE(hop_on_boundary_coordinated_join_aborts_and_wall_clock_coupled_hop_on_
     // 1. Coordinated positive-time join at 1 period (5 ms) is rejected before executing any step.
     {
         const InProcessRegistry registry;
-        ParticipantRuntime a(autonomous_options("A", registry.uri, 5ms));
         std::atomic<bool> a_at_5ms{false};
+        ParticipantRuntime a(autonomous_options("A", registry.uri, 5ms));
         a.set_step_handler([&](SimTime now, SimDuration) {
             if (now >= SimTime{5ms})
             {
@@ -479,10 +543,11 @@ TEST_CASE(hop_on_boundary_coordinated_join_aborts_and_wall_clock_coupled_hop_on_
         c.time_control = TimeControlOptions{.step = 5ms, .start_paused = false};
         SimulationController controller(c);
 
-        ParticipantRuntime coord(coordinated_options("CoordPeer", registry.uri, VirtualTimeOptions{5ms}));
         std::atomic<int> coord_steps{0};
+        ParticipantRuntime coord(coordinated_options("CoordPeer", registry.uri, VirtualTimeOptions{5ms}));
         coord.set_step_handler([&](SimTime, SimDuration) { ++coord_steps; });
 
+        std::exception_ptr coord_unexpected_error;
         std::thread start_coord([&] {
             try
             {
@@ -490,6 +555,11 @@ TEST_CASE(hop_on_boundary_coordinated_join_aborts_and_wall_clock_coupled_hop_on_
             }
             catch (const std::exception&)
             {
+                // Coordinated join at 1 period is expected to abort during startup.
+            }
+            catch (...)
+            {
+                coord_unexpected_error = std::current_exception();
             }
         });
         try
@@ -498,8 +568,22 @@ TEST_CASE(hop_on_boundary_coordinated_join_aborts_and_wall_clock_coupled_hop_on_
         }
         catch (const std::exception&)
         {
+            // Coordinated join at 1 period is expected to abort during startup.
+        }
+        catch (...)
+        {
+            coord.request_stop("cleanup");
+            if (start_coord.joinable())
+            {
+                start_coord.join();
+            }
+            throw;
         }
         start_coord.join();
+        if (coord_unexpected_error)
+        {
+            std::rethrow_exception(coord_unexpected_error);
+        }
 
         CHECK(coord.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
         CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
@@ -527,9 +611,9 @@ TEST_CASE(hop_on_boundary_coordinated_join_aborts_and_wall_clock_coupled_hop_on_
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{5ms}));
 
         const std::string wall_clock_cfg = R"({"Experimental": {"TimeSynchronization": {"AnimationFactor": 1.0}}})";
-        ParticipantRuntime b(autonomous_options("WallClockB", registry.uri, 5ms, wall_clock_cfg));
         std::mutex steps_mutex;
         std::vector<ObservedStep> b_steps;
+        ParticipantRuntime b(autonomous_options("WallClockB", registry.uri, 5ms, wall_clock_cfg));
         b.set_step_handler([&](SimTime now, SimDuration) {
             const std::lock_guard lock(steps_mutex);
             b_steps.push_back(ObservedStep{
