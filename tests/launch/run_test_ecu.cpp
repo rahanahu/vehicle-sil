@@ -63,6 +63,18 @@
 //   reject-y-80             with parallel-variables, throws from the setter when Y == 80
 //   reject-switch-true      with parallel-variables, throws from the setter when switch == true
 //   step-ms <n>             overrides this ECU's step period to <n> ms (takes precedence over test-ecu-step-ms)
+//   step-variables          declares outputs "first_step_ms", "last_step_ms", and "step_count",
+//                           updated on every ECU step (independent of 10 ms periodic ticks)
+//   wait-file-before-connect <file>  before connecting to SIL Kit (not for --describe), waits until <file> exists
+//   exit-before-start <code>         after connecting to SIL Kit and before StartLifecycle (not for --describe),
+//                                    exits at once with <code>
+//   exit-on-file <file> <code>       after step 0, watches for <file> and calls std::_Exit(<code>) once it exists
+//   exit-on-stop <code>              registers a runtime stop observer that calls std::_Exit(<code>) before
+//                                    delivering SIL Kit Stop/Shutdown (exercises post-reap unconfirmed-Shutdown check)
+//   clean-stop-on-file <file>        after step 0, watches for <file> and calls Peer::request_stop() once it exists
+//   clean-stop-at-ms <t>             in its step at <t> ms, calls Peer::request_stop() (voluntary clean Shutdown)
+//   mark-at-ms <t> <file>            in its step at <t> ms (before faults), writes "<t>\n" atomically to <file>
+//   gate-at-ms <t> <in> <go>         in its step at <t> ms, writes "<t>\n" atomically to <in> and waits until <go> exists
 //   glitch <t>              declares the output "healthy": true, but false in the one step of the ECU
 //                           that begins at <t> ms (with a step of 1 ms, shorter than the 10 ms between
 //                           two samples of an ECU that sends them as its code says)
@@ -94,14 +106,17 @@
 #include "spawn_sleeper.hpp"
 
 #include "vehicle_sil/core/participant_runtime.hpp"
+#include "vehicle_sil/peer/peer.hpp"
 #include "vehicle_sil/simulation/ecu_main.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <optional>
@@ -150,10 +165,30 @@ extern "C" void on_stop(int signal)
 }
 #endif
 
+bool wait_for_file(const std::string& path, const std::atomic<bool>* stop = nullptr)
+{
+    const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(std::chrono::seconds(60));
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (stop != nullptr && stop->load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec) && !ec)
+        {
+            return true;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    return false;
+}
+
 class TestEcu
 {
 public:
-    explicit TestEcu(vehicle_sil::Ecu& ecu) : name_(ecu.describe().name)
+    TestEcu(vehicle_sil::Ecu& ecu, bool for_run) :
+      name_(ecu.describe().name), peer_(dynamic_cast<vehicle_sil::Peer*>(&ecu))
     {
         std::ifstream in(name_ + ".behaviour");
         std::string word;
@@ -420,6 +455,94 @@ public:
                 long long ignored = 0;
                 in >> ignored;
             }
+            else if (word == "step-variables")
+            {
+                step_variables_ = true;
+            }
+            else if (word == "wait-file-before-connect")
+            {
+                std::string ignored;
+                in >> ignored;
+            }
+            else if (word == "exit-before-start")
+            {
+                int code = 0;
+                in >> code;
+                exit_before_start_ = code;
+            }
+            else if (word == "exit-on-file")
+            {
+                in >> exit_on_file_ >> exit_on_file_code_;
+            }
+            else if (word == "exit-on-stop")
+            {
+                int code = 0;
+                in >> code;
+                exit_on_stop_ = code;
+            }
+            else if (word == "clean-stop-on-file")
+            {
+                in >> clean_stop_on_file_;
+            }
+            else if (word == "clean-stop-at-ms")
+            {
+                in >> clean_stop_at_;
+            }
+            else if (word == "mark-at-ms")
+            {
+                in >> mark_at_ >> mark_file_;
+            }
+            else if (word == "gate-at-ms")
+            {
+                in >> gate_at_ >> gate_entered_file_ >> gate_release_file_;
+            }
+        }
+        if (mark_at_ >= 0 && !mark_file_.empty())
+        {
+            ecu.on_step([this](vehicle_sil::SimTime now) {
+                const long long ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                if (ms == mark_at_)
+                {
+                    vehicle_sil::test::write_text_atomic(mark_file_, std::to_string(ms) + "\n");
+                }
+            });
+        }
+        if (gate_at_ >= 0 && !gate_entered_file_.empty() && !gate_release_file_.empty())
+        {
+            ecu.on_step([this](vehicle_sil::SimTime now) {
+                const long long ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                if (ms == gate_at_)
+                {
+                    vehicle_sil::test::write_text_atomic(gate_entered_file_, std::to_string(ms) + "\n");
+                    static_cast<void>(wait_for_file(gate_release_file_));
+                }
+            });
+        }
+        if (step_variables_)
+        {
+            ecu.output("first_step_ms", &first_step_ms_);
+            ecu.output("last_step_ms", &last_step_ms_);
+            ecu.output("step_count", &step_count_);
+            ecu.on_step([this](vehicle_sil::SimTime now) {
+                const std::int64_t ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                if (first_step_ms_ < 0)
+                {
+                    first_step_ms_ = ms;
+                }
+                last_step_ms_ = ms;
+                ++step_count_;
+            });
+        }
+        if (for_run && exit_before_start_)
+        {
+            std::_Exit(*exit_before_start_);
+        }
+        if (for_run && exit_on_stop_ && peer_ != nullptr)
+        {
+            peer_->runtime().set_stop_observer([code = *exit_on_stop_] { std::_Exit(code); });
         }
         if (parallel_vars_ && log_writes_)
         {
@@ -460,6 +583,24 @@ public:
                     std::this_thread::sleep_for(std::chrono::milliseconds(after));
                     std::_Exit(code);
                 }).detach();
+            }
+            if (!exit_on_file_.empty())
+            {
+                exit_watcher_ = std::thread([this] {
+                    if (wait_for_file(exit_on_file_, &stop_watchers_))
+                    {
+                        std::_Exit(exit_on_file_code_);
+                    }
+                });
+            }
+            if (!clean_stop_on_file_.empty() && peer_ != nullptr)
+            {
+                clean_stop_watcher_ = std::thread([this] {
+                    if (wait_for_file(clean_stop_on_file_, &stop_watchers_))
+                    {
+                        peer_->request_stop("test clean stop");
+                    }
+                });
             }
         });
         ecu.every(10ms, [this](vehicle_sil::SimTime now) {
@@ -504,6 +645,10 @@ public:
             {
                 std::_Exit(exit_code_);
             }
+            if (ms == clean_stop_at_ && peer_ != nullptr)
+            {
+                peer_->request_stop("test voluntary clean stop at " + std::to_string(ms) + " ms");
+            }
             while (ms == hang_at_)
             {
                 std::this_thread::sleep_for(1s);
@@ -519,6 +664,15 @@ public:
 
     ~TestEcu()
     {
+        stop_watchers_.store(true, std::memory_order_release);
+        if (exit_watcher_.joinable())
+        {
+            exit_watcher_.join();
+        }
+        if (clean_stop_watcher_.joinable())
+        {
+            clean_stop_watcher_.join();
+        }
         if (ran_ && linger_ > 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(linger_));
@@ -618,10 +772,29 @@ private:
     }
 
     std::string name_;
+    vehicle_sil::Peer* peer_ = nullptr;
     bool pid_ = false;
+    bool step_variables_ = false;
+    std::int64_t first_step_ms_ = -1;
+    std::int64_t last_step_ms_ = -1;
+    std::int64_t step_count_ = 0;
+    std::optional<int> exit_before_start_;
+    std::optional<int> exit_on_stop_;
+    std::string exit_on_file_;
+    int exit_on_file_code_ = 0;
+    std::string clean_stop_on_file_;
+    std::atomic<bool> stop_watchers_{false};
+    std::thread exit_watcher_;
+    std::thread clean_stop_watcher_;
     std::string grandchild_;
     long long exit_at_ = -1;
     int exit_code_ = 0;
+    long long clean_stop_at_ = -1;
+    long long mark_at_ = -1;
+    std::string mark_file_;
+    long long gate_at_ = -1;
+    std::string gate_entered_file_;
+    std::string gate_release_file_;
     long long throw_at_ = -1;
     long long hang_at_ = -1;
     long long slow_ = 0;
@@ -711,6 +884,7 @@ int main(int argc, char** argv)
             name = argv[i + 1];
         }
     }
+    std::string wait_before_connect;
     if (std::ifstream behaviour(name + ".behaviour"); behaviour)
     {
         for (std::string word; behaviour >> word;)
@@ -719,7 +893,15 @@ int main(int argc, char** argv)
             {
                 behaviour >> step;
             }
+            else if (word == "wait-file-before-connect")
+            {
+                behaviour >> wait_before_connect;
+            }
         }
+    }
+    if (!describe && !wait_before_connect.empty())
+    {
+        static_cast<void>(wait_for_file(wait_before_connect));
     }
     if (std::ifstream old("test-ecu-old"); old)
     {
@@ -764,5 +946,5 @@ int main(int argc, char** argv)
     std::signal(SIGTERM, on_stop);
 #endif
     return vehicle_sil::ecu_main<TestEcu>(static_cast<int>(args.size()), args.data(),
-                                          {.name = "TestEcu", .step = std::chrono::milliseconds(step)});
+                                          {.name = "TestEcu", .step = std::chrono::milliseconds(step)}, !describe);
 }

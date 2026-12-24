@@ -412,6 +412,8 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       control_metrics
       crash
       disabled
+      autonomous_batch_start
+      autonomous_batch_failures
       docs
       dynamic_scenarios
       ended_early

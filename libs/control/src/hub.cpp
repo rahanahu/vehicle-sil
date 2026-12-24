@@ -254,6 +254,29 @@ std::string join_peer_names(const std::vector<std::string>& names)
     return out;
 }
 
+bool check_expected_connection(const std::string& peer, ConnectionId current,
+                               const std::map<std::string, ConnectionId>& expected, std::string& why)
+{
+    const auto it = expected.find(peer);
+    if (it == expected.end())
+    {
+        why = "peer '" + peer + "' has no expected connection";
+        return false;
+    }
+    if (it->second == 0)
+    {
+        why = "peer '" + peer + "' has invalid expected connection 0";
+        return false;
+    }
+    if (it->second != current)
+    {
+        why = "peer '" + peer + "' connection changed (expected " + std::to_string(it->second)
+              + ", current " + std::to_string(current) + ")";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 Hub::Hub(HubOptions options) : options_(options), next_seq_(options.first_seq.value_or(default_first_seq()))
@@ -1312,6 +1335,16 @@ bool Hub::forget_peer(const std::string& peer)
 
 std::uint64_t Hub::write(OperationRequest request)
 {
+    return write_impl(std::move(request), nullptr);
+}
+
+std::uint64_t Hub::write_bound(OperationRequest request, const std::map<std::string, ConnectionId>& expected)
+{
+    return write_impl(std::move(request), &expected);
+}
+
+std::uint64_t Hub::write_impl(OperationRequest request, const std::map<std::string, ConnectionId>* expected)
+{
     if (request.writes.empty())
     {
         throw std::invalid_argument("write requires at least one variable");
@@ -1412,6 +1445,10 @@ std::uint64_t Hub::write(OperationRequest request)
         else if (!entry->second.info.connected)
         {
             why = "peer '" + t.result.peer + "' is disconnected";
+        }
+        else if (expected != nullptr && !check_expected_connection(t.result.peer, entry->second.connection, *expected, why))
+        {
+            // Target settles as Invalid with applied_writes = 0 and failed_write empty.
         }
         else
         {

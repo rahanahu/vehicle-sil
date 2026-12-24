@@ -28,7 +28,8 @@ struct CommandLine
     bool describe = false;
     bool local = false;
     bool no_control = false;
-    bool sample_every_step = false; ///< --sample-every-step
+    bool sample_every_step = false;      ///< --sample-every-step
+    bool autonomous_batch_start = false; ///< --autonomous-batch-start
     std::optional<std::string> registry_uri;
     std::optional<std::string> name;
     std::optional<std::string> silkit_config;

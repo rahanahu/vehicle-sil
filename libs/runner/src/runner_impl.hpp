@@ -35,11 +35,39 @@
 
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace vehicle_sil::runner::detail {
+
+/// Operations used by find_unconfirmed_shutdown_exit() so tests can drive exact peer-state,
+/// interrupt, and deadline orderings against the production post-reap judgment logic.
+struct UnconfirmedShutdownCheck
+{
+    std::function<PeerStatus(const std::string&)> peer_status;
+    std::function<void()> refresh_peer_statuses;
+    std::function<bool(const std::string&, const std::function<bool(const PeerStatus&)>&, std::chrono::milliseconds)>
+        wait_for_peer;
+    std::function<bool()> cut_short;
+    std::function<std::chrono::steady_clock::time_point()> now;
+};
+
+struct UnconfirmedShutdownCandidate
+{
+    std::string name;
+    PeerStatus status;
+};
+
+/// Post-reap Fix B check for autonomous batch-start mode: finds a required managed participant
+/// that naturally exited with code 0 without confirmed SIL Kit Shutdown, preferring a confirmed
+/// ParticipantState::Error over an earlier unconfirmed (unknown/non-terminal) observation.
+/// Shares `stop_deadline`; `cut_short()` only skips additional waiting, never judgment.
+[[nodiscard]] std::optional<UnconfirmedShutdownCandidate> find_unconfirmed_shutdown_exit(
+    const std::vector<ParticipantRun>& participants, std::chrono::steady_clock::time_point stop_deadline,
+    const UnconfirmedShutdownCheck& ops);
 
 /// What a run has of SIL Kit, with its hub (run_connection.hpp).
 using RunConnection = ConnectionOf<control::Hub, SilKit::Vendor::Vector::ISilKitRegistry, SimulationController,

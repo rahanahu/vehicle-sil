@@ -187,6 +187,7 @@ Peer::Peer(PeerOptions options) :
     runtimeOptions.name_in_use_wait = options_.name_in_use_wait;
     runtimeOptions.lifecycle_mode = options_.lifecycle;
     runtimeOptions.virtual_time = options_.virtual_time;
+    runtimeOptions.wait_for_controller_ready = options_.wait_for_controller_ready;
     if (options_.virtual_time)
     {
         if (options_.virtual_time->end && *options_.virtual_time->end <= SimTime{})
@@ -977,7 +978,8 @@ void Peer::on_step(std::function<void(SimTime now)> fn)
 void Peer::every(SimDuration period, std::function<void(SimTime now)> fn)
 {
     require_not_started("every()");
-    step_functions_.push_back(periodic(period, std::move(fn))); // std::invalid_argument
+    step_functions_.push_back(uses_virtual_time() ? detail::periodic_from_first_step(period, std::move(fn))
+                                                  : periodic(period, std::move(fn))); // std::invalid_argument
 }
 
 void Peer::at(SimTime time, std::function<void(SimTime now)> fn)
