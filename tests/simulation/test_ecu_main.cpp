@@ -1665,11 +1665,20 @@ TEST_CASE(ecu_main_autonomous_batch_start_cli_validation_and_silkit_run)
             }));
         });
 
+        // Match SimulationController::start()'s pre-start wait so fake_controller does not
+        // advance past 0 ms before Engine finishes service discovery and subscription setup.
+        const bool engine_ready = fake_controller.wait_for_peer(
+            "Engine",
+            [](const vehicle_sil::PeerStatus& status) {
+                return status.state == SilKit::Services::Orchestration::ParticipantState::CommunicationInitialized;
+            },
+            scaled_timeout(60s));
         fake_controller.start(scaled_timeout(60s));
         const bool didStep = wait_for_cond([&] { return stepped.load(std::memory_order_acquire); });
         fake_controller.report_failure("simulated controller crash");
         ecu_thread.join();
         fake_controller.stop("cleanup");
+        CHECK(engine_ready);
         CHECK(didStep);
         CHECK_EQ(exit_code.load(), 1);
     }
