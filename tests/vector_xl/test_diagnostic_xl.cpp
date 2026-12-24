@@ -7,7 +7,8 @@
 //  - Real-time request filtering (wrong frames rejected, valid 0x709 succeeds) and clean stop + re-open
 //  - Port QueueFull vs no-response timeout, port stays open, zero automatic retries after queue recovery
 //  - Fault after timeout (preserves past TimedOut AND Fault, exit 1, 0 handles left, fresh open succeeds),
-//    initial chip-state refusal Warning (no Fault), concurrent Fault/Stop race, stop/failure before ready
+//    initial chip-state refusal Warning (no Fault), concurrent Fault/Stop race, stop/failure before ready,
+//    stop accepted after ready suppresses new request before teardown
 #include "diagnostic_core.hpp"
 #include "diagnostic_xl_runner.hpp"
 #include "fake_xl_control.hpp"
@@ -563,6 +564,106 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         auto cfg = io.make_config();
         cfg.write_stdout = [](std::string_view) -> bool { throw std::runtime_error("stdout sink threw"); };
         CHECK(throws<std::runtime_error>([&] { static_cast<void>(run_direct_xl(virtual1_options(), cfg)); }));
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+}
+
+TEST_CASE(diagnostic_xl_stop_suppresses_new_request_before_teardown)
+{
+    // 1. Stop accepted during vector-xl-ready stdout handling (before owner enters teardown):
+    //    even across the 100 ms request delay and with unrelated 0x123 frames waking can::Host,
+    //    no 0x701 diagnostic request is transmitted, exit code is 0, and the port is closed.
+    {
+        fake_xl::reset();
+        fake_xl::TestNode observer(kVirtual1Idx);
+        CapturedIo io;
+        std::atomic<bool> stop{false};
+        std::size_t txCount = 0;
+        std::size_t requestTxCount = 0;
+
+        auto cfg = io.make_config(20ms, &stop);
+        const auto baseWriteStdout = std::move(cfg.write_stdout);
+        cfg.write_stdout = [&](std::string_view text) {
+            const bool ok = baseWriteStdout(text);
+            if (text == std::string(kReadyLine) + "\n")
+            {
+                stop.store(true, std::memory_order_release);
+                const auto holdUntil = std::chrono::steady_clock::now() + 180ms;
+                while (std::chrono::steady_clock::now() < holdUntil)
+                {
+                    observer.send(fake_xl::Frame{0x123u, false, false, 1, {0xAAu}});
+                    if (const auto frame = observer.receive(30ms))
+                    {
+                        ++txCount;
+                        if (frame->id == kRequestId)
+                        {
+                            ++requestTxCount;
+                        }
+                    }
+                }
+            }
+            return ok;
+        };
+
+        const int exitCode = run_direct_xl(virtual1_options(), cfg);
+        while (const auto frame = observer.receive(10ms))
+        {
+            ++txCount;
+            if (frame->id == kRequestId)
+            {
+                ++requestTxCount;
+            }
+        }
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(requestTxCount, 0u);
+        CHECK_EQ(txCount, 0u);
+        CHECK_EQ(io.ready_count, 1u);
+        CHECK_EQ(io.result_count(), 0u);
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+
+    // 2. Control: with the same ready callback and unrelated 0x123 traffic, when stop is NOT
+    //    requested, the single 0x701 diagnostic request is still sent once and succeeds cleanly.
+    {
+        fake_xl::reset();
+        fake_xl::TestNode responder(kVirtual1Idx);
+        CapturedIo io;
+        std::atomic<bool> stop{false};
+        std::size_t requestTxCount = 0;
+
+        auto cfg = io.make_config(20ms, &stop);
+        const auto baseWriteStdout = std::move(cfg.write_stdout);
+        cfg.write_stdout = [&](std::string_view text) {
+            const bool ok = baseWriteStdout(text);
+            if (text == std::string(kReadyLine) + "\n")
+            {
+                responder.send(fake_xl::Frame{0x123u, false, false, 1, {0xAAu}});
+                if (const auto req = responder.receive(scaled_timeout(3000ms));
+                    req && req->id == kRequestId && !req->extended && req->dlc == 1u && req->data.size() == 1u &&
+                    req->data[0] == kInitialCorrelation)
+                {
+                    ++requestTxCount;
+                    responder.send(fake_xl::Frame{kResponseId, false, false, 1, {req->data[0]}});
+                }
+                else
+                {
+                    stop.store(true, std::memory_order_release);
+                }
+            }
+            else if (text.find("[diagnostic] result=") == 0)
+            {
+                stop.store(true, std::memory_order_release);
+            }
+            return ok;
+        };
+
+        const int exitCode = run_direct_xl(virtual1_options(), cfg);
+        CHECK(!responder.receive(10ms).has_value());
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(requestTxCount, 1u);
+        CHECK_EQ(io.ready_count, 1u);
+        CHECK_EQ(io.result_count(), 1u);
+        CHECK(io.all_stdout() == "vector-xl-ready\n[diagnostic] result=succeeded correlation=0x01\n");
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 }

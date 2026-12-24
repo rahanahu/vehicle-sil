@@ -348,8 +348,8 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
         cli::write_text(stderr, text);
     };
 
-    // 1. Notification state, signal guard, and clock declared FIRST so they outlive all threads
-    //    and joins on both normal exit and exception unwind.
+    // 1. Notification state, signal guard, clock, and stop predicate declared FIRST so they
+    //    outlive all threads and joins on both normal exit and exception unwind.
     DirectRunState state;
     ScopedStopSignals signals(config.handle_stop_signals);
     step::SteadyRealTimeClock clock;
@@ -411,7 +411,11 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
 
         host = std::make_unique<can::Host>();
         host->add(*channel, *adapter);
-        host->set_application([diag = diagnostic.get(), &state](SimTime now) {
+        host->set_application([diag = diagnostic.get(), &state, &stopRequested](SimTime now) {
+            if (stopRequested())
+            {
+                return;
+            }
             diag->step(now);
             state.notify_first_step();
         });
