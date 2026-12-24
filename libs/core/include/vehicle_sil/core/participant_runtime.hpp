@@ -415,9 +415,13 @@ public:
 
 private:
     friend class SimulationController;
+    /// The controller's stop_at slot is open until either F records T's wall time or
+    /// the launcher reserves the end for an accepted Stop. Neither negative value is a time.
+    static constexpr std::int64_t kStopAtPending = -1;
+    static constexpr std::int64_t kStopAtCancelled = -2;
     /// Claims the first stop reason under control_mutex_. When `reject_if_failed` is true, also
     /// returns false if a failure has already been reported. When `wall_stop_ns` is non-null and
-    /// this call claims the stop, stores `stop_wall_ns` into `*wall_stop_ns` under control_mutex_
+    /// still pending, this call claims the stop and stores `stop_wall_ns` into `*wall_stop_ns` under control_mutex_
     /// so concurrent abort()/stop() callers observe a consistent claim-and-timestamp pair.
     bool claim_stop_reason(std::string_view reason, bool reject_if_failed,
                            std::atomic<std::int64_t>* wall_stop_ns = nullptr,

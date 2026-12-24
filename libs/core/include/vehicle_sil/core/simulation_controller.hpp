@@ -412,6 +412,9 @@ private:
     /// Whether control commands must treat this controller as stopping (T + 1 ns mode active
     /// and published virtual time has reached stop_at).
     [[nodiscard]] bool stop_sync_cutoff_reached() const noexcept;
+    /// Compete with F without stopping the runtime: RunWatch must still check required peers.
+    /// False if the scheduled stop already won.
+    bool cancel_stop_sync() noexcept;
     [[nodiscard]] Gate& gate() const;
     /// The thread of the start window: waits for the window, runs the function, completes.
     void run_window(std::chrono::steady_clock::time_point deadline);
@@ -438,7 +441,7 @@ private:
     std::unique_ptr<ParticipantRuntime> runtime_;
     SilKit::Experimental::Services::Orchestration::ISystemController* system_controller_ = nullptr;
     std::atomic<std::int64_t> wall_start_ns_{-1};
-    std::atomic<std::int64_t> wall_stop_ns_{-1};
+    std::atomic<std::int64_t> wall_stop_ns_{ParticipantRuntime::kStopAtPending};
 };
 
 /// Extracts the observable time view of `controller`.

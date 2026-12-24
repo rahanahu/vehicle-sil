@@ -283,8 +283,19 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     bool processFailed = false;
     bool initialCheck = true;
     std::uint64_t seenGateWake = 0;
-    watch.interrupted = [this, &forScenario, &watch, &controller] {
-        if (ctx_.interrupts() > 0)
+    // F can win before Shutdown is visible to wait_until_finished(). A later operator
+    // Stop neither interrupts that end nor keeps waking the watch while it shuts down.
+    const auto interrupt_pending = [this, &controller] {
+        if (ctx_.interrupts() == 0)
+        {
+            return false;
+        }
+        // The count can become visible here before the command thread reaches the same claim.
+        return !ctx_.plan.autonomous_batch_start || stop_kind(ctx_.controls.stops().first()) != StopKind::Operator ||
+               TimeCommandsAccess::cancel_stop_sync(controller);
+    };
+    watch.interrupted = [this, &forScenario, &watch, &controller, &interrupt_pending] {
+        if (interrupt_pending())
         {
             if (ctx_.plan.autonomous_batch_start && (watch.failed() || FailureCheck::left_participant(controller)))
             {
@@ -504,7 +515,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         [] { return std::chrono::steady_clock::now(); },
     };
     target.wait_until_finished = [this, &controller, &wait, &stopping, &initialCheck,
-                                  &seenGateWake](std::chrono::milliseconds timeout) {
+                                  &seenGateWake, &interrupt_pending](std::chrono::milliseconds timeout) {
         if (stopping)
         {
             return controller.wait_until_finished(timeout);
@@ -519,8 +530,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (ctx_.scenario == nullptr)
         {
-            return controller.wait_until_finished(timeout, [this, &controller, &seenGateWake] {
-                if (ctx_.interrupts() > 0 ||
+            return controller.wait_until_finished(timeout, [this, &controller, &seenGateWake, &interrupt_pending] {
+                if (interrupt_pending() ||
                     TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
                 {
                     return true;

@@ -8,6 +8,8 @@
 #include "launch_test_util.hpp"
 #include "silkit_test_util.hpp"
 
+#include "participant_runtime_probe.hpp"
+#include "time_commands_internal.hpp"
 #include "run_can_recorder.hpp"
 #include "run_control.hpp"
 #include "run_faults.hpp"
@@ -30,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -69,6 +72,124 @@ CheckReport single_member_check(bool with_bridge)
 }
 
 } // namespace
+
+TEST_CASE(run_watch_orders_accepted_stop_against_final_sync_before_shutdown)
+{
+    using vehicle_sil::detail::StartProbePoint;
+    using vehicle_sil::test::scaled_timeout;
+    for (const bool stop_first : {true, false})
+    {
+        // Hold the controller's I/O thread after F in the natural-first case. RunWatch must
+        // see the Stop while Shutdown is still pending, not just after wait returns Shutdown.
+        std::promise<void> synced;
+        std::promise<void> observed;
+        auto observation = observed.get_future();
+        const vehicle_sil::detail::StartProbe probe = [&](StartProbePoint point) {
+            if (point == StartProbePoint::AfterStopSync)
+            {
+                synced.set_value();
+                if (!stop_first)
+                {
+                    observation.wait_for(scaled_timeout(30s));
+                }
+            }
+        };
+        vehicle_sil::detail::set_start_probe(&probe);
+        struct ResetProbe
+        {
+            ~ResetProbe() { vehicle_sil::detail::set_start_probe(nullptr); }
+        } const reset;
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms};
+        options.stop_at = 50ms;
+        options.autonomous_participants = true;
+        SimulationController controller(options);
+        auto p = vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        p.lifecycle_mode = LifecycleMode::Autonomous;
+        p.wait_for_controller_ready = options.participant_name;
+        std::atomic<bool> held{false};
+        ParticipantRuntime peer(p);
+        peer.set_step_handler([](SimTime, SimDuration) {});
+        peer.set_step_hold([&](SimTime now, SimDuration) {
+            held = now == SimTime{} + 50ms;
+            return held.load();
+        });
+
+        const CheckReport check = single_member_check(false);
+        RunPlan plan = plan_run(check, nullptr, ".", RunChoices{});
+        plan.autonomous_batch_start = true;
+        plan.stop_at_ms = 50;
+        plan.timeout = scaled_timeout(10s);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls::Observers events;
+        auto release_final_step = [&] {
+            peer.release_step();
+            CHECK(synced.get_future().wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        };
+        events.on_command = [&](const Command& cmd, std::string_view) {
+            // As soon as the client sees acceptance it can release the ECU, even before
+            // the command handler returns and the watcher runs.
+            if (stop_first && cmd.accepted)
+            {
+                release_final_step();
+            }
+        };
+        RunControls controls(stops, false, std::move(events), false);
+        controls.set_time_lock({});
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({}, {});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        bool first_poll = true;
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
+                       outcome, [&] {
+                           if (first_poll)
+                           {
+                               first_poll = false;
+                               observed.set_value();
+                           }
+                           return std::chrono::steady_clock::now();
+                       });
+        vehicle_sil::unit::start_together(controller, {&peer}, scaled_timeout(30s));
+        CHECK(vehicle_sil::unit::eventually([&] {
+            return held && controller.runtime().now() == SimTime{} + 50ms;
+        }, 30s));
+        if (!stop_first)
+        {
+            release_final_step();
+        }
+        CHECK(controls.time().apply(Command::make("stop"), "stdin", [&] {
+            stops.request(stop_source::kStopCommand);
+        }).accepted);
+        // If F did claim the stop despite acceptance, let Shutdown overtake the first poll.
+        if (stop_first && controller.runtime().stop_requested())
+        {
+            CHECK(controller.wait_until_finished(scaled_timeout(10s)).has_value());
+        }
+        const auto watched = watch.watch(controller);
+        static_cast<void>(watch.settle(controller, watched));
+        peer.stop("done");
+        CHECK(!first_poll);
+        CHECK(watched.result.end == (stop_first ? WatchEnd::Interrupted : WatchEnd::Ended));
+        CHECK(controller.wall_time_to_stop_at().has_value() == !stop_first);
+        CHECK(outcome.end.simulation == (stop_first ? SimulationEnd::Interrupted : SimulationEnd::ReachedStopAt));
+        CHECK(end_reason(outcome) == (stop_first ? EndReason::Stopped : EndReason::Completed));
+    }
+}
 
 TEST_CASE(run_watch_aborts_when_bridge_bus_off_reaches_outside_lost_after)
 {

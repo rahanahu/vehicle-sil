@@ -41,6 +41,9 @@ struct TimeCommandsAccess
     /// Whether control command acceptance must treat `controller` as stopping (T + 1 ns stop-sync
     /// active and published virtual time >= stop_at). Internal access to SimulationController only.
     [[nodiscard]] static bool controller_stopping(const SimulationController& controller) noexcept;
+    [[nodiscard]] static bool uses_stop_sync(const SimulationController& controller) noexcept;
+    /// False when F already committed stop_at, even if Shutdown is still pending.
+    static bool cancel_stop_sync(SimulationController& controller) noexcept;
     /// Associates the enclosing RunControls' StopRequests (must outlive TimeCommands; read lock-free).
     static void set_stops(TimeCommands& commands, const StopRequests& stops);
     static void attach(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,

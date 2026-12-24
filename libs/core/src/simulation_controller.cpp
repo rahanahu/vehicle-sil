@@ -292,6 +292,17 @@ bool SimulationController::stop_sync_cutoff_reached() const noexcept
     return uses_stop_sync_step() && runtime_->now().time_since_epoch() >= *options_.stop_at;
 }
 
+bool SimulationController::cancel_stop_sync() noexcept
+{
+    if (!uses_stop_sync_step())
+    {
+        return true;
+    }
+    auto pending = ParticipantRuntime::kStopAtPending;
+    return wall_stop_ns_.compare_exchange_strong(pending, ParticipantRuntime::kStopAtCancelled) ||
+           pending == ParticipantRuntime::kStopAtCancelled;
+}
+
 SimulationController::Gate& SimulationController::gate() const
 {
     if (!gate_)
