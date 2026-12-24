@@ -336,3 +336,141 @@ TEST_CASE(run_output_outside_shared_clears_foreign_timer_when_sharing_ends_withi
     CHECK(output.outside_shared(t0 + 14000ms, own, 3000ms) == std::optional<std::size_t>{1});
     CHECK(output.take_link(1, t0 + 14000ms).shared_stop == OutsideLink::SharedStop::AfterDelay);
 }
+
+TEST_CASE(run_output_outside_shared_handles_unreported_bridge_by_resolved_device_at_start_and_runtime)
+{
+    const auto make_two_bridge_check = [](std::string resolved_a, std::string resolved_b) {
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig member;
+        member.name = "Talker";
+        member.manual = false;
+        member.describe = false;
+        check.config->participants.push_back(member);
+        check.participants.emplace_back();
+        for (const char* name : {"CAN_A", "CAN_B"})
+        {
+            NetworkConfig net;
+            net.name = name;
+            net.kind = NetworkKind::Can;
+            check.config->networks.push_back(net);
+        }
+        NetworkOutside out_a{"CAN_A", "vehicle_sil_vector_xl_bridge", "/t/xl", "virtual:1", "bridge.CAN_A",
+                             std::nullopt, std::move(resolved_a)};
+        NetworkOutside out_b{"CAN_B", "vehicle_sil_vector_xl_bridge", "/t/xl", "virtual:3", "bridge.CAN_B",
+                             std::nullopt, std::move(resolved_b)};
+        check.outside = {std::move(out_a), std::move(out_b)};
+        return check;
+    };
+
+    const std::vector<OutsideOwn> own = {
+        OutsideOwn{false, 0},
+        OutsideOwn{true, 1001},
+        OutsideOwn{true, 1002},
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 1. A shared (PID-less Windows report) + distinct-device B unreported:
+    //    startup strict gate (0ms) rejects BEFORE ECU starts with outside-device-shared error.
+    {
+        const CheckReport check = make_two_bridge_check("xl-virtual-1-0", "xl-virtual-1-1");
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+        RunOutcome outcome = planned_outcome(plan);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1");
+        // Bridge 2 (CAN_B) is alive in `own`, has not emitted its link line yet.
+        CHECK(output.outside_shared(t0, own, 0ms) == std::optional<std::size_t>{1});
+        const OutsideLink link_a = output.take_link(1, t0);
+        CHECK(link_a.shared_stop == OutsideLink::SharedStop::AtStart);
+
+        outcome.end.simulation = SimulationEnd::NotStarted;
+        outcome.participants[0].ending = Ending::NotStarted; // ECU never started
+        outcome.outside[0].link = link_a;
+        const std::vector<Finding> findings = assess_run(outcome);
+        CHECK(findings.size() == 1u);
+        if (!findings.empty())
+        {
+            CHECK(findings[0].severity == Severity::Error);
+            CHECK(findings[0].code == "outside-device-shared");
+            CHECK(findings[0].network == "CAN_A");
+        }
+        CHECK(outcome.participants[0].ending == Ending::NotStarted);
+    }
+
+    // 2. Same condition with A NOT shared (shared=0) -> normal startup allowed.
+    {
+        const CheckReport check = make_two_bridge_check("xl-virtual-1-0", "xl-virtual-1-1");
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=0");
+        CHECK(!output.outside_shared(t0, own, 0ms).has_value());
+        CHECK(output.take_link(1, t0).shared_stop == OutsideLink::SharedStop::None);
+    }
+
+    // 3. Adjacent runtime path (3 s grace window): A becomes shared while distinct-device B is
+    //    unreported; timer starts at t0, stays continuous when B later reports a distinct device,
+    //    and trips at t0 + 3000ms with SharedStop::AfterDelay.
+    {
+        const CheckReport check = make_two_bridge_check("xl-virtual-1-0", "xl-virtual-1-1");
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1");
+        CHECK(!output.outside_shared(t0, own, 3000ms).has_value());
+        // Follow one step beyond the transition: B delivers its distinct-device link line at t0 + 1s.
+        output.on_line(2, "[bridge] link bus=active device=fc73bd5dedc48ea0 marked=1 shared=0");
+        CHECK(!output.outside_shared(t0 + 2999ms, own, 3000ms).has_value());
+        CHECK(output.outside_shared(t0 + 3000ms, own, 3000ms) == std::optional<std::size_t>{1});
+        CHECK(output.take_link(1, t0 + 3000ms).shared_stop == OutsideLink::SharedStop::AfterDelay);
+    }
+
+    // 4. Same-device own-run unreported bridge AND unresolved bridge -> NOT falsely rejected!
+    for (const auto& [dev_a, dev_b] : std::vector<std::pair<std::string, std::string>>{
+             {"xl-virtual-1-0", "xl-virtual-1-0"},
+             {"xl-virtual-1-0", ""},
+             {"xl-virtual-1-0", "xl-virtual-unknown"},
+             {"", "xl-virtual-1-1"},
+             {"", ""},
+         })
+    {
+        const CheckReport check = make_two_bridge_check(dev_a, dev_b);
+        RunChoices choices;
+        choices.strict = true;
+        const RunPlan plan = plan_run(check, nullptr, ".", choices);
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+
+        output.on_line(1, "[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1");
+        CHECK(!output.outside_shared(t0, own, 0ms).has_value());
+        CHECK(!output.outside_shared(t0 + 5000ms, own, 3000ms).has_value());
+        CHECK(output.take_link(1, t0 + 5000ms).shared_stop == OutsideLink::SharedStop::None);
+    }
+}

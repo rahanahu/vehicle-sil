@@ -331,9 +331,16 @@ std::optional<std::size_t> RunOutput::outside_shared(std::chrono::steady_clock::
 {
     const std::lock_guard lock(mutex_);
     std::vector<OutsideSharing> all;
-    for (const OutsideState& state : states_)
+    all.reserve(states_.size());
+    for (std::size_t i = 0; i < states_.size(); ++i)
     {
-        all.push_back(state.sharing());
+        OutsideSharing sharing = states_[i].sharing();
+        if (const config::NetworkOutside* outside = outside_of(i); outside != nullptr)
+        {
+            sharing.tool = outside->tool;
+            sharing.resolved_device = outside->resolved_device;
+        }
+        all.push_back(std::move(sharing));
     }
     const auto since_start = std::chrono::duration_cast<std::chrono::milliseconds>(now - began_);
     std::optional<std::size_t> stop;

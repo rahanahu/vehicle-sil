@@ -318,6 +318,9 @@ struct OutsideSharing
     bool marked = false;
     std::uint32_t shared = 0;
     std::vector<long> peers{};
+    /// Configured bridge tool and resolved sharing scope from NetworkOutside (when known).
+    std::string tool{};
+    std::string resolved_device{};
 };
 /// What the launcher knows of a bridge of its own, by the participant's index (the bridge's own
 /// participant and every other index of the run): whether its process runs now, and its process id
@@ -337,7 +340,9 @@ struct OutsideForeign
 /// bridges this run started are taken from them (even those that have ended since: their mark may
 /// still be in a report). Without (Windows), the number of the run's other bridges that are alive,
 /// have placed a mark (marked) and report the same `device`. Nothing if a bridge of the run has not
-/// reported yet and the count would need it. Pure; `all` and `own` have one entry per participant.
+/// reported yet and the count would need it (an unreported bridge is excluded only when both it and
+/// bridge `index` have known resolved devices for the same tool that are distinct). Pure; `all` and
+/// `own` have one entry per participant.
 [[nodiscard]] OutsideForeign foreign_sharing(std::size_t index, const std::vector<OutsideSharing>& all,
                                              const std::vector<OutsideOwn>& own);
 /// "another vehicle-sil bridge (process 4321)", "2 other vehicle-sil bridges (processes 4321, 4400)"

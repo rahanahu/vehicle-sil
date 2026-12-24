@@ -87,9 +87,83 @@ public:
             {
                 target.pcap_name = optional_text(ethernet, "pcap_name", at + ".ethernet").value_or("");
             }
-            if (const ryml::id_type can = find(item, "can"); can != ryml::NONE && !is_null(can))
+            std::size_t can_count = 0;
+            std::size_t value_count = 0;
+            std::size_t usable_count = 0;
+            bool any_virtual_value = false;
+            bool any_can_virtual_target = false;
+            ryml::id_type first_can = ryml::NONE;
+            for (auto child = tree_.first_child(item); child != ryml::NONE; child = tree_.next_sibling(child))
             {
-                target.can = read_can_metadata(can, at + ".can");
+                const ryml::csubstr k = tree_.key(child);
+                const std::string_view key(k.str == nullptr ? "" : k.str, k.len);
+                if (key == "value")
+                {
+                    ++value_count;
+                    if (!is_null(child) && is_scalar(child) && tree_.is_val_quoted(child) &&
+                        config::xl_virtual_channel_number(NetworkKind::Can, config::detail::to_string(tree_.val(child)),
+                                                          config::Os::Windows))
+                    {
+                        any_virtual_value = true;
+                    }
+                }
+                else if (key == "usable")
+                {
+                    ++usable_count;
+                }
+                else if (key == "can")
+                {
+                    ++can_count;
+                    if (first_can == ryml::NONE)
+                    {
+                        first_can = child;
+                    }
+                    if (tree_.is_map(child))
+                    {
+                        for (auto sub = tree_.first_child(child); sub != ryml::NONE; sub = tree_.next_sibling(sub))
+                        {
+                            const ryml::csubstr sk = tree_.key(sub);
+                            if (std::string_view(sk.str == nullptr ? "" : sk.str, sk.len) == "target" &&
+                                !is_null(sub) && is_scalar(sub) && tree_.is_val_quoted(sub) &&
+                                config::detail::to_string(tree_.val(sub)) == "virtual")
+                            {
+                                any_can_virtual_target = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (can_count > 1)
+            {
+                ListedCanTarget malformed;
+                malformed.malformed = true;
+                malformed.malformed_reason = at + " has duplicate key 'can'";
+                if (any_can_virtual_target || any_virtual_value)
+                {
+                    malformed.target = "virtual";
+                }
+                target.can = std::move(malformed);
+            }
+            else if (first_can != ryml::NONE && !is_null(first_can))
+            {
+                target.can = read_can_metadata(first_can, at + ".can");
+            }
+            if ((target.can.has_value() || any_virtual_value) && (value_count > 1 || usable_count > 1))
+            {
+                if (!target.can)
+                {
+                    target.can.emplace();
+                }
+                if (!target.can->malformed)
+                {
+                    target.can->malformed = true;
+                    target.can->malformed_reason =
+                        at + " has duplicate key '" + std::string(value_count > 1 ? "value" : "usable") + "'";
+                }
+                if (any_virtual_value)
+                {
+                    target.can->target = "virtual";
+                }
             }
             out.targets.push_back(std::move(target));
         }
@@ -186,26 +260,27 @@ private:
             out.malformed_reason = at + " is not an object";
             return out;
         }
-        const auto read_opt_str = [&](const char* key, std::optional<std::string>& dst) {
-            const ryml::id_type child = find(can, key);
-            if (child == ryml::NONE || is_null(child))
+        const auto mark_malformed = [&](std::string reason) {
+            if (!out.malformed)
+            {
+                out.malformed = true;
+                out.malformed_reason = std::move(reason);
+            }
+        };
+        const auto parse_opt_str = [&](ryml::id_type child, const char* key, std::optional<std::string>& dst) {
+            if (is_null(child))
             {
                 return;
             }
             if (!is_scalar(child) || !tree_.is_val_quoted(child))
             {
-                if (!out.malformed)
-                {
-                    out.malformed = true;
-                    out.malformed_reason = at + "." + key + " is not a string";
-                }
+                mark_malformed(at + "." + key + " is not a string");
                 return;
             }
             dst = config::detail::to_string(tree_.val(child));
         };
-        const auto read_opt_u32 = [&](const char* key, std::optional<std::uint32_t>& dst) {
-            const ryml::id_type child = find(can, key);
-            if (child == ryml::NONE || is_null(child))
+        const auto parse_opt_u32 = [&](ryml::id_type child, const char* key, std::optional<std::uint32_t>& dst) {
+            if (is_null(child))
             {
                 return;
             }
@@ -218,21 +293,99 @@ private:
             if (raw.empty() || ec != std::errc{} || ptr != end ||
                 parsed > std::numeric_limits<std::uint32_t>::max())
             {
-                if (!out.malformed)
-                {
-                    out.malformed = true;
-                    out.malformed_reason = at + "." + key + " is not a non-negative 32-bit integer";
-                }
+                mark_malformed(at + "." + key + " is not a non-negative 32-bit integer");
                 return;
             }
             dst = static_cast<std::uint32_t>(parsed);
         };
-        read_opt_str("target", out.target);
-        read_opt_u32("number", out.number);
-        read_opt_u32("hw_type", out.hw_type);
-        read_opt_u32("hw_index", out.hw_index);
-        read_opt_u32("hw_channel", out.hw_channel);
-        read_opt_u32("serial", out.serial);
+        bool seen_target = false;
+        bool seen_number = false;
+        bool seen_hw_type = false;
+        bool seen_hw_index = false;
+        bool seen_hw_channel = false;
+        bool seen_serial = false;
+        for (auto child = tree_.first_child(can); child != ryml::NONE; child = tree_.next_sibling(child))
+        {
+            const ryml::csubstr k = tree_.key(child);
+            const std::string_view key(k.str == nullptr ? "" : k.str, k.len);
+            if (key == "target")
+            {
+                if (seen_target)
+                {
+                    mark_malformed(at + " has duplicate key 'target'");
+                    if (!is_null(child) && is_scalar(child) && tree_.is_val_quoted(child) &&
+                        config::detail::to_string(tree_.val(child)) == "virtual")
+                    {
+                        out.target = "virtual";
+                    }
+                }
+                else
+                {
+                    seen_target = true;
+                    parse_opt_str(child, "target", out.target);
+                }
+            }
+            else if (key == "number")
+            {
+                if (seen_number)
+                {
+                    mark_malformed(at + " has duplicate key 'number'");
+                }
+                else
+                {
+                    seen_number = true;
+                    parse_opt_u32(child, "number", out.number);
+                }
+            }
+            else if (key == "hw_type")
+            {
+                if (seen_hw_type)
+                {
+                    mark_malformed(at + " has duplicate key 'hw_type'");
+                }
+                else
+                {
+                    seen_hw_type = true;
+                    parse_opt_u32(child, "hw_type", out.hw_type);
+                }
+            }
+            else if (key == "hw_index")
+            {
+                if (seen_hw_index)
+                {
+                    mark_malformed(at + " has duplicate key 'hw_index'");
+                }
+                else
+                {
+                    seen_hw_index = true;
+                    parse_opt_u32(child, "hw_index", out.hw_index);
+                }
+            }
+            else if (key == "hw_channel")
+            {
+                if (seen_hw_channel)
+                {
+                    mark_malformed(at + " has duplicate key 'hw_channel'");
+                }
+                else
+                {
+                    seen_hw_channel = true;
+                    parse_opt_u32(child, "hw_channel", out.hw_channel);
+                }
+            }
+            else if (key == "serial")
+            {
+                if (seen_serial)
+                {
+                    mark_malformed(at + " has duplicate key 'serial'");
+                }
+                else
+                {
+                    seen_serial = true;
+                    parse_opt_u32(child, "serial", out.serial);
+                }
+            }
+        }
         return out;
     }
 

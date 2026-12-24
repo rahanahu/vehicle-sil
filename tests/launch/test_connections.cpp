@@ -1231,3 +1231,152 @@ TEST_CASE(interpret_list_nonzero_exit_or_signal_with_null_error_blocks_check_and
         CHECK(checked.outside[1].resolved_device == "xl-virtual-1-1");
     }
 }
+
+TEST_CASE(resolve_xl_virtual_from_list_rejects_duplicate_identification_keys_and_clears_commands)
+{
+    SimulationConfig config;
+    config.networks = {network("CAN1", NetworkKind::Can), network("CAN2", NetworkKind::Can)};
+
+    const auto make_tools_for_json = [](std::string listJson) {
+        ConnectTools tools;
+        tools.os = Os::Windows;
+        tools.launcher_dir = fs::path("/opt/vsil/bin");
+        tools.find = [](std::string_view name) -> std::optional<fs::path> {
+            return fs::path("/bin") / std::string(name);
+        };
+        tools.describe = [listJson = std::move(listJson)](const fs::path&, const std::vector<std::string>& arguments) {
+            if (!arguments.empty() && arguments.front() == "--list-targets")
+            {
+                DescribeRun listRun = run(0, listJson);
+                listRun.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+                return listRun;
+            }
+            std::string participant = "bridge.CAN1";
+            std::string net = "CAN1";
+            for (std::size_t i = 0; i + 1 < arguments.size(); ++i)
+            {
+                if (arguments[i] == "--name")
+                {
+                    participant = arguments[i + 1];
+                }
+                else if (arguments[i] == "--network")
+                {
+                    net = arguments[i + 1];
+                }
+            }
+            DescribeRun ok;
+            ok.command_text = "vehicle_sil_vector_xl_bridge --describe";
+            ok.exit_code = 0;
+            ok.standard_output = "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                                 "\",\"name\":\"" + participant + "\",\"step_ns\":null,\"networks\":[{\"name\":\"" +
+                                 net + "\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[],\"mac\":null}],\"variables\":[]}";
+            return ok;
+        };
+        tools.resolve_xl_virtual = [describe = tools.describe](const fs::path& tool) {
+            return resolve_xl_virtual_from_list(
+                interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge",
+                               describe(tool, list_arguments(NetworkKind::Can, "xl"))));
+        };
+        return tools;
+    };
+
+    const auto wrap_list = [](const std::string& row2) {
+        return std::string(
+            R"({"vehicle_sil_targets":1,"tool":"vehicle_sil_vector_xl_bridge","targets":[)"
+            R"({"value":"virtual:1","usable":true,"can":{"target":"virtual","number":1,"hw_type":1,"hw_index":0,"hw_channel":0,"serial":100}},)") +
+            row2 + R"(],"notes":[],"error":null})";
+    };
+
+    const auto wrap_can = [&](const std::string& canObj) {
+        return wrap_list(R"({"value":"virtual:2","usable":true,"can":)" + canObj + "}");
+    };
+
+    // Every duplicate identification key in targets[].can (both orders, equal values, and null duplicates)
+    // and duplicate parent target-object keys (can, value, usable) on virtual targets must be rejected
+    // as ambiguous with NO launch commands emitted.
+    const std::vector<std::pair<std::string, std::string>> badCases = {
+        {"hw_index 1,0",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_index":0,"hw_channel":1,"serial":100})")},
+        {"hw_index 0,1",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":0,"hw_index":1,"hw_channel":1,"serial":100})")},
+        {"hw_index 0,0",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":0,"hw_index":0,"hw_channel":1,"serial":100})")},
+        {"hw_index null,1",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":null,"hw_index":1,"hw_channel":1,"serial":100})")},
+        {"hw_index 1,null",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_index":null,"hw_channel":1,"serial":100})")},
+        {"hw_type dup",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_type":2,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"serial dup",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100,"serial":101})")},
+        {"hw_channel dup",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"hw_channel":1,"serial":100})")},
+        {"target virtual,physical",
+         wrap_can(R"({"target":"virtual","target":"physical","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"target physical,virtual",
+         wrap_can(R"({"target":"physical","target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"target physical,virtual on physical value",
+         wrap_list(R"({"value":"physical:1","usable":true,"can":{"target":"physical","target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"number dup",
+         wrap_can(R"({"target":"virtual","number":2,"number":3,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"parent duplicate can",
+         wrap_list(R"({"value":"virtual:2","usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100},"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":0,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate can null then object",
+         wrap_list(R"({"value":"virtual:2","usable":true,"can":null,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate value",
+         wrap_list(R"({"value":"virtual:2","value":"virtual:9","usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate value physical then virtual",
+         wrap_list(R"({"value":"physical:1","value":"virtual:2","usable":true,"can":{"target":"physical","number":1,"hw_type":66,"hw_index":0,"hw_channel":0,"serial":999}})")},
+        {"parent duplicate usable true,false",
+         wrap_list(R"({"value":"virtual:2","usable":true,"usable":false,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate usable false,true",
+         wrap_list(R"({"value":"virtual:2","usable":false,"usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate usable true,true",
+         wrap_list(R"({"value":"virtual:2","usable":true,"usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+    };
+
+    for (const auto& [label, json] : badCases)
+    {
+        const TargetList parsed = read_target_list(json);
+        const config::XlVirtualResolution resolved = resolve_xl_virtual_from_list(parsed);
+        CHECK(!resolved.error.empty());
+
+        const ConnectTools tools = make_tools_for_json(json);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.size() == 1u);
+        if (!checked.findings.empty())
+        {
+            CHECK(checked.findings[0].severity == Severity::Error);
+            CHECK(checked.findings[0].code == "connect-tool-failed");
+        }
+        CHECK(checked.outside.size() == 2u);
+        if (checked.outside.size() == 2u)
+        {
+            CHECK(!checked.outside[0].arguments.has_value());
+            CHECK(!checked.outside[1].arguments.has_value());
+        }
+    }
+
+    // Unknown duplicate/extra fields in `can` and on the target object remain ignored (unchanged).
+    {
+        const std::string extraUnknown = wrap_list(
+            R"({"value":"virtual:2","usable":true,"extra_row":"a","extra_row":"b","can":)"
+            R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100,"extra_can":1,"extra_can":2}})");
+        const ConnectTools tools = make_tools_for_json(extraUnknown);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.empty());
+        CHECK(checked.outside.size() == 2u && checked.outside[0].arguments.has_value() &&
+              checked.outside[1].arguments.has_value());
+        CHECK(checked.outside[0].resolved_device == "xl-virtual-1-0");
+        CHECK(checked.outside[1].resolved_device == "xl-virtual-1-1");
+    }
+
+    // Other backends (Ethernet) remain completely unchanged even with extra/duplicate keys.
+    {
+        const TargetList eth = read_target_list(
+            R"({"vehicle_sil_targets":1,"tool":"vehicle_sil_ethernet_bridge","backend":"packet","targets":[)"
+            R"({"value":"eth0","value":"eth1","usable":true,"usable":true,"ethernet":{"pcap_name":"p0","extra":1,"extra":2}}],"notes":[],"error":null})");
+        CHECK(eth.targets.size() == 1u && eth.targets[0].value == "eth0" && eth.targets[0].usable &&
+              !eth.targets[0].can.has_value());
+    }
+}

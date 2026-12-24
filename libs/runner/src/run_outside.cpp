@@ -212,6 +212,10 @@ OutsideForeign foreign_sharing(std::size_t index, const std::vector<OutsideShari
         return out;
     }
     // Without: the run's other bridges that run, have placed a mark and sit on the same device.
+    const auto has_resolved_device = [](const OutsideSharing& s) noexcept {
+        return !s.resolved_device.empty() && s.resolved_device != "xl-virtual-unknown";
+    };
+    const bool me_resolved = has_resolved_device(me);
     std::uint32_t mine = 0;
     for (std::size_t j = 0; j < all.size() && j < own.size(); ++j)
     {
@@ -221,6 +225,11 @@ OutsideForeign foreign_sharing(std::size_t index, const std::vector<OutsideShari
         }
         if (!all[j].seen)
         {
+            if (me_resolved && has_resolved_device(all[j]) && me.tool == all[j].tool &&
+                me.resolved_device != all[j].resolved_device)
+            {
+                continue; // clearly a different resolved device: cannot contribute to me.shared
+            }
             return {}; // it has not said where it is: the count cannot be told yet
         }
         if (all[j].marked && !me.device.empty() && all[j].device == me.device)
