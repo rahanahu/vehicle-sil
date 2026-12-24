@@ -322,8 +322,8 @@ void check_shared_targets(const SimulationConfig& config, const std::vector<Part
     {
         const NetworkConfig& first = *known[i].first;
         const std::string key_i = first.valid ? connect_device_key(first.kind, known[i].second->target, os) : "";
-        const std::optional<std::uint32_t> v_i =
-            first.valid ? xl_virtual_channel_number(first.kind, known[i].second->target, os) : std::nullopt;
+        const std::uint32_t v_i =
+            first.valid ? xl_virtual_channel_number(first.kind, known[i].second->target, os).value_or(0) : 0;
         for (std::size_t j = i + 1; !key_i.empty() && j < known.size(); ++j)
         {
             const NetworkConfig& second = *known[j].first;
@@ -342,18 +342,18 @@ void check_shared_targets(const SimulationConfig& config, const std::vector<Part
                 both = "networks '" + first.name + "' and '" + second.name + "': --connect gives both the same target '" +
                        shown_target(known[i].second->target) + "'";
             }
-            else if (v_i)
+            else if (v_i != 0)
             {
-                const std::optional<std::uint32_t> v_j =
-                    xl_virtual_channel_number(second.kind, known[j].second->target, os);
-                if (!v_j)
+                const std::uint32_t v_j =
+                    xl_virtual_channel_number(second.kind, known[j].second->target, os).value_or(0);
+                if (v_j == 0)
                 {
                     continue;
                 }
                 if (xl_scope_state == XlVirtualScopeState::Resolved)
                 {
-                    const auto it_i = xl_virtual_by_number.find(*v_i);
-                    const auto it_j = xl_virtual_by_number.find(*v_j);
+                    const auto it_i = xl_virtual_by_number.find(v_i);
+                    const auto it_j = xl_virtual_by_number.find(v_j);
                     if (it_i == xl_virtual_by_number.end() || it_j == xl_virtual_by_number.end() ||
                         it_i->second.bus_scope() != it_j->second.bus_scope())
                     {
@@ -520,8 +520,8 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         outside.tool = std::string(bridge_tool(network->kind, read.backend));
         outside.target = request->target;
         outside.participant = bridge_participant(network->name);
-        const std::optional<std::uint32_t> xl_virtual_num =
-            xl_virtual_channel_number(network->kind, request->target, os);
+        const std::uint32_t xl_virtual_num =
+            xl_virtual_channel_number(network->kind, request->target, os).value_or(0);
         if (auto problem = backend_problem(network->kind, request->target, os))
         {
             add(Severity::Error, "connect-backend", network->line,
@@ -576,14 +576,14 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             if (auto found = tools->find(outside.tool))
             {
                 outside.tool_path = std::move(*found);
-                if (xl_virtual_num && xl_tool_path.empty())
+                if (xl_virtual_num != 0 && xl_tool_path.empty())
                 {
                     xl_tool_path = outside.tool_path;
                 }
             }
             else
             {
-                if (xl_virtual_num)
+                if (xl_virtual_num != 0)
                 {
                     xl_tool_missing = true;
                 }
@@ -603,7 +603,7 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             arguments.insert(arguments.end(), {"--describe", "--name", outside.participant});
             if (auto problem = describe_problem(*network, outside.participant, tools->describe(outside.tool_path, arguments)))
             {
-                if (xl_virtual_num)
+                if (xl_virtual_num != 0)
                 {
                     xl_describe_failed = true;
                 }
@@ -616,10 +616,10 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         }
         const std::size_t outsideIndex = out.outside.size();
         out.outside.push_back(std::move(outside));
-        if (xl_virtual_num)
+        if (xl_virtual_num != 0)
         {
-            xl_virtual_entries.push_back(XlVirtualEntry{network, request, outsideIndex, *xl_virtual_num});
-            distinct_xl_virtual.insert(*xl_virtual_num);
+            xl_virtual_entries.push_back(XlVirtualEntry{network, request, outsideIndex, xl_virtual_num});
+            distinct_xl_virtual.insert(xl_virtual_num);
         }
     }
 
