@@ -320,7 +320,8 @@ std::vector<config::Finding> outside_findings(const RunOutcome& outcome)
                 continue;
             }
             const NetworkKind kind = config::is_can_bridge_tool(a.tool) ? NetworkKind::Can : NetworkKind::Ethernet;
-            if (config::connect_device_key(kind, a.target) == config::connect_device_key(kind, b.target))
+            if (config::connect_device_key(kind, a.target) == config::connect_device_key(kind, b.target) ||
+                (!a.resolved_device.empty() && a.resolved_device == b.resolved_device))
             {
                 continue;
             }

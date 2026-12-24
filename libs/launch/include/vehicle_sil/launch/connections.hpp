@@ -34,6 +34,22 @@ inline constexpr std::chrono::milliseconds kListTimeout{30000};
 /// none for LIN.
 [[nodiscard]] std::vector<std::string> list_arguments(NetworkKind kind, std::string_view backend);
 
+/// Structured CAN metadata from `targets[].can` (Vector XL list entries).
+struct ListedCanTarget
+{
+    std::optional<std::string> target{};
+    std::optional<std::uint32_t> number{};
+    std::optional<std::uint32_t> hw_type{};
+    std::optional<std::uint32_t> hw_index{};
+    std::optional<std::uint32_t> hw_channel{};
+    std::optional<std::uint32_t> serial{};
+    /// True if the `can` field was present but malformed (not an object, or an XL field had an invalid type/range).
+    bool malformed = false;
+    std::string malformed_reason{};
+
+    friend bool operator==(const ListedCanTarget&, const ListedCanTarget&) = default;
+};
+
 /// One target of a list ("targets[]").
 struct ListedTarget
 {
@@ -44,6 +60,8 @@ struct ListedTarget
     std::string reason{}; ///< why it cannot be used ("" if usable)
     /// ethernet: the pcap name the bridge reports ("ethernet"."pcap_name"), or "".
     std::string pcap_name{};
+    /// can: structured `targets[].can` metadata when present.
+    std::optional<ListedCanTarget> can{};
     /// The launcher made it usable: false (refuse_targets()): the outputs say so in the JSON too.
     bool refused = false;
 
@@ -83,6 +101,11 @@ inline constexpr std::size_t kMaxListDepth = 64;
 /// for a DLL), tool-timeout (it did not end within the run's time limit) or tool-bad-output (it
 /// wrote no list that the launcher reads; the message has its line that says why).
 [[nodiscard]] TargetList interpret_list(NetworkKind kind, std::string_view tool, const config::DescribeRun& run);
+
+/// Extracts Vector XL virtual CAN channel identities from a parsed `--list-targets --json`
+/// TargetList (`targets[].can`). Returns an explicit error if the list itself failed or any
+/// virtual CAN row is missing required metadata, malformed, or inconsistent with `value`. Pure.
+[[nodiscard]] config::XlVirtualResolution resolve_xl_virtual_from_list(const TargetList& list);
 
 /// Why `--connect <network>=<value>` cannot connect `network` (of `kind`) at `target`, or empty:
 /// the network's name has '=' or starts with "--" (the command line cannot name it), or

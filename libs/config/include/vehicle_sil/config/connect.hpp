@@ -133,13 +133,22 @@ struct ConnectTarget
 [[nodiscard]] std::vector<std::string> bridge_arguments(const NetworkConfig& network, std::string_view target,
                                                         const std::vector<eth::MacAddress>& macs, Os os = kThisOs);
 
-/// The device that `target` names for a network of `kind`, as a string to compare, or empty if it
-/// names none (kNoTarget, or a target that target_problem() refuses). Two networks whose targets
-/// have the same key use the same device. The backend is left out: `enp3s0`, `packet:enp3s0` and
-/// `tap:enp3s0` are one key. Ethernet: the interface name (lower case on Windows). CAN: "physical:<n>"
-/// per xl channel number; every xl "virtual:<n>" is "virtual" (the Vector Virtual CAN channels are
-/// one bus); the name of a SocketCAN interface. Strings only: a connection name and the pcap name
-/// of the same adapter are not told apart.
+/// If `target` for a network of `kind` on `os` is a valid Vector XL virtual CAN target
+/// (`virtual:<n>` or `xl:virtual:<n>` with `<n>` from 1), returns the normalized 1-based channel
+/// number `<n>`. Returns nullopt for non-CAN networks, invalid targets, `none`, SocketCAN targets
+/// (even ones named `virtual` or `socketcan:virtual:1`), and physical XL targets.
+[[nodiscard]] std::optional<std::uint32_t> xl_virtual_channel_number(NetworkKind kind, std::string_view target,
+                                                                     Os os = kThisOs);
+
+/// The normalized selector key that `target` names for a network of `kind`, as a string to
+/// compare, or empty if it names none (kNoTarget, or a target that target_problem() refuses).
+/// Two targets with the same key name the same selector. Ethernet leaves out the backend
+/// (`enp3s0`, `packet:enp3s0` and `tap:enp3s0` are one key; lower case on Windows). CAN separates
+/// backends so SocketCAN names never collide with Vector XL selectors: SocketCAN uses
+/// `"socketcan:<interface>"`, and Vector XL uses `"xl:physical:<n>"` or `"xl:virtual:<n>"`
+/// (with `<n>` normalized without leading zeros). Strings only: this function never infers
+/// whether two distinct Vector XL virtual selectors share a virtual bus, nor whether a Windows
+/// connection name and a pcap name refer to the same adapter.
 [[nodiscard]] std::string connect_device_key(NetworkKind kind, std::string_view target, Os os = kThisOs);
 
 /// true if the networks `a` and `b` are in one connected group when each entry of

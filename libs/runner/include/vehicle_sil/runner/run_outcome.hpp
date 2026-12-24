@@ -250,6 +250,10 @@ struct RunOutside
     /// The bridge's tool (bridge_tool(), NetworkOutside::tool): which counts its line has. Not in
     /// the outputs.
     std::string tool{};
+    /// Resolved sharing scope from check_connections() (NetworkOutside::resolved_device), used to
+    /// avoid duplicating pre-check shared-device warnings while keeping runtime alias detection.
+    /// Not in the outputs.
+    std::string resolved_device{};
     /// What was read of its link line and its counts, and made of them (see OutsideLink).
     OutsideLink link{};
 };

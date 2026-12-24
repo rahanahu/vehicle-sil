@@ -5,6 +5,7 @@
 // --connect lines, and the outputs for people and as JSON.
 #include "launch_test_util.hpp"
 
+#include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/launch/connections.hpp"
 #include "vehicle_sil/process/child_process.hpp"
@@ -265,6 +266,35 @@ TEST_CASE(connections_make_a_list_for_a_bridge_that_gives_none)
     const TargetList passed = interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge", run(3, libraryMissing));
     check_text(error_of(passed), "library-missing: Npcap is not installed");
     check_text(passed.json, libraryMissing);
+
+    // Same structured error pass-through for Vector XL CAN driver-missing with exit code 3.
+    const std::string driverMissing = R"({"vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge", "targets": [],
+        "error": {"code": "driver-missing", "message": "cannot open the Vector XL driver"}})";
+    DescribeRun xlDriverMissing = run(3, driverMissing);
+    xlDriverMissing.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+    const TargetList xlPassed = interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge", xlDriverMissing);
+    check_text(error_of(xlPassed), "driver-missing: cannot open the Vector XL driver");
+    check_text(xlPassed.json, driverMissing);
+
+    // Non-zero exit code or signal with valid JSON and "error": null must NOT be accepted as a clean list.
+    DescribeRun nonZeroValid = run(3, kCanList, "[bridge] FAIL setup: fatal error after stdout\n");
+    nonZeroValid.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+    const TargetList badExit = interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge", nonZeroValid);
+    CHECK(badExit.targets.empty());
+    check_text(error_of(badExit),
+               "tool-bad-output: vehicle_sil_vector_xl_bridge --list-targets --json ended with exit code 3 without "
+               "reporting an error in its list; it wrote: [bridge] FAIL setup: fatal error after stdout: check the "
+               "bridge and driver, or use the bridge built with the vehicle-sil of this vehicle_sil_launch");
+
+    DescribeRun signalValid = run(139, kCanList);
+    signalValid.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+    signalValid.signal = 11;
+    const TargetList badSignal = interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge", signalValid);
+    CHECK(badSignal.targets.empty());
+    check_text(error_of(badSignal),
+               "tool-bad-output: vehicle_sil_vector_xl_bridge --list-targets --json was ended by signal 11 without "
+               "reporting an error in its list: check the bridge and driver, or use the bridge built with the "
+               "vehicle-sil of this vehicle_sil_launch");
 
     DescribeRun notStarted = run(std::nullopt);
     notStarted.start_error = "Permission denied";
@@ -992,5 +1022,361 @@ TEST_CASE(connections_cli_connect_unknown_network_fails_before_none_and_network_
         CHECK(rep.exit_code() == 1);
         CHECK(rep.findings.size() == 1 && rep.findings[0].severity == Severity::Error &&
               rep.findings[0].code == "connect-network");
+    }
+}
+
+TEST_CASE(resolve_xl_virtual_from_list_parses_interleaved_targets_and_rejects_bad_rows)
+{
+    // Interleaved A1, B1, A2, B2 + physical channel; identical names, serial=0 and duplicate serials.
+    const TargetList okList = read_target_list(R"({
+      "vehicle_sil_targets": 1,
+      "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [
+        {"value": "virtual:1", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}},
+        {"value": "virtual:2", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 2, "hw_type": 1, "hw_index": 1, "hw_channel": 0, "serial": 0}},
+        {"value": "virtual:3", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 3, "hw_type": 1, "hw_index": 0, "hw_channel": 1, "serial": 0}},
+        {"value": "virtual:4", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 4, "hw_type": 1, "hw_index": 1, "hw_channel": 1, "serial": 0}},
+        {"value": "physical:1", "label": "VN5620", "usable": true,
+         "can": {"target": "physical", "number": 1, "hw_type": 66, "hw_index": 0, "hw_channel": 0, "serial": 999}}
+      ],
+      "notes": [],
+      "error": null
+    })");
+    const config::XlVirtualResolution resolved = resolve_xl_virtual_from_list(okList);
+    CHECK(resolved.error.empty());
+    CHECK(resolved.channels.size() == 4u);
+    CHECK(resolved.channels[0] == (config::XlVirtualChannelIdentity{1, 1, 0, 0, 0}));
+    CHECK(resolved.channels[1] == (config::XlVirtualChannelIdentity{2, 1, 1, 0, 0}));
+    CHECK(resolved.channels[2] == (config::XlVirtualChannelIdentity{3, 1, 0, 0, 1}));
+    CHECK(resolved.channels[3] == (config::XlVirtualChannelIdentity{4, 1, 1, 0, 1}));
+
+    // Driver error list propagates explicit code and message.
+    const TargetList errList = failed_list("vehicle_sil_vector_xl_bridge", "driver-missing", "cannot open XL");
+    const config::XlVirtualResolution errRes = resolve_xl_virtual_from_list(errList);
+    CHECK(has(errRes.error, "driver-missing") && has(errRes.error, "cannot open XL"));
+
+    // Missing can object on a virtual target row.
+    const TargetList missingCan = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true}], "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(missingCan).error, "missing the 'can' metadata object"));
+
+    // Missing serial field (distinct from serial=0, which is valid).
+    const TargetList missingSerial = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(missingSerial).error, "missing one or more required XL fields"));
+
+    // Malformed negative hw_index.
+    const TargetList badInt = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": -1, "hw_channel": 0, "serial": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(badInt).error, "malformed 'can' metadata"));
+
+    // Inconsistent value ("virtual:1") vs can.number (2).
+    const TargetList badNumber = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "virtual", "number": 2, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(badNumber).error, "inconsistent value and can.number"));
+
+    // Inconsistent can.target ("physical") for value "virtual:1".
+    const TargetList badKind = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "physical", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(badKind).error, "inconsistent can.target"));
+}
+
+TEST_CASE(interpret_list_nonzero_exit_or_signal_with_null_error_blocks_check_and_connections)
+{
+    const std::string twoDistinctVirtual = R"({
+      "vehicle_sil_targets": 1,
+      "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [
+        {"value": "virtual:1", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}},
+        {"value": "virtual:2", "label": "Virtual Channel 2", "usable": true,
+         "can": {"target": "virtual", "number": 2, "hw_type": 1, "hw_index": 1, "hw_channel": 0, "serial": 0}}
+      ],
+      "notes": [],
+      "error": null
+    })";
+    const std::string driverError = R"({
+      "vehicle_sil_targets": 1,
+      "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [],
+      "notes": [],
+      "error": {"code": "driver-missing", "message": "cannot open XL"}
+    })";
+
+    SimulationConfig config;
+    config.networks = {network("CAN1", NetworkKind::Can), network("CAN2", NetworkKind::Can)};
+
+    const auto make_tools = [&](DescribeRun listRun) {
+        ConnectTools tools;
+        tools.os = Os::Windows;
+        tools.launcher_dir = fs::path("/opt/vsil/bin");
+        tools.find = [](std::string_view name) -> std::optional<fs::path> {
+            return fs::path("/bin") / std::string(name);
+        };
+        tools.describe = [listRun = std::move(listRun)](const fs::path&, const std::vector<std::string>& arguments) {
+            if (!arguments.empty() && arguments.front() == "--list-targets")
+            {
+                return listRun;
+            }
+            // Normal --describe response for check_connections()
+            std::string participant = "bridge.CAN1";
+            std::string net = "CAN1";
+            for (std::size_t i = 0; i + 1 < arguments.size(); ++i)
+            {
+                if (arguments[i] == "--name")
+                {
+                    participant = arguments[i + 1];
+                }
+                else if (arguments[i] == "--network")
+                {
+                    net = arguments[i + 1];
+                }
+            }
+            DescribeRun ok;
+            ok.command_text = "vehicle_sil_vector_xl_bridge --describe";
+            ok.exit_code = 0;
+            ok.standard_output = "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                                 "\",\"name\":\"" + participant + "\",\"step_ns\":null,\"networks\":[{\"name\":\"" +
+                                 net + "\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[],\"mac\":null}],\"variables\":[]}";
+            return ok;
+        };
+        tools.resolve_xl_virtual = [describe = tools.describe](const fs::path& tool) {
+            return resolve_xl_virtual_from_list(
+                interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge",
+                               describe(tool, list_arguments(NetworkKind::Can, "xl"))));
+        };
+        return tools;
+    };
+
+    // 1. Non-zero exit (3) with valid JSON ("error": null): check_connections fails with connect-tool-failed
+    //    and clears commands; connections --json reports result "failed" with empty targets and exit code 1.
+    {
+        DescribeRun failing = run(3, twoDistinctVirtual, "[bridge] FAIL setup: fatal error after stdout\n");
+        failing.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+        const ConnectTools tools = make_tools(failing);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.size() == 1u);
+        CHECK(checked.findings[0].severity == Severity::Error && checked.findings[0].code == "connect-tool-failed");
+        CHECK(has(checked.findings[0].message, "tool-bad-output"));
+        CHECK(has(checked.findings[0].message, "ended with exit code 3"));
+        CHECK(has(checked.findings[0].message, "[bridge] FAIL setup: fatal error after stdout"));
+        CHECK(checked.outside.size() == 2u && !checked.outside[0].arguments.has_value() &&
+              !checked.outside[1].arguments.has_value());
+
+        const ConnectionsReport report = list_connections_for(config, "simulation.yaml", ConnectionsOptions{}, tools);
+        CHECK(report.incomplete() && report.exit_code() == 1);
+        const std::string json = format_connections_json(report);
+        CHECK(has(json, "\"result\": \"failed\"") && has(json, "\"code\": \"tool-bad-output\"") &&
+              has(json, "\"targets\": []"));
+    }
+
+    // 2. Signal termination (SIGSEGV / 11) with valid JSON ("error": null): also rejected with cleared commands.
+    {
+        DescribeRun crashed = run(139, twoDistinctVirtual);
+        crashed.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+        crashed.signal = 11;
+        const ConnectTools tools = make_tools(crashed);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.size() == 1u);
+        CHECK(checked.findings[0].severity == Severity::Error && checked.findings[0].code == "connect-tool-failed");
+        CHECK(has(checked.findings[0].message, "tool-bad-output") && has(checked.findings[0].message, "signal 11"));
+        CHECK(checked.outside.size() == 2u && !checked.outside[0].arguments.has_value() &&
+              !checked.outside[1].arguments.has_value());
+    }
+
+    // 3. Structured driver error (exit 3 + error.code == "driver-missing"): preserves driver-missing code.
+    {
+        DescribeRun driverFail = run(3, driverError);
+        driverFail.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+        const ConnectTools tools = make_tools(driverFail);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.size() == 1u);
+        CHECK(checked.findings[0].severity == Severity::Error && checked.findings[0].code == "connect-tool-failed");
+        CHECK(has(checked.findings[0].message, "driver-missing") && has(checked.findings[0].message, "cannot open XL"));
+        CHECK(!checked.outside[0].arguments.has_value() && !checked.outside[1].arguments.has_value());
+    }
+
+    // 4. Legitimate exit 0 with valid JSON ("error": null): succeeds cleanly with --expect-xl populated.
+    {
+        DescribeRun ok = run(0, twoDistinctVirtual);
+        ok.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+        const ConnectTools tools = make_tools(ok);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.empty());
+        CHECK(checked.outside.size() == 2u && checked.outside[0].arguments.has_value() &&
+              checked.outside[1].arguments.has_value());
+        CHECK(checked.outside[0].resolved_device == "xl-virtual-1-0");
+        CHECK(checked.outside[1].resolved_device == "xl-virtual-1-1");
+    }
+}
+
+TEST_CASE(resolve_xl_virtual_from_list_rejects_duplicate_identification_keys_and_clears_commands)
+{
+    SimulationConfig config;
+    config.networks = {network("CAN1", NetworkKind::Can), network("CAN2", NetworkKind::Can)};
+
+    const auto make_tools_for_json = [](std::string listJson) {
+        ConnectTools tools;
+        tools.os = Os::Windows;
+        tools.launcher_dir = fs::path("/opt/vsil/bin");
+        tools.find = [](std::string_view name) -> std::optional<fs::path> {
+            return fs::path("/bin") / std::string(name);
+        };
+        tools.describe = [listJson = std::move(listJson)](const fs::path&, const std::vector<std::string>& arguments) {
+            if (!arguments.empty() && arguments.front() == "--list-targets")
+            {
+                DescribeRun listRun = run(0, listJson);
+                listRun.command_text = "vehicle_sil_vector_xl_bridge --list-targets --json";
+                return listRun;
+            }
+            std::string participant = "bridge.CAN1";
+            std::string net = "CAN1";
+            for (std::size_t i = 0; i + 1 < arguments.size(); ++i)
+            {
+                if (arguments[i] == "--name")
+                {
+                    participant = arguments[i + 1];
+                }
+                else if (arguments[i] == "--network")
+                {
+                    net = arguments[i + 1];
+                }
+            }
+            DescribeRun ok;
+            ok.command_text = "vehicle_sil_vector_xl_bridge --describe";
+            ok.exit_code = 0;
+            ok.standard_output = "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                                 "\",\"name\":\"" + participant + "\",\"step_ns\":null,\"networks\":[{\"name\":\"" +
+                                 net + "\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[],\"mac\":null}],\"variables\":[]}";
+            return ok;
+        };
+        tools.resolve_xl_virtual = [describe = tools.describe](const fs::path& tool) {
+            return resolve_xl_virtual_from_list(
+                interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge",
+                               describe(tool, list_arguments(NetworkKind::Can, "xl"))));
+        };
+        return tools;
+    };
+
+    const auto wrap_list = [](const std::string& row2) {
+        return std::string(
+            R"({"vehicle_sil_targets":1,"tool":"vehicle_sil_vector_xl_bridge","targets":[)"
+            R"({"value":"virtual:1","usable":true,"can":{"target":"virtual","number":1,"hw_type":1,"hw_index":0,"hw_channel":0,"serial":100}},)") +
+            row2 + R"(],"notes":[],"error":null})";
+    };
+
+    const auto wrap_can = [&](const std::string& canObj) {
+        return wrap_list(R"({"value":"virtual:2","usable":true,"can":)" + canObj + "}");
+    };
+
+    // Every duplicate identification key in targets[].can (both orders, equal values, and null duplicates)
+    // and duplicate parent target-object keys (can, value, usable) on virtual targets must be rejected
+    // as ambiguous with NO launch commands emitted.
+    const std::vector<std::pair<std::string, std::string>> badCases = {
+        {"hw_index 1,0",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_index":0,"hw_channel":1,"serial":100})")},
+        {"hw_index 0,1",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":0,"hw_index":1,"hw_channel":1,"serial":100})")},
+        {"hw_index 0,0",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":0,"hw_index":0,"hw_channel":1,"serial":100})")},
+        {"hw_index null,1",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":null,"hw_index":1,"hw_channel":1,"serial":100})")},
+        {"hw_index 1,null",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_index":null,"hw_channel":1,"serial":100})")},
+        {"hw_type dup",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_type":2,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"serial dup",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100,"serial":101})")},
+        {"hw_channel dup",
+         wrap_can(R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"hw_channel":1,"serial":100})")},
+        {"target virtual,physical",
+         wrap_can(R"({"target":"virtual","target":"physical","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"target physical,virtual",
+         wrap_can(R"({"target":"physical","target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"target physical,virtual on physical value",
+         wrap_list(R"({"value":"physical:1","usable":true,"can":{"target":"physical","target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"number dup",
+         wrap_can(R"({"target":"virtual","number":2,"number":3,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100})")},
+        {"parent duplicate can",
+         wrap_list(R"({"value":"virtual:2","usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100},"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":0,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate can null then object",
+         wrap_list(R"({"value":"virtual:2","usable":true,"can":null,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate value",
+         wrap_list(R"({"value":"virtual:2","value":"virtual:9","usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate value physical then virtual",
+         wrap_list(R"({"value":"physical:1","value":"virtual:2","usable":true,"can":{"target":"physical","number":1,"hw_type":66,"hw_index":0,"hw_channel":0,"serial":999}})")},
+        {"parent duplicate usable true,false",
+         wrap_list(R"({"value":"virtual:2","usable":true,"usable":false,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate usable false,true",
+         wrap_list(R"({"value":"virtual:2","usable":false,"usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+        {"parent duplicate usable true,true",
+         wrap_list(R"({"value":"virtual:2","usable":true,"usable":true,"can":{"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100}})")},
+    };
+
+    for (const auto& [label, json] : badCases)
+    {
+        const TargetList parsed = read_target_list(json);
+        const config::XlVirtualResolution resolved = resolve_xl_virtual_from_list(parsed);
+        CHECK(!resolved.error.empty());
+
+        const ConnectTools tools = make_tools_for_json(json);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.size() == 1u);
+        if (!checked.findings.empty())
+        {
+            CHECK(checked.findings[0].severity == Severity::Error);
+            CHECK(checked.findings[0].code == "connect-tool-failed");
+        }
+        CHECK(checked.outside.size() == 2u);
+        if (checked.outside.size() == 2u)
+        {
+            CHECK(!checked.outside[0].arguments.has_value());
+            CHECK(!checked.outside[1].arguments.has_value());
+        }
+    }
+
+    // Unknown duplicate/extra fields in `can` and on the target object remain ignored (unchanged).
+    {
+        const std::string extraUnknown = wrap_list(
+            R"({"value":"virtual:2","usable":true,"extra_row":"a","extra_row":"b","can":)"
+            R"({"target":"virtual","number":2,"hw_type":1,"hw_index":1,"hw_channel":0,"serial":100,"extra_can":1,"extra_can":2}})");
+        const ConnectTools tools = make_tools_for_json(extraUnknown);
+        const ConnectCheck checked = check_connections(config, {}, {{"CAN1", "virtual:1"}, {"CAN2", "virtual:2"}}, &tools);
+        CHECK(checked.findings.empty());
+        CHECK(checked.outside.size() == 2u && checked.outside[0].arguments.has_value() &&
+              checked.outside[1].arguments.has_value());
+        CHECK(checked.outside[0].resolved_device == "xl-virtual-1-0");
+        CHECK(checked.outside[1].resolved_device == "xl-virtual-1-1");
+    }
+
+    // Other backends (Ethernet) remain completely unchanged even with extra/duplicate keys.
+    {
+        const TargetList eth = read_target_list(
+            R"({"vehicle_sil_targets":1,"tool":"vehicle_sil_ethernet_bridge","backend":"packet","targets":[)"
+            R"({"value":"eth0","value":"eth1","usable":true,"usable":true,"ethernet":{"pcap_name":"p0","extra":1,"extra":2}}],"notes":[],"error":null})");
+        CHECK(eth.targets.size() == 1u && eth.targets[0].value == "eth0" && eth.targets[0].usable &&
+              !eth.targets[0].can.has_value());
     }
 }

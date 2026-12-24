@@ -2226,6 +2226,32 @@ TEST_CASE(two_networks_whose_bridges_report_one_device_under_two_names_are_conne
     o.outside[1].link.device.clear();
     o.outside[0].link.device.clear();
     CHECK(assess_run(o).empty());
+
+    // Vector XL virtual channels on the same virtual device already reported by pre-check
+    // (same resolved_device): assess_run must NOT emit a duplicate connect-target-shared warning.
+    RunOutcome xl = connected_run(stopped_bridge(0));
+    xl.outside[0].network = "CAN1";
+    xl.outside[0].target = "virtual:1";
+    xl.outside[0].participant = "bridge.CAN1";
+    xl.outside[0].tool = "vehicle_sil_vector_xl_bridge";
+    xl.outside[0].resolved_device = "xl-virtual-1-0";
+    xl.outside[0].link.device = "fc73be5dedc49053";
+    ParticipantRun can2 = stopped_bridge(0);
+    can2.name = "bridge.CAN2";
+    can2.line = 4;
+    can2.for_network = "CAN2";
+    xl.participants.push_back(can2);
+    xl.outside.push_back(RunOutside{"CAN2", "virtual:2", "bridge.CAN2", std::nullopt, std::nullopt,
+                                    "vehicle_sil_vector_xl_bridge", "xl-virtual-1-0"});
+    xl.outside[1].link.device = "fc73be5dedc49053";
+    CHECK(assess_run(xl).empty());
+
+    // If pre-check resolved two distinct virtual scopes but runtime bridges unexpectedly report
+    // the same link.device, alias detection MUST still warn.
+    xl.outside[1].resolved_device = "xl-virtual-1-1";
+    const std::string xlAlias = lines(assess_run(xl));
+    CHECK(xlAlias.find("W 0 connect-target-shared: networks 'CAN1' and 'CAN2': --connect gives them the same device under "
+                       "two names ('virtual:1' and 'virtual:2'") == 0);
 }
 
 TEST_CASE(a_link_that_stayed_down_is_connect_lost_with_the_time_it_was_waited_for)

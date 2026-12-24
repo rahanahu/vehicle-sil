@@ -544,6 +544,53 @@ Status open_driver()
     {
         s.bus_off_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::strtoul(off, nullptr, 10));
     }
+    // Optional test-only channel table override:
+    // "name,hwType,isVirtual(0|1),canCapable(0|1),hwIndex,hwChannel,serial,transceiver;..."
+    if (const char* spec = std::getenv("VEHICLE_SIL_FAKE_XL_CHANNELS"); spec != nullptr && *spec != '\0')
+    {
+        std::vector<fake_xl::ChannelDef> custom;
+        std::string_view rest(spec);
+        while (!rest.empty())
+        {
+            const auto semi = rest.find(';');
+            const std::string_view item = semi == std::string_view::npos ? rest : rest.substr(0, semi);
+            rest = semi == std::string_view::npos ? std::string_view{} : rest.substr(semi + 1);
+            if (item.empty())
+            {
+                continue;
+            }
+            std::vector<std::string> parts;
+            std::size_t pos = 0;
+            while (true)
+            {
+                const auto comma = item.find(',', pos);
+                if (comma == std::string_view::npos)
+                {
+                    parts.emplace_back(item.substr(pos));
+                    break;
+                }
+                parts.emplace_back(item.substr(pos, comma - pos));
+                pos = comma + 1;
+            }
+            if (parts.size() >= 8)
+            {
+                fake_xl::ChannelDef def;
+                def.name = parts[0];
+                def.hw_type = static_cast<unsigned>(std::strtoul(parts[1].c_str(), nullptr, 10));
+                def.is_virtual = parts[2] == "1";
+                def.can_capable = parts[3] == "1";
+                def.hw_index = static_cast<unsigned>(std::strtoul(parts[4].c_str(), nullptr, 10));
+                def.hw_channel = static_cast<unsigned>(std::strtoul(parts[5].c_str(), nullptr, 10));
+                def.serial = static_cast<unsigned>(std::strtoul(parts[6].c_str(), nullptr, 10));
+                def.transceiver = parts[7];
+                custom.push_back(std::move(def));
+            }
+        }
+        if (!custom.empty())
+        {
+            s.channels = std::move(custom);
+        }
+    }
     ++s.driver_refs;
     return status(fake_xl::kStatusOk);
 }

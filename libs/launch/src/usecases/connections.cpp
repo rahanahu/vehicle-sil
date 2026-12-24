@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <system_error>
@@ -85,6 +86,84 @@ public:
             if (const ryml::id_type ethernet = find(item, "ethernet"); ethernet != ryml::NONE && tree_.is_map(ethernet))
             {
                 target.pcap_name = optional_text(ethernet, "pcap_name", at + ".ethernet").value_or("");
+            }
+            std::size_t can_count = 0;
+            std::size_t value_count = 0;
+            std::size_t usable_count = 0;
+            bool any_virtual_value = false;
+            bool any_can_virtual_target = false;
+            ryml::id_type first_can = ryml::NONE;
+            for (auto child = tree_.first_child(item); child != ryml::NONE; child = tree_.next_sibling(child))
+            {
+                const ryml::csubstr k = tree_.key(child);
+                const std::string_view key(k.str == nullptr ? "" : k.str, k.len);
+                if (key == "value")
+                {
+                    ++value_count;
+                    if (!is_null(child) && is_scalar(child) && tree_.is_val_quoted(child) &&
+                        config::xl_virtual_channel_number(NetworkKind::Can, config::detail::to_string(tree_.val(child)),
+                                                          config::Os::Windows))
+                    {
+                        any_virtual_value = true;
+                    }
+                }
+                else if (key == "usable")
+                {
+                    ++usable_count;
+                }
+                else if (key == "can")
+                {
+                    ++can_count;
+                    if (first_can == ryml::NONE)
+                    {
+                        first_can = child;
+                    }
+                    if (tree_.is_map(child))
+                    {
+                        for (auto sub = tree_.first_child(child); sub != ryml::NONE; sub = tree_.next_sibling(sub))
+                        {
+                            const ryml::csubstr sk = tree_.key(sub);
+                            if (std::string_view(sk.str == nullptr ? "" : sk.str, sk.len) == "target" &&
+                                !is_null(sub) && is_scalar(sub) && tree_.is_val_quoted(sub) &&
+                                config::detail::to_string(tree_.val(sub)) == "virtual")
+                            {
+                                any_can_virtual_target = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (can_count > 1)
+            {
+                ListedCanTarget malformed;
+                malformed.malformed = true;
+                malformed.malformed_reason = at + " has duplicate key 'can'";
+                if (any_can_virtual_target || any_virtual_value)
+                {
+                    malformed.target = "virtual";
+                }
+                target.can = std::move(malformed);
+            }
+            else if (first_can != ryml::NONE && !is_null(first_can))
+            {
+                target.can = read_can_metadata(first_can, at + ".can");
+            }
+            if ((target.can.has_value() || any_virtual_value) && (value_count > 1 || usable_count > 1))
+            {
+                if (!target.can)
+                {
+                    target.can.emplace();
+                }
+                if (!target.can->malformed)
+                {
+                    target.can->malformed = true;
+                    target.can->malformed_reason =
+                        at + " has duplicate key '" + std::string(value_count > 1 ? "value" : "usable") + "'";
+                }
+                if (any_virtual_value)
+                {
+                    target.can->target = "virtual";
+                }
             }
             out.targets.push_back(std::move(target));
         }
@@ -170,6 +249,144 @@ private:
             return std::nullopt;
         }
         return text(child, (at.empty() ? "" : at + ".") + key);
+    }
+
+    ListedCanTarget read_can_metadata(ryml::id_type can, const std::string& at) const
+    {
+        ListedCanTarget out;
+        if (!tree_.is_map(can))
+        {
+            out.malformed = true;
+            out.malformed_reason = at + " is not an object";
+            return out;
+        }
+        const auto mark_malformed = [&](std::string reason) {
+            if (!out.malformed)
+            {
+                out.malformed = true;
+                out.malformed_reason = std::move(reason);
+            }
+        };
+        const auto parse_opt_str = [&](ryml::id_type child, const char* key, std::optional<std::string>& dst) {
+            if (is_null(child))
+            {
+                return;
+            }
+            if (!is_scalar(child) || !tree_.is_val_quoted(child))
+            {
+                mark_malformed(at + "." + key + " is not a string");
+                return;
+            }
+            dst = config::detail::to_string(tree_.val(child));
+        };
+        const auto parse_opt_u32 = [&](ryml::id_type child, const char* key, std::optional<std::uint32_t>& dst) {
+            if (is_null(child))
+            {
+                return;
+            }
+            const std::string raw = is_scalar(child) && !tree_.is_val_quoted(child)
+                                        ? config::detail::to_string(tree_.val(child))
+                                        : std::string{};
+            std::uint64_t parsed = 0;
+            const char* end = raw.data() + raw.size();
+            const auto [ptr, ec] = std::from_chars(raw.data(), end, parsed);
+            if (raw.empty() || ec != std::errc{} || ptr != end ||
+                parsed > std::numeric_limits<std::uint32_t>::max())
+            {
+                mark_malformed(at + "." + key + " is not a non-negative 32-bit integer");
+                return;
+            }
+            dst = static_cast<std::uint32_t>(parsed);
+        };
+        bool seen_target = false;
+        bool seen_number = false;
+        bool seen_hw_type = false;
+        bool seen_hw_index = false;
+        bool seen_hw_channel = false;
+        bool seen_serial = false;
+        for (auto child = tree_.first_child(can); child != ryml::NONE; child = tree_.next_sibling(child))
+        {
+            const ryml::csubstr k = tree_.key(child);
+            const std::string_view key(k.str == nullptr ? "" : k.str, k.len);
+            if (key == "target")
+            {
+                if (seen_target)
+                {
+                    mark_malformed(at + " has duplicate key 'target'");
+                    if (!is_null(child) && is_scalar(child) && tree_.is_val_quoted(child) &&
+                        config::detail::to_string(tree_.val(child)) == "virtual")
+                    {
+                        out.target = "virtual";
+                    }
+                }
+                else
+                {
+                    seen_target = true;
+                    parse_opt_str(child, "target", out.target);
+                }
+            }
+            else if (key == "number")
+            {
+                if (seen_number)
+                {
+                    mark_malformed(at + " has duplicate key 'number'");
+                }
+                else
+                {
+                    seen_number = true;
+                    parse_opt_u32(child, "number", out.number);
+                }
+            }
+            else if (key == "hw_type")
+            {
+                if (seen_hw_type)
+                {
+                    mark_malformed(at + " has duplicate key 'hw_type'");
+                }
+                else
+                {
+                    seen_hw_type = true;
+                    parse_opt_u32(child, "hw_type", out.hw_type);
+                }
+            }
+            else if (key == "hw_index")
+            {
+                if (seen_hw_index)
+                {
+                    mark_malformed(at + " has duplicate key 'hw_index'");
+                }
+                else
+                {
+                    seen_hw_index = true;
+                    parse_opt_u32(child, "hw_index", out.hw_index);
+                }
+            }
+            else if (key == "hw_channel")
+            {
+                if (seen_hw_channel)
+                {
+                    mark_malformed(at + " has duplicate key 'hw_channel'");
+                }
+                else
+                {
+                    seen_hw_channel = true;
+                    parse_opt_u32(child, "hw_channel", out.hw_channel);
+                }
+            }
+            else if (key == "serial")
+            {
+                if (seen_serial)
+                {
+                    mark_malformed(at + " has duplicate key 'serial'");
+                }
+                else
+                {
+                    seen_serial = true;
+                    parse_opt_u32(child, "serial", out.serial);
+                }
+            }
+        }
+        return out;
     }
 
     const ryml::Tree& tree_;
@@ -552,7 +769,20 @@ TargetList interpret_list(NetworkKind kind, std::string_view tool, const config:
     }
     try
     {
-        return read_target_list(run.standard_output);
+        TargetList list = read_target_list(run.standard_output);
+        if (list.error_code.empty() && (run.signal || *run.exit_code != 0))
+        {
+            const std::string line = last_line(run.standard_error);
+            return failed_list(tool, "tool-bad-output",
+                               run.command_text +
+                                   (run.signal ? " was ended by signal " + std::to_string(*run.signal)
+                                               : " ended with exit code " + std::to_string(*run.exit_code)) +
+                                   " without reporting an error in its list" +
+                                   (line.empty() ? std::string{} : "; it wrote: " + line) +
+                                   ": check the bridge and driver, or use the bridge built with the vehicle-sil of this "
+                                   "vehicle_sil_launch");
+        }
+        return list;
     }
     catch (const config::DescriptionError& e)
     {
@@ -565,6 +795,70 @@ TargetList interpret_list(NetworkKind kind, std::string_view tool, const config:
                                (line.empty() ? std::string{} : "; it wrote: " + line) +
                                ": use the bridge built with the vehicle-sil of this vehicle_sil_launch");
     }
+}
+
+config::XlVirtualResolution resolve_xl_virtual_from_list(const TargetList& list)
+{
+    config::XlVirtualResolution out;
+    if (!list.error_code.empty())
+    {
+        out.error = (list.tool.empty() ? std::string("vehicle_sil_vector_xl_bridge") : list.tool) +
+                    " could not list targets (" + list.error_code + "): " + list.error_message;
+        return out;
+    }
+    for (std::size_t i = 0; i < list.targets.size(); ++i)
+    {
+        const ListedTarget& row = list.targets[i];
+        const std::optional<std::uint32_t> value_virtual_number =
+            config::xl_virtual_channel_number(NetworkKind::Can, row.value, config::Os::Windows);
+        const bool can_says_virtual = row.can && row.can->target && *row.can->target == "virtual";
+        if (!value_virtual_number && !can_says_virtual)
+        {
+            continue;
+        }
+        const std::string at = "targets[" + std::to_string(i) + "] ('" + row.value + "')";
+        if (!row.usable)
+        {
+            out.error = at + " is not usable in the XL target list" +
+                        (row.reason.empty() ? std::string{} : " (" + row.reason + ")");
+            return out;
+        }
+        if (!row.can)
+        {
+            out.error = at + " is missing the 'can' metadata object in the XL target list";
+            return out;
+        }
+        if (row.can->malformed)
+        {
+            out.error = at + " has malformed 'can' metadata in the XL target list (" + row.can->malformed_reason + ")";
+            return out;
+        }
+        if (!row.can->target || *row.can->target != "virtual")
+        {
+            out.error = at + " has inconsistent can.target in the XL target list (expected \"virtual\")";
+            return out;
+        }
+        if (!row.can->number || *row.can->number == 0)
+        {
+            out.error = at + " is missing a valid positive can.number in the XL target list";
+            return out;
+        }
+        if (!value_virtual_number || *value_virtual_number != *row.can->number)
+        {
+            out.error = at + " has inconsistent value and can.number (" + std::to_string(*row.can->number) +
+                        ") in the XL target list";
+            return out;
+        }
+        if (!row.can->hw_type || !row.can->hw_index || !row.can->serial || !row.can->hw_channel)
+        {
+            out.error = at + " is missing one or more required XL fields (hw_type, hw_index, serial, hw_channel) in "
+                             "targets[].can";
+            return out;
+        }
+        out.channels.push_back(config::XlVirtualChannelIdentity{
+            *row.can->number, *row.can->hw_type, *row.can->hw_index, *row.can->serial, *row.can->hw_channel});
+    }
+    return out;
 }
 
 std::optional<std::string> refused_target(std::string_view network, NetworkKind kind, const ListedTarget& target, config::Os os)

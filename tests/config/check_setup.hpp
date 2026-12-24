@@ -346,10 +346,12 @@ inline std::string bridge_description(const std::string& name, const std::string
 /// each run is kept.
 struct FakeTools
 {
-    std::vector<std::string> missing;   ///< tools that are not found
-    std::optional<DescribeRun> answer;  ///< instead of the right description
-    std::vector<std::string> runs;      ///< "<tool path> <arguments>"
-    Os os = Os::Windows;                ///< ConnectTools::os
+    std::vector<std::string> missing;              ///< tools that are not found
+    std::optional<DescribeRun> answer;             ///< instead of the right description
+    std::optional<XlVirtualResolution> xl_virtual; ///< if set, wired as ConnectTools::resolve_xl_virtual
+    std::size_t xl_virtual_calls = 0;              ///< how many times resolve_xl_virtual was invoked
+    std::vector<std::string> runs;                 ///< "<tool path> <arguments>"
+    Os os = Os::Windows;                           ///< ConnectTools::os
     ConnectTools tools()
     {
         ConnectTools t;
@@ -382,6 +384,14 @@ struct FakeTools
             run.standard_output = bridge_description(arguments.back(), network, can ? "can" : "ethernet");
             return run;
         };
+        if (xl_virtual)
+        {
+            t.resolve_xl_virtual = [this](const std::filesystem::path& tool) {
+                ++xl_virtual_calls;
+                runs.push_back(tool.generic_string() + " --list-targets --json");
+                return *xl_virtual;
+            };
+        }
         return t;
     }
 };

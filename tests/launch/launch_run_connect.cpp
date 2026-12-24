@@ -917,7 +917,8 @@ private:
 class OutsideBridge
 {
 public:
-    OutsideBridge(const Options& o, const std::string& registry_uri)
+    OutsideBridge(const Options& o, const std::string& registry_uri, std::string channel = "1",
+                  std::string participant = "OutsideBridge", std::string network = "OUTSIDE_CAN")
     {
         vehicle_sil::process::ProcessOptions options;
         options.on_line = [this](vehicle_sil::process::Stream, std::string_view line) {
@@ -931,8 +932,8 @@ public:
 #endif
         process_ = std::make_unique<vehicle_sil::process::Process>(
             bridge,
-            std::vector<std::string>{"--registry-uri", registry_uri, "--name", "OutsideBridge", "--network", "OUTSIDE_CAN",
-                                     "--xl-target", "virtual", "--xl-channel", "1"},
+            std::vector<std::string>{"--registry-uri", registry_uri, "--name", std::move(participant), "--network",
+                                     std::move(network), "--xl-target", "virtual", "--xl-channel", std::move(channel)},
             std::move(options));
     }
     ~OutsideBridge()
@@ -1172,4 +1173,100 @@ void connect_device_shared_own(const Options& base)
     require(index_of(lines, {"\"event\":\"log\"", "also used by another vehicle-sil bridge"}) == lines.size(),
             "the launcher says nothing of it:\n" + out_of(lines));
     require(contains(lines.back(), "\"simulation\":\"reached_stop_at\""), "the run went to its end:\n" + lines.back());
+}
+
+/// connect_virtual_distinct_devices: interleaved virtual layout A1(v1), B1(v2), A2(v3), B2(v4)
+/// with identical names and serial=0:
+///  1. Gateway ECU on CAN=virtual:1 (A1) and CAN2=virtual:2 (B1) passes --strict with zero shared
+///     warnings, passes --expect-xl to both bridges, and runs to completion.
+///  2. An external bridge on virtual:4 (device B) does NOT cause outside-device-shared for a run
+///     on virtual:1 (device A).
+///  3. Same virtual device A1(virtual:1) + A2(virtual:3) with Gateway ECU is rejected with
+///     connect-shared-loop and starts no ECU.
+void connect_virtual_distinct_devices(const Options& base)
+{
+    const Options o = connect_options(base);
+    require(!o.registry.empty(), "connect_virtual_distinct_devices needs --registry");
+    const ScopedEnvironment channels(
+        "VEHICLE_SIL_FAKE_XL_CHANNELS",
+        "Virtual Channel 1,1,1,1,0,0,0,Virtual CAN;"
+        "Virtual Channel 1,1,1,1,1,0,0,Virtual CAN;"
+        "Virtual Channel 1,1,1,1,0,1,0,Virtual CAN;"
+        "Virtual Channel 1,1,1,1,1,1,0,Virtual CAN");
+    const ScopedEnvironment scope("VEHICLE_SIL_FAKE_DEVICE_SCOPE", device_scope("virtual-distinct"));
+
+    const fs::path dir = o.work_dir / "virtual_distinct";
+    fs::create_directories(dir);
+    write_file(dir / "sim.yaml", "vehicle_sil_simulation: 3\n"
+                                 "# run-option --speed 1\n"
+                                 "# run-option --late-tolerance-ms 60000\n"
+                                 "registry_uri: silkit://127.0.0.1:0\n"
+                                 "# run-option --stop-at-ms 500\n"
+                                 "networks:\n"
+                                 "  - name: CAN\n"
+                                 "    kind: can\n"
+                                 "  - name: CAN2\n"
+                                 "    kind: can\n"
+                                 "participants:\n"
+                                 "  - name: Gateway\n"
+                                 "    command: [" + ecu(o) + "]\n");
+    write_file(dir / "Gateway.behaviour", "talk CAN\ntalk CAN2\n");
+
+    // 1. Distinct virtual devices (virtual:1 on hwIndex=0, virtual:2 on hwIndex=1): --strict passes!
+    {
+        const Captured run = launch(
+            o, {"serve", "--once", "--strict", "--speed", "1", "--connect", "CAN=virtual:1", "--connect", "CAN2=virtual:2", "sim.yaml"},
+            dir);
+        const std::vector<std::string> lines = check_events(run.standard_output);
+        expect_code(run, 0, "run --strict with Gateway on two distinct virtual devices");
+        require(finding_in(lines, "connect-shared-loop").empty() && finding_in(lines, "connect-target-shared").empty() &&
+                    finding_in(lines, "outside-device-shared").empty(),
+                "no shared or loop findings:\n" + out_of(lines));
+        require(index_of(lines, {"\"name\":\"bridge.CAN\"", "\"state\":\"started\"", "\"--expect-xl\",\"1,0,0,0\""}) < lines.size() &&
+                    index_of(lines, {"\"name\":\"bridge.CAN2\"", "\"state\":\"started\"", "\"--expect-xl\",\"1,1,0,0\""}) < lines.size(),
+                "launcher passed expected 4-tuple --expect-xl to both virtual bridges:\n" + out_of(lines));
+        require(contains(lines.back(), "\"simulation\":\"reached_stop_at\""), "the run completed:\n" + lines.back());
+    }
+
+    // 2. External bridge on virtual:4 (device B) does NOT mark virtual:1 (device A) as shared.
+    {
+        fs::create_directories(o.work_dir / "registry_distinct");
+        vehicle_sil::test::RegistryProcess registry(o.registry, o.work_dir / "registry_distinct");
+        OutsideBridge outside(o, registry.uri(), "4", "OtherRunB", "OTHER");
+        outside.wait_ready();
+        const fs::path singleDir = o.work_dir / "virtual_distinct_single";
+        fs::create_directories(singleDir);
+        write_file(singleDir / "sim.yaml", "vehicle_sil_simulation: 3\n"
+                                           "# run-option --speed 1\n"
+                                           "# run-option --late-tolerance-ms 60000\n"
+                                           "registry_uri: silkit://127.0.0.1:0\n"
+                                           "# run-option --stop-at-ms 500\n"
+                                           "networks:\n"
+                                           "  - name: CAN\n"
+                                           "    kind: can\n"
+                                           "participants:\n"
+                                           "  - name: Talker\n"
+                                           "    command: [" + ecu(o) + "]\n");
+        write_file(singleDir / "Talker.behaviour", "talk CAN\n");
+        const Captured run =
+            launch(o, {"serve", "--once", "--strict", "--speed", "1", "--connect", "CAN=virtual:1", "sim.yaml"}, singleDir);
+        const std::vector<std::string> lines = check_events(run.standard_output);
+        expect_code(run, 0, "run --strict on device A while another bridge runs on device B");
+        require(finding_in(lines, "outside-device-shared").empty(),
+                "no false outside-device-shared from bridge on different virtual device:\n" + out_of(lines));
+        require(outside.running(), "the bridge on device B was not touched");
+    }
+
+    // 3. Same virtual device (A1=virtual:1, A2=virtual:3) with Gateway ECU: connect-shared-loop blocks launch.
+    {
+        const Captured run = launch(
+            o, {"serve", "--once", "--speed", "1", "--connect", "CAN=virtual:1", "--connect", "CAN2=virtual:3", "sim.yaml"},
+            dir);
+        const std::vector<std::string> lines = check_events(run.standard_output);
+        expect_code(run, 1, "run with Gateway on two channels of the same virtual device");
+        require(contains(lines.back(), "\"code\":\"connect-shared-loop\"") &&
+                    contains(lines.back(), "\"result\":\"check_failed\""),
+                "connect-shared-loop prevented launch:\n" + lines.back());
+        expect_no_ecu_started(lines, {"Gateway"});
+    }
 }

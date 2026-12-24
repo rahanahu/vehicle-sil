@@ -83,7 +83,7 @@ Public headers:
 | `read_config()` | `config/config.hpp` |
 | The check of the configuration (`CheckReport`, the rules) | `config/check.hpp` |
 | Unified CAN/J1939 codec definition loader (`load_codec_document()`, `parse_codec_yaml_to_document()`, `parse_dbc_mode()`, `format_codec_conflicts()`) and `simulation.yaml` `networks[].codecs` preloading and validation (`PreloadedNetworkCodec`, `preload_network_codecs()`, `register_preloaded_network_codecs()`, `check_network_codecs()`) | `config/codec_loader.hpp` |
-| `--connect`: `parse_connect()` and the grammar of a target (`read_connect_target()`, `backend_problem()`, `target_problem()`), `bridge_tool()` of a backend, `bridge_arguments()`, `connect_device_key()` (the device without the backend), `no_bridge_here()` (LIN; the Vector XL bridge elsewhere than on Windows), and `bridge_working_directory()`, the bridge's own directory, where the check, `connections` and `run` start it | `config/connect.hpp` |
+| `--connect`: `parse_connect()` and the grammar of a target (`read_connect_target()`, `backend_problem()`, `target_problem()`), `bridge_tool()` of a backend, `bridge_arguments()`, `connect_device_key()` (normalized selector key; Ethernet without backend, CAN separated by backend), `xl_virtual_channel_number()`, `no_bridge_here()` (LIN; the Vector XL bridge elsewhere than on Windows), and `bridge_working_directory()`, the bridge's own directory, where the check, `connections` and `run` start it | `config/connect.hpp` |
 | The time lock and the speed a run starts at (`TimeLock`, `time_lock()`, `planned_speed()`, `time_lock_findings()`) | `config/time_plan.hpp` |
 
 Implementation:
