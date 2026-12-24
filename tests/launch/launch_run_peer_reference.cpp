@@ -447,6 +447,34 @@ void peer_reference(const Options& o)
             "PeerEcuB ran with cwd=mixedB and heard DirectEcu on MIX_BUS");
     require(contains(mixedRun.standard_output, "DiagD        -         not started (disabled)"),
             "DiagD stayed disabled in mixed run:\n" + mixedRun.standard_output);
+
+#ifndef _WIN32
+    // Retarget the vehicle directory during --describe. Both directories contain a runnable
+    // ECU, so only the location of the PID file tells us which cwd the direct entry used.
+    fs::create_directory_symlink("dirA", refVehicle / "current");
+    write_file(dirA / "direct.yaml",
+               "vehicle_sil_simulation: 3\n"
+               "networks: [{name: MAIN_BUS, kind: can}]\n"
+               "participants:\n"
+               "  - name: Direct\n"
+               "    command: ./switch-ecu\n");
+    write_file(dirA / "Direct.behaviour", "pid\n");
+    write_file(dirB / "Direct.behaviour", "pid\n");
+    write_file(dirA / "switch-ecu",
+               "#!/bin/sh\n"
+               "set -e\n"
+               "if [ \"$1\" = --describe ]; then\n"
+               "    rm ../current\n"
+               "    ln -s dirB ../current\n"
+               "fi\n"
+               "exec ./ecu \"$@\"\n");
+    fs::permissions(dirA / "switch-ecu", fs::perms::owner_exec, fs::perm_options::add);
+    const Captured switched = launch(o, {"run", "--stop-at-ms", "100", "../vehicle_ref/current/direct.yaml"}, elsewhere);
+    expect_code(switched, 0, "direct run after directory switch");
+    require(fs::equivalent(refVehicle / "current", dirB), "--describe switched current to dirB");
+    require(fs::exists(dirA / "Direct.pid") && !fs::exists(dirB / "Direct.pid"),
+            "direct participant kept the working directory used for --describe");
+#endif
 }
 
 void peer_reference_manual(const Options& o)

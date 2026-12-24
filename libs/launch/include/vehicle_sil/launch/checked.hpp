@@ -9,6 +9,7 @@
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -79,6 +80,9 @@ struct Checked : config::CheckReport
     std::string compared_inputs_sha256{};
     /// Resident-launcher eligibility evaluated for this configuration.
     HotEligibility hot_eligibility{};
+    /// Directory resolved before --describe. Use the same cwd for direct entries at launch
+    /// even if a symlink in the configuration path has since changed.
+    std::filesystem::path participant_base{};
 
     /// True when this Checked report passed (supports both configuration checks and --scenario-only).
     [[nodiscard]] bool check_passed() const

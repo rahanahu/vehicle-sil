@@ -1003,12 +1003,12 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     }
     const std::filesystem::path base = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
     const std::string defaultWorkingDirectory = canonical_directory_utf8(base);
-    const std::filesystem::path absBase =
+    report.participant_base =
         defaultWorkingDirectory.empty() ? std::filesystem::absolute(base)
                                         : process::path_from_utf8(defaultWorkingDirectory);
     // As vehicle_sil_launch run starts them: in the directory of the configuration file (or the
     // peer definition file's directory for peer-referenced participants).
-    const Executables executables = executables_for(host, absBase, defaultWorkingDirectory);
+    const Executables executables = executables_for(host, report.participant_base, defaultWorkingDirectory);
     if (!executables.unusable.empty())
     {
         report.findings.push_back(config::Finding{config::Severity::Note, "descriptions-not-used",
@@ -1044,7 +1044,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             continue;
         }
-        const std::filesystem::path& participantBase = p.base_dir.empty() ? absBase : p.base_dir;
+        const std::filesystem::path& participantBase = p.base_dir.empty() ? report.participant_base : p.base_dir;
         const std::string baseDesc =
             p.peer.empty() ? "the directory of the configuration file"
                            : "the directory of the peer definition file '" + p.peer + "'";

@@ -592,9 +592,10 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             return out;
         };
     }
-    runner::detail::Runner runner(runner::plan_run(report.check, detail::scenario_of(report.check), base, choices, limits,
-                           server_of_run != nullptr),
-                  run_observers, lent.events, controls);
+    runner::detail::Runner runner(
+        runner::plan_run(report.check, detail::scenario_of(report.check), report.check.participant_base,
+                         choices, limits, server_of_run != nullptr),
+        run_observers, lent.events, controls);
     // The control server between the Runner's two stages: after the run's files are open, before
     // the registry listens. The Runner does not know the server; it is told what became of it.
     runner::detail::ControlServerStart server;
