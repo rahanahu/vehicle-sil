@@ -374,6 +374,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     launch_run_manual.cpp
     launch_run_networks.cpp
     launch_run_parallel.cpp
+    launch_run_peer_reference.cpp
     launch_run_processes.cpp
     launch_run_samples.cpp
     launch_run_scenario.cpp
@@ -455,6 +456,8 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       path
       pause_step
       paused_failures
+      peer_reference
+      peer_reference_manual
       pre_start_pause_and_epoch_cas
       quitter
       realtime

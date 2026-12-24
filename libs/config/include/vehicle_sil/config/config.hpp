@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,6 +27,9 @@ namespace vehicle_sil::config {
 
 /// The version of the YAML simulation configuration format (its "vehicle_sil_simulation" key).
 inline constexpr int kSimulationFormat = 3;
+
+/// The version of the standalone peer definition format (its "vehicle_sil_peer" key).
+inline constexpr int kPeerFormat = 1;
 
 /// Legacy format version still accepted when reading explicit JSON simulation configurations.
 inline constexpr int kLegacyJsonSimulationFormat = 2;
@@ -276,6 +280,17 @@ struct ParticipantConfig
     /// others are reported when reading). What run gives: j1939_node_arguments(); what the check
     /// makes of them: seen_networks().
     std::vector<J1939NodeEntry> j1939_nodes{};
+    /// Peer reference path as written in the vehicle configuration ("peer" key); empty for direct entries.
+    std::string peer{};
+    /// Line of the "peer" key in the vehicle configuration (0 for direct entries).
+    std::size_t peer_line = 0;
+    /// Shown path of the peer definition file when resolved from "peer"; empty for direct entries.
+    std::string peer_file{};
+    /// Canonical/resolved path of the peer definition file when resolved; empty for direct entries.
+    std::filesystem::path peer_resolved_path{};
+    /// Effective base directory for resolving command[0] and setting the working directory (both
+    /// --describe and run). Empty for direct entries (which use the vehicle configuration's directory).
+    std::filesystem::path base_dir{};
     std::size_t line = 0;         ///< the line of the participant's entry
     std::size_t command_line = 0; ///< the line of its command (its entry's line if it has none)
     std::size_t step_line = 0;    ///< the line of step_ms (its entry's line if it has none)
@@ -286,6 +301,44 @@ struct ParticipantConfig
     /// key or a bad step_ms or required does not make it invalid.
     bool valid = true;
 };
+
+/// A standalone peer definition file loaded by the caller (probe boundary) for read_config().
+struct PeerDocument
+{
+    /// Peer file path as shown in diagnostics (e.g. relative path).
+    std::string file{};
+    /// Effective base directory for resolving the peer's command[0] and setting its working directory.
+    std::filesystem::path base_dir{};
+    /// Canonical/resolved identity of the peer file (for provenance and command comparison).
+    std::filesystem::path resolved_path{};
+    /// Raw UTF-8 bytes of the peer definition file.
+    std::string text{};
+};
+
+/// Callback that loads a peer definition file referenced by `participants[].peer`, returning
+/// std::nullopt and populating `problem` on failure. Keeps libs/config free of direct file I/O.
+using PeerFileReader = std::function<std::optional<PeerDocument>(const std::string& path, std::string& problem)>;
+
+/// What a standalone peer definition file (vehicle_sil_peer: 1) holds: its default participant
+/// name and command.
+struct PeerConfig
+{
+    std::string name{};
+    std::vector<std::string> command{};
+
+    friend bool operator==(const PeerConfig&, const PeerConfig&) = default;
+};
+
+/// What read_peer_config() found.
+struct PeerRead
+{
+    std::optional<PeerConfig> peer{};
+    std::vector<Finding> findings{};
+};
+
+/// Reads a standalone peer definition (vehicle_sil_peer: 1) using the shared YAML 1.2 Core contract.
+/// Pure: no file system access.
+[[nodiscard]] PeerRead read_peer_config(std::string_view text);
 
 /// The lines of the participant's network_names that rename a network (NetworkName::renames()), in
 /// their order: what run gives the executable, and what the check applies to its description.
@@ -585,7 +638,8 @@ struct ConfigRead
 /// variant), and then change the participants' "enabled", before the rules that depend on it (a
 /// required participant among the enabled ones).
 [[nodiscard]] ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides = {},
-                                     ConfigInputFormat format = ConfigInputFormat::Auto);
+                                     ConfigInputFormat format = ConfigInputFormat::Auto,
+                                     const PeerFileReader& read_peer = {});
 
 /// An error if `path` (resolve_executable() in the launcher's launch/probe.hpp), where the file system has `status`, is
 /// not an executable file of `participant`: missing (with a hint for PATH and for arguments in one

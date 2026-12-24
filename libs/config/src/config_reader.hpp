@@ -101,7 +101,7 @@ class Reader
 {
 public:
     Reader(const detail::YamlNode& root, const std::vector<detail::YamlContractError>& contract_errors,
-           bool json_mode, std::vector<Finding>& findings);
+           bool json_mode, std::vector<Finding>& findings, const PeerFileReader& read_peer = {});
 
     /// The keys of what decides the commands that run whose text has an error (ConfigRead::
     /// command_parts_with_errors), after read().
@@ -109,6 +109,9 @@ public:
 
     /// Empty if the file is not a configuration of a known version (the finding says why).
     std::optional<SimulationConfig> read();
+
+    /// Empty if the file is not a valid standalone peer definition (vehicle_sil_peer: 1).
+    std::optional<PeerConfig> read_peer();
 
 private:
     using ValueErrorKey = std::tuple<std::string, std::size_t, std::size_t>;
@@ -165,6 +168,10 @@ private:
     // --- participants, commands, and network_names (config_participants.cpp) ---
     std::optional<ParticipantRole> read_role(const detail::YamlNode& node, const std::string& prefix,
                                              const std::string& participant);
+    std::optional<std::string> read_peer_path(const detail::YamlNode& node, const std::string& prefix,
+                                              const std::string& participant);
+    bool check_participant_name(const detail::YamlNode& nameNode, const std::string& nameValue,
+                                const std::string& prefix, const std::string& who);
     void read_participants(const detail::YamlNode& node, SimulationConfig& config);
     bool read_network_names(const detail::YamlNode& node, const std::string& prefix, const std::string& who,
                             std::vector<NetworkName>& names);
@@ -210,7 +217,9 @@ private:
     const std::vector<detail::YamlContractError>& contract_errors_;
     bool json_mode_ = false;
     std::vector<Finding>& findings_;
+    const PeerFileReader& read_peer_;
     std::set<ValueErrorKey> contract_value_errors_{};
+    std::set<std::string> reported_peer_files_{};
 
     /// The prefix of each of config.participants in the messages ("participant 'Engine': ").
     std::vector<std::string> participant_prefixes_{};

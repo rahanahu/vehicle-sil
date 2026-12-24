@@ -48,6 +48,8 @@ class ConfigInspection:
     networks: list[str] | None = None
     file_sha256: str | None = None
     result: str | None = None
+    peer_files: tuple[dict[str, object], ...] = ()
+    inputs_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,12 +119,22 @@ def parse_file_only_check(doc: object) -> ConfigInspection:
         ]
     raw_sha = doc.get("file_sha256")
     file_sha256 = raw_sha if isinstance(raw_sha, str) and len(raw_sha) == 64 else None
+    raw_inputs_sha = doc.get("inputs_sha256")
+    inputs_sha256 = raw_inputs_sha if isinstance(raw_inputs_sha, str) and len(raw_inputs_sha) == 64 else None
+    raw_peers = doc.get("peer_files")
+    peer_files = (
+        tuple(dict(p) for p in raw_peers if isinstance(p, dict))
+        if isinstance(raw_peers, list)
+        else ()
+    )
     return ConfigInspection(
         hot=hot,
         participants=participants,
         networks=networks,
         file_sha256=file_sha256,
         result=result,
+        peer_files=peer_files,
+        inputs_sha256=inputs_sha256,
     )
 
 

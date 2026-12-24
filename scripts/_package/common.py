@@ -78,6 +78,7 @@ ARCHIVE_SCHEMAS: dict[str, Path] = {
     "schema/project.schema.json": ROOT / "schema" / "project.schema.json",
     "schema/codec.schema.json": ROOT / "schema" / "codec.schema.json",
     "schema/simulation.schema.json": ROOT / "schema" / "simulation.schema.json",
+    "schema/peer.schema.json": ROOT / "schema" / "peer.schema.json",
     "schema/scenario.schema.json": ROOT / "schema" / "scenario.schema.json",
     "schema/scenario-template.schema.json": ROOT / "schema" / "scenario-template.schema.json",
     "schema/run-request.schema.json": ROOT / "schema" / "run-request.schema.json",

@@ -357,11 +357,91 @@ config::ConnectTools bridge_tools(const std::filesystem::path& tool_directory, s
     return tools;
 }
 
+std::string canonical_directory_utf8(const std::filesystem::path& directory)
+{
+    if (directory.empty())
+    {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(directory, ec);
+    if (ec)
+    {
+        return process::utf8_from_path(directory);
+    }
+    if (std::filesystem::path real = std::filesystem::weakly_canonical(abs, ec); !ec)
+    {
+        abs = std::move(real);
+    }
+    return process::utf8_from_path(abs);
+}
+
+config::PeerFileReader peer_files_in_directory(const std::filesystem::path& directory)
+{
+    return [directory](const std::string& peer_path, std::string& problem) -> std::optional<config::PeerDocument> {
+        const std::filesystem::path rel = process::path_from_utf8(peer_path);
+        const std::filesystem::path full =
+            rel.is_relative() ? (directory.empty() ? rel : (directory / rel)) : rel;
+        std::error_code ec;
+        if (!std::filesystem::exists(full, ec))
+        {
+            problem = "the peer definition file does not exist (looked for " + process::shown_path(full) +
+                      "): check the path (a relative path is from the directory of the configuration file)";
+            return std::nullopt;
+        }
+        if (std::filesystem::is_directory(full, ec))
+        {
+            problem = "this is a directory (" + process::shown_path(full) + "): name the peer definition file in it";
+            return std::nullopt;
+        }
+        if (!std::filesystem::is_regular_file(full, ec))
+        {
+            problem = "this is not a regular file (" + process::shown_path(full) + "): name the peer definition file";
+            return std::nullopt;
+        }
+        if (std::filesystem::file_size(full, ec) > kMaxConfigBytes)
+        {
+            problem = "the peer definition file is larger than " + std::to_string(kMaxConfigBytes >> 20) +
+                      " MiB, too large for a peer definition";
+            return std::nullopt;
+        }
+        std::ifstream in(full, std::ios::binary);
+        if (!in)
+        {
+            problem = "cannot open the peer definition file (" + process::shown_path(full) +
+                      "): check its permissions";
+            return std::nullopt;
+        }
+        config::PeerDocument doc;
+        doc.text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (!in && !in.eof())
+        {
+            problem = "cannot read the peer definition file (" + process::shown_path(full) +
+                      "): check its permissions";
+            return std::nullopt;
+        }
+        std::filesystem::path abs = std::filesystem::absolute(full, ec);
+        if (ec)
+        {
+            abs = full;
+        }
+        else if (std::filesystem::path real = std::filesystem::weakly_canonical(abs, ec); !ec)
+        {
+            abs = std::move(real);
+        }
+        doc.file = process::shown_path(full);
+        doc.resolved_path = abs;
+        doc.base_dir = abs.parent_path();
+        return doc;
+    };
+}
+
 DescribeSource describe_by_running(std::chrono::milliseconds timeout, const std::filesystem::path& directory)
 {
     return [timeout, directory](const config::ParticipantConfig& participant, const std::filesystem::path& executable,
                                 const std::vector<std::string>& arguments) -> std::optional<config::DescribeRun> {
-        return run_tool(executable, participant.command.front(), arguments, timeout, directory);
+        const std::filesystem::path& workdir = participant.base_dir.empty() ? directory : participant.base_dir;
+        return run_tool(executable, participant.command.front(), arguments, timeout, workdir);
     };
 }
 

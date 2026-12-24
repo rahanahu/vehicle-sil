@@ -278,3 +278,99 @@ TEST_CASE(commands_that_do_not_read_are_not_compared)
     CHECK(compare(with(kBase, "kind: can", "kind: canbus"), kBase).result == CommandsCompared::Same);
     CHECK(compare(with(kBase, "networks:", "stop_at_ms: -1\nnetworks:"), kBase).result == CommandsCompared::Same);
 }
+
+TEST_CASE(commands_peer_reference_provenance_base_dir_and_variants)
+{
+    const auto reader_v1 = [](const std::string& path, std::string& problem) -> std::optional<PeerDocument> {
+        if (path == "dir_a/peer.yaml")
+        {
+            return PeerDocument{"dir_a/peer.yaml", "/work/dir_a", "/work/dir_a/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu]\n"};
+        }
+        if (path == "dir_b/peer.yaml")
+        {
+            return PeerDocument{"dir_b/peer.yaml", "/work/dir_b", "/work/dir_b/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu]\n"};
+        }
+        if (path == "dir_a/peer2.yaml")
+        {
+            return PeerDocument{"dir_a/peer2.yaml", "/work/dir_a", "/work/dir_a/peer2.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu]\n"};
+        }
+        if (path == "peer.yaml")
+        {
+            return PeerDocument{"peer.yaml", "/work", "/work/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu]\n"};
+        }
+        problem = "missing";
+        return std::nullopt;
+    };
+    const auto reader_v2 = [](const std::string& path, std::string& problem) -> std::optional<PeerDocument> {
+        if (path == "dir_a/peer.yaml")
+        {
+            return PeerDocument{"dir_a/peer.yaml", "/work/dir_a", "/work/dir_a/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: [./ecu_v2]\n"};
+        }
+        problem = "missing";
+        return std::nullopt;
+    };
+
+    const std::string peerA = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\n"
+                              "participants:\n  - peer: dir_a/peer.yaml\n";
+    const std::string peerAEditedNet = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: BodyCAN, kind: can }\n"
+                                       "participants:\n  - peer: dir_a/peer.yaml\n    network_names: { BodyCAN: CAN1 }\n";
+    const std::string peerB = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\n"
+                              "participants:\n  - peer: dir_b/peer.yaml\n";
+    const std::string peerA2 = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\n"
+                               "participants:\n  - peer: dir_a/peer2.yaml\n";
+    const std::string peerSameDir = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\n"
+                                    "participants:\n  - peer: peer.yaml\n";
+    const std::string direct = "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\n"
+                               "participants:\n  - { name: Engine, command: [./ecu] }\n";
+
+    // Same peer with wiring-only edit -> Same.
+    CHECK(compare_commands(peerAEditedNet, peerA, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                           reader_v1, reader_v1)
+              .result == CommandsCompared::Same);
+
+    // Same command string across different peer base directories -> Changed.
+    CHECK(changed(compare_commands(peerB, peerA, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                                   reader_v1, reader_v1),
+                  "participant 'Engine': peer differs"));
+
+    // Same command string and same base directory, different peer file -> Changed.
+    CHECK(changed(compare_commands(peerA2, peerA, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                                   reader_v1, reader_v1),
+                  "participant 'Engine': peer differs"));
+
+    // Direct <-> Peer with identical command string (even in same directory) -> Changed.
+    CHECK(changed(compare_commands(direct, peerSameDir, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                                   reader_v1, reader_v1),
+                  "participant 'Engine': peer differs"));
+    CHECK(changed(compare_commands(peerSameDir, direct, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                                   reader_v1, reader_v1),
+                  "participant 'Engine': peer differs"));
+
+    // Underlying peer file content changed between checked text and saved text -> Changed.
+    CHECK(changed(compare_commands(peerA, peerA, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                                   reader_v2, reader_v1),
+                  "participant 'Engine': command differs"));
+
+    // Missing peer reader -> NotCompared (fail-closed, never Same).
+    CHECK(compare_commands(peerA, peerA, "saved.yaml").result == CommandsCompared::NotCompared);
+
+    // Unselected variant command change on a direct participant alongside a peer participant -> Changed.
+    const std::string mixedVar1 =
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - peer: dir_a/peer.yaml\n"
+        "  - { name: Direct, command: [./d1] }\n"
+        "variants:\n"
+        "  small: {}\n"
+        "  big:\n"
+        "    participants:\n"
+        "      Direct: { command: [./d_big] }\n";
+    const std::string mixedVar2 = with(mixedVar1, "./d_big", "./d_big2");
+    CHECK(changed(compare_commands(mixedVar2, mixedVar1, "saved.yaml", ConfigInputFormat::Yaml, ConfigInputFormat::Yaml,
+                                   reader_v1, reader_v1),
+                  "participant 'Direct': command differs (variant 'big')"));
+}

@@ -9,6 +9,7 @@
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -31,6 +32,21 @@ struct HotEligibility
     [[nodiscard]] bool operator==(const HotEligibility&) const = default;
 };
 
+/// One peer definition file read while checking a configuration.
+struct PeerFileRecord
+{
+    /// Path as written in `participants[].peer` (first occurrence if referenced multiple times).
+    std::string peer{};
+    /// Shown path of the peer file (relative to working directory when config is relative).
+    std::string file{};
+    /// Canonical resolved path (UTF-8) when readable, or empty.
+    std::string resolved_path{};
+    /// Lowercase hex FIPS 180-4 SHA-256 of the raw peer file bytes, or empty if unreadable.
+    std::string sha256{};
+
+    [[nodiscard]] bool operator==(const PeerFileRecord&) const = default;
+};
+
 /// What check_file() returns: the check of the configuration, with the scenario of --scenario.
 /// The findings of the scenario are in CheckReport::findings (with Finding::file set), so that the
 /// counts, the exit code and the order stay one: `scenario` only says what was read. A run, a test
@@ -49,8 +65,24 @@ struct Checked : config::CheckReport
     /// Lowercase hex FIPS 180-4 SHA-256 of the raw configuration file bytes if read, or empty
     /// string if unreadable/not read (e.g. --text-from-stdin).
     std::string file_sha256{};
+    /// Peer definition files referenced by this configuration (in deterministic sorted order);
+    /// empty when the configuration uses direct participant entries only.
+    std::vector<PeerFileRecord> peer_files{};
+    /// Combined lowercase hex SHA-256 over the configuration file and all referenced peer files;
+    /// empty when `peer_files` is empty or the configuration was unreadable.
+    std::string inputs_sha256{};
+    /// Peer definition files referenced by the `--compare-commands` baseline file (deterministic
+    /// sorted order); empty when `--compare-commands` was not given or the baseline uses direct
+    /// participant entries only.
+    std::vector<PeerFileRecord> compared_peer_files{};
+    /// Combined lowercase hex SHA-256 over the `--compare-commands` baseline file and all its
+    /// referenced peer files; empty when `compared_peer_files` is empty.
+    std::string compared_inputs_sha256{};
     /// Resident-launcher eligibility evaluated for this configuration.
     HotEligibility hot_eligibility{};
+    /// Directory resolved before --describe. Use the same cwd for direct entries at launch
+    /// even if a symlink in the configuration path has since changed.
+    std::filesystem::path participant_base{};
 
     /// True when this Checked report passed (supports both configuration checks and --scenario-only).
     [[nodiscard]] bool check_passed() const

@@ -68,6 +68,7 @@ from _schema_support import (
     LAUNCH,
     Launcher,
     MODELINE,
+    PEER,
     PROJECT,
     ROOT,
     RUN_REQUEST,
@@ -109,6 +110,7 @@ from vehicle_sil_control.yaml_contract import YamlContractError
 # Canonical schema sources staged into schema/ of a project archive by scripts/package.py.
 TEMPLATE_SCHEMA_SOURCES = {
     "simulation.schema.json": "schema/simulation.schema.json",
+    "peer.schema.json": "schema/peer.schema.json",
     "scenario.schema.json": "schema/scenario.schema.json",
     "scenario-template.schema.json": "schema/scenario-template.schema.json",
     "run-request.schema.json": "schema/run-request.schema.json",
@@ -266,6 +268,12 @@ def project_mappings() -> dict[str, dict]:
     return {
         "top": PROJECT,
         "paths": PROJECT["properties"]["paths"],
+    }
+
+
+def peer_mappings() -> dict[str, dict]:
+    return {
+        "peer top": PEER,
     }
 
 
@@ -605,6 +613,43 @@ CONFIG_SAMPLES = [
      CONFIG_HEAD.replace("can }", "can, codecs: [{ file: bus.dbc, dbc_mode: J1939 }] }") + P, "invalid"),
     ("network codecs unknown key",
      CONFIG_HEAD.replace("can }", "can, codecs: [{ file: bus.dbc, mode: raw }] }") + P, "invalid"),
+    ("participant peer reference using default name",
+     CONFIG_HEAD + "participants:\n  - peer: peers/tool.yaml\n    describe: false\n", "valid"),
+    ("participant peer reference with explicit name override",
+     CONFIG_HEAD + "participants:\n  - peer: peers/tool.yaml\n    name: Tool2\n    describe: false\n", "valid"),
+    ("participant peer reference mixed with direct entry",
+     CONFIG_HEAD + "participants:\n  - peer: peers/tool.yaml\n    describe: false\n"
+     "  - name: DirectTool\n    command: ['@EXE@']\n    describe: false\n", "valid"),
+    ("participant peer reference together with command",
+     CONFIG_HEAD + "participants:\n  - peer: peers/tool.yaml\n    command: ['@EXE@']\n    describe: false\n", "invalid"),
+    ("participant peer empty string",
+     CONFIG_HEAD + "participants:\n  - peer: \"\"\n    describe: false\n", "invalid"),
+    ("participant peer directory dot",
+     CONFIG_HEAD + "participants:\n  - peer: \".\"\n    describe: false\n", "invalid"),
+    ("participant peer directory dotdot",
+     CONFIG_HEAD + "participants:\n  - peer: \"..\"\n    describe: false\n", "invalid"),
+    ("participant peer trailing slash",
+     CONFIG_HEAD + "participants:\n  - peer: \"peers/\"\n    describe: false\n", "invalid"),
+    ("participant peer non-string",
+     CONFIG_HEAD + "participants:\n  - peer: 123\n    describe: false\n", "invalid"),
+    ("variant command override on peer participant",
+     CONFIG_HEAD + "participants:\n  - peer: peers/tool.yaml\n    describe: false\n"
+     "variants: { small: { participants: { Tool: { command: ['@EXE@'] } } } }\n", "check only"),
+]
+
+PEER_SAMPLES = [
+    ("peer minimal with array command", "vehicle_sil_peer: 1\nname: Tool\ncommand: ['@EXE@']\n", "valid"),
+    ("peer minimal with string command", "vehicle_sil_peer: 1\nname: Tool\ncommand: '@EXE@'\n", "valid"),
+    ("peer missing format version", "name: Tool\ncommand: ['@EXE@']\n", "invalid"),
+    ("peer string format version", "vehicle_sil_peer: \"1\"\nname: Tool\ncommand: ['@EXE@']\n", "invalid"),
+    ("peer wrong format version", "vehicle_sil_peer: 2\nname: Tool\ncommand: ['@EXE@']\n", "invalid"),
+    ("peer unknown key", "vehicle_sil_peer: 1\nname: Tool\ncommand: ['@EXE@']\nstep_ms: 10\n", "invalid"),
+    ("peer missing name", "vehicle_sil_peer: 1\ncommand: ['@EXE@']\n", "invalid"),
+    ("peer missing command", "vehicle_sil_peer: 1\nname: Tool\n", "invalid"),
+    ("peer empty command", "vehicle_sil_peer: 1\nname: Tool\ncommand: []\n", "invalid"),
+    ("peer reserved name", "vehicle_sil_peer: 1\nname: SimulationController\ncommand: ['@EXE@']\n", "check only"),
+    ("peer name starting with -", "vehicle_sil_peer: 1\nname: -Tool\ncommand: ['@EXE@']\n", "check only"),
+    ("peer name containing dot", "vehicle_sil_peer: 1\nname: Tool.1\ncommand: ['@EXE@']\n", "check only"),
 ]
 
 # For the two ECUs of examples/ecu_main: Engine.engine.throttle (real input, 0 to 100), Engine.engine.speed (integer
@@ -1330,14 +1375,14 @@ class SchemaFiles(unittest.TestCase):
     maxDiff = None
 
     def test_the_schemas_are_json_schemas(self):
-        for schema in (SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT, PROJECT, CODEC):
+        for schema in (SIMULATION, PEER, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST, CONTROL_METRICS, BENCHMARK_REPORT, PROJECT, CODEC):
             jsonschema.Draft7Validator.check_schema(schema)
             self.assertEqual(schema["$schema"], "http://json-schema.org/draft-07/schema#")
         jsonschema.Draft202012Validator.check_schema(DASHBOARD)
         self.assertEqual(DASHBOARD["$schema"], "https://json-schema.org/draft/2020-12/schema")
 
         for schema in (
-            SIMULATION, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST,
+            SIMULATION, PEER, SCENARIO, SCENARIO_TEMPLATE, TIMELINE, RUN_REQUEST,
             CONTROL_METRICS, BENCHMARK_REPORT, PROJECT, CODEC, DASHBOARD,
         ):
             def walk(node, _schema=schema):
@@ -1354,6 +1399,7 @@ class SchemaFiles(unittest.TestCase):
     def test_every_mapping_refuses_unknown_keys_and_describes_its_keys(self):
         for name, schema, mappings in (
             ("simulation", SIMULATION, simulation_mappings()),
+            ("peer", PEER, peer_mappings()),
             ("scenario", SCENARIO, scenario_mappings()),
             ("scenario-template", SCENARIO_TEMPLATE, template_mappings()),
             ("project", PROJECT, project_mappings()),
@@ -1416,6 +1462,7 @@ class SchemaFiles(unittest.TestCase):
     def test_the_examples_are_valid(self):
         schemas = {
             "simulation.schema.json": SIMULATION,
+            "peer.schema.json": PEER,
             "scenario.schema.json": SCENARIO,
             "scenario-template.schema.json": SCENARIO_TEMPLATE,
             "project.schema.json": PROJECT,
@@ -1441,7 +1488,7 @@ class SchemaFiles(unittest.TestCase):
         self.assertGreaterEqual(seen["codec.schema.json"], 5)
 
     def test_the_yaml_of_the_documents_is_valid(self):
-        seen = {"simulation": 0, "scenario": 0, "scenario-template": 0, "project": 0, "dashboard": 0}
+        seen = {"simulation": 0, "peer": 0, "scenario": 0, "scenario-template": 0, "project": 0, "dashboard": 0}
         found = set()
         for path in documents():
             name = path.relative_to(ROOT).as_posix()
@@ -1456,6 +1503,8 @@ class SchemaFiles(unittest.TestCase):
                 if whole == "simulation.schema.json" or (whole is None and set(data) <= keys_of(SIMULATION)
                                                           and {"participants", "networks", "variants"} & set(data)):
                     kind, schema = "simulation", SIMULATION
+                elif whole == "peer.schema.json":
+                    kind, schema = "peer", PEER
                 elif whole == "scenario-template.schema.json" or (
                     whole is None and set(data) <= keys_of(SCENARIO_TEMPLATE) and "parameters" in data and "steps" in data
                 ):
@@ -1482,6 +1531,7 @@ class SchemaFiles(unittest.TestCase):
                         self.assertTrue(any(s.startswith(start) for s in said),
                                         f"{name}:{line}: the schema should find the mistake at {start!r}; it says {said}")
         self.assertGreater(seen["simulation"], 3)
+        self.assertGreaterEqual(seen["peer"], 2)
         self.assertGreater(seen["scenario"], 3)
         self.assertGreater(seen["scenario-template"], 0)
         self.assertGreaterEqual(seen["project"], 2)
@@ -1490,7 +1540,7 @@ class SchemaFiles(unittest.TestCase):
                                                              "any more: correct the list")
 
     def test_the_samples_are_valid_or_not_as_they_say(self):
-        for schema, samples in ((SIMULATION, CONFIG_SAMPLES), (SCENARIO, SCENARIO_SAMPLES),
+        for schema, samples in ((SIMULATION, CONFIG_SAMPLES), (PEER, PEER_SAMPLES), (SCENARIO, SCENARIO_SAMPLES),
                                 (SCENARIO_TEMPLATE, TEMPLATE_SAMPLES)):
             for what, text, verdict in samples:
                 try:
@@ -1535,6 +1585,8 @@ class SchemaFiles(unittest.TestCase):
                 self.assertIn(key, words, f"{doc} does not name the key {key} of a network's external")
             for key in keys_of(mappings["network codec"]):
                 self.assertIn(key, words, f"{doc} does not name the key {key} of an entry of networks[].codecs")
+            for key in keys_of(PEER):
+                self.assertIn(key, spans, f"{doc} has no `{key}` (standalone peer definition keys)")
 
         for path in scenario_pages:
             doc = path.relative_to(ROOT).as_posix()
@@ -1707,6 +1759,10 @@ class SchemaAndLauncher(unittest.TestCase):
             self.same_keys(where, keys_of(mappings[where]), self.launcher.keys_at(errors),
                            "scenario.schema.json")
 
+    def test_the_keys_of_a_peer_are_the_launchers(self):
+        errors = self.launcher.peer("vehicle_sil_peer: 1\nname: Tool\ncommand: ['@EXE@']\nzz_probe: 1\n")
+        self.same_keys("peer top", keys_of(PEER), self.launcher.keys_at(errors), "peer.schema.json")
+
     def test_the_keys_of_a_template_are_the_launchers(self):
         probes = {
             "template top": "vehicle_sil_scenario_template: 2\nzz_probe: 1\nsteps:\n" + SET,
@@ -1747,6 +1803,7 @@ class SchemaAndLauncher(unittest.TestCase):
         workers = min(os.cpu_count() or 4, 4)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for name, samples, ask in (("configuration", CONFIG_SAMPLES, self.launcher.configuration),
+                                       ("peer", PEER_SAMPLES, self.launcher.peer),
                                        ("scenario", SCENARIO_SAMPLES, self.launcher.scenario),
                                        ("template", TEMPLATE_SAMPLES, self.launcher.template)):
                 results = list(pool.map(lambda sample: (sample, ask(sample[1])), samples))
@@ -1771,8 +1828,8 @@ class SchemaOfTheBuiltExamples(unittest.TestCase):
 
     def test_the_first_line_of_each_copy_in_the_build_directory_leads_to_its_schema(self):
         built = Path(EXAMPLE_DIR).resolve().parent  # <build>/examples
-        sources = {"simulation.schema.json": SCHEMA_DIR, "scenario.schema.json": SCHEMA_DIR,
-                   "scenario-template.schema.json": SCHEMA_DIR,
+        sources = {"simulation.schema.json": SCHEMA_DIR, "peer.schema.json": SCHEMA_DIR,
+                   "scenario.schema.json": SCHEMA_DIR, "scenario-template.schema.json": SCHEMA_DIR,
                    "dashboard.schema.json": ROOT / "gui" / "protocol"}
         seen = 0
         for path in sorted(built.rglob("*.yaml")):

@@ -279,6 +279,7 @@ What `launch_docs.integrate_ecus` (`tests/launch/integrate_ecus.cmake`) compares
 | File | Details |
 |---|---|
 | `schema/simulation.schema.json` | Configuration file |
+| `schema/peer.schema.json` | Standalone peer definition (`vehicle_sil_peer: 1`) |
 | `schema/scenario.schema.json` | Scenario |
 | `schema/scenario-template.schema.json` | Scenario template (`vehicle_sil_scenario_template: 2`) |
 | `schema/run-request.schema.json` | Request file of `check --request` and `run --request` (the code that reads it: `libs/launch/src/request/request_read.cpp`) |

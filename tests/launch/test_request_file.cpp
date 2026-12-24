@@ -1453,14 +1453,19 @@ TEST_CASE(samples_request_file_parsing_merge_validation_and_check)
             d.control = std::move(ctrl);
             return d;
         };
+        const std::string saved_dir = canonical_directory_utf8(proj);
         const std::vector<SavedDescription> saved = {
             SavedDescription{"Good", {ecu_cmd}, *stamp,
-                             vehicle_sil::to_json(make_desc("Good", vehicle_sil::ControlOffer{"silkit", cur_ver, cur_rev}))},
-            SavedDescription{"NoCtrl", {ecu_cmd}, *stamp, vehicle_sil::to_json(make_desc("NoCtrl", std::nullopt))},
+                             vehicle_sil::to_json(make_desc("Good", vehicle_sil::ControlOffer{"silkit", cur_ver, cur_rev})),
+                             saved_dir},
+            SavedDescription{"NoCtrl", {ecu_cmd}, *stamp, vehicle_sil::to_json(make_desc("NoCtrl", std::nullopt)),
+                             saved_dir},
             SavedDescription{"OldWire", {ecu_cmd}, *stamp,
-                             vehicle_sil::to_json(make_desc("OldWire", vehicle_sil::ControlOffer{"silkit", 1, 0}))},
+                             vehicle_sil::to_json(make_desc("OldWire", vehicle_sil::ControlOffer{"silkit", 1, 0})),
+                             saved_dir},
             SavedDescription{"OtherTr", {ecu_cmd}, *stamp,
-                             vehicle_sil::to_json(make_desc("OtherTr", vehicle_sil::ControlOffer{"other", cur_ver, cur_rev}))},
+                             vehicle_sil::to_json(make_desc("OtherTr", vehicle_sil::ControlOffer{"other", cur_ver, cur_rev})),
+                             saved_dir},
         };
         CHECK(write_saved_descriptions(proj / "descriptions.json", saved).empty());
 

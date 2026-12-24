@@ -24,6 +24,7 @@ from vehicle_sil_control.yaml_contract import YamlContractError, parse_yaml
 
 SCHEMA_DIR = ROOT / "schema"
 SIMULATION = json.loads((SCHEMA_DIR / "simulation.schema.json").read_text(encoding="utf-8"))
+PEER = json.loads((SCHEMA_DIR / "peer.schema.json").read_text(encoding="utf-8"))
 SCENARIO = json.loads((SCHEMA_DIR / "scenario.schema.json").read_text(encoding="utf-8"))
 SCENARIO_TEMPLATE = json.loads((SCHEMA_DIR / "scenario-template.schema.json").read_text(encoding="utf-8"))
 TIMELINE = json.loads((SCHEMA_DIR / "timeline.schema.json").read_text(encoding="utf-8"))
@@ -44,6 +45,7 @@ needs_launcher = unittest.skipUnless(
 
 KINDS = {
     "vehicle_sil_simulation": "simulation.schema.json",
+    "vehicle_sil_peer": "peer.schema.json",
     "vehicle_sil_scenario": "scenario.schema.json",
     "vehicle_sil_scenario_template": "scenario-template.schema.json",
     "vehicle_sil_dashboard": "dashboard.schema.json",
@@ -261,6 +263,12 @@ class Launcher:
             encoding="utf-8",
             newline="\n",
         )
+        (directory / "peers").mkdir(exist_ok=True)
+        (directory / "peers" / "tool.yaml").write_text(
+            f"vehicle_sil_peer: 1\nname: Tool\ncommand: [{LAUNCH!r}]\n",
+            encoding="utf-8",
+            newline="\n",
+        )
 
     def write(self, text: str) -> Path:
         with self._lock:
@@ -279,6 +287,22 @@ class Launcher:
         variants = data.get("variants") if isinstance(data, dict) else None
         names = [name for name in variants if not name.startswith("-")] if isinstance(variants, dict) else []
         return errors_of(check(str(self.write(text)), *(["--variant", names[0]] if names else [])))
+
+    def peer(self, text: str) -> list[dict]:
+        """Checks a standalone peer definition (vehicle_sil_peer: 1) by referencing it from a minimal vehicle config."""
+        with self._lock:
+            self.count += 1
+            count = self.count
+        peer_path = self.directory / "peers" / f"peer{count}.yaml"
+        peer_path.write_text(text.replace("@EXE@", LAUNCH), encoding="utf-8", newline="\n")
+        wrapper = (
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - { name: Body, kind: can }\n"
+            "participants:\n"
+            f"  - peer: peers/peer{count}.yaml\n"
+            "    describe: false\n"
+        )
+        return errors_of(check(str(self.write(wrapper))))
 
     def _ensure_scenario_configuration(self) -> tuple[Path, Path]:
         """Write SCENARIO_CONFIG once, run live --describe on its real ECUs once, and reuse the saved descriptions."""

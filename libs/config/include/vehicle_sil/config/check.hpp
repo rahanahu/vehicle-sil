@@ -428,7 +428,9 @@ struct CommandsComparison
 [[nodiscard]] CommandsComparison compare_commands(std::string_view text, std::string_view other_text,
                                                   std::string_view other_file,
                                                   ConfigInputFormat format = ConfigInputFormat::Auto,
-                                                  ConfigInputFormat other_format = ConfigInputFormat::Auto);
+                                                  ConfigInputFormat other_format = ConfigInputFormat::Auto,
+                                                  const PeerFileReader& read_peer = {},
+                                                  const PeerFileReader& other_read_peer = {});
 
 /// Why the commands are not compared when the configuration being checked cannot be read.
 inline constexpr std::string_view kCheckedTextUnreadable = "the configuration being checked cannot be read: see the errors";

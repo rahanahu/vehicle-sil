@@ -273,6 +273,16 @@ void Reader::read_variant_participants(const detail::YamlNode& node, const std::
             const detail::YamlNode& part = *partEntry.value;
             if (key == "command")
             {
+                if (!base->peer.empty())
+                {
+                    error_at("peer-command-conflict", partEntry,
+                             at + "command cannot override a participant defined by peer '" + base->peer +
+                                 "': define the command in the peer file, or write this participant directly with "
+                                 "name and command instead of peer",
+                             who);
+                    change.valid = false;
+                    continue;
+                }
                 // Read and checked as the common one, for the participant's describe.
                 ParticipantConfig with;
                 with.name = who;

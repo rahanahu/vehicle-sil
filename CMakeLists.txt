@@ -162,6 +162,7 @@ if(VEHICLE_SIL_BUILD_EXAMPLES)
   # source. A changed schema is copied again at the next build.
   foreach(_schema IN ITEMS
           schema/simulation.schema.json
+          schema/peer.schema.json
           schema/scenario.schema.json
           schema/scenario-template.schema.json
           schema/codec.schema.json
