@@ -509,6 +509,25 @@ namespace {
     return {};
 }
 
+/// Normalizes a canonical resolved path for `compute_inputs_sha256` so C++ and Python match on POSIX and Windows.
+std::string canonical_inputs_path(const std::filesystem::path& path)
+{
+    std::string out = process::shown_path(path);
+    if (out.rfind("//?/UNC/", 0) == 0)
+    {
+        out = "//" + out.substr(8);
+    }
+    else if (out.rfind("//?/", 0) == 0)
+    {
+        out.erase(0, 4);
+    }
+    if (out.size() >= 2 && out[1] == ':' && out[0] >= 'a' && out[0] <= 'z')
+    {
+        out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    }
+    return out;
+}
+
 /// Computes the combined SHA-256 over the main configuration digest and all referenced peer files.
 std::string compute_inputs_sha256(std::string_view file_sha256, const std::vector<PeerFileRecord>& peers)
 {
@@ -565,7 +584,7 @@ config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, s
         if (doc)
         {
             rec.file = doc->file;
-            rec.resolved_path = process::utf8_from_path(doc->resolved_path);
+            rec.resolved_path = canonical_inputs_path(doc->resolved_path);
             rec.sha256 = detail::sha256_hex(doc->text);
         }
         const auto exists = std::find_if(out.begin(), out.end(), [&](const PeerFileRecord& r) {

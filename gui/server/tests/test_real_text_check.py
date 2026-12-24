@@ -884,3 +884,134 @@ def test_peer_reference_same_target_set_symlink_retarget_and_connect_guard_again
             await svc.cleanup()
 
     asyncio.run(check_connect_guard())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlinks and executable shell wrappers")
+def test_peer_identical_byte_retarget_toctou_during_describe_and_save_against_real_launcher(
+    tmp_path: Path,
+) -> None:
+    """Real-launcher E2E regressions for BF-1 (identical-byte rear.yaml retarget A->B during --describe must NOT
+    poison Descriptions/_inspections/_names/_networks under B) and BF-2 (identical-byte rear.yaml retarget A->B
+    during save_config check must fail 409 config-changed without overwriting sim.yaml)."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.refusal import Refused
+
+    root = tmp_path / "root"
+    dir_a = root / "A"
+    dir_b = root / "B"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+
+    runs_log = tmp_path / "runs.txt"
+    rear_link = root / "rear.yaml"
+    peer_a = dir_a / "peer.yaml"
+    peer_b = dir_b / "peer.yaml"
+
+    # A/ecu passes (CAN1) AND atomically retargets rear.yaml -> B/peer.yaml during --describe!
+    # B/ecu fails (CAN_MISMATCH).
+    ecu_a_script = tmp_path / "ecu_a.py"
+    ecu_a_script.write_text(
+        "import json, os, sys\n"
+        f"with open({runs_log.as_posix()!r}, 'a', encoding='utf-8') as f: f.write('A_ECU\\n')\n"
+        f"tmp_link = {str(root / '.rear.tmp')!r}\n"
+        f"if os.path.lexists(tmp_link): os.unlink(tmp_link)\n"
+        f"os.symlink({str(peer_b)!r}, tmp_link)\n"
+        f"os.replace(tmp_link, {str(rear_link)!r})\n"
+        "if '--describe' in sys.argv:\n"
+        "    name = sys.argv[sys.argv.index('--name') + 1]\n"
+        "    print(json.dumps({'vehicle_sil_ecu': 1, 'name': name, 'step_ns': 1000000, 'features': ['map-network'],\n"
+        "                      'networks': [{'name': 'CAN1', 'kind': 'can', 'use': 'raw', 'nodes': []}]}))\n",
+        encoding="utf-8",
+    )
+    ecu_b_script = tmp_path / "ecu_b.py"
+    ecu_b_script.write_text(
+        "import json, sys\n"
+        f"with open({runs_log.as_posix()!r}, 'a', encoding='utf-8') as f: f.write('B_ECU\\n')\n"
+        "if '--describe' in sys.argv:\n"
+        "    name = sys.argv[sys.argv.index('--name') + 1]\n"
+        "    print(json.dumps({'vehicle_sil_ecu': 1, 'name': name, 'step_ns': 1000000, 'features': ['map-network'],\n"
+        "                      'networks': [{'name': 'CAN_MISMATCH', 'kind': 'can', 'use': 'raw', 'nodes': []}]}))\n",
+        encoding="utf-8",
+    )
+    py_exe = sys.executable
+    for d, sc in ((dir_a, ecu_a_script), (dir_b, ecu_b_script)):
+        w = d / "ecu"
+        w.write_text(f"#!/bin/sh\nexec {py_exe!r} {sc.as_posix()!r} \"$@\"\n", encoding="utf-8")
+        w.chmod(0o755)
+
+    identical_peer = "vehicle_sil_peer: 1\nname: Ecu\ncommand: [./ecu]\n"
+    peer_a.write_text(identical_peer, encoding="utf-8")
+    peer_b.write_text(identical_peer, encoding="utf-8")
+    rear_link.symlink_to(peer_a)
+
+    sim_text = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n  - name: Rear\n    peer: rear.yaml\n"
+    )
+    sim_file = root / "sim.yaml"
+    sim_file.write_text(sim_text, encoding="utf-8")
+
+    async def scenario() -> None:
+        launcher = Launcher(Path(LAUNCHER))
+        await launcher.probe()
+        launcher.usable = True
+        if launcher.stamp is None:
+            lst = Path(LAUNCHER).stat()
+            launcher._stamp = (lst.st_mtime_ns, lst.st_size)
+        svc = ConfigService(root, launcher, command_changes_allowed=False)
+        try:
+            # --- BF-1: A/ecu flips rear.yaml -> B/peer.yaml (identical bytes) during --describe ---
+            res1 = await svc.check({"file": "sim.yaml"})
+            assert res1["check"]["result"] == "passed"
+            assert rear_link.resolve() == peer_b.resolve()
+            # Caches and Descriptions MUST NOT be poisoned under B/peer.yaml!
+            assert await svc.cached_inspection("sim.yaml") is None
+            assert await svc.cached_names("sim.yaml", None) is None
+            assert await svc.cached_networks("sim.yaml", None) is None
+            assert svc.descriptions.made_from(("sim.yaml", None)) is None
+            # Next valid operation: check(text) describes B/ecu and observes its real failure!
+            res2 = await svc.check({"file": "sim.yaml", "text": sim_text})
+            assert res2["check"]["result"] == "failed", res2
+            assert res2["check"]["participants"][0]["status"] == "described"
+            assert runs_log.read_text(encoding="utf-8").splitlines() == ["A_ECU", "B_ECU"]
+
+            # --- BF-2: identical-byte rear.yaml flips A->B right after save_check_command returns ---
+            rear_link.unlink()
+            rear_link.symlink_to(peer_a)
+            got_a = await svc.get_config("sim.yaml")
+            orig_run_launcher_check = svc._run_launcher_check
+            armed = {"flip": True}
+
+            async def flipping_check(*args, **kwargs):
+                out = await orig_run_launcher_check(*args, **kwargs)
+                if armed["flip"]:
+                    armed["flip"] = False
+                    tmp_l = root / ".rear.save.tmp"
+                    if tmp_l.exists() or tmp_l.is_symlink():
+                        tmp_l.unlink()
+                    tmp_l.symlink_to(peer_b)
+                    os.replace(tmp_l, rear_link)
+                return out
+
+            svc._run_launcher_check = flipping_check  # type: ignore[method-assign]
+            edited = sim_text + "# edited during retarget\n"
+            with pytest.raises(Refused) as exc:
+                await svc.save_config({"file": "sim.yaml", "text": edited, "stamp": got_a["stamp"]})
+            assert (exc.value.status, exc.value.code) == (409, "config-changed")
+            assert sim_file.read_text(encoding="utf-8") == sim_text
+
+            # Next valid operation: reload via GET api/config -> legitimate save succeeds with B's stamp!
+            svc._run_launcher_check = orig_run_launcher_check  # type: ignore[method-assign]
+            got_b = await svc.get_config("sim.yaml")
+            assert got_b["stamp"] != got_a["stamp"]
+            saved = await svc.save_config({"file": "sim.yaml", "text": edited, "stamp": got_b["stamp"]})
+            assert saved["file"] == "sim.yaml"
+            assert sim_file.read_text(encoding="utf-8") == edited
+            assert (await svc.get_config("sim.yaml"))["stamp"] == saved["stamp"]
+        finally:
+            await svc.cleanup()
+
+    asyncio.run(scenario())

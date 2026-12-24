@@ -99,12 +99,40 @@ class ConfigVersion:
 # Matches literal `peer`, YAML double-quoted escapes of p/e/r (\x70/\x65/\x72, \u00.., \U000000..),
 # or double-quoted line continuations (\LF, \CR) without falsely matching Windows paths like C:\Users\...
 _PEER_BYTE_HINT = re.compile(rb"peer|\\(?:x|u00|U000000)(?:70|65|72)|\\[\r\n]")
-_PEER_SCAN_TAIL = 11  # len(b"\\U00000070")
+_PEER_SCAN_TAIL = 10  # max match len in _PEER_BYTE_HINT (len(b"\\U00000070") == 10)
 
 
 def _may_reference_peers(data: bytes) -> bool:
     """Conservative raw-byte pre-filter (no YAML parsing) for whether a config may contain a `peer` key."""
     return _PEER_BYTE_HINT.search(data) is not None
+
+
+def _canonical_inputs_path(path: Path | str) -> str:
+    """Normalizes a canonical resolved path to match C++ `canonical_inputs_path` on POSIX and Windows."""
+    out = path.as_posix() if isinstance(path, Path) else path.replace("\\", "/")
+    if out.startswith("//?/UNC/"):
+        out = "//" + out[8:]
+    elif out.startswith("//?/"):
+        out = out[4:]
+    if len(out) >= 2 and out[1] == ":" and "a" <= out[0] <= "z":
+        out = out[0].upper() + out[1:]
+    return out
+
+
+def _compute_inputs_sha256(file_sha: str, peers: Sequence[tuple[str, str, str]]) -> str:
+    """Matches C++ `compute_inputs_sha256`: deterministic SHA-256 over file digest + sorted (peer, resolved, sha)."""
+    h = hashlib.sha256()
+    h.update(b"vehicle_sil_inputs_v1\0")
+    h.update(file_sha.encode("utf-8"))
+    h.update(b"\0")
+    for peer, resolved, sha in sorted(peers, key=lambda item: (item[0].encode("utf-8"), item[1].encode("utf-8"))):
+        h.update(peer.encode("utf-8"))
+        h.update(b"\0")
+        h.update(resolved.encode("utf-8"))
+        h.update(b"\0")
+        h.update((sha if sha else "unreadable").encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def _extract_peer_entries(doc: dict, field: str = "peer_files") -> list[dict]:
@@ -528,23 +556,46 @@ class ConfigService:
             _, result = await self._run_launcher_check(argv, request, descriptions, data)
         finally:
             control.remove(request)
+        submitted_sha = stamp_of(data)
         verified_peer_entries: dict[tuple[object, object], tuple[dict, Path]] = {}
 
+        def _peer_changed_error() -> Refused:
+            return Refused(
+                409,
+                "config-changed",
+                f"a peer definition file referenced by {config.relative} has changed while the save was "
+                "checked: read it again (GET api/config), make the edit on that text and save it with the "
+                "new stamp",
+            )
+
         def _collect_verified_peers(doc: dict) -> None:
-            for entry, resolved in self._ensure_peer_files_in_root(
-                config.relative, doc, fields=("compared_peer_files", "peer_files"),
+            for field_name, sha_field, base_sha in (
+                ("compared_peer_files", "compared_inputs_sha256", current_raw_sha),
+                ("peer_files", "inputs_sha256", submitted_sha),
             ):
-                key = (entry.get("peer"), entry.get("file"))
-                prev = verified_peer_entries.get(key)
-                if prev is not None and (prev[1] != resolved or prev[0].get("sha256") != entry.get("sha256")):
-                    raise Refused(
-                        409,
-                        "config-changed",
-                        f"a peer definition file referenced by {config.relative} has changed while the save was "
-                        "checked: read it again (GET api/config), make the edit on that text and save it with the "
-                        "new stamp",
-                    )
-                verified_peer_entries[key] = (entry, resolved)
+                verified_group = self._ensure_peer_files_in_root(config.relative, doc, field=field_name)
+                if not verified_group:
+                    continue
+                expected_inputs = self._hex64(doc.get(sha_field))
+                if base_sha is None or expected_inputs is None:
+                    raise _peer_changed_error()
+                group_tuples: list[tuple[str, str, str]] = []
+                for entry, resolved in verified_group:
+                    peer_str = entry.get("peer")
+                    if not isinstance(peer_str, str):
+                        raise _peer_changed_error()
+                    entry_sha = self._hex64(entry.get("sha256"))
+                    if entry_sha is not None:
+                        group_tuples.append((peer_str, _canonical_inputs_path(resolved), entry_sha))
+                    else:
+                        group_tuples.append((peer_str, "", "unreadable"))
+                    key = (peer_str, entry.get("file"))
+                    prev = verified_peer_entries.get(key)
+                    if prev is not None and (prev[1] != resolved or prev[0].get("sha256") != entry.get("sha256")):
+                        raise _peer_changed_error()
+                    verified_peer_entries[key] = (entry, resolved)
+                if _compute_inputs_sha256(base_sha, group_tuples) != expected_inputs:
+                    raise _peer_changed_error()
 
         await asyncio.to_thread(_collect_verified_peers, result)
         sync_result = result
@@ -1011,6 +1062,7 @@ class ConfigService:
                 file_sha256=inspection.file_sha256,
                 result=inspection.result,
                 peer_files=inspection.peer_files,
+                inputs_sha256=inspection.inputs_sha256,
             ),
             entry.version,
         )
@@ -1080,7 +1132,9 @@ class ConfigService:
             return
         staged_peers = _extract_peer_entries(passed_check, "peer_files")
         if staged_peers:
-            effective_version = await self._enrich_version_with_peers(after_version, staged_peers)
+            effective_version = await self._enrich_version_with_peers(
+                after_version, staged_peers, expected_inputs_sha=self._hex64(passed_check.get("inputs_sha256")),
+            )
             if effective_version is None or await self.read_version(relative) != after_version:
                 return
         elif checked_version.peer_files:
@@ -1124,8 +1178,16 @@ class ConfigService:
         inspection: ConfigInspection,
         preflight_sha: str | None,
         preflight_peers: tuple[dict[str, object], ...],
+        preflight_inputs_sha: str | None = None,
+        *,
+        before_sha: str | None = None,
     ) -> ConfigInspection:
-        if inspection.peer_files or not preflight_peers or inspection.file_sha256 != preflight_sha:
+        if inspection.peer_files or not preflight_peers:
+            return inspection
+        if inspection.file_sha256 is not None:
+            if inspection.file_sha256 != preflight_sha:
+                return inspection
+        elif before_sha is None or preflight_sha != before_sha:
             return inspection
         return ConfigInspection(
             hot=inspection.hot,
@@ -1134,6 +1196,7 @@ class ConfigService:
             file_sha256=inspection.file_sha256,
             result=inspection.result,
             peer_files=preflight_peers,
+            inputs_sha256=preflight_inputs_sha,
         )
 
     async def resolve_run(
@@ -1175,8 +1238,9 @@ class ConfigService:
             )
             preflight_sha: str | None = None
             preflight_peers: tuple[dict[str, object], ...] = ()
+            preflight_inputs_sha: str | None = None
             if need_preflight:
-                preflight_sha, preflight_peers = await self._preflight_peer_boundary(
+                preflight_sha, preflight_peers, preflight_inputs_sha = await self._preflight_peer_boundary(
                     config.relative, version=before_version,
                 )
             inspection = await inspect_fn(
@@ -1191,7 +1255,13 @@ class ConfigService:
                 await asyncio.to_thread(
                     self._ensure_peer_files_in_root, config.relative, {"peer_files": list(inspection.peer_files)},
                 )
-            inspection = self._with_peer_files(inspection, preflight_sha, preflight_peers)
+            inspection = self._with_peer_files(
+                inspection,
+                preflight_sha,
+                preflight_peers,
+                preflight_inputs_sha,
+                before_sha=before_version.sha256 if before_version is not None else None,
+            )
             verified_after = await self._store_verified_inspection(
                 _inspection_key(
                     config.relative,
@@ -1727,7 +1797,7 @@ class ConfigService:
 
     async def _preflight_peer_boundary(
         self, relative: str, *, version: ConfigVersion | None = None,
-    ) -> tuple[str | None, tuple[dict[str, object], ...]]:
+    ) -> tuple[str | None, tuple[dict[str, object], ...], str | None]:
         """Pre-execution `--file-only` gate enforcing `--root` on peer files before any executable runs."""
         may_peer = (
             version.may_reference_peers
@@ -1735,11 +1805,11 @@ class ConfigService:
             else await asyncio.to_thread(self._file_may_reference_peers_sync, relative)
         )
         if not may_peer:
-            return None, ()
+            return None, (), None
         doc = await self._run_file_only_check_strict(relative)
         await asyncio.to_thread(self._ensure_peer_files_in_root, relative, doc)
         peers = tuple(dict(p) for p in _extract_peer_entries(doc, "peer_files"))
-        return self._result_sha256(doc), peers
+        return self._result_sha256(doc), peers, self._hex64(doc.get("inputs_sha256"))
 
     async def ensure_peer_boundary(
         self,
@@ -1933,11 +2003,20 @@ class ConfigService:
                 "it with the new stamp",
             )
 
-    def _snapshot_peer_files_sync(self, raw_peers: Sequence[dict]) -> tuple[PeerFileVersion, ...] | None:
-        """Snapshots on-disk identity and verifies digests of launcher-reported peer files; None if unreadable/mutated."""
+    def _snapshot_peer_files_sync(
+        self,
+        raw_peers: Sequence[dict],
+        *,
+        base_sha: str | None = None,
+        expected_inputs_sha: str | None = None,
+    ) -> tuple[PeerFileVersion, ...] | None:
+        """Snapshots on-disk identity and verifies digests + canonical paths of launcher-reported peer files."""
         if not raw_peers:
             return ()
+        if base_sha is None or expected_inputs_sha is None:
+            return None
         out: list[PeerFileVersion] = []
+        tuples: list[tuple[str, str, str]] = []
         hash_cache: dict[tuple[Path, tuple[int, int, int, int]], str] = {}
         for entry in raw_peers:
             peer_str = entry.get("peer")
@@ -1952,6 +2031,7 @@ class ConfigService:
             if ident is None:
                 return None
             resolved, file_stat, digest = ident
+            tuples.append((peer_str, _canonical_inputs_path(resolved), digest))
             out.append(
                 PeerFileVersion(
                     peer=peer_str,
@@ -1961,6 +2041,8 @@ class ConfigService:
                     sha256=digest,
                 )
             )
+        if _compute_inputs_sha256(base_sha, tuples) != expected_inputs_sha:
+            return None
         return tuple(out)
 
     def _matches_peer_files_sync(
@@ -2013,10 +2095,17 @@ class ConfigService:
         self,
         base_version: ConfigVersion,
         raw_peers: Sequence[dict],
+        *,
+        expected_inputs_sha: str | None = None,
     ) -> ConfigVersion | None:
         if not raw_peers:
             return base_version
-        peer_versions = await asyncio.to_thread(self._snapshot_peer_files_sync, raw_peers)
+        peer_versions = await asyncio.to_thread(
+            self._snapshot_peer_files_sync,
+            raw_peers,
+            base_sha=base_version.sha256,
+            expected_inputs_sha=expected_inputs_sha,
+        )
         if peer_versions is None:
             return None
         return ConfigVersion(
@@ -2111,12 +2200,23 @@ class ConfigService:
             self._invalidate_inspection_if_version(insp_key, before_version)
             return None
         if inspection.file_sha256 is None:
+            if inspection.peer_files:
+                effective = await self._enrich_version_with_peers(
+                    before_version,
+                    inspection.peer_files,
+                    expected_inputs_sha=inspection.inputs_sha256,
+                )
+                if effective is None:
+                    self._invalidate_inspection_if_version(insp_key, before_version)
+                return effective
             return before_version
         if inspection.file_sha256 != before_version.sha256:
             self._invalidate_inspection_if_version(insp_key, before_version)
             return None
         effective_version = await self._enrich_version_with_peers(
-            before_version, inspection.peer_files,
+            before_version,
+            inspection.peer_files,
+            expected_inputs_sha=inspection.inputs_sha256,
         )
         if effective_version is None:
             self._invalidate_inspection_if_version(insp_key, before_version)
@@ -2200,6 +2300,7 @@ class ConfigService:
             effective_version = await self._enrich_version_with_peers(
                 before_version,
                 _extract_peer_entries(result, "peer_files"),
+                expected_inputs_sha=self._hex64(result.get("inputs_sha256")),
             )
 
         if effective_version is not None and launcher_ok and sha_matches:
@@ -2357,13 +2458,17 @@ class ConfigService:
     async def _list_targets(self, relative: str, network: str) -> tuple[int, dict]:
         stamp, before_version = await self._snapshot_version_or_404(relative)
         self._targets.pop((relative, network), None)
-        preflight_sha, preflight_peers = await self._preflight_peer_boundary(relative, version=before_version)
+        preflight_sha, preflight_peers, preflight_inputs_sha = await self._preflight_peer_boundary(
+            relative, version=before_version,
+        )
         effective_version: ConfigVersion | None = before_version
         if preflight_peers:
             if before_version is None or (preflight_sha is not None and preflight_sha != before_version.sha256):
                 effective_version = None
             else:
-                effective_version = await self._enrich_version_with_peers(before_version, preflight_peers)
+                effective_version = await self._enrich_version_with_peers(
+                    before_version, preflight_peers, expected_inputs_sha=preflight_inputs_sha,
+                )
         try:
             code, out, err = await process.run_to_end(
                 connections_command(self.launcher, relative, network),
