@@ -1013,28 +1013,29 @@ TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid
         std::mutex steps_mutex;
         std::vector<std::int64_t> times_a;
         std::vector<std::int64_t> times_b;
-        std::mutex gate_mutex;
-        std::condition_variable gate_cv;
-        bool b_in_final = false;
-        bool release_b = false;
+        std::atomic<bool> b_held{false};
 
         a.set_step_handler([&](SimTime now, SimDuration) {
-            const std::lock_guard lock(steps_mutex);
-            times_a.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
-        });
-        b.set_step_handler([&](SimTime now, SimDuration) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            if (!controller.runtime().stop_requested())
             {
                 const std::lock_guard lock(steps_mutex);
-                times_b.push_back(ms);
+                times_a.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
             }
-            if (ms == 1)
+        });
+        b.set_step_handler([&](SimTime now, SimDuration) {
+            if (!controller.runtime().stop_requested())
             {
-                std::unique_lock lock(gate_mutex);
-                b_in_final = true;
-                gate_cv.notify_all();
-                gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return release_b; });
+                const std::lock_guard lock(steps_mutex);
+                times_b.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
             }
+        });
+        b.set_step_hold([&](SimTime now, SimDuration) {
+            if (now == SimTime{} + 1ms)
+            {
+                b_held.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
         });
 
         std::thread ta([&] { a.start(scaled_timeout(60s)); });
@@ -1043,19 +1044,13 @@ TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid
         ta.join();
         tb.join();
 
-        {
-            std::unique_lock lock(gate_mutex);
-            CHECK(gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_in_final; }));
-        }
-        CHECK(eventually([&] { return controller.runtime().now() == SimTime{} + 1ms; }, 30s));
+        CHECK(eventually([&] {
+            return b_held.load(std::memory_order_acquire) && controller.runtime().now() == SimTime{} + 1ms;
+        }, 30s));
         CHECK(!controller.wall_time_to_stop_at().has_value());
         CHECK(controller.runtime().state() == orch::ParticipantState::Running);
         CHECK(!controller.runtime().stop_requested());
-        {
-            const std::lock_guard lock(gate_mutex);
-            release_b = true;
-        }
-        gate_cv.notify_all();
+        b.release_step();
 
         CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
         a.stop("done");
@@ -1087,12 +1082,18 @@ TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid
         std::vector<std::int64_t> times_a;
         std::vector<std::int64_t> times_b;
         a.set_step_handler([&](SimTime now, SimDuration) {
-            const std::lock_guard lock(steps_mutex);
-            times_a.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+            if (!controller.runtime().stop_requested())
+            {
+                const std::lock_guard lock(steps_mutex);
+                times_a.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+            }
         });
         b.set_step_handler([&](SimTime now, SimDuration) {
-            const std::lock_guard lock(steps_mutex);
-            times_b.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+            if (!controller.runtime().stop_requested())
+            {
+                const std::lock_guard lock(steps_mutex);
+                times_b.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+            }
         });
 
         std::thread ta([&] { a.start(scaled_timeout(60s)); });
@@ -1128,20 +1129,17 @@ TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid
 
         ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
         ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
-        std::mutex gate_mutex;
-        std::condition_variable gate_cv;
-        bool b_in_final = false;
-        bool release_b = false;
+        std::atomic<bool> b_held{false};
 
         a.set_step_handler([](SimTime, SimDuration) {});
-        b.set_step_handler([&](SimTime now, SimDuration) {
+        b.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_hold([&](SimTime now, SimDuration) {
             if (now == SimTime{} + 50ms)
             {
-                std::unique_lock lock(gate_mutex);
-                b_in_final = true;
-                gate_cv.notify_all();
-                gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return release_b; });
+                b_held.store(true, std::memory_order_release);
+                return true;
             }
+            return false;
         });
 
         std::thread ta([&] { a.start(scaled_timeout(60s)); });
@@ -1150,17 +1148,11 @@ TEST_CASE(autonomous_batch_start_stop_sync_includes_final_step_and_respects_grid
         ta.join();
         tb.join();
 
-        {
-            std::unique_lock lock(gate_mutex);
-            CHECK(gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_in_final; }));
-        }
-        CHECK(eventually([&] { return controller.runtime().now() == SimTime{} + 50ms; }, 30s));
+        CHECK(eventually([&] {
+            return b_held.load(std::memory_order_acquire) && controller.runtime().now() == SimTime{} + 50ms;
+        }, 30s));
         controller.runtime().request_stop("manual stop during final step");
-        {
-            const std::lock_guard lock(gate_mutex);
-            release_b = true;
-        }
-        gate_cv.notify_all();
+        b.release_step();
 
         CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
         a.stop("done");
