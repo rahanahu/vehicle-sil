@@ -524,6 +524,54 @@ TEST_CASE(ecu_main_describe_writes_the_json_of_the_ecu)
             "the features without control omit initial-inputs", quiet);
 }
 
+TEST_CASE(ecu_main_describe_announces_vector_xl_direct_only_when_opted_in)
+{
+    CHECK(vehicle_sil::ecu_executable::kFeatureVectorXlDirect == "vector-xl-direct");
+    CHECK(!kOptions.vector_xl_direct);
+    for (const std::string_view arg : vehicle_sil::ecu_executable::kLauncherArguments)
+    {
+        CHECK(arg != "--vector-xl-direct");
+        CHECK(arg != vehicle_sil::ecu_executable::kFeatureVectorXlDirect);
+    }
+
+    // Default (false): general ECUs never advertise vector-xl-direct.
+    const Result default_res = call({"--describe"});
+    require(default_res.code == 0, "default describe exit 0", default_res);
+    require(!contains(default_res.out, "\"vector-xl-direct\""), "default omits vector-xl-direct", default_res);
+
+    // Opt-in (true): vector-xl-direct is appended after existing features (including initial-inputs).
+    EcuMainOptions direct_opts = kOptions;
+    direct_opts.vector_xl_direct = true;
+    Probe reference;
+    vehicle_sil::Simulation sim;
+    reference.set_up(sim.add_ecu("Engine", 10ms));
+    vehicle_sil::EcuDescription expected_desc = offered(sim.ecu("Engine").describe());
+    expected_desc.features.emplace_back(vehicle_sil::ecu_executable::kFeatureVectorXlDirect);
+
+    Probe probe;
+    const Result opted_in = call({"--describe"}, probe, direct_opts);
+    require(opted_in.code == 0, "opt-in describe exit 0", opted_in);
+    require(opted_in.err.empty(), "opt-in describe nothing on stderr", opted_in);
+    require(opted_in.out == to_json(expected_desc), "opt-in describe appends vector-xl-direct at end", opted_in);
+
+    // With --no-control: initial-inputs is still omitted while vector-xl-direct stays announced.
+    const std::string features_no_control_direct =
+        "  \"control\": null,\n"
+        "  \"features\": [\n    \"map-network\",\n    \"j1939-node\",\n    \"sample-every-step\",\n"
+        "    \"describe-availability\",\n    \"autonomous-batch-start\",\n    \"vector-xl-direct\"\n  ]\n}\n";
+    Probe quiet_probe;
+    const Result quiet = call({"--describe", "--no-control"}, quiet_probe, direct_opts);
+    require(quiet.code == 0 && quiet.out.size() > features_no_control_direct.size() &&
+                quiet.out.compare(quiet.out.size() - features_no_control_direct.size(),
+                                  features_no_control_direct.size(), features_no_control_direct) == 0,
+            "opt-in describe with --no-control omits initial-inputs and keeps vector-xl-direct", quiet);
+
+    // Not a CLI argument of ecu_main.
+    Probe bad_probe;
+    const Result bad = call({"--describe", "--vector-xl-direct"}, bad_probe, direct_opts);
+    require(bad.code == 4, "vector-xl-direct is not a CLI argument", bad);
+}
+
 TEST_CASE(ecu_main_name_replaces_the_ecus_name)
 {
     // "-h" as a value is the value, not --help.

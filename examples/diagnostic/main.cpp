@@ -57,5 +57,6 @@ private:
 
 int main(int argc, char** argv)
 {
-    return vehicle_sil::ecu_main<DiagnosticEcu>(argc, argv, {.name = "Diagnostic", .step = kDefaultStep});
+    return vehicle_sil::ecu_main<DiagnosticEcu>(
+        argc, argv, {.name = "Diagnostic", .step = kDefaultStep, .vector_xl_direct = true});
 }

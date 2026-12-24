@@ -4,7 +4,7 @@
 
 This example runs one shared CAN diagnostic client (`diagnostic_core.hpp`) through two thin entrypoints:
 
-- `vehicle_sil_diagnostic`: standard `ecu_main` executable (`Ecu::can("DIAG_CAN")`, `on_step`), built on every platform with zero dependency on Vector XL or `vxlapi`.
+- `vehicle_sil_diagnostic`: standard `ecu_main` executable (`Ecu::can("DIAG_CAN")`, `on_step`), built on every platform with zero dependency on Vector XL or `vxlapi`. Its `--describe` output announces `"vector-xl-direct"` in `features` to declare the paired direct Vector XL executable contract (not DLL or hardware availability).
 - `vehicle_sil_diagnostic_xl`: direct Vector XL executable (no SIL Kit participant, Registry, or virtual clock), built only on Windows when the Vector XL Driver Library SDK is detected.
 
 ## Test-only protocol parameters

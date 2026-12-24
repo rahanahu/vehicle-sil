@@ -256,7 +256,8 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
         CHECK_EQ(fake_xl::activations(0), 0u);
         CHECK_EQ(fake_xl::activations(1), 0u);
         CHECK(!fake_xl::port_state(0).open);
-        CHECK(io.all_stderr().find("indistinguishable") != std::string::npos);
+        CHECK(io.all_stderr().find("ambiguous") != std::string::npos);
+        CHECK(io.all_stderr().find("re-select") != std::string::npos);
     }
 
     // 4. Target channel missing entirely -> setup failed, 0 opens, no ready.

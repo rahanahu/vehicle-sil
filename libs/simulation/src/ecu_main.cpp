@@ -532,6 +532,10 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
         {
             description.features.emplace_back(ecu_executable::kFeatureInitialInputs);
         }
+        if (options.vector_xl_direct)
+        {
+            description.features.emplace_back(ecu_executable::kFeatureVectorXlDirect);
+        }
         if (!describe_out->write(to_json(description)))
         {
             return fail(name, kExitSetupFailed, "could not write the description to stdout (is it closed?)");

@@ -75,6 +75,12 @@ inline constexpr std::string_view kFeatureInitialInputs = "initial-inputs";
 /// kFeatureDescribeAvailability.
 inline constexpr std::string_view kFeatureDescribeAvailability = "describe-availability";
 
+/// An executable whose example explicitly opts in (EcuMainOptions::vector_xl_direct) says so in
+/// "features" of --describe: kFeatureVectorXlDirect. It declares the paired direct Vector XL
+/// executable contract only (not Vector XL DLL or hardware availability), and is never set
+/// automatically on general ECUs.
+inline constexpr std::string_view kFeatureVectorXlDirect = "vector-xl-direct";
+
 /// The exit codes of an ECU executable (the same as those of the other tools of vehicle-sil).
 inline constexpr int kExitOk = 0;
 inline constexpr int kExitFailed = 1;      ///< the ECU failed in the run

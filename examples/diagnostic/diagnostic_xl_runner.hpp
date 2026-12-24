@@ -21,23 +21,12 @@ namespace vehicle_sil::diagnostic_example {
 
 inline constexpr std::string_view kReadyLine = "vector-xl-ready";
 
-/// Expected 4-tuple from `channels_json` (`can` object): hw_type, hw_index, serial, hw_channel.
-struct ExpectedXlChannel
-{
-    std::uint32_t hw_type = 0;
-    std::uint32_t hw_index = 0;
-    std::uint32_t serial = 0;
-    std::uint32_t hw_channel = 0;
-
-    [[nodiscard]] friend bool operator==(const ExpectedXlChannel&, const ExpectedXlChannel&) noexcept = default;
-};
-
 struct DirectXlOptions
 {
     bool help = false;
     vector_xl::XlTarget target = vector_xl::XlTarget::Virtual;
     unsigned channel = 0; ///< 1-based channel number within `target`.
-    ExpectedXlChannel expected{};
+    vector_xl::ExpectedXlChannel expected{};
 };
 
 class DirectXlUsageError : public std::runtime_error

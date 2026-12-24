@@ -41,6 +41,7 @@ The library is `vehicle_sil::simulation`. Its header does not include the SIL Ki
 | `name` | Name of the ECU (the SIL Kit participant name, and `name` in `--describe`). |
 | `step` | Step size (must be greater than 0). |
 | `last_word_wait` | The longest time that the ECU, when it ends under `--registry-uri`, waits for the launcher's response to its last word (default 500 ms; 0 means no wait). |
+| `vector_xl_direct` | Opt-in declaration (default `false`). When `true`, `--describe` appends `"vector-xl-direct"` to `features` to express the contract of a paired direct Vector XL executable (does not imply Vector XL DLL or hardware availability; never set automatically for general ECUs). |
 
 The last word that `last_word_wait` waits on tells the launcher about cancelled writes and similar results. The response usually comes at once, so change this value only on a computer so slow that the response takes 500 ms or more. No command-line argument sets this value.
 
@@ -527,7 +528,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `control.wire_version` | The message format version (an integer) |
 | `control.wire_revision` | The revision of that format the executable writes (an integer). A launcher of another revision of the same version reads and writes the variables as usual; the check notes an older executable (`control-link-revision`), because what later revisions added does not arrive from it (revision 1: the availability of the variables) |
 | `control.sample_period_ns` | How often the control agent samples its variables, in integer nanoseconds (`AgentOptions::sample_period`; `0`: every step; `null` if not reported). The check notes an ECU whose step is shorter than this positive period (`coarse-sample-period`) |
-| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. `"initial-inputs"`: it accepts `--initial-inputs` (included only when `control` is non-null; omitted with `--no-control` or an application-attached transport) |
+| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. `"initial-inputs"`: it accepts `--initial-inputs` (included only when `control` is non-null; omitted with `--no-control` or an application-attached transport). `"vector-xl-direct"`: opt-in declaration (`EcuMainOptions::vector_xl_direct = true`) indicating a paired direct Vector XL executable contract (does not imply Vector XL DLL or hardware availability; omitted on general ECUs) |
 
 How to read JSON in which a key is missing:
 

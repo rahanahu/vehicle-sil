@@ -13,6 +13,7 @@
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/json/json_reader.hpp"
 #include "vehicle_sil/process/process.hpp"
 #include "vehicle_sil/simulation/simulation.hpp"
@@ -95,6 +96,33 @@ int run_describe(const Options& o)
             }
         }
         ok = expect(sawResultVar, "describe lists diagnostic.result output") && ok;
+        bool sawVectorXlDirect = false;
+        bool sawInitialInputs = false;
+        std::string lastFeature;
+        const auto* featuresVal = root.find("features");
+        if (featuresVal != nullptr && featuresVal->as_array() != nullptr)
+        {
+            for (const auto& f : *featuresVal->as_array())
+            {
+                if (const auto* s = f.as_string())
+                {
+                    lastFeature = *s;
+                    if (*s == vehicle_sil::ecu_executable::kFeatureVectorXlDirect)
+                    {
+                        sawVectorXlDirect = true;
+                    }
+                    if (*s == vehicle_sil::ecu_executable::kFeatureInitialInputs)
+                    {
+                        sawInitialInputs = true;
+                    }
+                }
+            }
+        }
+        ok = expect(sawInitialInputs, "describe lists initial-inputs feature") && ok;
+        ok = expect(sawVectorXlDirect, "describe lists vector-xl-direct feature") && ok;
+        ok = expect(lastFeature == vehicle_sil::ecu_executable::kFeatureVectorXlDirect,
+                    "describe appends vector-xl-direct at end of features") &&
+             ok;
     }
     if (!ok)
     {

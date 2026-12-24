@@ -42,12 +42,6 @@ namespace {
 constexpr unsigned kMaxChannelNumber = 64;
 constexpr auto kSignalPollInterval = std::chrono::milliseconds(20);
 
-class DirectXlSetupError : public std::runtime_error
-{
-public:
-    using std::runtime_error::runtime_error;
-};
-
 std::atomic<int> g_stop_requested{0};
 static_assert(std::atomic<int>::is_always_lock_free);
 
@@ -153,90 +147,6 @@ std::uint32_t parse_decimal_u32(std::string_view text, std::string_view context)
         throw DirectXlUsageError(std::string(context) + ": value out of uint32 range: '" + std::string(text) + "'");
     }
     return static_cast<std::uint32_t>(value);
-}
-
-ExpectedXlChannel parse_expected_xl(std::string_view text)
-{
-    std::vector<std::string_view> parts;
-    std::size_t start = 0;
-    while (true)
-    {
-        const std::size_t comma = text.find(',', start);
-        if (comma == std::string_view::npos)
-        {
-            parts.push_back(text.substr(start));
-            break;
-        }
-        parts.push_back(text.substr(start, comma - start));
-        start = comma + 1;
-    }
-    if (parts.size() != 4)
-    {
-        throw DirectXlUsageError("--expect-xl requires 4 comma-separated non-negative decimal integers "
-                                 "<hw_type,hw_index,serial,hw_channel>, got '" +
-                                 std::string(text) + "'");
-    }
-    ExpectedXlChannel out;
-    out.hw_type = parse_decimal_u32(parts[0], "--expect-xl hw_type");
-    out.hw_index = parse_decimal_u32(parts[1], "--expect-xl hw_index");
-    out.serial = parse_decimal_u32(parts[2], "--expect-xl serial");
-    out.hw_channel = parse_decimal_u32(parts[3], "--expect-xl hw_channel");
-    return out;
-}
-
-std::string format_tuple(std::uint32_t hw_type, std::uint32_t hw_index, std::uint32_t serial, std::uint32_t hw_channel)
-{
-    return std::to_string(hw_type) + "," + std::to_string(hw_index) + "," + std::to_string(serial) + "," +
-           std::to_string(hw_channel);
-}
-
-vector_xl::XlChannelInfo select_verified_channel(const std::vector<vector_xl::XlChannelInfo>& channels,
-                                                 vector_xl::XlTarget target, unsigned channel,
-                                                 const ExpectedXlChannel& expected)
-{
-    vector_xl::XlChannelInfo selected;
-    try
-    {
-        selected = vector_xl::select_channel(channels, target, channel);
-    }
-    catch (const vector_xl::ChannelSelectionError& e)
-    {
-        throw DirectXlSetupError(std::string(e.what()) + "; re-select the target channel before starting");
-    }
-
-    const bool matched = selected.hw_type == expected.hw_type && selected.hw_index == expected.hw_index &&
-                         selected.serial_number == expected.serial && selected.hw_channel == expected.hw_channel;
-    if (!matched)
-    {
-        throw DirectXlSetupError(
-            "selected " + std::string(vector_xl::to_string(target)) + " channel " + std::to_string(channel) + " (\"" +
-            selected.name + "\") has hw_type,hw_index,serial,hw_channel=" +
-            format_tuple(selected.hw_type, selected.hw_index, selected.serial_number, selected.hw_channel) +
-            ", expected " + format_tuple(expected.hw_type, expected.hw_index, expected.serial, expected.hw_channel) +
-            "; channel order changed — re-select the target channel");
-    }
-
-    // Reject indistinguishable channels in the same enumeration that share the exact same 4-tuple.
-    std::size_t matchingCount = 0;
-    for (const auto& candidate : vector_xl::selectable_channels(channels, target))
-    {
-        const auto& info = candidate.info;
-        if (info.hw_type == expected.hw_type && info.hw_index == expected.hw_index &&
-            info.serial_number == expected.serial && info.hw_channel == expected.hw_channel)
-        {
-            ++matchingCount;
-        }
-    }
-    if (matchingCount != 1)
-    {
-        throw DirectXlSetupError(
-            "selected " + std::string(vector_xl::to_string(target)) + " channel " + std::to_string(channel) +
-            " is indistinguishable (" + std::to_string(matchingCount) +
-            " channels share hw_type,hw_index,serial,hw_channel=" +
-            format_tuple(expected.hw_type, expected.hw_index, expected.serial, expected.hw_channel) +
-            "); re-select a uniquely identifiable channel");
-    }
-    return selected;
 }
 
 std::string format_result_line(const DiagnosticResult& r)
@@ -393,7 +303,14 @@ DirectXlOptions parse_direct_xl_options(const std::vector<std::string_view>& arg
             {
                 throw DirectXlUsageError("--expect-xl is given twice");
             }
-            options.expected = parse_expected_xl(value);
+            const auto parsed = vector_xl::parse_expected_xl_channel(value);
+            if (!parsed)
+            {
+                throw DirectXlUsageError("--expect-xl requires 4 comma-separated non-negative decimal integers "
+                                         "<hw_type,hw_index,serial,hw_channel>, got '" +
+                                         std::string(value) + "'");
+            }
+            options.expected = *parsed;
             haveExpected = true;
         }
     }
@@ -476,10 +393,10 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
     try
     {
         xl_driver = std::make_unique<vector_xl::XlDriver>();
-        // Single enumeration: select, verify all 4 expected fields + distinguishability, then pass directly to open.
+        // Single enumeration: select, verify all 4 expected fields + uniqueness, then pass directly to open.
         const std::vector<vector_xl::XlChannelInfo> channels = xl_driver->channels();
         const vector_xl::XlChannelInfo selected =
-            select_verified_channel(channels, options.target, options.channel, options.expected);
+            vector_xl::select_channel(channels, options.target, options.channel, options.expected);
 
         xl_port = std::make_unique<vector_xl::XlCanPort>(*xl_driver, selected, config.port_options);
 

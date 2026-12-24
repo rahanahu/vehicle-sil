@@ -4,7 +4,7 @@
 
 1 つの共通 CAN 診断処理（`diagnostic_core.hpp`）を、2 つの薄い入口から動かすサンプルです。
 
-- `vehicle_sil_diagnostic`: 標準の `ecu_main` 実行ファイル（`Ecu::can("DIAG_CAN")`、`on_step`）。Vector XL や `vxlapi` への依存はなく、すべてのプラットフォームでビルドされます。
+- `vehicle_sil_diagnostic`: 標準の `ecu_main` 実行ファイル（`Ecu::can("DIAG_CAN")`、`on_step`）。Vector XL や `vxlapi` への依存はなく、すべてのプラットフォームでビルドされます。`--describe` の `features` に `"vector-xl-direct"` を宣言し、対応する Vector XL 直結実行先ペアの契約を示します（DLL や実機の利用可能性は表しません）。
 - `vehicle_sil_diagnostic_xl`: Vector XL 直結の実行ファイル（SIL Kit participant、Registry、仮想時計を作りません）。Windows で Vector XL Driver Library SDK が検出された構成だけでビルドされます。
 
 ## 試験用パラメータ

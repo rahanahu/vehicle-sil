@@ -41,6 +41,7 @@ int main(int argc, char** argv)
 | `name` | ECU の名前です（SIL Kit の participant 名で、`--describe` の `name`）。 |
 | `step` | ステップ幅です（0 より大きいこと）。 |
 | `last_word_wait` | `--registry-uri` で終わるときに、最後の通知へのランチャーのレスポンスを待つ上限です（既定 500 ms、0 で待たない）。 |
+| `vector_xl_direct` | 明示指定の宣言です（既定 `false`）。`true` のとき、対応する Vector XL 直結実行先ペアの契約を示すため `--describe` の `features` 末尾に `"vector-xl-direct"` を追加します（DLL や実機の利用可能性は表さず、一般 ECU には自動付与されません）。 |
 
 `last_word_wait` で待つ最後の通知は、取り消された書き込みなどをランチャーに伝えるものです。レスポンスはふつうすぐ来るので、変える必要があるのは、レスポンスに 500 ms 以上かかるほど遅い PC だけです。この値を変える引数はありません。
 
@@ -527,7 +528,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `control.wire_version` | メッセージの形式のバージョン（整数） |
 | `control.wire_revision` | 実行ファイルが書く、その形式の改訂番号（整数）。同じバージョンで改訂の違うランチャーも、変数をふつうに読み書きします。古い実行ファイルからは後の改訂で足したもの（改訂 1: 変数の利用状態）が届かないので、check が注記します（`control-link-revision`） |
 | `control.sample_period_ns` | 制御エージェントが変数をサンプリングする周期（整数ナノ秒、`AgentOptions::sample_period`、`0` は毎ステップ、未報告なら `null`）。正の周期よりステップ幅が短い ECU には check が注記します（`coarse-sample-period`） |
-| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を受け取ります。`"initial-inputs"` は `--initial-inputs` を受け取ることを示し、`control` が非 `null` のときだけ含まれます（`--no-control` やアプリ独自トランスポートがあるときは省略） |
+| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を受け取ります。`"initial-inputs"` は `--initial-inputs` を受け取ることを示し、`control` が非 `null` のときだけ含まれます（`--no-control` やアプリ独自トランスポートがあるときは省略）。`"vector-xl-direct"` は対応する Vector XL 直結実行先ペアの契約を明示したときだけ含まれます（`EcuMainOptions::vector_xl_direct = true`。Vector XL の DLL や実機の利用可能性は表さず、一般 ECU には含まれません） |
 
 キーのない JSON の読み方は次のとおりです。
 
