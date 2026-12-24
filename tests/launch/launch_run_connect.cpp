@@ -917,7 +917,8 @@ private:
 class OutsideBridge
 {
 public:
-    OutsideBridge(const Options& o, const std::string& registry_uri)
+    OutsideBridge(const Options& o, const std::string& registry_uri, std::string channel = "1",
+                  std::string participant = "OutsideBridge", std::string network = "OUTSIDE_CAN")
     {
         vehicle_sil::process::ProcessOptions options;
         options.on_line = [this](vehicle_sil::process::Stream, std::string_view line) {
@@ -931,8 +932,8 @@ public:
 #endif
         process_ = std::make_unique<vehicle_sil::process::Process>(
             bridge,
-            std::vector<std::string>{"--registry-uri", registry_uri, "--name", "OutsideBridge", "--network", "OUTSIDE_CAN",
-                                     "--xl-target", "virtual", "--xl-channel", "1"},
+            std::vector<std::string>{"--registry-uri", registry_uri, "--name", std::move(participant), "--network",
+                                     std::move(network), "--xl-target", "virtual", "--xl-channel", std::move(channel)},
             std::move(options));
     }
     ~OutsideBridge()
@@ -1231,37 +1232,8 @@ void connect_virtual_distinct_devices(const Options& base)
     {
         fs::create_directories(o.work_dir / "registry_distinct");
         vehicle_sil::test::RegistryProcess registry(o.registry, o.work_dir / "registry_distinct");
-        const fs::path extBridge = o.connect_tools /
-#ifdef _WIN32
-                                   "vehicle_sil_vector_xl_bridge.exe";
-#else
-                                   "vehicle_sil_vector_xl_bridge";
-#endif
-        std::mutex m;
-        std::string extOut;
-        vehicle_sil::process::ProcessOptions po;
-        po.on_line = [&](vehicle_sil::process::Stream, std::string_view line) {
-            const std::lock_guard lock(m);
-            extOut += std::string(line) + "\n";
-        };
-        vehicle_sil::process::Process ext(extBridge,
-                                          {"--registry-uri", registry.uri(), "--name", "OtherRunB", "--network", "OTHER",
-                                           "--xl-target", "virtual", "--xl-channel", "4"},
-                                          std::move(po));
-        const auto waitDeadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
-        while (true)
-        {
-            {
-                const std::lock_guard lock(m);
-                if (extOut.find("Ctrl+C to stop") != std::string::npos)
-                {
-                    break;
-                }
-            }
-            require(!ext.poll() && std::chrono::steady_clock::now() < waitDeadline,
-                    "external bridge on virtual:4 did not become ready:\n" + extOut);
-            std::this_thread::sleep_for(20ms);
-        }
+        OutsideBridge outside(o, registry.uri(), "4", "OtherRunB", "OTHER");
+        outside.wait_ready();
         const fs::path singleDir = o.work_dir / "virtual_distinct_single";
         fs::create_directories(singleDir);
         write_file(singleDir / "sim.yaml", "vehicle_sil_simulation: 3\n"
@@ -1278,11 +1250,11 @@ void connect_virtual_distinct_devices(const Options& base)
         write_file(singleDir / "Talker.behaviour", "talk CAN\n");
         const Captured run =
             launch(o, {"serve", "--once", "--strict", "--speed", "1", "--connect", "CAN=virtual:1", "sim.yaml"}, singleDir);
-        ext.kill_tree();
         const std::vector<std::string> lines = check_events(run.standard_output);
         expect_code(run, 0, "run --strict on device A while another bridge runs on device B");
         require(finding_in(lines, "outside-device-shared").empty(),
                 "no false outside-device-shared from bridge on different virtual device:\n" + out_of(lines));
+        require(outside.running(), "the bridge on device B was not touched");
     }
 
     // 3. Same virtual device (A1=virtual:1, A2=virtual:3) with Gateway ECU: connect-shared-loop blocks launch.
