@@ -71,11 +71,6 @@ bool is_active_occupant_name(std::span<const ActiveOccupant> occupants, std::str
                        [name](const ActiveOccupant& occ) { return occ.effective_participant.name == name; });
 }
 
-bool is_outside_bus(std::span<const std::string> outside, std::string_view bus_name)
-{
-    return std::find(outside.begin(), outside.end(), bus_name) != outside.end();
-}
-
 const NetworkConfig* find_bus_in_table(const std::vector<NetworkConfig>& table, std::string_view bus_name)
 {
     const auto it = std::find_if(table.begin(), table.end(),
@@ -83,7 +78,8 @@ const NetworkConfig* find_bus_in_table(const std::vector<NetworkConfig>& table, 
     return it == table.end() ? nullptr : &*it;
 }
 
-/// Checks Run-level pure SIL constraints that block individual Start before or after describe.
+/// Checks Run-level pure SIL constraints (aligned with runner's autonomous_batch_start / design §3)
+/// that block individual Start before or after describe.
 void check_run_level_eligibility(const IndividualStartContext& ctx, std::string_view participant_name,
                                  std::vector<Finding>& findings)
 {
@@ -98,6 +94,12 @@ void check_run_level_eligibility(const IndividualStartContext& ctx, std::string_
         add_error(findings, "scenario-running",
                   "individual Start is not allowed while a scenario is running: wait for the scenario to finish", 0,
                   who);
+    }
+    if (!ctx.outside.empty())
+    {
+        add_error(findings, "external-bus-connected",
+                  "individual Start is not supported while a network is connected to an external bus", 0, who,
+                  ctx.outside.front());
     }
     const bool config_has_registry =
         ctx.vehicle_config != nullptr && ctx.vehicle_config->registry_uri.has_value() &&
@@ -217,27 +219,142 @@ bool can_rename_port_to_bus(const SeenEcu& seen_ecu, const ParticipantConfig& pa
     return true;
 }
 
-/// Strips trailing dynamic fix suggestions (which may change when an unrelated participant takes a
-/// previously free J1939 address) so pre-existing warning comparison under --strict matches the
-/// warning's factual core without hardcoding finding codes.
-std::string_view warning_core_text(std::string_view message) noexcept
-{
-    for (const std::string_view marker : {std::string_view("; to do it in this file, "),
-                                          std::string_view("; this file cannot change them, ")})
-    {
-        if (const std::size_t pos = message.find(marker); pos != std::string_view::npos)
-        {
-            return message.substr(0, pos);
-        }
-    }
-    return message;
-}
-
 using WarningKey = std::tuple<std::string, std::string, std::string, std::size_t, std::string>;
 
-WarningKey make_warning_key(const Finding& f)
+WarningKey make_warning_key(const Finding& f, const std::string& structured_key)
 {
-    return WarningKey{f.code, f.network, f.participant, f.line, std::string(warning_core_text(f.message))};
+    return WarningKey{f.code, f.network, f.participant, f.line, structured_key};
+}
+
+bool try_match_port(int u, const std::vector<std::vector<int>>& adj, std::vector<int>& match_port,
+                    std::vector<int>& match_bus, std::vector<bool>& visited)
+{
+    if (visited[static_cast<std::size_t>(u)])
+    {
+        return false;
+    }
+    visited[static_cast<std::size_t>(u)] = true;
+    for (const int b : adj[static_cast<std::size_t>(u)])
+    {
+        if (match_bus[static_cast<std::size_t>(b)] == -1 ||
+            try_match_port(match_bus[static_cast<std::size_t>(b)], adj, match_port, match_bus, visited))
+        {
+            match_bus[static_cast<std::size_t>(b)] = u;
+            match_port[static_cast<std::size_t>(u)] = b;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `u` can reach an available bus (`match_bus[b] == -1` or `b == freed_v`) via
+/// an alternating path avoiding `forbidden_v`.
+bool can_reach_free_bus(int u, int forbidden_v, int freed_v, const std::vector<std::vector<int>>& adj,
+                        const std::vector<int>& match_bus, std::vector<bool>& visited)
+{
+    if (visited[static_cast<std::size_t>(u)])
+    {
+        return false;
+    }
+    visited[static_cast<std::size_t>(u)] = true;
+    for (const int b : adj[static_cast<std::size_t>(u)])
+    {
+        if (b == forbidden_v)
+        {
+            continue;
+        }
+        if (b == freed_v || match_bus[static_cast<std::size_t>(b)] == -1)
+        {
+            return true;
+        }
+        if (can_reach_free_bus(match_bus[static_cast<std::size_t>(b)], forbidden_v, freed_v, adj, match_bus, visited))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Verifies per-kind complete-assignment feasibility via maximum bipartite matching and prunes
+/// candidate edges that cannot participate in any complete 1-to-1 assignment.
+bool prune_uncompletable_choices(std::vector<PortBusChoices>& remaining, const std::string& prefix,
+                                 const ParticipantConfig& base_candidate, std::vector<Finding>& findings)
+{
+    for (const NetworkKind kind : kNetworkKinds)
+    {
+        std::vector<std::size_t> group;
+        std::map<std::string, int> bus_ids;
+        for (std::size_t i = 0; i < remaining.size(); ++i)
+        {
+            if (remaining[i].kind != kind)
+            {
+                continue;
+            }
+            group.push_back(i);
+            for (const std::string& bus : remaining[i].candidate_buses)
+            {
+                bus_ids.try_emplace(bus, static_cast<int>(bus_ids.size()));
+            }
+        }
+        if (group.empty())
+        {
+            continue;
+        }
+
+        const std::size_t m = group.size();
+        const std::size_t n = bus_ids.size();
+        std::vector<std::vector<int>> adj(m);
+        for (std::size_t u = 0; u < m; ++u)
+        {
+            const auto& cands = remaining[group[u]].candidate_buses;
+            adj[u].reserve(cands.size());
+            for (const std::string& bus : cands)
+            {
+                adj[u].push_back(bus_ids.at(bus));
+            }
+        }
+
+        std::vector<int> match_port(m, -1);
+        std::vector<int> match_bus(n, -1);
+        std::vector<bool> visited(m, false);
+        for (std::size_t u = 0; u < m; ++u)
+        {
+            std::fill(visited.begin(), visited.end(), false);
+            if (!try_match_port(static_cast<int>(u), adj, match_port, match_bus, visited))
+            {
+                add_error(findings, "insufficient-distinct-buses",
+                          prefix + "needs " + std::to_string(m) + " distinct compatible " + to_string(kind) +
+                              " buses, but no complete 1-to-1 assignment exists among the " + std::to_string(n) +
+                              " available",
+                          base_candidate.line, base_candidate.name, remaining[group.front()].executable_port);
+                return false;
+            }
+        }
+
+        for (std::size_t u = 0; u < m; ++u)
+        {
+            std::vector<std::string> feasible;
+            const auto& cands = remaining[group[u]].candidate_buses;
+            feasible.reserve(cands.size());
+            for (std::size_t e = 0; e < cands.size(); ++e)
+            {
+                const int b = adj[u][e];
+                if (b == match_port[u] || match_bus[static_cast<std::size_t>(b)] == -1)
+                {
+                    feasible.push_back(cands[e]);
+                    continue;
+                }
+                std::fill(visited.begin(), visited.end(), false);
+                if (can_reach_free_bus(match_bus[static_cast<std::size_t>(b)], /*forbidden_v=*/b,
+                                       /*freed_v=*/match_port[u], adj, match_bus, visited))
+                {
+                    feasible.push_back(cands[e]);
+                }
+            }
+            remaining[group[u]].candidate_buses = std::move(feasible);
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -421,6 +538,9 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     }
 
     // 3. Extract logical ports strictly through seen_networks() with unmapped copy.
+    //    Validate every executable port name once via reader::is_valid_network_name_text()
+    //    (rejecting empty names, embedded NUL / control bytes, and invalid UTF-8 while keeping
+    //    valid names such as leading-hyphen ports that need no --map-network rename).
     //    Raw CAN and J1939 sharing one executable port name collapse to one logical CAN port;
     //    conflicting kinds on the same executable port name are rejected.
     ParticipantConfig unmapped = base_candidate;
@@ -430,6 +550,15 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     std::vector<LogicalPort> ports;
     for (const SeenNetwork& sn : raw_seen)
     {
+        if (!reader::is_valid_network_name_text(sn.executable_name))
+        {
+            add_error(out.findings, "value",
+                      prefix +
+                          "executable reports an invalid network port name (must be non-empty single-line UTF-8 "
+                          "without control characters)",
+                      base_candidate.line, base_candidate.name);
+            continue;
+        }
         const LogicalPort* existing = find_logical_port(ports, sn.executable_name);
         if (existing != nullptr)
         {
@@ -460,14 +589,6 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
         bus_table.reserve(ports.size());
         for (const LogicalPort& port : ports)
         {
-            if (!reader::is_valid_network_name_text(port.name))
-            {
-                add_error(out.findings, "value",
-                          prefix + "cannot derive a temporary virtual bus from port '" + port.name +
-                              "': network name must be non-empty single-line UTF-8 without control characters",
-                          base_candidate.line, base_candidate.name, port.name);
-                continue;
-            }
             NetworkConfig ephemeral;
             ephemeral.name = port.name;
             ephemeral.kind = port.kind;
@@ -526,14 +647,6 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
                           entry.line, base_candidate.name, entry.name);
                 continue;
             }
-            if (is_outside_bus(ctx.outside, bus->name))
-            {
-                add_error(out.findings, "external-bus-connected",
-                          prefix + "bus '" + bus->name +
-                              "' is connected to an external bus and cannot be used for pure SIL individual Start",
-                          entry.line, base_candidate.name, bus->name);
-                continue;
-            }
             (void)can_rename_port_to_bus(seen_ecu, base_candidate, ctx.launcher_version, entry.name, entry.from,
                                          entry.line, /*emit_error=*/true, out.findings);
         }
@@ -590,14 +703,6 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
                           to_string(bus->kind) + ") for port '" + assign.executable_port + "' (" +
                           to_string(port->kind) + ")",
                       base_candidate.line, base_candidate.name, assign.simulation_bus);
-            continue;
-        }
-        if (is_outside_bus(ctx.outside, bus->name))
-        {
-            add_error(out.findings, "external-bus-connected",
-                      prefix + "bus '" + bus->name +
-                          "' is connected to an external bus and cannot be used for pure SIL individual Start",
-                      base_candidate.line, base_candidate.name, bus->name);
             continue;
         }
         if (assign.simulation_bus != assign.executable_port)
@@ -674,15 +779,6 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
                           base_candidate.line, base_candidate.name, same->name);
                 continue;
             }
-            if (is_outside_bus(ctx.outside, same->name))
-            {
-                add_error(out.findings, "external-bus-connected",
-                          prefix + "default bus '" + same->name +
-                              "' is connected to an external bus and cannot be automatically selected for pure SIL "
-                              "individual Start",
-                          base_candidate.line, base_candidate.name, same->name);
-                continue;
-            }
             fix_port(port.name, same->name, base_candidate.line);
         }
     }
@@ -691,8 +787,8 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
         return out;
     }
 
-    // 6. Derive candidate buses for remaining unassigned ports, propagate forced 1-to-1 choices,
-    //    reject per-kind distinct-bus insufficiency, or return SelectionRequired.
+    // 6. Derive candidate buses for remaining unassigned ports, prune uncompletable candidates via
+    //    per-kind bipartite matching reachability, fix forced 1-to-1 choices, or return SelectionRequired.
     std::vector<PortBusChoices> remaining;
     for (const LogicalPort& port : ports)
     {
@@ -705,8 +801,7 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
         entry.kind = port.kind;
         for (const NetworkConfig& bus : bus_table)
         {
-            if (!bus.valid || bus.kind != port.kind || is_outside_bus(ctx.outside, bus.name) ||
-                fixed_by_bus.contains(bus.name))
+            if (!bus.valid || bus.kind != port.kind || fixed_by_bus.contains(bus.name))
             {
                 continue;
             }
@@ -729,6 +824,11 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
         remaining.push_back(std::move(entry));
     }
     if (has_any_error(out.findings))
+    {
+        return out;
+    }
+
+    if (!remaining.empty() && !prune_uncompletable_choices(remaining, prefix, base_candidate, out.findings))
     {
         return out;
     }
@@ -762,37 +862,7 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
 
     if (!remaining.empty())
     {
-        // Check per-kind distinct bus sufficiency before asking the user to choose: if N unassigned
-        // ports of kind K compete for fewer than N distinct candidate buses, no valid choice exists.
-        for (const NetworkKind kind : kNetworkKinds)
-        {
-            std::size_t port_count = 0;
-            std::set<std::string> union_buses;
-            std::string first_port;
-            for (const PortBusChoices& entry : remaining)
-            {
-                if (entry.kind != kind)
-                {
-                    continue;
-                }
-                if (first_port.empty())
-                {
-                    first_port = entry.executable_port;
-                }
-                ++port_count;
-                union_buses.insert(entry.candidate_buses.begin(), entry.candidate_buses.end());
-            }
-            if (port_count > union_buses.size())
-            {
-                add_error(out.findings, "insufficient-distinct-buses",
-                          prefix + "needs " + std::to_string(port_count) + " distinct " + to_string(kind) +
-                              " buses, but only " + std::to_string(union_buses.size()) + " available",
-                          base_candidate.line, base_candidate.name, first_port);
-                return out;
-            }
-        }
-
-        // Multiple valid assignments exist: return SelectionRequired with per-port choices and
+        // Multiple completable assignments exist: return SelectionRequired with per-port choices and
         // already-fixed assignments; never pick arbitrarily.
         out.status = IndividualStartStatus::SelectionRequired;
         for (const LogicalPort& port : ports)
@@ -847,11 +917,13 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     {
         for (const ActiveOccupant& occ : ctx.occupants)
         {
-            if (occ.result.status != ParticipantStatus::Described || !occ.result.ecu)
+            if (occ.result.status != ParticipantStatus::Described || !occ.result.ecu ||
+                occ.effective_participant.name.empty() ||
+                SeenEcu(occ.effective_participant, *occ.result.ecu).name() != occ.effective_participant.name)
             {
                 add_error(out.findings, "occupancy-unknown",
                           prefix + "active participant '" + occ.effective_participant.name +
-                              "' has no verified description, so bus occupancy cannot be determined safely",
+                              "' has no matching verified description, so bus occupancy cannot be determined safely",
                           base_candidate.line, base_candidate.name);
                 return out;
             }
@@ -890,10 +962,13 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     const std::size_t target_index = scoped_config.participants.size() - 1;
 
     // 8. Run C-plan scoped check: check_participant() only on target_index, check_network() on all
-    //    scoped buses across all occupants + target.
+    //    scoped buses across all occupants + target. Structured warning keys are collected only
+    //    when --strict baseline diffing may be needed (zero overhead on normal non-strict runs).
+    std::vector<std::string> checked_keys;
+    const bool collect_keys = ctx.strict && target_index > 0;
     std::vector<Finding> checked = check_rules::check_participants_scoped(
         scoped_config, scoped_results, ctx.launcher_version, ctx.outside,
-        check_rules::ParticipantCheckScope::SingleIndex, target_index);
+        check_rules::ParticipantCheckScope::SingleIndex, target_index, collect_keys ? &checked_keys : nullptr);
 
     // Individual Start intentionally allows starting without a counterpart on a bus: downgrade
     // single-participant to Note while preserving lin-no-master and all other findings verbatim.
@@ -909,7 +984,7 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     //    Only when strict == true, at least one existing occupant shares a scoped bus, and a
     //    bus-related Warning is not directly attributed to the target participant. Errors are never
     //    subtracted.
-    if (ctx.strict && target_index > 0)
+    if (collect_keys)
     {
         const bool needs_baseline = std::any_of(checked.begin(), checked.end(), [&](const Finding& f) {
             return f.severity == Severity::Warning && !f.network.empty() && f.participant != target_effective.name;
@@ -920,32 +995,41 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
             baseline_config.participants.pop_back();
             std::vector<ParticipantResult> baseline_results = scoped_results;
             baseline_results.pop_back();
+            std::vector<std::string> baseline_keys;
             const std::vector<Finding> baseline = check_rules::check_participants_scoped(
                 baseline_config, baseline_results, ctx.launcher_version, ctx.outside,
-                check_rules::ParticipantCheckScope::None);
+                check_rules::ParticipantCheckScope::None, 0, &baseline_keys);
             std::map<WarningKey, std::size_t> preexisting_warnings;
-            for (const Finding& bf : baseline)
+            for (std::size_t idx = 0; idx < baseline.size() && idx < baseline_keys.size(); ++idx)
             {
+                const Finding& bf = baseline[idx];
                 if (bf.severity == Severity::Warning && bf.code != "single-participant")
                 {
-                    ++preexisting_warnings[make_warning_key(bf)];
+                    ++preexisting_warnings[make_warning_key(bf, baseline_keys[idx])];
                 }
             }
             if (!preexisting_warnings.empty())
             {
-                std::erase_if(checked, [&](const Finding& f) {
-                    if (f.severity != Severity::Warning)
+                std::size_t write_idx = 0;
+                for (std::size_t idx = 0; idx < checked.size(); ++idx)
+                {
+                    const Finding& f = checked[idx];
+                    if (f.severity == Severity::Warning && idx < checked_keys.size())
                     {
-                        return false;
+                        const auto it = preexisting_warnings.find(make_warning_key(f, checked_keys[idx]));
+                        if (it != preexisting_warnings.end() && it->second > 0)
+                        {
+                            --it->second;
+                            continue;
+                        }
                     }
-                    const auto it = preexisting_warnings.find(make_warning_key(f));
-                    if (it == preexisting_warnings.end() || it->second == 0)
+                    if (write_idx != idx)
                     {
-                        return false;
+                        checked[write_idx] = std::move(checked[idx]);
                     }
-                    --it->second;
-                    return true;
-                });
+                    ++write_idx;
+                }
+                checked.resize(write_idx);
             }
         }
     }

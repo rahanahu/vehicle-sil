@@ -297,7 +297,8 @@ namespace check_rules {
 std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
                                                const std::vector<ParticipantResult>& results,
                                                std::string_view launcher_version, std::span<const std::string> outside,
-                                               ParticipantCheckScope scope, std::size_t target_index)
+                                               ParticipantCheckScope scope, std::size_t target_index,
+                                               std::vector<std::string>* finding_keys)
 {
     std::vector<Finding> out;
     std::map<std::string, const NetworkConfig*> networks;
@@ -320,6 +321,7 @@ std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
     Rules rules{config, results, out};
     rules.launcher_version = std::string(launcher_version);
     rules.outside.insert(outside.begin(), outside.end());
+    rules.finding_keys = finding_keys;
     rules.seen.resize(config.participants.size());
     for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
     {

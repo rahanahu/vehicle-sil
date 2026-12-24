@@ -452,19 +452,22 @@ TEST_CASE(peer_start_config_bus_assignment_x_y_explicit_multiport_and_external)
         CHECK((ok.resolved_assignments == std::vector<BusAssignment>{{"CAN0", "HydraulicCAN"}}));
     }
 
-    // Actively connected external bus (`outside`) is excluded from auto-selection and rejected if explicit.
+    // Actively connected external bus (`outside` non-empty) disqualifies the Run from pure SIL
+    // individual Start (matching runner's autonomous_batch_start / design §3), even if another
+    // virtual bus exists; clearing `outside` recovers cleanly.
     {
         const std::vector<std::string> outside = {"HydraulicCAN"};
         IndividualStartContext out_ctx = ctx;
         out_ctx.outside = outside;
         ParticipantConfig diag_unmapped = make_row("Diag", false);
-        // Only ServiceCAN remains pure SIL -> auto-assigned to ServiceCAN.
+        CHECK(has_code(check_individual_target_eligibility(out_ctx, IndividualStartTarget{"Diag"}).findings,
+                       "external-bus-connected", Severity::Error));
         const auto ev = evaluate_individual_start(out_ctx, IndividualStartTarget{"Diag"}, diag_unmapped, true, diag_desc);
-        CHECK(ev.ready());
-        CHECK((ev.resolved_assignments == std::vector<BusAssignment>{{"CAN0", "ServiceCAN"}}));
+        CHECK(ev.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(ev.findings, "external-bus-connected", Severity::Error));
 
         IndividualStartTarget req{"Diag"};
-        req.explicit_assignments = {{"CAN0", "HydraulicCAN"}};
+        req.explicit_assignments = {{"CAN0", "ServiceCAN"}};
         const auto bad = evaluate_individual_start(out_ctx, req, diag_unmapped, true, diag_desc);
         CHECK(bad.status == IndividualStartStatus::Rejected);
         CHECK(has_code(bad.findings, "external-bus-connected", Severity::Error));
@@ -563,6 +566,89 @@ TEST_CASE(peer_start_config_bus_assignment_x_y_explicit_multiport_and_external)
         CHECK(has_code(evaluate_individual_start(ctx, IndividualStartTarget{"Weird", &weird}, weird, false, conflict).findings,
                        "port-kind-conflict", Severity::Error));
     }
+
+    // Invalid executable logical port names (empty "" or embedded NUL "CAN0\0Z") are rejected
+    // both with a vehicle bus table and standalone; valid leading-hyphen port "-X" stays allowed.
+    {
+        const ParticipantConfig peer = make_row("PortCheck", false);
+        const std::string nul_port = std::string("CAN0\0Z", 6);
+        for (const std::string& bad_port : {std::string{}, nul_port})
+        {
+            const ParticipantResult bad_desc =
+                make_described("PortCheck", 10ms, {NetworkDescription{bad_port, NetworkUse::Raw, {}}});
+            const auto veh_res =
+                evaluate_individual_start(ctx, IndividualStartTarget{"PortCheck", &peer}, peer, false, bad_desc);
+            CHECK(veh_res.status == IndividualStartStatus::Rejected);
+            CHECK(has_code(veh_res.findings, "value", Severity::Error));
+
+            IndividualStartContext standalone;
+            standalone.launcher_version = "0.15.0";
+            const auto solo_res =
+                evaluate_individual_start(standalone, IndividualStartTarget{"PortCheck", &peer}, peer, false, bad_desc);
+            CHECK(solo_res.status == IndividualStartStatus::Rejected);
+            CHECK(has_code(solo_res.findings, "value", Severity::Error));
+        }
+    }
+
+    // Uncompletable bus candidates pruning: ports {-X, P, Q} vs buses {-X, A, B}.
+    // P and Q cannot use --map-network -X=..., so -X -> -X is forced and only {A, B} are offered for P and Q.
+    {
+        SimulationConfig hyphen_veh;
+        hyphen_veh.networks = {make_bus("-X", NetworkKind::Can, 1), make_bus("A", NetworkKind::Can, 2),
+                               make_bus("B", NetworkKind::Can, 3)};
+        IndividualStartContext h_ctx;
+        h_ctx.vehicle_config = &hyphen_veh;
+        h_ctx.launcher_version = "0.15.0";
+
+        const ParticipantConfig peer = make_row("Diag", false);
+        const ParticipantResult three = make_described(
+            "Diag", 10ms,
+            {NetworkDescription{"-X", NetworkUse::Raw, {}}, NetworkDescription{"P", NetworkUse::Raw, {}},
+             NetworkDescription{"Q", NetworkUse::Raw, {}}});
+
+        const auto sel = evaluate_individual_start(h_ctx, IndividualStartTarget{"Diag", &peer}, peer, false, three);
+        CHECK(sel.status == IndividualStartStatus::SelectionRequired);
+        CHECK((sel.resolved_assignments == std::vector<BusAssignment>{{"-X", "-X"}}));
+        CHECK_EQ(sel.pending_choices.size(), std::size_t{2});
+        CHECK(sel.pending_choices[0].executable_port == "P");
+        CHECK((sel.pending_choices[0].candidate_buses == std::vector<std::string>{"A", "B"}));
+        CHECK(sel.pending_choices[1].executable_port == "Q");
+        CHECK((sel.pending_choices[1].candidate_buses == std::vector<std::string>{"A", "B"}));
+
+        // Explicitly choosing dead-end -X -> A is rejected with insufficient-distinct-buses.
+        IndividualStartTarget dead{"Diag", &peer};
+        dead.explicit_assignments = {{"-X", "A"}};
+        const auto bad = evaluate_individual_start(h_ctx, dead, peer, false, three);
+        CHECK(bad.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad.findings, "insufficient-distinct-buses", Severity::Error));
+
+        // Choosing P -> A (with or without -X -> -X) uniquely resolves Q -> B and succeeds.
+        for (const std::vector<BusAssignment>& picks : {std::vector<BusAssignment>{{"P", "A"}},
+                                                        std::vector<BusAssignment>{{"-X", "-X"}, {"P", "A"}}})
+        {
+            IndividualStartTarget ok_req{"Diag", &peer};
+            ok_req.explicit_assignments = picks;
+            const auto ok = evaluate_individual_start(h_ctx, ok_req, peer, false, three);
+            CHECK(ok.ready());
+            CHECK((ok.resolved_assignments == std::vector<BusAssignment>{{"-X", "-X"}, {"P", "A"}, {"Q", "B"}}));
+        }
+
+        // Hall-subset unsatisfiable (3 ports, 3 buses, but two ports can only take non-renamable -X -> impossible).
+        SimulationConfig hall_veh;
+        hall_veh.networks = {make_bus("-X", NetworkKind::Can, 1), make_bus("A", NetworkKind::Can, 2),
+                             make_bus("B", NetworkKind::Can, 3)};
+        IndividualStartContext hall_ctx;
+        hall_ctx.vehicle_config = &hall_veh;
+        hall_ctx.launcher_version = "0.15.0";
+        const ParticipantResult no_map_hall = make_described(
+            "Diag", 10ms,
+            {NetworkDescription{"-X", NetworkUse::Raw, {}}, NetworkDescription{"P", NetworkUse::Raw, {}},
+             NetworkDescription{"Q", NetworkUse::Raw, {}}},
+            /*features=*/{});
+        const auto hall_bad =
+            evaluate_individual_start(hall_ctx, IndividualStartTarget{"Diag", &peer}, peer, false, no_map_hall);
+        CHECK(hall_bad.status == IndividualStartStatus::Rejected);
+    }
 }
 
 TEST_CASE(peer_start_config_scoped_c_plan_conflicts_occupancy_and_strict_warning_diff)
@@ -645,6 +731,40 @@ TEST_CASE(peer_start_config_scoped_c_plan_conflicts_occupancy_and_strict_warning
         CHECK(has_code(bad.findings, "occupancy-unknown", Severity::Error));
     }
 
+    // 3b. Swapped ActiveOccupant row vs ParticipantResult (A paired with B's description and
+    //     vice versa) is rejected as occupancy-unknown instead of silently missing J1939 conflicts.
+    {
+        ParticipantConfig row_a = make_row("A", true);
+        row_a.network_names = {NetworkName{"BusA", "CAN0", 1}};
+        ParticipantConfig row_b = make_row("B", true);
+        row_b.network_names = {NetworkName{"BusB", "CAN0", 1}};
+        const ParticipantResult res_a =
+            make_described("A", 10ms, {on_j1939("CAN0", {node(0x10, kEngineName)})});
+        const ParticipantResult res_b =
+            make_described("B", 10ms, {on_j1939("CAN0", {node(0x20, kOtherName)})});
+
+        const std::vector<ActiveOccupant> swapped = {ActiveOccupant{row_a, res_b}, ActiveOccupant{row_b, res_a}};
+        IndividualStartContext ctx;
+        ctx.vehicle_config = &vehicle;
+        ctx.has_run = true;
+        ctx.occupants = swapped;
+        ctx.launcher_version = "0.15.0";
+        IndividualStartTarget req{"D", &target_d};
+        req.explicit_assignments = {{"CAN0", "BusA"}};
+        const ParticipantResult d_conflict =
+            make_described("D", 10ms, {on_j1939("CAN0", {node(0x10, 0x3333333333333333ULL)})});
+        const auto bad = evaluate_individual_start(ctx, req, target_d, false, d_conflict);
+        CHECK(bad.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad.findings, "occupancy-unknown", Severity::Error));
+
+        // Restoring matched pairs catches the real J1939 address conflict on BusA.
+        const std::vector<ActiveOccupant> matched = {ActiveOccupant{row_a, res_a}, ActiveOccupant{row_b, res_b}};
+        ctx.occupants = matched;
+        const auto real_conflict = evaluate_individual_start(ctx, req, target_d, false, d_conflict);
+        CHECK(real_conflict.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(real_conflict.findings, "address-conflict", Severity::Error));
+    }
+
     // 4. Real-time target and missing initial-inputs feature rejected.
     {
         IndividualStartContext ctx;
@@ -704,6 +824,39 @@ TEST_CASE(peer_start_config_scoped_c_plan_conflicts_occupancy_and_strict_warning
             make_described("D", 10ms, {on_j1939("CAN0", {node(0x10, 0x3333333333333333ULL | kArbitraryBit)})}));
         CHECK(bad_same_addr.status == IndividualStartStatus::Rejected);
         CHECK(has_code(bad_same_addr.findings, "address-shared", Severity::Warning));
+    }
+
+    //    (a2) Tricky valid bus name containing "; to do it in this file, " must never fool
+    //         --strict pre-existing warning subtraction when AAC nodes at 0x10 grow 2 -> 3.
+    {
+        const std::string tricky_bus = "BusA; to do it in this file, test";
+        SimulationConfig tricky_veh;
+        tricky_veh.networks = {make_bus(tricky_bus, NetworkKind::Can, 1)};
+        const std::vector<ActiveOccupant> occs = {
+            ActiveOccupant{make_row("A", true),
+                           make_described("A", 10ms, {on_j1939(tricky_bus, {node(0x10, kEngineName | kArbitraryBit)})})},
+            ActiveOccupant{make_row("B", true),
+                           make_described("B", 10ms, {on_j1939(tricky_bus, {node(0x10, kOtherName | kArbitraryBit)})})},
+        };
+        IndividualStartContext ctx;
+        ctx.vehicle_config = &tricky_veh;
+        ctx.has_run = true;
+        ctx.occupants = occs;
+        ctx.strict = true;
+        ctx.launcher_version = "0.15.0";
+        IndividualStartTarget req{"D", &target_d};
+        req.explicit_assignments = {{"CAN0", tricky_bus}};
+
+        const auto bad_3 = evaluate_individual_start(
+            ctx, req, target_d, false,
+            make_described("D", 10ms, {on_j1939("CAN0", {node(0x10, 0x3333333333333333ULL | kArbitraryBit)})}));
+        CHECK(bad_3.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad_3.findings, "address-shared", Severity::Warning));
+
+        const auto ok_other_addr = evaluate_individual_start(
+            ctx, req, target_d, false,
+            make_described("D", 10ms, {on_j1939("CAN0", {node(0x11, 0x3333333333333333ULL | kArbitraryBit)})}));
+        CHECK(ok_other_addr.ready());
     }
 
     //    (b) LIN slave-step warning multiplicity under --strict:

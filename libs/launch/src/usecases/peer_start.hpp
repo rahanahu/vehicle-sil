@@ -35,6 +35,10 @@ struct SelectionPrerequisite
 {
     std::string manager_id{};
     std::optional<std::string> run_id{};
+    /// Normalized canonical vehicle configuration / Run base directory (empty only for standalone
+    /// peer Start without a vehicle or Run); prevents replaying a selection across identical YAML
+    /// files in different directories while allowing relative/symlink aliases to the same entity.
+    std::string config_base_dir{};
     std::string config_file_sha256{};
     std::string config_inputs_sha256{};
     std::string variant{};
@@ -78,9 +82,10 @@ struct InitialInputsHandoff
 struct PreparedIndividualPeer
 {
     bool is_registered = false;
-    /// Canonical origin path & SHA-256 for an unregistered peer definition (empty if registered).
-    std::string unregistered_resolved_path{};
-    std::string unregistered_sha256{};
+    /// Run-fixed provenance and clean base definition for an unregistered peer (empty if registered).
+    /// 07 records this in Run history upon first acceptance so same-Run re-Starts reuse the fixed
+    /// definition without re-reading disk (never reusing prior bus wiring, inputs, or samples).
+    std::optional<config::detail::UnregisteredPeerOrigin> unregistered_origin{};
     /// Effective ParticipantConfig copy (enabled = true for this operation only; never mutates the
     /// batch configuration's enabled flags). Holds placement/SIL Kit name, effective network_names,
     /// j1939_nodes, variables, command, and base_dir.
@@ -258,6 +263,9 @@ struct IndividualRevalidationResult
 /// Re-checks manager/Run/stop/scenario state, target eligibility and same-name occupancy,
 /// executable path/status/cwd/ExecutableIdentity, and C-plan bus conflict rules under the FIXED
 /// resolved_assignments (never re-selecting another bus).
+/// Per contract-07, binding a PreparedIndividualPeer to one Run and one reservation lifetime is
+/// owned by 07 (07 passes the reservation's expected_run_id against live current_run_id and never
+/// carries a PreparedIndividualPeer across Runs).
 [[nodiscard]] IndividualRevalidationResult revalidate_prepared_individual_start(
     const PreparedIndividualPeer& prepared,
     const IndividualRevalidationContext& ctx);

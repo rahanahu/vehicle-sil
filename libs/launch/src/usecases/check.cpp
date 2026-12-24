@@ -509,21 +509,39 @@ SingleDescribeOutcome describe_single_participant(const config::ParticipantConfi
     tasks.push_back(DescribeTask{0, &participant, out.result.executable, std::move(prepared.arguments)});
     const std::vector<DescribeSlot> slots =
         run_describe_tasks(tasks, describe, /*record_stamps=*/false, /*allow_parallel=*/false);
-    id_error.clear();
-    out.identity_after = capture_executable_identity(out.result.executable, out.working_directory, &id_error);
-    if (auto bad = config::executable_finding(participant, out.result.executable,
-                                              executable_status(out.result.executable)))
+    // Re-resolve executable and working directory via the same prepare_participant_describe() path
+    // used before --describe and during pre-spawn revalidation (catches PATH shadowing by a newly
+    // built local executable, missing/unrunnable replacements, or directory retargets).
+    const std::string after_default_working_directory = canonical_directory_utf8(default_base);
+    const PreparedSingleDescribe rechecked =
+        prepare_participant_describe(participant, default_base, after_default_working_directory);
+    if (!rechecked.should_describe)
     {
-        out.findings.push_back(std::move(*bad));
+        if (rechecked.finding)
+        {
+            out.findings.push_back(*rechecked.finding);
+        }
+        else
+        {
+            out.findings.push_back(config::Finding{
+                config::Severity::Error, "executable-changed",
+                "participant '" + participant.name + "': the executable '" +
+                    process::shown_path(out.result.executable) +
+                    "' is no longer runnable after --describe: wait for the build to finish and start again",
+                participant.command_line, participant.name, ""});
+        }
         out.result.status = config::ParticipantStatus::Failed;
         return out;
     }
+    id_error.clear();
+    out.identity_after =
+        capture_executable_identity(rechecked.result.executable, rechecked.working_directory, &id_error);
     if (!out.identity_after || *out.identity_before != *out.identity_after)
     {
         out.findings.push_back(config::Finding{
             config::Severity::Error, "executable-changed",
             "participant '" + participant.name + "': the executable '" +
-                process::shown_path(out.result.executable) +
+                process::shown_path(rechecked.result.executable) +
                 "' changed while running --describe" +
                 (id_error.empty() ? std::string{} : " (" + id_error + ")") +
                 ": wait for the build to finish and start again",

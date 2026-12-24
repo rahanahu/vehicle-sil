@@ -235,6 +235,37 @@ class Agent;
 
 namespace detail {
 
+/// Pure schema-level classification of a write validation failure (shared by Agent::check() and
+/// pre-launch initial-input validation).
+enum class WriteCheckError
+{
+    NotWritable, ///< variable causality is Output
+    Type,        ///< wrong variant, non-integer double, non-finite, or outside C++ storage type
+    Value,       ///< outside declared [min, max] range or not a declared enum item
+};
+
+/// Optional C++ storage bounds used by Agent::check() when validating against bound typed storage.
+struct WriteCheckLimits
+{
+    std::int64_t int_min = std::numeric_limits<std::int64_t>::lowest();
+    std::int64_t int_max = std::numeric_limits<std::int64_t>::max();
+    double real_max = std::numeric_limits<double>::max();
+};
+
+/// Validation failure returned by check_write_against_info().
+struct WriteCheckFailure
+{
+    WriteCheckError kind = WriteCheckError::Value;
+    std::string reason{};
+};
+
+/// Validates and normalizes `raw_value` against `info` (and optional C++ storage `limits`) using
+/// the exact semantics of Agent::check(). Returns std::nullopt on success and writes the
+/// normalized Value (e.g. exact-integer double -> int64_t, int64_t -> double for Real) to
+/// `normalized`.
+[[nodiscard]] std::optional<WriteCheckFailure> check_write_against_info(
+    const VariableInfo& info, const Value& raw_value, Value& normalized, WriteCheckLimits limits = {});
+
 /// Internal startup-only helper for ecu_main(): completes the schema, validates and converts every
 /// write with Agent::check() (rejecting empty lists, Outputs, unknown names, type/range errors, and
 /// duplicate resolved targets before calling any setter), then invokes each registered setter once

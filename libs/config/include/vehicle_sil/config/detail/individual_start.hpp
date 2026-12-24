@@ -31,13 +31,18 @@ struct ActiveOccupant
     ParticipantResult result{};
 };
 
-/// Provenance recorded in a Run for a previously accepted unregistered peer name.
+/// Provenance and Run-fixed clean base definition recorded by 07 upon first acceptance of an
+/// unregistered peer name in a Run. Re-Starts in the same Run borrow this fixed definition instead
+/// of re-reading the peer YAML from disk (never reusing prior bus assignments, inputs, or samples).
 struct UnregisteredPeerOrigin
 {
     std::string name{};
     std::string resolved_path{};
-
-    friend bool operator==(const UnregisteredPeerOrigin&, const UnregisteredPeerOrigin&) = default;
+    /// SHA-256 of the peer definition file when first accepted in this Run.
+    std::string sha256{};
+    /// Clean base ParticipantConfig (name, command, base_dir, peer_resolved_path; no prior
+    /// network_names) fixed for the remainder of the Run.
+    std::optional<ParticipantConfig> definition{};
 };
 
 /// Read-only Run and vehicle context passed into individual Start pure checks.

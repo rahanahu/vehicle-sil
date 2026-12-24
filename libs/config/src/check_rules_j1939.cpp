@@ -491,7 +491,7 @@ void check_j1939_node_entries(const Rules& rules, std::size_t i, const Participa
     const std::optional<Finding> unsupported = j1939_nodes_unsupported(p, reported, launcher_version);
     if (unsupported)
     {
-        rules.out.push_back(*unsupported);
+        rules.add(*unsupported);
     }
     const std::vector<SeenNetwork>& seen = rules.seen[i];
     bool allApplied = true;
@@ -614,11 +614,21 @@ void check_can_network(const Rules& rules, const NetworkConfig& network, const s
         }
         else
         {
+            std::string key;
+            if (rules.finding_keys != nullptr)
+            {
+                key = std::to_string(address);
+                for (const NodeOnNetwork* n : group)
+                {
+                    key.push_back('\0');
+                    key.append(n->label);
+                }
+            }
             rules.add(Severity::Warning, "address-shared", network.line,
                 asked + "; " + winner->label + " keeps it (its NAME is the lowest) and " + and_list(movers) +
                     " will claim another address: give each its own address to know where they are; " +
                     conflict_fix(rules, network, nodes, group, true, false, suggested),
-                "", network.name);
+                "", network.name, std::move(key));
         }
     }
     std::map<std::uint64_t, std::vector<const NodeOnNetwork*>> byName;

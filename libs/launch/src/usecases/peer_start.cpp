@@ -7,17 +7,16 @@
 
 #include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
-#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/process/paths.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -118,6 +117,8 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
     }
     bool ok = true;
     std::set<std::string> seen_names;
+    const auto& seen_schema = mapped.schema();
+    const auto& actual_schema = seen.own_variables();
     for (const control::Write& w : writes)
     {
         if (w.name.empty())
@@ -145,9 +146,9 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             ok = false;
             continue;
         }
-        const auto it = std::find_if(mapped.schema().begin(), mapped.schema().end(),
+        const auto it = std::find_if(seen_schema.begin(), seen_schema.end(),
                                      [&w](const control::VariableInfo& v) { return v.name == w.name; });
-        if (it == mapped.schema().end())
+        if (it == seen_schema.end())
         {
             add_error(findings, "initial-input-unknown",
                       "participant '" + participant.name + "': unknown initial input variable '" + w.name + "'",
@@ -155,8 +156,9 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             ok = false;
             continue;
         }
-        const control::VariableInfo& info = *it;
-        if (info.causality == control::Causality::Output)
+        const std::size_t idx = static_cast<std::size_t>(it - seen_schema.begin());
+        const control::VariableInfo& actual_info = actual_schema[idx];
+        if (actual_info.causality == control::Causality::Output)
         {
             add_error(findings, "initial-input-not-writable",
                       "participant '" + participant.name + "': variable '" + w.name + "' is read-only (output)",
@@ -164,59 +166,9 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             ok = false;
             continue;
         }
-        bool type_ok = false;
-        double real_value = 0.0;
-        std::optional<std::int64_t> int_value{};
-        switch (info.type)
-        {
-        case control::ValueType::Bool:
-            type_ok = std::holds_alternative<bool>(w.value);
-            break;
-        case control::ValueType::Integer:
-        case control::ValueType::Enum:
-            if (const auto* iv = std::get_if<std::int64_t>(&w.value))
-            {
-                type_ok = true;
-                int_value = *iv;
-            }
-            break;
-        case control::ValueType::Real:
-            if (const auto* dv = std::get_if<double>(&w.value))
-            {
-                type_ok = std::isfinite(*dv);
-                real_value = *dv;
-            }
-            else if (const auto* iv = std::get_if<std::int64_t>(&w.value))
-            {
-                type_ok = true;
-                real_value = static_cast<double>(*iv);
-            }
-            break;
-        }
-        if (!type_ok)
-        {
-            add_error(findings, "initial-input-type",
-                      "participant '" + participant.name + "': initial input value for '" + w.name +
-                          "' does not match its declared variable type",
-                      participant.line, participant.name);
-            ok = false;
-            continue;
-        }
-        if (info.type == control::ValueType::Enum)
-        {
-            const std::int64_t iv = *int_value;
-            const bool known_item = std::any_of(info.items.begin(), info.items.end(),
-                                                [iv](const control::EnumItem& item) { return item.value == iv; });
-            if (!known_item)
-            {
-                add_error(findings, "initial-input-value",
-                          "participant '" + participant.name + "': initial input value " + std::to_string(iv) +
-                              " is not a declared enum item for '" + w.name + "'",
-                          participant.line, participant.name);
-                ok = false;
-                continue;
-            }
-        }
+        // Validate on a local copy using the exact 06 Hub->Agent pipeline (MappedSchema::to_actual
+        // followed by shared control::detail::check_write_against_info on the executable's actual
+        // VariableInfo), preserving request.initial_inputs unmodified for single-use handoff.
         control::Write converted = w;
         if (const std::optional<std::string> err = mapped.to_actual(converted))
         {
@@ -226,34 +178,17 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             ok = false;
             continue;
         }
-        if (int_value)
+        control::Value normalized;
+        if (const auto err = control::detail::check_write_against_info(actual_info, converted.value, normalized))
         {
-            if (!control::integer_in_range(*int_value, info))
-            {
-                add_error(findings, "initial-input-value",
-                          "participant '" + participant.name + "': initial input value for '" + w.name +
-                              "' is outside its allowed range",
-                          participant.line, participant.name);
-                ok = false;
-                continue;
-            }
-        }
-        else if (info.type == control::ValueType::Real)
-        {
-            const std::optional<bool> mapped_in_range = mapped.in_range(w.name, real_value);
-            const bool out_of_range =
-                mapped_in_range.has_value()
-                    ? !*mapped_in_range
-                    : ((info.min && real_value < *info.min) || (info.max && real_value > *info.max));
-            if (out_of_range)
-            {
-                add_error(findings, "initial-input-value",
-                          "participant '" + participant.name + "': initial input value for '" + w.name +
-                              "' is outside its allowed range",
-                          participant.line, participant.name);
-                ok = false;
-                continue;
-            }
+            const char* code = err->kind == control::detail::WriteCheckError::NotWritable ? "initial-input-not-writable"
+                               : err->kind == control::detail::WriteCheckError::Type      ? "initial-input-type"
+                                                                                          : "initial-input-value";
+            add_error(findings, code,
+                      "participant '" + participant.name + "': initial input: " + mapped.reason_to_seen(err->reason),
+                      participant.line, participant.name);
+            ok = false;
+            continue;
         }
     }
     return ok;
@@ -262,6 +197,7 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
 bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expected,
                                                const std::string& current_manager_id,
                                                const std::optional<std::string>& current_run_id,
+                                               const std::string& config_base_dir,
                                                const std::string& file_sha256,
                                                const std::string& inputs_sha256,
                                                const std::string& variant,
@@ -274,11 +210,11 @@ bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expe
                                                std::vector<Finding>& findings)
 {
     if (expected.manager_id != current_manager_id || expected.run_id != current_run_id ||
-        expected.config_file_sha256 != file_sha256 || expected.config_inputs_sha256 != inputs_sha256 ||
-        expected.variant != variant || expected.override_disable != override_disable ||
-        expected.override_enable != override_enable || expected.override_manual != override_manual ||
-        expected.peer_resolved_path != peer_resolved_path || expected.peer_sha256 != peer_sha256 ||
-        expected.target_name != target_name)
+        expected.config_base_dir != config_base_dir || expected.config_file_sha256 != file_sha256 ||
+        expected.config_inputs_sha256 != inputs_sha256 || expected.variant != variant ||
+        expected.override_disable != override_disable || expected.override_enable != override_enable ||
+        expected.override_manual != override_manual || expected.peer_resolved_path != peer_resolved_path ||
+        expected.peer_sha256 != peer_sha256 || expected.target_name != target_name)
     {
         add_error(findings, "selection-stale",
                   "the selection prerequisite no longer matches the current manager, Run, configuration/peer version, "
@@ -384,18 +320,31 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         {
             return finish_rejected(std::move(conflicts));
         }
-        const std::filesystem::path config_path = process::path_from_utf8(request.vehicle_config_path);
+        // Resolve-first: pin the canonical main vehicle YAML and its base directory once BEFORE
+        // opening the file so YAML bytes, peer references, codecs, executable resolution, and
+        // run_participant_base all come from the same resolved directory even if a parent symlink
+        // retargets concurrently.
+        const std::filesystem::path raw_config_path = process::path_from_utf8(request.vehicle_config_path);
+        std::error_code canonical_ec;
+        const std::filesystem::path resolved_config_path = std::filesystem::canonical(raw_config_path, canonical_ec);
+        const std::filesystem::path& config_path = canonical_ec ? raw_config_path : resolved_config_path;
         std::string text;
         if (const std::string problem = read_config_file(config_path, text); !problem.empty())
         {
             add_error(findings, "file", problem, 0, "", request.vehicle_config_path);
             return finish_rejected(std::move(findings));
         }
+        const std::filesystem::path raw_base =
+            config_path.parent_path().empty() ? std::filesystem::path(".") : config_path.parent_path();
+        const std::string canonical_base = canonical_directory_utf8(raw_base);
+        default_base =
+            canonical_base.empty() ? std::filesystem::absolute(raw_base) : process::path_from_utf8(canonical_base);
+
         file_sha256 = sha256_hex(text);
         std::map<std::string, CachedPeerResult> peer_cache;
         const config::PeerFileReader peer_reader =
-            make_recording_peer_reader(make_cached_peer_reader(config_path.parent_path(), peer_cache), peer_files);
-        const config::ConfigInputFormat input_format = config::config_input_format_for_path(config_path);
+            make_recording_peer_reader(make_cached_peer_reader(default_base, peer_cache), peer_files);
+        const config::ConfigInputFormat input_format = config::config_input_format_for_path(raw_config_path);
         config::ConfigRead read =
             config::read_config_for_individual_start(text, request.overrides, input_format, peer_reader);
         sort_peer_records(peer_files);
@@ -427,11 +376,6 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
                       0, "", request.vehicle_config_path);
             return finish_rejected(std::move(findings));
         }
-        const std::filesystem::path raw_base =
-            config_path.parent_path().empty() ? std::filesystem::path(".") : config_path.parent_path();
-        const std::string canonical_base = canonical_directory_utf8(raw_base);
-        default_base =
-            canonical_base.empty() ? std::filesystem::absolute(raw_base) : process::path_from_utf8(canonical_base);
         loaded_vehicle_config = std::move(read.config);
     }
 
@@ -445,13 +389,13 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         return finish_rejected(std::move(findings));
     }
 
-    // Validate CAN network codecs on initial vehicle Start before running --describe.
+    // Validate CAN network codecs on initial vehicle Start before running --describe (using the
+    // pinned canonical default_base resolved before opening the vehicle YAML).
     if (loaded_vehicle_config)
     {
-        const std::filesystem::path config_path = process::path_from_utf8(request.vehicle_config_path);
         std::vector<Finding> codec_findings = config::check_network_codecs(
             *loaded_vehicle_config, request.vehicle_config_path,
-            files_in_directory(config_path.parent_path(), "the codec file", "the configuration file's directory"));
+            files_in_directory(default_base, "the codec file", "the configuration file's directory"));
         const bool codec_blocked = has_blocking_finding(codec_findings, request.strict);
         for (Finding& f : codec_findings)
         {
@@ -465,63 +409,106 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
 
     const config::SimulationConfig* vehicle_config =
         has_run ? request.run_config : (loaded_vehicle_config ? &*loaded_vehicle_config : nullptr);
+    const std::string config_base_dir =
+        (vehicle_config != nullptr && !default_base.empty()) ? canonical_inputs_path(default_base) : std::string{};
 
-    // 3. Load and validate unregistered peer definition (if requested) using resolve-first reader.
+    // 3. Load and validate unregistered peer definition (if requested):
+    //    - In an existing Run, if 07's unregistered_history already holds the fixed clean base
+    //      definition for the same origin path, borrow it without re-reading disk (surviving edits
+    //      or deletion of peer.yaml while still rejecting mismatched expected versions and still
+    //      resolving/describing the executable live).
+    //    - Otherwise read via resolve-first peer reader.
     std::optional<config::ParticipantConfig> unregistered_participant;
     std::string peer_resolved_path;
     std::string peer_sha256;
     if (has_unregistered)
     {
-        const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
-        std::string problem;
-        std::optional<config::PeerDocument> doc = standalone_reader(request.unregistered_peer_path, problem);
-        if (!doc)
+        const config::detail::UnregisteredPeerOrigin* fixed_origin = nullptr;
+        if (has_run)
         {
-            add_error(findings, "peer-file",
-                      problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
-                      request.unregistered_peer_path);
-            return finish_rejected(std::move(findings));
-        }
-        peer_resolved_path = canonical_inputs_path(doc->resolved_path);
-        peer_sha256 = sha256_hex(doc->text);
-        if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
-            (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
-        {
-            add_error(findings, "peer-version-mismatch",
-                      "the peer definition file changed since it was approved: reload and confirm before starting", 0,
-                      "", doc->file);
-            return finish_rejected(std::move(findings));
-        }
-        config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
-        for (Finding& f : peer_read.findings)
-        {
-            if (f.file.empty())
+            const std::filesystem::path req_peer_path = process::path_from_utf8(request.unregistered_peer_path);
+            for (const config::detail::UnregisteredPeerOrigin& prev : request.unregistered_history)
             {
-                f.file = doc->file;
+                if (prev.definition && !prev.resolved_path.empty() &&
+                    same_file_path(req_peer_path, process::path_from_utf8(prev.resolved_path)))
+                {
+                    fixed_origin = &prev;
+                    break;
+                }
             }
-            findings.push_back(std::move(f));
         }
-        if (!peer_read.peer ||
-            std::any_of(findings.begin(), findings.end(),
-                        [](const Finding& f) { return f.severity == Severity::Error; }))
+        if (fixed_origin != nullptr)
         {
-            return finish_rejected(std::move(findings));
+            peer_resolved_path = fixed_origin->resolved_path;
+            peer_sha256 = fixed_origin->sha256;
+            if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
+                (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
+            {
+                add_error(findings, "peer-version-mismatch",
+                          "the peer definition file changed since it was approved: reload and confirm before starting",
+                          0, fixed_origin->name, request.unregistered_peer_path);
+                return finish_rejected(std::move(findings));
+            }
+            unregistered_participant = *fixed_origin->definition;
+            unregistered_participant->network_names.clear();
+            if (default_base.empty())
+            {
+                default_base = unregistered_participant->base_dir;
+            }
         }
-        unregistered_participant = config::make_standalone_participant(*peer_read.peer, *doc);
-        if (default_base.empty())
+        else
         {
-            default_base = doc->base_dir;
+            const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
+            std::string problem;
+            std::optional<config::PeerDocument> doc = standalone_reader(request.unregistered_peer_path, problem);
+            if (!doc)
+            {
+                add_error(findings, "peer-file",
+                          problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
+                          request.unregistered_peer_path);
+                return finish_rejected(std::move(findings));
+            }
+            peer_resolved_path = canonical_inputs_path(doc->resolved_path);
+            peer_sha256 = sha256_hex(doc->text);
+            if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
+                (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
+            {
+                add_error(findings, "peer-version-mismatch",
+                          "the peer definition file changed since it was approved: reload and confirm before starting",
+                          0, "", doc->file);
+                return finish_rejected(std::move(findings));
+            }
+            config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
+            for (Finding& f : peer_read.findings)
+            {
+                if (f.file.empty())
+                {
+                    f.file = doc->file;
+                }
+                findings.push_back(std::move(f));
+            }
+            if (!peer_read.peer ||
+                std::any_of(findings.begin(), findings.end(),
+                            [](const Finding& f) { return f.severity == Severity::Error; }))
+            {
+                return finish_rejected(std::move(findings));
+            }
+            unregistered_participant = config::make_standalone_participant(*peer_read.peer, *doc);
+            if (default_base.empty())
+            {
+                default_base = doc->base_dir;
+            }
         }
     }
 
     const std::string target_name = has_registered ? request.registered_name : unregistered_participant->name;
 
-    // 4. Pre-describe selection prerequisite check (manager/run/config/overrides/peer/target).
+    // 4. Pre-describe selection prerequisite check (manager/run/config-base/config/overrides/peer/target).
     if (request.expected_selection)
     {
         if (!check_pre_describe_selection_prerequisite(*request.expected_selection, request.current_manager_id,
-                                                       request.current_run_id, file_sha256, inputs_sha256,
-                                                       effective_variant, effective_override_disable,
+                                                       request.current_run_id, config_base_dir, file_sha256,
+                                                       inputs_sha256, effective_variant, effective_override_disable,
                                                        effective_override_enable, effective_override_manual,
                                                        peer_resolved_path, peer_sha256, target_name, findings))
         {
@@ -639,6 +626,7 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         SelectionPrerequisite prereq;
         prereq.manager_id = request.current_manager_id;
         prereq.run_id = request.current_run_id;
+        prereq.config_base_dir = config_base_dir;
         prereq.config_file_sha256 = file_sha256;
         prereq.config_inputs_sha256 = inputs_sha256;
         prereq.variant = effective_variant;
@@ -741,8 +729,15 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     // 10. Assemble self-contained PreparedIndividualPeer for 07.
     PreparedIndividualPeer prepared;
     prepared.is_registered = eligibility.is_registered;
-    prepared.unregistered_resolved_path = std::move(peer_resolved_path);
-    prepared.unregistered_sha256 = std::move(peer_sha256);
+    if (!eligibility.is_registered)
+    {
+        config::detail::UnregisteredPeerOrigin origin;
+        origin.name = target_name;
+        origin.resolved_path = std::move(peer_resolved_path);
+        origin.sha256 = std::move(peer_sha256);
+        origin.definition = std::move(*unregistered_participant);
+        prepared.unregistered_origin = std::move(origin);
+    }
     prepared.effective_participant = std::move(*eval.effective_participant);
     prepared.result = std::move(described.result);
     prepared.executable_identity = std::move(*described.identity_after);
@@ -830,7 +825,10 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     if (!prepared.is_registered)
     {
         cfg_target.unregistered = &prepared.effective_participant;
-        cfg_target.unregistered_resolved_path = prepared.unregistered_resolved_path;
+        if (prepared.unregistered_origin)
+        {
+            cfg_target.unregistered_resolved_path = prepared.unregistered_origin->resolved_path;
+        }
     }
     cfg_target.explicit_assignments = prepared.resolved_assignments;
     cfg_target.has_initial_inputs = prepared.initial_inputs.has_value();

@@ -26,10 +26,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -1289,17 +1292,30 @@ TEST_CASE(peer_start_initial_input_int64_above_2pow53_and_relative_revalidate_an
         CHECK_EQ(prepared_direct.resolved_assignments.size(), std::size_t{1});
         CHECK(prepared_direct.resolved_assignments[0].simulation_bus == std::string("HydraulicCAN"));
 
-        // Active outside connection on HydraulicCAN rejects explicit HydraulicCAN and auto-assigns ServiceCAN.
+        // Active outside connection on HydraulicCAN disqualifies the Run from pure SIL individual
+        // Start BEFORE --describe (0 describes), even though ServiceCAN is virtual.
+        DescribeSpy out_spy;
         const std::vector<std::string> outside{"HydraulicCAN"};
         req.outside = outside;
-        const IndividualStartPreparation bad_out = prepare_individual_start(req);
+        IndividualStartOptions out_opts;
+        out_opts.describe = out_spy.wrap(describe_by_running(5000ms, vehicle_dir));
+        const IndividualStartPreparation bad_out = prepare_individual_start(req, out_opts);
         CHECK(bad_out.status == IndividualStartStatus::Rejected);
         CHECK(has_code(bad_out.findings, "external-bus-connected", Severity::Error));
+        CHECK_EQ(out_spy.calls, std::size_t{0});
 
         req.explicit_assignments.clear();
-        const IndividualStartPreparation auto_srv = prepare_individual_start(req);
-        CHECK(auto_srv.ready());
-        CHECK(auto_srv.resolved_assignments[0].simulation_bus == std::string("ServiceCAN"));
+        const IndividualStartPreparation bad_auto = prepare_individual_start(req, out_opts);
+        CHECK(bad_auto.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad_auto.findings, "external-bus-connected", Severity::Error));
+        CHECK_EQ(out_spy.calls, std::size_t{0});
+
+        // Clearing active outside recovers pure SIL Start.
+        req.outside = {};
+        req.explicit_assignments = {{"CAN0", "ServiceCAN"}};
+        const IndividualStartPreparation recovered = prepare_individual_start(req);
+        CHECK(recovered.ready());
+        CHECK(recovered.resolved_assignments[0].simulation_bus == std::string("ServiceCAN"));
     }
 
     // 3. revalidate_prepared_individual_start() with relative ctx.default_base (and symlink dir alias)
@@ -1337,5 +1353,457 @@ TEST_CASE(peer_start_initial_input_int64_above_2pow53_and_relative_revalidate_an
         CHECK(bytes == std::string("0123456789"));
         CHECK(!read_executable_bytes(sample, bytes, 9).empty());
         CHECK(bytes.empty());
+    }
+}
+
+TEST_CASE(peer_start_vehicle_symlink_base_pinning_selection_replay_and_path_shadowing)
+{
+    const fs::path root = scratch("symlink_base_and_path_shadow");
+
+    // 1a & 1b. Identical vehicle YAML in dirs a/ and b/:
+    //   - SelectionPrerequisite from a/ is rejected on b/ (0 describes) while alias_a -> a succeeds.
+    //   - Directory symlink current -> a pins a/ before opening so retargeting current -> b cannot
+    //     mix a's YAML with b's executable/cwd.
+    const fs::path dir_a = root / "a";
+    const fs::path dir_b = root / "b";
+    const fs::path peer_dir = root / "unreg_peer";
+    const fs::path peer_exe = copy_helper(peer_dir, "diag");
+    write_text(peer_dir / "desc.json", make_can_ecu_json("Diag", 10, "CAN0"));
+    write_text(peer_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + peer_exe.filename().string() +
+                   ", --out-file, desc.json]\n");
+
+    const std::string identical_veh =
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n"
+        "  - { name: Bus1, kind: can }\n"
+        "  - { name: Bus2, kind: can }\n"
+        "participants:\n"
+        "  - { name: Placeholder, command: [./missing_placeholder], enabled: false }\n";
+    write_text(dir_a / "sim.yaml", identical_veh);
+    write_text(dir_b / "sim.yaml", identical_veh);
+
+    IndividualStartRequest req_a;
+    req_a.vehicle_config_path = process::utf8_from_path(dir_a / "sim.yaml");
+    req_a.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+    const IndividualStartPreparation sel_a = prepare_individual_start(req_a);
+    CHECK(sel_a.status == IndividualStartStatus::SelectionRequired);
+    CHECK(sel_a.selection_prerequisite.has_value());
+
+    // Replaying a's prerequisite on b/ (identical YAML content) fails BEFORE --describe.
+    {
+        DescribeSpy spy;
+        IndividualStartRequest replay_b = req_a;
+        replay_b.vehicle_config_path = process::utf8_from_path(dir_b / "sim.yaml");
+        replay_b.expected_selection = sel_a.selection_prerequisite;
+        replay_b.explicit_assignments = {{"CAN0", "Bus1"}};
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, dir_b));
+        const IndividualStartPreparation rej = prepare_individual_start(replay_b, opts);
+        CHECK(rej.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(rej.findings, "selection-stale", Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    }
+
+#ifndef _WIN32
+    // Legitimate symlink alias to a/ still accepts a's prerequisite.
+    const fs::path alias_a = root / "alias_a";
+    fs::create_directory_symlink(dir_a, alias_a);
+    {
+        IndividualStartRequest ok_alias = req_a;
+        ok_alias.vehicle_config_path = process::utf8_from_path(alias_a / "sim.yaml");
+        ok_alias.expected_selection = sel_a.selection_prerequisite;
+        ok_alias.explicit_assignments = {{"CAN0", "Bus1"}};
+        const IndividualStartPreparation ok = prepare_individual_start(ok_alias);
+        CHECK(ok.ready());
+        CHECK(fs::equivalent(ok.prepared->run_participant_base, dir_a));
+    }
+
+    // 1a. Directory symlink current -> a resolves-first before opening sim.yaml, pinning a/ for
+    //     YAML, codecs, executable resolution, cwd, and run_participant_base across retargets.
+    {
+        const fs::path dir_sa = root / "sym_a";
+        const fs::path dir_sb = root / "sym_b";
+        const fs::path exe_sa = copy_helper(dir_sa, "ecu");
+        (void)copy_helper(dir_sb, "ecu");
+        write_text(dir_sa / "desc.json", make_can_ecu_json("Direct", 10, "Bus1"));
+        write_text(dir_sb / "desc.json", make_can_ecu_json("Direct", 20, "Bus1"));
+        write_text(dir_sa / "codecs/c.yaml",
+                   "vehicle_sil_codec: 1\nmessages:\n  - { name: M, pgn: 0xFF41, length: 8, signals: [{ name: S, start_bit: 0, length: 8 }] }\n");
+        const std::string sim_body =
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n"
+            "  - { name: Bus1, kind: can, codecs: [codecs/c.yaml] }\n"
+            "participants:\n"
+            "  - { name: Direct, command: [./" + exe_sa.filename().string() + ", --out-file, desc.json], enabled: false }\n";
+        write_text(dir_sa / "sim.yaml", sim_body);
+        write_text(dir_sb / "sim.yaml", sim_body);
+
+        const fs::path current = root / "current_veh";
+        fs::create_directory_symlink(dir_sa, current);
+
+        IndividualStartRequest req_cur;
+        req_cur.vehicle_config_path = process::utf8_from_path(current / "sim.yaml");
+        req_cur.registered_name = "Direct";
+        IndividualStartOptions opts;
+        const DescribeSource live = describe_by_running(5000ms, dir_sa);
+        opts.describe = [&](const ParticipantConfig& p, const fs::path& exe,
+                            const std::vector<std::string>& args) -> std::optional<DescribeRun> {
+            // Retarget current -> sym_b mid-prepare; pinned base must stay sym_a.
+            fs::remove(current);
+            fs::create_directory_symlink(dir_sb, current);
+            return live(p, exe, args);
+        };
+        const IndividualStartPreparation prep = prepare_individual_start(req_cur, opts);
+        CHECK(prep.ready());
+        CHECK(fs::equivalent(prep.prepared->result.executable, exe_sa));
+        CHECK(fs::equivalent(process::path_from_utf8(prep.prepared->executable_identity.working_directory), dir_sa));
+        CHECK(fs::equivalent(prep.prepared->run_participant_base, dir_sa));
+        CHECK(prep.prepared->result.ecu->description.step == std::chrono::milliseconds(10));
+    }
+
+    // 1c. PATH-resolved executable shadowed by a newly created local ./ecu during --describe must
+    //     be rejected immediately with executable-changed (not deferred to revalidate).
+    const fs::path path_bin = root / "path_bin";
+    const fs::path work_dir = root / "work_shadow";
+    const std::string bare_name = "sil_shadow_test_ecu";
+    const fs::path path_exe = copy_helper(path_bin, bare_name);
+    fs::create_directories(work_dir);
+    write_text(work_dir / "desc.json", make_can_ecu_json("Shadow", 10, "CAN0"));
+    write_text(work_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Shadow\ncommand: [" + bare_name + ", --out-file, desc.json]\n");
+
+    const char* old_path_env = std::getenv("PATH");
+    const std::string saved_path = old_path_env ? std::string(old_path_env) : std::string{};
+    const std::string aug_path = process::utf8_from_path(path_bin) + (saved_path.empty() ? "" : ":" + saved_path);
+    ::setenv("PATH", aug_path.c_str(), 1);
+    struct PathGuard
+    {
+        std::string orig;
+        ~PathGuard()
+        {
+            if (orig.empty())
+            {
+                ::unsetenv("PATH");
+            }
+            else
+            {
+                ::setenv("PATH", orig.c_str(), 1);
+            }
+        }
+    } guard{saved_path};
+
+    {
+        IndividualStartRequest req;
+        req.unregistered_peer_path = process::utf8_from_path(work_dir / "peer.yaml");
+        IndividualStartOptions opts;
+        const DescribeSource live = describe_by_running(5000ms, work_dir);
+        opts.describe = [&](const ParticipantConfig& p, const fs::path& exe,
+                            const std::vector<std::string>& args) -> std::optional<DescribeRun> {
+            CHECK(fs::equivalent(exe, path_exe));
+            auto r = live(p, exe, args);
+            // Local executable appears mid-describe, shadowing PATH/sil_shadow_test_ecu.
+            (void)copy_helper(work_dir, bare_name);
+            return r;
+        };
+        const IndividualStartPreparation prep = prepare_individual_start(req, opts);
+        CHECK(prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(prep.findings, "executable-changed", Severity::Error));
+
+        // Next fresh prepare picks up the settled local executable cleanly.
+        const IndividualStartPreparation recovered = prepare_individual_start(req);
+        CHECK(recovered.ready());
+        CHECK(fs::equivalent(recovered.prepared->result.executable, work_dir / bare_name));
+    }
+#endif
+}
+
+TEST_CASE(peer_start_unregistered_same_run_restart_uses_fixed_definition_across_edit_and_delete)
+{
+    const fs::path root = scratch("unregistered_same_run_restart");
+    const fs::path peer_dir = root / "peer_d";
+    const fs::path alt_dir = root / "peer_alt";
+    const fs::path old_exe = copy_helper(peer_dir, "old_ecu");
+    const fs::path new_exe = copy_helper(peer_dir, "new_ecu");
+    (void)new_exe;
+    write_text(peer_dir / "desc_old.json", make_can_ecu_json("ExtD", 10, "CAN0"));
+    write_text(peer_dir / "desc_new.json", make_can_ecu_json("ExtD", 20, "CAN0"));
+
+    const fs::path peer_yaml = peer_dir / "peer.yaml";
+    const std::string old_yaml =
+        "vehicle_sil_peer: 1\nname: ExtD\ncommand: [./" + old_exe.filename().string() +
+        ", --out-file, desc_old.json]\n";
+    const std::string new_yaml =
+        "vehicle_sil_peer: 1\nname: ExtD\ncommand: [./" + new_exe.filename().string() +
+        ", --out-file, desc_new.json]\n";
+    write_text(peer_yaml, old_yaml);
+
+    SimulationConfig run_cfg;
+    run_cfg.networks.push_back(NetworkConfig{"BusA", NetworkKind::Can, 1, true, std::nullopt, {}});
+    run_cfg.networks.push_back(NetworkConfig{"BusB", NetworkKind::Can, 2, true, std::nullopt, {}});
+
+    // 1. Initial acceptance in Run 1 on BusA.
+    IndividualStartRequest req;
+    req.expected_run_id = "run-1";
+    req.current_run_id = "run-1";
+    req.run_config = &run_cfg;
+    req.run_participant_base = root;
+    req.unregistered_peer_path = process::utf8_from_path(peer_yaml);
+    req.explicit_assignments = {{"CAN0", "BusA"}};
+    const IndividualStartPreparation first = prepare_individual_start(req);
+    CHECK(first.ready());
+    CHECK(first.prepared->unregistered_origin.has_value());
+    CHECK(first.prepared->unregistered_origin->definition.has_value());
+    CHECK(first.prepared->unregistered_origin->definition->network_names.empty());
+    CHECK(fs::equivalent(first.prepared->result.executable, old_exe));
+
+    // 07 records unregistered_origin in Run history; peer then stops (occupants empty).
+    const std::vector<UnregisteredPeerOrigin> history{*first.prepared->unregistered_origin};
+    const std::string old_sha = first.prepared->unregistered_origin->sha256;
+    const std::string new_sha = sha256_hex(new_yaml);
+
+    // 2. Edit peer.yaml on disk to ./new_ecu:
+    write_text(peer_yaml, new_yaml);
+
+    //   - Passing new_sha as expected_peer_sha256 is rejected with peer-version-mismatch (0 describes).
+    {
+        DescribeSpy spy;
+        IndividualStartRequest bad_sha = req;
+        bad_sha.unregistered_history = history;
+        bad_sha.expected_peer_sha256 = new_sha;
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, root));
+        const IndividualStartPreparation rej = prepare_individual_start(bad_sha, opts);
+        CHECK(rej.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(rej.findings, "peer-version-mismatch", Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    }
+
+    //   - Without explicit bus, prior BusA assignment is NOT reused (SelectionRequired across BusA/BusB).
+    {
+        IndividualStartRequest no_bus = req;
+        no_bus.unregistered_history = history;
+        no_bus.explicit_assignments.clear();
+        const IndividualStartPreparation sel = prepare_individual_start(no_bus);
+        CHECK(sel.status == IndividualStartStatus::SelectionRequired);
+    }
+
+    //   - With no-SHA or old-SHA and explicit BusB, re-Start reuses Run-fixed ./old_ecu (not ./new_ecu).
+    for (const std::optional<std::string>& exp_sha : {std::optional<std::string>{}, std::optional<std::string>{old_sha}})
+    {
+        IndividualStartRequest restart = req;
+        restart.unregistered_history = history;
+        restart.expected_peer_sha256 = exp_sha;
+        restart.explicit_assignments = {{"CAN0", "BusB"}};
+        const IndividualStartPreparation ok = prepare_individual_start(restart);
+        CHECK(ok.ready());
+        CHECK(fs::equivalent(ok.prepared->result.executable, old_exe));
+        CHECK(ok.resolved_assignments[0].simulation_bus == std::string("BusB"));
+    }
+
+    // 3. Delete peer.yaml from disk AND update desc_old.json (simulating rebuilt ./old_ecu):
+    //    Re-Start still succeeds without peer-file error AND picks up the fresh live --describe (5ms)!
+    fs::remove(peer_yaml);
+    write_text(peer_dir / "desc_old.json", make_can_ecu_json("ExtD", 5, "CAN0"));
+    {
+        DescribeSpy spy;
+        IndividualStartRequest after_del = req;
+        after_del.unregistered_history = history;
+        after_del.explicit_assignments = {{"CAN0", "BusA"}};
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, root));
+        const IndividualStartPreparation ok = prepare_individual_start(after_del, opts);
+        CHECK(ok.ready());
+        CHECK_EQ(spy.calls, std::size_t{1});
+        CHECK(fs::equivalent(ok.prepared->result.executable, old_exe));
+        CHECK(ok.prepared->result.ecu->description.step == std::chrono::milliseconds(5));
+    }
+
+    // 4. Different origin path defining the same name ExtD is still rejected with origin-mismatch.
+    const fs::path other_yaml = alt_dir / "peer.yaml";
+    write_text(other_yaml, old_yaml);
+    {
+        IndividualStartRequest wrong_origin = req;
+        wrong_origin.unregistered_history = history;
+        wrong_origin.unregistered_peer_path = process::utf8_from_path(other_yaml);
+        const IndividualStartPreparation rej = prepare_individual_start(wrong_origin);
+        CHECK(rej.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(rej.findings, "origin-mismatch", Severity::Error));
+    }
+}
+
+TEST_CASE(peer_start_initial_inputs_parity_with_control_agent_and_mapped_schema)
+{
+    const fs::path root = scratch("initial_inputs_parity");
+    const fs::path vehicle_dir = root / "vehicle";
+    const fs::path ecu_exe = copy_helper(vehicle_dir, "ecu");
+
+    // Describe an ECU covering every required variable type/boundary/mapping:
+    //   flag (bool), count (int [-100, 100]), big_i (int [-2^53, 2^53]), full_i (int unbounded),
+    //   empty_i (int [0.2, 0.8]), mode (enum {off:0, on:1}), temp_raw (real [0, 200]),
+    //   raw_alias (int [0, 10]), out_ro (output real).
+    write_text(vehicle_dir / "desc.json",
+               "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                   "\",\"name\":\"Ecu\",\"step_ns\":10000000,"
+                   "\"features\":[\"map-network\",\"initial-inputs\"],"
+                   "\"networks\":[{\"name\":\"CAN0\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}],"
+                   "\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+                   std::to_string(control::wire::kVersion) +
+                   "},\"variables\":["
+                   "{\"name\":\"flag\",\"type\":\"bool\",\"causality\":\"input\",\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"count\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\",\"min\":-100,\"max\":100,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"big_i\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\",\"min\":-9007199254740992,\"max\":9007199254740992,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"full_i\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"empty_i\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\",\"min\":0.2,\"max\":0.8,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"mode\",\"type\":\"enum\",\"causality\":\"parameter\",\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\",\"items\":[{\"name\":\"off\",\"value\":0},{\"name\":\"on\",\"value\":1}]},"
+                   "{\"name\":\"temp_raw\",\"type\":\"real\",\"causality\":\"input\",\"unit\":\"\",\"min\":0,\"max\":200,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"raw_alias\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\",\"min\":0,\"max\":10,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"out_ro\",\"type\":\"real\",\"causality\":\"output\",\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\",\"items\":[]}"
+                   "]}");
+
+    const fs::path veh_cfg = vehicle_dir / "veh.yaml";
+    write_text(veh_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: CAN0, kind: can }\n"
+               "participants:\n"
+               "  - name: Ecu\n"
+               "    command: [./" +
+                   ecu_exe.filename().string() +
+                   ", --out-file, desc.json]\n"
+                   "    enabled: false\n"
+                   "    variables:\n"
+                   "      temp_c: { from: temp_raw, scale: 0.5, offset: -10 }\n"
+                   "      aliased_i: { from: raw_alias }\n");
+
+    // Build an equivalent 06 control::Agent + MappedSchema to verify 02 == 06 on every case.
+    bool v_flag = false;
+    std::int64_t v_count = 0, v_big = 0, v_full = 0, v_empty = 0, v_mode = 0, v_raw_alias = 0;
+    double v_temp_raw = 0.0, v_out_ro = 0.0;
+    control::Agent agent;
+    agent.input("flag", &v_flag);
+    agent.input("count", &v_count, {.min = -100.0, .max = 100.0});
+    agent.input("big_i", &v_big, {.min = -9007199254740992.0, .max = 9007199254740992.0});
+    agent.input("full_i", &v_full);
+    agent.input("empty_i", &v_empty, {.min = 0.2, .max = 0.8});
+    agent.input_enum("mode", &v_mode, {{"off", 0}, {"on", 1}}, {.parameter = true});
+    agent.input("temp_raw", &v_temp_raw, {.min = 0.0, .max = 200.0});
+    agent.input("raw_alias", &v_raw_alias, {.min = 0.0, .max = 10.0});
+    agent.output("out_ro", &v_out_ro);
+    agent.complete_schema();
+
+    const control::VariableMap vmap = {
+        control::VariableMapping{"temp_c", "temp_raw", false, 0.5, -10.0, std::nullopt, std::nullopt},
+        control::VariableMapping{"aliased_i", "raw_alias", false, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+    };
+    const control::MappedSchema mapped = control::MappedSchema::make(agent.schema(), vmap);
+
+    constexpr std::int64_t kTwoPow53 = 9007199254740992LL;
+    constexpr double kNegTwoPow63 = -9223372036854775808.0;
+    constexpr double kPosTwoPow63 = 9223372036854775808.0;
+
+    struct ParityCase
+    {
+        std::string name;
+        control::Value value;
+        bool expect_ok;
+    };
+    const std::vector<ParityCase> cases = {
+        {"flag", true, true},
+        {"flag", std::int64_t{1}, false},
+        {"count", std::int64_t{42}, true},
+        {"count", 42.0, true},
+        {"count", 42.5, false},
+        {"count", true, false},
+        {"count", std::numeric_limits<double>::quiet_NaN(), false},
+        {"count", std::numeric_limits<double>::infinity(), false},
+        {"mode", std::int64_t{1}, true},
+        {"mode", 1.0, true},
+        {"mode", 1.5, false},
+        {"mode", std::int64_t{2}, false},
+        {"mode", true, false},
+        {"big_i", kTwoPow53, true},
+        {"big_i", -kTwoPow53, true},
+        {"big_i", kTwoPow53 + 1, false},
+        {"big_i", static_cast<double>(kTwoPow53), true},
+        {"big_i", static_cast<double>(-kTwoPow53), true},
+        {"full_i", std::numeric_limits<std::int64_t>::lowest(), true},
+        {"full_i", std::numeric_limits<std::int64_t>::max(), true},
+        {"full_i", kNegTwoPow63, true},
+        {"full_i", kPosTwoPow63, false},
+        {"empty_i", std::int64_t{0}, false},
+        {"empty_i", 0.0, false},
+        {"temp_c", 0.0, true},    // actual = (0 - (-10)) / 0.5 = 20 in [0, 200]
+        {"temp_c", 90.0, true},   // actual = 200 (exact upper bound)
+        {"temp_c", -10.0, true},  // actual = 0 (exact lower bound)
+        {"temp_c", 91.0, false},  // actual = 202 > 200
+        {"temp_c", std::numeric_limits<double>::quiet_NaN(), false},
+        {"temp_c", std::numeric_limits<double>::infinity(), false},
+        {"temp_c", true, false},
+        {"aliased_i", 7.0, true},
+        {"aliased_i", 11.0, false},
+        {"aliased_i", 7.5, false},
+        {"out_ro", 1.0, false},
+        {"unknown_var", 1.0, false},
+    };
+
+    std::uint64_t seq = 1;
+    for (const ParityCase& c : cases)
+    {
+        // 06 verdict: MappedSchema::to_actual() -> Agent::submit()
+        bool ok_06 = true;
+        control::Write w06{c.name, c.value};
+        if (mapped.not_writable(w06.name) != nullptr || mapped.to_actual(w06).has_value())
+        {
+            ok_06 = false;
+        }
+        else
+        {
+            const control::SubmitResult sr = agent.submit(control::Command{seq++, {w06}, std::nullopt});
+            ok_06 = (sr.status == control::SubmitStatus::Queued);
+            if (ok_06)
+            {
+                // Drain without stepping (keeping Parameter writable for subsequent cases).
+                std::vector<control::CommandResult> ignored;
+                (void)agent.drain_results(ignored);
+            }
+        }
+
+        // 02 verdict: prepare_individual_start()
+        IndividualStartRequest req;
+        req.vehicle_config_path = process::utf8_from_path(veh_cfg);
+        req.registered_name = "Ecu";
+        req.initial_inputs = {control::Write{c.name, c.value}};
+        const IndividualStartPreparation prep = prepare_individual_start(req);
+        const bool ok_02 = prep.ready();
+
+        CHECK_EQ(ok_06, c.expect_ok);
+        CHECK_EQ(ok_02, c.expect_ok);
+        CHECK_EQ(ok_02, ok_06);
+    }
+
+    // Duplicate input rejected; valid mapped writes handed off unmodified (no double rename/scaling).
+    {
+        IndividualStartRequest dup_req;
+        dup_req.vehicle_config_path = process::utf8_from_path(veh_cfg);
+        dup_req.registered_name = "Ecu";
+        dup_req.initial_inputs = {control::Write{"temp_c", 10.0}, control::Write{"temp_c", 20.0}};
+        const auto dup_prep = prepare_individual_start(dup_req);
+        CHECK(dup_prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(dup_prep.findings, "initial-input-duplicate", Severity::Error));
+
+        IndividualStartRequest ok_req;
+        ok_req.vehicle_config_path = process::utf8_from_path(veh_cfg);
+        ok_req.registered_name = "Ecu";
+        ok_req.initial_inputs = {control::Write{"temp_c", 15.0}, control::Write{"aliased_i", 5.0}};
+        IndividualStartPreparation ok_prep = prepare_individual_start(ok_req);
+        CHECK(ok_prep.ready());
+        const auto writes = ok_prep.prepared->initial_inputs->take_once();
+        CHECK(writes.has_value());
+        CHECK_EQ(writes->size(), std::size_t{2});
+        CHECK((*writes)[0].name == std::string("temp_c"));
+        CHECK(std::get<double>((*writes)[0].value) == 15.0);
+        CHECK((*writes)[1].name == std::string("aliased_i"));
+        CHECK(std::get<double>((*writes)[1].value) == 5.0);
     }
 }

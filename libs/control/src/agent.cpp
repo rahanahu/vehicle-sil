@@ -219,6 +219,90 @@ void Agent::clear_wakeup()
     wakeup_ = nullptr;
 }
 
+namespace detail {
+
+std::optional<WriteCheckFailure> check_write_against_info(const VariableInfo& info, const Value& raw_value,
+                                                          Value& normalized, WriteCheckLimits limits)
+{
+    const auto fail = [&](WriteCheckError kind, const std::string& why) {
+        return std::optional<WriteCheckFailure>(WriteCheckFailure{kind, info.name + ": " + why});
+    };
+    if (info.causality == Causality::Output)
+    {
+        return fail(WriteCheckError::NotWritable, "an output is not writable");
+    }
+
+    Value value = raw_value;
+    switch (info.type)
+    {
+    case ValueType::Bool:
+        if (!std::holds_alternative<bool>(value))
+        {
+            return fail(WriteCheckError::Type, "needs a bool");
+        }
+        break;
+    case ValueType::Integer:
+    case ValueType::Enum:
+    {
+        if (std::holds_alternative<bool>(value))
+        {
+            return fail(WriteCheckError::Type, "needs an integer");
+        }
+        if (std::holds_alternative<double>(value))
+        {
+            const double d = std::get<double>(value);
+            // Exactly representable integers only (2^63 itself is out of range).
+            if (!std::isfinite(d) || d != std::trunc(d) || d < -kTwoPow63 || d >= kTwoPow63)
+            {
+                return fail(WriteCheckError::Type, "needs an integer, got " + describe(value));
+            }
+            value = static_cast<std::int64_t>(d);
+        }
+        const auto v = std::get<std::int64_t>(value);
+        if (v < limits.int_min || v > limits.int_max)
+        {
+            return fail(WriteCheckError::Type, describe(value) + " does not fit its type");
+        }
+        // Compared as integers: a double comparison loses precision above 2^53.
+        if (!integer_in_range(v, info))
+        {
+            return fail(WriteCheckError::Value,
+                        describe(value) + " is out of range (allowed: " + format_range(info, true) + ")");
+        }
+        if (info.type == ValueType::Enum
+            && std::none_of(info.items.begin(), info.items.end(), [v](const EnumItem& item) { return item.value == v; }))
+        {
+            return fail(WriteCheckError::Value,
+                        describe(value) + " is not one of its values (allowed: " + detail::format_enum_items(info.items) + ")");
+        }
+        break;
+    }
+    case ValueType::Real:
+    {
+        if (std::holds_alternative<bool>(value))
+        {
+            return fail(WriteCheckError::Type, "needs a number");
+        }
+        const double d = as_double(value);
+        if (!std::isfinite(d) || std::fabs(d) > limits.real_max)
+        {
+            return fail(WriteCheckError::Type, describe(value) + " is not a finite number of its type");
+        }
+        if ((info.min && d < *info.min) || (info.max && d > *info.max))
+        {
+            return fail(WriteCheckError::Value,
+                        describe(value) + " is out of range (allowed: " + format_range(info, false) + ")");
+        }
+        value = d;
+        break;
+    }
+    }
+    normalized = std::move(value);
+    return std::nullopt;
+}
+
+} // namespace detail
+
 std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_t, Value>& out, bool& parameter) const
 {
     const auto it = index_.find(write.name);
@@ -228,75 +312,14 @@ std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_
     }
     const auto& info = infos_[it->second];
     const auto& variable = variables_[it->second];
-    const auto fail = [&](const std::string& why) { return std::optional<std::string>(write.name + ": " + why); };
-    if (info.causality == Causality::Output)
+    Value value;
+    if (auto err = detail::check_write_against_info(
+            info, write.value, value,
+            detail::WriteCheckLimits{variable.int_min, variable.int_max, variable.real_max}))
     {
-        return fail("an output is not writable");
+        return std::move(err->reason);
     }
     parameter = parameter || info.causality == Causality::Parameter;
-
-    Value value = write.value;
-    switch (info.type)
-    {
-    case ValueType::Bool:
-        if (!std::holds_alternative<bool>(value))
-        {
-            return fail("needs a bool");
-        }
-        break;
-    case ValueType::Integer:
-    case ValueType::Enum:
-    {
-        if (std::holds_alternative<bool>(value))
-        {
-            return fail("needs an integer");
-        }
-        if (std::holds_alternative<double>(value))
-        {
-            const double d = std::get<double>(value);
-            // Exactly representable integers only (2^63 itself is out of range).
-            if (!std::isfinite(d) || d != std::trunc(d) || d < -kTwoPow63 || d >= kTwoPow63)
-            {
-                return fail("needs an integer, got " + describe(value));
-            }
-            value = static_cast<std::int64_t>(d);
-        }
-        const auto v = std::get<std::int64_t>(value);
-        if (v < variable.int_min || v > variable.int_max)
-        {
-            return fail(describe(value) + " does not fit its type");
-        }
-        // Compared as integers: a double comparison loses precision above 2^53.
-        if (!integer_in_range(v, info))
-        {
-            return fail(describe(value) + " is out of range (allowed: " + format_range(info, true) + ")");
-        }
-        if (info.type == ValueType::Enum
-            && std::none_of(info.items.begin(), info.items.end(), [v](const EnumItem& item) { return item.value == v; }))
-        {
-            return fail(describe(value) + " is not one of its values (allowed: " + detail::format_enum_items(info.items) + ")");
-        }
-        break;
-    }
-    case ValueType::Real:
-    {
-        if (std::holds_alternative<bool>(value))
-        {
-            return fail("needs a number");
-        }
-        const double d = as_double(value);
-        if (!std::isfinite(d) || std::fabs(d) > variable.real_max)
-        {
-            return fail(describe(value) + " is not a finite number of its type");
-        }
-        if ((info.min && d < *info.min) || (info.max && d > *info.max))
-        {
-            return fail(describe(value) + " is out of range (allowed: " + format_range(info, false) + ")");
-        }
-        value = d;
-        break;
-    }
-    }
     out = {it->second, std::move(value)};
     return std::nullopt;
 }
