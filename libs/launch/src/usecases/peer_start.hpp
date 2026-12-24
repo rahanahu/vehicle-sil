@@ -38,11 +38,15 @@ struct SelectionPrerequisite
     std::string config_file_sha256{};
     std::string config_inputs_sha256{};
     std::string variant{};
+    /// Normalized (sorted, deduplicated) overrides for initial vehicle Start (!has_run); empty
+    /// when adding to an existing Run.
+    std::vector<std::string> override_disable{};
+    std::vector<std::string> override_enable{};
+    std::vector<std::string> override_manual{};
     std::string peer_resolved_path{};
     std::string peer_sha256{};
     std::string target_name{};
     std::string executable_path{};
-    std::string working_directory{};
     ExecutableIdentity executable_identity{};
 
     friend bool operator==(const SelectionPrerequisite&, const SelectionPrerequisite&) = default;
@@ -77,17 +81,14 @@ struct PreparedIndividualPeer
     /// Canonical origin path & SHA-256 for an unregistered peer definition (empty if registered).
     std::string unregistered_resolved_path{};
     std::string unregistered_sha256{};
-    /// Placement / SIL Kit participant name.
-    std::string name{};
     /// Effective ParticipantConfig copy (enabled = true for this operation only; never mutates the
-    /// batch configuration's enabled flags). Holds effective network_names, j1939_nodes,
-    /// variables, command, and base_dir.
+    /// batch configuration's enabled flags). Holds placement/SIL Kit name, effective network_names,
+    /// j1939_nodes, variables, command, and base_dir.
     config::ParticipantConfig effective_participant{};
     /// Live --describe result (absolute executable path, Status::Described, ReportedEcu).
     config::ParticipantResult result{};
-    /// Canonical working directory used during --describe and required at child spawn.
-    std::string working_directory{};
-    /// ExecutableIdentity verified before and immediately after --describe.
+    /// ExecutableIdentity (including canonical working directory) verified before and immediately
+    /// after --describe.
     ExecutableIdentity executable_identity{};
     /// Fixed executable_port -> simulation_bus assignments (never re-selected on revalidation).
     std::vector<config::detail::BusAssignment> resolved_assignments{};
@@ -179,9 +180,7 @@ struct IndividualStartRequest
     // --- Initial Run timing intent (used only when !current_run_id) ---
     std::optional<std::int64_t> stop_at_ms{};
     std::optional<std::optional<double>> speed{};
-    bool start_paused = false;
     std::int64_t late_tolerance_ms = config::kDefaultLateToleranceMs;
-    config::TimePolicy time_policy = config::TimePolicy::Realtime;
 
     /// Timeout for live --describe execution.
     std::chrono::milliseconds describe_timeout{5000};

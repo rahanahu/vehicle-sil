@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -289,7 +290,7 @@ TEST_CASE(peer_start_resolve_first_peer_reader_and_missing_peer_vs_missing_stand
         CHECK(passed_args[passed_args.size() - 3] == std::string("--describe"));
         CHECK(passed_args[passed_args.size() - 2] == std::string("--name"));
         CHECK(passed_args[passed_args.size() - 1] == std::string("Diag"));
-        CHECK(fs::equivalent(process::path_from_utf8(prep.prepared->working_directory), diag_dir));
+        CHECK(fs::equivalent(process::path_from_utf8(prep.prepared->executable_identity.working_directory), diag_dir));
         const std::vector<std::string> map_args = map_network_arguments(prep.prepared->effective_participant);
         CHECK_EQ(map_args.size(), std::size_t{2});
         CHECK(map_args[0] == std::string("--map-network"));
@@ -375,7 +376,8 @@ TEST_CASE(peer_start_same_name_different_cwd_version_mismatch_and_stale_selectio
         CHECK(prep_b.ready());
         CHECK_EQ(prep_b.prepared->initial_timing->time_step_ms, std::int64_t{10}); // capped by kDefaultTimeStepMs=10
         CHECK(prep_b.prepared->result.ecu->description.step == std::chrono::milliseconds(20));
-        CHECK(prep_a.prepared->working_directory != prep_b.prepared->working_directory);
+        CHECK(prep_a.prepared->executable_identity.working_directory !=
+              prep_b.prepared->executable_identity.working_directory);
     }
 
     // SelectionRequired -> stale selection prerequisite (modified config or manager) rejected with 0 describes;
@@ -1003,5 +1005,337 @@ TEST_CASE(peer_start_ten_active_plus_standby_batch_invariance_and_initial_inputs
         CHECK_EQ(once->size(), std::size_t{2});
         CHECK((*once)[0].name == std::string("rpm_cmd"));
         CHECK(!prep.prepared->initial_inputs->take_once().has_value()); // Delivered once only.
+    }
+}
+
+TEST_CASE(peer_start_selection_prerequisite_tracks_overrides_and_existing_run_checks_expected_variant)
+{
+    const fs::path root = scratch("overrides_and_variant");
+    const fs::path diag_dir = root / "diag";
+    const fs::path vehicle_dir = root / "vehicle";
+    const fs::path diag_exe = copy_helper(diag_dir, "diag");
+    write_text(diag_dir / "desc.json", make_can_ecu_json("Diag", 10, "CAN0"));
+    write_text(diag_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + diag_exe.filename().string() +
+                   ", --out-file, desc.json]\n");
+
+    const fs::path veh_cfg = vehicle_dir / "variants.yaml";
+    write_text(veh_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "variants:\n"
+               "  v1: {}\n"
+               "  v2: {}\n"
+               "networks:\n"
+               "  - { name: Bus1, kind: can }\n"
+               "  - { name: Bus2, kind: can }\n"
+               "participants:\n"
+               "  - { name: Other, command: [./missing_other] }\n"
+               "  - { name: Third, command: [./missing_third] }\n"
+               "  - { peer: ../diag/peer.yaml, enabled: false }\n");
+
+    // 1. SelectionRequired captures normalized overrides (disable/enable/manual).
+    IndividualStartRequest base_req;
+    base_req.vehicle_config_path = process::utf8_from_path(veh_cfg);
+    base_req.overrides.variant = "v1";
+    base_req.overrides.disable = {"Third", "Other", "Other"};
+    base_req.registered_name = "Diag";
+    const IndividualStartPreparation first = prepare_individual_start(base_req);
+    CHECK(first.status == IndividualStartStatus::SelectionRequired);
+    CHECK(first.selection_prerequisite.has_value());
+    CHECK((first.selection_prerequisite->override_disable == std::vector<std::string>{"Other", "Third"}));
+
+    // Semantically equivalent reordered/deduplicated overrides pass with matching prerequisite.
+    {
+        IndividualStartRequest equiv = base_req;
+        equiv.overrides.disable = {"Other", "Third"};
+        equiv.explicit_assignments = {{"CAN0", "Bus1"}};
+        equiv.expected_selection = first.selection_prerequisite;
+        const IndividualStartPreparation ok = prepare_individual_start(equiv);
+        CHECK(ok.ready());
+        CHECK(ok.prepared->run_fixed_config.has_value());
+        CHECK(!ok.prepared->run_fixed_config->participants[0].enabled);
+        CHECK(!ok.prepared->run_fixed_config->participants[1].enabled);
+    }
+
+    // Mutating overrides (disable / enable / manual) rejects BEFORE --describe with selection-stale.
+    for (const auto& mutate : std::vector<std::function<void(EnabledOverrides&)>>{
+             [](EnabledOverrides& o) { o.disable.clear(); },
+             [](EnabledOverrides& o) { o.disable = {"Other"}; },
+             [](EnabledOverrides& o) {
+                 o.disable = {"Other"};
+                 o.enable = {"Third"};
+             },
+             [](EnabledOverrides& o) {
+                 o.disable = {"Other"};
+                 o.manual = {"Third"};
+             },
+         })
+    {
+        DescribeSpy spy;
+        IndividualStartRequest stale = base_req;
+        mutate(stale.overrides);
+        stale.explicit_assignments = {{"CAN0", "Bus1"}};
+        stale.expected_selection = first.selection_prerequisite;
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, vehicle_dir));
+        const IndividualStartPreparation rejected = prepare_individual_start(stale, opts);
+        CHECK(rejected.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(rejected.findings, "selection-stale", Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    }
+
+    // Fresh request with updated overrides (without stale prerequisite) succeeds cleanly.
+    {
+        IndividualStartRequest fresh = base_req;
+        fresh.overrides.disable.clear();
+        fresh.explicit_assignments = {{"CAN0", "Bus1"}};
+        const IndividualStartPreparation ok = prepare_individual_start(fresh);
+        CHECK(ok.ready());
+        CHECK(ok.prepared->run_fixed_config->participants[0].enabled);
+    }
+
+    // 2. Existing Run (`has_run == true`): expected_variant mismatch rejects BEFORE --describe with
+    //    config-version-mismatch; matching expected_variant succeeds.
+    SimulationConfig run_cfg;
+    run_cfg.variant = "v1";
+    run_cfg.networks.push_back(NetworkConfig{"Bus1", NetworkKind::Can, 1, true, std::nullopt, {}});
+    ParticipantConfig p_diag;
+    p_diag.name = "Diag";
+    p_diag.command = {"./" + diag_exe.filename().string(), "--out-file", "desc.json"};
+    p_diag.base_dir = diag_dir;
+    p_diag.enabled = false;
+    run_cfg.participants.push_back(p_diag);
+
+    {
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.expected_run_id = "run-v1";
+        req.current_run_id = "run-v1";
+        req.run_config = &run_cfg;
+        req.run_participant_base = vehicle_dir;
+        req.registered_name = "Diag";
+        req.expected_variant = "v2";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, vehicle_dir));
+        const IndividualStartPreparation rejected = prepare_individual_start(req, opts);
+        CHECK(rejected.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(rejected.findings, "config-version-mismatch", Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+
+        req.expected_variant = "v1";
+        const IndividualStartPreparation ok = prepare_individual_start(req, opts);
+        CHECK(ok.ready());
+        CHECK_EQ(spy.calls, std::size_t{1});
+    }
+}
+
+TEST_CASE(peer_start_initial_vehicle_checks_network_codecs_before_describe)
+{
+    const fs::path root = scratch("network_codecs");
+    const fs::path diag_dir = root / "diag";
+    const fs::path vehicle_dir = root / "vehicle";
+    const fs::path diag_exe = copy_helper(diag_dir, "diag");
+    write_text(diag_dir / "desc.json", make_can_ecu_json("Diag", 10, "CAN0"));
+    write_text(diag_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + diag_exe.filename().string() +
+                   ", --out-file, desc.json]\n");
+
+    write_text(vehicle_dir / "codecs/broken.yaml", "not_a_codec: 123\n");
+    write_text(vehicle_dir / "codecs/dup1.yaml",
+               "vehicle_sil_codec: 1\n"
+               "messages:\n"
+               "  - name: DupMsg\n"
+               "    pgn: 0xFF40\n"
+               "    length: 8\n"
+               "    signals:\n"
+               "      - { name: A, start_bit: 0, length: 8 }\n");
+    write_text(vehicle_dir / "codecs/dup2.yaml",
+               "vehicle_sil_codec: 1\n"
+               "messages:\n"
+               "  - name: DupMsgOther\n"
+               "    pgn: 0xFF40\n"
+               "    length: 8\n"
+               "    signals:\n"
+               "      - { name: B, start_bit: 0, length: 8 }\n");
+
+    struct CodecCase
+    {
+        std::string name;
+        std::string codecs_yaml;
+        std::string expected_code;
+    };
+    const std::vector<CodecCase> bad_cases = {
+        {"missing", "[codecs/missing.yaml]", "scenario-codec-file"},
+        {"broken", "[codecs/broken.yaml]", "scenario-codec"},
+        {"conflict", "[codecs/dup1.yaml, codecs/dup2.yaml]", "scenario-codec-conflict"},
+    };
+    for (const CodecCase& c : bad_cases)
+    {
+        const fs::path cfg = vehicle_dir / (c.name + ".yaml");
+        write_text(cfg,
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - { name: CAN0, kind: can, codecs: " +
+                       c.codecs_yaml +
+                       " }\n"
+                       "participants:\n"
+                       "  - { peer: ../diag/peer.yaml, enabled: false }\n");
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.vehicle_config_path = process::utf8_from_path(cfg);
+        req.registered_name = "Diag";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, vehicle_dir));
+        const IndividualStartPreparation prep = prepare_individual_start(req, opts);
+        CHECK(prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(prep.findings, c.expected_code, Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    }
+
+    // Valid codec passes and runs 1 describe.
+    const fs::path valid_cfg = vehicle_dir / "valid.yaml";
+    write_text(valid_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: CAN0, kind: can, codecs: [codecs/dup1.yaml] }\n"
+               "participants:\n"
+               "  - { peer: ../diag/peer.yaml, enabled: false }\n");
+    {
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.vehicle_config_path = process::utf8_from_path(valid_cfg);
+        req.registered_name = "Diag";
+        IndividualStartOptions opts;
+        opts.describe = spy.wrap(describe_by_running(5000ms, vehicle_dir));
+        const IndividualStartPreparation prep = prepare_individual_start(req, opts);
+        CHECK(prep.ready());
+        CHECK_EQ(spy.calls, std::size_t{1});
+    }
+}
+
+TEST_CASE(peer_start_initial_input_int64_above_2pow53_and_relative_revalidate_and_external_outside)
+{
+    const fs::path root = scratch("int64_revalidate_external");
+    const fs::path diag_dir = root / "diag";
+    const fs::path vehicle_dir = root / "vehicle";
+    const fs::path diag_exe = copy_helper(diag_dir, "diag");
+    const fs::path direct_exe = copy_helper(vehicle_dir, "direct_ecu");
+
+    // 1. Exact 64-bit integer initial-input range check above 2^53 (9007199254740992).
+    write_text(diag_dir / "desc.json",
+               "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                   "\",\"name\":\"Diag\",\"step_ns\":10000000,"
+                   "\"features\":[\"map-network\",\"initial-inputs\"],"
+                   "\"networks\":[{\"name\":\"CAN0\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}],"
+                   "\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+                   std::to_string(control::wire::kVersion) +
+                   "},\"variables\":["
+                   "{\"name\":\"v_big\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\","
+                   "\"min\":0,\"max\":9007199254740992,\"step\":null,\"description\":\"\",\"items\":[]},"
+                   "{\"name\":\"v_empty\",\"type\":\"integer\",\"causality\":\"input\",\"unit\":\"\","
+                   "\"min\":0.2,\"max\":0.8,\"step\":null,\"description\":\"\",\"items\":[]}"
+                   "]}");
+    write_text(diag_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + diag_exe.filename().string() +
+                   ", --out-file, desc.json]\n");
+
+    constexpr std::int64_t kTwoPow53 = 9007199254740992LL;
+    {
+        IndividualStartRequest req;
+        req.unregistered_peer_path = process::utf8_from_path(diag_dir / "peer.yaml");
+        req.initial_inputs = {control::Write{"v_big", kTwoPow53 + 1}};
+        const IndividualStartPreparation bad = prepare_individual_start(req);
+        CHECK(bad.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad.findings, "initial-input-value", Severity::Error));
+
+        req.initial_inputs = {control::Write{"v_empty", std::int64_t{0}}};
+        const IndividualStartPreparation bad_empty = prepare_individual_start(req);
+        CHECK(bad_empty.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad_empty.findings, "initial-input-value", Severity::Error));
+
+        req.initial_inputs = {control::Write{"v_big", kTwoPow53}};
+        const IndividualStartPreparation ok = prepare_individual_start(req);
+        CHECK(ok.ready());
+    }
+
+    // 2. prepare_individual_start() allows YAML networks[].external metadata in pure SIL, while
+    //    active request.outside excludes that bus from auto-selection and rejects explicit targeting.
+    write_text(vehicle_dir / "direct_desc.json", make_can_ecu_json("DirectEcu", 10, "CAN0"));
+    const fs::path ext_cfg = vehicle_dir / "ext.yaml";
+    write_text(ext_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - name: HydraulicCAN\n"
+               "    kind: can\n"
+               "    external:\n"
+               "      bitrate: 500000\n"
+               "  - name: ServiceCAN\n"
+               "    kind: can\n"
+               "participants:\n"
+               "  - name: DirectEcu\n"
+               "    command: [./" +
+                   direct_exe.filename().string() +
+                   ", --out-file, direct_desc.json]\n"
+                   "    enabled: false\n");
+
+    IndividualStartPreparation prepared_direct;
+    {
+        IndividualStartRequest req;
+        req.vehicle_config_path = process::utf8_from_path(ext_cfg);
+        req.registered_name = "DirectEcu";
+        req.explicit_assignments = {{"CAN0", "HydraulicCAN"}};
+        prepared_direct = prepare_individual_start(req);
+        CHECK(prepared_direct.ready());
+        CHECK_EQ(prepared_direct.resolved_assignments.size(), std::size_t{1});
+        CHECK(prepared_direct.resolved_assignments[0].simulation_bus == std::string("HydraulicCAN"));
+
+        // Active outside connection on HydraulicCAN rejects explicit HydraulicCAN and auto-assigns ServiceCAN.
+        const std::vector<std::string> outside{"HydraulicCAN"};
+        req.outside = outside;
+        const IndividualStartPreparation bad_out = prepare_individual_start(req);
+        CHECK(bad_out.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad_out.findings, "external-bus-connected", Severity::Error));
+
+        req.explicit_assignments.clear();
+        const IndividualStartPreparation auto_srv = prepare_individual_start(req);
+        CHECK(auto_srv.ready());
+        CHECK(auto_srv.resolved_assignments[0].simulation_bus == std::string("ServiceCAN"));
+    }
+
+    // 3. revalidate_prepared_individual_start() with relative ctx.default_base (and symlink dir alias)
+    //    succeeds without false-positive executable-changed.
+    {
+        std::error_code ec;
+        const fs::path rel_vehicle_dir = fs::relative(vehicle_dir, fs::current_path(ec), ec);
+        if (!ec && !rel_vehicle_dir.empty() && rel_vehicle_dir.is_relative())
+        {
+            IndividualRevalidationContext rev;
+            rev.vehicle_config = &*prepared_direct.prepared->run_fixed_config;
+            rev.default_base = rel_vehicle_dir;
+            const IndividualRevalidationResult res =
+                revalidate_prepared_individual_start(*prepared_direct.prepared, rev);
+            CHECK(res.ok);
+        }
+#ifndef _WIN32
+        const fs::path link_dir = root / "vehicle_link";
+        fs::create_directory_symlink(vehicle_dir, link_dir);
+        IndividualRevalidationContext rev_link;
+        rev_link.vehicle_config = &*prepared_direct.prepared->run_fixed_config;
+        rev_link.default_base = link_dir;
+        const IndividualRevalidationResult res_link =
+            revalidate_prepared_individual_start(*prepared_direct.prepared, rev_link);
+        CHECK(res_link.ok);
+#endif
+    }
+
+    // 4. read_executable_bytes() enforces exact max_bytes upper bound.
+    {
+        const fs::path sample = root / "bounded.bin";
+        write_text(sample, "0123456789");
+        std::string bytes;
+        CHECK(read_executable_bytes(sample, bytes, 10).empty());
+        CHECK(bytes == std::string("0123456789"));
+        CHECK(!read_executable_bytes(sample, bytes, 9).empty());
+        CHECK(bytes.empty());
     }
 }

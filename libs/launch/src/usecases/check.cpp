@@ -318,6 +318,47 @@ void sort_peer_records(std::vector<PeerFileRecord>& records)
     });
 }
 
+config::PeerFileReader make_cached_peer_reader(const std::filesystem::path& directory,
+                                               std::map<std::string, CachedPeerResult>& cache)
+{
+    config::PeerFileReader raw = peer_files_in_directory(directory);
+    return [raw = std::move(raw), &cache](const std::string& peer_path,
+                                          std::string& problem) -> std::optional<config::PeerDocument> {
+        if (const auto it = cache.find(peer_path); it != cache.end())
+        {
+            problem = it->second.problem;
+            return it->second.doc;
+        }
+        std::optional<config::PeerDocument> doc = raw(peer_path, problem);
+        cache.emplace(peer_path, CachedPeerResult{doc, problem});
+        return doc;
+    };
+}
+
+config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, std::vector<PeerFileRecord>& out)
+{
+    return [base = std::move(base), &out](const std::string& peer_path,
+                                          std::string& problem) -> std::optional<config::PeerDocument> {
+        std::optional<config::PeerDocument> doc = base(peer_path, problem);
+        PeerFileRecord rec;
+        rec.peer = peer_path;
+        if (doc)
+        {
+            rec.file = doc->file;
+            rec.resolved_path = canonical_inputs_path(doc->resolved_path);
+            rec.sha256 = sha256_hex(doc->text);
+        }
+        const auto exists = std::find_if(out.begin(), out.end(), [&](const PeerFileRecord& r) {
+            return r.peer == rec.peer && r.file == rec.file && r.resolved_path == rec.resolved_path;
+        });
+        if (exists == out.end())
+        {
+            out.push_back(std::move(rec));
+        }
+        return doc;
+    };
+}
+
 PreparedSingleDescribe prepare_participant_describe(const config::ParticipantConfig& p,
                                                     const std::filesystem::path& default_base,
                                                     const std::string& default_working_directory)
@@ -765,53 +806,6 @@ namespace {
     return {};
 }
 
-struct CachedPeerResult
-{
-    std::optional<config::PeerDocument> doc{};
-    std::string problem{};
-};
-
-config::PeerFileReader make_cached_peer_reader(const std::filesystem::path& directory,
-                                               std::map<std::string, CachedPeerResult>& cache)
-{
-    config::PeerFileReader raw = peer_files_in_directory(directory);
-    return [raw = std::move(raw), &cache](const std::string& peer_path,
-                                          std::string& problem) -> std::optional<config::PeerDocument> {
-        if (const auto it = cache.find(peer_path); it != cache.end())
-        {
-            problem = it->second.problem;
-            return it->second.doc;
-        }
-        std::optional<config::PeerDocument> doc = raw(peer_path, problem);
-        cache.emplace(peer_path, CachedPeerResult{doc, problem});
-        return doc;
-    };
-}
-
-config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, std::vector<PeerFileRecord>& out)
-{
-    return [base = std::move(base), &out](const std::string& peer_path,
-                                          std::string& problem) -> std::optional<config::PeerDocument> {
-        std::optional<config::PeerDocument> doc = base(peer_path, problem);
-        PeerFileRecord rec;
-        rec.peer = peer_path;
-        if (doc)
-        {
-            rec.file = doc->file;
-            rec.resolved_path = detail::canonical_inputs_path(doc->resolved_path);
-            rec.sha256 = detail::sha256_hex(doc->text);
-        }
-        const auto exists = std::find_if(out.begin(), out.end(), [&](const PeerFileRecord& r) {
-            return r.peer == rec.peer && r.file == rec.file && r.resolved_path == rec.resolved_path;
-        });
-        if (exists == out.end())
-        {
-            out.push_back(std::move(rec));
-        }
-        return doc;
-    };
-}
-
 /// check --compare-commands: compares what runs of `text` with what runs of the configuration file
 /// `other` (read as the configuration file is, from the working directory): CheckReport::commands
 /// and its note.
@@ -828,9 +822,9 @@ void compare_commands_with(Checked& report, std::string_view text, config::Confi
     }
     const config::ConfigInputFormat otherFormat = config::config_input_format_for_path(otherPath);
     std::vector<PeerFileRecord> other_peers;
-    std::map<std::string, CachedPeerResult> other_cache;
+    std::map<std::string, detail::CachedPeerResult> other_cache;
     const config::PeerFileReader other_reader =
-        make_recording_peer_reader(make_cached_peer_reader(otherPath.parent_path(), other_cache), other_peers);
+        detail::make_recording_peer_reader(detail::make_cached_peer_reader(otherPath.parent_path(), other_cache), other_peers);
     config::CommandsComparison compared =
         config::compare_commands(text, other_text, other, format, otherFormat, text_peer_reader, other_reader);
     if (compared.result == config::CommandsCompared::NotCompared && other_peers.empty())
@@ -1068,9 +1062,9 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     report.file_sha256 = detail::sha256_hex(text);
     const config::ConfigInputFormat inputFormat = config::config_input_format_for_path(path);
     std::vector<PeerFileRecord> peer_records;
-    std::map<std::string, CachedPeerResult> peer_cache;
-    const config::PeerFileReader cached_peer_reader = make_cached_peer_reader(path.parent_path(), peer_cache);
-    const config::PeerFileReader recording_peer_reader = make_recording_peer_reader(cached_peer_reader, peer_records);
+    std::map<std::string, detail::CachedPeerResult> peer_cache;
+    const config::PeerFileReader cached_peer_reader = detail::make_cached_peer_reader(path.parent_path(), peer_cache);
+    const config::PeerFileReader recording_peer_reader = detail::make_recording_peer_reader(cached_peer_reader, peer_records);
     config::ConfigRead read = config::read_config(text, overrides, inputFormat, recording_peer_reader);
     detail::sort_peer_records(peer_records);
     report.peer_files = std::move(peer_records);

@@ -3,6 +3,13 @@
 // What the launcher finds out from the computer (probe.hpp): the file system, the environment and
 // the processes it runs for their output. Nothing here makes a finding: the rules judge what it
 // found.
+#ifdef _WIN32
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
 #include "vehicle_sil/launch/probe.hpp"
 
 #include "vehicle_sil/process/child_process.hpp"
@@ -427,7 +434,13 @@ config::PeerFileReader peer_files_in_directory(const std::filesystem::path& dire
             problem = "this is not a regular file (" + process::shown_path(full) + "): name the peer definition file";
             return std::nullopt;
         }
-        if (std::filesystem::file_size(abs, ec) > kMaxConfigBytes)
+        const std::uintmax_t sz = std::filesystem::file_size(abs, ec);
+        if (ec)
+        {
+            problem = "cannot read the peer definition file (" + process::shown_path(full) + "): " + ec.message();
+            return std::nullopt;
+        }
+        if (sz > kMaxConfigBytes)
         {
             problem = "the peer definition file is larger than " + std::to_string(kMaxConfigBytes >> 20) +
                       " MiB, too large for a peer definition";
@@ -480,7 +493,9 @@ std::optional<detail::ExecutableIdentity> detail::executable_identity(const std:
         const bool got_basic =
             ::GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) != 0;
         ::CloseHandle(handle);
-        if (got_info && got_basic && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        if (got_info && got_basic && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0) && info.dwVolumeSerialNumber != 0 &&
+            basic.ChangeTime.QuadPart != 0)
         {
             out.has_os_identity = true;
             out.volume_or_dev = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
@@ -542,8 +557,30 @@ std::string detail::read_executable_bytes(const std::filesystem::path& executabl
     {
         return "cannot open executable for content verification";
     }
-    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    if (!in && !in.eof())
+    const std::uintmax_t reserve_bytes =
+        std::min<std::uintmax_t>(size, std::min<std::uintmax_t>(max_bytes, std::uintmax_t{64} << 20));
+    out.reserve(static_cast<std::size_t>(reserve_bytes));
+    char buf[65536];
+    std::uintmax_t total = 0;
+    while (in)
+    {
+        const std::uintmax_t avail = max_bytes - total;
+        const std::streamsize to_read =
+            avail >= sizeof(buf) ? static_cast<std::streamsize>(sizeof(buf)) : static_cast<std::streamsize>(avail + 1);
+        in.read(buf, to_read);
+        const std::streamsize got = in.gcount();
+        if (got > 0)
+        {
+            if (static_cast<std::uintmax_t>(got) > max_bytes - total)
+            {
+                out.clear();
+                return "executable exceeds maximum fallback hash size";
+            }
+            out.append(buf, static_cast<std::size_t>(got));
+            total += static_cast<std::uintmax_t>(got);
+        }
+    }
+    if (!in.eof())
     {
         out.clear();
         return "cannot read executable for content verification";

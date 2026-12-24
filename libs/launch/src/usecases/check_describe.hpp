@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,6 +30,21 @@ namespace vehicle_sil::launch::detail {
 
 /// Sorts peer file records into deterministic canonical order.
 void sort_peer_records(std::vector<PeerFileRecord>& records);
+
+/// Cached outcome of reading one `participants[].peer` path during configuration loading.
+struct CachedPeerResult
+{
+    std::optional<config::PeerDocument> doc{};
+    std::string problem{};
+};
+
+/// PeerFileReader wrapper that caches peer document reads by written peer path within one load.
+[[nodiscard]] config::PeerFileReader make_cached_peer_reader(const std::filesystem::path& directory,
+                                                             std::map<std::string, CachedPeerResult>& cache);
+
+/// PeerFileReader wrapper that records each loaded peer file's canonical resolved path and SHA-256.
+[[nodiscard]] config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base,
+                                                                std::vector<PeerFileRecord>& out);
 
 /// Maximum number of concurrent --describe processes started by one check_file() call.
 inline constexpr std::size_t kMaxDescribeConcurrency = 6;

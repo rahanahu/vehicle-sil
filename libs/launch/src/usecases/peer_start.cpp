@@ -5,7 +5,9 @@
 
 #include "usecases/sha256.hpp"
 
+#include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/process/paths.hpp"
@@ -30,47 +32,12 @@ using config::detail::IndividualStartEvaluation;
 using config::detail::IndividualStartStatus;
 using config::detail::IndividualStartTarget;
 
-struct CachedPeerEntry
+std::vector<std::string> normalize_names(const std::vector<std::string>& raw)
 {
-    std::optional<config::PeerDocument> doc{};
-    std::string problem{};
-};
-
-config::PeerFileReader make_peer_reader(const std::filesystem::path& directory,
-                                        std::map<std::string, CachedPeerEntry>& cache,
-                                        std::vector<PeerFileRecord>& records)
-{
-    config::PeerFileReader raw = peer_files_in_directory(directory);
-    return [raw = std::move(raw), &cache, &records](const std::string& peer_path,
-                                                    std::string& problem) -> std::optional<config::PeerDocument> {
-        std::optional<config::PeerDocument> doc;
-        if (const auto it = cache.find(peer_path); it != cache.end())
-        {
-            problem = it->second.problem;
-            doc = it->second.doc;
-        }
-        else
-        {
-            doc = raw(peer_path, problem);
-            cache.emplace(peer_path, CachedPeerEntry{doc, problem});
-        }
-        PeerFileRecord rec;
-        rec.peer = peer_path;
-        if (doc)
-        {
-            rec.file = doc->file;
-            rec.resolved_path = canonical_inputs_path(doc->resolved_path);
-            rec.sha256 = sha256_hex(doc->text);
-        }
-        const auto exists = std::find_if(records.begin(), records.end(), [&](const PeerFileRecord& r) {
-            return r.peer == rec.peer && r.file == rec.file && r.resolved_path == rec.resolved_path;
-        });
-        if (exists == records.end())
-        {
-            records.push_back(std::move(rec));
-        }
-        return doc;
-    };
+    std::vector<std::string> out = raw;
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
 }
 
 void add_error(std::vector<Finding>& findings, std::string code, std::string message, std::size_t line = 0,
@@ -141,10 +108,6 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
     {
         return true;
     }
-    if (!validate_control_link(participant, seen, "initial inputs", findings))
-    {
-        return false;
-    }
     if (!seen.has_variables())
     {
         add_error(findings, "initial-input-unknown",
@@ -202,8 +165,8 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             continue;
         }
         bool type_ok = false;
-        double numeric_value = 0.0;
-        bool has_numeric = false;
+        double real_value = 0.0;
+        std::optional<std::int64_t> int_value{};
         switch (info.type)
         {
         case control::ValueType::Bool:
@@ -214,22 +177,19 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             if (const auto* iv = std::get_if<std::int64_t>(&w.value))
             {
                 type_ok = true;
-                numeric_value = static_cast<double>(*iv);
-                has_numeric = true;
+                int_value = *iv;
             }
             break;
         case control::ValueType::Real:
             if (const auto* dv = std::get_if<double>(&w.value))
             {
                 type_ok = std::isfinite(*dv);
-                numeric_value = *dv;
-                has_numeric = true;
+                real_value = *dv;
             }
             else if (const auto* iv = std::get_if<std::int64_t>(&w.value))
             {
                 type_ok = true;
-                numeric_value = static_cast<double>(*iv);
-                has_numeric = true;
+                real_value = static_cast<double>(*iv);
             }
             break;
         }
@@ -244,7 +204,7 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
         }
         if (info.type == control::ValueType::Enum)
         {
-            const std::int64_t iv = std::get<std::int64_t>(w.value);
+            const std::int64_t iv = *int_value;
             const bool known_item = std::any_of(info.items.begin(), info.items.end(),
                                                 [iv](const control::EnumItem& item) { return item.value == iv; });
             if (!known_item)
@@ -266,13 +226,25 @@ bool validate_initial_inputs(const config::ParticipantConfig& participant, const
             ok = false;
             continue;
         }
-        if (has_numeric)
+        if (int_value)
         {
-            const std::optional<bool> mapped_in_range = mapped.in_range(w.name, numeric_value);
+            if (!control::integer_in_range(*int_value, info))
+            {
+                add_error(findings, "initial-input-value",
+                          "participant '" + participant.name + "': initial input value for '" + w.name +
+                              "' is outside its allowed range",
+                          participant.line, participant.name);
+                ok = false;
+                continue;
+            }
+        }
+        else if (info.type == control::ValueType::Real)
+        {
+            const std::optional<bool> mapped_in_range = mapped.in_range(w.name, real_value);
             const bool out_of_range =
                 mapped_in_range.has_value()
                     ? !*mapped_in_range
-                    : ((info.min && numeric_value < *info.min) || (info.max && numeric_value > *info.max));
+                    : ((info.min && real_value < *info.min) || (info.max && real_value > *info.max));
             if (out_of_range)
             {
                 add_error(findings, "initial-input-value",
@@ -293,6 +265,9 @@ bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expe
                                                const std::string& file_sha256,
                                                const std::string& inputs_sha256,
                                                const std::string& variant,
+                                               const std::vector<std::string>& override_disable,
+                                               const std::vector<std::string>& override_enable,
+                                               const std::vector<std::string>& override_manual,
                                                const std::string& peer_resolved_path,
                                                const std::string& peer_sha256,
                                                const std::string& target_name,
@@ -300,12 +275,14 @@ bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expe
 {
     if (expected.manager_id != current_manager_id || expected.run_id != current_run_id ||
         expected.config_file_sha256 != file_sha256 || expected.config_inputs_sha256 != inputs_sha256 ||
-        expected.variant != variant || expected.peer_resolved_path != peer_resolved_path ||
-        expected.peer_sha256 != peer_sha256 || expected.target_name != target_name)
+        expected.variant != variant || expected.override_disable != override_disable ||
+        expected.override_enable != override_enable || expected.override_manual != override_manual ||
+        expected.peer_resolved_path != peer_resolved_path || expected.peer_sha256 != peer_sha256 ||
+        expected.target_name != target_name)
     {
         add_error(findings, "selection-stale",
                   "the selection prerequisite no longer matches the current manager, Run, configuration/peer version, "
-                  "or target: discard the previous bus selection and start again",
+                  "overrides, or target: discard the previous bus selection and start again",
                   0, target_name);
         return false;
     }
@@ -378,10 +355,24 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     std::vector<PeerFileRecord> peer_files;
     std::string inputs_sha256;
     std::string effective_variant;
+    std::vector<std::string> effective_override_disable;
+    std::vector<std::string> effective_override_enable;
+    std::vector<std::string> effective_override_manual;
+    if (!has_run)
+    {
+        effective_override_disable = normalize_names(request.overrides.disable);
+        effective_override_enable = normalize_names(request.overrides.enable);
+        effective_override_manual = normalize_names(request.overrides.manual);
+    }
 
     if (has_run)
     {
-        default_base = request.run_participant_base;
+        if (!request.run_participant_base.empty())
+        {
+            const std::string canonical_base = canonical_directory_utf8(request.run_participant_base);
+            default_base =
+                canonical_base.empty() ? request.run_participant_base : process::path_from_utf8(canonical_base);
+        }
         if (request.run_config != nullptr)
         {
             effective_variant = request.run_config->variant;
@@ -401,8 +392,9 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
             return finish_rejected(std::move(findings));
         }
         file_sha256 = sha256_hex(text);
-        std::map<std::string, CachedPeerEntry> peer_cache;
-        const config::PeerFileReader peer_reader = make_peer_reader(config_path.parent_path(), peer_cache, peer_files);
+        std::map<std::string, CachedPeerResult> peer_cache;
+        const config::PeerFileReader peer_reader =
+            make_recording_peer_reader(make_cached_peer_reader(config_path.parent_path(), peer_cache), peer_files);
         const config::ConfigInputFormat input_format = config::config_input_format_for_path(config_path);
         config::ConfigRead read =
             config::read_config_for_individual_start(text, request.overrides, input_format, peer_reader);
@@ -427,8 +419,7 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
 
         // Pre-describe expected version verification for vehicle YAML and referenced peer files.
         if ((request.expected_file_sha256 && *request.expected_file_sha256 != file_sha256) ||
-            (request.expected_inputs_sha256 && *request.expected_inputs_sha256 != inputs_sha256) ||
-            (request.expected_variant && *request.expected_variant != effective_variant))
+            (request.expected_inputs_sha256 && *request.expected_inputs_sha256 != inputs_sha256))
         {
             add_error(findings, "config-version-mismatch",
                       "the vehicle configuration or referenced peer definitions changed since they were loaded: "
@@ -442,6 +433,34 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         default_base =
             canonical_base.empty() ? std::filesystem::absolute(raw_base) : process::path_from_utf8(canonical_base);
         loaded_vehicle_config = std::move(read.config);
+    }
+
+    // Pre-describe expected variant verification for both initial Start and existing Run.
+    if (request.expected_variant && *request.expected_variant != effective_variant)
+    {
+        add_error(findings, "config-version-mismatch",
+                  has_run ? "the active Run's variant does not match the expected variant: refresh and confirm before starting"
+                          : "the vehicle configuration variant changed since it was loaded: reload and confirm before starting",
+                  0, "", request.vehicle_config_path);
+        return finish_rejected(std::move(findings));
+    }
+
+    // Validate CAN network codecs on initial vehicle Start before running --describe.
+    if (loaded_vehicle_config)
+    {
+        const std::filesystem::path config_path = process::path_from_utf8(request.vehicle_config_path);
+        std::vector<Finding> codec_findings = config::check_network_codecs(
+            *loaded_vehicle_config, request.vehicle_config_path,
+            files_in_directory(config_path.parent_path(), "the codec file", "the configuration file's directory"));
+        const bool codec_blocked = has_blocking_finding(codec_findings, request.strict);
+        for (Finding& f : codec_findings)
+        {
+            findings.push_back(std::move(f));
+        }
+        if (codec_blocked)
+        {
+            return finish_rejected(std::move(findings));
+        }
     }
 
     const config::SimulationConfig* vehicle_config =
@@ -497,13 +516,14 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
 
     const std::string target_name = has_registered ? request.registered_name : unregistered_participant->name;
 
-    // 4. Pre-describe selection prerequisite check (manager/run/config/peer/target).
+    // 4. Pre-describe selection prerequisite check (manager/run/config/overrides/peer/target).
     if (request.expected_selection)
     {
         if (!check_pre_describe_selection_prerequisite(*request.expected_selection, request.current_manager_id,
                                                        request.current_run_id, file_sha256, inputs_sha256,
-                                                       effective_variant, peer_resolved_path, peer_sha256, target_name,
-                                                       findings))
+                                                       effective_variant, effective_override_disable,
+                                                       effective_override_enable, effective_override_manual,
+                                                       peer_resolved_path, peer_sha256, target_name, findings))
         {
             return finish_rejected(std::move(findings));
         }
@@ -572,7 +592,6 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         const std::optional<ExecutableIdentity> current_id =
             capture_executable_identity(probe.result.executable, probe.working_directory);
         if (!current_id || process::shown_path(probe.result.executable) != request.expected_selection->executable_path ||
-            probe.working_directory != request.expected_selection->working_directory ||
             *current_id != request.expected_selection->executable_identity)
         {
             add_error(findings, "selection-stale",
@@ -623,11 +642,13 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         prereq.config_file_sha256 = file_sha256;
         prereq.config_inputs_sha256 = inputs_sha256;
         prereq.variant = effective_variant;
+        prereq.override_disable = effective_override_disable;
+        prereq.override_enable = effective_override_enable;
+        prereq.override_manual = effective_override_manual;
         prereq.peer_resolved_path = peer_resolved_path;
         prereq.peer_sha256 = peer_sha256;
         prereq.target_name = target_name;
         prereq.executable_path = process::shown_path(described.result.executable);
-        prereq.working_directory = described.working_directory;
         prereq.executable_identity = *described.identity_after;
 
         IndividualStartPreparation out;
@@ -678,7 +699,6 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
 
         config::CheckReport timing_check;
         timing_check.participants.push_back(described.result);
-        timing_check.time_lock = config::time_lock(timing_config, {}, request.time_policy);
 
         config::RunTiming planned = config::detail::plan_time_step(timing_config, timing_check, request.stop_at_ms);
         planned.speed = config::planned_speed(timing_check.time_lock, request.speed, std::nullopt);
@@ -723,10 +743,8 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     prepared.is_registered = eligibility.is_registered;
     prepared.unregistered_resolved_path = std::move(peer_resolved_path);
     prepared.unregistered_sha256 = std::move(peer_sha256);
-    prepared.name = eval.effective_participant->name;
     prepared.effective_participant = std::move(*eval.effective_participant);
     prepared.result = std::move(described.result);
-    prepared.working_directory = std::move(described.working_directory);
     prepared.executable_identity = std::move(*described.identity_after);
     prepared.resolved_assignments = std::move(eval.resolved_assignments);
     prepared.effective_buses = std::move(eval.effective_buses);
@@ -734,7 +752,7 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     if (!request.initial_inputs.empty())
     {
         InitialInputsHandoff handoff;
-        handoff.target_name = prepared.name;
+        handoff.target_name = prepared.effective_participant.name;
         handoff.writes = request.initial_inputs;
         prepared.initial_inputs = std::move(handoff);
     }
@@ -769,23 +787,25 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         return out;
     };
 
+    const std::string& target_name = prepared.effective_participant.name;
+
     // 1. Manager, Run identity, and stop state.
     if (!ctx.expected_manager_id.empty() && ctx.expected_manager_id != ctx.current_manager_id)
     {
         add_error(out.findings, "manager-changed",
-                  "the launcher manager changed before spawning '" + prepared.name + "'", 0, prepared.name);
+                  "the launcher manager changed before spawning '" + target_name + "'", 0, target_name);
         return fail();
     }
     if (ctx.expected_run_id != ctx.current_run_id)
     {
         add_error(out.findings, "run-changed",
-                  "the active Run changed before spawning '" + prepared.name + "'", 0, prepared.name);
+                  "the active Run changed before spawning '" + target_name + "'", 0, target_name);
         return fail();
     }
     if (ctx.run_stopping)
     {
         add_error(out.findings, "run-stopping",
-                  "the active Run is stopping; cancelled spawning '" + prepared.name + "'", 0, prepared.name);
+                  "the active Run is stopping; cancelled spawning '" + target_name + "'", 0, target_name);
         return fail();
     }
 
@@ -806,7 +826,7 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     cfg_ctx.launcher_version = prepared.launcher_version;
 
     IndividualStartTarget cfg_target;
-    cfg_target.name = prepared.name;
+    cfg_target.name = target_name;
     if (!prepared.is_registered)
     {
         cfg_target.unregistered = &prepared.effective_participant;
@@ -827,10 +847,13 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     }
 
     // 3. Re-resolve executable, verify runnable status, canonical working directory, and
-    // ExecutableIdentity right before child spawn (catches same-size/same-mtime swaps).
-    const std::filesystem::path base_dir =
+    // ExecutableIdentity right before child spawn (catches same-size/same-mtime swaps without
+    // false positives when ctx.default_base is a relative path or symlink alias to the same dir).
+    const std::filesystem::path raw_base =
         !ctx.default_base.empty() ? ctx.default_base : prepared.run_participant_base;
-    const std::string default_working_dir = canonical_directory_utf8(base_dir);
+    const std::string default_working_dir = canonical_directory_utf8(raw_base);
+    const std::filesystem::path base_dir =
+        default_working_dir.empty() ? raw_base : process::path_from_utf8(default_working_dir);
     const PreparedSingleDescribe rechecked =
         prepare_participant_describe(prepared.effective_participant, base_dir, default_working_dir);
     if (!rechecked.should_describe)
@@ -842,18 +865,17 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         else
         {
             add_error(out.findings, "executable-changed",
-                      "participant '" + prepared.name + "': target executable is no longer runnable before launch",
-                      prepared.effective_participant.command_line, prepared.name);
+                      "participant '" + target_name + "': target executable is no longer runnable before launch",
+                      prepared.effective_participant.command_line, target_name);
         }
         return fail();
     }
-    if (rechecked.result.executable != prepared.result.executable ||
-        rechecked.working_directory != prepared.working_directory)
+    if (rechecked.working_directory != prepared.executable_identity.working_directory)
     {
         add_error(out.findings, "executable-changed",
-                  "participant '" + prepared.name +
-                      "': resolved executable path or working directory changed before launch: prepare again",
-                  prepared.effective_participant.command_line, prepared.name);
+                  "participant '" + target_name +
+                      "': working directory changed before launch: prepare again",
+                  prepared.effective_participant.command_line, target_name);
         return fail();
     }
     std::string id_error;
@@ -862,11 +884,11 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     if (!now_id || *now_id != prepared.executable_identity)
     {
         add_error(out.findings, "executable-changed",
-                  "participant '" + prepared.name + "': executable '" +
+                  "participant '" + target_name + "': executable '" +
                       process::shown_path(rechecked.result.executable) +
                       "' changed before launch" +
                       (id_error.empty() ? std::string{} : " (" + id_error + ")") + ": prepare and start again",
-                  prepared.effective_participant.command_line, prepared.name);
+                  prepared.effective_participant.command_line, target_name);
         return fail();
     }
 
@@ -885,9 +907,9 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         if (!has_blocking_finding(out.findings, prepared.strict))
         {
             add_error(out.findings, "bus-assignment-changed",
-                      "participant '" + prepared.name +
+                      "participant '" + target_name +
                           "': bus assignment is no longer valid against current Run occupancy; confirm and start again",
-                      prepared.effective_participant.line, prepared.name);
+                      prepared.effective_participant.line, target_name);
         }
         return fail();
     }
