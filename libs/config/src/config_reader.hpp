@@ -40,6 +40,10 @@ using detail::join;
 [[nodiscard]] bool is_word_char(char c);
 /// true if no byte of `text` is above 0x7F.
 [[nodiscard]] bool all_ascii(const std::string& text);
+/// true if `name` can be passed as the `<key>` of `--map-network <key>=<value>`.
+[[nodiscard]] bool is_valid_map_network_key(std::string_view name) noexcept;
+/// true if `text` is valid single-line UTF-8 text without control characters (as Reader::name()).
+[[nodiscard]] bool is_valid_network_name_text(std::string_view text) noexcept;
 /// The launcher argument that `argument` is (also "--name=x"), or "".
 [[nodiscard]] std::string_view launcher_argument(std::string_view argument);
 /// The words with one space between them.
@@ -112,6 +116,9 @@ public:
 
     /// Empty if the file is not a valid standalone peer definition (vehicle_sil_peer: 1).
     std::optional<PeerConfig> read_peer();
+
+    /// Checks a standalone peer's command arguments under standard ecu_main (describe: true) rules.
+    bool check_standalone_peer_arguments(const PeerConfig& peer);
 
 private:
     using ValueErrorKey = std::tuple<std::string, std::size_t, std::size_t>;

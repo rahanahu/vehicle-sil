@@ -30,6 +30,7 @@ add_library(vehicle_sil_config STATIC
   src/config_variants.cpp
   src/connect.cpp
   src/describe_read.cpp
+  src/individual_start.cpp
   src/seen_ecu.cpp
   src/time_plan.cpp
   src/yaml_contract.cpp

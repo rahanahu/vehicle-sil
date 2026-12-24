@@ -137,4 +137,20 @@ void check_can_network(const Rules& rules, const NetworkConfig& network, const s
 /// The network `network` (of a valid kind): who is on it, then the rules of its kind.
 void check_network(const Rules& rules, const NetworkConfig& network);
 
+/// Mode for scoped participant checking (C-plan).
+enum class ParticipantCheckScope
+{
+    All,         ///< bulk check_participants(): check every participant and every network
+    SingleIndex, ///< individual Start: check only `target_index` in participant phase, all networks in network phase
+    None,        ///< baseline warning diff under --strict: skip participant phase, run network phase only
+};
+
+/// Shared core of check_participants() and individual Start scoped evaluation.
+[[nodiscard]] std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
+                                                             const std::vector<ParticipantResult>& results,
+                                                             std::string_view launcher_version,
+                                                             std::span<const std::string> outside,
+                                                             ParticipantCheckScope scope,
+                                                             std::size_t target_index = 0);
+
 } // namespace vehicle_sil::config::check_rules

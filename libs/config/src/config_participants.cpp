@@ -444,7 +444,7 @@ bool Reader::read_network_names(const detail::YamlNode& node, const std::string&
         }
         entry.from = child.string_value;
         // run gives "--map-network <key>=<value>", which the executable splits at the first '='.
-        if (entry.name.empty() || entry.name.front() == '-' || entry.name.find('=') != std::string::npos)
+        if (!is_valid_map_network_key(entry.name))
         {
             error_at("value", entryNode,
                      prefix + "network_names: the key '" + entry.name + "' cannot be given to the executable (run "

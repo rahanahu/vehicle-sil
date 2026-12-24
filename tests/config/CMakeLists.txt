@@ -13,6 +13,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_config_tests
     test_compare_commands.cpp
     test_config.cpp
     test_connect.cpp
+    test_individual_start.cpp
     test_j1939_nodes_match.cpp
     test_yaml_contract.cpp
   LINK vehicle_sil::config
