@@ -1796,6 +1796,26 @@ TEST_CASE(ecu_main_initial_inputs_cli_and_file_validation)
     truncated.resize(truncated.size() - 2);
     vehicle_sil::control::wire::Bytes trailing = valid_bytes;
     trailing.push_back(0x00);
+    vehicle_sil::control::wire::Bytes rev2_standalone = valid_bytes;
+    rev2_standalone[7] = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+    vehicle_sil::control::wire::Bytes rev2_true_then_false;
+    vehicle_sil::control::wire::Bytes rev2_false_then_true;
+    {
+        vehicle_sil::control::wire::CommandMessage conn_true;
+        conn_true.command.writes = {{"ecu.connected", true}};
+        vehicle_sil::control::wire::CommandMessage conn_false;
+        conn_false.command.writes = {{"ecu.connected", false}};
+        vehicle_sil::control::wire::Bytes true_bytes;
+        vehicle_sil::control::wire::Bytes false_bytes;
+        CHECK(vehicle_sil::control::wire::encode_command(conn_true, true_bytes));
+        CHECK(vehicle_sil::control::wire::encode_command(conn_false, false_bytes));
+        rev2_true_then_false = true_bytes;
+        rev2_true_then_false[7] = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+        rev2_true_then_false.insert(rev2_true_then_false.end(), false_bytes.begin(), false_bytes.end());
+        rev2_false_then_true = false_bytes;
+        rev2_false_then_true[7] = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+        rev2_false_then_true.insert(rev2_false_then_true.end(), true_bytes.begin(), true_bytes.end());
+    }
     vehicle_sil::control::wire::Bytes wrong_kind;
     vehicle_sil::control::wire::encode_session(vehicle_sil::control::wire::Kind::Ready, 0, wrong_kind);
     vehicle_sil::control::wire::Bytes oversized(vehicle_sil::control::wire::kMaxMessageBytes + 1, 0x55);
@@ -1822,6 +1842,9 @@ TEST_CASE(ecu_main_initial_inputs_cli_and_file_validation)
         {"corrupt", files.write("corrupt.bin", "not-a-wire-message")},
         {"truncated", write_wire_bytes(files, "truncated.bin", truncated)},
         {"trailing", write_wire_bytes(files, "trailing.bin", trailing)},
+        {"rev2_standalone", write_wire_bytes(files, "rev2_standalone.bin", rev2_standalone)},
+        {"rev2_true_then_false", write_wire_bytes(files, "rev2_true_then_false.bin", rev2_true_then_false)},
+        {"rev2_false_then_true", write_wire_bytes(files, "rev2_false_then_true.bin", rev2_false_then_true)},
         {"wrong_kind", write_wire_bytes(files, "wrong_kind.bin", wrong_kind)},
         {"oversized", write_wire_bytes(files, "oversized.bin", oversized)},
         {"session_nonzero", write_initial_command(files, "bad_session.bin", bad_session)},
@@ -1843,6 +1866,7 @@ TEST_CASE(ecu_main_initial_inputs_cli_and_file_validation)
     {
         int setter_calls = 0;
         int steps = 0;
+        int tx = 0;
         bool val = false;
         const Result r = call_with({"--registry-uri", registry.uri, "--name", "BadFile_" + label, "--initial-inputs", path},
                                    [&](Ecu& ecu) {
@@ -1852,11 +1876,22 @@ TEST_CASE(ecu_main_initial_inputs_cli_and_file_validation)
                                                ++setter_calls;
                                                val = v;
                                            });
-                                       ecu.on_step([&steps](SimTime) { ++steps; });
+                                       auto& ch = ecu.can("CAN");
+                                       ecu.every(10ms, [&ch, &steps, &tx](SimTime) {
+                                           ++steps;
+                                           ++tx;
+                                           static_cast<void>(
+                                               ch.send(vehicle_sil::can::Frame{0x305, vehicle_sil::can::IdFormat::Standard, 1, {1}}));
+                                       });
                                    });
         require(r.code == 3 && lines(r.err) == 1, label + ": exit 3 and 1 line", r);
+        if (label.rfind("rev2_", 0) == 0)
+        {
+            require(contains(r.err, "revision"), label + ": error names unsupported wire revision", r);
+        }
         CHECK_EQ(setter_calls, 0);
         CHECK_EQ(steps, 0);
+        CHECK_EQ(tx, 0);
     }
 
     // Custom Transport attached in set_up must be rejected with exit 3 (never silently ignored).
@@ -2423,17 +2458,52 @@ TEST_CASE(ecu_main_initial_inputs_ecu_connected_false_vs_operational_t0_disconne
 
 TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
 {
+    using vehicle_sil::ecu_main_detail::WidePathMatch;
     using vehicle_sil::ecu_main_detail::resolve_initial_inputs_wide_arg;
 
-    // (a) Unchanged main(argc, argv) with CP1252-mangled '??' narrow path and Japanese/space wide path.
+    // (a1) Unchanged main(argc, argv) with CP1252-mangled '??' narrow path and Japanese/space wide path.
     {
         const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
                                                    "C:\\Users\\??\\my dir\\??.bin"};
         const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
                                                   L"C:\\Users\\\u7530\u4E2D\\my dir\\\u521D\u671F.bin"};
-        const auto resolved = resolve_initial_inputs_wide_arg(narrow, wide);
-        CHECK(resolved.has_value());
-        CHECK(*resolved == L"C:\\Users\\\u7530\u4E2D\\my dir\\\u521D\u671F.bin");
+        const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                        "C:\\Users\\??\\my dir\\??.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\my dir\\\u521D\u671F.bin");
+    }
+
+    // (a2) Unchanged main(argc, argv) under CP932 (Shift-JIS), UTF-8, and CP1252 best-fit (ā -> a).
+    {
+        // CP932 bytes for 初期 (0x8F 0x89 0x8A 0xFA).
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\\x8F\x89\x8A\xFA.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u521D\u671F.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\run\\\u521D\u671F.bin");
+    }
+    {
+        // UTF-8 bytes for 初期 (\xE5\x88\x9D\xE6\x9C\x9F).
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\\xE5\x88\x9D\xE6\x9C\x9F.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u521D\u671F.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\run\\\u521D\u671F.bin");
+    }
+    {
+        // Best-fit mapping: U+0101 ('ā') -> 'a'.
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\a.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u0101.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\run\\\u0101.bin");
     }
 
     // (b1) ECU-specific flags stripped before --initial-inputs (e.g. bench_ecu --bench-id 1).
@@ -2446,18 +2516,26 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                   L"silkit://127.0.0.1:8500",
                                                   L"--initial-inputs",
                                                   L"C:\\Users\\\u7530\u4E2D\\run\\\u521D\u671F.bin"};
-        const auto resolved = resolve_initial_inputs_wide_arg(narrow, wide);
-        CHECK(resolved.has_value());
-        CHECK(*resolved == L"C:\\Users\\\u7530\u4E2D\\run\\\u521D\u671F.bin");
+        const std::vector<std::string_view> wide_narrow{"--bench-id",
+                                                        "1",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\run\\??.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\run\\\u521D\u671F.bin");
     }
 
-    // (b2) ECU-specific flags stripped both before and after --initial-inputs (e.g. run_test_ecu).
+    // (b2) ECU-specific flags stripped before, between, and after --initial-inputs.
     {
         const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
                                                    "C:\\temp\\???.bin", "--name", "Ecu1"};
         const std::vector<std::wstring_view> wide{L"--custom-mode",
                                                   L"--registry-uri",
                                                   L"silkit://127.0.0.1:8500",
+                                                  L"--ecu-between",
+                                                  L"val",
                                                   L"--initial-inputs",
                                                   L"C:\\temp\\\u65E5\u672C\u8A9E.bin",
                                                   L"--sample-every-step",
@@ -2465,26 +2543,59 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                   L"Ecu1",
                                                   L"--extra",
                                                   L"42"};
-        const auto resolved = resolve_initial_inputs_wide_arg(narrow, wide);
-        CHECK(resolved.has_value());
-        CHECK(*resolved == L"C:\\temp\\\u65E5\u672C\u8A9E.bin");
+        const std::vector<std::string_view> wide_narrow{"--custom-mode",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500",
+                                                        "--ecu-between",
+                                                        "val",
+                                                        "--initial-inputs",
+                                                        "C:\\temp\\???.bin",
+                                                        "--sample-every-step",
+                                                        "--name",
+                                                        "Ecu1",
+                                                        "--extra",
+                                                        "42"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\temp\\\u65E5\u672C\u8A9E.bin");
     }
 
-    // (c1) Synthetic in-process argv under a host CTest command line without --initial-inputs -> nullopt.
+    // (c1) Synthetic in-process argv under a host CTest command line without --initial-inputs -> UseNarrow.
     {
         const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
                                                    "C:\\test\\valid.bin"};
         const std::vector<std::wstring_view> wide{L"--filter", L"ecu_main_initial_inputs"};
-        CHECK(!resolve_initial_inputs_wide_arg(narrow, wide).has_value());
+        const std::vector<std::string_view> wide_narrow{"--filter", "ecu_main_initial_inputs"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::UseNarrow);
     }
 
-    // (c2) Synthetic in-process argv when host command line has a different --initial-inputs -> nullopt.
+    // (c2) Synthetic in-process argv with SAME --registry-uri and different ASCII path (C:\run\other.bin,
+    // C:\run\input.bin) while host wide argv has C:\run\初期.bin -> UseNarrow (never adopts 初期.bin!).
+    for (const std::string_view synthetic_path : {"C:\\run\\other.bin", "C:\\run\\input.bin"})
     {
         const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
-                                                   "C:\\test\\valid.bin"};
+                                                   synthetic_path};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:8500", L"--initial-inputs",
+                                                  L"C:\\run\\\u521D\u671F.bin"};
+        for (const std::string_view cp_path :
+             {"C:\\run\\??.bin", "C:\\run\\\x8F\x89\x8A\xFA.bin", "C:\\run\\\xE5\x88\x9D\xE6\x9C\x9F.bin"})
+        {
+            const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:8500",
+                                                            "--initial-inputs", cp_path};
+            const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+            CHECK(m.kind == WidePathMatch::Kind::UseNarrow);
+        }
+    }
+
+    // (c3) Synthetic in-process argv with identical ASCII path under a different --registry-uri -> UseNarrow.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\valid.bin"};
         const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:9999", L"--initial-inputs",
-                                                  L"C:\\host\\other.bin"};
-        CHECK(!resolve_initial_inputs_wide_arg(narrow, wide).has_value());
+                                                  L"C:\\run\\valid.bin"};
+        const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:9999", "--initial-inputs",
+                                                        "C:\\run\\valid.bin"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::UseNarrow);
     }
 
     // (d1) ECU-specific flag precedes --initial-inputs with value "--initial-inputs" (disambiguated by token value).
@@ -2497,9 +2608,15 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                   L"C:\\Users\\\u7530\u4E2D\\init.bin",
                                                   L"--registry-uri",
                                                   L"silkit://127.0.0.1:8500"};
-        const auto resolved = resolve_initial_inputs_wide_arg(narrow, wide);
-        CHECK(resolved.has_value());
-        CHECK(*resolved == L"C:\\Users\\\u7530\u4E2D\\init.bin");
+        const std::vector<std::string_view> wide_narrow{"--ecu-tag",
+                                                        "--initial-inputs",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\init.bin");
     }
 
     // (d2) ECU-specific flag precedes --registry-uri with duplicate "--initial-inputs" + path (disambiguated by order).
@@ -2513,12 +2630,19 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                   L"silkit://127.0.0.1:8500",
                                                   L"--initial-inputs",
                                                   L"C:\\Users\\\u7530\u4E2D\\init.bin"};
-        const auto resolved = resolve_initial_inputs_wide_arg(narrow, wide);
-        CHECK(resolved.has_value());
-        CHECK(*resolved == L"C:\\Users\\\u7530\u4E2D\\init.bin");
+        const std::vector<std::string_view> wide_narrow{"--ecu-opt",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin"};
+        const WidePathMatch m = resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow);
+        CHECK(m.kind == WidePathMatch::Kind::UseWide);
+        CHECK(m.wide == L"C:\\Users\\\u7530\u4E2D\\init.bin");
     }
 
-    // (d3) Genuinely ambiguous duplicate wide tokens -> must return nullopt rather than guess.
+    // (e1) Ambiguous duplicate kanji wide paths both mapping to "??" -> Ambiguous (never guess or use narrow).
     {
         const std::vector<std::string_view> narrow{"--initial-inputs", "C:\\Users\\??\\init.bin", "--registry-uri",
                                                    "silkit://127.0.0.1:8500"};
@@ -2529,6 +2653,46 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                   L"C:\\Users\\\u7530\u4E2D\\init.bin",
                                                   L"--registry-uri",
                                                   L"silkit://127.0.0.1:8500"};
-        CHECK(!resolve_initial_inputs_wide_arg(narrow, wide).has_value());
+        const std::vector<std::string_view> wide_narrow{"--ecu-opt",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--initial-inputs",
+                                                        "C:\\Users\\??\\init.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
+    }
+
+    // (e2) Ambiguous duplicate best-fit wide paths (ā.bin and ă.bin both -> a.bin) -> Ambiguous.
+    {
+        const std::vector<std::string_view> narrow{"--initial-inputs", "C:\\run\\a.bin", "--registry-uri",
+                                                   "silkit://127.0.0.1:8500"};
+        const std::vector<std::wstring_view> wide{L"--ecu-opt",
+                                                  L"--initial-inputs",
+                                                  L"C:\\run\\\u0101.bin",
+                                                  L"--initial-inputs",
+                                                  L"C:\\run\\\u0103.bin",
+                                                  L"--registry-uri",
+                                                  L"silkit://127.0.0.1:8500"};
+        const std::vector<std::string_view> wide_narrow{"--ecu-opt",
+                                                        "--initial-inputs",
+                                                        "C:\\run\\a.bin",
+                                                        "--initial-inputs",
+                                                        "C:\\run\\a.bin",
+                                                        "--registry-uri",
+                                                        "silkit://127.0.0.1:8500"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
+    }
+
+    // (e3) 0 full-subsequence matches with lossy best-fit value match (ā.bin -> a.bin) -> Ambiguous
+    // so we never silently open a codepage-converted different existing file on disk.
+    {
+        const std::vector<std::string_view> narrow{"--registry-uri", "silkit://127.0.0.1:8500", "--initial-inputs",
+                                                   "C:\\run\\a.bin"};
+        const std::vector<std::wstring_view> wide{L"--registry-uri", L"silkit://127.0.0.1:9999", L"--initial-inputs",
+                                                  L"C:\\run\\\u0101.bin"};
+        const std::vector<std::string_view> wide_narrow{"--registry-uri", "silkit://127.0.0.1:9999", "--initial-inputs",
+                                                        "C:\\run\\a.bin"};
+        CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
     }
 }

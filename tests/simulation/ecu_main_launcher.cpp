@@ -24,6 +24,7 @@
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
+#include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/process/process.hpp"
 
@@ -314,6 +315,36 @@ void initial_inputs(const Options& o)
         out << "not-vscw";
         require(out.good(), "could not write corrupt.bin");
     }
+    const auto write_raw_file = [](const fs::path& path, const vehicle_sil::control::wire::Bytes& bytes) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        require(out.good(), "could not write " + path.string());
+        return path;
+    };
+    const auto encode_single = [](vehicle_sil::control::Write w) {
+        vehicle_sil::control::wire::CommandMessage msg;
+        msg.command.writes = {std::move(w)};
+        vehicle_sil::control::wire::Bytes bytes;
+        require(vehicle_sil::control::wire::encode_command(msg, bytes), "encode_command failed");
+        return bytes;
+    };
+    const auto rev_next = static_cast<std::uint8_t>(vehicle_sil::control::wire::kRevision + 1);
+    auto rev2_standalone_bytes = encode_single({"ecu.connected", true});
+    rev2_standalone_bytes[7] = rev_next;
+    auto rev2_true_false_bytes = rev2_standalone_bytes;
+    {
+        const auto second = encode_single({"ecu.connected", false});
+        rev2_true_false_bytes.insert(rev2_true_false_bytes.end(), second.begin(), second.end());
+    }
+    auto rev2_false_true_bytes = encode_single({"ecu.connected", false});
+    rev2_false_true_bytes[7] = rev_next;
+    {
+        const auto second = encode_single({"ecu.connected", true});
+        rev2_false_true_bytes.insert(rev2_false_true_bytes.end(), second.begin(), second.end());
+    }
+    const fs::path rev2_standalone_file = write_raw_file(o.work_dir / "rev2_standalone.bin", rev2_standalone_bytes);
+    const fs::path rev2_true_false_file = write_raw_file(o.work_dir / "rev2_true_false.bin", rev2_true_false_bytes);
+    const fs::path rev2_false_true_file = write_raw_file(o.work_dir / "rev2_false_true.bin", rev2_false_true_bytes);
 
     const auto run_pair = [&](const std::string& tag, const std::optional<fs::path>& init_file) {
         const fs::path run_dir = o.work_dir / tag;
@@ -434,19 +465,35 @@ void initial_inputs(const Options& o)
             "disconnected dashboard output:\n" + discDash);
     log("CHECK real child with --initial-inputs ecu.connected=false blocks initial TX -> ok");
 
-    // 4. Child failure exit codes (3 for missing/corrupt/invalid file, 4 for bad CLI combinations).
+    // 4. Child failure exit codes (3 for missing/corrupt/invalid/future-revision file, 4 for bad CLI combinations).
     {
         const fs::path fail_dir = o.work_dir / "failures";
         fs::create_directories(fail_dir);
         RegistryProcess registry(o.registry, fail_dir);
         const std::string& uri = registry.uri();
+        vehicle_sil::ParticipantRuntimeOptions obs_opts;
+        obs_opts.participant_name = "ObserverHub";
+        obs_opts.registry_uri = uri;
+        vehicle_sil::ParticipantRuntime obs_runtime(obs_opts);
+        vehicle_sil::control::Hub obs_hub;
+        vehicle_sil::control_silkit::HubTransport obs_transport(obs_hub, obs_runtime);
         for (const auto& [label, path] : std::vector<std::pair<std::string, fs::path>>{
-                 {"missing", o.work_dir / "missing.bin"}, {"corrupt", corrupt_file}, {"bad_type", bad_type_file}})
+                 {"missing", o.work_dir / "missing.bin"},
+                 {"corrupt", corrupt_file},
+                 {"bad_type", bad_type_file},
+                 {"rev2_standalone", rev2_standalone_file},
+                 {"rev2_true_false", rev2_true_false_file},
+                 {"rev2_false_true", rev2_false_true_file}})
         {
             const auto [code, out] =
                 run(o, o.engine, {"--registry-uri", uri, "--initial-inputs", path.string()}, "fail-" + label);
             require(code == 3, "fail-" + label + " expected exit 3, got " + std::to_string(code) + ":\n" + out);
+            if (label.rfind("rev2_", 0) == 0)
+            {
+                require(contains(out, "revision"), "fail-" + label + " should mention revision:\n" + out);
+            }
         }
+        require(obs_hub.peers().empty(), "failed children must not publish standard Agent Hello");
         for (const auto& [label, args] : std::vector<std::pair<std::string, std::vector<std::string>>>{
                  {"describe", {"--describe", "--initial-inputs", throttle_file.string()}},
                  {"local", {"--local", "--run-for-ms", "10", "--initial-inputs", throttle_file.string()}},

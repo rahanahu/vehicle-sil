@@ -157,9 +157,16 @@ control::wire::CommandMessage read_initial_inputs(const std::filesystem::path& p
                                     "-byte limit");
     }
     control::wire::CommandMessage message;
-    if (const control::wire::Error err = control::wire::decode_command(bytes, message); err)
+    const control::wire::Error err = control::wire::decode_command(bytes, message);
+    if (err)
     {
         throw std::invalid_argument(where + "invalid initial-inputs message: " + err.text);
+    }
+    if (err.revision > control::wire::kRevision)
+    {
+        throw std::invalid_argument(where + "unsupported initial-inputs wire revision " +
+                                    std::to_string(err.revision) + " (supported: <= " +
+                                    std::to_string(control::wire::kRevision) + ")");
     }
     if (message.session != 0)
     {

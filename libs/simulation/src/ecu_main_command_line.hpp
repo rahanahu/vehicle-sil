@@ -61,16 +61,28 @@ bool asks_for_help(const std::vector<std::string_view>& args);
 /// The command line `args` (without argv[0]); UsageError if it is not one that ecu_main() takes.
 CommandLine parse(const std::vector<std::string_view>& args);
 
-/// Matches `narrow_args` (argv[1..argc-1]) as an ordered subsequence of `wide_args`
-/// (CommandLineToArgvW[1..count-1]) and returns the wide value paired with `--initial-inputs`.
-/// Returns std::nullopt when `narrow_args` does not match `wide_args` (e.g. synthetic in-process
-/// argv) or when multiple distinct wide values match ambiguously.
-std::optional<std::wstring_view> resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
-                                                                 std::span<const std::wstring_view> wide_args);
+struct WidePathMatch
+{
+    enum class Kind
+    {
+        UseWide,
+        UseNarrow,
+        Ambiguous,
+    };
+
+    Kind kind = Kind::UseNarrow;
+    std::wstring_view wide; ///< set iff kind == Kind::UseWide
+};
+
+/// Resolves `--initial-inputs` in `narrow_args` against `wide_args` using each wide argument's
+/// narrow code-page conversion (`wide_narrow`, parallel to `wide_args`).
+WidePathMatch resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
+                                              std::span<const std::wstring_view> wide_args,
+                                              std::span<const std::string_view> wide_narrow);
 
 /// Resolves the --initial-inputs path as std::filesystem::path. On Windows, uses the process's
-/// original wide command line when `argv` matches it (including when main() strips ECU-specific
-/// arguments), falling back to `*command_line.initial_inputs` only for synthetic in-process argv.
+/// original wide command line when `argv` matches it unambiguously, throws std::invalid_argument
+/// on ambiguous or lossy-colliding wide matches, and falls back to narrow only for synthetic argv.
 std::filesystem::path initial_inputs_path(int argc, const char* const* argv, const CommandLine& command_line);
 
 /// Formats `path` as UTF-8 for diagnostics (without code-page conversion loss on Windows).

@@ -415,13 +415,6 @@ CommandLine parse(const std::vector<std::string_view>& args)
 
 namespace {
 
-bool is_ascii_wide(std::wstring_view text)
-{
-    using UnsignedWchar = std::make_unsigned_t<wchar_t>;
-    return std::all_of(text.begin(), text.end(),
-                       [](wchar_t c) { return static_cast<UnsignedWchar>(c) < 0x80u; });
-}
-
 bool equals_ascii(std::string_view narrow, std::wstring_view wide)
 {
     using UnsignedWchar = std::make_unsigned_t<wchar_t>;
@@ -433,81 +426,32 @@ bool equals_ascii(std::string_view narrow, std::wstring_view wide)
            });
 }
 
-bool narrow_value_matches_wide(std::string_view narrow, std::wstring_view wide)
+bool is_ordered_subsequence(std::span<const std::string_view> needle, std::span<const std::string_view> haystack)
 {
-    if (is_ascii_wide(wide))
+    std::size_t h = 0;
+    for (const std::string_view item : needle)
     {
-        return equals_ascii(narrow, wide);
-    }
-    if (narrow.empty())
-    {
-        return false;
-    }
-    using UnsignedWchar = std::make_unsigned_t<wchar_t>;
-    std::size_t pos = 0;
-    for (const wchar_t wc : wide)
-    {
-        const auto uw = static_cast<UnsignedWchar>(wc);
-        if (uw < 0x80u)
+        while (h < haystack.size() && haystack[h] != item)
         {
-            const std::size_t found = narrow.find(static_cast<char>(uw), pos);
-            if (found == std::string_view::npos)
-            {
-                return false;
-            }
-            pos = found + 1;
+            ++h;
         }
-    }
-    return true;
-}
-
-struct NarrowUnit
-{
-    std::string_view first;
-    std::optional<std::string_view> second;
-};
-
-bool matches_subsequence(std::span<const NarrowUnit> units, std::span<const std::wstring_view> wide)
-{
-    std::size_t w = 0;
-    for (const NarrowUnit& unit : units)
-    {
-        bool matched = false;
-        if (!unit.second)
-        {
-            while (w < wide.size())
-            {
-                if (equals_ascii(unit.first, wide[w]))
-                {
-                    ++w;
-                    matched = true;
-                    break;
-                }
-                ++w;
-            }
-        }
-        else
-        {
-            while (w + 1 < wide.size())
-            {
-                if (equals_ascii(unit.first, wide[w]) && narrow_value_matches_wide(*unit.second, wide[w + 1]))
-                {
-                    w += 2;
-                    matched = true;
-                    break;
-                }
-                ++w;
-            }
-        }
-        if (!matched)
+        if (h == haystack.size())
         {
             return false;
         }
+        ++h;
     }
     return true;
 }
 
 #ifdef _WIN32
+bool is_ascii_wide(std::wstring_view text)
+{
+    using UnsignedWchar = std::make_unsigned_t<wchar_t>;
+    return std::all_of(text.begin(), text.end(),
+                       [](wchar_t c) { return static_cast<UnsignedWchar>(c) < 0x80u; });
+}
+
 struct LocalFreeDeleter
 {
     void operator()(wchar_t** ptr) const noexcept
@@ -542,84 +486,87 @@ bool matches_process_argv(int argc, const char* const* argv, const wchar_t* cons
     return true;
 }
 
-std::string wide_to_utf8(std::wstring_view value)
+std::string wide_to_codepage(UINT code_page, std::wstring_view value)
 {
     if (value.empty())
     {
         return {};
     }
     const int length = static_cast<int>(value.size());
-    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), length, nullptr, 0, nullptr, nullptr);
+    const int size = WideCharToMultiByte(code_page, 0, value.data(), length, nullptr, 0, nullptr, nullptr);
     if (size <= 0)
     {
         return {};
     }
     std::string text(static_cast<std::size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), length, text.data(), size, nullptr, nullptr);
+    WideCharToMultiByte(code_page, 0, value.data(), length, text.data(), size, nullptr, nullptr);
     return text;
 }
 #endif
 
 } // namespace
 
-std::optional<std::wstring_view> resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
-                                                                 std::span<const std::wstring_view> wide_args)
+WidePathMatch resolve_initial_inputs_wide_arg(std::span<const std::string_view> narrow_args,
+                                              std::span<const std::wstring_view> wide_args,
+                                              std::span<const std::string_view> wide_narrow)
 {
-    std::vector<NarrowUnit> units;
-    units.reserve(narrow_args.size());
-    std::optional<std::size_t> target_unit;
+    if (wide_args.size() != wide_narrow.size())
+    {
+        return {WidePathMatch::Kind::UseNarrow, {}};
+    }
+    std::optional<std::size_t> pos;
     for (std::size_t i = 0; i < narrow_args.size(); ++i)
     {
-        const std::string_view arg = narrow_args[i];
-        if (takes_value(arg))
+        if (narrow_args[i] == ecu_executable::kInitialInputsArgument)
         {
-            if (i + 1 >= narrow_args.size() || narrow_args[i + 1].substr(0, 2) == "--")
+            if (pos || i + 1 >= narrow_args.size())
             {
-                return std::nullopt;
+                return {WidePathMatch::Kind::UseNarrow, {}};
             }
-            if (arg == ecu_executable::kInitialInputsArgument)
-            {
-                if (target_unit)
-                {
-                    return std::nullopt;
-                }
-                target_unit = units.size();
-            }
-            units.push_back(NarrowUnit{arg, narrow_args[++i]});
+            pos = i;
+            ++i;
         }
-        else
+        else if (takes_value(narrow_args[i]) && i + 1 < narrow_args.size())
         {
-            units.push_back(NarrowUnit{arg, std::nullopt});
+            ++i;
         }
     }
-    if (!target_unit)
+    if (!pos)
     {
-        return std::nullopt;
+        return {WidePathMatch::Kind::UseNarrow, {}};
     }
 
-    const NarrowUnit& target = units[*target_unit];
-    const std::span<const NarrowUnit> prefix(units.data(), *target_unit);
-    const std::span<const NarrowUnit> suffix(units.data() + *target_unit + 1, units.size() - *target_unit - 1);
-
+    const std::string_view narrow_path = narrow_args[*pos + 1];
+    const auto prefix = narrow_args.subspan(0, *pos);
+    const auto suffix = narrow_args.subspan(*pos + 2);
     std::optional<std::wstring_view> resolved;
+    bool saw_lossy_value_match = false;
     for (std::size_t j = 0; j + 1 < wide_args.size(); ++j)
     {
-        if (!equals_ascii(target.first, wide_args[j]) || !narrow_value_matches_wide(*target.second, wide_args[j + 1]))
+        if (wide_args[j] != L"--initial-inputs" || wide_narrow[j + 1] != narrow_path)
         {
             continue;
         }
-        if (!matches_subsequence(prefix, wide_args.subspan(0, j)) ||
-            !matches_subsequence(suffix, wide_args.subspan(j + 2)))
+        if (!equals_ascii(narrow_path, wide_args[j + 1]))
+        {
+            saw_lossy_value_match = true;
+        }
+        if (!is_ordered_subsequence(prefix, wide_narrow.subspan(0, j)) ||
+            !is_ordered_subsequence(suffix, wide_narrow.subspan(j + 2)))
         {
             continue;
         }
         if (resolved && *resolved != wide_args[j + 1])
         {
-            return std::nullopt;
+            return {WidePathMatch::Kind::Ambiguous, {}};
         }
         resolved = wide_args[j + 1];
     }
-    return resolved;
+    if (resolved)
+    {
+        return {WidePathMatch::Kind::UseWide, *resolved};
+    }
+    return {saw_lossy_value_match ? WidePathMatch::Kind::Ambiguous : WidePathMatch::Kind::UseNarrow, {}};
 }
 
 #ifdef _WIN32
@@ -640,7 +587,7 @@ std::optional<std::string> value_not_ascii(int argc, const char* const* argv, st
             const std::wstring_view value = wide[++i];
             if (!is_ascii_wide(value))
             {
-                found = wide_to_utf8(value);
+                found = wide_to_codepage(CP_UTF8, value);
             }
         }
     }
@@ -653,39 +600,51 @@ std::filesystem::path initial_inputs_path(int argc, const char* const* argv, con
     {
         std::vector<std::string_view> narrow_args;
         narrow_args.reserve(static_cast<std::size_t>(argc - 1));
-        bool valid_argv = true;
         for (int i = 1; i < argc; ++i)
         {
             if (argv[i] == nullptr)
             {
-                valid_argv = false;
+                narrow_args.clear();
                 break;
             }
             narrow_args.emplace_back(argv[i]);
         }
-        if (valid_argv)
+        int count = 0;
+        const WideArgv wide(narrow_args.empty() ? nullptr : CommandLineToArgvW(GetCommandLineW(), &count));
+        if (wide && count > 1)
         {
-            int count = 0;
-            const WideArgv wide(CommandLineToArgvW(GetCommandLineW(), &count));
-            if (wide && count > 1)
+            const UINT code_page = AreFileApisANSI() ? CP_ACP : CP_OEMCP;
+            std::vector<std::wstring_view> wide_args;
+            std::vector<std::string> wide_narrow_storage;
+            std::vector<std::string_view> wide_narrow;
+            wide_args.reserve(static_cast<std::size_t>(count - 1));
+            wide_narrow_storage.reserve(static_cast<std::size_t>(count - 1));
+            wide_narrow.reserve(static_cast<std::size_t>(count - 1));
+            for (int i = 1; i < count; ++i)
             {
-                std::vector<std::wstring_view> wide_args;
-                wide_args.reserve(static_cast<std::size_t>(count - 1));
-                for (int i = 1; i < count; ++i)
-                {
-                    wide_args.emplace_back(wide[i]);
-                }
-                if (const auto resolved = resolve_initial_inputs_wide_arg(narrow_args, wide_args))
-                {
-                    return std::filesystem::path(*resolved);
-                }
+                wide_args.emplace_back(wide[i]);
+                wide_narrow_storage.push_back(wide_to_codepage(code_page, wide_args.back()));
+            }
+            for (const std::string& s : wide_narrow_storage)
+            {
+                wide_narrow.emplace_back(s);
+            }
+            const WidePathMatch match = resolve_initial_inputs_wide_arg(narrow_args, wide_args, wide_narrow);
+            if (match.kind == WidePathMatch::Kind::UseWide)
+            {
+                return std::filesystem::path(match.wide);
+            }
+            if (match.kind == WidePathMatch::Kind::Ambiguous)
+            {
+                throw std::invalid_argument(
+                    "--initial-inputs: cannot resolve the Windows wide path unambiguously from the process command line");
             }
         }
     }
     return std::filesystem::path(command_line.initial_inputs.value_or(std::string{}));
 }
 
-std::string path_utf8(const std::filesystem::path& path) { return wide_to_utf8(path.native()); }
+std::string path_utf8(const std::filesystem::path& path) { return wide_to_codepage(CP_UTF8, path.native()); }
 #else
 std::filesystem::path initial_inputs_path(int, const char* const*, const CommandLine& command_line)
 {
