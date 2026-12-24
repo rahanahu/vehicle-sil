@@ -65,6 +65,8 @@ int main(int argc, char** argv)
             {"control_metrics", control_metrics},
             {"crash", crash},
             {"disabled", disabled},
+            {"autonomous_batch_start", autonomous_batch_start},
+            {"autonomous_batch_failures", autonomous_batch_failures},
             {"docs", docs},
             {"dynamic_scenarios", dynamic_scenarios},
             {"ended_early", ended_early},

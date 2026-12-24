@@ -65,7 +65,8 @@ namespace detail {
                                                              bool sample_every_step,
                                                              std::int64_t start_timeout_ms = 30000,
                                                              std::int64_t stop_timeout_ms = 10000,
-                                                             std::int64_t ecu_start_margin_ms = 10000);
+                                                             std::int64_t ecu_start_margin_ms = 10000,
+                                                             bool autonomous_batch_start = false);
 
 /// One line for this system's shell that starts `executable` (as given) with `arguments`: on
 /// Windows for cmd.exe, quoted as the C runtimes read a command line back (an argument in double

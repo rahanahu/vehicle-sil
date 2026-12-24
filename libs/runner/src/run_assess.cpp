@@ -468,23 +468,44 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         }
         else if (blamed)
         {
-            std::string what;
-            if (p.exit && ended_by_itself(p))
+            // During before_abort(), outcome.end.simulation is still NotStarted (Aborted is assigned
+            // immediately after watch_simulation() returns), so both NotStarted and Aborted produce
+            // the aborted wording. Only when the simulation already ended without aborting
+            // (ReachedStopAt / Ended / Interrupted) does a post-reap Shutdown check land here.
+            const bool post_reap_without_abort = outcome.end.simulation == SimulationEnd::ReachedStopAt ||
+                                                 outcome.end.simulation == SimulationEnd::Ended ||
+                                                 outcome.end.simulation == SimulationEnd::Interrupted;
+            if (!post_reap_without_abort)
             {
-                what = "its process " + exit_text(*p.exit);
-            }
-            else if (!outcome.end.failure_reason.empty())
-            {
-                what = "it " + outcome.end.failure_reason;
+                std::string what;
+                if (p.exit && ended_by_itself(p))
+                {
+                    what = "its process " + exit_text(*p.exit);
+                }
+                else if (!outcome.end.failure_reason.empty())
+                {
+                    what = "it " + outcome.end.failure_reason;
+                }
+                else
+                {
+                    what = "it left the simulation";
+                }
+                add(config::Severity::Error, "participant-failed",
+                    pre + "it failed while the simulation was running, and the launcher aborted the simulation: " + what +
+                        "; " + lines_hint(p),
+                    &p);
             }
             else
             {
-                what = "it left the simulation";
+                const std::string what =
+                    !outcome.end.failure_reason.empty()
+                        ? "its process " + outcome.end.failure_reason
+                        : (p.exit && ended_by_itself(p) ? "its process " + exit_text(*p.exit)
+                                                        : std::string("it did not shut down cleanly"));
+                add(config::Severity::Error, "participant-failed",
+                    pre + "it did not shut down cleanly: " + what + "; " + lines_hint(p),
+                    &p);
             }
-            add(config::Severity::Error, "participant-failed",
-                pre + "it failed while the simulation was running, and the launcher aborted the simulation: " + what +
-                    "; " + lines_hint(p),
-                &p);
         }
         else if (p.missing_at_start)
         {

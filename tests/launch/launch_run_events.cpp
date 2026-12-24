@@ -1393,13 +1393,42 @@ void no_console_stdin(const Options& o)
     // No console: neither Ctrl+C nor Ctrl+Break reaches the launcher. A stop command does, and
     // the ECUs end by themselves when the simulation stops.
     const fs::path dir = two_ecus(o);
-    Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"}, true);
-    live.wait_for({"\"phase\":\"running\""});
-    live.write("{\"command\":\"stop\"}\n");
-    const auto [status, lines] = live.finish();
-    const bool gone = all_gone(dir, {"Engine.pid", "Brake.pid"}, 30s);
-    expect_stopped_in_order(status, lines, "stop command");
-    require(gone, "no participant is left");
+    {
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"}, true);
+        live.wait_for({"\"phase\":\"running\""});
+        live.write("{\"command\":\"stop\"}\n");
+        const auto [status, lines] = live.finish();
+        const bool gone = all_gone(dir, {"Engine.pid", "Brake.pid"}, 30s);
+        expect_stopped_in_order(status, lines, "stop command");
+        require(gone, "no participant is left");
+    }
+    // Normal auto-completion (stop_at_ms) without a console: autonomous batch-start ECUs stop via
+    // Controller state and exit 0 with zero OS stop requests (no Ctrl+Break needed, no kill).
+    {
+        fs::remove(dir / "Engine.pid");
+        fs::remove(dir / "Brake.pid");
+        Live live(o, dir, {"serve", "--once", "--stop-at-ms", "100", "sim.yaml"}, true);
+        const auto [status, lines] = live.finish();
+        const bool gone = all_gone(dir, {"Engine.pid", "Brake.pid"}, 30s);
+        require(status && status->code == 0, "no_console serve auto-end exits 0");
+        const std::string& result = lines.back();
+        require(contains(result, "\"result\":\"passed\"") &&
+                    contains(result, "\"end\":\"completed\"") &&
+                    contains(result, "\"simulation\":\"reached_stop_at\"") &&
+                    contains(result, "\"name\":\"Engine\"") &&
+                    contains(result, "\"name\":\"Brake\"") &&
+                    contains(result, "\"ended\":\"exited\",\"exit_code\":0") &&
+                    !contains(result, "\"ended\":\"stopped\"") &&
+                    !contains(result, "\"ended\":\"killed\"") &&
+                    !contains(result, "\"code\":\"did-not-end\""),
+                "no_console serve auto-end result:\n" + result);
+        for (const std::string& line : lines)
+        {
+            require(!contains(line, "\"state\":\"stop_requested\""),
+                    "no OS stop request on no_console serve auto-end:\n" + line);
+        }
+        require(gone, "no participant is left after no_console serve auto-end");
+    }
 #else
     static_cast<void>(o);
     throw Skip("a launcher without a console is a Windows case");

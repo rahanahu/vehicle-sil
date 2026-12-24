@@ -114,6 +114,7 @@ std::string usage(const std::string& program, const EcuMainOptions& options)
            "       " + pad + "                      [--map-network <simulation's name>=<executable's name>]...\n"
            "       " + pad + "                      [--j1939-node <network>=<setting>:<value>[,...]]...\n"
            "       " + pad + "                      [--sample-every-step]\n"
+           "       " + pad + "                      [--autonomous-batch-start]\n"
            "       " + pad + " --local --run-for-ms <ms> [--name <name>]\n"
            "       " + pad + " --help\n"
            "the ECU " + in_quotes(options.name) + ", step " + duration_text(options.step) + "\n"
@@ -138,6 +139,8 @@ std::string usage(const std::string& program, const EcuMainOptions& options)
            "  --sample-every-step     with --registry-uri: send the values of the ECU's variables after every\n"
            "                          step of the ECU, whatever its code says (sample_period); vehicle_sil_launch\n"
            "                          gives it to the ECUs whose values a scenario reads\n"
+           "  --autonomous-batch-start  with --registry-uri: join as an autonomous virtual-time participant\n"
+           "                          and hold initial CommunicationReady until SimulationController is ready\n"
            "  --local                 run this ECU alone on local virtual buses, for --run-for-ms\n"
            "  --run-for-ms <ms>       how long --local runs (virtual time, > 0)\n"
            "  --name <name>           the participant name instead of " + in_quotes(options.name) + "; only the name\n"
@@ -203,6 +206,10 @@ CommandLine parse(const std::vector<std::string_view>& args)
         else if (arg == ecu_executable::kSampleEveryStepArgument)
         {
             c.sample_every_step = true;
+        }
+        else if (arg == ecu_executable::kAutonomousBatchStartArgument)
+        {
+            c.autonomous_batch_start = true;
         }
         else if (arg == "--registry-uri")
         {
@@ -357,6 +364,14 @@ CommandLine parse(const std::vector<std::string_view>& args)
                                "to sample; leave --sample-every-step out"
                              : "--sample-every-step is for --registry-uri: --local runs the ECU alone, and nothing reads "
                                "its variables from outside; leave --sample-every-step out");
+    }
+    if (c.autonomous_batch_start && !c.registry_uri)
+    {
+        throw UsageError(c.describe
+                             ? "--autonomous-batch-start is for --registry-uri: --describe runs nothing; leave "
+                               "--autonomous-batch-start out"
+                             : "--autonomous-batch-start is for --registry-uri: --local runs the ECU alone on local "
+                               "virtual buses, without SIL Kit; leave --autonomous-batch-start out");
     }
     if (const std::string error = ecu_executable::j1939_node_arguments_error(c.j1939_nodes); !error.empty())
     {

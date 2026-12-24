@@ -525,7 +525,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `control.wire_version` | The message format version (an integer) |
 | `control.wire_revision` | The revision of that format the executable writes (an integer). A launcher of another revision of the same version reads and writes the variables as usual; the check notes an older executable (`control-link-revision`), because what later revisions added does not arrive from it (revision 1: the availability of the variables) |
 | `control.sample_period_ns` | How often the control agent samples its variables, in integer nanoseconds (`AgentOptions::sample_period`; `0`: every step; `null` if not reported). The check notes an ECU whose step is shorter than this positive period (`coarse-sample-period`) |
-| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. An `ecu_main` executable writes the same list whatever its arguments |
+| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. An `ecu_main` executable writes the same list whatever its arguments |
 
 How to read JSON in which a key is missing:
 
@@ -656,7 +656,8 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
     "map-network",
     "j1939-node",
     "sample-every-step",
-    "describe-availability"
+    "describe-availability",
+    "autonomous-batch-start"
   ]
 }
 ```
