@@ -1454,6 +1454,16 @@ def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path
     (root / "peers" / "bounce_dir").symlink_to("../../outside/bounce_dir_out")
     (outside / "bounce_dir_out").symlink_to("../root/peers/bounce_dir")
     (root / "peers" / "sym_missing_bounce.yaml").symlink_to("no_such_dir/../bounce_rel.yaml")
+    # Outside-leg missing/regfile/chmod-000/dir bounce circular symlinks (ATK_1C/1D/1E/1F)
+    (outside / "reg_out.txt").write_text("x\n", encoding="utf-8")
+    (root / "peers" / "bounce_out_missing.yaml").symlink_to("../../outside/missing_sub/../bounce_out_missing_b.yaml")
+    (outside / "bounce_out_missing_b.yaml").symlink_to("../root/peers/bounce_out_missing.yaml")
+    (root / "peers" / "bounce_out_reg.yaml").symlink_to("../../outside/reg_out.txt/../bounce_out_reg_b.yaml")
+    (outside / "bounce_out_reg_b.yaml").symlink_to("../root/peers/bounce_out_reg.yaml")
+    (root / "peers" / "bounce_out_noacc.yaml").symlink_to("../../outside/noacc/../bounce_out_noacc_b.yaml")
+    (outside / "bounce_out_noacc_b.yaml").symlink_to("../root/peers/bounce_out_noacc.yaml")
+    (root / "peers" / "bounce_dir_out_missing").symlink_to("../../outside/missing_sub/../bounce_dir_out_missing_b")
+    (outside / "bounce_dir_out_missing_b").symlink_to("../root/peers/bounce_dir_out_missing")
 
     # 4. In-root vs outside-root unreadable chmod 000 directories (PermissionError fallback)
     noacc_in = root / "peers" / "noacc"
@@ -1541,6 +1551,10 @@ def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path
                 "peers/missing_dir/../bounce_dir/child.yaml",
                 "peers/dir_alias/reenter_out.yaml",
                 "peers/noacc_link/p.yaml",
+                "peers/bounce_out_missing.yaml",
+                "peers/bounce_out_reg.yaml",
+                "peers/bounce_out_noacc.yaml",
+                "peers/bounce_dir_out_missing/peer.yaml",
             ]
             for peer_rel in outside_cases:
                 entry = {"peer": peer_rel, "file": None, "sha256": None}

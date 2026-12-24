@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1916,7 +1917,7 @@ class ConfigService:
         return (eloop is not None and exc.errno == eloop) or getattr(exc, "winerror", None) == 1921
 
     def _resolve_in_root_loop(self, candidate: Path) -> Path | None:
-        """Verifies a circular symlink stays strictly within `self.root.root` on every hop."""
+        """Verifies a circular or unresolvable peer path stays strictly within `self.root.root` on every hop."""
         root = self.root.root
         try:
             rel = candidate.relative_to(root)
@@ -1939,10 +1940,13 @@ class ConfigService:
                 continue
             nxt = cur / part
             try:
-                is_link = os.path.islink(nxt)
+                st = os.lstat(nxt)
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                cur = nxt
+                continue
             except OSError:
                 return None
-            if not is_link:
+            if not stat.S_ISLNK(st.st_mode):
                 cur = nxt
                 continue
             if any(link == nxt for link, _ in active):
@@ -1968,38 +1972,25 @@ class ConfigService:
                 remaining = list(target.parts) + remaining
         return cur if cur.is_relative_to(root) else None
 
-    def _resolve_strict_or_loop(self, path: Path) -> tuple[Path, bool] | None:
-        """Resolves `path` with `os.path.realpath(..., strict=True)`, checking loops via `_resolve_in_root_loop`."""
-        try:
-            resolved = Path(os.path.realpath(path, strict=True))
-        except (FileNotFoundError, NotADirectoryError, PermissionError):
-            return None
-        except OSError as exc:
-            if self._is_symlink_loop_error(exc):
-                loop_resolved = self._resolve_in_root_loop(path)
-                return (path, True) if loop_resolved is None else (loop_resolved, False)
-            return path, True
-        except ValueError:
-            return path, True
-        return resolved, not resolved.is_relative_to(self.root.root)
-
     def _resolve_peer_candidate(self, relative: str, entry: dict) -> tuple[Path, bool]:
         """Resolves a launcher-reported `peer_files` entry relative to `self.root.root` and flags root escapes."""
         candidate, rejected = self._peer_candidate_path(relative, entry.get("file"), entry.get("peer"))
         if rejected or candidate is None:
             raw = entry.get("peer") if isinstance(entry.get("peer"), str) else str(entry.get("file") or "")
             return Path(raw) if raw else self.root.root, True
-        direct = self._resolve_strict_or_loop(candidate)
-        if direct is not None:
-            return direct
         try:
-            loose = Path(os.path.realpath(candidate, strict=False))
-        except (OSError, ValueError):
+            resolved = Path(os.path.realpath(candidate, strict=True))
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            in_root = self._resolve_in_root_loop(candidate)
+            return (candidate, True) if in_root is None else (in_root, False)
+        except OSError as exc:
+            if self._is_symlink_loop_error(exc):
+                in_root = self._resolve_in_root_loop(candidate)
+                return (candidate, True) if in_root is None else (in_root, False)
             return candidate, True
-        if not loose.is_relative_to(self.root.root):
-            return loose, True
-        rechecked = self._resolve_strict_or_loop(loose)
-        return (loose, False) if rechecked is None else rechecked
+        except ValueError:
+            return candidate, True
+        return resolved, not resolved.is_relative_to(self.root.root)
 
     def _ensure_peer_files_in_root(
         self,
