@@ -204,7 +204,7 @@ TEST_CASE(peer_start_config_standalone_peer_checks_reserved_arguments_including_
     doc.base_dir = "/abs/tools";
     const ParticipantConfig p = make_standalone_participant(*ok_peer.peer, doc);
     CHECK(p.name == "Diag");
-    CHECK(p.describe && p.valid && !p.manual && p.role == ParticipantRole::Ecu);
+    CHECK(p.describe && !p.required && p.valid && !p.manual && p.role == ParticipantRole::Ecu);
     CHECK(p.peer_resolved_path == doc.resolved_path);
     CHECK(p.base_dir == doc.base_dir);
 }

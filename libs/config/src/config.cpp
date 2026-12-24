@@ -961,7 +961,7 @@ ParticipantConfig make_standalone_participant(const PeerConfig& peer, const Peer
     p.name = peer.name;
     p.command = peer.command;
     p.describe = true;
-    p.required = true;
+    p.required = false;
     p.enabled = true;
     p.left_out_by_variant = false;
     p.manual = false;
