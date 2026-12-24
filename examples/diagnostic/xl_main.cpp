@@ -46,8 +46,7 @@ int main(int argc, char** argv)
     int exitCode = cli::kExitSetupFailed;
     try
     {
-        const DirectXlRunResult result = run_direct_xl(options);
-        exitCode = result.exit_code;
+        exitCode = run_direct_xl(options);
     }
     catch (const std::exception& e)
     {

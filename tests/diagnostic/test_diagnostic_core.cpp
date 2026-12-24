@@ -62,6 +62,7 @@ class ScriptedPort final : public Port
 {
 public:
     SendResult send_result = SendResult::Accepted;
+    std::optional<std::uint32_t> fail_id;
     TransmitCapabilities caps = TransmitCapabilities::None;
     std::vector<TimedFrame> sent;
     std::vector<std::uint64_t> sent_tokens;
@@ -116,6 +117,10 @@ public:
 
     SendResult send(const TimedFrame& frame, std::uint64_t token) override
     {
+        if (fail_id && frame.frame.id == *fail_id)
+        {
+            return SendResult::Failed;
+        }
         if (send_result != SendResult::Accepted)
         {
             return send_result;
@@ -414,45 +419,74 @@ TEST_CASE(send_failures_token_correlation_and_no_retry)
         CHECK_EQ(client.statistics().terminal_count(), 1u);
     }
 
-    // 4. Local transmit token is distinct from payload correlation byte: transmit failure of another
-    //    frame (e.g. a response frame whose token equals 0 or kInitialCorrelation) never terminates
-    //    the pending diagnostic request.
+    // 4. Same-step transmit failure of a separate response frame (0x709) on the same RawChannel
+    //    never terminates the pending 0x701 diagnostic request — even when the unrelated frame
+    //    reuses token 0, 1, 4096 (same token as the diagnostic request), or 4097.
+    for (const std::uint64_t otherToken :
+         {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{4096}, std::uint64_t{4097}})
     {
         ScriptedPort port;
         port.caps = TransmitCapabilities::Correlated;
+        port.fail_id = kResponseId;
         RawChannel channel;
         std::vector<DiagnosticResult> outcomes;
         DiagnosticClient client(channel, DiagnosticOptions{.on_result = [&](const DiagnosticResult& r) { outcomes.push_back(r); }});
         Host host;
         host.add(channel, port);
-        host.set_application([&](SimTime now) { client.step(now); });
+        host.set_application([&](SimTime now) {
+            client.step(now);
+            if (now == at(100ms))
+            {
+                // Same step on the same RawChannel: 0x701 is accepted by the port, 0x709 fails in flush().
+                CHECK(channel.send(Frame::standard(kResponseId, {kInitialCorrelation}), otherToken) ==
+                      vehicle_sil::can::RawSendStatus::Ok);
+            }
+        });
 
         host.step(at(0ms));
         host.step(at(100ms));
+        CHECK_EQ(port.sent.size(), 1u);
+        CHECK_EQ(port.sent[0].frame.id, kRequestId);
         CHECK_EQ(port.sent_tokens.size(), 1u);
-        CHECK(port.sent_tokens[0] != 0u);
-        CHECK(port.sent_tokens[0] != kInitialCorrelation);
+        CHECK_EQ(port.sent_tokens[0], 4096u);
+        CHECK(client.has_pending());
 
-        for (const std::uint64_t otherToken : {std::uint64_t{0}, static_cast<std::uint64_t>(kInitialCorrelation)})
-        {
-            PortEvent unrelatedFail;
-            unrelatedFail.kind = PortEvent::Kind::TransmitFailed;
-            unrelatedFail.time = at(105ms);
-            unrelatedFail.id = kResponseId;
-            unrelatedFail.send_time = at(100ms);
-            unrelatedFail.token = otherToken;
-            unrelatedFail.correlated = true;
-            port.inject_event(unrelatedFail);
-        }
+        // Also inject a correlated PortEvent::TransmitFailed for 0x709 and a stale send_time 0x701
+        // failure with the same token to verify (token, id, send_time) matching on both paths.
+        PortEvent unrelatedPortFail;
+        unrelatedPortFail.kind = PortEvent::Kind::TransmitFailed;
+        unrelatedPortFail.time = at(105ms);
+        unrelatedPortFail.id = kResponseId;
+        unrelatedPortFail.send_time = at(100ms);
+        unrelatedPortFail.token = otherToken;
+        unrelatedPortFail.correlated = true;
+        port.inject_event(unrelatedPortFail);
+
+        PortEvent staleReqFail;
+        staleReqFail.kind = PortEvent::Kind::TransmitFailed;
+        staleReqFail.time = at(106ms);
+        staleReqFail.id = kRequestId;
+        staleReqFail.send_time = at(90ms);
+        staleReqFail.token = port.sent_tokens[0];
+        staleReqFail.correlated = true;
+        port.inject_event(staleReqFail);
+
+        // Next step delivers the flush() Failed event for 0x709 and both injected TransmitFailed events.
         host.step(at(110ms));
+        CHECK_EQ(channel.statistics().transmit_failed, 3u);
         CHECK(client.has_pending());
         CHECK(outcomes.empty());
 
+        // Valid response at 115 ms succeeds once.
         port.inject_frame(TimedFrame{at(115ms), Frame::standard(kResponseId, {kInitialCorrelation})});
         host.step(at(120ms));
         CHECK(!client.has_pending());
         CHECK_EQ(outcomes.size(), 1u);
         CHECK(outcomes[0].outcome == RequestOutcome::Succeeded);
+        CHECK(outcomes[0].finished_at == at(115ms));
+        CHECK_EQ(client.statistics().succeeded, 1u);
+        CHECK_EQ(client.statistics().send_failed, 0u);
+        CHECK_EQ(client.statistics().timed_out, 0u);
         CHECK_EQ(client.statistics().terminal_count(), 1u);
     }
 

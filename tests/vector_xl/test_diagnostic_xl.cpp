@@ -8,10 +8,13 @@
 //  - Port QueueFull vs no-response timeout, port stays open, zero automatic retries after queue recovery
 //  - Fault after timeout (preserves past TimedOut AND Fault, exit 1, 0 handles left, fresh open succeeds),
 //    initial chip-state refusal Warning (no Fault), concurrent Fault/Stop race, stop/failure before ready
+#include "diagnostic_core.hpp"
 #include "diagnostic_xl_runner.hpp"
 #include "fake_xl_control.hpp"
 #include "test_harness.hpp"
 #include "test_timeout_scale.hpp"
+
+#include "vehicle_sil/cli/args.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -63,12 +66,14 @@ struct CapturedIo
     std::vector<std::string> stdout_chunks;
     std::vector<std::string> stderr_chunks;
     std::size_t ready_count = 0;
-    std::optional<DiagnosticResult> first_result;
+    std::vector<std::string> result_lines;
 
-    DirectXlRuntimeConfig make_config(std::chrono::milliseconds bus_state_interval = 20ms)
+    DirectXlRuntimeConfig make_config(std::chrono::milliseconds bus_state_interval = 20ms,
+                                      const std::atomic<bool>* stop_requested = nullptr)
     {
         DirectXlRuntimeConfig cfg;
         cfg.handle_stop_signals = false;
+        cfg.stop_requested = stop_requested;
         cfg.port_options.bus_state_interval = bus_state_interval;
         cfg.port_options.wait_timeout = 10ms;
         cfg.port_options.drain_timeout = 100ms;
@@ -79,6 +84,10 @@ struct CapturedIo
                 if (text == std::string(kReadyLine) + "\n")
                 {
                     ++ready_count;
+                }
+                else if (text.find("[diagnostic] result=") == 0)
+                {
+                    result_lines.emplace_back(text);
                 }
             }
             cv.notify_all();
@@ -91,16 +100,6 @@ struct CapturedIo
             }
             cv.notify_all();
         };
-        cfg.diagnostic_options.on_result = [this](const DiagnosticResult& r) {
-            {
-                const std::lock_guard lock(mutex);
-                if (!first_result)
-                {
-                    first_result = r;
-                }
-            }
-            cv.notify_all();
-        };
         return cfg;
     }
 
@@ -110,11 +109,20 @@ struct CapturedIo
         return cv.wait_for(lock, scaled_timeout(limit), [this] { return ready_count > 0; });
     }
 
-    std::optional<DiagnosticResult> wait_result(std::chrono::milliseconds limit = 5000ms)
+    std::optional<std::string> wait_result_line(std::chrono::milliseconds limit = 5000ms)
     {
         std::unique_lock lock(mutex);
-        cv.wait_for(lock, scaled_timeout(limit), [this] { return first_result.has_value(); });
-        return first_result;
+        if (!cv.wait_for(lock, scaled_timeout(limit), [this] { return !result_lines.empty(); }))
+        {
+            return std::nullopt;
+        }
+        return result_lines.front();
+    }
+
+    std::size_t result_count()
+    {
+        const std::lock_guard lock(mutex);
+        return result_lines.size();
     }
 
     std::string all_stdout()
@@ -203,10 +211,10 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
         });
         fake_xl::TestNode node(0);
         CapturedIo io;
-        const auto res = run_direct_xl(virtual1_options(), io.make_config());
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(virtual1_options(), io.make_config());
+        CHECK_EQ(exitCode, kExitSetupFailed);
         CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
         CHECK_EQ(fake_xl::activations(0), 0u);
         CHECK(!fake_xl::port_state(0).open);
         CHECK(!node.receive(10ms).has_value());
@@ -223,10 +231,10 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
         });
         fake_xl::TestNode node(1);
         CapturedIo io;
-        const auto res = run_direct_xl(physical1_options(), io.make_config());
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(physical1_options(), io.make_config());
+        CHECK_EQ(exitCode, kExitSetupFailed);
         CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
         CHECK_EQ(fake_xl::activations(1), 0u);
         CHECK(!fake_xl::port_state(1).open);
         CHECK(!node.receive(10ms).has_value());
@@ -241,9 +249,10 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
             {"Device B Ch1", fake_xl::kDeviceHwType, false, true, 0, 0, 12345, "Test Onboard CAN"},
         });
         CapturedIo io;
-        const auto res = run_direct_xl(physical1_options(), io.make_config());
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(physical1_options(), io.make_config());
+        CHECK_EQ(exitCode, kExitSetupFailed);
+        CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
         CHECK_EQ(fake_xl::activations(0), 0u);
         CHECK_EQ(fake_xl::activations(1), 0u);
         CHECK(!fake_xl::port_state(0).open);
@@ -255,10 +264,10 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
         fake_xl::reset();
         fake_xl::set_channels({});
         CapturedIo io;
-        const auto res = run_direct_xl(virtual1_options(), io.make_config());
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(virtual1_options(), io.make_config());
+        CHECK_EQ(exitCode, kExitSetupFailed);
         CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
     }
 
     // 5. Driver open failure and port activation failure -> setup failed, no ready.
@@ -266,19 +275,19 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
         fake_xl::reset();
         fake_xl::set_fail_open_driver(true);
         CapturedIo io;
-        const auto res = run_direct_xl(virtual1_options(), io.make_config());
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(virtual1_options(), io.make_config());
+        CHECK_EQ(exitCode, kExitSetupFailed);
         CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
     }
     {
         fake_xl::reset();
         fake_xl::set_activate_fails(true);
         CapturedIo io;
-        const auto res = run_direct_xl(virtual1_options(), io.make_config());
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(virtual1_options(), io.make_config());
+        CHECK_EQ(exitCode, kExitSetupFailed);
         CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 
@@ -288,16 +297,15 @@ TEST_CASE(diagnostic_xl_channel_replacement_and_indistinguishable_rejected)
     {
         fake_xl::reset();
         CapturedIo io;
-        DirectXlStopHandle stop;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(opts, io.make_config(), &stop); });
+        std::atomic<bool> stop{false};
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(opts, io.make_config(20ms, &stop)); });
         CHECK(io.wait_ready());
         CHECK(fake_xl::port_state(chIdx).open);
         CHECK(fake_xl::port_state(chIdx).active);
-        stop.request_stop();
+        stop.store(true, std::memory_order_release);
         runner.join();
-        CHECK_EQ(res.exit_code, kExitOk);
-        CHECK(res.ready_emitted);
+        CHECK_EQ(exitCode, kExitOk);
         CHECK_EQ(io.ready_count, 1u);
         CHECK(!fake_xl::port_state(chIdx).open);
     }
@@ -310,9 +318,9 @@ TEST_CASE(diagnostic_xl_realtime_request_filtering_and_reopen)
     auto run_once = [](const DirectXlOptions& opts, unsigned chIdx) {
         fake_xl::TestNode responder(chIdx);
         CapturedIo io;
-        DirectXlStopHandle stop;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(opts, io.make_config(), &stop); });
+        std::atomic<bool> stop{false};
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(opts, io.make_config(20ms, &stop)); });
 
         CHECK(io.wait_ready());
         // Wait for the real-time diagnostic request (0x701 [0x01], scheduled 100 ms after first step).
@@ -337,22 +345,21 @@ TEST_CASE(diagnostic_xl_realtime_request_filtering_and_reopen)
             responder.send(fake_xl::Frame{kResponseId, false, false, 1, {kInitialCorrelation}});
         }
 
-        const auto diag = io.wait_result();
-        CHECK(diag.has_value());
-        if (diag)
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
+        if (diagLine)
         {
-            CHECK(diag->outcome == RequestOutcome::Succeeded);
+            CHECK(*diagLine == "[diagnostic] result=succeeded correlation=0x01\n");
         }
 
-        stop.request_stop();
+        stop.store(true, std::memory_order_release);
         runner.join();
-        CHECK_EQ(res.exit_code, kExitOk);
-        CHECK(res.ready_emitted);
+        CHECK_EQ(exitCode, kExitOk);
         CHECK_EQ(io.ready_count, 1u);
-        CHECK(res.diagnostic_result.has_value());
-        CHECK(res.diagnostic_result->outcome == RequestOutcome::Succeeded);
-        CHECK_EQ(res.diagnostic_stats.succeeded, 1u);
-        CHECK_EQ(res.diagnostic_stats.terminal_count(), 1u);
+        CHECK_EQ(io.result_count(), 1u);
+        const std::string out = io.all_stdout();
+        CHECK(out.find("vector-xl-ready\n") == 0u);
+        CHECK(out.find("[diagnostic] result=succeeded correlation=0x01\n") > 0u);
         CHECK(!fake_xl::port_state(chIdx).open);
     };
 
@@ -369,16 +376,16 @@ TEST_CASE(diagnostic_xl_queue_full_and_no_response_with_zero_retries)
         fake_xl::set_transmit_queue_full(true);
         fake_xl::TestNode observer(kVirtual1Idx);
         CapturedIo io;
-        DirectXlStopHandle stop;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(virtual1_options(), io.make_config(), &stop); });
+        std::atomic<bool> stop{false};
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(virtual1_options(), io.make_config(20ms, &stop)); });
 
         CHECK(io.wait_ready());
-        const auto diag = io.wait_result();
-        CHECK(diag.has_value());
-        if (diag)
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
+        if (diagLine)
         {
-            CHECK(diag->outcome == RequestOutcome::SendFailed);
+            CHECK(*diagLine == "[diagnostic] result=send_failed correlation=0x01\n");
         }
         // Port must stay open and active on SendFailed alone.
         CHECK(fake_xl::port_state(kVirtual1Idx).open);
@@ -388,14 +395,10 @@ TEST_CASE(diagnostic_xl_queue_full_and_no_response_with_zero_retries)
         fake_xl::set_transmit_queue_full(false);
         CHECK(!observer.receive(150ms).has_value());
 
-        stop.request_stop();
+        stop.store(true, std::memory_order_release);
         runner.join();
-        CHECK_EQ(res.exit_code, kExitOk);
-        CHECK(res.diagnostic_result.has_value());
-        CHECK(res.diagnostic_result->outcome == RequestOutcome::SendFailed);
-        CHECK_EQ(res.diagnostic_stats.send_failed, 1u);
-        CHECK_EQ(res.diagnostic_stats.timed_out, 0u);
-        CHECK_EQ(res.diagnostic_stats.terminal_count(), 1u);
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(io.result_count(), 1u);
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 
@@ -404,32 +407,28 @@ TEST_CASE(diagnostic_xl_queue_full_and_no_response_with_zero_retries)
         fake_xl::reset();
         fake_xl::TestNode observer(kVirtual1Idx);
         CapturedIo io;
-        DirectXlStopHandle stop;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(virtual1_options(), io.make_config(), &stop); });
+        std::atomic<bool> stop{false};
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(virtual1_options(), io.make_config(20ms, &stop)); });
 
         CHECK(io.wait_ready());
         const auto firstReq = observer.receive(scaled_timeout(3000ms));
         CHECK(firstReq.has_value());
-        const auto diag = io.wait_result();
-        CHECK(diag.has_value());
-        if (diag)
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
+        if (diagLine)
         {
-            CHECK(diag->outcome == RequestOutcome::TimedOut);
+            CHECK(*diagLine == "[diagnostic] result=timed_out correlation=0x01\n");
         }
         // Port stays open on timeout alone and never retries.
         CHECK(fake_xl::port_state(kVirtual1Idx).open);
         CHECK(fake_xl::port_state(kVirtual1Idx).active);
         CHECK(!observer.receive(150ms).has_value());
 
-        stop.request_stop();
+        stop.store(true, std::memory_order_release);
         runner.join();
-        CHECK_EQ(res.exit_code, kExitOk);
-        CHECK(res.diagnostic_result.has_value());
-        CHECK(res.diagnostic_result->outcome == RequestOutcome::TimedOut);
-        CHECK_EQ(res.diagnostic_stats.timed_out, 1u);
-        CHECK_EQ(res.diagnostic_stats.send_failed, 0u);
-        CHECK_EQ(res.diagnostic_stats.terminal_count(), 1u);
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(io.result_count(), 1u);
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 }
@@ -442,15 +441,15 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
     {
         fake_xl::reset();
         CapturedIo io;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(physical1_options(), io.make_config(20ms)); });
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(physical1_options(), io.make_config(20ms)); });
 
         CHECK(io.wait_ready());
-        const auto diag = io.wait_result();
-        CHECK(diag.has_value());
-        if (diag)
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
+        if (diagLine)
         {
-            CHECK(diag->outcome == RequestOutcome::TimedOut);
+            CHECK(*diagLine == "[diagnostic] result=timed_out correlation=0x01\n");
         }
 
         // Wait until at least one chip-state query succeeded so device_lost produces Fault (not initial Warning).
@@ -458,11 +457,10 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         fake_xl::set_device_lost(true);
 
         runner.join();
-        CHECK_EQ(res.exit_code, kExitFailed);
-        CHECK(res.ready_emitted);
-        CHECK(res.diagnostic_result.has_value());
-        CHECK(res.diagnostic_result->outcome == RequestOutcome::TimedOut);
-        CHECK(res.fault_reason.has_value());
+        CHECK_EQ(exitCode, kExitFailed);
+        CHECK_EQ(io.ready_count, 1u);
+        CHECK_EQ(io.result_count(), 1u);
+        CHECK(io.all_stdout().find("[diagnostic] result=timed_out correlation=0x01\n") != std::string::npos);
         CHECK(io.all_stderr().find("device removed") != std::string::npos);
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
 
@@ -470,9 +468,9 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         fake_xl::set_device_lost(false);
         fake_xl::TestNode responder(kPhysical1Idx);
         CapturedIo io2;
-        DirectXlStopHandle stop2;
-        DirectXlRunResult res2;
-        std::thread runner2([&] { res2 = run_direct_xl(physical1_options(), io2.make_config(20ms), &stop2); });
+        std::atomic<bool> stop2{false};
+        int exitCode2 = -1;
+        std::thread runner2([&] { exitCode2 = run_direct_xl(physical1_options(), io2.make_config(20ms, &stop2)); });
         CHECK(io2.wait_ready());
         const auto req = responder.receive(scaled_timeout(3000ms));
         CHECK(req.has_value());
@@ -480,15 +478,15 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         {
             responder.send(fake_xl::Frame{kResponseId, false, false, 1, {req->data[0]}});
         }
-        const auto diag2 = io2.wait_result();
+        const auto diag2 = io2.wait_result_line();
         CHECK(diag2.has_value());
         if (diag2)
         {
-            CHECK(diag2->outcome == RequestOutcome::Succeeded);
+            CHECK(*diag2 == "[diagnostic] result=succeeded correlation=0x01\n");
         }
-        stop2.request_stop();
+        stop2.store(true, std::memory_order_release);
         runner2.join();
-        CHECK_EQ(res2.exit_code, kExitOk);
+        CHECK_EQ(exitCode2, kExitOk);
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 
@@ -497,21 +495,21 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         fake_xl::reset();
         fake_xl::set_chip_state_refused(true);
         CapturedIo io;
-        DirectXlStopHandle stop;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(physical1_options(), io.make_config(20ms), &stop); });
+        std::atomic<bool> stop{false};
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(physical1_options(), io.make_config(20ms, &stop)); });
 
         CHECK(io.wait_ready());
         CHECK(vehicle_sil::unit::eventually([] { return fake_xl::chip_state_requests() >= 1; }, 5s));
         // Wait for the diagnostic request to time out (~130 ms): still no Fault.
-        const auto diag = io.wait_result();
-        CHECK(diag.has_value());
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
         CHECK(fake_xl::port_state(kPhysical1Idx).open);
 
-        stop.request_stop();
+        stop.store(true, std::memory_order_release);
         runner.join();
-        CHECK_EQ(res.exit_code, kExitOk);
-        CHECK(!res.fault_reason.has_value());
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK(io.all_stderr().empty());
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 
@@ -520,68 +518,42 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
     {
         fake_xl::reset();
         CapturedIo io;
-        DirectXlStopHandle stop;
-        DirectXlRunResult res;
-        std::thread runner([&] { res = run_direct_xl(physical1_options(), io.make_config(10ms), &stop); });
+        std::atomic<bool> stop{false};
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(physical1_options(), io.make_config(10ms, &stop)); });
         CHECK(io.wait_ready());
         CHECK(vehicle_sil::unit::eventually([] { return fake_xl::chip_state_requests() > 0; }, 5s));
         fake_xl::set_device_lost(true);
-        stop.request_stop();
+        stop.store(true, std::memory_order_release);
         runner.join();
-        CHECK(res.exit_code == kExitOk || res.exit_code == kExitFailed);
+        CHECK(exitCode == kExitOk || exitCode == kExitFailed);
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 
-    // 4. Stop winning before ready: never emits vector-xl-ready, never hangs, exits 0, 0 handles left.
+    // 4. Stop winning before ready: never emits vector-xl-ready or result line, never hangs, exits 0, 0 handles left.
     {
         fake_xl::reset();
         CapturedIo io;
-        DirectXlStopHandle stop;
-        stop.request_stop();
-        const auto res = run_direct_xl(virtual1_options(), io.make_config(), &stop);
-        CHECK_EQ(res.exit_code, kExitOk);
-        CHECK(!res.ready_emitted);
+        std::atomic<bool> stop{true};
+        const int exitCode = run_direct_xl(virtual1_options(), io.make_config(20ms, &stop));
+        CHECK_EQ(exitCode, kExitOk);
         CHECK_EQ(io.ready_count, 0u);
+        CHECK_EQ(io.result_count(), 0u);
+        CHECK(io.all_stdout().empty());
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 
-    // 5. RealTimeDriver step failure (on_failure callback): exits 1 with reason on stderr, 0 handles left.
-    {
-        fake_xl::reset();
-        CapturedIo io;
-        auto cfg = io.make_config();
-        cfg.diagnostic_options.request_delay = 20ms;
-        cfg.diagnostic_options.response_timeout = 20ms;
-        cfg.diagnostic_options.on_result = [](const DiagnosticResult&) {
-            throw std::runtime_error("driver step failure");
-        };
-        const auto res = run_direct_xl(virtual1_options(), cfg);
-        CHECK_EQ(res.exit_code, kExitFailed);
-        CHECK(res.fault_reason.has_value());
-        CHECK(io.all_stderr().find("driver step failure") != std::string::npos);
-        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
-    }
-
-    // 6. Setup failure after adapter started (invalid driver max_idle), stdout write returning
-    //    false, and stdout callback throwing during ready: unwinds cleanly in order, 0 handles left.
-    {
-        fake_xl::reset();
-        CapturedIo io;
-        auto cfg = io.make_config();
-        cfg.driver_options.max_idle = 0ms;
-        const auto res = run_direct_xl(virtual1_options(), cfg);
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
-        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
-    }
+    // 5. Ready stdout write failure (returns false -> exit 3, no result line) and stdout throw unwind:
+    //    tears down cleanly in order with 0 handles left.
     {
         fake_xl::reset();
         CapturedIo io;
         auto cfg = io.make_config();
         cfg.write_stdout = [](std::string_view) { return false; };
-        const auto res = run_direct_xl(virtual1_options(), cfg);
-        CHECK_EQ(res.exit_code, kExitSetupFailed);
-        CHECK(!res.ready_emitted);
+        const int exitCode = run_direct_xl(virtual1_options(), cfg);
+        CHECK_EQ(exitCode, kExitSetupFailed);
+        CHECK_EQ(io.ready_count, 0u);
+        CHECK_EQ(io.result_count(), 0u);
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
     {

@@ -91,8 +91,9 @@ struct DiagnosticOptions
 ///
 /// Rules:
 /// - Schedules one request at first_step + request_delay. Never automatically retries.
-/// - Local transmit token (`tx_token`) is distinct from the 1-byte frame correlation value so an
-///   unrelated transmit failure (e.g. a response frame) never terminates the pending request.
+/// - Local transmit token (`tx_token`) is matched together with CAN ID (`kRequestId`) and
+///   `send_time` so an unrelated transmit failure on the same RawChannel (e.g. a response frame
+///   even with the same token) never terminates the pending request.
 /// - A response is accepted iff format == Standard, id == 0x709, length == 1,
 ///   data[0] == correlation, and send_time <= ts < send_time + response_timeout (compared as
 ///   SimTime directly; exact deadline ts == send_time + response_timeout is expired).
@@ -132,14 +133,28 @@ public:
     }
 
     [[nodiscard]] bool has_pending() const noexcept { return pending_.has_value(); }
-    [[nodiscard]] const std::optional<DiagnosticResult>& last_result() const noexcept { return last_result_; }
     [[nodiscard]] RequestOutcome last_outcome() const noexcept
     {
-        return last_result_ ? last_result_->outcome : RequestOutcome::None;
+        if (stats_.succeeded > 0)
+        {
+            return RequestOutcome::Succeeded;
+        }
+        if (stats_.timed_out > 0)
+        {
+            return RequestOutcome::TimedOut;
+        }
+        if (stats_.send_failed > 0)
+        {
+            return RequestOutcome::SendFailed;
+        }
+        return RequestOutcome::None;
     }
     [[nodiscard]] const DiagnosticStatistics& statistics() const noexcept { return stats_; }
 
 private:
+    // Start local transmit token well outside 0 and 1-byte correlation values.
+    static constexpr std::uint64_t kRequestTxToken = 0x1000u;
+
     struct PendingRequest
     {
         std::uint64_t tx_token = 0;   ///< Local RawChannel::send() token (distinct from payload byte).
@@ -152,9 +167,8 @@ private:
     {
         request_issued_ = true;
         ++stats_.requests_attempted;
-        const std::uint64_t tx_token = next_tx_token_++;
         const can::Frame frame = can::Frame::standard(kRequestId, {correlation});
-        const can::RawSendStatus status = channel_.send(frame, tx_token);
+        const can::RawSendStatus status = channel_.send(frame, kRequestTxToken);
         if (status != can::RawSendStatus::Ok)
         {
             // Immediate rejection (QueueFull / InvalidFrame): RawChannel emits no TransmitEvent.
@@ -162,7 +176,7 @@ private:
             return;
         }
         pending_ = PendingRequest{
-            .tx_token = tx_token,
+            .tx_token = kRequestTxToken,
             .correlation = correlation,
             .send_time = now,
             .deadline = now + options_.response_timeout,
@@ -175,7 +189,7 @@ private:
         {
             return;
         }
-        if (event.token != pending_->tx_token)
+        if (event.token != pending_->tx_token || event.id != kRequestId || event.send_time != pending_->send_time)
         {
             return;
         }
@@ -217,15 +231,14 @@ private:
         case RequestOutcome::SendFailed: ++stats_.send_failed; break;
         case RequestOutcome::None: break;
         }
-        last_result_ = DiagnosticResult{
-            .outcome = outcome,
-            .send_time = send_time,
-            .finished_at = finished_at,
-            .correlation = correlation,
-        };
         if (options_.on_result)
         {
-            options_.on_result(*last_result_);
+            options_.on_result(DiagnosticResult{
+                .outcome = outcome,
+                .send_time = send_time,
+                .finished_at = finished_at,
+                .correlation = correlation,
+            });
         }
     }
 
@@ -233,10 +246,7 @@ private:
     DiagnosticOptions options_;
     std::optional<SimTime> first_step_;
     bool request_issued_ = false;
-    // Start local transmit tokens well outside 0 and 1-byte correlation values.
-    std::uint64_t next_tx_token_ = 0x1000u;
     std::optional<PendingRequest> pending_;
-    std::optional<DiagnosticResult> last_result_;
     DiagnosticStatistics stats_{};
 };
 

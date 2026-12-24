@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "diagnostic_xl_runner.hpp"
+#include "diagnostic_core.hpp"
 
 #include "vehicle_sil/can/host.hpp"
 #include "vehicle_sil/can/raw_channel.hpp"
 #include "vehicle_sil/can_bridge/external_port_adapter.hpp"
+#include "vehicle_sil/cli/args.hpp"
 #include "vehicle_sil/cli/console.hpp"
 #include "vehicle_sil/step/real_time_clock.hpp"
 #include "vehicle_sil/step/real_time_driver.hpp"
@@ -11,6 +13,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <exception>
@@ -248,21 +251,21 @@ struct DirectRunState
 {
     std::mutex mutex;
     std::condition_variable cv;
-    bool first_app_step_reached = false;
+    std::atomic<bool> first_step_reached{false};
     std::optional<std::string> failure_reason;
-    std::optional<DiagnosticResult> recorded_result;
+    std::optional<DiagnosticResult> pending_result;
 
     void notify_first_step() noexcept
     {
+        if (first_step_reached.load(std::memory_order_relaxed))
+        {
+            return;
+        }
         {
             const std::lock_guard lock(mutex);
-            if (first_app_step_reached)
-            {
-                return;
-            }
-            first_app_step_reached = true;
+            first_step_reached.store(true, std::memory_order_release);
         }
-        cv.notify_all();
+        cv.notify_one();
     }
 
     void notify_failure(const std::string& reason) noexcept
@@ -276,7 +279,7 @@ struct DirectRunState
                     failure_reason = reason.empty() ? std::string("external port fault") : reason;
                 }
             }
-            cv.notify_all();
+            cv.notify_one();
         }
         catch (...)
         {
@@ -285,77 +288,15 @@ struct DirectRunState
 
     void notify_result(const DiagnosticResult& result) noexcept
     {
-        try
         {
-            {
-                const std::lock_guard lock(mutex);
-                recorded_result = result;
-            }
-            cv.notify_all();
+            const std::lock_guard lock(mutex);
+            pending_result = result;
         }
-        catch (...)
-        {
-        }
+        cv.notify_one();
     }
-};
-
-struct ScopedStopHandleBinding
-{
-    DirectXlStopHandle* handle = nullptr;
-    ScopedStopHandleBinding(DirectXlStopHandle* h, std::mutex* m, std::condition_variable* cv) : handle(h)
-    {
-        if (handle != nullptr)
-        {
-            handle->attach_waiter(m, cv);
-        }
-    }
-    ~ScopedStopHandleBinding()
-    {
-        if (handle != nullptr)
-        {
-            handle->detach_waiter();
-        }
-    }
-    ScopedStopHandleBinding(const ScopedStopHandleBinding&) = delete;
-    ScopedStopHandleBinding& operator=(const ScopedStopHandleBinding&) = delete;
 };
 
 } // namespace
-
-void DirectXlStopHandle::request_stop() noexcept
-{
-    stop_.store(true, std::memory_order_release);
-    // Keep waiter_mutex_ held across notify_all() so detach_waiter() (and destruction of the
-    // waiter's DirectRunState) cannot run concurrently with notify_all(). Lock order is strictly
-    // waiter_mutex_ -> state.mutex; detach_waiter/attach_waiter never hold state.mutex.
-    const std::lock_guard lock(waiter_mutex_);
-    if (target_mutex_ != nullptr && target_cv_ != nullptr)
-    {
-        {
-            const std::lock_guard stateLock(*target_mutex_);
-        }
-        target_cv_->notify_all();
-    }
-}
-
-bool DirectXlStopHandle::stop_requested() const noexcept
-{
-    return stop_.load(std::memory_order_acquire);
-}
-
-void DirectXlStopHandle::attach_waiter(std::mutex* mutex, std::condition_variable* cv) noexcept
-{
-    const std::lock_guard lock(waiter_mutex_);
-    target_mutex_ = mutex;
-    target_cv_ = cv;
-}
-
-void DirectXlStopHandle::detach_waiter() noexcept
-{
-    const std::lock_guard lock(waiter_mutex_);
-    target_mutex_ = nullptr;
-    target_cv_ = nullptr;
-}
 
 std::string direct_xl_usage()
 {
@@ -470,8 +411,7 @@ DirectXlOptions parse_direct_xl_options(const std::vector<std::string_view>& arg
     return options;
 }
 
-DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& config,
-                                DirectXlStopHandle* stop_handle)
+int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& config)
 {
     const auto writeOut = [&](std::string_view text) -> bool {
         if (config.write_stdout)
@@ -489,17 +429,15 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
         cli::write_text(stderr, text);
     };
 
-    DirectXlRunResult result;
-
     // 1. Notification state, signal guard, and clock declared FIRST so they outlive all threads
     //    and joins on both normal exit and exception unwind.
     DirectRunState state;
     ScopedStopSignals signals(config.handle_stop_signals);
-    ScopedStopHandleBinding handleBinding(stop_handle, &state.mutex, &state.cv);
     step::SteadyRealTimeClock clock;
 
     const auto stopRequested = [&]() noexcept {
-        return signals.signal_received() || (stop_handle != nullptr && stop_handle->stop_requested());
+        return signals.signal_received() ||
+               (config.stop_requested != nullptr && config.stop_requested->load(std::memory_order_acquire));
     };
 
     // 2. Resource ownership order (reverse destruction order guarantees ordered cleanup on any unwind):
@@ -512,8 +450,8 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
     std::unique_ptr<can::Host> host;
     std::unique_ptr<step::RealTimeDriver> rt_driver;
 
-    // Ordered owner teardown: driver.stop -> adapter.close -> snapshot -> port destroy -> driver release.
-    const auto teardown = [&](bool captureDiagnostic) noexcept {
+    // Ordered owner teardown: driver.stop -> adapter.close -> port destroy -> driver release.
+    const auto teardown = [&]() noexcept {
         if (rt_driver)
         {
             rt_driver->stop();
@@ -521,11 +459,6 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
         if (adapter)
         {
             adapter->close();
-        }
-        if (captureDiagnostic && diagnostic)
-        {
-            result.diagnostic_result = diagnostic->last_result();
-            result.diagnostic_stats = diagnostic->statistics();
         }
         rt_driver.reset();
         host.reset();
@@ -554,124 +487,96 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
         adapter = std::make_unique<can_bridge::ExternalPortAdapter>(*xl_port, clock, std::move(adapterOptions));
 
         channel = std::make_unique<can::RawChannel>();
-        DiagnosticOptions diagOptions = config.diagnostic_options;
-        auto userOnResult = std::move(diagOptions.on_result);
-        diagOptions.on_result = [&state, userOnResult = std::move(userOnResult)](const DiagnosticResult& r) {
-            state.notify_result(r);
-            if (userOnResult)
-            {
-                userOnResult(r);
-            }
-        };
-        diagnostic = std::make_unique<DiagnosticClient>(*channel, std::move(diagOptions));
+        diagnostic = std::make_unique<DiagnosticClient>(
+            *channel, DiagnosticOptions{.on_result = [&state](const DiagnosticResult& r) { state.notify_result(r); }});
 
         host = std::make_unique<can::Host>();
         host->add(*channel, *adapter);
-        host->set_application([diag = diagnostic.get(), &state, signalled = false](SimTime now) mutable {
+        host->set_application([diag = diagnostic.get(), &state](SimTime now) {
             diag->step(now);
-            if (!signalled)
-            {
-                signalled = true;
-                state.notify_first_step();
-            }
+            state.notify_first_step();
         });
 
-        step::RealTimeDriverOptions driverOptions = config.driver_options;
+        step::RealTimeDriverOptions driverOptions;
         driverOptions.on_failure = onFailure;
         rt_driver = std::make_unique<step::RealTimeDriver>(*host, clock, std::move(driverOptions));
         rt_driver->start();
     }
     catch (const std::exception& e)
     {
-        teardown(false);
+        teardown();
         writeErr("error: " + std::string(e.what()) + "\n");
-        result.exit_code = cli::kExitSetupFailed;
-        return result;
+        return cli::kExitSetupFailed;
     }
 
     // 3. Ready gate: emit 'vector-xl-ready' once from the owner thread only after port activation
     //    and the first Host application step completed normally, with no stop or fault winning first.
-    bool shouldEmitReady = false;
+    //    Cross-thread events (first step, fault, result) wake cv immediately; bounded wait_for polls
+    //    the async-signal-safe stop flag (POSIX signal handlers cannot lock or notify a cv).
+    bool readyEmitted = false;
     {
         std::unique_lock lock(state.mutex);
-        while (!state.first_app_step_reached && !state.failure_reason && !stopRequested())
+        while (!state.cv.wait_for(lock, kSignalPollInterval, [&] {
+            return state.first_step_reached.load(std::memory_order_acquire) || state.failure_reason.has_value() ||
+                   stopRequested();
+        }))
         {
-            state.cv.wait_for(lock, kSignalPollInterval);
         }
-        shouldEmitReady = state.first_app_step_reached && !state.failure_reason && !stopRequested();
+        readyEmitted = state.first_step_reached.load(std::memory_order_acquire) && !state.failure_reason &&
+                       !stopRequested();
     }
 
     bool readyWriteFailed = false;
-    if (shouldEmitReady)
+    if (readyEmitted && !writeOut(std::string(kReadyLine) + "\n"))
     {
-        if (!writeOut(std::string(kReadyLine) + "\n"))
-        {
-            writeErr("error: failed to write vector-xl-ready to stdout\n");
-            readyWriteFailed = true;
-        }
-        else
-        {
-            result.ready_emitted = true;
-        }
+        writeErr("error: failed to write vector-xl-ready to stdout\n");
+        readyWriteFailed = true;
+        readyEmitted = false;
     }
-
-    bool resultPrinted = false;
-    const auto emitResultOnce = [&](const DiagnosticResult& r) {
-        if (!resultPrinted)
-        {
-            resultPrinted = true;
-            static_cast<void>(writeOut(format_result_line(r)));
-        }
-    };
 
     // 4. Running wait: stay active (keeping the port open & monitored even after timeout/send_failed)
     //    until a stop request or a runtime fault/driver failure arrives.
-    if (result.ready_emitted)
+    if (readyEmitted)
     {
         std::unique_lock lock(state.mutex);
         while (true)
         {
-            if (state.recorded_result && !resultPrinted)
+            if (state.pending_result)
             {
-                const DiagnosticResult snap = *state.recorded_result;
+                const DiagnosticResult snap = *state.pending_result;
+                state.pending_result.reset();
                 lock.unlock();
-                emitResultOnce(snap);
+                static_cast<void>(writeOut(format_result_line(snap)));
                 lock.lock();
             }
             if (state.failure_reason || stopRequested())
             {
                 break;
             }
-            state.cv.wait_for(lock, kSignalPollInterval);
+            state.cv.wait_for(lock, kSignalPollInterval, [&] {
+                return state.pending_result.has_value() || state.failure_reason.has_value() || stopRequested();
+            });
         }
     }
 
     // 5. Ordered owner teardown; `clock` and `state` stay alive throughout all joins.
-    teardown(true);
-    {
-        const std::lock_guard lock(state.mutex);
-        result.fault_reason = state.failure_reason;
-    }
+    teardown();
 
-    if (result.ready_emitted && result.diagnostic_result)
+    if (readyEmitted && state.pending_result)
     {
-        emitResultOnce(*result.diagnostic_result);
+        static_cast<void>(writeOut(format_result_line(*state.pending_result)));
     }
 
     if (readyWriteFailed)
     {
-        result.exit_code = cli::kExitSetupFailed;
+        return cli::kExitSetupFailed;
     }
-    else if (result.fault_reason)
+    if (state.failure_reason)
     {
-        writeErr("error: " + *result.fault_reason + "\n");
-        result.exit_code = cli::kExitFailed;
+        writeErr("error: " + *state.failure_reason + "\n");
+        return cli::kExitFailed;
     }
-    else
-    {
-        result.exit_code = cli::kExitOk;
-    }
-    return result;
+    return cli::kExitOk;
 }
 
 void finish_direct_xl_console_close([[maybe_unused]] int exit_code) noexcept
