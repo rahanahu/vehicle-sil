@@ -13,8 +13,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -218,4 +221,168 @@ TEST_CASE(external_port_adapter_closes_while_the_driver_runs)
     driver.stop();
     CHECK(!driver.failed());
     CHECK_EQ(external.transmitted().size(), sent);
+}
+
+TEST_CASE(external_port_adapter_forwards_only_fault_and_protects_callback)
+{
+    using vehicle_sil::can_bridge::ExternalCanEvent;
+    using vehicle_sil::can_bridge::ExternalPortAdapterOptions;
+
+    // 1. Default (empty on_fault): Fault is safely ignored.
+    {
+        FakeExternalPort external;
+        ManualRealTimeClock clock(at(1ms));
+        ExternalPortAdapter adapter(external, clock);
+        ExternalCanEvent fault;
+        fault.kind = ExternalEventKind::Fault;
+        fault.detail = "device removed without callback";
+        external.deliver_event(fault);
+        CHECK(adapter.is_open());
+    }
+
+    // 2. With on_fault: only Fault fires; Warning/BusState/TransmitUnsent/Frame/ErrorFrame/Overrun do not.
+    //    Borrowed detail is copied before the caller buffer is overwritten.
+    {
+        FakeExternalPort external;
+        ManualRealTimeClock clock(at(2ms));
+        std::vector<std::string> faults;
+        ExternalPortAdapterOptions opts;
+        opts.on_fault = [&](const std::string& detail) { faults.push_back(detail); };
+        ExternalPortAdapter adapter(external, clock, std::move(opts));
+
+        ExternalCanEvent warning;
+        warning.kind = ExternalEventKind::Warning;
+        warning.detail = "initial chip state unsupported";
+        external.deliver_event(warning);
+
+        ExternalCanEvent busState;
+        busState.kind = ExternalEventKind::BusState;
+        busState.bus_state.level = vehicle_sil::can_bridge::ExternalBusState::Level::BusOff;
+        external.deliver_event(busState);
+
+        ExternalCanEvent unsent;
+        unsent.kind = ExternalEventKind::TransmitUnsent;
+        unsent.count = 3;
+        external.deliver_event(unsent);
+
+        external.deliver(ExternalEventKind::Frame, vehicle_sil::unit::extended_frame(0x18FF0010, {1}));
+        external.deliver(ExternalEventKind::OwnTransmission, vehicle_sil::unit::extended_frame(0x18FF0011, {2}));
+        external.deliver(ExternalEventKind::ErrorFrame);
+        external.deliver(ExternalEventKind::Overrun);
+        CHECK(faults.empty());
+
+        std::string transient = "XL channel stopped working (device removed?)";
+        ExternalCanEvent fault;
+        fault.kind = ExternalEventKind::Fault;
+        fault.detail = transient;
+        external.deliver_event(fault);
+        // Overwrite the source buffer immediately after delivery: the captured string must stay intact.
+        transient.assign(transient.size(), 'X');
+        CHECK_EQ(faults.size(), 1u);
+        CHECK(faults[0] == "XL channel stopped working (device removed?)");
+    }
+
+    // 3. Exceptions thrown by on_fault (std::exception and non-std) never escape the receive handler.
+    {
+        FakeExternalPort external;
+        ManualRealTimeClock clock(at(3ms));
+        int calls = 0;
+        ExternalPortAdapterOptions opts;
+        opts.on_fault = [&](const std::string&) {
+            ++calls;
+            if (calls == 1)
+            {
+                throw std::runtime_error("callback boom");
+            }
+            throw 42;
+        };
+        ExternalPortAdapter adapter(external, clock, std::move(opts));
+
+        ExternalCanEvent fault;
+        fault.kind = ExternalEventKind::Fault;
+        fault.detail = "fault 1";
+        external.deliver_event(fault);
+        fault.detail = "fault 2";
+        external.deliver_event(fault);
+        CHECK_EQ(calls, 2);
+    }
+}
+
+TEST_CASE(external_port_adapter_on_fault_ready_before_start_and_safe_on_close_race)
+{
+    using vehicle_sil::can_bridge::ExternalCanEvent;
+    using vehicle_sil::can_bridge::ExternalCanPort;
+    using vehicle_sil::can_bridge::ExternalPortAdapterOptions;
+
+    // 1. A Fault delivered synchronously inside external_.start() sees the initialized on_fault callback.
+    class ImmediateFaultPort final : public ExternalCanPort
+    {
+    public:
+        void start(EventHandler handler) override
+        {
+            ExternalCanEvent fault;
+            fault.kind = ExternalEventKind::Fault;
+            fault.detail = "fault during start";
+            handler(fault);
+        }
+        void stop() noexcept override {}
+        TransmitResult transmit(const SilKit::Services::Can::CanFrame&) override { return TransmitResult::Failed; }
+        std::string last_error() const override { return "fault during start"; }
+    };
+
+    {
+        ImmediateFaultPort external;
+        ManualRealTimeClock clock(at(1ms));
+        std::string received;
+        ExternalPortAdapterOptions opts;
+        opts.on_fault = [&](const std::string& detail) { received = detail; };
+        ExternalPortAdapter adapter(external, clock, std::move(opts));
+        CHECK(received == "fault during start");
+    }
+
+    // 2. Concurrent Fault delivery and close() from another thread: no race, no crash, no deadlock.
+    {
+        FakeExternalPort external;
+        ManualRealTimeClock clock(at(1ms));
+        std::mutex faultMutex;
+        std::condition_variable faultCv;
+        std::size_t faultCount = 0;
+        std::string lastDetail;
+
+        ExternalPortAdapterOptions opts;
+        opts.on_fault = [&](const std::string& detail) {
+            {
+                const std::lock_guard lock(faultMutex);
+                ++faultCount;
+                lastDetail = detail;
+            }
+            faultCv.notify_all();
+        };
+        ExternalPortAdapter adapter(external, clock, std::move(opts));
+
+        std::atomic<bool> stopSender{false};
+        std::thread receiver([&] {
+            while (!stopSender.load(std::memory_order_acquire))
+            {
+                std::string msg = "concurrent fault";
+                ExternalCanEvent fault;
+                fault.kind = ExternalEventKind::Fault;
+                fault.detail = msg;
+                external.deliver_event(fault);
+            }
+        });
+
+        {
+            std::unique_lock lock(faultMutex);
+            CHECK(faultCv.wait_for(lock, 10s, [&] { return faultCount > 0; }));
+        }
+        adapter.close();
+        stopSender.store(true, std::memory_order_release);
+        receiver.join();
+
+        const std::lock_guard lock(faultMutex);
+        CHECK(faultCount > 0u);
+        CHECK(lastDetail == "concurrent fault");
+        CHECK(!adapter.is_open());
+    }
 }

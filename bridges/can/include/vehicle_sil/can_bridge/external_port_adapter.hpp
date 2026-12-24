@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <string>
 
 namespace vehicle_sil::can_bridge {
 
@@ -22,6 +24,11 @@ struct ExternalPortAdapterOptions
     std::size_t inbox_capacity = 1024;
     /// Event inbox (> 0, allocated once).
     std::size_t event_capacity = 1024;
+    /// Optional callback invoked on the external port's receive thread when the port reports
+    /// ExternalEventKind::Fault, with a copy of the fault detail. Only Fault is forwarded (not
+    /// Warning, BusState, or TransmitUnsent). The callback must not call close(), stop(), join,
+    /// transmit, or GUI functions; any exception it throws is caught and ignored. Empty by default.
+    std::function<void(const std::string& detail)> on_fault{};
 };
 
 /// What an ExternalPortAdapter has seen. Counters only grow.
@@ -87,6 +94,7 @@ private:
 
     ExternalCanPort& external_;
     can::RealTimeReceiver receiver_;
+    const std::function<void(const std::string&)> on_fault_;
     std::mutex lifecycle_mutex_;
     std::atomic<bool> open_{false};
 

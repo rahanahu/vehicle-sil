@@ -29,6 +29,11 @@ struct EcuMainOptions
     /// the whole time passes only if the launcher has gone or is of a version that does not
     /// answer. 0: do not wait. A negative value fails the set-up (exit code 3).
     std::chrono::milliseconds last_word_wait{500};
+    /// Opt-in declaration for --describe: when true, appends ecu_executable::kFeatureVectorXlDirect
+    /// ("vector-xl-direct") to "features". Expresses the contract of a paired direct Vector XL
+    /// executable only; does not represent Vector XL DLL or hardware availability and is never
+    /// enabled automatically for general ECUs.
+    bool vector_xl_direct = false;
 };
 
 /// The main() of an executable that is one ECU, set up by `set_up` (called once with the ECU,

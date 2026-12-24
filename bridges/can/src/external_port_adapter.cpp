@@ -9,7 +9,9 @@ namespace vehicle_sil::can_bridge {
 
 ExternalPortAdapter::ExternalPortAdapter(ExternalCanPort& external, const step::RealTimeClock& clock,
                                          ExternalPortAdapterOptions options)
-  : external_(external), receiver_(clock, options.inbox_capacity, options.event_capacity)
+  : external_(external),
+    receiver_(clock, options.inbox_capacity, options.event_capacity),
+    on_fault_(std::move(options.on_fault))
 {
     const std::lock_guard lock(lifecycle_mutex_);
     external_.start([this](const ExternalCanEvent& event) { on_event(event); });
@@ -66,11 +68,24 @@ void ExternalPortAdapter::on_event(const ExternalCanEvent& event)
         external_overruns_.fetch_add(1, std::memory_order_relaxed);
         receiver_.report_overflow(0);
         return;
-    case ExternalEventKind::BusState:
     case ExternalEventKind::Fault:
+        if (on_fault_)
+        {
+            try
+            {
+                // Copy the borrowed detail on the spot; never let exceptions escape the receive thread.
+                const std::string detail(event.detail);
+                on_fault_(detail);
+            }
+            catch (...)
+            {
+            }
+        }
+        return;
+    case ExternalEventKind::BusState:
     case ExternalEventKind::TransmitUnsent:
     case ExternalEventKind::Warning:
-        // Not passed on: the adapter's users read the bus through frames and error frames only.
+        // Not passed on: only Fault is forwarded via options.on_fault.
         return;
     }
 }
