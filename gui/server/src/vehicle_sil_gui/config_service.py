@@ -12,6 +12,7 @@ notifications (`on_config_saved`, `ensure_usable`, `not_closing`, `facts`) are i
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -1909,6 +1910,58 @@ class ConfigService:
             return None
         return resolved, file_stat, digest
 
+    def _resolve_in_root_loop(self, candidate: Path) -> Path | None:
+        """Verifies a circular symlink stays strictly within `self.root.root` on every hop."""
+        root = self.root.root
+        try:
+            rel = candidate.relative_to(root)
+        except ValueError:
+            return None
+        cur = root
+        remaining = list(rel.parts)
+        visited: set[tuple[Path, tuple[str, ...]]] = set()
+        hops = 0
+        while remaining:
+            part = remaining.pop(0)
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if cur == root:
+                    return None
+                cur = cur.parent
+                continue
+            nxt = cur / part
+            try:
+                is_link = os.path.islink(nxt)
+            except OSError:
+                return None
+            if not is_link:
+                cur = nxt
+                continue
+            state = (nxt, tuple(remaining))
+            if state in visited:
+                return nxt
+            visited.add(state)
+            hops += 1
+            if hops > 64:
+                return None
+            try:
+                target = Path(os.readlink(nxt))
+            except OSError:
+                return None
+            if target.anchor:
+                if not target.is_absolute():
+                    return None
+                try:
+                    target_rel = target.relative_to(root)
+                except ValueError:
+                    return None
+                cur = root
+                remaining = list(target_rel.parts) + remaining
+            else:
+                remaining = list(target.parts) + remaining
+        return cur if cur.is_relative_to(root) else None
+
     def _resolve_peer_candidate(self, relative: str, entry: dict) -> tuple[Path, bool]:
         """Resolves a launcher-reported `peer_files` entry relative to `self.root.root` and flags root escapes."""
         candidate, rejected = self._peer_candidate_path(relative, entry.get("file"), entry.get("peer"))
@@ -1916,8 +1969,21 @@ class ConfigService:
             raw = entry.get("peer") if isinstance(entry.get("peer"), str) else str(entry.get("file") or "")
             return Path(raw) if raw else self.root.root, True
         try:
-            resolved = candidate.resolve(strict=False)
-        except (OSError, RuntimeError, ValueError):
+            resolved = candidate.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            try:
+                resolved = candidate.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                return candidate, True
+        except RuntimeError:
+            loop_resolved = self._resolve_in_root_loop(candidate)
+            return (candidate, True) if loop_resolved is None else (loop_resolved, False)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", None):
+                loop_resolved = self._resolve_in_root_loop(candidate)
+                return (candidate, True) if loop_resolved is None else (loop_resolved, False)
+            return candidate, True
+        except ValueError:
             return candidate, True
         return resolved, not resolved.is_relative_to(self.root.root)
 

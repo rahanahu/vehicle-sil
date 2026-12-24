@@ -562,3 +562,112 @@ TEST_CASE(peer_reference_legacy_saved_description_without_working_directory_is_n
     CHECK(!bPeerLive.passed());
     CHECK(lines(bPeerLive.findings).find("step-mismatch") != std::string::npos);
 }
+
+TEST_CASE(direct_write_descriptions_pins_pre_describe_working_directory_across_symlink_retarget)
+{
+#ifndef _WIN32
+    const fs::path root = scratch("direct_write_desc_symlink_retarget");
+    const fs::path dirA = root / "A";
+    const fs::path dirB = root / "B";
+    fs::create_directories(dirA);
+    fs::create_directories(dirB);
+
+    const fs::path current = root / "current";
+    const fs::path aliasA = root / "aliasA";
+    fs::create_symlink(dirA, current);
+    fs::create_symlink(dirA, aliasA);
+
+    const fs::path armed = root / "armed";
+    const fs::path script = root / "describe_and_retarget.sh";
+    {
+        std::ofstream(script)
+            << "#!/bin/sh\n"
+               "set -eu\n"
+               "cat \"$1\"\n"
+               "if [ -f \"$4\" ]; then\n"
+               "    rm -f \"$4\"\n"
+               "    rm -f \"$2\"\n"
+               "    ln -s \"$3\" \"$2\"\n"
+               "fi\n";
+        fs::permissions(script, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
+        std::ofstream(armed) << "1\n";
+
+        std::ofstream(dirA / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":10000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(dirB / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":20000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+
+        const std::string cmdLine = "[\"" + process::utf8_from_path(fs::absolute(script)) +
+                                    "\", \"desc.json\", \"" + process::utf8_from_path(fs::absolute(current)) +
+                                    "\", \"" + process::utf8_from_path(fs::absolute(dirB)) + "\", \"" +
+                                    process::utf8_from_path(fs::absolute(armed)) + "\"]";
+        const std::string directSim =
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - { name: CAN1, kind: can }\n"
+            "participants:\n"
+            "  - name: Engine\n"
+            "    step_ms: 10\n"
+            "    command: " +
+            cmdLine + "\n";
+        std::ofstream(dirA / "sim.yaml") << directSim;
+        std::ofstream(dirB / "sim.yaml") << directSim;
+        std::ofstream(dirB / "peer.yaml") << "vehicle_sil_peer: 1\nname: Engine\ncommand: " << cmdLine << "\n";
+        std::ofstream(dirB / "peer-sim.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - peer: peer.yaml\n"
+               "    step_ms: 10\n";
+    }
+
+    // Run --write-descriptions through current/sim.yaml while current -> A; the child retargets
+    // current -> B deterministically after reading A/desc.json and before exiting.
+    const fs::path snapshot = root / "snapshot.json";
+    RunRequest writeReq;
+    writeReq.host.config = process::utf8_from_path(current / "sim.yaml");
+    writeReq.host.write_descriptions = process::utf8_from_path(snapshot);
+    const Checked written = check_file(writeReq);
+    CHECK(written.passed());
+    CHECK(written.participants.size() == 1);
+    CHECK(written.participants[0].status == ParticipantStatus::Described);
+    CHECK(fs::equivalent(current, dirB));
+
+    // Saved working_directory must stay pinned to A (where --describe actually ran), not B.
+    const SavedDescriptions parsed = read_saved_descriptions(snapshot);
+    CHECK(parsed.problem.empty() && parsed.entries.size() == 1);
+    CHECK(parsed.entries[0].working_directory == canonical_directory_utf8(dirA));
+
+    // B (direct, peer-referenced, and current/sim.yaml now targeting B) must NOT reuse A's snapshot.
+    for (const fs::path& bCfg : {dirB / "sim.yaml", dirB / "peer-sim.yaml", current / "sim.yaml"})
+    {
+        RunRequest cachedB;
+        cachedB.host.config = process::utf8_from_path(bCfg);
+        cachedB.host.descriptions = process::utf8_from_path(snapshot);
+        const Checked res = check_file(cachedB);
+        CHECK(res.participants.size() == 1);
+        CHECK(res.participants[0].status == ParticipantStatus::NotDescribed);
+    }
+
+    // Live check on B direct and B peer catches the actual 10ms vs 20ms step-mismatch.
+    for (const fs::path& bCfg : {dirB / "sim.yaml", dirB / "peer-sim.yaml"})
+    {
+        RunRequest liveB;
+        liveB.host.config = process::utf8_from_path(bCfg);
+        const Checked res = check_file(liveB);
+        CHECK(!res.passed());
+        CHECK(lines(res.findings).find("step-mismatch") != std::string::npos);
+    }
+
+    // Same-entity aliases pointing to A still reuse the saved snapshot cleanly.
+    for (const fs::path& aCfg : {dirA / "sim.yaml", aliasA / "sim.yaml"})
+    {
+        RunRequest reuseA;
+        reuseA.host.config = process::utf8_from_path(aCfg);
+        reuseA.host.descriptions = process::utf8_from_path(snapshot);
+        const Checked res = check_file(reuseA);
+        CHECK(res.passed());
+        CHECK(res.participants.size() == 1);
+        CHECK(res.participants[0].status == ParticipantStatus::Described);
+    }
+#endif
+}

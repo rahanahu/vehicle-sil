@@ -240,7 +240,8 @@ struct Executables
     std::string unusable{};
 };
 
-Executables executables_for(const RunHost& host, const std::filesystem::path& directory)
+Executables executables_for(const RunHost& host, const std::filesystem::path& directory,
+                            std::string default_working_directory)
 {
     if (host.descriptions.empty())
     {
@@ -248,7 +249,7 @@ Executables executables_for(const RunHost& host, const std::filesystem::path& di
                            bridge_tools(host.tool_directory, host.describe_timeout), {}};
     }
     SavedDescriptions saved = read_saved_descriptions(process::path_from_utf8(host.descriptions));
-    return Executables{describe_from_saved(std::move(saved.entries), canonical_directory_utf8(directory)),
+    return Executables{describe_from_saved(std::move(saved.entries), std::move(default_working_directory)),
                        std::nullopt, std::move(saved.problem)};
 }
 
@@ -1001,10 +1002,13 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         report.findings.push_back(std::move(*ignored));
     }
     const std::filesystem::path base = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
-    const std::filesystem::path absBase = std::filesystem::absolute(base);
+    const std::string defaultWorkingDirectory = canonical_directory_utf8(base);
+    const std::filesystem::path absBase =
+        defaultWorkingDirectory.empty() ? std::filesystem::absolute(base)
+                                        : process::path_from_utf8(defaultWorkingDirectory);
     // As vehicle_sil_launch run starts them: in the directory of the configuration file (or the
     // peer definition file's directory for peer-referenced participants).
-    const Executables executables = executables_for(host, absBase);
+    const Executables executables = executables_for(host, absBase, defaultWorkingDirectory);
     if (!executables.unusable.empty())
     {
         report.findings.push_back(config::Finding{config::Severity::Note, "descriptions-not-used",
@@ -1021,6 +1025,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         config::ParticipantResult result{};
         std::optional<config::Finding> finding{};
         std::optional<std::size_t> task_index{};
+        std::string working_directory{};
     };
     std::vector<PreparedParticipant> prepared;
     prepared.reserve(report.config->participants.size());
@@ -1094,6 +1099,8 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         std::vector<std::string> arguments =
             config::expand_placeholders(std::vector<std::string>(p.command.begin() + 1, p.command.end()), "", "");
         arguments.insert(arguments.end(), {"--describe", "--name", p.name});
+        entry.working_directory =
+            p.base_dir.empty() ? defaultWorkingDirectory : canonical_directory_utf8(p.base_dir);
         entry.task_index = tasks.size();
         tasks.push_back(detail::DescribeTask{i, &p, executable, std::move(arguments)});
     }
@@ -1133,19 +1140,14 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                 {
                     entry.result.status = config::ParticipantStatus::Described;
                     entry.result.ecu = std::move(outcome.ecu);
-                    if (slot.before && slot.before == slot.after)
+                    if (slot.before && slot.before == slot.after && !entry.working_directory.empty())
                     {
-                        const std::string working_directory =
-                            canonical_directory_utf8(p.base_dir.empty() ? absBase : p.base_dir);
-                        if (!working_directory.empty())
-                        {
-                            SavedDescription& saved = described.emplace_back();
-                            saved.name = p.name;
-                            saved.command = p.command;
-                            saved.executable = *slot.before;
-                            saved.working_directory = working_directory;
-                            saved.output = slot.run->standard_output;
-                        }
+                        SavedDescription& saved = described.emplace_back();
+                        saved.name = p.name;
+                        saved.command = p.command;
+                        saved.executable = *slot.before;
+                        saved.working_directory = entry.working_directory;
+                        saved.output = slot.run->standard_output;
                     }
                 }
             }

@@ -1409,3 +1409,124 @@ def test_resolve_run_resident_prepare_does_not_mix_preflight_peers_into_cache(tm
             await svc.cleanup()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX symlinks required")
+def test_peer_circular_symlink_in_root_vs_outside_and_bounce_unit(tmp_path: Path) -> None:
+    """Distinguishes in-root circular peer symlinks (unreadable, sha=None) from outside-root
+    and bounce-outside circular symlinks (400 outside-root) identically on Python 3.12/3.13/3.14."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService, _compute_inputs_sha256
+    from vehicle_sil_gui.launcher import Launcher
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    (root / "peers").mkdir(parents=True)
+    outside.mkdir()
+
+    resolved_peers = (root / "peers").resolve()
+    resolved_outside = outside.resolve()
+
+    # 1. Inside-root circular symlinks (self, mutual relative, mutual absolute, directory loop)
+    (root / "peers" / "self.yaml").symlink_to("self.yaml")
+    (root / "peers" / "mut_a.yaml").symlink_to("mut_b.yaml")
+    (root / "peers" / "mut_b.yaml").symlink_to("mut_a.yaml")
+    (root / "peers" / "abs_a.yaml").symlink_to(resolved_peers / "abs_b.yaml")
+    (root / "peers" / "abs_b.yaml").symlink_to(resolved_peers / "abs_a.yaml")
+    (root / "peers" / "dir_loop").symlink_to("dir_loop")
+
+    # 2. Outside-root circular symlinks (relative and absolute targets)
+    (outside / "out_self.yaml").symlink_to("out_self.yaml")
+    (root / "peers" / "to_out_rel.yaml").symlink_to("../../outside/out_self.yaml")
+    (root / "peers" / "to_out_abs.yaml").symlink_to(resolved_outside / "out_self.yaml")
+
+    # 3. Bounce circular symlinks: root -> outside -> root (relative, absolute, and directory bounce)
+    (root / "peers" / "bounce_rel.yaml").symlink_to("../../outside/bounce_rel_out.yaml")
+    (outside / "bounce_rel_out.yaml").symlink_to("../root/peers/bounce_rel.yaml")
+    (root / "peers" / "bounce_abs.yaml").symlink_to(resolved_outside / "bounce_abs_out.yaml")
+    (outside / "bounce_abs_out.yaml").symlink_to(resolved_peers / "bounce_abs.yaml")
+    (root / "peers" / "bounce_dir").symlink_to("../../outside/bounce_dir_out")
+    (outside / "bounce_dir_out").symlink_to("../root/peers/bounce_dir")
+
+    sim_text = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n  - peer: peers/self.yaml\n"
+    )
+    sim_file = root / "sim.yaml"
+    sim_file.write_text(sim_text, encoding="utf-8")
+
+    launcher = Launcher(TEXT_LAUNCHER)
+    launcher.usable = True
+    launcher._stamp = ("fake", 1)
+
+    active_peer = {"name": "peers/self.yaml"}
+
+    async def runner(argv: list[str], request: Path, descriptions: Path | None, text: bytes | None):
+        peer_name = active_peer["name"]
+        checked_bytes = text if text is not None else sim_file.read_bytes()
+        cur_bytes = sim_file.read_bytes()
+        inputs_sha = _compute_inputs_sha256(sha(checked_bytes), [(peer_name, "", "unreadable")])
+        compared_sha = _compute_inputs_sha256(sha(cur_bytes), [(peer_name, "", "unreadable")])
+        rec = {"peer": peer_name, "file": None, "sha256": None}
+        return 1, {
+            "result": "failed",
+            "commands": "same" if "--compare-commands" in argv else None,
+            "participants": [],
+            "networks": [{"name": "CAN1"}],
+            "findings": [{"severity": "error", "code": "peer-file", "message": "circular symlink"}],
+            "file_sha256": sha(checked_bytes),
+            "inputs_sha256": inputs_sha,
+            "peer_files": [rec],
+            "compared_peer_files": [rec],
+            "compared_inputs_sha256": compared_sha,
+            "hot_eligibility": {"eligible": True, "reason": None, "message": None},
+        }
+
+    async def scenario() -> None:
+        svc = ConfigService(root, launcher, check_runner=runner, command_changes_allowed=True)
+        try:
+            in_root_cases = [
+                "peers/self.yaml",
+                "peers/mut_a.yaml",
+                "peers/abs_a.yaml",
+                "peers/dir_loop/child.yaml",
+            ]
+            for peer_rel in in_root_cases:
+                entry = {"peer": peer_rel, "file": None, "sha256": None}
+                resolved, outside_flag = svc._resolve_peer_candidate("sim.yaml", entry)
+                assert not outside_flag, f"expected in-root for {peer_rel}, got outside"
+                assert resolved.is_relative_to(svc.root.root)
+                verified = svc._ensure_peer_files_in_root("sim.yaml", {"peer_files": [entry]})
+                assert len(verified) == 1
+                assert svc._verify_peer_entries_unchanged_sync("sim.yaml", verified)
+
+                active_peer["name"] = peer_rel
+                stamp = _compute_inputs_sha256(sha(sim_file.read_bytes()), [(peer_rel, "", "unreadable")])
+                saved = await svc.save_config({"file": "sim.yaml", "text": sim_text, "stamp": stamp})
+                assert saved["file"] == "sim.yaml"
+
+            outside_cases = [
+                "peers/to_out_rel.yaml",
+                "peers/to_out_abs.yaml",
+                "peers/bounce_rel.yaml",
+                "peers/bounce_abs.yaml",
+                "peers/bounce_dir/child.yaml",
+            ]
+            for peer_rel in outside_cases:
+                entry = {"peer": peer_rel, "file": None, "sha256": None}
+                _, outside_flag = svc._resolve_peer_candidate("sim.yaml", entry)
+                assert outside_flag, f"expected outside-root for {peer_rel}"
+                with pytest.raises(Refused) as exc:
+                    svc._ensure_peer_files_in_root("sim.yaml", {"peer_files": [entry]})
+                assert (exc.value.status, exc.value.code) == (400, "outside-root")
+
+                active_peer["name"] = peer_rel
+                stamp = _compute_inputs_sha256(sha(sim_file.read_bytes()), [(peer_rel, "", "unreadable")])
+                with pytest.raises(Refused) as exc:
+                    await svc.save_config({"file": "sim.yaml", "text": sim_text, "stamp": stamp})
+                assert (exc.value.status, exc.value.code) == (400, "outside-root")
+        finally:
+            await svc.cleanup()
+
+    asyncio.run(scenario())
