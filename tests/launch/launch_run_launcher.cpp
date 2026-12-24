@@ -110,6 +110,8 @@ int main(int argc, char** argv)
             {"output_closed", output_closed},
             {"path", path},
             {"pause_step", pause_step},
+            {"peer_reference", peer_reference},
+            {"peer_reference_manual", peer_reference_manual},
             {"pre_start_pause_and_epoch_cas", pre_start_pause_and_epoch_cas},
             {"run_until_stdin", run_until_stdin},
             {"state_on_arrival", state_on_arrival},

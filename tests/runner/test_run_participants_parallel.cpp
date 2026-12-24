@@ -130,10 +130,14 @@ public:
     {
         push("participant:ended", name, std::to_string(status.code));
     }
-    void participant_manual(const std::string& name, const std::vector<std::string>&, const std::string&,
-                            const std::string& command_line,
+    void participant_manual(const std::string& name, const std::vector<std::string>& command,
+                            const std::string& working_directory, const std::string& command_line,
                             const std::vector<std::pair<std::string, std::string>>&) override
     {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            manual_events_.push_back(ManualEvent{name, command, working_directory, command_line});
+        }
         push("participant:manual", name, command_line);
     }
     void control_link(const std::string& name, std::string_view state, std::optional<std::size_t>,
@@ -157,10 +161,24 @@ public:
     void time(const TimeEvent&) override {}
     std::size_t waiting_events() const override { return 0; }
 
+    struct ManualEvent
+    {
+        std::string name;
+        std::vector<std::string> command;
+        std::string working_directory;
+        std::string command_line;
+    };
+
     std::vector<RecordedEvent> snapshot() const
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         return events_;
+    }
+
+    std::vector<ManualEvent> manual_snapshot() const
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return manual_events_;
     }
 
 private:
@@ -172,6 +190,7 @@ private:
 
     mutable std::mutex mutex_;
     std::vector<RecordedEvent> events_;
+    std::vector<ManualEvent> manual_events_;
 };
 
 /// Simulates process::Process ownership of a background reader thread: its destructor joins the
@@ -1121,4 +1140,140 @@ TEST_CASE(runner_parallel_real_posix_start_children_keeps_children_alive_on_main
         });
         CHECK(found);
     }
+}
+
+TEST_CASE(peer_reference_start_children_working_directories_and_manual_guidance)
+{
+    ScratchDir dir;
+    const fs::path vehicleDir = dir.path / "vehicle";
+    const fs::path dirA = dir.path / "peers" / "a";
+    const fs::path dirB = dir.path / "peers" / "b";
+    const fs::path bridgeDir = dir.path / "tools";
+    fs::create_directories(vehicleDir);
+    fs::create_directories(dirA);
+    fs::create_directories(dirB);
+    fs::create_directories(bridgeDir);
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+
+    // 0: Direct managed ECU (base_dir empty -> vehicleDir).
+    check.config->participants.push_back(make_ecu("DirectEcu"));
+    check.participants.push_back(make_checked_result(vehicleDir / "ecu"));
+
+    // 1: Peer A managed ECU (base_dir == dirA / "." -> dirA without dots).
+    ParticipantConfig peerA = make_ecu("PeerA");
+    peerA.peer = "../peers/a/peer.yaml";
+    peerA.base_dir = dirA / ".";
+    peerA.command = {"./ecu", "./rel.cfg", "--uri", "{registry_uri}"};
+    check.config->participants.push_back(peerA);
+    check.participants.push_back(make_checked_result(dirA / "ecu"));
+
+    // 2: Peer B managed ECU (base_dir == dirB -> dirB).
+    ParticipantConfig peerB = make_ecu("PeerB");
+    peerB.peer = "../peers/b/peer.yaml";
+    peerB.base_dir = dirB;
+    peerB.command = {"./ecu", "./rel.cfg", "--uri", "{registry_uri}"};
+    check.config->participants.push_back(peerB);
+    check.participants.push_back(make_checked_result(dirB / "ecu"));
+
+    // 3: Direct manual ECU (base_dir empty -> vehicleDir).
+    check.config->participants.push_back(make_ecu("ManualDirect", true, true, true));
+    check.participants.push_back(make_checked_result(vehicleDir / "manual_direct"));
+
+    // 4: Peer A manual ECU (base_dir == dirA -> dirA).
+    ParticipantConfig manualPeer = make_ecu("ManualPeer", true, true, true);
+    manualPeer.peer = "../peers/a/peer_manual.yaml";
+    manualPeer.base_dir = dirA;
+    manualPeer.command = {"./ecu", "./rel.cfg", "--uri", "{registry_uri}"};
+    check.config->participants.push_back(manualPeer);
+    check.participants.push_back(make_checked_result(dirA / "ecu"));
+
+    // 5: --connect bridge (working_directory must stay bridge_working_directory(tool_path)).
+    NetworkOutside bridgeSpec;
+    bridgeSpec.network = "CAN1";
+    bridgeSpec.target = "vcan0";
+    bridgeSpec.participant = "bridge.CAN1";
+    bridgeSpec.tool = "vehicle_sil_socketcan_bridge";
+    bridgeSpec.tool_path = bridgeDir / "vehicle_sil_socketcan_bridge";
+    bridgeSpec.arguments = std::vector<std::string>{"--interface", "vcan0"};
+    check.outside.push_back(bridgeSpec);
+
+    const RunPlan plan = plan_run(check, nullptr, vehicleDir, RunChoices{});
+    // RunPlan::base must stay the vehicle directory for the whole run.
+    CHECK(fs::equivalent(plan.base, vehicleDir));
+
+    RunObservers observers;
+    StopRequests stops;
+    RunControls controls(stops);
+    RecordingRunEvents events;
+    RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunParticipants participants(ctx, output, outcome, plan.base);
+
+    std::vector<fs::path> observed_workdirs(plan.config().participants.size());
+    std::vector<std::vector<std::string>> observed_args(plan.config().participants.size());
+    const runner::detail::StartTaskSpawner spawn = [&](std::size_t, const runner::detail::StartTask& task) -> long {
+        observed_workdirs[task.participant_index] = task.working_directory;
+        observed_args[task.participant_index] = task.arguments;
+        return static_cast<long>(8000 + task.participant_index);
+    };
+    const auto claim = [](std::size_t, std::size_t) {};
+
+    CHECK(participants.start_children_with("silkit://127.0.0.1:8500", RunParticipants::Which::Bridges, spawn, claim,
+                                           false, 1));
+    CHECK(participants.start_children_with("silkit://127.0.0.1:8500", RunParticipants::Which::Others, spawn, claim,
+                                           false, 1));
+
+    // Direct participant uses vehicleDir; PeerA uses dirA; PeerB uses dirB; bridge uses bridgeDir.
+    CHECK(fs::equivalent(observed_workdirs[0], vehicleDir));
+    CHECK(fs::equivalent(observed_workdirs[1], dirA));
+    CHECK(fs::equivalent(observed_workdirs[2], dirB));
+    CHECK(fs::equivalent(observed_workdirs[5], bridgeDir));
+    // Relative arguments in command[1..] are passed verbatim without path rewriting.
+    CHECK(!observed_args[1].empty());
+    check_text(observed_args[1][0], "./rel.cfg");
+    CHECK(!observed_args[2].empty());
+    check_text(observed_args[2][0], "./rel.cfg");
+    // RunPlan::base remains the vehicle directory.
+    CHECK(fs::equivalent(plan.base, vehicleDir));
+
+    // Manual participants: event working_directory and launcher text match per-participant base.
+    const std::vector<RecordingRunEvents::ManualEvent> manuals = events.manual_snapshot();
+    CHECK_EQ(manuals.size(), std::size_t{2});
+    check_text(manuals[0].name, "ManualDirect");
+    CHECK(fs::equivalent(process::path_from_utf8(manuals[0].working_directory), vehicleDir));
+    check_text(manuals[1].name, "ManualPeer");
+    CHECK(fs::equivalent(process::path_from_utf8(manuals[1].working_directory), dirA));
+    CHECK(manuals[1].command.size() >= 2);
+    check_text(manuals[1].command[1], "./rel.cfg");
+
+    fs::path nativeVehicleDir = fs::absolute(vehicleDir);
+    nativeVehicleDir.make_preferred();
+    fs::path nativeDirA = fs::absolute(dirA);
+    nativeDirA.make_preferred();
+    bool saw_direct_manual_dir = false;
+    bool saw_peer_manual_dir = false;
+    for (const RecordedEvent& ev : events.snapshot())
+    {
+        if (ev.kind == "log" && ev.source == runner::detail::kLauncherName)
+        {
+            if (ev.detail.find("not starting ManualDirect:") == 0 &&
+                ev.detail.find("In the directory " + process::utf8_from_path(nativeVehicleDir) + ", run:") !=
+                    std::string::npos)
+            {
+                saw_direct_manual_dir = true;
+            }
+            if (ev.detail.find("not starting ManualPeer:") == 0 &&
+                ev.detail.find("In the directory " + process::utf8_from_path(nativeDirA) + ", run:") !=
+                    std::string::npos)
+            {
+                saw_peer_manual_dir = true;
+            }
+        }
+    }
+    CHECK(saw_direct_manual_dir);
+    CHECK(saw_peer_manual_dir);
 }

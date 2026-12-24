@@ -658,6 +658,7 @@ bool RunParticipants::start_children_with(
         std::filesystem::path executable{};
         std::string written_executable{};
         std::vector<std::string> arguments{};
+        std::filesystem::path working_directory{};
     };
 
     const auto workDir = without_dots(std::filesystem::absolute(base_));
@@ -718,6 +719,8 @@ bool RunParticipants::start_children_with(
                                               ctx_.plan.ecu_start_margin.count());
         }
         const std::filesystem::path& checked_executable = ctx_.check.participants[i].executable;
+        const std::filesystem::path participantWorkDir =
+            p.base_dir.empty() ? workDir : without_dots(std::filesystem::absolute(p.base_dir));
         if (p.manual)
         {
             entries[i].kind = EntryKind::Manual;
@@ -726,6 +729,7 @@ bool RunParticipants::start_children_with(
             entries[i].written_executable =
                 p.command.empty() ? std::string{} : config::expand_placeholders({p.command.front()}, "", "").front();
             entries[i].arguments = std::move(arguments);
+            entries[i].working_directory = participantWorkDir;
             continue;
         }
 
@@ -735,9 +739,10 @@ bool RunParticipants::start_children_with(
         task.stops_on_failure = p.required || bridge;
         task.executable = executable;
         task.arguments = std::move(arguments);
-        // A bridge in its own directory (bridge_working_directory()), a participant of the file in
-        // the configuration file's.
-        task.working_directory = bridge ? config::bridge_working_directory(executable) : workDir;
+        // A bridge in its own directory (bridge_working_directory()), a peer-referenced participant
+        // in its peer definition file's directory, and a direct participant in the configuration
+        // file's directory.
+        task.working_directory = bridge ? config::bridge_working_directory(executable) : participantWorkDir;
         // Always, so that the value decides and not one that the launcher inherited: "1" if other
         // computers may reach the registry, although these participants connect to it at a loopback
         // address (uri_for_participants()), so that they do not listen on loopback only; else "0".
@@ -801,7 +806,8 @@ bool RunParticipants::start_children_with(
         case EntryKind::Manual:
             if (i < first_fatal_index)
             {
-                show_manual(p, entries[i].executable, entries[i].written_executable, entries[i].arguments, workDir);
+                show_manual(p, entries[i].executable, entries[i].written_executable, entries[i].arguments,
+                            entries[i].working_directory);
             }
             break;
         case EntryKind::Task:

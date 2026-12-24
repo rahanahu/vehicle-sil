@@ -791,3 +791,7 @@ void manual_samples(const Options& o);
 void traffic(const Options& o);
 void network_names(const Options& o);
 void j1939_nodes(const Options& o);
+
+// launch_run_peer_reference.cpp
+void peer_reference(const Options& o);
+void peer_reference_manual(const Options& o);
