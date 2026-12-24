@@ -1609,6 +1609,7 @@ TEST_CASE(check_scenario_with_cases_and_case_selection)
             okDesc.name = "Engine";
             okDesc.command = {"./ok_ecu"};
             okDesc.executable = *stamp;
+            okDesc.working_directory = canonical_directory_utf8(dir);
             okDesc.output =
                 "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(version()) + "\",\"name\":\"Engine\",\"step_ns\":10000000,"
                 "\"networks\":[],\"control\":{\"transport\":\"silkit\",\"wire_version\":2,\"wire_revision\":1},"
@@ -2165,6 +2166,7 @@ TEST_CASE(check_unselected_case_preserves_prior_config_and_scenario_findings)
     brakeDesc.name = "Brake";
     brakeDesc.command = {"./brake_ecu"};
     brakeDesc.executable = *stamp;
+    brakeDesc.working_directory = canonical_directory_utf8(dir);
     brakeDesc.output =
         "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(version()) + "\",\"name\":\"Brake\",\"step_ns\":10000000,"
         "\"networks\":[],\"control\":{\"transport\":\"silkit\",\"wire_version\":1,\"wire_revision\":0},"
@@ -2366,8 +2368,9 @@ TEST_CASE(check_file_validates_can_faults_across_config_scenario_and_request_wit
     dash_desc.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion),
                                      static_cast<int>(control::wire::kRevision)};
     std::vector<SavedDescription> saved(2);
-    saved[0] = SavedDescription{"Engine", {ecu_cmd}, *stamp, to_json(eng_desc)};
-    saved[1] = SavedDescription{"Dashboard", {ecu_cmd}, *stamp, to_json(dash_desc)};
+    const std::string saved_dir = canonical_directory_utf8(dir);
+    saved[0] = SavedDescription{"Engine", {ecu_cmd}, *stamp, to_json(eng_desc), saved_dir};
+    saved[1] = SavedDescription{"Dashboard", {ecu_cmd}, *stamp, to_json(dash_desc), saved_dir};
     CHECK(write_saved_descriptions(dir / "descriptions.json", saved).empty());
 
     const auto write_file = [&](const std::string& name, const std::string& content) {
