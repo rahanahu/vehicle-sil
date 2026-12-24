@@ -122,6 +122,11 @@ struct ParticipantRuntimeOptions
     LifecycleMode lifecycle_mode = LifecycleMode::Autonomous;
     /// Empty: no time synchronisation; the participant runs in wall-clock time.
     std::optional<VirtualTimeOptions> virtual_time{};
+    /// Opt-in initial-batch preparation hold for Autonomous virtual-time participants: holds
+    /// SIL Kit's asynchronous CommunicationReady until the named controller participant reaches
+    /// ReadyToRun or Running, then completes once. Empty (default): disabled.
+    /// Only valid with LifecycleMode::Autonomous and virtual_time set (std::invalid_argument otherwise).
+    std::optional<std::string> wait_for_controller_ready{};
 };
 
 /// Called once per simulation step with the step's start time and size. It runs on a SIL Kit
@@ -175,6 +180,8 @@ struct PeerStatus
 /// The destructor stops the lifecycle and disconnects. Anything that holds a pointer to a
 /// controller of this participant (e.g. vehicle_sil::can::SilKitCanPort, vehicle_sil::lin::LinMaster)
 /// must be closed or destroyed first.
+class SimulationController;
+
 class ParticipantRuntime
 {
 public:
@@ -407,6 +414,24 @@ public:
                        std::chrono::milliseconds timeout);
 
 private:
+    friend class SimulationController;
+    /// Claims the first stop reason under control_mutex_. When `reject_if_failed` is true, also
+    /// returns false if a failure has already been reported. When `wall_stop_ns` is non-null and
+    /// this call claims the stop, stores `stop_wall_ns` into `*wall_stop_ns` under control_mutex_
+    /// so concurrent abort()/stop() callers observe a consistent claim-and-timestamp pair.
+    bool claim_stop_reason(std::string_view reason, bool reject_if_failed,
+                           std::atomic<std::int64_t>* wall_stop_ns = nullptr,
+                           std::int64_t stop_wall_ns = -1) noexcept;
+    /// Controller-only (called from the F = T + 1 ns stop-sync callback under step_gate_):
+    /// claims a scheduled stop only if lifecycle is Running and no prior stop, abort, or failure
+    /// occurred, stores `stop_wall_ns` into `wall_stop_ns` under control_mutex_, then notifies
+    /// observers and delivers stop outside control_mutex_.
+    bool request_scheduled_stop(std::string_view reason, std::atomic<std::int64_t>& wall_stop_ns,
+                                std::int64_t stop_wall_ns) noexcept;
+    /// Controller-only (called from SimulationController::abort() before AbortSimulation()):
+    /// synchronously marks stop delivered and claims the stop slot so a concurrent F = T + 1 ns
+    /// stop-sync callback cannot claim a scheduled stop or send a competing lifecycle Stop().
+    void mark_aborted() noexcept;
     /// Gives a requested stop to the lifecycle once it can take it (Running, Paused, Error). A
     /// request waits for the first step with virtual time unless `now`. After a failure, `now`
     /// waits for the Error until `deadline`; otherwise it keeps the request.
@@ -415,6 +440,33 @@ private:
     [[nodiscard]] bool has_failed() const;
     /// @param replayed true for statuses re-read by resync_peers(): they never overwrite a newer one.
     void on_status(const SilKit::Services::Orchestration::ParticipantStatus& status, bool replayed);
+    /// Member wrapper for SIL Kit's asynchronous simulation step handler so re-registration inside
+    /// the step handler never dereferences captures of a destroyed lambda on return.
+    void run_async_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration);
+    /// Controller-only (called before start() when T == d > 1 ns): installs an initial H = 1 ns
+    /// async step handler that runs logical step (0, d) once before switching to the H = 1 ns
+    /// internal start-sync step.
+    void arm_initial_start_sync_step();
+    /// Controller-only (called from step 0 when T == d > 1 ns on SIL Kit's I/O thread):
+    /// re-registers the async step handler with duration T - 1 ns so the internal H = 1 ns sync
+    /// step arms the existing T / F = T + 1 ns stop-sync handler and completes H once without
+    /// entering on_step().
+    void arm_start_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step);
+    /// Handles H = 1 ns under step_gate_ without invoking on_step(), arming the existing T / F
+    /// stop-sync handler and completing H once.
+    void on_start_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step) noexcept;
+    /// Controller-only (called from step T - d on SIL Kit's I/O thread): re-registers the async
+    /// step handler with 1 ns duration so step T runs with logical step size and F = T + 1 ns
+    /// invokes `on_sync_step` with T's entry steady_clock timestamp without completing F.
+    void arm_stop_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step);
+    /// Handles F = T + 1 ns under step_gate_ without invoking on_step() or completing the step.
+    void on_stop_sync_step(std::int64_t stop_wall_ns,
+                           const std::function<void(std::int64_t)>& callback) noexcept;
+    /// Routes an unexpected timestamp, duration, or callback order in the armed stop-sync handler
+    /// to the existing step-failure path.
+    void fail_unexpected_stop_sync_step(std::chrono::nanoseconds raw_now, std::chrono::nanoseconds raw_duration,
+                                        std::chrono::nanoseconds expected_now,
+                                        std::chrono::nanoseconds expected_duration, bool unexpected_order) noexcept;
     /// @returns true to complete the step now, false if the StepHold holds it.
     bool on_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration);
     /// Runs the step handler; on an exception records step_error_, reports a SIL Kit error and
@@ -456,6 +508,12 @@ private:
     StepHold step_hold_;
     /// Runs added_communication_ready_ (the SIL Kit thread).
     void run_added_communication_ready();
+    /// Completes an open CommunicationReady handler once when CallerCompleted (or Open when forced
+    /// on pre-start cancellation/stop). Returns true if CommunicationReady is Completed.
+    bool try_complete_communication_ready(bool force) noexcept;
+    /// Disables steps, requests immediate stop upon Running, and releases any pending initial-batch
+    /// CommunicationReady hold after a pre-start cancellation or timeout.
+    void cancel_controller_hold() noexcept;
     /// From here on report_failure() gives a failure to SIL Kit at once; one kept until now is
     /// reported. Called by start() after StartLifecycle(), and at the head of SIL Kit's
     /// CommunicationReady handler: SIL Kit calls that only after StartLifecycle(), possibly before
@@ -463,12 +521,14 @@ private:
     /// run, where SIL Kit drops it.
     void open_error_reporting() noexcept;
     std::vector<std::function<void()>> added_communication_ready_; ///< add_communication_ready_handler()
-    std::function<void()> communication_ready_; ///< set_communication_ready_handler_async()
-    std::mutex communication_ready_mutex_;      ///< guards communication_ready_state_
+    std::function<void()> communication_ready_; ///< set_communication_ready_handler[_async]()
+    bool communication_ready_is_async_ = false; ///< set before start(): caller expects complete_communication_ready()
+    mutable std::mutex communication_ready_mutex_; ///< guards communication_ready_state_
     enum class CommunicationReady
     {
-        NotCalled, ///< the asynchronous handler has not been called
-        Open,      ///< it was called and is not completed
+        NotCalled,       ///< the asynchronous handler has not been called
+        Open,            ///< it was called and awaits caller/controller completion
+        CallerCompleted, ///< caller completed (or no caller async handler); awaits controller readiness
         Completed,
     } communication_ready_state_ = CommunicationReady::NotCalled;
     std::mutex peer_observer_mutex_; ///< guards peer_observer_; held while it is called
@@ -499,8 +559,8 @@ private:
 
     std::mutex communication_ready_gate_;      // held while the CommunicationReady handlers run
     bool communication_ready_disabled_ = false; // guarded by communication_ready_gate_; set by stop()
-    std::mutex step_gate_;       // held while the step handler runs
-    bool steps_disabled_ = false; // guarded by step_gate_; set by stop()
+    std::mutex step_gate_;                     // held while the step handler runs
+    std::atomic<bool> steps_disabled_{false};  // written under step_gate_ by stop()/cancel_controller_hold()
     mutable std::mutex control_mutex_; // guards stop_requested_, and writes of step_error_ (only the step thread writes it)
     std::condition_variable stop_cv_;
     bool stop_requested_ = false;

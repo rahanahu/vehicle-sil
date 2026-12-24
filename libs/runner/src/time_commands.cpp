@@ -135,10 +135,20 @@ struct TimeCommands::State
 
 namespace {
 
-/// Whether a stop has been requested via an accepted stop command or StopRequests (lock-free).
+/// Whether a stop has been requested via an accepted stop command, StopRequests (lock-free), or
+/// the attached controller (stop_requested or T + 1 ns stop-sync cutoff at published time >= T).
 template <typename S> bool has_stop_request(const S& s) noexcept
 {
-    return s.stop_requested || (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0));
+    if (s.stop_requested || (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0)))
+    {
+        return true;
+    }
+    if (!s.detached && s.controller != nullptr)
+    {
+        return s.controller->runtime().stop_requested() ||
+               detail::TimeCommandsAccess::controller_stopping(*s.controller);
+    }
+    return false;
 }
 
 /// Where `s` stands, for the rules. Under its mutex; reuses `pre_read` when already taken under the same lock.
@@ -162,10 +172,6 @@ template <typename S> ControlSituation situation_of(const S& s, const TimeState*
                          std::nullopt};
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
-        if (s.controller->runtime().stop_requested())
-        {
-            out.stop_requested = true;
-        }
         const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
         out.paused = s.holding || t.settled_paused();
         if (t.paused)
@@ -473,6 +479,11 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
         return out;
     }
     return decide_and_do(s, command, source, accepted);
+}
+
+bool detail::TimeCommandsAccess::controller_stopping(const SimulationController& controller) noexcept
+{
+    return controller.stop_sync_cutoff_reached();
 }
 
 void detail::TimeCommandsAccess::set_stops(TimeCommands& commands, const StopRequests& stops)

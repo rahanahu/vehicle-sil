@@ -20,7 +20,7 @@ inline constexpr std::int64_t kMaxMillis = 1'000'000'000'000;
 inline constexpr std::string_view kLauncherArguments[] = {"--describe",    "--name",       "--registry-uri",
                                                           "--local",       "--run-for-ms", "--start-timeout-ms",
                                                           "--map-network", "--j1939-node", "--sample-every-step",
-                                                          "--help",        "-h"};
+                                                          "--autonomous-batch-start", "--help", "-h"};
 
 /// The argument that renames the networks of an ECU executable for one run (with --registry-uri,
 /// any number of times): `--map-network <simulation's name>=<executable's name>`, split at the
@@ -46,6 +46,13 @@ inline constexpr std::string_view kFeatureJ1939Node = "j1939-node";
 /// "features".
 inline constexpr std::string_view kSampleEveryStepArgument = "--sample-every-step";
 inline constexpr std::string_view kFeatureSampleEveryStep = "sample-every-step";
+
+/// The argument that makes a managed standard virtual-time ECU executable join as an Autonomous
+/// participant holding its initial CommunicationReady until SimulationController reaches
+/// ReadyToRun or Running (with --registry-uri; no value). Default without it: Coordinated.
+/// An executable that takes it says so in its --describe: kFeatureAutonomousBatchStart in "features".
+inline constexpr std::string_view kAutonomousBatchStartArgument = "--autonomous-batch-start";
+inline constexpr std::string_view kFeatureAutonomousBatchStart = "autonomous-batch-start";
 
 /// An executable whose --describe writes "reports_availability": true on variables that report
 /// their availability (VariableOptions::availability) says so in "features":

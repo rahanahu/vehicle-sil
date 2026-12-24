@@ -1061,7 +1061,11 @@ class LaunchedTest(unittest.TestCase):
                         self.assertTrue(raw_ended.time.ended)
                         self.assertEqual(len(raw_ended.values), 1)
                         self.assertFalse(raw_ended.values[0].connected)
-                        self.assertEqual(raw_ended.values[0].connection_id, 0)
+                        self.assertFalse(raw_ended.values[0].HasField("snapshot"))
+                        # Disconnect before mark_run_ending() yields connection_id == 0;
+                        # fault disconnect after mark_run_ending() clears connected/snapshot
+                        # while keeping the latched run-end connection_id.
+                        self.assertIn(raw_ended.values[0].connection_id, (0, bound_dash.connection_id))
 
                         for client_label, ctrl in (("pre_bound_fresh", c_bound), ("polled", c)):
                             for api in ("sample", "step_until", "wait_until"):

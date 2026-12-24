@@ -7,6 +7,7 @@
 
 #include <silkit/experimental/participant/ParticipantExtensions.hpp>
 #include <silkit/experimental/services/orchestration/ISystemController.hpp>
+#include <silkit/services/orchestration/string_utils.hpp>
 
 #include <algorithm>
 #include <condition_variable>
@@ -29,6 +30,17 @@ std::int64_t wall_ns() noexcept
 bool has_any_state(const PeerStatus& status) noexcept
 {
     return status.state.has_value();
+}
+
+bool reached_communication_ready_or_ended(const PeerStatus& status) noexcept
+{
+    if (!status.state)
+    {
+        return false;
+    }
+    return *status.state == orch::ParticipantState::CommunicationInitialized
+           || *status.state == orch::ParticipantState::ReadyToRun
+           || *status.state == orch::ParticipantState::Running || has_finished(status);
 }
 
 void check_speed(const std::optional<double>& speed)
@@ -165,9 +177,56 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
             {
                 wall_start_ns_.store(wall_ns(), std::memory_order_release);
             }
+            if (uses_stop_sync_step())
+            {
+                const SimDuration stop_at = *options_.stop_at;
+                const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
+                if (now.time_since_epoch() == stop_at - step)
+                {
+                    auto on_sync_step = [this](std::int64_t stop_wall_ns) {
+                        if (failed_participant().has_value())
+                        {
+                            return;
+                        }
+                        static_cast<void>(runtime_->request_scheduled_stop(
+                            "SimulationController: stop_at reached", wall_stop_ns_, stop_wall_ns));
+                    };
+                    if (stop_at == step && stop_at > std::chrono::nanoseconds(1))
+                    {
+                        runtime_->arm_start_sync_step(SimTime{stop_at}, std::move(on_sync_step));
+                    }
+                    else
+                    {
+                        runtime_->arm_stop_sync_step(SimTime{stop_at}, std::move(on_sync_step));
+                    }
+                }
+                else if (now.time_since_epoch() == stop_at)
+                {
+                    if (failed_participant().has_value())
+                    {
+                        return;
+                    }
+                    if (gate_)
+                    {
+                        {
+                            const std::lock_guard lock(gate_->mutex);
+                            gate_->model.begin_last_step(now, Gate::Wall::now());
+                        }
+                        gate_->wake();
+                    }
+                }
+                return;
+            }
             if (options_.stop_at && now.time_since_epoch() >= *options_.stop_at
                 && wall_stop_ns_.load(std::memory_order_acquire) < 0)
             {
+                // In autonomous-participants mode, a crashed required peer no longer stalls
+                // SIL Kit virtual time. Do not mask an already-observed required-peer failure
+                // by stopping cleanly as stop_at reached; let watch_simulation() abort it.
+                if (options_.autonomous_participants && failed_participant().has_value())
+                {
+                    return;
+                }
                 wall_stop_ns_.store(wall_ns(), std::memory_order_release);
                 if (gate_)
                 {
@@ -179,6 +238,15 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
                 runtime_->request_stop("SimulationController: stop_at reached");
             }
         });
+        if (uses_stop_sync_step())
+        {
+            const SimDuration stop_at = *options_.stop_at;
+            const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
+            if (stop_at == step && stop_at > std::chrono::nanoseconds(1))
+            {
+                runtime_->arm_initial_start_sync_step();
+            }
+        }
     }
     runtime_->set_stop_observer([this] { end_gate(); });
     if (gate_)
@@ -208,6 +276,22 @@ SimulationController::~SimulationController()
     }
 }
 
+bool SimulationController::uses_stop_sync_step() const noexcept
+{
+    if (!options_.autonomous_participants || !options_.stop_at)
+    {
+        return false;
+    }
+    const SimDuration stop_at = *options_.stop_at;
+    const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
+    return on_step_grid(stop_at, step) && stop_at <= SimDuration::max() - std::chrono::nanoseconds(2);
+}
+
+bool SimulationController::stop_sync_cutoff_reached() const noexcept
+{
+    return uses_stop_sync_step() && runtime_->now().time_since_epoch() >= *options_.stop_at;
+}
+
 SimulationController::Gate& SimulationController::gate() const
 {
     if (!gate_)
@@ -219,15 +303,22 @@ SimulationController::Gate& SimulationController::gate() const
 
 bool SimulationController::hold_step(SimTime now, SimDuration step)
 {
+    const bool failed_hold = options_.autonomous_participants && failed_participant().has_value();
     auto& g = *gate_;
     bool hold = false;
     bool notify_observer = false;
     {
         const std::lock_guard lock(g.mutex);
         hold = g.model.begin_step(now, step, Gate::Wall::now());
+        if (failed_hold && !g.model.ended())
+        {
+            // In autonomous-participants mode, a departed required peer no longer stalls SIL Kit
+            // virtual time: freeze the gate at the failure point until abort()/stop() ends it.
+            hold = true;
+        }
         // Defer observer wakeup on a scenario-guarded step (now > 0) until the guard owner
         // finishes ticking/flushing the step and advances guard_from().
-        notify_observer = g.model.settled_paused();
+        notify_observer = !failed_hold && g.model.settled_paused();
     }
     if (hold)
     {
@@ -243,17 +334,46 @@ void SimulationController::run_gate()
     std::unique_lock lock(g.mutex);
     while (!g.quit)
     {
-        const auto at = g.model.release_at();
+        auto at = g.model.release_at();
         if (!at)
         {
             g.waiter.wait(lock);
             continue;
         }
-        const auto wall = Gate::Wall::now();
+        auto wall = Gate::Wall::now();
         if (wall < *at)
         {
             g.waiter.wait_until(lock, *at);
             continue;
+        }
+        if (options_.autonomous_participants && !g.model.ended())
+        {
+            // Check peer failure without holding gate_->mutex: callers of wait_for_peer() hold
+            // ParticipantRuntime::peers_mutex_ across their predicate and may query time_state().
+            lock.unlock();
+            const bool failed_hold = failed_participant().has_value();
+            lock.lock();
+            if (g.quit)
+            {
+                break;
+            }
+            if (failed_hold && !g.model.ended())
+            {
+                g.waiter.wait(lock);
+                continue;
+            }
+            at = g.model.release_at();
+            if (!at)
+            {
+                g.waiter.wait(lock);
+                continue;
+            }
+            wall = Gate::Wall::now();
+            if (wall < *at)
+            {
+                g.waiter.wait_until(lock, *at);
+                continue;
+            }
         }
         g.model.released(wall);
         const std::int64_t vt = trace::enabled() ? to_ns(g.model.now()) : -1;
@@ -545,6 +665,14 @@ void SimulationController::run_window(std::chrono::steady_clock::time_point dead
         }
         if (w.cancelled)
         {
+            if (options_.autonomous_participants)
+            {
+                // In autonomous-participants mode, entering ReadyToRun releases the autonomous
+                // participants to start; never advance once start() has given up.
+                lock.unlock();
+                runtime_->wake_waiters();
+                return;
+            }
             // It opened after start() had given up: the function is not called, but the window
             // is completed, so that every participant gets to its first step and can be stopped
             // in order.
@@ -577,12 +705,27 @@ void SimulationController::run_window(std::chrono::steady_clock::time_point dead
     {
         error = "unknown exception";
     }
+    bool cancelled = false;
     {
         const std::lock_guard lock(w.mutex);
         w.error = std::move(error);
         w.running = false;
+        cancelled = w.cancelled;
     }
     w.cv.notify_all();
+    if (options_.autonomous_participants)
+    {
+        const bool any_required_left =
+            std::any_of(options_.required_participants.begin(), options_.required_participants.end(),
+                        [this](const std::string& name) { return has_finished(runtime_->peer_status(name)); });
+        if (cancelled || runtime_->stop_requested() || any_required_left)
+        {
+            // Do not release autonomous participants to ReadyToRun/Running when start was cancelled
+            // or a required participant left before start.
+            runtime_->wake_waiters();
+            return;
+        }
+    }
     // In every case: nobody's first step runs before this.
     runtime_->complete_communication_ready();
 }
@@ -660,17 +803,94 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
         }
     }
 
-    std::vector<std::string> required = options_.required_participants;
-    required.push_back(options_.participant_name);
-    system_controller_->SetWorkflowConfiguration(orch::WorkflowConfiguration{required});
+    const auto first_left_before_start = [this]() -> std::string {
+        for (const auto& name : options_.required_participants)
+        {
+            const PeerStatus status = runtime_->peer_status(name);
+            if (has_finished(status))
+            {
+                return "required participant '" + name + "' left the simulation before it started (state " +
+                       orch::to_string(*status.state) + ")";
+            }
+        }
+        return {};
+    };
+
+    if (options_.autonomous_participants)
+    {
+        // Wait until every required autonomous participant has finished service discovery and
+        // subscription setup (CommunicationInitialized) before publishing the controller-only
+        // workflow, so every synchronized participant knows all peers before step 0.
+        for (const auto& name : options_.required_participants)
+        {
+            while (!runtime_->wait_for_peer(name, reached_communication_ready_or_ended, std::min(remaining(), kSlice)))
+            {
+                if (give_up)
+                {
+                    if (std::string why = give_up(); !why.empty())
+                    {
+                        throw std::runtime_error("SimulationController: the start was given up: " + why);
+                    }
+                }
+                if (std::string left = first_left_before_start(); !left.empty())
+                {
+                    throw std::runtime_error("SimulationController: " + left);
+                }
+                if (remaining() > std::chrono::milliseconds(0))
+                {
+                    continue;
+                }
+                throw std::runtime_error("SimulationController: required participant '" + name +
+                                         "' did not reach CommunicationInitialized within " +
+                                         std::to_string(timeout.count()) + " ms");
+            }
+            if (give_up)
+            {
+                if (std::string why = give_up(); !why.empty())
+                {
+                    throw std::runtime_error("SimulationController: the start was given up: " + why);
+                }
+            }
+            if (std::string left = first_left_before_start(); !left.empty())
+            {
+                throw std::runtime_error("SimulationController: " + left);
+            }
+        }
+    }
+
+    std::vector<std::string> workflow;
+    if (options_.autonomous_participants)
+    {
+        workflow.push_back(options_.participant_name);
+    }
+    else
+    {
+        workflow = options_.required_participants;
+        workflow.push_back(options_.participant_name);
+    }
+    system_controller_->SetWorkflowConfiguration(orch::WorkflowConfiguration{workflow});
 
     if (window_ && !window_->thread.joinable())
     {
         window_->thread = std::thread([this, deadline] { run_window(deadline); });
     }
+    std::function<std::string()> start_give_up = give_up;
+    if (options_.autonomous_participants)
+    {
+        start_give_up = [give_up, first_left_before_start]() -> std::string {
+            if (give_up)
+            {
+                if (std::string why = give_up(); !why.empty())
+                {
+                    return why;
+                }
+            }
+            return first_left_before_start();
+        };
+    }
     try
     {
-        runtime_->start(remaining(), give_up);
+        runtime_->start(remaining(), start_give_up);
     }
     catch (...)
     {
@@ -698,8 +918,26 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
         while (!stopWaiting && !has_finished(PeerStatus{runtime_->state()}) &&
                !runtime_->wait_for_peer(name, reached_running_or_ended, std::min(remaining(), kSlice)))
         {
-            if ((give_up && !give_up().empty()) || remaining() <= std::chrono::milliseconds(0))
+            if (give_up)
             {
+                if (std::string why = give_up(); !why.empty())
+                {
+                    if (options_.autonomous_participants)
+                    {
+                        throw std::runtime_error("SimulationController: the start was given up: " + why);
+                    }
+                    stopWaiting = true;
+                    break;
+                }
+            }
+            if (remaining() <= std::chrono::milliseconds(0))
+            {
+                if (options_.autonomous_participants)
+                {
+                    throw std::runtime_error("SimulationController: required participant '" + name +
+                                             "' did not reach Running within " + std::to_string(timeout.count()) +
+                                             " ms");
+                }
                 stopWaiting = true;
             }
         }
@@ -747,6 +985,7 @@ void SimulationController::stop(std::string_view reason) noexcept
 void SimulationController::abort() noexcept
 {
     end_gate(); // the run ends here, not when the abort has gone round
+    runtime_->mark_aborted();
     try
     {
         system_controller_->AbortSimulation();
@@ -769,6 +1008,11 @@ std::optional<std::string> SimulationController::failed_participant() const
         // Error, or already stopped and shut down (a failed peer may get there quickly).
         if (has_finished(runtime_->peer_status(name)))
         {
+            if (options_.autonomous_participants &&
+                (runtime_->state() != orch::ParticipantState::Running || runtime_->stop_requested()))
+            {
+                return std::nullopt;
+            }
             return name;
         }
     }

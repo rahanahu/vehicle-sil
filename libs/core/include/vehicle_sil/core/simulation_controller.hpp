@@ -26,6 +26,10 @@ class ISystemController;
 
 namespace vehicle_sil {
 
+namespace runner::detail {
+struct TimeCommandsAccess;
+} // namespace runner::detail
+
 /// Pausing, stepping and speed control of a coordinated virtual-time simulation (the time gate).
 ///
 /// Pacing and lateness. With a speed, the gate ties virtual time to the wall clock, so that
@@ -172,6 +176,12 @@ struct SimulationControllerOptions
     /// at stop_at itself).
     std::optional<TimeControlOptions> time_control;
     std::chrono::milliseconds shutdown_timeout{5000};
+    /// When true, required_participants are still waited for before start and monitored by
+    /// failed_participant(), while only this controller itself is passed to SIL Kit's
+    /// SetWorkflowConfiguration() (for autonomous virtual-time participants coordinating their
+    /// initial batch preparation through ParticipantRuntimeOptions::wait_for_controller_ready).
+    /// Default (false): every required participant is included in the coordinated workflow.
+    bool autonomous_participants = false;
 };
 
 /// What a start window function is given (SimulationController::set_start_window()).
@@ -394,8 +404,14 @@ public:
     void set_before_stop(std::function<void()> hook);
 
 private:
+    friend struct runner::detail::TimeCommandsAccess;
     struct Gate;
     struct Window;
+    /// Whether this controller uses the T + 1 ns stop-sync step for scheduled stop_at.
+    [[nodiscard]] bool uses_stop_sync_step() const noexcept;
+    /// Whether control commands must treat this controller as stopping (T + 1 ns mode active
+    /// and published virtual time has reached stop_at).
+    [[nodiscard]] bool stop_sync_cutoff_reached() const noexcept;
     [[nodiscard]] Gate& gate() const;
     /// The thread of the start window: waits for the window, runs the function, completes.
     void run_window(std::chrono::steady_clock::time_point deadline);
