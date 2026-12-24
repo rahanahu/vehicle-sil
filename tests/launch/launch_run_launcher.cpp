@@ -61,6 +61,7 @@ int main(int argc, char** argv)
             {"connect_speed", connect_speed},
             {"connect_time_changed", connect_time_changed},
             {"connect_time_locked", connect_time_locked},
+            {"connect_virtual_distinct_devices", connect_virtual_distinct_devices},
             {"control", control},
             {"control_metrics", control_metrics},
             {"crash", crash},

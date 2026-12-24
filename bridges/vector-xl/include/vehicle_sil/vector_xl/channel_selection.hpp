@@ -61,13 +61,39 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-/// Picks channel `number` (1-based) of `target`. Throws ChannelSelectionError with the list of
-/// available channels if there is no such channel.
-[[nodiscard]] XlChannelInfo select_channel(const std::vector<XlChannelInfo>& channels, XlTarget target, unsigned number);
+/// Expected hardware identity of an XL channel (`--expect-xl <hw_type>,<hw_index>,<serial>,<hw_channel>`).
+/// Used to verify before opening the port that the selected channel still matches the enumeration
+/// used during check/selection and is unique among selectable channels of the target.
+struct ExpectedXlChannel
+{
+    std::uint32_t hw_type = 0;
+    std::uint32_t hw_index = 0;
+    std::uint32_t serial_number = 0;
+    std::uint32_t hw_channel = 0;
+
+    friend bool operator==(const ExpectedXlChannel&, const ExpectedXlChannel&) = default;
+};
+
+/// Parses `<hw_type>,<hw_index>,<serial>,<hw_channel>` (4 unsigned 32-bit decimal integers;
+/// `serial=0` is valid). Returns nullopt on any syntax or range error.
+[[nodiscard]] std::optional<ExpectedXlChannel> parse_expected_xl_channel(std::string_view text) noexcept;
+
+/// Formats `expected` as `<hw_type>,<hw_index>,<serial>,<hw_channel>`.
+[[nodiscard]] std::string format_expected_xl_channel(const ExpectedXlChannel& expected);
+
+/// True if `info` matches all 4 hardware identity fields of `expected`.
+[[nodiscard]] bool matches_expected_channel(const XlChannelInfo& info, const ExpectedXlChannel& expected) noexcept;
+
+/// Picks channel `number` (1-based) of `target`. When `expected` is provided, also verifies
+/// within the same enumeration that the selected channel matches `expected` and that `expected`
+/// is unique among all selectable CAN channels of `target`. Throws ChannelSelectionError if the
+/// channel does not exist, does not match `expected`, or is ambiguous (before opening any port).
+[[nodiscard]] XlChannelInfo select_channel(const std::vector<XlChannelInfo>& channels, XlTarget target, unsigned number,
+                                           std::optional<ExpectedXlChannel> expected = std::nullopt);
 
 /// The device behind a channel, for the mark the bridge puts on it (bridge_runtime::DeviceMark):
-/// "xl-<hw_type>-<hw_index>-<serial>-<hw_channel>" for a channel of hardware, "xl-virtual" for
-/// every channel of Vector Virtual CAN (they are one bus).
+/// "xl-<hw_type>-<hw_index>-<serial>-<hw_channel>" for a channel of hardware, and
+/// "xl-virtual-<hw_type>-<hw_index>" for Vector Virtual CAN (scoped per local virtual device).
 [[nodiscard]] std::string device_identity(const XlChannelInfo& channel);
 
 /// The marks of vehicle-sil bridges on the device behind a channel

@@ -377,14 +377,119 @@ TEST_CASE(selection_channel_list_json_of_no_channel_and_of_an_error)
           "}\n");
 }
 
-TEST_CASE(selection_device_identity_is_one_bus_for_virtual_can_and_the_channel_of_a_device_for_hardware)
+TEST_CASE(options_expect_xl_parses_four_tuple_and_rejects_malformed_values)
 {
-    XlChannelInfo first = channel("Virtual Channel 1", true, true, 0);
-    XlChannelInfo second = channel("Virtual Channel 2", true, true, 1);
-    second.hw_channel = 1;
-    CHECK(device_identity(first) == "xl-virtual");
-    CHECK(device_identity(second) == "xl-virtual");
-    XlChannelInfo hardware = channel("VN1630A Channel 2", false, true, 3);
+    const auto base = [](std::string_view expect) {
+        return std::vector<std::string_view>{"--registry-uri", "silkit://h:1", "--network", "CAN", "--xl-target",
+                                             "virtual",        "--xl-channel", "1",         "--expect-xl", expect};
+    };
+    const auto ok = parse(base("1,0,100,1"));
+    CHECK(ok.expect_xl == std::optional<ExpectedXlChannel>(ExpectedXlChannel{1, 0, 100, 1}));
+    // serial=0 is valid and must NOT be rejected.
+    const auto zeroSerial = parse(base("1,2,0,0"));
+    CHECK(zeroSerial.expect_xl == std::optional<ExpectedXlChannel>(ExpectedXlChannel{1, 2, 0, 0}));
+    CHECK(format_expected_xl_channel(*zeroSerial.expect_xl) == "1,2,0,0");
+    // Accepted with --describe too (without opening XL).
+    const auto described = parse({"--describe", "--network", "CAN", "--xl-target", "virtual", "--xl-channel", "1",
+                                  "--expect-xl", "1,0,0,0"});
+    CHECK(described.describe && described.expect_xl == std::optional<ExpectedXlChannel>(ExpectedXlChannel{1, 0, 0, 0}));
+
+    for (const std::string_view bad :
+         {"", "1,0,0", "1,0,0,0,0", "1,0,,0", "1, 0,0,0", "1,-1,0,0", "1,0,abc,0", "1,0,4294967296,0", "1,0,0,0 "})
+    {
+        CHECK(usage_error(base(bad)));
+    }
+    CHECK(bridge_usage().find("--expect-xl") != std::string::npos);
+}
+
+TEST_CASE(selection_expect_xl_verifies_four_tuple_and_uniqueness_before_open)
+{
+    // Interleaved layout: A1, B1, A2, B2 with identical names and serial=0.
+    auto mk = [](unsigned hw_index, unsigned hw_channel, unsigned serial, unsigned ch_idx) {
+        XlChannelInfo info = channel("Virtual Channel 1", true, true, ch_idx);
+        info.hw_type = 1;
+        info.hw_index = hw_index;
+        info.hw_channel = hw_channel;
+        info.serial_number = serial;
+        return info;
+    };
+    const std::vector<XlChannelInfo> interleaved{
+        mk(0, 0, 0, 0), // virtual:1 -> A1
+        mk(1, 0, 0, 1), // virtual:2 -> B1
+        mk(0, 1, 0, 2), // virtual:3 -> A2
+        mk(1, 1, 0, 3), // virtual:4 -> B2
+    };
+    // Exact match (including serial=0) returns that exact row.
+    const auto picked = select_channel(interleaved, XlTarget::Virtual, 3, ExpectedXlChannel{1, 0, 0, 1});
+    CHECK_EQ(picked.channel_index, 2u);
+    CHECK_EQ(picked.hw_index, 0u);
+    CHECK_EQ(picked.hw_channel, 1u);
+
+    // Channel number swap (virtual:1 expecting B1): fails and instructs re-selection.
+    CHECK(vehicle_sil::unit::throws_with<ChannelSelectionError>(
+        [&] { (void)select_channel(interleaved, XlTarget::Virtual, 1, ExpectedXlChannel{1, 1, 0, 0}); },
+        "refusing to open the port"));
+
+    // Same virtual device, only hwChannel changed (virtual:1 expecting A2): fails!
+    CHECK(vehicle_sil::unit::throws_with<ChannelSelectionError>(
+        [&] { (void)select_channel(interleaved, XlTarget::Virtual, 1, ExpectedXlChannel{1, 0, 0, 1}); },
+        "not expected"));
+
+    // Missing selector with expected 4-tuple: fails and instructs re-selection.
+    CHECK(vehicle_sil::unit::throws_with<ChannelSelectionError>(
+        [&] { (void)select_channel(interleaved, XlTarget::Virtual, 5, ExpectedXlChannel{1, 2, 0, 0}); },
+        "re-select"));
+
+    // Duplicate 4-tuple among selectable virtual channels: ambiguous, refuses to open.
+    const std::vector<XlChannelInfo> duplicated{
+        mk(0, 0, 0, 0),
+        mk(0, 0, 0, 1),
+        mk(1, 0, 0, 2),
+    };
+    CHECK(vehicle_sil::unit::throws_with<ChannelSelectionError>(
+        [&] { (void)select_channel(duplicated, XlTarget::Virtual, 1, ExpectedXlChannel{1, 0, 0, 0}); },
+        "ambiguous"));
+    // Non-duplicate channel in the same enumeration still succeeds.
+    CHECK_EQ(select_channel(duplicated, XlTarget::Virtual, 3, ExpectedXlChannel{1, 1, 0, 0}).channel_index, 2u);
+}
+
+TEST_CASE(selection_device_identity_is_scoped_per_virtual_device_and_per_physical_channel)
+{
+    // Interleaved A1, B1, A2, B2 with identical names and identical/zero serials.
+    XlChannelInfo a1 = channel("Virtual Channel 1", true, true, 0);
+    a1.hw_type = 1;
+    a1.hw_index = 0;
+    a1.hw_channel = 0;
+    a1.serial_number = 0;
+    XlChannelInfo b1 = channel("Virtual Channel 1", true, true, 1);
+    b1.hw_type = 1;
+    b1.hw_index = 1;
+    b1.hw_channel = 0;
+    b1.serial_number = 0;
+    XlChannelInfo a2 = channel("Virtual Channel 1", true, true, 2);
+    a2.hw_type = 1;
+    a2.hw_index = 0;
+    a2.hw_channel = 1;
+    a2.serial_number = 0;
+    XlChannelInfo b2 = channel("Virtual Channel 1", true, true, 3);
+    b2.hw_type = 1;
+    b2.hw_index = 1;
+    b2.hw_channel = 1;
+    b2.serial_number = 0;
+
+    CHECK(device_identity(a1) == "xl-virtual-1-0");
+    CHECK(device_identity(a2) == "xl-virtual-1-0");
+    CHECK(device_identity(b1) == "xl-virtual-1-1");
+    CHECK(device_identity(b2) == "xl-virtual-1-1");
+    CHECK(device_identity(a1) == device_identity(a2));
+    CHECK(device_identity(a1) != device_identity(b1));
+
+    // Duplicate non-zero serial across distinct virtual devices still yields distinct identities.
+    a1.serial_number = 100;
+    b1.serial_number = 100;
+    CHECK(device_identity(a1) != device_identity(b1));
+
+    XlChannelInfo hardware = channel("VN1630A Channel 2", false, true, 4);
     hardware.hw_type = 57;
     hardware.hw_index = 1;
     hardware.serial_number = 4711;
@@ -395,11 +500,33 @@ TEST_CASE(selection_device_identity_is_one_bus_for_virtual_can_and_the_channel_o
 TEST_CASE(selection_channel_list_says_which_channels_vehicle_sil_bridges_use)
 {
     using vehicle_sil::bridge_runtime::DevicePeers;
-    // Every virtual channel is on the one bus of Virtual CAN.
+    // Interleaved 2 virtual devices (hw_index=0 and hw_index=1) + 1 physical channel.
+    // A bridge on hw_index=0 marks ONLY hw_index=0 channels (virtual:1 and virtual:3) as in_use,
+    // leaving hw_index=1 (virtual:2 and virtual:4) and physical:1 unused.
+    XlChannelInfo a1 = channel("Virtual Channel 1", true, true, 0);
+    a1.hw_type = 1;
+    a1.hw_index = 0;
+    a1.hw_channel = 0;
+    XlChannelInfo b1 = channel("Virtual Channel 1", true, true, 1);
+    b1.hw_type = 1;
+    b1.hw_index = 1;
+    b1.hw_channel = 0;
+    XlChannelInfo a2 = channel("Virtual Channel 2", true, true, 2);
+    a2.hw_type = 1;
+    a2.hw_index = 0;
+    a2.hw_channel = 1;
+    XlChannelInfo b2 = channel("Virtual Channel 2", true, true, 3);
+    b2.hw_type = 1;
+    b2.hw_index = 1;
+    b2.hw_channel = 1;
+    XlChannelInfo phys = channel("CANcaseXL Channel 1", false, true, 4);
+    phys.hw_type = 200;
+    const std::vector<XlChannelInfo> channels{a1, b1, a2, b2, phys};
+
     const ChannelInUse inUse = [](const XlChannelInfo& info) {
-        return device_identity(info) == "xl-virtual" ? DevicePeers{1, {4321}} : DevicePeers{};
+        return device_identity(info) == "xl-virtual-1-0" ? DevicePeers{1, {4321}} : DevicePeers{};
     };
-    const std::string json = channels_json(sample_channels(), inUse);
+    const std::string json = channels_json(channels, inUse);
     const std::string used = "      \"usable\": true,\n"
                              "      \"reason\": null,\n"
                              "      \"in_use\": true,\n"
@@ -407,18 +534,24 @@ TEST_CASE(selection_channel_list_says_which_channels_vehicle_sil_bridges_use)
                              "        4321\n"
                              "      ],\n"
                              "      \"in_use_count\": 1,\n";
-    CHECK(json.find("      \"detail\": \"virtual 1; hwType=100 hwIndex=0 hwChannel=0 serial=0; in use by a vehicle-sil bridge "
+    const std::string unused = "      \"usable\": true,\n"
+                               "      \"reason\": null,\n"
+                               "      \"in_use\": false,\n"
+                               "      \"in_use_by\": [],\n"
+                               "      \"in_use_count\": 0,\n";
+    CHECK(json.find("      \"detail\": \"virtual 1; hwType=1 hwIndex=0 hwChannel=0 serial=0; in use by a vehicle-sil bridge "
                     "(process 4321)\",\n" + used) != std::string::npos);
-    CHECK(json.find("      \"detail\": \"virtual 2; hwType=100 hwIndex=0 hwChannel=0 serial=0; in use by a vehicle-sil bridge "
+    CHECK(json.find("      \"detail\": \"virtual 2; hwType=1 hwIndex=1 hwChannel=0 serial=0\",\n" + unused) !=
+          std::string::npos);
+    CHECK(json.find("      \"detail\": \"virtual 3; hwType=1 hwIndex=0 hwChannel=1 serial=0; in use by a vehicle-sil bridge "
                     "(process 4321)\",\n" + used) != std::string::npos);
-    CHECK(json.find("      \"detail\": \"physical 1; hwType=200 hwIndex=0 hwChannel=0 serial=0\",\n"
-                    "      \"usable\": true,\n"
-                    "      \"reason\": null,\n"
-                    "      \"in_use\": false,\n"
-                    "      \"in_use_by\": [],\n"
-                    "      \"in_use_count\": 0,\n") != std::string::npos);
-    const std::string text = format_channel_list(sample_channels(), inUse);
-    CHECK(text.find("Virtual Channel 2                hwType=100 hwIndex=0 hwChannel=0 serial=0; in use by a vehicle-sil bridge "
+    CHECK(json.find("      \"detail\": \"virtual 4; hwType=1 hwIndex=1 hwChannel=1 serial=0\",\n" + unused) !=
+          std::string::npos);
+    CHECK(json.find("      \"detail\": \"physical 1; hwType=200 hwIndex=0 hwChannel=0 serial=0\",\n" + unused) !=
+          std::string::npos);
+    const std::string text = format_channel_list(channels, inUse);
+    CHECK(text.find("--xl-channel 3  Virtual Channel 2                hwType=1 hwIndex=0 hwChannel=1 serial=0; in use by a vehicle-sil bridge "
                     "(process 4321)\n") != std::string::npos);
-    CHECK(text.find("CANcaseXL Channel 1              hwType=200 hwIndex=0 hwChannel=0 serial=0 \n") != std::string::npos);
+    CHECK(text.find("--xl-channel 2  Virtual Channel 1                hwType=1 hwIndex=1 hwChannel=0 serial=0 \n") !=
+          std::string::npos);
 }

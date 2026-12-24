@@ -12,8 +12,11 @@
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -281,12 +284,35 @@ std::vector<std::vector<std::string>> ecu_networks(const SimulationConfig& confi
     return out;
 }
 
+enum class XlVirtualScopeState
+{
+    NotNeeded,  ///< fewer than 2 distinct valid XL virtual selectors
+    Resolved,   ///< all requested XL virtual channels resolved cleanly from --list-targets --json
+    Unknown,    ///< offline check (no tools) or no resolver: virtual bus scope is unknown (conservative)
+    ToolBroken, ///< XL tool missing or failed --describe: already reported, skip duplicate noise
+    Failed,     ///< enumeration failed or list was missing/incomplete/ambiguous/inconsistent
+};
+
+std::string xl_tuple_text(const XlVirtualChannelIdentity& id)
+{
+    return "hwType=" + std::to_string(id.hw_type) + " hwIndex=" + std::to_string(id.hw_index) +
+           " serial=" + std::to_string(id.serial) + " hwChannel=" + std::to_string(id.hw_channel);
+}
+
+bool same_xl_tuple(const XlVirtualChannelIdentity& a, const XlVirtualChannelIdentity& b) noexcept
+{
+    return std::tie(a.hw_type, a.hw_index, a.serial, a.hw_channel) ==
+           std::tie(b.hw_type, b.hw_index, b.serial, b.hw_channel);
+}
+
 /// connect-target-shared and connect-shared-loop: two networks of `requests` (valid, connected)
-/// whose targets are the same device. Where the two networks are joined through participants, only
-/// the loop is reported.
+/// whose targets are the same device or share a local Vector Virtual CAN bus scope. Where the two
+/// networks are joined through participants, only the loop is reported.
 void check_shared_targets(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
                           const std::vector<std::pair<const NetworkConfig*, const ConnectRequest*>>& known,
-                          Os os, ConnectCheck& out)
+                          Os os, XlVirtualScopeState xl_scope_state,
+                          const std::map<std::uint32_t, XlVirtualChannelIdentity>& xl_virtual_by_number,
+                          ConnectCheck& out)
 {
     const bool described = results.size() == config.participants.size();
     std::vector<std::string> unknown;
@@ -295,19 +321,68 @@ void check_shared_targets(const SimulationConfig& config, const std::vector<Part
     for (std::size_t i = 0; i < known.size(); ++i)
     {
         const NetworkConfig& first = *known[i].first;
-        const std::string key = known[i].first->valid ? connect_device_key(first.kind, known[i].second->target, os) : "";
-        for (std::size_t j = i + 1; !key.empty() && j < known.size(); ++j)
+        const std::string key_i = first.valid ? connect_device_key(first.kind, known[i].second->target, os) : "";
+        const std::optional<std::uint32_t> v_i =
+            first.valid ? xl_virtual_channel_number(first.kind, known[i].second->target, os) : std::nullopt;
+        for (std::size_t j = i + 1; !key_i.empty() && j < known.size(); ++j)
         {
             const NetworkConfig& second = *known[j].first;
-            if (!second.valid || second.kind != first.kind ||
-                connect_device_key(second.kind, known[j].second->target, os) != key)
+            if (!second.valid || second.kind != first.kind)
             {
                 continue;
             }
-            const std::string same = key == "virtual" ? std::string("Vector Virtual CAN channels (all of them are one bus)")
-                                                      : "'" + shown_target(known[i].second->target) + "'";
-            const std::string both = "networks '" + first.name + "' and '" + second.name + "': --connect gives both " +
-                                     (key == "virtual" ? "" : "the same target ") + same;
+            const std::string key_j = connect_device_key(second.kind, known[j].second->target, os);
+            if (key_j.empty())
+            {
+                continue;
+            }
+            std::string both;
+            if (key_i == key_j)
+            {
+                both = "networks '" + first.name + "' and '" + second.name + "': --connect gives both the same target '" +
+                       shown_target(known[i].second->target) + "'";
+            }
+            else if (v_i)
+            {
+                const std::optional<std::uint32_t> v_j =
+                    xl_virtual_channel_number(second.kind, known[j].second->target, os);
+                if (!v_j)
+                {
+                    continue;
+                }
+                if (xl_scope_state == XlVirtualScopeState::Resolved)
+                {
+                    const auto it_i = xl_virtual_by_number.find(*v_i);
+                    const auto it_j = xl_virtual_by_number.find(*v_j);
+                    if (it_i == xl_virtual_by_number.end() || it_j == xl_virtual_by_number.end() ||
+                        it_i->second.bus_scope() != it_j->second.bus_scope())
+                    {
+                        continue;
+                    }
+                    both = "networks '" + first.name + "' and '" + second.name +
+                           "': --connect gives both Vector Virtual CAN channels on the same virtual device (hwType=" +
+                           std::to_string(it_i->second.hw_type) + ", hwIndex=" + std::to_string(it_i->second.hw_index) +
+                           "; channels on one virtual device may share a bus)";
+                }
+                else if (xl_scope_state == XlVirtualScopeState::Unknown)
+                {
+                    both = "networks '" + first.name + "' and '" + second.name +
+                           "': --connect gives both Vector Virtual CAN channels ('" + shown_target(known[i].second->target) +
+                           "' and '" + shown_target(known[j].second->target) +
+                           "') whose virtual bus scope is unknown without querying the XL driver (conservatively treated "
+                           "as potentially sharing a bus)";
+                }
+                else
+                {
+                    // Failed or ToolBroken: an explicit error already blocked launch; do not emit
+                    // a speculative shared/loop diagnostic on top of it.
+                    continue;
+                }
+            }
+            else
+            {
+                continue;
+            }
             const bool can = first.kind == NetworkKind::Can;
             if (described && networks_are_joined(joins, first.name, second.name))
             {
@@ -317,13 +392,14 @@ void check_shared_targets(const SimulationConfig& config, const std::vector<Part
                                           " describe: false, so the check cannot see what " +
                                           (unknown.size() == 1 ? "it joins" : "they join") + " (more may be joined)";
                 const std::string join_text = "an ECU is on both networks (or a chain of ECUs joins them)";
+                const std::string guard_text =
+                    can ? "and the CAN bridge cannot detect or disconnect that loop"
+                        : "and the bridge's guard against that cuts the external device off from one of the networks";
                 const std::string message =
                     both + ", and " + join_text +
                     ": when such an ECU forwards a frame from one to the other, the frame goes round between the " +
-                    (can ? "real bus" : "adapter") +
-                    " and the simulation, and the bridge's guard against that cuts the external device off from one of the "
-                    "networks: connect them to different " + (can ? "targets" : "adapters") +
-                    ", or make them one network in the file" + maybe;
+                    (can ? "real bus" : "adapter") + " and the simulation, " + guard_text + ": connect them to different " +
+                    (can ? "targets" : "adapters") + ", or make them one network in the file" + maybe;
                 out.findings.push_back(Finding{Severity::Error, "connect-shared-loop", std::move(message), first.line, "",
                                                first.name});
                 for (NetworkOutside& o : out.outside)
@@ -408,6 +484,19 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
     }
     std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
+    struct XlVirtualEntry
+    {
+        const NetworkConfig* network = nullptr;
+        const ConnectRequest* request = nullptr;
+        std::size_t outside_index = 0;
+        std::uint32_t number = 0;
+    };
+    std::vector<XlVirtualEntry> xl_virtual_entries;
+    std::set<std::uint32_t> distinct_xl_virtual;
+    std::filesystem::path xl_tool_path;
+    bool xl_tool_missing = false;
+    bool xl_describe_failed = false;
+
     for (const auto& [network, request] : known)
     {
         const std::string prefix = "network '" + network->name + "': ";
@@ -431,6 +520,8 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         outside.tool = std::string(bridge_tool(network->kind, read.backend));
         outside.target = request->target;
         outside.participant = bridge_participant(network->name);
+        const std::optional<std::uint32_t> xl_virtual_num =
+            xl_virtual_channel_number(network->kind, request->target, os);
         if (auto problem = backend_problem(network->kind, request->target, os))
         {
             add(Severity::Error, "connect-backend", network->line,
@@ -485,9 +576,17 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             if (auto found = tools->find(outside.tool))
             {
                 outside.tool_path = std::move(*found);
+                if (xl_virtual_num && xl_tool_path.empty())
+                {
+                    xl_tool_path = outside.tool_path;
+                }
             }
             else
             {
+                if (xl_virtual_num)
+                {
+                    xl_tool_missing = true;
+                }
                 const std::optional<std::string> none = no_bridge_here(network->kind, read.backend, os);
                 add(Severity::Error, "connect-tool-missing", network->line,
                     none ? prefix + "--connect needs " + outside.tool + ", and " + *none +
@@ -504,6 +603,10 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             arguments.insert(arguments.end(), {"--describe", "--name", outside.participant});
             if (auto problem = describe_problem(*network, outside.participant, tools->describe(outside.tool_path, arguments)))
             {
+                if (xl_virtual_num)
+                {
+                    xl_describe_failed = true;
+                }
                 add(Severity::Error, "connect-tool-failed", network->line, std::move(*problem), "", network->name);
             }
         }
@@ -511,9 +614,152 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         {
             outside.arguments = bridgeArguments;
         }
+        const std::size_t outsideIndex = out.outside.size();
         out.outside.push_back(std::move(outside));
+        if (xl_virtual_num)
+        {
+            xl_virtual_entries.push_back(XlVirtualEntry{network, request, outsideIndex, *xl_virtual_num});
+            distinct_xl_virtual.insert(*xl_virtual_num);
+        }
     }
-    check_shared_targets(config, results, known, os, out);
+
+    XlVirtualScopeState xl_scope_state = XlVirtualScopeState::NotNeeded;
+    std::map<std::uint32_t, XlVirtualChannelIdentity> xl_virtual_by_number;
+    if (distinct_xl_virtual.size() >= 2)
+    {
+        const auto clear_all_xl_virtual_commands = [&]() {
+            for (const XlVirtualEntry& entry : xl_virtual_entries)
+            {
+                out.outside[entry.outside_index].arguments.reset();
+            }
+        };
+        if (tools == nullptr)
+        {
+            xl_scope_state = XlVirtualScopeState::Unknown;
+            for (const XlVirtualEntry& entry : xl_virtual_entries)
+            {
+                out.outside[entry.outside_index].resolved_device = "xl-virtual-unknown";
+            }
+        }
+        else if (xl_tool_missing || xl_describe_failed || xl_tool_path.empty())
+        {
+            xl_scope_state = XlVirtualScopeState::ToolBroken;
+        }
+        else if (!tools->resolve_xl_virtual)
+        {
+            xl_scope_state = XlVirtualScopeState::Unknown;
+            for (const XlVirtualEntry& entry : xl_virtual_entries)
+            {
+                out.outside[entry.outside_index].resolved_device = "xl-virtual-unknown";
+            }
+        }
+        else
+        {
+            const XlVirtualResolution resolution = tools->resolve_xl_virtual(xl_tool_path);
+            bool resolution_ok = true;
+            if (!resolution.error.empty())
+            {
+                resolution_ok = false;
+                const NetworkConfig& first_net = *xl_virtual_entries.front().network;
+                add(Severity::Error, "connect-tool-failed", first_net.line,
+                    "network '" + first_net.name +
+                        "': cannot resolve Vector Virtual CAN bus sharing scope: " + resolution.error +
+                        ": fix the Vector XL bridge or driver, or connect to different targets",
+                    "", first_net.name);
+            }
+            else
+            {
+                std::string duplicate_number_error;
+                for (const XlVirtualChannelIdentity& ch : resolution.channels)
+                {
+                    if (ch.number == 0)
+                    {
+                        duplicate_number_error = "invalid Vector Virtual CAN channel number 0 in the XL target list";
+                        break;
+                    }
+                    if (!xl_virtual_by_number.emplace(ch.number, ch).second)
+                    {
+                        duplicate_number_error = "duplicate Vector Virtual CAN channel number " +
+                                                 std::to_string(ch.number) + " in the XL target list";
+                        break;
+                    }
+                }
+                if (!duplicate_number_error.empty())
+                {
+                    resolution_ok = false;
+                    const NetworkConfig& first_net = *xl_virtual_entries.front().network;
+                    add(Severity::Error, "connect-tool-failed", first_net.line,
+                        "network '" + first_net.name + "': cannot resolve Vector Virtual CAN bus sharing scope: " +
+                            duplicate_number_error +
+                            ": check the Vector XL bridge output and do not assume virtual channels are independent",
+                        "", first_net.name);
+                }
+                else
+                {
+                    std::string available;
+                    for (const auto& [num, _] : xl_virtual_by_number)
+                    {
+                        available += (available.empty() ? "" : ", ") + std::string("virtual:") + std::to_string(num);
+                    }
+                    for (const XlVirtualEntry& entry : xl_virtual_entries)
+                    {
+                        const auto it = xl_virtual_by_number.find(entry.number);
+                        if (it == xl_virtual_by_number.end())
+                        {
+                            resolution_ok = false;
+                            add(Severity::Error, "connect-tool-failed", entry.network->line,
+                                "network '" + entry.network->name + "': --connect " + entry.network->name + "=" +
+                                    shown_target(entry.request->target) + ": Vector Virtual CAN channel virtual:" +
+                                    std::to_string(entry.number) + " was not found in the XL target list (" +
+                                    (available.empty() ? std::string("no virtual CAN channels listed")
+                                                       : "available: " + available) +
+                                    "): run vehicle_sil_launch connections to list current channels",
+                                "", entry.network->name);
+                            continue;
+                        }
+                        const std::size_t tuple_matches = static_cast<std::size_t>(std::count_if(
+                            resolution.channels.begin(), resolution.channels.end(),
+                            [&](const XlVirtualChannelIdentity& candidate) {
+                                return same_xl_tuple(candidate, it->second);
+                            }));
+                        if (tuple_matches != 1)
+                        {
+                            resolution_ok = false;
+                            add(Severity::Error, "connect-tool-failed", entry.network->line,
+                                "network '" + entry.network->name + "': --connect " + entry.network->name + "=" +
+                                    shown_target(entry.request->target) +
+                                    ": ambiguous Vector Virtual CAN channel identity (" + xl_tuple_text(it->second) +
+                                    " appears " + std::to_string(tuple_matches) +
+                                    " times in the XL target list): check the Vector XL configuration and re-select the "
+                                    "channel",
+                                "", entry.network->name);
+                        }
+                    }
+                }
+            }
+            if (!resolution_ok)
+            {
+                xl_scope_state = XlVirtualScopeState::Failed;
+                clear_all_xl_virtual_commands();
+            }
+            else
+            {
+                xl_scope_state = XlVirtualScopeState::Resolved;
+                for (const XlVirtualEntry& entry : xl_virtual_entries)
+                {
+                    const XlVirtualChannelIdentity& id = xl_virtual_by_number.at(entry.number);
+                    NetworkOutside& outside = out.outside[entry.outside_index];
+                    outside.resolved_device = id.bus_scope();
+                    if (outside.arguments)
+                    {
+                        outside.arguments->push_back("--expect-xl");
+                        outside.arguments->push_back(id.expect_xl_argument());
+                    }
+                }
+            }
+        }
+    }
+    check_shared_targets(config, results, known, os, xl_scope_state, xl_virtual_by_number, out);
 
     return out;
 }

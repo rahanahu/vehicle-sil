@@ -160,9 +160,9 @@ With J1939, the nodes of the two runs also take part in each other's address cla
 | It begins while the simulation runs | The run goes on | When it has lasted 3 s, `run` aborts the simulation as for a bridge that ended: the error `outside-device-shared`. A bridge that another run started and that is gone again within 3 s does not stop this run, so one run that stops before its ECUs start does not take the other down |
 | At the end | The warning `outside-device-shared`: the process IDs, when it was first seen | The same warning, and `--strict` fails on it; the error where `run` stopped the run |
 
-The message says what happens (the frames of both mix, so what the run says of the devices cannot be trusted) and what to do: connect each run to a device of its own, or stop the bridge left over from an earlier run.
+The message says what happens (the frames of both mix, so what the run says of the devices cannot be trusted) and what to do: connect each run to a device of its own, or stop the bridge left over from an earlier run. When upgrading bridges (especially Vector XL Virtual CAN bridges), stop any older running bridges so all running bridges use the same release and device mark identity.
 
-If two networks of this run have different `--connect` values (so the check does not see it) but their bridges report one device, `run` warns with `connect-target-shared` in the form of the check's ("the same device under two names"). Two networks with the same target are the check's (see [simulation-check.md](simulation-check.md)); `run` does not repeat it.
+If two networks of this run have different `--connect` values that the check did not already report as sharing a device, and their bridges report one device at runtime, `run` warns with `connect-target-shared` in the form of the check's ("the same device under two names"). Pairs that the check already reported (including same-device Vector Virtual CAN channels) are not repeated by `run` (see [simulation-check.md](simulation-check.md)).
 
 ## Where a network can be connected (`vehicle_sil_launch connections`)
 

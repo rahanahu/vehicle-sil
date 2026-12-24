@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <system_error>
@@ -85,6 +86,10 @@ public:
             if (const ryml::id_type ethernet = find(item, "ethernet"); ethernet != ryml::NONE && tree_.is_map(ethernet))
             {
                 target.pcap_name = optional_text(ethernet, "pcap_name", at + ".ethernet").value_or("");
+            }
+            if (const ryml::id_type can = find(item, "can"); can != ryml::NONE && !is_null(can))
+            {
+                target.can = read_can_metadata(can, at + ".can");
             }
             out.targets.push_back(std::move(target));
         }
@@ -170,6 +175,65 @@ private:
             return std::nullopt;
         }
         return text(child, (at.empty() ? "" : at + ".") + key);
+    }
+
+    ListedCanTarget read_can_metadata(ryml::id_type can, const std::string& at) const
+    {
+        ListedCanTarget out;
+        if (!tree_.is_map(can))
+        {
+            out.malformed = true;
+            out.malformed_reason = at + " is not an object";
+            return out;
+        }
+        const auto read_opt_str = [&](const char* key, std::optional<std::string>& dst) {
+            const ryml::id_type child = find(can, key);
+            if (child == ryml::NONE || is_null(child))
+            {
+                return;
+            }
+            if (!is_scalar(child) || !tree_.is_val_quoted(child))
+            {
+                if (!out.malformed)
+                {
+                    out.malformed = true;
+                    out.malformed_reason = at + "." + key + " is not a string";
+                }
+                return;
+            }
+            dst = config::detail::to_string(tree_.val(child));
+        };
+        const auto read_opt_u32 = [&](const char* key, std::optional<std::uint32_t>& dst) {
+            const ryml::id_type child = find(can, key);
+            if (child == ryml::NONE || is_null(child))
+            {
+                return;
+            }
+            const std::string raw = is_scalar(child) && !tree_.is_val_quoted(child)
+                                        ? config::detail::to_string(tree_.val(child))
+                                        : std::string{};
+            std::uint64_t parsed = 0;
+            const char* end = raw.data() + raw.size();
+            const auto [ptr, ec] = std::from_chars(raw.data(), end, parsed);
+            if (raw.empty() || ec != std::errc{} || ptr != end ||
+                parsed > std::numeric_limits<std::uint32_t>::max())
+            {
+                if (!out.malformed)
+                {
+                    out.malformed = true;
+                    out.malformed_reason = at + "." + key + " is not a non-negative 32-bit integer";
+                }
+                return;
+            }
+            dst = static_cast<std::uint32_t>(parsed);
+        };
+        read_opt_str("target", out.target);
+        read_opt_u32("number", out.number);
+        read_opt_u32("hw_type", out.hw_type);
+        read_opt_u32("hw_index", out.hw_index);
+        read_opt_u32("hw_channel", out.hw_channel);
+        read_opt_u32("serial", out.serial);
+        return out;
     }
 
     const ryml::Tree& tree_;
@@ -565,6 +629,70 @@ TargetList interpret_list(NetworkKind kind, std::string_view tool, const config:
                                (line.empty() ? std::string{} : "; it wrote: " + line) +
                                ": use the bridge built with the vehicle-sil of this vehicle_sil_launch");
     }
+}
+
+config::XlVirtualResolution resolve_xl_virtual_from_list(const TargetList& list)
+{
+    config::XlVirtualResolution out;
+    if (!list.error_code.empty())
+    {
+        out.error = (list.tool.empty() ? std::string("vehicle_sil_vector_xl_bridge") : list.tool) +
+                    " could not list targets (" + list.error_code + "): " + list.error_message;
+        return out;
+    }
+    for (std::size_t i = 0; i < list.targets.size(); ++i)
+    {
+        const ListedTarget& row = list.targets[i];
+        const std::optional<std::uint32_t> value_virtual_number =
+            config::xl_virtual_channel_number(NetworkKind::Can, row.value, config::Os::Windows);
+        const bool can_says_virtual = row.can && row.can->target && *row.can->target == "virtual";
+        if (!value_virtual_number && !can_says_virtual)
+        {
+            continue;
+        }
+        const std::string at = "targets[" + std::to_string(i) + "] ('" + row.value + "')";
+        if (!row.usable)
+        {
+            out.error = at + " is not usable in the XL target list" +
+                        (row.reason.empty() ? std::string{} : " (" + row.reason + ")");
+            return out;
+        }
+        if (!row.can)
+        {
+            out.error = at + " is missing the 'can' metadata object in the XL target list";
+            return out;
+        }
+        if (row.can->malformed)
+        {
+            out.error = at + " has malformed 'can' metadata in the XL target list (" + row.can->malformed_reason + ")";
+            return out;
+        }
+        if (!row.can->target || *row.can->target != "virtual")
+        {
+            out.error = at + " has inconsistent can.target in the XL target list (expected \"virtual\")";
+            return out;
+        }
+        if (!row.can->number || *row.can->number == 0)
+        {
+            out.error = at + " is missing a valid positive can.number in the XL target list";
+            return out;
+        }
+        if (!value_virtual_number || *value_virtual_number != *row.can->number)
+        {
+            out.error = at + " has inconsistent value and can.number (" + std::to_string(*row.can->number) +
+                        ") in the XL target list";
+            return out;
+        }
+        if (!row.can->hw_type || !row.can->hw_index || !row.can->serial || !row.can->hw_channel)
+        {
+            out.error = at + " is missing one or more required XL fields (hw_type, hw_index, serial, hw_channel) in "
+                             "targets[].can";
+            return out;
+        }
+        out.channels.push_back(config::XlVirtualChannelIdentity{
+            *row.can->number, *row.can->hw_type, *row.can->hw_index, *row.can->serial, *row.can->hw_channel});
+    }
+    return out;
 }
 
 std::optional<std::string> refused_target(std::string_view network, NetworkKind kind, const ListedTarget& target, config::Os os)

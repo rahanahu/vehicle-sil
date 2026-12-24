@@ -414,7 +414,7 @@ int run_device_shared(const Options& options)
 #else
     const std::string who;
 #endif
-    ok = expect(wait_for_text(first, "warning: XL 'Virtual Channel 1' (Vector Virtual CAN, whose channels are all one bus) is also used by "
+    ok = expect(wait_for_text(first, "warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=100 hwIndex=0) is also used by "
                                      "another vehicle-sil bridge" + who + ": ", deadline)
                     .has_value(),
                 "the first bridge warns") && ok;
@@ -427,7 +427,7 @@ int run_device_shared(const Options& options)
     log("list:\n" + json);
     ok = expect(listed.exit_code == 0 && count(json, "      \"in_use\": true,\n") == 2 && count(json, "      \"in_use_count\": 2,\n") == 2 &&
                     json.find("      \"in_use\": false,\n", json.find("\"value\": \"physical:1\"")) != std::string::npos,
-                "--list-targets --json: both virtual channels in use by 2 bridges, the physical ones by none") && ok;
+                "--list-targets --json: both virtual channels on hwIndex=0 in use by 2 bridges, physical by none") && ok;
 
     ok = expect(!first.process().poll() && !second.process().poll(), "both bridges run on") && ok;
     first.process().kill_tree();
@@ -436,11 +436,107 @@ int run_device_shared(const Options& options)
                 "once the first bridge has ended, the second's shared is 0 again") && ok;
     second.process().kill_tree();
     log("first bridge:\n" + first.all_lines() + "second bridge:\n" + second.all_lines());
+
+    // Interleaved 2 virtual devices (A1, B1, A2, B2) with identical names and serial=0:
+    // bridges on A1 (virtual:1) and A2 (virtual:3) share device A, while B1 (virtual:2) and B2 (virtual:4)
+    // remain completely independent (shared=0, in_use=false, in_use_count=0).
+    {
+        const ScopedEnv interleaved(
+            "VEHICLE_SIL_FAKE_XL_CHANNELS",
+            "Virtual Channel 1,1,1,1,0,0,0,Virtual CAN;"
+            "Virtual Channel 1,1,1,1,1,0,0,Virtual CAN;"
+            "Virtual Channel 1,1,1,1,0,1,0,Virtual CAN;"
+            "Virtual Channel 1,1,1,1,1,1,0,Virtual CAN");
+        StoppableBridge a1(options.bridge, args("BridgeA1", "1"));
+        ok = expect(wait_for_text(a1, "Ctrl+C to stop", deadline).has_value(), "A1 started") && ok;
+        StoppableBridge b1(options.bridge, args("BridgeB1", "2"));
+        ok = expect(wait_for_text(b1, "Ctrl+C to stop", deadline).has_value(), "B1 started") && ok;
+        ok = expect(b1.lines().find(" marked=1 shared=0\n") != std::string::npos &&
+                        b1.lines().find("is also used") == std::string::npos,
+                    "B1 on hwIndex=1 does not share with A1 on hwIndex=0") && ok;
+        StoppableBridge a2(options.bridge, args("BridgeA2", "3"));
+        ok = expect(wait_for_text(a2, "Ctrl+C to stop", deadline).has_value(), "A2 started") && ok;
+        ok = expect(a2.lines().find(" marked=1 shared=1" + peers_key(a1.process().id()) + "\n") != std::string::npos,
+                    "A2 on hwIndex=0 finds A1 (and not B1)") && ok;
+
+        auto listed2 = vehicle_sil::process::run_captured(options.bridge, {"--list-targets", "--json"}, capture);
+        std::erase(listed2.standard_output, '\r');
+        const std::string& json2 = listed2.standard_output;
+        log("interleaved list:\n" + json2);
+        const auto posV1 = json2.find("\"value\": \"virtual:1\"");
+        const auto posV2 = json2.find("\"value\": \"virtual:2\"");
+        const auto posV3 = json2.find("\"value\": \"virtual:3\"");
+        const auto posV4 = json2.find("\"value\": \"virtual:4\"");
+        ok = expect(listed2.exit_code == 0 && posV1 != std::string::npos && posV2 != std::string::npos &&
+                        posV3 != std::string::npos && posV4 != std::string::npos &&
+                        json2.substr(posV1, posV2 - posV1).find("\"in_use_count\": 2,") != std::string::npos &&
+                        json2.substr(posV2, posV3 - posV2).find("\"in_use_count\": 1,") != std::string::npos &&
+                        json2.substr(posV3, posV4 - posV3).find("\"in_use_count\": 2,") != std::string::npos &&
+                        json2.substr(posV4).find("\"in_use_count\": 1,") != std::string::npos,
+                    "interleaved list counts A(v1,v3)=2 and B(v2,v4)=1 independently") && ok;
+        a1.process().kill_tree();
+        a2.process().kill_tree();
+        b1.process().kill_tree();
+    }
     if (!ok)
     {
         dump_log(registry.log_file());
     }
     return ok ? 0 : 1;
+}
+
+int run_expect_xl(const Options& options)
+{
+    const ScopedEnv interleaved(
+        "VEHICLE_SIL_FAKE_XL_CHANNELS",
+        "Virtual Channel 1,1,1,1,0,0,0,Virtual CAN;"
+        "Virtual Channel 1,1,1,1,1,0,0,Virtual CAN;"
+        "Virtual Channel 1,1,1,1,0,1,0,Virtual CAN;"
+        "Virtual Channel 1,1,1,1,1,1,0,Virtual CAN");
+    int result = 0;
+    // 1. Channel swap mismatch (virtual:1 expecting B1): exit 3 BEFORE opening port.
+    result |= run_single(options,
+                         {"--registry-uri", "silkit://127.0.0.1:1", "--network", "XL_IT_CAN", "--xl-target", "virtual",
+                          "--xl-channel", "1", "--expect-xl", "1,1,0,0"},
+                         cli::kExitSetupFailed, {"refusing to open the port", "re-select"}, {"XL port open"});
+    // 2. Same device, only hwChannel changed (virtual:1 expecting A2): exit 3 BEFORE opening port.
+    result |= run_single(options,
+                         {"--registry-uri", "silkit://127.0.0.1:1", "--network", "XL_IT_CAN", "--xl-target", "virtual",
+                          "--xl-channel", "1", "--expect-xl", "1,0,0,1"},
+                         cli::kExitSetupFailed, {"not expected", "refusing to open the port"}, {"XL port open"});
+    // 3. Missing channel with --expect-xl: exit 3 BEFORE opening port.
+    result |= run_single(options,
+                         {"--registry-uri", "silkit://127.0.0.1:1", "--network", "XL_IT_CAN", "--xl-target", "virtual",
+                          "--xl-channel", "5", "--expect-xl", "1,2,0,0"},
+                         cli::kExitSetupFailed, {"no virtual CAN channel 5", "re-select"}, {"XL port open"});
+    // 4. Exact match with serial=0: opens port and reaches ready state.
+    {
+        RegistryProcess registry(options.registry, options.workDir);
+        const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+        StoppableBridge bridge(options.bridge,
+                               {"--registry-uri", registry.uri(), "--name", "ExpectOk", "--network", "XL_IT_CAN",
+                                "--xl-target", "virtual", "--xl-channel", "3", "--expect-xl", "1,0,0,1"});
+        const bool ok = expect(wait_for_text(bridge, "Ctrl+C to stop", deadline).has_value(),
+                               "matching --expect-xl with serial=0 opens port and starts");
+        bridge.process().kill_tree();
+        if (!ok)
+        {
+            log("bridge output:\n" + bridge.all_lines());
+            result |= 1;
+        }
+    }
+    // 5. Duplicate 4-tuple among selectable channels: ambiguous, exit 3 BEFORE opening port.
+    {
+        const ScopedEnv dup(
+            "VEHICLE_SIL_FAKE_XL_CHANNELS",
+            "Virtual Channel 1,1,1,1,0,0,0,Virtual CAN;"
+            "Virtual Channel 1,1,1,1,0,0,0,Virtual CAN");
+        result |= run_single(options,
+                             {"--registry-uri", "silkit://127.0.0.1:1", "--network", "XL_IT_CAN", "--xl-target",
+                              "virtual", "--xl-channel", "1", "--expect-xl", "1,0,0,0"},
+                             cli::kExitSetupFailed, {"ambiguous", "refusing to open the port"}, {"XL port open"});
+    }
+    return result;
 }
 
 /// The statistics lines the bridge printed while it ran (before "stopping"), without the tag.
@@ -682,6 +778,10 @@ int main(int argc, char** argv)
         else if (options.scenario == "device-shared")
         {
             result = run_device_shared(options);
+        }
+        else if (options.scenario == "expect-xl")
+        {
+            result = run_expect_xl(options);
         }
         else if (options.scenario == "no-answers")
         {

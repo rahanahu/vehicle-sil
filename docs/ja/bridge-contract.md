@@ -329,8 +329,8 @@ stats silkit_to_ext=0 ext_to_silkit=0 ext_from_devices=0 own_tx_dropped=0 loop_s
 同じデバイスを開いた 2 つのブリッジは、たがいのフレームを受け取ります。そこで 2 つのネットワークや 2 つの実行が混ざります。ブリッジは、開いたデバイスに印を付け、そのデバイスにある、ほかの vehicle-sil のブリッジの印を、起動時に 1 回、動いている間は 1 秒ごとに数えます。そのため、あとから起動したブリッジを、先にいたブリッジも見つけます。印は誰も締め出しません。ほかのブリッジを見つけたブリッジは、警告して動き続けます。自作のブリッジも同じ印を置き、同じように数えると、このリポジトリの 3 つのブリッジとたがいに見つけ合えます。
 
 ```
-[bridge] link bus=active device=552dd508e2f03efe marked=1 shared=1 peers=4321
-[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN, whose channels are all one bus) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
+[bridge] link bus=active device=fc73be5dedc49053 marked=1 shared=1 peers=4321
+[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=1 hwIndex=0) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
 ```
 
 | リンクの行のキー | 意味 |
@@ -342,7 +342,7 @@ stats silkit_to_ext=0 ext_to_silkit=0 ext_from_devices=0 own_tx_dropped=0 loop_s
 
 - 最初の数え方は、最初のリンクの行にあります（SIL Kit のライフサイクルを始める前）。警告は新しいブリッジが来るたびに出ます（`shared` が増えたとき、または前になかったプロセス ID が現れたとき。別のブリッジが終わって数が変わらなかったときも）。来たブリッジのプロセス ID を添えます。文には ` is also used by another vehicle-sil bridge` という語が入ります（ランチャーはこの語で警告を見つけます）。リンクの行は、キーが変わるたびに出ます。ほかのブリッジが終わったときも出ます。
 - 一覧は、印のあるデバイスに `in_use: true`、`in_use_by`、`in_use_count` を入れます（「[デバイスの一覧](#デバイスの一覧)」）。
-- デバイスはバスへの口です。Ethernet のインターフェース、CAN のインターフェース、Vector のハードウェアの CAN チャネル、Vector Virtual CAN（全部のチャネルが 1 つのデバイス）です。Vector の 1 つの機器の 2 つのチャネルは、2 つのデバイスです。
+- デバイスはバスへの口です。Ethernet のインターフェース、CAN のインターフェース、Vector のハードウェアの CAN チャネル、またはローカルの Vector Virtual CAN デバイス（同じ `hwType` と `hwIndex` のチャネルが 1 つのデバイス範囲を共有し、別の仮想デバイスのチャネルは別扱い）です。物理の Vector 機器の 2 つのチャネルは、2 つのデバイスです。版を上げるときは旧版のブリッジを終了して、すべてのブリッジの版と印の形式を揃えてください。
 
 | 印で見つかるもの | 印で見つからないもの |
 |---|---|
@@ -371,7 +371,7 @@ Linux で `peers` にあるプロセス ID は、印を置いたブリッジの 
   | Ethernet のインターフェース | インターフェースの名前（Linux）、pcap の名前（Npcap）。同じインターフェースの `packet` と `pcap` は同じデバイスです |
   | SocketCAN のインターフェース | インターフェースの名前 |
   | Vector のハードウェアのチャネル | `xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`（XL ドライバが報告する値） |
-  | Vector Virtual CAN | `xl-virtual` |
+  | Vector Virtual CAN | `xl-virtual-<hwType>-<hwIndex>`（ローカルの仮想デバイス単位） |
 
   `<identity>` に、ASCII の英数字と `._:@+-` 以外の文字があるとき、または名前全体が 107 バイトを超えるときは、代わりに `device` のハッシュを使います。107 バイトは、先頭の NUL を除いた名前の長さです（`sun_path` は 108 バイト）。名前 `vehicle-sil/device/<kind>/<identity>/<pid>/<random>` の全体を数え、`<pid>` はプロセス ID にかかわらず 10 桁として数えます。名前の形がプロセス ID で変わらないようにするためです。`<identity>` をそのまま使うのは、`len("vehicle-sil/device/<kind>/") + len(<identity>) + 1 + 27 <= 107` のときだけです。
 - `<device>` は `device` のキーで、文字列 `<kind>/<identity>` のバイト列（UTF-8。identity は実際には ASCII）の 64 ビット FNV-1a ハッシュです。オフセット基底は標準の `0xcbf29ce484222325`、素数は `0x100000001b3` で、バイトごとに XOR してから掛けます（2^64 を法とします）。書き方は、64 ビットの値そのものを、先頭に 0 を補った小文字 16 桁の 16 進数（`%016llx`）にし、上の桁から並べます。

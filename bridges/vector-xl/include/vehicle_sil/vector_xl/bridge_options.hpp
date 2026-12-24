@@ -46,6 +46,9 @@ struct BridgeOptions
 
     XlTarget target = XlTarget::Virtual;
     unsigned channel = 0; ///< 1-based, see selectable_channels()
+    /// --expect-xl <hw_type>,<hw_index>,<serial>,<hw_channel>: verify the selected channel matches
+    /// this 4-tuple and is unique among selectable channels of `target` before opening the port.
+    std::optional<ExpectedXlChannel> expect_xl;
     /// Bit rate to configure. Without it the channel keeps its current configuration.
     std::optional<std::uint32_t> bitrate;
     /// XL receive queue size in events; the XL driver requires a power of two.

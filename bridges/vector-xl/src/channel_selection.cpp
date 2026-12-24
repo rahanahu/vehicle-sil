@@ -3,9 +3,43 @@
 
 #include "vehicle_sil/json/json_writer.hpp"
 
+#include <charconv>
 #include <cstdio>
 
 namespace vehicle_sil::vector_xl {
+
+namespace {
+
+std::optional<std::uint32_t> parse_u32_decimal(std::string_view text) noexcept
+{
+    if (text.empty())
+    {
+        return std::nullopt;
+    }
+    for (const char c : text)
+    {
+        if (c < '0' || c > '9')
+        {
+            return std::nullopt;
+        }
+    }
+    std::uint32_t value = 0;
+    const auto* const end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value, 10);
+    if (ec != std::errc{} || ptr != end)
+    {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::string tuple_text(std::uint32_t hw_type, std::uint32_t hw_index, std::uint32_t serial, std::uint32_t hw_channel)
+{
+    return "hwType=" + std::to_string(hw_type) + " hwIndex=" + std::to_string(hw_index) +
+           " serial=" + std::to_string(serial) + " hwChannel=" + std::to_string(hw_channel);
+}
+
+} // namespace
 
 std::string_view to_string(XlTarget target) noexcept
 {
@@ -25,6 +59,48 @@ std::optional<XlTarget> parse_xl_target(std::string_view text) noexcept
     return std::nullopt;
 }
 
+std::optional<ExpectedXlChannel> parse_expected_xl_channel(std::string_view text) noexcept
+{
+    std::uint32_t parts[4]{};
+    std::size_t pos = 0;
+    for (std::size_t i = 0; i < 4; ++i)
+    {
+        const std::size_t comma = text.find(',', pos);
+        if (i < 3 && comma == std::string_view::npos)
+        {
+            return std::nullopt;
+        }
+        if (i == 3 && comma != std::string_view::npos)
+        {
+            return std::nullopt;
+        }
+        const std::string_view field = i < 3 ? text.substr(pos, comma - pos) : text.substr(pos);
+        const auto parsed = parse_u32_decimal(field);
+        if (!parsed)
+        {
+            return std::nullopt;
+        }
+        parts[i] = *parsed;
+        if (i < 3)
+        {
+            pos = comma + 1;
+        }
+    }
+    return ExpectedXlChannel{parts[0], parts[1], parts[2], parts[3]};
+}
+
+std::string format_expected_xl_channel(const ExpectedXlChannel& expected)
+{
+    return std::to_string(expected.hw_type) + "," + std::to_string(expected.hw_index) + "," +
+           std::to_string(expected.serial_number) + "," + std::to_string(expected.hw_channel);
+}
+
+bool matches_expected_channel(const XlChannelInfo& info, const ExpectedXlChannel& expected) noexcept
+{
+    return info.hw_type == expected.hw_type && info.hw_index == expected.hw_index &&
+           info.serial_number == expected.serial_number && info.hw_channel == expected.hw_channel;
+}
+
 std::vector<SelectableChannel> selectable_channels(const std::vector<XlChannelInfo>& channels, XlTarget target)
 {
     std::vector<SelectableChannel> result;
@@ -39,34 +115,73 @@ std::vector<SelectableChannel> selectable_channels(const std::vector<XlChannelIn
     return result;
 }
 
-XlChannelInfo select_channel(const std::vector<XlChannelInfo>& channels, XlTarget target, unsigned number)
+XlChannelInfo select_channel(const std::vector<XlChannelInfo>& channels, XlTarget target, unsigned number,
+                             std::optional<ExpectedXlChannel> expected)
 {
     const auto candidates = selectable_channels(channels, target);
-    if (number >= 1 && number <= candidates.size())
+    if (number < 1 || number > candidates.size())
     {
-        return candidates[number - 1].info;
+        std::string message = "no " + std::string(to_string(target)) + " CAN channel " + std::to_string(number) + "; ";
+        if (candidates.empty())
+        {
+            message += "the XL driver reports no " + std::string(to_string(target)) + " CAN channels";
+        }
+        else
+        {
+            message += "available:";
+            for (const auto& candidate : candidates)
+            {
+                message += " " + std::to_string(candidate.number) + "=\"" + candidate.info.name + "\"";
+            }
+        }
+        if (expected)
+        {
+            message += "; expected " +
+                       tuple_text(expected->hw_type, expected->hw_index, expected->serial_number, expected->hw_channel) +
+                       ": list the targets again (--list-targets or vehicle_sil_launch connections) and re-select the channel";
+        }
+        throw ChannelSelectionError(message);
     }
-    std::string message = "no " + std::string(to_string(target)) + " CAN channel " + std::to_string(number) + "; ";
-    if (candidates.empty())
+
+    const XlChannelInfo& chosen = candidates[number - 1].info;
+    if (expected)
     {
-        message += "the XL driver reports no " + std::string(to_string(target)) + " CAN channels";
-    }
-    else
-    {
-        message += "available:";
+        if (!matches_expected_channel(chosen, *expected))
+        {
+            throw ChannelSelectionError(
+                std::string(to_string(target)) + " CAN channel " + std::to_string(number) + " is now \"" + chosen.name +
+                "\" (" + tuple_text(chosen.hw_type, chosen.hw_index, chosen.serial_number, chosen.hw_channel) +
+                "), not expected (" +
+                tuple_text(expected->hw_type, expected->hw_index, expected->serial_number, expected->hw_channel) +
+                "): refusing to open the port; list the targets again (--list-targets or vehicle_sil_launch connections) "
+                "and re-select the channel");
+        }
+        std::size_t matches = 0;
         for (const auto& candidate : candidates)
         {
-            message += " " + std::to_string(candidate.number) + "=\"" + candidate.info.name + "\"";
+            if (matches_expected_channel(candidate.info, *expected))
+            {
+                ++matches;
+            }
+        }
+        if (matches != 1)
+        {
+            throw ChannelSelectionError(
+                std::string(to_string(target)) + " CAN channel " + std::to_string(number) + " (" +
+                tuple_text(expected->hw_type, expected->hw_index, expected->serial_number, expected->hw_channel) +
+                ") is ambiguous (" + std::to_string(matches) + " selectable " + std::string(to_string(target)) +
+                " CAN channels share the same identity): refusing to open the port; check the Vector XL configuration "
+                "and re-select the channel");
         }
     }
-    throw ChannelSelectionError(message);
+    return chosen;
 }
 
 std::string device_identity(const XlChannelInfo& channel)
 {
     if (channel.is_virtual)
     {
-        return "xl-virtual";
+        return "xl-virtual-" + std::to_string(channel.hw_type) + "-" + std::to_string(channel.hw_index);
     }
     return "xl-" + std::to_string(channel.hw_type) + "-" + std::to_string(channel.hw_index) + "-" +
            std::to_string(channel.serial_number) + "-" + std::to_string(channel.hw_channel);

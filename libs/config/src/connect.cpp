@@ -359,6 +359,27 @@ std::vector<std::string> bridge_run_arguments(const NetworkOutside& outside, std
     return out;
 }
 
+std::optional<std::uint32_t> xl_virtual_channel_number(NetworkKind kind, std::string_view target, Os os)
+{
+    if (kind != NetworkKind::Can || target == kNoTarget || target_problem(kind, target, os))
+    {
+        return std::nullopt;
+    }
+    const ConnectTarget read = read_connect_target(kind, target, os);
+    if (read.backend != "xl")
+    {
+        return std::nullopt;
+    }
+    const std::optional<CanTarget> can = can_target(read.selector);
+    if (!can || can->xl_target != "virtual")
+    {
+        return std::nullopt;
+    }
+    std::uint32_t value = 0;
+    std::from_chars(can->channel.data(), can->channel.data() + can->channel.size(), value);
+    return value == 0 ? std::nullopt : std::optional<std::uint32_t>(value);
+}
+
 std::string connect_device_key(NetworkKind kind, std::string_view target, Os os)
 {
     if (kind == NetworkKind::Lin || target_problem(kind, target, os))
@@ -370,22 +391,22 @@ std::string connect_device_key(NetworkKind kind, std::string_view target, Os os)
         return {};
     }
     const ConnectTarget read = read_connect_target(kind, target, os);
-    std::string key(read.selector);
-    if (kind == NetworkKind::Can && read.backend == "xl")
+    if (kind == NetworkKind::Can)
     {
-        const std::optional<CanTarget> can = can_target(read.selector);
-        if (!can)
+        if (read.backend == "xl")
         {
-            return {};
+            const std::optional<CanTarget> can = can_target(read.selector);
+            if (!can)
+            {
+                return {};
+            }
+            std::uint32_t value = 0;
+            std::from_chars(can->channel.data(), can->channel.data() + can->channel.size(), value);
+            return "xl:" + std::string(can->xl_target) + ":" + std::to_string(value);
         }
-        if (can->xl_target == "virtual")
-        {
-            return "virtual";
-        }
-        std::uint32_t value = 0;
-        std::from_chars(can->channel.data(), can->channel.data() + can->channel.size(), value);
-        return "physical:" + std::to_string(value);
+        return std::string(read.backend) + ":" + std::string(read.selector);
     }
+    std::string key(read.selector);
     if (os == Os::Windows)
     {
         for (char& c : key)

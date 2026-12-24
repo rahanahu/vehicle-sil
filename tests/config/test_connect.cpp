@@ -259,18 +259,45 @@ TEST_CASE(connect_device_key_names_the_device_a_target_uses)
     CHECK(key(NetworkKind::Ethernet, "packet:enp3s0") == key(NetworkKind::Ethernet, "enp3s0"));
     CHECK(key(NetworkKind::Ethernet, "tap:enp3s0") == key(NetworkKind::Ethernet, "enp3s0"));
     CHECK(key(NetworkKind::Ethernet, "packet:none") == "none");
+    // CAN separates xl from socketcan and normalizes XL channel numbers without guessing virtual bus sharing.
+    CHECK(key(NetworkKind::Can, "physical:1") == "xl:physical:1");
     CHECK(key(NetworkKind::Can, "physical:1") != key(NetworkKind::Can, "physical:2"));
     CHECK(key(NetworkKind::Can, "physical:1") == key(NetworkKind::Can, "physical:01"));
     CHECK(key(NetworkKind::Can, "physical:1") == key(NetworkKind::Can, "xl:physical:1"));
-    CHECK(key(NetworkKind::Can, "virtual:1") == key(NetworkKind::Can, "virtual:2"));
+    CHECK(key(NetworkKind::Can, "virtual:1") == "xl:virtual:1");
+    CHECK(key(NetworkKind::Can, "virtual:01") == key(NetworkKind::Can, "xl:virtual:1"));
+    CHECK(key(NetworkKind::Can, "virtual:1") != key(NetworkKind::Can, "virtual:2"));
     CHECK(key(NetworkKind::Can, "virtual:1") != key(NetworkKind::Can, "physical:1"));
-    CHECK(key(NetworkKind::Can, "can0") == "can0" && key(NetworkKind::Can, "socketcan:can0") == "can0");
+    CHECK(key(NetworkKind::Can, "can0") == "socketcan:can0" &&
+          key(NetworkKind::Can, "socketcan:can0") == "socketcan:can0");
     CHECK(key(NetworkKind::Can, "can0") != key(NetworkKind::Can, "can1"));
+    // A SocketCAN interface named "virtual" or "virtual:1" never collides with Vector XL virtual channels.
+    CHECK(key(NetworkKind::Can, "virtual", Os::Linux) == "socketcan:virtual");
+    CHECK(key(NetworkKind::Can, "virtual", Os::Linux) == key(NetworkKind::Can, "socketcan:virtual", Os::Linux));
+    CHECK(key(NetworkKind::Can, "xl:virtual:1", Os::Linux) != key(NetworkKind::Can, "socketcan:virtual", Os::Linux));
+    CHECK(key(NetworkKind::Can, "xl:virtual:1", Os::Linux) != key(NetworkKind::Can, "socketcan:virtual:1", Os::Linux));
+    CHECK(key(NetworkKind::Can, "xl:physical:1", Os::Linux) != key(NetworkKind::Can, "socketcan:physical:1", Os::Linux));
     CHECK(key(NetworkKind::Ethernet, "none").empty());
     CHECK(key(NetworkKind::Can, "xl:usb:1").empty());
     CHECK(key(NetworkKind::Can, "can0", Os::Windows).empty());
     CHECK(key(NetworkKind::Ethernet, "tap:x", Os::Windows).empty());
     CHECK(key(NetworkKind::Lin, "x").empty());
+}
+
+TEST_CASE(xl_virtual_channel_number_extracts_normalized_virtual_selectors_only)
+{
+    CHECK(xl_virtual_channel_number(NetworkKind::Can, "virtual:1", Os::Windows) == std::optional<std::uint32_t>{1});
+    CHECK(xl_virtual_channel_number(NetworkKind::Can, "virtual:01", Os::Windows) == std::optional<std::uint32_t>{1});
+    CHECK(xl_virtual_channel_number(NetworkKind::Can, "xl:virtual:003", Os::Linux) == std::optional<std::uint32_t>{3});
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "physical:1", Os::Windows).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "xl:physical:1", Os::Linux).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "virtual", Os::Linux).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "socketcan:virtual", Os::Linux).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "socketcan:virtual:1", Os::Linux).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "virtual:0", Os::Windows).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Can, "none", Os::Windows).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Ethernet, "virtual:1", Os::Windows).has_value());
+    CHECK(!xl_virtual_channel_number(NetworkKind::Lin, "virtual:1", Os::Windows).has_value());
 }
 
 TEST_CASE(networks_are_joined_through_participants)

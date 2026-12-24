@@ -48,7 +48,7 @@ vehicle_sil_vector_xl_bridge --registry-uri silkit://127.0.0.1:8500 --network J1
 接続できると、次の形の 3 行が表示されます。
 
 ```
-[bridge] XL channel: virtual 1 = "<チャネルの名前>" (hwType=<n>, serial=<n>)
+[bridge] XL channel: virtual 1 = "<チャネルの名前>" (hwType=<n>, hwIndex=<n>, hwChannel=<n>, serial=<n>)
 [bridge] XL port open, init access: <yes|no>, bit rate unchanged
 [bridge] bridging SIL Kit network 'J1939_CAN1' (participant 'VectorXlBridge', silkit://127.0.0.1:8500) <-> XL '<チャネルの名前>'; Ctrl+C to stop
 ```
@@ -77,7 +77,7 @@ vehicle_sil_vector_xl_bridge --registry-uri silkit://127.0.0.1:8500 --network J1
 
 ```
 vehicle_sil_vector_xl_bridge --list-targets [--json]
-vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name> --xl-target <virtual|physical> --xl-channel <n> [--bitrate <bit/s>] [--name <name>] [--start-timeout-ms <ms>] [--stats-every-ms <ms>] [--rx-queue-size <n>] [--tx-timeout-ms <ms>] [--bus-off-restart-ms <ms>] [--no-bus-monitor]
+vehicle_sil_vector_xl_bridge --registry-uri <silkit://host:port> --network <name> --xl-target <virtual|physical> --xl-channel <n> [--expect-xl <hw_type,hw_index,serial,hw_channel>] [--bitrate <bit/s>] [--name <name>] [--start-timeout-ms <ms>] [--stats-every-ms <ms>] [--rx-queue-size <n>] [--tx-timeout-ms <ms>] [--bus-off-restart-ms <ms>] [--no-bus-monitor]
 vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|physical> --xl-channel <n> [options]
 ```
 
@@ -88,6 +88,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 | `--registry-uri <uri>` | SIL Kit の registry のアドレスです（必須）。 |
 | `--xl-target <virtual\|physical>` | `virtual` は Vector Virtual CAN（`XL_HWTYPE_VIRTUAL`）、`physical` はそれ以外のハードウェアの CAN チャネル（CANcase、VN16xx など）を選びます（必須）。 |
 | `--xl-channel <n>` | そのターゲットの CAN 対応チャネルの中での、1 始まりの番号です（必須）。 |
+| `--expect-xl <t,i,s,c>` | 起動時の列挙で選んだチャネルが `hw_type,hw_index,serial,hw_channel`（符号なし 10 進整数 4 個、`serial=0` も有効）に一致し、`--xl-target` の選択可能なチャネルの中で一意であることを要求します。不一致や重複があるときは XL ポートを開く前に失敗し、再選択を促します。一覧で解決した仮想チャネルには `vehicle_sil_launch` が自動で渡します。 |
 | `--bitrate <bit/s>` | XL のチャネルのビットレートを 15000〜1000000 bit/s（`xlCanSetChannelBitrate` の範囲）で設定します。 |
 | `--network <name>` | SIL Kit の CAN ネットワークの名前です（必須。既定はありません。思わぬネットワークに参加しないためです）。 |
 | `--name <name>` | participant の名前です（既定 `VectorXlBridge`）。 |
@@ -156,7 +157,7 @@ vehicle_sil_vector_xl_bridge --describe --network <name> --xl-target <virtual|ph
 | `targets[].label` | ドライバが返すチャネルの名前です。 |
 | `targets[].detail` | ターゲットと番号、続けて文の一覧の行の内容です。 |
 | `targets[].usable` | いつも `true` です。使用中のチャネルも同じです。 |
-| `targets[].in_use`、`in_use_by`、`in_use_count` | 約束のページのとおりです。Vector Virtual CAN のチャネルは 1 つのバスなので、どれか 1 つにブリッジがあれば、全部が使用中になります。 |
+| `targets[].in_use`、`in_use_by`、`in_use_count` | 約束のページのとおりです。同じローカルの Vector Virtual CAN デバイス（`hw_type`、`hw_index`）上のチャネルが 1 つの使用中スコープを共有します。別の仮想デバイスのチャネルは使用中になりません。 |
 | `targets[].can` | `target`、`number`、`name`、`hw_type`、`hw_index`、`hw_channel`、`serial`、`transceiver`（ドライバが返さないときは `null`）です。 |
 | `notes` | 空です。 |
 
@@ -229,10 +230,10 @@ nothing has come from a device on XL 'Virtual Channel 1' in the 10 s since the b
 
 ## 別のブリッジが使っているデバイス
 
-このブリッジは、bridge-contract.md の「[別のブリッジが使っているデバイス](bridge-contract.md#別のブリッジが使っているデバイス)」の印を置き、数えます。このブリッジのデバイスは、Vector のハードウェアの CAN チャネルで、XL ドライバが報告するハードウェアの種類、インデックス、シリアル番号、チャネルで区別します（`xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`）。または Vector Virtual CAN で、全部のチャネルが 1 つのデバイスです（`xl-virtual`）。Vector の 1 つの機器の 2 つのチャネルは、2 つのデバイスです。このブリッジの警告は次のとおりです。
+このブリッジは、bridge-contract.md の「[別のブリッジが使っているデバイス](bridge-contract.md#別のブリッジが使っているデバイス)」の印を置き、数えます。このブリッジのデバイスは、Vector のハードウェアの CAN チャネル（XL ドライバが報告するハードウェアの種類、インデックス、シリアル番号、チャネル: `xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`）、またはローカルの Vector Virtual CAN デバイス（ハードウェアの種類とインデックス: `xl-virtual-<hwType>-<hwIndex>`）です。同じ仮想デバイス上のチャネルは（Vector のチャネル接続設定が OFF の場合でも）保守的に同じ共有範囲としてまとめ、別の仮想デバイス上のチャネルは別範囲として扱います。物理の Vector 機器の 2 つのチャネルは、2 つのデバイスです。旧版から切り替えるときは、動いている旧版のブリッジを終了して、すべてのブリッジの版と印の形式を揃えてください。このブリッジの警告は次のとおりです。
 
 ```
-[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN, whose channels are all one bus) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
+[bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=1 hwIndex=0) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
 ```
 
 ## 物理 CAN と仮想時間
@@ -454,11 +455,11 @@ XL バックエンドは 2 つに分かれます。
 - フェイクは、XL の次の制約も模擬します: 送信レシートの設定とビットレートは init 権限が必要、送信の DLC は 0〜8、受信キューは指定した容量から 1 を引いた数、受信は 1 回に 1 件。
 - `xl_backend_vector.cpp` の変換（関数、定数、構造体のメンバーの対応）は自動テストの対象外です。
 - `tests/vector_xl/xl_bridge_it_launcher` の `no-answers` のシナリオは、後ろにノードのないチャンネルへ `--stats-every-ms 100` で送信し、動いている間に統計の行が、変わったときだけ、すべてのキーを順に並べて出て、`ext_to_silkit=0` であること、リンクの行が開始の行より前に出て、値ごとに 1 回であることを確かめます。何も来ないときのヒントは、単体試験（`bridge_runtime.nothing_came_hint_*`）でだけ、テストが時刻を与えて確かめます。
-- `device-shared` のシナリオは、Vector Virtual CAN にブリッジを起こします。偽のドライバーの既定のスコープでは、2 つのブリッジは互いを見つけません。同じスコープでは、`virtual:2` のブリッジと `virtual:1` のブリッジが、起動のときにも動いている間にも互いを見つけ、先のブリッジが警告し、一覧が両方の virtual のチャネルを使用中と言い、先のブリッジが終わると `shared` が 0 に戻ります。印そのもの（Linux と Windows、1 つのプロセスの中）は `bridge_runtime.device_mark_*` が確かめます。
+- `device-shared` のシナリオは、Vector Virtual CAN にブリッジを起こします。偽のドライバーの既定のスコープでは、2 つのブリッジは互いを見つけません。同じスコープでは、同じ仮想デバイス（`hwType`、`hwIndex`）上のブリッジが起動のときにも動いている間にも互いを見つけ、先のブリッジが警告し、一覧はその仮想デバイスのチャネルだけを使用中と言い（別の仮想デバイスのチャネルは未使用のまま）、先のブリッジが終わると `shared` が 0 に戻ります。`expect-xl` のシナリオは、open 前の 4 項照合と一意性の検証を確かめます。印そのもの（Linux と Windows、1 つのプロセスの中）は `bridge_runtime.device_mark_*` が確かめます。
 
 ### 確認したこと（Windows 11、Vector Virtual CAN と VN5620）
 
-Windows 11 の MSYS2 UCRT64 で、XL Driver Library を使ったビルドとチャネル列挙を確認しています。Vector Virtual CAN の Channel 1 と 2 は同じ仮想バスに接続されていて、別々の SIL Kit ネットワーク間での送受信、`--bitrate` による init 権限、送信レシートの扱いを確認しています。VN5620 の 2 つの物理チャネルをループバック接続した構成で、別々の SIL Kit ネットワーク間での送受信も確認しています。
+Windows 11 の MSYS2 UCRT64 で、XL Driver Library を使ったビルドとチャネル列挙を確認しています。同じ Vector Virtual CAN デバイス上のチャネル（`hwIndex=0` のチャネル 1 と 2）は Vector の接続設定が有効なときに同じ仮想バスを共有し、別の仮想デバイス（`hwIndex=0` と `hwIndex=1`、例: チャネル 1 と 3）は分離されます。別々の SIL Kit ネットワーク間での送受信、`--bitrate` による init 権限、送信レシートの扱い、仮想デバイス単位の使用中印を確認しています。VN5620 の 2 つの物理チャネルをループバック接続した構成で、別々の SIL Kit ネットワーク間での送受信も確認しています。
 
 VN5620 のループバックで、次の点も確認しています。
 

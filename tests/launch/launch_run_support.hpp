@@ -670,6 +670,7 @@ void connect_time_locked(const Options& o);
 void connect_device_shared(const Options& o);
 void connect_device_shared_later(const Options& o);
 void connect_device_shared_own(const Options& o);
+void connect_virtual_distinct_devices(const Options& o);
 void docs(const Options& o);
 void check(const Options& o);
 void crash(const Options& o);

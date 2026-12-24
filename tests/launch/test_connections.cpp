@@ -994,3 +994,81 @@ TEST_CASE(connections_cli_connect_unknown_network_fails_before_none_and_network_
               rep.findings[0].code == "connect-network");
     }
 }
+
+TEST_CASE(resolve_xl_virtual_from_list_parses_interleaved_targets_and_rejects_bad_rows)
+{
+    // Interleaved A1, B1, A2, B2 + physical channel; identical names, serial=0 and duplicate serials.
+    const TargetList okList = read_target_list(R"({
+      "vehicle_sil_targets": 1,
+      "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [
+        {"value": "virtual:1", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}},
+        {"value": "virtual:2", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 2, "hw_type": 1, "hw_index": 1, "hw_channel": 0, "serial": 0}},
+        {"value": "virtual:3", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 3, "hw_type": 1, "hw_index": 0, "hw_channel": 1, "serial": 0}},
+        {"value": "virtual:4", "label": "Virtual Channel 1", "usable": true,
+         "can": {"target": "virtual", "number": 4, "hw_type": 1, "hw_index": 1, "hw_channel": 1, "serial": 0}},
+        {"value": "physical:1", "label": "VN5620", "usable": true,
+         "can": {"target": "physical", "number": 1, "hw_type": 66, "hw_index": 0, "hw_channel": 0, "serial": 999}}
+      ],
+      "notes": [],
+      "error": null
+    })");
+    const config::XlVirtualResolution resolved = resolve_xl_virtual_from_list(okList);
+    CHECK(resolved.error.empty());
+    CHECK(resolved.channels.size() == 4u);
+    CHECK(resolved.channels[0] == (config::XlVirtualChannelIdentity{1, 1, 0, 0, 0}));
+    CHECK(resolved.channels[1] == (config::XlVirtualChannelIdentity{2, 1, 1, 0, 0}));
+    CHECK(resolved.channels[2] == (config::XlVirtualChannelIdentity{3, 1, 0, 0, 1}));
+    CHECK(resolved.channels[3] == (config::XlVirtualChannelIdentity{4, 1, 1, 0, 1}));
+
+    // Driver error list propagates explicit code and message.
+    const TargetList errList = failed_list("vehicle_sil_vector_xl_bridge", "driver-missing", "cannot open XL");
+    const config::XlVirtualResolution errRes = resolve_xl_virtual_from_list(errList);
+    CHECK(has(errRes.error, "driver-missing") && has(errRes.error, "cannot open XL"));
+
+    // Missing can object on a virtual target row.
+    const TargetList missingCan = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true}], "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(missingCan).error, "missing the 'can' metadata object"));
+
+    // Missing serial field (distinct from serial=0, which is valid).
+    const TargetList missingSerial = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(missingSerial).error, "missing one or more required XL fields"));
+
+    // Malformed negative hw_index.
+    const TargetList badInt = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "virtual", "number": 1, "hw_type": 1, "hw_index": -1, "hw_channel": 0, "serial": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(badInt).error, "malformed 'can' metadata"));
+
+    // Inconsistent value ("virtual:1") vs can.number (2).
+    const TargetList badNumber = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "virtual", "number": 2, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(badNumber).error, "inconsistent value and can.number"));
+
+    // Inconsistent can.target ("physical") for value "virtual:1".
+    const TargetList badKind = read_target_list(R"({
+      "vehicle_sil_targets": 1, "tool": "vehicle_sil_vector_xl_bridge",
+      "targets": [{"value": "virtual:1", "usable": true,
+        "can": {"target": "physical", "number": 1, "hw_type": 1, "hw_index": 0, "hw_channel": 0, "serial": 0}}],
+      "notes": [], "error": null
+    })");
+    CHECK(has(resolve_xl_virtual_from_list(badKind).error, "inconsistent can.target"));
+}
