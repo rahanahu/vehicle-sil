@@ -324,6 +324,19 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
         ++s.time_epoch;
     }
     out.time_epoch = s.time_epoch;
+    // A client may release the last ECU as soon as it sees the receipt. Record the
+    // request first so even a throwing event writer cannot leave F cancelled without
+    // a request for RunWatch. The state event and wake still follow the command event.
+    const bool record_stop = out.accepted && name == "stop" && accepted && s.stops && s.controller &&
+                             detail::TimeCommandsAccess::uses_stop_sync(*s.controller);
+    if (record_stop)
+    {
+        accepted();
+        if (s.stops->count() > 0)
+        {
+            detail::TimeCommandsAccess::cancel_stop_sync(*s.controller);
+        }
+    }
     if (s.on_command)
     {
         s.on_command(out, source);
@@ -332,7 +345,7 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     {
         return out;
     }
-    if (accepted)
+    if (accepted && !record_stop)
     {
         accepted();
     }
@@ -484,6 +497,16 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
 bool detail::TimeCommandsAccess::controller_stopping(const SimulationController& controller) noexcept
 {
     return controller.stop_sync_cutoff_reached();
+}
+
+bool detail::TimeCommandsAccess::uses_stop_sync(const SimulationController& controller) noexcept
+{
+    return controller.uses_stop_sync_step();
+}
+
+bool detail::TimeCommandsAccess::cancel_stop_sync(SimulationController& controller) noexcept
+{
+    return controller.cancel_stop_sync();
 }
 
 void detail::TimeCommandsAccess::set_stops(TimeCommands& commands, const StopRequests& stops)

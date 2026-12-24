@@ -166,7 +166,9 @@ public:
     /// command and before detach(). For a command that waits for the time lock, a copy of
     /// `accepted` is kept and called when the command is decided and accepted (on the thread that
     /// gives the lock): what it refers to must live until then. A control server's stop asks the run to stop there, so that
-    /// a stop that is accepted reaches the run before the simulation is over.
+    /// a stop that is accepted reaches the run before the simulation is over. For autonomous
+    /// stop-sync runs, this Stop callback records the request before OnCommand publishes acceptance.
+    /// Notifications and controller shutdown still follow the command event.
     Command apply(const Command& command, std::string_view source, const std::function<void()>& accepted);
 
     /// Whether `operation` from `entry` would be taken now, and the range of its argument

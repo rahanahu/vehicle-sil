@@ -875,11 +875,15 @@ bool ParticipantRuntime::claim_stop_reason(std::string_view reason, bool reject_
     {
         return false;
     }
-    stop_requested_ = true;
     if (wall_stop_ns != nullptr)
     {
-        wall_stop_ns->store(stop_wall_ns, std::memory_order_release);
+        auto pending = kStopAtPending;
+        if (!wall_stop_ns->compare_exchange_strong(pending, stop_wall_ns))
+        {
+            return false; // an accepted Stop won before the watcher could deliver it
+        }
     }
+    stop_requested_ = true;
     try
     {
         stop_reason_ = reason;
@@ -1391,6 +1395,7 @@ void ParticipantRuntime::arm_stop_sync_step(SimTime stop_at, std::function<void(
                 {
                     const std::int64_t wall = std::exchange(t_wall_ns, -2);
                     on_stop_sync_step(wall, on_sync_step);
+                    start_probe(detail::StartProbePoint::AfterStopSync);
                     return;
                 }
                 t_wall_ns = -2;
