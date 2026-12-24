@@ -156,6 +156,23 @@ struct PeerStatus
 /// (Stopping, Stopped, Error, ShuttingDown, Shutdown, Aborting), including a lost connection.
 [[nodiscard]] bool has_finished(const PeerStatus& status) noexcept;
 
+/// Result of arbitrating an individual cooperative stop against current PeerRecord monitoring
+/// obligations under ParticipantRuntime::peers_mutex_.
+enum class PeerStopAcceptStatus
+{
+    Accepted,             ///< target was Running, no required peer failed; target's must_stay_running cleared
+    ControllerNotRunning, ///< controller is stopping, not Running, or not in autonomous_participants mode
+    OtherRequiredFailed,  ///< another monitored required peer already finished (failed_peer names it)
+    TargetAlreadyLeft,    ///< target itself already left/finished (failed_peer names it)
+    TargetNotRunning,     ///< target is not currently Running
+};
+
+struct PeerStopAcceptResult
+{
+    PeerStopAcceptStatus status = PeerStopAcceptStatus::TargetNotRunning;
+    std::string failed_peer{};
+};
+
 /// Owns a SIL Kit participant, its lifecycle and, optionally, its time synchronisation.
 ///
 /// This class is protocol independent: it knows nothing about CAN, LIN or J1939. Bus controllers
@@ -364,6 +381,12 @@ public:
     /// VirtualTimeOptions::end are not counted).
     [[nodiscard]] std::uint64_t steps_completed() const noexcept { return steps_completed_.load(std::memory_order_acquire); }
 
+    /// Atomically claims first-arrival stop ownership only if the lifecycle has not finished and
+    /// no prior stop request or failure has been recorded. Used by autonomous managed children to
+    /// arbitrate cooperative shutdown (controller end or dedicated stdin EOF) against concurrent
+    /// self-stop, direct SIGTERM, or failure without a check-then-stop gap.
+    [[nodiscard]] bool try_claim_stop(std::string_view reason) noexcept;
+
     /// true once request_stop() has been called, or stop() after start(). Thread safe.
     [[nodiscard]] bool stop_requested() const;
 
@@ -391,6 +414,8 @@ public:
     [[nodiscard]] SilKit::Services::Orchestration::ParticipantState state() const;
 
     [[nodiscard]] PeerStatus peer_status(const std::string& participant_name) const;
+    /// Whether SIL Kit's system monitor currently reports `participant_name` as connected.
+    [[nodiscard]] bool is_peer_connected(const std::string& participant_name) const noexcept;
     /// The names of the participants peer_status() knows a state of (this one's too), in order.
     [[nodiscard]] std::vector<std::string> peer_names() const;
 
@@ -487,10 +512,24 @@ private:
     void resync_peers();
     std::mutex resync_mutex_; ///< guards the adding and removing of status handlers in resync_peers()
 
+    /// Controller-only: sets/queries the current required-running monitoring obligation on
+    /// `PeerRecord` under `peers_mutex_`.
+    void set_peer_must_stay_running(const std::string& participant_name, bool required);
+    [[nodiscard]] bool is_peer_must_stay_running(const std::string& participant_name) const;
+    /// Controller-only: returns the first peer with `must_stay_running && has_finished(status)`
+    /// under a single `peers_mutex_` lock, checking `preferred_order` first.
+    [[nodiscard]] std::optional<std::string> first_finished_required_peer(
+        const std::vector<std::string>& preferred_order) const;
+    /// Controller-only: under `peers_mutex_`, verifies no monitored required peer finished and
+    /// `target` is Running, then clears `target`'s `must_stay_running` once.
+    [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
+        const std::string& target, const std::vector<std::string>& preferred_order);
+
     struct PeerRecord
     {
         PeerStatus status;
         std::chrono::system_clock::time_point enter_time{};
+        bool must_stay_running = false;
     };
 
     [[nodiscard]] std::optional<SilKit::Services::Orchestration::ParticipantState> final_state() const;

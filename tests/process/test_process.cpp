@@ -8,9 +8,11 @@
 
 #include "spawn_sleeper.hpp"
 #include "vehicle_sil/process/child_process.hpp"
+#include "process_test_hooks.hpp"
 #include "vehicle_sil/process/process.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -31,18 +33,26 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 using vehicle_sil::test::scaled_timeout;
+using vehicle_sil::process::DescendantsCheck;
+using vehicle_sil::process::DescendantsState;
 using vehicle_sil::process::ExitStatus;
+using vehicle_sil::process::ForceStopOutcome;
+using vehicle_sil::process::ForceStopResult;
 using vehicle_sil::process::Process;
 using vehicle_sil::process::ProcessOptions;
 using vehicle_sil::process::Stream;
+using vehicle_sil::process::TreeReapResult;
+using vehicle_sil::process::TreeReapStatus;
 
 namespace {
 
@@ -560,3 +570,372 @@ TEST_CASE(concurrent_helper_starts_atomically_append_mark_file)
     }
     CHECK(text == expected);
 }
+
+TEST_CASE(process_dedicated_stdin_close_idempotent_and_not_inherited_by_siblings)
+{
+    const fs::path dir = scratch("process stdin inheritance");
+    const std::string grandchildPidFile = (dir / "grandchild.pid").string();
+
+    // Process without input pipe reports has_open_input() == false and close_input() == false.
+    {
+        Lines plainLines;
+        Process plain(kHelper, {"--exit", "0"}, plainLines.options());
+        CHECK(!plain.has_open_input());
+        CHECK(!plain.close_input());
+        CHECK(plain.wait_for(scaled_timeout(60s)) == (ExitStatus{0, std::nullopt}));
+    }
+
+    // Start target A with dedicated stdin pipe; wait until A is running and reading stdin.
+    Lines aLines;
+    ProcessOptions aOptions = aLines.options();
+    aOptions.input = true;
+    Process a(kHelper, {"--out", "ready\n", "--read-stdin"}, std::move(aOptions));
+    CHECK(aLines.wait_for("out: ready"));
+    CHECK(a.has_open_input());
+
+    // While A's parent write-end is open, spawn sibling B (no stdin pipe, spawns a sleeper
+    // grandchild) and sibling C (its own dedicated stdin pipe). Neither sibling nor B's grandchild
+    // may inherit A's stdin write-end.
+    Lines bLines;
+    Process b(kHelper, {"--spawn-sleeper", grandchildPidFile, "--out", "ready\n", "--sleep-ms", "600000"},
+              bLines.options());
+    CHECK(bLines.wait_for("out: ready"));
+    const long grandchild = vehicle_sil::test::read_pid(grandchildPidFile, 60s);
+    CHECK(grandchild > 0);
+    CHECK(vehicle_sil::test::process_alive(grandchild));
+
+    Lines cLines;
+    ProcessOptions cOptions = cLines.options();
+    cOptions.input = true;
+    Process c(kHelper, {"--out", "ready\n", "--read-stdin"}, std::move(cOptions));
+    CHECK(cLines.wait_for("out: ready"));
+    CHECK(c.has_open_input());
+
+    // Close A's stdin write-end once: idempotent and delivers EOF immediately while B, B's
+    // grandchild, and C remain alive.
+    CHECK(a.close_input());
+    CHECK(!a.close_input());
+    CHECK(!a.has_open_input());
+    CHECK(!a.write_input("after-close"));
+
+    const auto aStatus = a.wait_for(scaled_timeout(60s));
+    CHECK(aStatus == (ExitStatus{0, std::nullopt}));
+    CHECK(vehicle_sil::unit::eventually([&] { return a.output_closed(); }, 60s));
+    CHECK(a.finish_output(0ms));
+    check_lines(of(aLines.take(), "out"), {"out: ready", "out: stdin 0"});
+
+    // Siblings B, B's grandchild, and C must still be running unaffected.
+    CHECK(!b.poll().has_value());
+    CHECK(vehicle_sil::test::process_alive(grandchild));
+    CHECK(!c.poll().has_value());
+    CHECK(c.has_open_input());
+
+    // Closing C's stdin stops C cleanly as well.
+    CHECK(c.close_input());
+    CHECK(!c.close_input());
+    CHECK(c.wait_for(scaled_timeout(60s)) == (ExitStatus{0, std::nullopt}));
+    CHECK(c.finish_output(scaled_timeout(60s)));
+    check_lines(of(cLines.take(), "out"), {"out: ready", "out: stdin 0"});
+
+    // Cleanly force-stop B and its grandchild.
+    const ForceStopResult bForced = b.request_force_stop();
+    CHECK(bForced.outcome == ForceStopOutcome::Sent);
+    const TreeReapResult bReap = b.wait_tree_reaped(scaled_timeout(60s));
+    CHECK(bReap.status == TreeReapStatus::Confirmed);
+    const bool gone = vehicle_sil::test::wait_gone(grandchild, 60s);
+    if (!gone)
+    {
+        vehicle_sil::test::kill_one(grandchild);
+    }
+    CHECK(gone);
+}
+
+TEST_CASE(process_output_closed_tracks_reader_without_cancelling_early)
+{
+    Lines lines;
+    Process p(kHelper, {"--out", "first\nsecond\n", "--exit", "0"}, lines.options());
+    CHECK(p.wait_for(scaled_timeout(60s)) == (ExitStatus{0, std::nullopt}));
+    CHECK(vehicle_sil::unit::eventually([&] { return p.output_closed(); }, 60s));
+    check_lines(of(lines.take(), "out"), {"out: first", "out: second"});
+    CHECK(p.finish_output(0ms));
+}
+
+TEST_CASE(process_leader_exited_zero_with_surviving_grandchild_is_distinguished)
+{
+    const auto wait_leader_exited_without_polling = [](long pid) {
+#ifdef _WIN32
+        HANDLE handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        if (handle != nullptr)
+        {
+            const DWORD rc = WaitForSingleObject(handle, static_cast<DWORD>(scaled_timeout(60s).count()));
+            CloseHandle(handle);
+            CHECK(rc == WAIT_OBJECT_0);
+        }
+#else
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(60s);
+        while (true)
+        {
+            siginfo_t info{};
+            const int rc = ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+            if (rc == 0 && info.si_pid == static_cast<pid_t>(pid))
+            {
+                CHECK(info.si_code == CLD_EXITED);
+                CHECK_EQ(info.si_status, 0);
+                break;
+            }
+            CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(5ms);
+        }
+#endif
+    };
+
+    // Case 1: leader exited 0 (unpolled) with surviving grandchild -> request_stop() MUST return
+    // false rather than misleadingly returning true from signaling the grandchild.
+    {
+        const fs::path dir = scratch("process leader exited request_stop");
+        const std::string pidFile = (dir / "grandchild.pid").string();
+        Lines lines;
+        Process p(kHelper, {"--spawn-sleeper", pidFile, "--exit", "0"}, lines.options());
+        const long grandchild = vehicle_sil::test::read_pid(pidFile, 60s);
+        CHECK(grandchild > 0);
+        wait_leader_exited_without_polling(p.id());
+
+        CHECK(!p.request_stop());
+        CHECK(p.poll() == (ExitStatus{0, std::nullopt}));
+        const DescendantsCheck desc = p.check_descendants();
+        CHECK(desc.state == DescendantsState::Running);
+        CHECK(p.others_running());
+
+        const ForceStopResult killedDesc = p.request_force_stop_descendants();
+        CHECK(killedDesc.outcome == ForceStopOutcome::Sent);
+        const TreeReapResult reap = p.wait_tree_reaped(scaled_timeout(60s));
+        CHECK(reap.status == TreeReapStatus::Confirmed);
+        CHECK(reap.exit == (ExitStatus{0, std::nullopt}));
+        const bool gone = vehicle_sil::test::wait_gone(grandchild, 60s);
+        if (!gone)
+        {
+            vehicle_sil::test::kill_one(grandchild);
+        }
+        CHECK(gone);
+    }
+
+    // Case 2: leader exited 0 (unpolled) with surviving grandchild -> request_force_stop() MUST
+    // return AlreadyExited (with exit 0) and leave descendant termination explicit.
+    {
+        const fs::path dir = scratch("process leader exited force_stop");
+        const std::string pidFile = (dir / "grandchild.pid").string();
+        Lines lines;
+        Process p(kHelper, {"--spawn-sleeper", pidFile, "--exit", "0"}, lines.options());
+        const long grandchild = vehicle_sil::test::read_pid(pidFile, 60s);
+        CHECK(grandchild > 0);
+        wait_leader_exited_without_polling(p.id());
+
+        const ForceStopResult forced = p.request_force_stop();
+        CHECK(forced.outcome == ForceStopOutcome::AlreadyExited);
+        CHECK(forced.exit == (ExitStatus{0, std::nullopt}));
+        CHECK(p.check_descendants().state == DescendantsState::Running);
+        CHECK(p.others_running());
+
+        // Bounded reap check before killing descendants reports DescendantsRemaining with exit 0.
+        const TreeReapResult remaining = p.wait_tree_reaped(30ms);
+        CHECK(remaining.status == TreeReapStatus::DescendantsRemaining);
+        CHECK(remaining.exit == (ExitStatus{0, std::nullopt}));
+
+        const ForceStopResult killedDesc = p.request_force_stop_descendants();
+        CHECK(killedDesc.outcome == ForceStopOutcome::Sent);
+        const TreeReapResult confirmed = p.wait_tree_reaped(scaled_timeout(60s));
+        CHECK(confirmed.status == TreeReapStatus::Confirmed);
+        CHECK(confirmed.exit == (ExitStatus{0, std::nullopt}));
+        CHECK(p.check_descendants().state == DescendantsState::None);
+        CHECK(!p.others_running());
+        CHECK(p.request_force_stop_descendants().outcome == ForceStopOutcome::AlreadyExited);
+        const bool gone = vehicle_sil::test::wait_gone(grandchild, 60s);
+        if (!gone)
+        {
+            vehicle_sil::test::kill_one(grandchild);
+        }
+        CHECK(gone);
+    }
+}
+
+TEST_CASE(process_forced_stop_and_bounded_reap_confirms_frozen_tree)
+{
+    const fs::path dir = scratch("process frozen force stop");
+    const std::string pidFile = (dir / "grandchild.pid").string();
+    Lines lines;
+    Process p(kHelper, {"--spawn-sleeper", pidFile, "--ignore-stop", "--out", "ready\n", "--sleep-ms", "600000"},
+              lines.options());
+    CHECK(lines.wait_for("out: ready"));
+    const long grandchild = vehicle_sil::test::read_pid(pidFile, 60s);
+    CHECK(grandchild > 0);
+    CHECK(vehicle_sil::test::process_alive(grandchild));
+
+#ifndef _WIN32
+    // Freeze the leader completely with SIGSTOP so cooperative mechanisms cannot reach it.
+    CHECK(::kill(static_cast<pid_t>(p.id()), SIGSTOP) == 0);
+#endif
+    CHECK(p.check_descendants().state == DescendantsState::LeaderRunning);
+    CHECK(!p.others_running());
+
+    const ForceStopResult forced = p.request_force_stop();
+    CHECK(forced.outcome == ForceStopOutcome::Sent);
+    const TreeReapResult reap = p.wait_tree_reaped(scaled_timeout(60s));
+    CHECK(reap.status == TreeReapStatus::Confirmed);
+    CHECK(reap.exit.has_value());
+#ifndef _WIN32
+    CHECK(reap.exit->signal == SIGKILL);
+#endif
+    CHECK(p.check_descendants().state == DescendantsState::None);
+    CHECK(!p.others_running());
+    const bool gone = vehicle_sil::test::wait_gone(grandchild, 60s);
+    if (!gone)
+    {
+        vehicle_sil::test::kill_one(grandchild);
+    }
+    CHECK(gone);
+    CHECK(p.finish_output(scaled_timeout(60s)));
+    CHECK(p.output_closed());
+}
+
+#ifndef _WIN32
+TEST_CASE(process_posix_eperm_and_unconfirmed_reap_never_misclassify_or_hang)
+{
+    static std::atomic<pid_t> g_target_pid{0};
+    static std::atomic<int> g_mode{0}; // 1: EPERM on probe (sig==0), 2: EPERM on all, 3: swallow SIGKILL
+
+    const auto hook = +[](pid_t pid, int sig) noexcept -> int {
+        const pid_t target = g_target_pid.load(std::memory_order_acquire);
+        if (target > 0 && (pid == target || pid == -target))
+        {
+            const int mode = g_mode.load(std::memory_order_acquire);
+            if (mode == 1 && sig == 0)
+            {
+                errno = EPERM;
+                return -1;
+            }
+            if (mode == 2)
+            {
+                errno = EPERM;
+                return -1;
+            }
+            if (mode == 3 && sig == SIGKILL)
+            {
+                return 0; // pretend OS accepted SIGKILL while target remains unkillable
+            }
+        }
+        return ::kill(pid, sig);
+    };
+
+    // Case 1: EPERM on process-group probe (kill(-pid, 0)) MUST NOT be misclassified as empty.
+    {
+        const fs::path dir = scratch("process eperm probe");
+        const std::string pidFile = (dir / "grandchild.pid").string();
+        Lines lines;
+        Process p(kHelper, {"--spawn-sleeper", pidFile, "--exit", "0"}, lines.options());
+        const long grandchild = vehicle_sil::test::read_pid(pidFile, 60s);
+        CHECK(grandchild > 0);
+        CHECK(p.wait_for(scaled_timeout(60s)) == (ExitStatus{0, std::nullopt}));
+
+        g_target_pid.store(static_cast<pid_t>(p.id()), std::memory_order_release);
+        g_mode.store(1, std::memory_order_release);
+        {
+            vehicle_sil::process::detail::ScopedPosixKillHook guard(hook);
+            const DescendantsCheck desc = p.check_descendants();
+            CHECK(desc.state == DescendantsState::Error);
+            CHECK_EQ(desc.os_error, EPERM);
+            CHECK(p.others_running());
+
+            const TreeReapResult reap = p.wait_tree_reaped(30ms);
+            CHECK(reap.status == TreeReapStatus::Error);
+            CHECK(reap.exit == (ExitStatus{0, std::nullopt}));
+            CHECK_EQ(reap.os_error, EPERM);
+        }
+        g_target_pid.store(0, std::memory_order_release);
+        g_mode.store(0, std::memory_order_release);
+
+        // group_gone_ must NOT have been set by EPERM: real probe still sees the live grandchild.
+        CHECK(p.check_descendants().state == DescendantsState::Running);
+        CHECK(p.request_force_stop_descendants().outcome == ForceStopOutcome::Sent);
+        CHECK(p.wait_tree_reaped(scaled_timeout(60s)).status == TreeReapStatus::Confirmed);
+        const bool gone = vehicle_sil::test::wait_gone(grandchild, 60s);
+        if (!gone)
+        {
+            vehicle_sil::test::kill_one(grandchild);
+        }
+        CHECK(gone);
+    }
+
+    // Case 2: EPERM on forced termination MUST report Failed without entering blocking waitpid,
+    // and neither kill_tree() nor ~Process() may hang.
+    {
+        Lines lines;
+        auto p = std::make_unique<Process>(kHelper, std::vector<std::string>{"--out", "ready\n", "--sleep-ms", "600000"},
+                                           lines.options());
+        CHECK(lines.wait_for("out: ready"));
+        const pid_t childPid = static_cast<pid_t>(p->id());
+
+        g_target_pid.store(childPid, std::memory_order_release);
+        g_mode.store(2, std::memory_order_release);
+        const auto start = std::chrono::steady_clock::now();
+        {
+            vehicle_sil::process::detail::ScopedPosixKillHook guard(hook);
+            const ForceStopResult forced = p->request_force_stop();
+            CHECK(forced.outcome == ForceStopOutcome::Failed);
+            CHECK_EQ(forced.os_error, EPERM);
+            CHECK(!forced.exit.has_value());
+
+            p->kill_tree();
+            p.reset(); // ~Process() must not block-wait after failed forced stop
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        g_target_pid.store(0, std::memory_order_release);
+        g_mode.store(0, std::memory_order_release);
+
+        // Reap the real child outside the hook so zero orphans/zombies leak.
+        ::kill(-childPid, SIGKILL);
+        ::kill(childPid, SIGKILL);
+        int status = 0;
+        while (::waitpid(childPid, &status, 0) < 0 && errno == EINTR)
+        {
+        }
+        CHECK(elapsed < 2000ms);
+    }
+
+    // Case 3: Unconfirmed reap timeout after request_force_stop() marks destructor non-blocking so
+    // retained Process teardown does not re-enter a 5-second or indefinite wait.
+    {
+        Lines lines;
+        auto p = std::make_unique<Process>(kHelper, std::vector<std::string>{"--out", "ready\n", "--sleep-ms", "600000"},
+                                           lines.options());
+        CHECK(lines.wait_for("out: ready"));
+        const pid_t childPid = static_cast<pid_t>(p->id());
+
+        g_target_pid.store(childPid, std::memory_order_release);
+        g_mode.store(3, std::memory_order_release);
+        std::chrono::steady_clock::duration dtorElapsed{};
+        {
+            vehicle_sil::process::detail::ScopedPosixKillHook guard(hook);
+            const ForceStopResult forced = p->request_force_stop();
+            CHECK(forced.outcome == ForceStopOutcome::Sent);
+
+            const TreeReapResult reap = p->wait_tree_reaped(20ms);
+            CHECK(reap.status == TreeReapStatus::LeaderStillRunning);
+            CHECK(!reap.exit.has_value());
+
+            const auto dtorStart = std::chrono::steady_clock::now();
+            p.reset();
+            dtorElapsed = std::chrono::steady_clock::now() - dtorStart;
+        }
+        g_target_pid.store(0, std::memory_order_release);
+        g_mode.store(0, std::memory_order_release);
+
+        ::kill(-childPid, SIGKILL);
+        ::kill(childPid, SIGKILL);
+        int status = 0;
+        while (::waitpid(childPid, &status, 0) < 0 && errno == EINTR)
+        {
+        }
+        CHECK(dtorElapsed < 2000ms);
+    }
+}
+#endif

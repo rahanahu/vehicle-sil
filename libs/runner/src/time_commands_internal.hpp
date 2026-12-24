@@ -4,6 +4,7 @@
 // time/state publication without exposing SimulationController in public headers (libs/runner internal).
 #pragma once
 
+#include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
 
 #include <atomic>
@@ -86,6 +87,11 @@ struct RunControlsAccess
     /// concurrent commands and gate transitions.
     static void look_time(RunControls& controls, SimulationController& controller, bool publish_state,
                           const std::function<void(const TimeState& gate)>& emit_time);
+    static void open_peer_stop_intake(RunControls& controls);
+    static std::optional<PeerStopRequest> close_peer_stop_intake(RunControls& controls);
+    [[nodiscard]] static bool has_pending_peer_stop(const RunControls& controls) noexcept;
+    static std::optional<PeerStopRequest> take_pending_peer_stop(RunControls& controls);
+    static void finish_peer_stop(RunControls& controls);
 };
 
 inline void attach_controller(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,

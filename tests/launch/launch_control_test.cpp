@@ -18,6 +18,14 @@
 #include "vehicle_sil/launch/run.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/process/child_process.hpp"
+#include "process_test_hooks.hpp"
+
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #ifdef VEHICLE_SIL_TEST_HAS_CONTROL_GRPC
 #include "vehicle_sil/control/v1/control.grpc.pb.h"
@@ -38,6 +46,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1393,76 +1403,77 @@ void conditional_step_future_pause_and_stop_refusal(const fs::path& ecu, const f
 ///   (E) active dynamic run_scenario with expect_can (ring_gated) mid-scenario steps + completion
 /// Uses a huge injected RunLimits::poll (4s scaled) so waking via GateWakeGuard completes in << poll
 /// deterministically even under 4x TSan / loaded CI without relying on tight wall-clock thresholds.
-void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const fs::path& dir)
+struct EventCapture
 {
-    struct EventCapture
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> lines;
+    std::string buf;
+
+    launch::EventWrite write(std::string_view bytes)
     {
-        std::mutex mu;
-        std::condition_variable cv;
-        std::vector<std::string> lines;
-        std::string buf;
-
-        launch::EventWrite write(std::string_view bytes)
-        {
-            {
-                const std::lock_guard lock(mu);
-                buf.append(bytes);
-                for (std::size_t nl = buf.find('\n'); nl != std::string::npos; nl = buf.find('\n'))
-                {
-                    lines.push_back(buf.substr(0, nl));
-                    buf.erase(0, nl + 1);
-                }
-            }
-            cv.notify_all();
-            return {bytes.size(), false, {}};
-        }
-
-        std::size_t wait_for(const std::vector<std::string>& needles, std::size_t from = 0,
-                             std::chrono::milliseconds timeout = 20s)
-        {
-            std::unique_lock lock(mu);
-            const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
-            while (true)
-            {
-                for (std::size_t i = from; i < lines.size(); ++i)
-                {
-                    bool all = true;
-                    for (const auto& n : needles)
-                    {
-                        if (lines[i].find(n) == std::string::npos)
-                        {
-                            all = false;
-                            break;
-                        }
-                    }
-                    if (all)
-                    {
-                        return i;
-                    }
-                }
-                if (cv.wait_until(lock, deadline) == std::cv_status::timeout)
-                {
-                    std::string msg = "timed out waiting for event containing [";
-                    for (std::size_t k = 0; k < needles.size(); ++k)
-                    {
-                        msg += (k ? ", " : "") + needles[k];
-                    }
-                    msg += "] from=" + std::to_string(from) + " total=" + std::to_string(lines.size()) + "\nRecent:\n";
-                    for (std::size_t k = lines.size() > 12 ? lines.size() - 12 : 0; k < lines.size(); ++k)
-                    {
-                        msg += "  [" + std::to_string(k) + "] " + lines[k] + "\n";
-                    }
-                    require(false, msg);
-                }
-            }
-        }
-
-        std::vector<std::string> snapshot()
         {
             const std::lock_guard lock(mu);
-            return lines;
+            buf.append(bytes);
+            for (std::size_t nl = buf.find('\n'); nl != std::string::npos; nl = buf.find('\n'))
+            {
+                lines.push_back(buf.substr(0, nl));
+                buf.erase(0, nl + 1);
+            }
         }
-    };
+        cv.notify_all();
+        return {bytes.size(), false, {}};
+    }
+
+    std::size_t wait_for(const std::vector<std::string>& needles, std::size_t from = 0,
+                         std::chrono::milliseconds timeout = 20s)
+    {
+        std::unique_lock lock(mu);
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+        while (true)
+        {
+            for (std::size_t i = from; i < lines.size(); ++i)
+            {
+                bool all = true;
+                for (const auto& n : needles)
+                {
+                    if (lines[i].find(n) == std::string::npos)
+                    {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all)
+                {
+                    return i;
+                }
+            }
+            if (cv.wait_until(lock, deadline) == std::cv_status::timeout)
+            {
+                std::string msg = "timed out waiting for event containing [";
+                for (std::size_t k = 0; k < needles.size(); ++k)
+                {
+                    msg += (k ? ", " : "") + needles[k];
+                }
+                msg += "] from=" + std::to_string(from) + " total=" + std::to_string(lines.size()) + "\nRecent:\n";
+                for (std::size_t k = lines.size() > 12 ? lines.size() - 12 : 0; k < lines.size(); ++k)
+                {
+                    msg += "  [" + std::to_string(k) + "] " + lines[k] + "\n";
+                }
+                require(false, msg);
+            }
+        }
+    }
+
+    std::vector<std::string> snapshot()
+    {
+        const std::lock_guard lock(mu);
+        return lines;
+    }
+};
+
+void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const fs::path& dir)
+{
 
     const auto large_poll = scaled_timeout(4000ms);
     const auto wake_budget = scaled_timeout(1500ms); // strictly << large_poll (4000ms)
@@ -2028,6 +2039,1998 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
     }
 }
 
+std::int64_t int_value_of(const control::Hub& hub, const std::string& peer, const std::string& name)
+{
+    const control::Value v = value_of(hub, peer, name);
+    require(std::holds_alternative<std::int64_t>(v), peer + "." + name + " is not int64");
+    return std::get<std::int64_t>(v);
+}
+
+long read_pid_file(const fs::path& path)
+{
+    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        std::ifstream in(path);
+        long pid = 0;
+        if (in >> pid && pid > 0)
+        {
+            return pid;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    throw std::runtime_error("timed out waiting for PID file " + path.string());
+}
+
+#ifndef _WIN32
+bool process_alive_posix(long pid) noexcept
+{
+    if (pid <= 0)
+    {
+        return false;
+    }
+    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+}
+
+#ifdef __linux__
+bool is_zombie_linux(pid_t pid) noexcept
+{
+    std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (!std::getline(in, line))
+    {
+        return false;
+    }
+    const auto rparen = line.rfind(')');
+    return rparen != std::string::npos && rparen + 2 < line.size() && line[rparen + 2] == 'Z';
+}
+#endif
+
+void wait_pid_gone_posix(long pid, std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!process_alive_posix(pid))
+        {
+            return;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
+}
+#endif
+
+control::LatestValues connected_peer_of(const control::Hub& hub, const std::string& name)
+{
+    const auto latest = hub.latest_of({name});
+    require(!latest.empty() && latest.front().connected && latest.front().connection_id != 0,
+            "hub peer '" + name + "' is not connected");
+    return latest.front();
+}
+
+runner::PeerStopOutcome stop_peer_and_wait(runner::RunControls& controls, const std::string& name,
+                                           control::ConnectionId conn_id, const std::string& incarnation,
+                                           std::optional<runner::PeerStopDecision>* out_decision = nullptr)
+{
+    std::promise<runner::PeerStopOutcome> done;
+    auto fut = done.get_future();
+    runner::PeerStopRequest req;
+    req.participant = name;
+    req.connection_id = conn_id;
+    req.incarnation = incarnation;
+    req.on_decision = [out_decision](const runner::PeerStopDecision& d) {
+        if (out_decision != nullptr)
+        {
+            *out_decision = d;
+        }
+    };
+    req.on_complete = [&done](const runner::PeerStopOutcome& o) { done.set_value(o); };
+    static_cast<void>(controls.request_peer_stop(std::move(req)));
+    require(fut.wait_for(scaled_timeout(60s)) == std::future_status::ready,
+            "timed out waiting for individual stop of '" + name + "'");
+    return fut.get();
+}
+
+void write_abc_sim_yaml(const fs::path& dir, const fs::path& ecu, const std::vector<std::string>& names)
+{
+    std::ofstream out(dir / "sim.yaml", std::ios::binary);
+    out << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n";
+    for (const std::string& name : names)
+    {
+        out << "  - name: " << name << "\n"
+            << "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+    }
+}
+
+void write_trigger_file(const fs::path& path)
+{
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        out << "go\n";
+    }
+    fs::rename(tmp, path);
+}
+
+/// §9 a-1 + a-4 (stop_at & pre-start hold): ABC batch start, after Pause stop B->A->C and reverse
+/// C->B->A; verify surviving PIDs, Hub connections, virtual time, periodic counters continuous;
+/// 0-ECU keeps Run open until global Stop; next Run succeeds; also verify with stop_at_ms.
+void individual_stop_batch_orders_and_zero_ecu_pause(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    const auto run_order = [&](const std::string& tag, const std::vector<std::string>& stop_order) {
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        const std::vector<std::string> names{"A", "B", "C"};
+        for (const std::string& n : names)
+        {
+            std::ofstream(sub / (n + ".behaviour")) << "pid\nvariables\nstep-variables\n";
+        }
+        write_abc_sim_yaml(sub, ecu, names);
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::thread driver([&] {
+            const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                                                 "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        tag + ": before_start hub not captured");
+                h = hub;
+            }
+            require(h->wait_settled(names, SimTime{}, scaled_timeout(30s)), tag + ": not settled at 0ms");
+
+            // Verify 0 ms once each, no extra step while paused.
+            std::map<std::string, long> pids;
+            std::map<std::string, control::ConnectionId> conns;
+            std::map<std::string, std::string> incs;
+            std::map<std::string, std::int64_t> prev_steps;
+            std::map<std::string, std::int64_t> prev_ticks;
+            for (const std::string& n : names)
+            {
+                pids[n] = read_pid_file(sub / (n + ".pid"));
+                const auto lv = connected_peer_of(*h, n);
+                conns[n] = lv.connection_id;
+                incs[n] = lv.incarnation;
+                require(int_value_of(*h, n, "first_step_ms") == 0, tag + ": " + n + " first_step_ms != 0");
+                require(int_value_of(*h, n, "step_count") == 1, tag + ": " + n + " initial step_count != 1");
+                prev_steps[n] = int_value_of(*h, n, "step_count");
+                prev_ticks[n] = int_value_of(*h, n, "ticks");
+            }
+
+            std::vector<std::string> alive = names;
+            std::size_t cursor = p0;
+            std::int64_t expected_ms = 0;
+
+            const auto step_20_and_verify = [&] {
+                auto stp = runner::Command::make("step");
+                stp.ms = 20;
+                require(controls.time().apply(stp, "stdin").accepted, tag + ": step 20ms accepted");
+                expected_ms += 20;
+                cursor = cap.wait_for({"\"event\":\"state\"", "\"paused\":true,",
+                                       "\"paused_at_ns\":" + std::to_string(expected_ms * 1'000'000) + ","},
+                                      cursor + 1);
+                require(h->wait_settled(alive, SimTime{} + std::chrono::milliseconds(expected_ms), scaled_timeout(30s)),
+                        tag + ": alive peers not settled at " + std::to_string(expected_ms) + "ms");
+                for (const std::string& n : alive)
+                {
+                    const auto lv = connected_peer_of(*h, n);
+                    require(lv.connection_id == conns[n] && lv.incarnation == incs[n],
+                            tag + ": surviving " + n + " connection changed");
+#ifndef _WIN32
+                    require(process_alive_posix(pids[n]), tag + ": surviving " + n + " PID not alive");
+#endif
+                    const std::int64_t sc = int_value_of(*h, n, "step_count");
+                    const std::int64_t tk = int_value_of(*h, n, "ticks");
+                    const std::int64_t lm = int_value_of(*h, n, "last_step_ms");
+                    require(sc == prev_steps[n] + 2, tag + ": " + n + " step_count discontinuous (" +
+                                                         std::to_string(prev_steps[n]) + " -> " + std::to_string(sc) + ")");
+                    require(tk == prev_ticks[n] + 2, tag + ": " + n + " ticks discontinuous");
+                    require(lm == expected_ms, tag + ": " + n + " last_step_ms mismatch");
+                    prev_steps[n] = sc;
+                    prev_ticks[n] = tk;
+                }
+            };
+
+            step_20_and_verify();
+
+            for (std::size_t idx = 0; idx < stop_order.size(); ++idx)
+            {
+                const std::string& victim = stop_order[idx];
+                std::optional<runner::PeerStopDecision> decision;
+                const runner::PeerStopOutcome out =
+                    stop_peer_and_wait(controls, victim, conns[victim], incs[victim], &decision);
+                require(decision && decision->accepted, tag + ": stop decision for " + victim + " not accepted");
+                require(out.completion == runner::PeerStopCompletion::Stopped && !out.forced && !out.reap_unconfirmed,
+                        tag + ": individual stop for " + victim + " failed: " + out.detail);
+                require(out.exit && !out.exit->signal && out.exit->code == 0,
+                        tag + ": individual stop exit code != 0 for " + victim);
+#ifndef _WIN32
+                require(!process_alive_posix(pids[victim]), tag + ": victim " + victim + " PID still alive");
+#endif
+                alive.erase(std::remove(alive.begin(), alive.end(), victim), alive.end());
+                // Run MUST remain in Phase::Running even at 0 ECUs!
+                require(controls.phase() == runner::Phase::Running,
+                        tag + ": run closed prematurely after stopping " + victim);
+                if (!alive.empty())
+                {
+                    step_20_and_verify();
+                }
+            }
+
+            // 0 ECUs left while Paused: Run stays open; global Stop ends it cleanly.
+            require(controls.phase() == runner::Phase::Running, tag + ": 0-ECU run did not stay open");
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                tag + ": expected Stopped (0), got:\n" + text);
+        require(report.errors() == 0 && report.warnings() == 0, tag + ": unexpected findings:\n" + text);
+        require(text.find("stopped, exit code 0") != std::string::npos,
+                tag + ": expected cooperative 'stopped, exit code 0' wording:\n" + text);
+        require(text.find("stopped (" + std::string(runner::stop_request_name()) + "), exit code 0") == std::string::npos,
+                tag + ": misleading SIGTERM/Ctrl+Break wording leaked:\n" + text);
+    };
+
+    run_order("b_a_c", {"B", "A", "C"});
+    run_order("c_b_a", {"C", "B", "A"});
+
+    // With stop_at_ms: stop B after Pause at 20 ms, resume -> A & C continue cleanly to 60 ms (Passed).
+    {
+        const fs::path sub = dir / "with_stop_at";
+        fs::create_directories(sub);
+        const std::vector<std::string> names{"A", "B", "C"};
+        for (const std::string& n : names)
+        {
+            std::ofstream(sub / (n + ".behaviour")) << "pid\nvariables\nstep-variables\n";
+        }
+        write_abc_sim_yaml(sub, ecu, names);
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.stop_at_ms = 60;
+
+        std::thread driver([&] {
+            const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                                                 "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        "stop_at: hub not captured");
+                h = hub;
+            }
+            require(h->wait_settled(names, SimTime{}, scaled_timeout(30s)), "stop_at: not settled at 0ms");
+            auto stp = runner::Command::make("step");
+            stp.ms = 20;
+            require(controls.time().apply(stp, "stdin").accepted, "stop_at: step 20ms accepted");
+            cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":20000000,"}, p0 + 1);
+
+            const auto lvA = connected_peer_of(*h, "A");
+            const auto lvB = connected_peer_of(*h, "B");
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Stopped, "stop_at: B stop failed");
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted,
+                    "stop_at: resume accepted");
+            cap.wait_for({"\"event\":\"phase\"", "\"phase\":\"stopping\""});
+            // Late individual stop after natural stop_at end must be rejected (NotRunning).
+            const auto late = stop_peer_and_wait(controls, "A", lvA.connection_id, lvA.incarnation);
+            require(late.completion == runner::PeerStopCompletion::Rejected &&
+                        late.decision.rejection == runner::PeerStopRejection::NotRunning,
+                    "stop_at: late stop after stop_at not rejected as NotRunning");
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Passed && report.exit_code() == 0,
+                "stop_at: expected Passed (0):\n" + text);
+        require(report.run && report.run->end.simulation == runner::SimulationEnd::ReachedStopAt,
+                "stop_at: expected ReachedStopAt");
+        require(report.run->timing.sim_ms == 60, "stop_at: expected sim_ms == 60");
+    }
+}
+
+/// §9 a-2 + addendum_07a 4 races: child exit 0/7 and self-stop fixed right before Stop acceptance;
+/// required A fault + B individual stop + global Stop in same watch window; contrast with normal
+/// Stop-first + global Stop handover (no double-reap, no guessed individual success); Busy and
+/// ConnectionMismatch rejections.
+void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    // 1. Target B exits 0 or 7 right before Stop acceptance -> Run FAILS (cannot pass!).
+    for (const int code : {0, 7})
+    {
+        const fs::path sub = dir / ("early_exit_" + std::to_string(code));
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nexit-on-file b.go " << code << "\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            // Trigger B's unexpected exit and wait until OS confirms B exited BEFORE sending Stop.
+            write_trigger_file(sub / "b.go");
+#ifndef _WIN32
+            wait_pid_gone_posix(pidB, 30s);
+#else
+            static_cast<void>(pidB);
+#endif
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Rejected,
+                    "early_exit_" + std::to_string(code) + ": B stop must be rejected");
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "early_exit_" + std::to_string(code) + ": must FAIL:\n" + text);
+        require(report.run && report.run->end.failed_participant == "B",
+                "early_exit_" + std::to_string(code) + ": failed_participant != B:\n" + text);
+    }
+
+    // 2. Target B voluntary self-stop (clean-stop-on-file) right before Stop acceptance -> Run FAILS!
+    {
+        const fs::path sub = dir / "self_stop_before_accept";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nclean-stop-on-file b.selfstop\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            write_trigger_file(sub / "b.selfstop");
+#ifndef _WIN32
+            wait_pid_gone_posix(pidB, 30s);
+#else
+            static_cast<void>(pidB);
+#endif
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Rejected, "self_stop: B stop must be rejected");
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "self_stop: must FAIL:\n" + text);
+        require(report.run && report.run->end.failed_participant == "B", "self_stop: failed_participant != B");
+    }
+
+    // 3. Required A fault + B individual stop + global Stop injected in the same watch window ->
+    //    preserves A's known fault (cannot pass!).
+    {
+        const fs::path sub = dir / "a_fault_b_stop_global_stop_same_round";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\nexit-on-file a.die 7\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        runner::RunLimits limits;
+        limits.poll = 200ms;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            const long pidA = read_pid_file(sub / "A.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            // Kill A first and wait until A is actually gone, then fire B individual stop AND global Stop together!
+            write_trigger_file(sub / "a.die");
+#ifndef _WIN32
+            wait_pid_gone_posix(pidA, 30s);
+#else
+            static_cast<void>(pidA);
+#endif
+            std::promise<runner::PeerStopOutcome> b_done;
+            auto b_fut = b_done.get_future();
+            runner::PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = lvB.connection_id;
+            req.incarnation = lvB.incarnation;
+            req.on_complete = [&b_done](const runner::PeerStopOutcome& o) { b_done.set_value(o); };
+            static_cast<void>(controls.request_peer_stop(std::move(req)));
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+            require(b_fut.wait_for(scaled_timeout(30s)) == std::future_status::ready, "B outcome missing");
+            const auto outB = b_fut.get();
+            require(outB.completion == runner::PeerStopCompletion::Rejected,
+                    "a_fault+b_stop+global: B stop must be rejected, not accepted");
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "a_fault+b_stop+global: known A fault MUST fail run:\n" + text);
+        require(report.run && report.run->end.failed_participant == "A",
+                "a_fault+b_stop+global: failed_participant != A:\n" + text);
+    }
+
+    // 4. Contrast: B individual Stop accepted FIRST (linger-ms 400 so it stays in flight),
+    //    verify ConnectionMismatch + Busy rejection, then global Stop arrives before B completes ->
+    //    HandedOver (zero double-stop/double-result, never guessed Stopped), A & C exit 0!
+    {
+        const fs::path sub = dir / "stop_first_busy_and_handover";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nlinger-ms 400\n";
+        std::ofstream(sub / "C.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B", "C"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::atomic<int> b_decision_calls{0};
+        std::atomic<int> b_complete_calls{0};
+        runner::PeerStopOutcome b_outcome;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            const auto lvB = connected_peer_of(*h, "B");
+            const auto lvC = connected_peer_of(*h, "C");
+
+            // Wrong connection_id rejected with ConnectionMismatch.
+            const auto bad_conn = stop_peer_and_wait(controls, "B", lvB.connection_id + 999, lvB.incarnation);
+            require(bad_conn.completion == runner::PeerStopCompletion::Rejected &&
+                        bad_conn.decision.rejection == runner::PeerStopRejection::ConnectionMismatch,
+                    "wrong connection_id must reject with ConnectionMismatch");
+
+            // Accept B stop first; wait on on_decision barrier, verify Busy for C, then trigger global Stop.
+            std::promise<runner::PeerStopDecision> b_decided;
+            auto b_decided_fut = b_decided.get_future();
+            std::promise<runner::PeerStopOutcome> b_done;
+            auto b_done_fut = b_done.get_future();
+            runner::PeerStopRequest reqB;
+            reqB.participant = "B";
+            reqB.connection_id = lvB.connection_id;
+            reqB.incarnation = lvB.incarnation;
+            reqB.on_decision = [&](const runner::PeerStopDecision& d) {
+                b_decision_calls.fetch_add(1);
+                b_decided.set_value(d);
+            };
+            reqB.on_complete = [&](const runner::PeerStopOutcome& o) {
+                b_complete_calls.fetch_add(1);
+                b_done.set_value(o);
+            };
+            require(controls.request_peer_stop(std::move(reqB)).accepted_for_watch, "B intake accepted");
+            require(b_decided_fut.wait_for(scaled_timeout(30s)) == std::future_status::ready, "B decision timeout");
+            require(b_decided_fut.get().accepted, "B must be accepted first");
+
+            // Concurrent C stop while B is lingering -> immediate Busy rejection!
+            const auto busyC = stop_peer_and_wait(controls, "C", lvC.connection_id, lvC.incarnation);
+            require(busyC.completion == runner::PeerStopCompletion::Rejected &&
+                        busyC.decision.rejection == runner::PeerStopRejection::Busy,
+                    "concurrent C stop while B active must be rejected as Busy");
+
+            // Global Stop arrives before B's 400ms linger finishes -> single HandedOver!
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+            require(b_done_fut.wait_for(scaled_timeout(30s)) == std::future_status::ready, "B handover timeout");
+            b_outcome = b_done_fut.get();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(b_decision_calls.load() == 1 && b_complete_calls.load() == 1,
+                "single-shot decision & completion violated");
+        require(b_outcome.completion == runner::PeerStopCompletion::HandedOver,
+                "expected HandedOver when global Stop arrived during linger, got " +
+                    std::to_string(static_cast<int>(b_outcome.completion)));
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                "handover run must stop cleanly:\n" + text);
+        for (const auto& p : report.run->participants)
+        {
+            require(p.exit && !p.exit->signal && p.exit->code == 0,
+                    "participant " + p.name + " did not exit 0 cleanly:\n" + text);
+        }
+    }
+}
+
+/// §9 a-3: Unresponsive child (SIGSTOP) -> confirmed forced stop yields Warning 1 (normal 0 / strict 1),
+/// retains buffered output, keeps remaining ECUs running, allows subsequent normal stop; already-exited
+/// without Shutdown right before force fails (never warning); surviving grandchild fails with
+/// reap_unconfirmed; OS EPERM rejection fails promptly with zero infinite wait.
+void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, const fs::path& helper,
+                                                         const fs::path& dir)
+{
+#ifndef _WIN32
+    // 1. Confirmed forced stop on SIGSTOP-frozen B -> Warning 1 (normal 0 / strict 1), output retained,
+    //    A & C continue across step 20ms, subsequent normal stop of C succeeds!
+    {
+        const fs::path sub = dir / "forced_stop_warning_and_continue";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\nstep-variables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nchatter 1\n";
+        std::ofstream(sub / "C.behaviour") << "pid\nvariables\nstep-variables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B", "C"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        // Short stop timeout scoped exclusively to this unresponsive-child fault case.
+        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+
+        std::thread driver([&] {
+            const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                                                 "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            require(h->wait_settled({"A", "B", "C"}, SimTime{}, scaled_timeout(30s)), "not settled at 0ms");
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            const auto lvC = connected_peer_of(*h, "C");
+            const std::int64_t a_steps_0 = int_value_of(*h, "A", "step_count");
+            const std::int64_t c_steps_0 = int_value_of(*h, "C", "step_count");
+
+            // Wait until B's step-0 chatter line is already observed (verifying output retention).
+            cap.wait_for({"\"event\":\"log\"", "\"source\":\"B\"", "chatter 0.0"});
+
+            // Freeze B with SIGSTOP so it cannot respond to stdin EOF.
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "SIGSTOP B failed");
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::ForcedStop && outB.forced && !outB.reap_unconfirmed,
+                    "expected confirmed ForcedStop for frozen B, got " + outB.detail);
+            require(!process_alive_posix(pidB), "frozen B PID still alive after ForcedStop");
+
+            // Remaining A & C continue cleanly across step 20ms!
+            auto stp = runner::Command::make("step");
+            stp.ms = 20;
+            require(controls.time().apply(stp, "stdin").accepted, "step 20ms after forced B accepted");
+            cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":20000000,"}, p0 + 1);
+            require(h->wait_settled({"A", "C"}, SimTime{} + 20ms, scaled_timeout(30s)), "A,C not settled at 20ms");
+            require(int_value_of(*h, "A", "step_count") == a_steps_0 + 2, "A step_count discontinuous after forced B");
+            require(int_value_of(*h, "C", "step_count") == c_steps_0 + 2, "C step_count discontinuous after forced B");
+
+            // Subsequent normal cooperative stop of C succeeds cleanly!
+            const auto outC = stop_peer_and_wait(controls, "C", lvC.connection_id, lvC.incarnation);
+            require(outC.completion == runner::PeerStopCompletion::Stopped && !outC.forced,
+                    "subsequent normal stop of C failed: " + outC.detail);
+
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.errors() == 0 && report.warnings() == 1,
+                "forced stop must have 0 errors and 1 warning:\n" + text);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                "normal mode forced stop must be Stopped (0):\n" + text);
+        // Same outcome under --strict must be Failed (1)!
+        launch::RunReport strict_copy = report;
+        strict_copy.strict = true;
+        require(strict_copy.result() == launch::RunResult::Failed && strict_copy.exit_code() == 1,
+                "--strict forced stop must be Failed (1)");
+    }
+#endif
+
+    // 2. Unbacked exit 0 during individual stop (exit-on-stop 0 -> Error without Shutdown) ->
+    //    Run FAILS, NEVER classified as forced-stop warning or cooperative success!
+    {
+        const fs::path sub = dir / "exit_zero_without_shutdown";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nexit-on-stop 0\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            const auto lvB = connected_peer_of(*h, "B");
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Failed && !outB.forced,
+                    "exit-on-stop 0 must Fail without forced warning, got " + outB.detail);
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "exit-on-stop 0 must FAIL:\n" + text);
+        require(report.warnings() == 0, "exit-on-stop 0 must NOT emit forced-stop warning:\n" + text);
+    }
+
+    // 3. Surviving grandchild on cooperative individual stop -> unconfirmed reap -> FAILURE, zero hang,
+    //    and end_children() cleans up the surviving grandchild!
+    {
+        const fs::path sub = dir / "surviving_grandchild";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\ngrandchild " << process::shown_path(helper) << "\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+
+        long grandchild_pid = 0;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            grandchild_pid = read_pid_file(sub / "B-grandchild.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Failed && outB.reap_unconfirmed,
+                    "surviving grandchild must fail with reap_unconfirmed, got " + outB.detail);
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "surviving grandchild must FAIL:\n" + text);
+        require(report.run && report.run->participants[1].reap_unconfirmed,
+                "surviving grandchild must set ParticipantRun::reap_unconfirmed");
+#ifndef _WIN32
+        wait_pid_gone_posix(grandchild_pid, 10s);
+#else
+        static_cast<void>(grandchild_pid);
+#endif
+    }
+
+#ifndef _WIN32
+    // 4. OS EPERM rejection on forced kill (ScopedPosixKillHook) -> reap_unconfirmed failure with
+    //    zero infinite wait in RunWatch, end_children, or ~Process()!
+    {
+        const fs::path sub = dir / "os_eperm_rejection";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+        static std::atomic<pid_t> g_eperm_target{0};
+        g_eperm_target.store(0);
+        const process::detail::ScopedPosixKillHook eperm_hook([](pid_t p, int sig) noexcept -> int {
+            const pid_t target = g_eperm_target.load(std::memory_order_acquire);
+            if (target > 0 && (p == target || p == -target) && (sig == SIGKILL || sig == 0))
+            {
+                errno = EPERM;
+                return -1;
+            }
+            return ::kill(p, sig);
+        });
+
+        long pidB = 0;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "SIGSTOP B failed");
+            g_eperm_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Failed && outB.reap_unconfirmed,
+                    "EPERM rejection must fail with reap_unconfirmed, got " + outB.detail);
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        g_eperm_target.store(0, std::memory_order_release);
+        if (pidB > 0)
+        {
+            static_cast<void>(::kill(-static_cast<pid_t>(pidB), SIGKILL));
+            int status = 0;
+            while (::waitpid(static_cast<pid_t>(pidB), &status, 0) < 0 && errno == EINTR)
+            {
+            }
+            wait_pid_gone_posix(pidB, 10s);
+        }
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "EPERM rejection must FAIL:\n" + text);
+        require(report.warnings() == 0, "EPERM rejection must NOT emit forced-stop warning:\n" + text);
+        require(report.run && report.run->participants[1].reap_unconfirmed,
+                "EPERM rejection must mark reap_unconfirmed");
+    }
+#endif
+}
+
+/// §9 a-4: Direct SIGTERM to ECU on POSIX (child 130, Launcher 1), real interrupt SIGINT to
+/// Launcher (Launcher 130, normal children 0), and pre-start hold + Stop (0 ms once each, no extra
+/// step while paused).
+void individual_stop_signals_and_cooperative_exit_codes(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+#ifndef _WIN32
+    // 1. Direct SIGTERM to required ECU B on POSIX -> child exits 130, Launcher FAILS (exit 1).
+    {
+        const fs::path sub = dir / "direct_sigterm";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            const long pidB = read_pid_file(sub / "B.pid");
+            require(::kill(static_cast<pid_t>(pidB), SIGTERM) == 0, "direct SIGTERM to B failed");
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "direct SIGTERM to ECU must FAIL Launcher with exit 1:\n" + text);
+        require(report.run && report.run->participants[1].exit && !report.run->participants[1].exit->signal &&
+                    report.run->participants[1].exit->code == 130,
+                "direct SIGTERM must make child exit 130:\n" + text);
+    }
+#endif
+
+    // 2. Real interrupt (SIGINT) to Launcher -> Launcher Interrupted (130), normal children exit 0.
+    {
+        const fs::path sub = dir / "launcher_sigint";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\nstep-variables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nstep-variables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
+                h = hub;
+            }
+            require(h->wait_settled({"A", "B"}, SimTime{}, scaled_timeout(30s)), "not settled at 0ms");
+            require(int_value_of(*h, "A", "step_count") == 1 && int_value_of(*h, "B", "step_count") == 1,
+                    "expected step 0 once each while paused");
+            stops.request(SIGINT);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.interrupt_name = [] { return std::string("SIGINT"); };
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Interrupted && report.exit_code() == 130,
+                "SIGINT must make Launcher exit 130:\n" + text);
+        for (const auto& p : report.run->participants)
+        {
+            require(p.exit && !p.exit->signal && p.exit->code == 0,
+                    "normal child " + p.name + " must exit 0 on Launcher SIGINT:\n" + text);
+        }
+    }
+}
+
+/// Regression suite for Round-2 fixes:
+/// - P2: request_peer_stop() immediately upon on_phase(Phase::Running) (never spurious UnsupportedRun)
+/// - P5c: in-flight cooperative individual Stop handed over to natural stop_at
+/// - P4c & P5d: in-flight forced individual Stop (SIGSTOP) handed over to global Stop and zero-hook stop_at
+/// - P9a & P9b: child crash (exit 7) and clean Shutdown+exit 0 in the poll()-to-SIGKILL zombie window
+/// - P10a: clean exit 0 caught right at op.deadline gets bounded async-drain grace
+void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    // 1. P2: request_peer_stop() immediately upon on_phase(Phase::Running) with start_paused=true.
+    for (int trial = 0; trial < 3; ++trial)
+    {
+        const fs::path sub = dir / ("p2_phase_running_immediate_" + std::to_string(trial));
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        std::promise<void> running_p;
+        auto running_f = running_p.get_future();
+        std::atomic<bool> running_set{false};
+
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_phase = [&](runner::Phase p) {
+            if (p == runner::Phase::Running && !running_set.exchange(true))
+            {
+                running_p.set_value();
+            }
+        };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        runner::PeerStopIntake intake;
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p2: hub missing");
+                h = hub;
+            }
+            const auto lvB = connected_peer_of(*h, "B");
+            require(running_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "p2: Phase::Running timeout");
+            std::promise<runner::PeerStopOutcome> done_p;
+            auto done_f = done_p.get_future();
+            runner::PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = lvB.connection_id;
+            req.incarnation = lvB.incarnation;
+            req.on_complete = [&](const runner::PeerStopOutcome& o) { done_p.set_value(o); };
+            intake = controls.request_peer_stop(std::move(req));
+            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "p2: stop B timeout");
+            outB = done_f.get();
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(intake.accepted_for_watch,
+                "p2 trial " + std::to_string(trial) + ": immediate request_peer_stop rejected (" + intake.detail + ")");
+        require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
+                "p2 trial " + std::to_string(trial) + ": expected Stopped, got " + outB.detail);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
+                "p2 trial " + std::to_string(trial) + ": expected clean Stopped:\n" + text);
+    }
+
+    // 2. P5c: Cooperative lingering B handed over to natural stop_at -> Passed, both exit 0, 0 warnings.
+    {
+        const fs::path sub = dir / "p5c_coop_handover_stop_at";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nlinger-ms " << scaled_timeout(600ms).count() << "\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.stop_at_ms = 80;
+        asked.host.stop_timeout_ms = scaled_timeout(2000ms).count();
+
+        std::optional<runner::PeerStopDecision> decB;
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            const std::size_t p0 =
+                cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p5c: hub missing");
+                h = hub;
+            }
+            const auto lvB = connected_peer_of(*h, "B");
+            auto stp = runner::Command::make("step");
+            stp.ms = 60;
+            require(controls.time().apply(stp, "stdin").accepted, "p5c: step 60 refused");
+            cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
+
+            std::promise<void> acc_p;
+            auto acc_f = acc_p.get_future();
+            std::promise<runner::PeerStopOutcome> done_p;
+            auto done_f = done_p.get_future();
+            runner::PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = lvB.connection_id;
+            req.incarnation = lvB.incarnation;
+            req.on_decision = [&](const runner::PeerStopDecision& d) {
+                decB = d;
+                acc_p.set_value();
+            };
+            req.on_complete = [&](const runner::PeerStopOutcome& o) { done_p.set_value(o); };
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "p5c: intake rejected");
+            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "p5c: accept timeout");
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted, "p5c: resume refused");
+            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "p5c: complete timeout");
+            outB = done_f.get();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(decB && decB->accepted, "p5c: B stop must be accepted");
+        require(outB.completion == runner::PeerStopCompletion::HandedOver && !outB.forced,
+                "p5c: expected cooperative HandedOver, got " + outB.detail);
+        require(report.result() == launch::RunResult::Passed && report.exit_code() == 0 && report.warnings() == 0,
+                "p5c: expected Passed (0 warnings):\n" + text);
+        require(report.run && report.run->end.simulation == runner::SimulationEnd::ReachedStopAt,
+                "p5c: expected ReachedStopAt:\n" + text);
+    }
+
+#ifndef _WIN32
+    // 3. P4c: In-flight forced individual Stop handed over to Global Stop right after SIGKILL ->
+    //    NO false exit-code/did-not-end Error, 1 forced-stop warning, normal Stopped (0), --strict Failed (1).
+    {
+        const fs::path sub = dir / "p4c_forced_handover_global_stop";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+        static std::atomic<pid_t> g_p4c_target{0};
+        static std::atomic<bool> g_p4c_triggered{false};
+        static runner::StopRequests* g_p4c_stops = nullptr;
+        static runner::RunControls* g_p4c_controls = nullptr;
+        g_p4c_target.store(0);
+        g_p4c_triggered.store(false);
+        g_p4c_stops = &stops;
+        g_p4c_controls = &controls;
+
+        const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
+            const int rc = ::kill(p, sig);
+            const pid_t t = g_p4c_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_p4c_triggered.exchange(true))
+            {
+                if (g_p4c_stops != nullptr)
+                {
+                    g_p4c_stops->request(runner::stop_source::kStopCommand);
+                }
+                if (g_p4c_controls != nullptr)
+                {
+                    g_p4c_controls->publish();
+                }
+            }
+            return rc;
+        });
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p4c: hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p4c: SIGSTOP B failed");
+            g_p4c_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        g_p4c_target.store(0, std::memory_order_release);
+        g_p4c_stops = nullptr;
+        g_p4c_controls = nullptr;
+
+        const std::string text = launch::format_run_text(report);
+        require(g_p4c_triggered.load(), "p4c: SIGKILL hook did not fire");
+        require(outB.completion == runner::PeerStopCompletion::HandedOver && outB.forced,
+                "p4c: expected forced HandedOver, got " + outB.detail);
+        require(report.errors() == 0 && report.warnings() == 1,
+                "p4c: expected 0 errors and 1 warning:\n" + text);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                "p4c: normal mode must be Stopped (0):\n" + text);
+        launch::RunReport strict_copy = report;
+        strict_copy.strict = true;
+        require(strict_copy.result() == launch::RunResult::Failed && strict_copy.exit_code() == 1,
+                "p4c: --strict must be Failed (1)");
+    }
+
+    // 4. P5d (zero-hook): SIGSTOPped B with stop_at_ms=80 -> op.deadline sends SIGKILL which unstalls
+    //    SIL Kit so A hits stop_at=80ms during forced-stop confirmation -> NO false exit-code Error,
+    //    1 forced-stop warning, ReachedStopAt, normal Passed (0), --strict Failed (1).
+    {
+        const fs::path sub = dir / "p5d_zero_hook_forced_handover_stop_at";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.stop_at_ms = 80;
+        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+
+        std::optional<runner::PeerStopDecision> decB;
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            const std::size_t p0 =
+                cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p5d: hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            auto stp = runner::Command::make("step");
+            stp.ms = 60;
+            require(controls.time().apply(stp, "stdin").accepted, "p5d: step 60 refused");
+            cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
+
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p5d: SIGSTOP B failed");
+            std::promise<void> acc_p;
+            auto acc_f = acc_p.get_future();
+            std::promise<runner::PeerStopOutcome> done_p;
+            auto done_f = done_p.get_future();
+            runner::PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = lvB.connection_id;
+            req.incarnation = lvB.incarnation;
+            req.on_decision = [&](const runner::PeerStopDecision& d) {
+                decB = d;
+                acc_p.set_value();
+            };
+            req.on_complete = [&](const runner::PeerStopOutcome& o) { done_p.set_value(o); };
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "p5d: intake rejected");
+            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "p5d: accept timeout");
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted, "p5d: resume refused");
+            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "p5d: complete timeout");
+            outB = done_f.get();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(decB && decB->accepted, "p5d: B stop must be accepted");
+        require((outB.completion == runner::PeerStopCompletion::HandedOver ||
+                 outB.completion == runner::PeerStopCompletion::ForcedStop) &&
+                    outB.forced,
+                "p5d: expected forced HandedOver/ForcedStop, got " + outB.detail);
+        require(report.errors() == 0 && report.warnings() == 1,
+                "p5d: expected 0 errors and 1 forced-stop warning:\n" + text);
+        require(report.result() == launch::RunResult::Passed && report.exit_code() == 0,
+                "p5d: normal mode must be Passed (0):\n" + text);
+        require(report.run && report.run->end.simulation == runner::SimulationEnd::ReachedStopAt,
+                "p5d: expected ReachedStopAt:\n" + text);
+        launch::RunReport strict_copy = report;
+        strict_copy.strict = true;
+        require(strict_copy.result() == launch::RunResult::Failed && strict_copy.exit_code() == 1,
+                "p5d: --strict must be Failed (1)");
+    }
+
+#ifdef __linux__
+    // 5. P9a: Child crashes with exit 7 into a POSIX zombie between poll() and SIGKILL ->
+    //    MUST FAIL Run (never ForcedStop warning!).
+    {
+        const fs::path sub = dir / "p9a_zombie_crash_exit7";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nexit-on-stop 7\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+        static std::atomic<pid_t> g_p9a_target{0};
+        static std::atomic<bool> g_p9a_injected{false};
+        g_p9a_target.store(0);
+        g_p9a_injected.store(false);
+
+        const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
+            const pid_t t = g_p9a_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_p9a_injected.exchange(true))
+            {
+                static_cast<void>(::kill(-t, SIGCONT));
+                const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
+                while (std::chrono::steady_clock::now() < dl && !is_zombie_linux(t))
+                {
+                    std::this_thread::sleep_for(2ms);
+                }
+            }
+            return ::kill(p, sig);
+        });
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p9a: hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p9a: SIGSTOP B failed");
+            g_p9a_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            if (outB.completion != runner::PeerStopCompletion::Failed)
+            {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            }
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        g_p9a_target.store(0, std::memory_order_release);
+        const std::string text = launch::format_run_text(report);
+        require(g_p9a_injected.load(), "p9a: zombie hook did not fire");
+        require(outB.completion == runner::PeerStopCompletion::Failed && !outB.forced,
+                "p9a: zombie crash exit 7 must Fail without forced warning, got " + outB.detail);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
+                "p9a: zombie crash exit 7 must FAIL Run with 0 warnings:\n" + text);
+    }
+
+    // 6. P9b: Child finishes clean Shutdown + exit 0 into a POSIX zombie between poll() and SIGKILL ->
+    //    MUST complete cleanly as Stopped with 0 warnings (never ForcedStop warning!).
+    {
+        const fs::path sub = dir / "p9b_zombie_clean_exit0";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+        static std::atomic<pid_t> g_p9b_target{0};
+        static std::atomic<bool> g_p9b_injected{false};
+        g_p9b_target.store(0);
+        g_p9b_injected.store(false);
+
+        const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
+            const pid_t t = g_p9b_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_p9b_injected.exchange(true))
+            {
+                static_cast<void>(::kill(-t, SIGCONT));
+                const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
+                while (std::chrono::steady_clock::now() < dl && !is_zombie_linux(t))
+                {
+                    std::this_thread::sleep_for(2ms);
+                }
+            }
+            return ::kill(p, sig);
+        });
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p9b: hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p9b: SIGSTOP B failed");
+            g_p9b_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        g_p9b_target.store(0, std::memory_order_release);
+        const std::string text = launch::format_run_text(report);
+        require(g_p9b_injected.load(), "p9b: zombie hook did not fire");
+        require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
+                "p9b: clean zombie exit 0 must complete as Stopped without forced warning, got " + outB.detail);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
+                "p9b: clean zombie exit 0 must produce 0 warnings and exit 0:\n" + text);
+    }
+#endif
+#endif
+
+    // 7. P10a: Clean exit 0 caught right at op.deadline with brief output-sink backpressure gets
+    //    bounded async-drain grace and completes cleanly as Stopped with 0 warnings.
+    {
+        const fs::path sub = dir / "p10a_clean_exit_at_deadline_drain";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour")
+            << "pid\nvariables\nprint exit_flush_line\nlinger-ms " << scaled_timeout(300ms).count() << "\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        const auto stop_to = scaled_timeout(400ms);
+        asked.host.stop_timeout_ms = stop_to.count();
+        runner::RunLimits limits;
+        limits.poll = stop_to;
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p10a: hub missing");
+                h = hub;
+            }
+            const auto lvB = connected_peer_of(*h, "B");
+            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view line) {
+            if (line.find("exit_flush_line") != std::string_view::npos)
+            {
+                std::this_thread::sleep_for(120ms);
+            }
+        };
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
+                "p10a: clean exit at deadline must drain cleanly as Stopped, got " + outB.detail);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
+                "p10a: expected Stopped (0 warnings):\n" + text);
+    }
+
+#ifndef _WIN32
+    // 8. P12d: Handed-over forced stop whose reap fails in end_children() (EPERM on descendant
+    //    checks) MUST FAIL the Run (exit 1) AND emit ZERO premature live participant-forced-stop
+    //    warning events before end_children() confirms reaping.
+    {
+        const fs::path sub = dir / "p12d_handover_forced_reap_unconfirmed";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+        static std::atomic<pid_t> g_p12d_target{0};
+        static std::atomic<bool> g_p12d_sent{false};
+        static runner::StopRequests* g_p12d_stops = nullptr;
+        static runner::RunControls* g_p12d_controls = nullptr;
+        g_p12d_target.store(0);
+        g_p12d_sent.store(false);
+        g_p12d_stops = &stops;
+        g_p12d_controls = &controls;
+
+        const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
+            const pid_t t = g_p12d_target.load(std::memory_order_acquire);
+            if (t > 0 && (p == -t || p == t))
+            {
+                if (sig == SIGKILL && p == -t && !g_p12d_sent.exchange(true))
+                {
+                    const int rc = ::kill(p, sig);
+                    if (g_p12d_stops != nullptr)
+                    {
+                        g_p12d_stops->request(runner::stop_source::kStopCommand);
+                    }
+                    if (g_p12d_controls != nullptr)
+                    {
+                        g_p12d_controls->publish();
+                    }
+                    return rc;
+                }
+                if (g_p12d_sent.load(std::memory_order_acquire) && p == -t)
+                {
+                    errno = EPERM;
+                    return -1;
+                }
+            }
+            return ::kill(p, sig);
+        });
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p12d: hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p12d: SIGSTOP B failed");
+            g_p12d_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        g_p12d_target.store(0, std::memory_order_release);
+        g_p12d_stops = nullptr;
+        g_p12d_controls = nullptr;
+
+        const std::string text = launch::format_run_text(report);
+        require(g_p12d_sent.load(), "p12d: SIGKILL hook did not fire");
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
+                "p12d: handed-over forced stop with reap_unconfirmed must FAIL (0 warnings):\n" + text);
+        require(report.run && report.run->participants[1].reap_unconfirmed,
+                "p12d: expected reap_unconfirmed == true:\n" + text);
+        for (const std::string& line : cap.lines)
+        {
+            require(line.find("\"participant-forced-stop\"") == std::string::npos,
+                    "p12d: premature live participant-forced-stop warning emitted: " + line);
+        }
+    }
+
+    // 9. P12e: Still-dying handed-over leader (poll()==nullopt at handover, reaped during
+    //    end_children() as exit 7 OR unbacked exit 0 without SIL Kit Shutdown) MUST restore
+    //    Ending::Exited and FAIL the Run (exit 1, 0 forced-stop warnings).
+    for (const int exit_code : {7, 0})
+    {
+        const fs::path sub = dir / ("p12e_still_dying_exit_" + std::to_string(exit_code));
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nexit-on-stop " << exit_code << "\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
+
+        static std::atomic<pid_t> g_p12e_target{0};
+        static std::atomic<bool> g_p12e_triggered{false};
+        static runner::StopRequests* g_p12e_stops = nullptr;
+        static runner::RunControls* g_p12e_controls = nullptr;
+        g_p12e_target.store(0);
+        g_p12e_triggered.store(false);
+        g_p12e_stops = &stops;
+        g_p12e_controls = &controls;
+
+        std::thread resume_thread;
+        static std::thread* g_p12e_resume = nullptr;
+        g_p12e_resume = &resume_thread;
+
+        const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
+            const pid_t t = g_p12e_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t))
+            {
+                if (!g_p12e_triggered.exchange(true))
+                {
+                    if (g_p12e_resume != nullptr)
+                    {
+                        *g_p12e_resume = std::thread([t] {
+                            std::this_thread::sleep_for(150ms);
+                            static_cast<void>(::kill(-t, SIGCONT));
+                        });
+                    }
+                    if (g_p12e_stops != nullptr)
+                    {
+                        g_p12e_stops->request(runner::stop_source::kStopCommand);
+                    }
+                    if (g_p12e_controls != nullptr)
+                    {
+                        g_p12e_controls->publish();
+                    }
+                }
+                return 0;
+            }
+            return ::kill(p, sig);
+        });
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p12e: hub missing");
+                h = hub;
+            }
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvB = connected_peer_of(*h, "B");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p12e: SIGSTOP B failed");
+            g_p12e_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        if (resume_thread.joinable())
+        {
+            resume_thread.join();
+        }
+        g_p12e_target.store(0, std::memory_order_release);
+        g_p12e_stops = nullptr;
+        g_p12e_controls = nullptr;
+        g_p12e_resume = nullptr;
+
+        const std::string text = launch::format_run_text(report);
+        require(g_p12e_triggered.load(), "p12e(" + std::to_string(exit_code) + "): hook did not fire");
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
+                "p12e(" + std::to_string(exit_code) + "): must FAIL with 0 warnings:\n" + text);
+        require(report.run && report.run->participants[1].ending == runner::Ending::Exited &&
+                    report.run->participants[1].exit && !report.run->participants[1].exit->signal &&
+                    report.run->participants[1].exit->code == exit_code &&
+                    !report.run->participants[1].forced_individual_stop,
+                "p12e(" + std::to_string(exit_code) + "): expected restored Ending::Exited:\n" + text);
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2100,6 +4103,11 @@ int main(int argc, char** argv)
          [](const fs::path& ecu, const fs::path&, const fs::path& dir) {
              run_watch_zero_ms_wake_and_live_can_before_state(ecu, dir);
          }},
+        {"individual_stop_batch_orders_and_zero_ecu_pause", individual_stop_batch_orders_and_zero_ecu_pause},
+        {"individual_stop_preceding_faults_and_global_races", individual_stop_preceding_faults_and_global_races},
+        {"individual_stop_unresponsive_forced_and_unconfirmed", individual_stop_unresponsive_forced_and_unconfirmed},
+        {"individual_stop_signals_and_cooperative_exit_codes", individual_stop_signals_and_cooperative_exit_codes},
+        {"individual_stop_handover_and_boundary_races", individual_stop_handover_and_boundary_races},
     };
     std::string names;
     for (const auto& [name, part] : parts)

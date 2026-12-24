@@ -81,8 +81,11 @@ struct Handle
     }
 };
 
-/// A pipe whose read end stays here (not inheritable) and whose write end the child inherits.
+/// A pipe whose read end stays here (never inheritable) and whose write end the child inherits.
 void make_pipe(Handle& read, Handle& write);
+
+/// A pipe whose write end stays here (never inheritable) and whose read end the child inherits.
+void make_input_pipe(Handle& read, Handle& write);
 
 /// The null device for reading, inheritable.
 HANDLE open_null_for_child();

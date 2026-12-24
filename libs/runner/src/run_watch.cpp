@@ -267,6 +267,69 @@ void RunWatch::note_timing(SimulationController& controller)
 
 RunWatch::Watched RunWatch::watch(SimulationController& controller)
 {
+    const auto reject_peer_stop = [](PeerStopRequest&& req, PeerStopRejection code, std::string detail) {
+        PeerStopDecision decision;
+        decision.accepted = false;
+        decision.rejection = code;
+        decision.participant = req.participant;
+        decision.connection_id = req.connection_id;
+        decision.incarnation = req.incarnation;
+        decision.detail = detail;
+        if (req.on_decision)
+        {
+            req.on_decision(decision);
+        }
+        if (req.on_complete)
+        {
+            PeerStopOutcome out;
+            out.completion = PeerStopCompletion::Rejected;
+            out.decision = std::move(decision);
+            out.detail = std::move(detail);
+            req.on_complete(out);
+        }
+    };
+    struct PeerStopIntakeGuard
+    {
+        RunControls& controls;
+        RunParticipants& participants;
+        const std::function<void(PeerStopRequest&&, PeerStopRejection, std::string)>& reject;
+        bool active = false;
+        PeerStopIntakeGuard(RunControls& c, RunParticipants& p,
+                            const std::function<void(PeerStopRequest&&, PeerStopRejection, std::string)>& r) :
+          controls(c), participants(p), reject(r)
+        {
+        }
+        ~PeerStopIntakeGuard()
+        {
+            if (!active)
+            {
+                return;
+            }
+            if (auto dropped = RunControlsAccess::close_peer_stop_intake(controls))
+            {
+                reject(std::move(*dropped), PeerStopRejection::NotRunning,
+                       "the simulation is stopping or has ended");
+            }
+            if (auto handed = participants.hand_over_active_peer_stop())
+            {
+                RunControlsAccess::finish_peer_stop(controls);
+                if (handed->second)
+                {
+                    handed->second(handed->first);
+                }
+            }
+        }
+        PeerStopIntakeGuard(const PeerStopIntakeGuard&) = delete;
+        PeerStopIntakeGuard& operator=(const PeerStopIntakeGuard&) = delete;
+    };
+    const std::function<void(PeerStopRequest&&, PeerStopRejection, std::string)> reject_fn = reject_peer_stop;
+    PeerStopIntakeGuard peerStopGuard(ctx_.controls, participants_, reject_fn);
+    if (ctx_.plan.autonomous_batch_start && hub_ != nullptr)
+    {
+        RunControlsAccess::open_peer_stop_intake(ctx_.controls);
+        peerStopGuard.active = true;
+    }
+
     WatchOptions watch;
     watch.poll = ctx_.plan.poll;
     if (ctx_.plan.autonomous_batch_start)
@@ -314,7 +377,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         return !controller.runtime().stop_requested() &&
                controller.runtime().state() == orch::ParticipantState::Running;
     };
-    watch.failed = [this, &controller, &processFailed, &seenGateWake, controller_running] {
+    watch.failed = [this, &controller, &processFailed, &seenGateWake, controller_running, &reject_peer_stop] {
         if (processFailed)
         {
             return true; // seen in this round already
@@ -431,6 +494,145 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                 return true;
             }
         }
+        if (ctx_.plan.autonomous_batch_start && hub_ != nullptr)
+        {
+            // Preceding required SIL Kit departure wins over any pending individual stop.
+            if (const auto left = FailureCheck::left_participant(controller))
+            {
+                if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
+                {
+                    RunControlsAccess::finish_peer_stop(ctx_.controls);
+                    reject_peer_stop(std::move(*req), PeerStopRejection::PrecedingFault,
+                                     "required participant '" + left->name + "' already left the simulation");
+                }
+                return false;
+            }
+            if (participants_.has_active_peer_stop())
+            {
+                if (ctx_.interrupts() == 0 && controller_running())
+                {
+                    auto step = participants_.step_active_peer_stop(controller, *hub_, now);
+                    if (step.finished)
+                    {
+                        RunControlsAccess::finish_peer_stop(ctx_.controls);
+                        if (step.completed_outcome &&
+                            step.completed_outcome->completion == PeerStopCompletion::ForcedStop)
+                        {
+                            notes_.publish_findings(outcome_, false);
+                        }
+                        if (step.on_complete && step.completed_outcome)
+                        {
+                            step.on_complete(*step.completed_outcome);
+                        }
+                        if (step.run_failed)
+                        {
+                            outcome_.end.failed_participant = std::move(step.failure_participant);
+                            outcome_.end.failure_reason = std::move(step.failure_reason);
+                            processFailed = true;
+                            return true;
+                        }
+                    }
+                }
+            }
+            else if (RunControlsAccess::has_pending_peer_stop(ctx_.controls))
+            {
+                if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
+                {
+                    const auto reject_and_release = [&](PeerStopRejection code, std::string detail) {
+                        RunControlsAccess::finish_peer_stop(ctx_.controls);
+                        reject_peer_stop(std::move(*req), code, std::move(detail));
+                    };
+                    if (ctx_.interrupts() > 0 || !controller_running())
+                    {
+                        reject_and_release(PeerStopRejection::NotRunning,
+                                           "global stop or run end arrived before individual stop acceptance");
+                    }
+                    else
+                    {
+                        const auto slot = participants_.find_participant_index(req->participant);
+                        if (!slot || !participants_.can_individually_stop(*slot))
+                        {
+                            reject_and_release(PeerStopRejection::UnknownParticipant,
+                                               "participant '" + req->participant +
+                                                   "' is not an active managed ECU in this run");
+                        }
+                        else if (const auto early_exit = participants_.poll_child_exit_now(*slot))
+                        {
+                            if (!controller_running())
+                            {
+                                reject_and_release(PeerStopRejection::NotRunning,
+                                                   "global stop or run end arrived before individual stop acceptance");
+                                return false;
+                            }
+                            const ParticipantRun& run = outcome_.participants[*slot];
+                            if (run.required)
+                            {
+                                outcome_.end.failed_participant = run.name;
+                                processFailed = true;
+                                reject_and_release(PeerStopRejection::PrecedingFault,
+                                                   "participant '" + run.name + "' already " + exit_text(*early_exit));
+                                return true;
+                            }
+                            reject_and_release(PeerStopRejection::TargetNotRunning,
+                                               "participant '" + run.name + "' already " + exit_text(*early_exit));
+                        }
+                        else
+                        {
+                            const auto latest = hub_->latest_of({req->participant});
+                            const bool hub_matches =
+                                !latest.empty() && latest.front().connected &&
+                                latest.front().connection_id == req->connection_id &&
+                                (req->incarnation.empty() || latest.front().incarnation == req->incarnation);
+                            if (!hub_matches)
+                            {
+                                reject_and_release(PeerStopRejection::ConnectionMismatch,
+                                                   "participant '" + req->participant +
+                                                       "' is not connected on the requested connection_id/incarnation");
+                            }
+                            else
+                            {
+                                const PeerStopAcceptResult acc = controller.accept_individual_stop(req->participant);
+                                if (acc.status == PeerStopAcceptStatus::Accepted)
+                                {
+                                    PeerStopDecision decision;
+                                    decision.accepted = true;
+                                    decision.rejection = PeerStopRejection::None;
+                                    decision.participant = req->participant;
+                                    decision.connection_id = latest.front().connection_id;
+                                    decision.incarnation = latest.front().incarnation;
+                                    const PeerStopDecision accepted_decision = decision;
+                                    participants_.begin_individual_stop(
+                                        *slot, std::move(decision),
+                                        now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms),
+                                        std::move(req->on_complete));
+                                    if (req->on_decision)
+                                    {
+                                        req->on_decision(accepted_decision);
+                                    }
+                                }
+                                else if (acc.status == PeerStopAcceptStatus::OtherRequiredFailed ||
+                                         acc.status == PeerStopAcceptStatus::TargetAlreadyLeft)
+                                {
+                                    reject_and_release(PeerStopRejection::PrecedingFault,
+                                                       "required participant '" + acc.failed_peer +
+                                                           "' already left the simulation");
+                                }
+                                else if (acc.status == PeerStopAcceptStatus::ControllerNotRunning)
+                                {
+                                    reject_and_release(PeerStopRejection::NotRunning,
+                                                       "the simulation is stopping or no longer Running");
+                                }
+                                else
+                                {
+                                    reject_and_release(PeerStopRejection::TargetNotRunning,
+                                                       "participant '" + req->participant + "' is not currently Running");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return false;
     };
     if (ctx_.plan.timeout)
@@ -530,9 +732,28 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (ctx_.scenario == nullptr)
         {
-            return controller.wait_until_finished(timeout, [this, &controller, &seenGateWake, &interrupt_pending] {
+            std::chrono::milliseconds wait_timeout = timeout;
+            if (const auto op_deadline = participants_.active_peer_stop_deadline())
+            {
+                const auto now_wall = now_();
+                if (now_wall >= *op_deadline)
+                {
+                    wait_timeout = std::chrono::milliseconds(0);
+                }
+                else
+                {
+                    const auto rem = std::chrono::ceil<std::chrono::milliseconds>(*op_deadline - now_wall);
+                    wait_timeout = std::min(wait_timeout, std::max(rem, std::chrono::milliseconds(1)));
+                    if (participants_.active_peer_stop_confirming())
+                    {
+                        wait_timeout = std::min(wait_timeout, std::chrono::milliseconds(25));
+                    }
+                }
+            }
+            return controller.wait_until_finished(wait_timeout, [this, &controller, &seenGateWake, &interrupt_pending] {
                 if (interrupt_pending() ||
-                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake ||
+                    RunControlsAccess::has_pending_peer_stop(ctx_.controls))
                 {
                     return true;
                 }

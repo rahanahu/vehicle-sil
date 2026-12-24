@@ -677,6 +677,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   # and runner internals for observing gate_wake_seq deterministically.
   target_include_directories(vehicle_sil_launch_control_test PRIVATE
                              ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/process/src
                              ${PROJECT_SOURCE_DIR}/libs/runner/src)
   vehicle_sil_target_defaults(vehicle_sil_launch_control_test)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_control_test)
@@ -706,7 +707,12 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         pre_start_pause_in_start_window_and_allow_scenarios
                         external_step_invalidates_stdin_if_time_epoch_cas
                         conditional_step_future_pause_and_stop_refusal
-                        run_watch_zero_ms_wake_and_live_can_before_state)
+                        run_watch_zero_ms_wake_and_live_can_before_state
+                        individual_stop_batch_orders_and_zero_ecu_pause
+                        individual_stop_preceding_faults_and_global_races
+                        individual_stop_unresponsive_forced_and_unconfirmed
+                        individual_stop_signals_and_cooperative_exit_codes
+                        individual_stop_handover_and_boundary_races)
     add_test(NAME launch_control.${part}
              COMMAND vehicle_sil_launch_control_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
                      ${CMAKE_CURRENT_BINARY_DIR}/control $<TARGET_FILE:vehicle_sil_process_helper> ${part})

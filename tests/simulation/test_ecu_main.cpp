@@ -9,6 +9,7 @@
 // on a run, and the template form passing its arguments to the application.
 #include "ecu_main_command_line.hpp"
 #include "silkit_test_util.hpp"
+#include "simulation_internal.hpp"
 #include "test_harness.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
@@ -29,6 +30,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -2743,4 +2748,51 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                         "C:\\run\\a.bin"};
         CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
     }
+}
+
+TEST_CASE(ecu_main_stdin_eof_classifiers_and_cooperative_stop)
+{
+    using vehicle_sil::detail::classify_posix_poll_eof;
+    using vehicle_sil::detail::classify_windows_pipe_peek;
+    using vehicle_sil::detail::kWindowsErrorBrokenPipe;
+
+    // 1. Windows consoleless dedicated-pipe classifier: ONLY (stdin_is_pipe && !peek_ok && ERROR_BROKEN_PIPE)
+    //    triggers cooperative stop; open/empty pipe, invalid handle, or other Win32 errors NEVER do.
+    CHECK(classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, kWindowsErrorBrokenPipe));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/true, 0u));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/true, kWindowsErrorBrokenPipe));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/false, /*peek_ok=*/false, kWindowsErrorBrokenPipe));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, 6u /*ERROR_INVALID_HANDLE*/));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, 5u /*ERROR_ACCESS_DENIED*/));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, 233u /*ERROR_PIPE_NOT_CONNECTED*/));
+
+    // 2. POSIX poll(0) classifier: ONLY (rc > 0 && POLLHUP && !POLLERR && !POLLNVAL) triggers stop.
+    CHECK(classify_posix_poll_eof(1, /*has_hup=*/true, /*has_err=*/false, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(0, /*has_hup=*/false, /*has_err=*/false, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(1, /*has_hup=*/false, /*has_err=*/false, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(1, /*has_hup=*/true, /*has_err=*/true, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(1, /*has_hup=*/true, /*has_err=*/false, /*has_nval=*/true));
+    CHECK(!classify_posix_poll_eof(-1, /*has_hup=*/true, /*has_err=*/false, /*has_nval=*/false));
+
+#ifndef _WIN32
+    // 3. Real POSIX pipe fd check: empty open pipe -> false, data written -> false, write-end closed -> true,
+    //    /dev/null -> false, invalid fd -> false.
+    {
+        int fds[2] = {-1, -1};
+        CHECK_EQ(::pipe(fds), 0);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(fds[0]));
+        const char ch = 'x';
+        CHECK_EQ(::write(fds[1], &ch, 1), 1);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(fds[0]));
+        ::close(fds[1]);
+        CHECK(vehicle_sil::detail::poll_fd_pipe_eof(fds[0]));
+        ::close(fds[0]);
+
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        CHECK(devnull >= 0);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(devnull));
+        ::close(devnull);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(-1));
+    }
+#endif
 }

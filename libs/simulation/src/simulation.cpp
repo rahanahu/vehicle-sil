@@ -20,6 +20,20 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace vehicle_sil {
 
 namespace orch = SilKit::Services::Orchestration;
@@ -372,6 +386,64 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         return std::any_of(peers.begin(), peers.end(),
                            [](const auto& p) { return p->runtime().stop_requested(); });
     };
+    const bool watch_stdin_eof = detail::stdin_is_dedicated_pipe();
+    const auto run_cooperative_shutdown = [&](std::string_view stop_reason, bool wait_first_step) {
+        for (std::size_t j = 0; j < peers.size(); ++j)
+        {
+            if (ended[j])
+            {
+                continue;
+            }
+            ParticipantRuntime& peerRt = peers[j]->runtime();
+            // Preserve step 0 when global Stop arrives right after pre-start hold release, without
+            // repeating step 0 if it already ran or blocking indefinitely if initial sync stalled.
+            if (wait_first_step && peerRt.uses_virtual_time() && peerRt.steps_completed() == 0)
+            {
+                static_cast<void>(peerRt.wait_until_finished(kEndWait, [this, &peerRt, &any_peer_stop_requested] {
+                    return peerRt.steps_completed() > 0 || any_peer_failed() || any_peer_stop_requested()
+                           || peerRt.state() == orch::ParticipantState::Aborting
+                           || peerRt.peer_status(kControllerName).state == orch::ParticipantState::Error;
+                }));
+            }
+            if (any_peer_failed())
+            {
+                failure = true;
+                return;
+            }
+            if (has_finished(PeerStatus{peerRt.state()}))
+            {
+                states[j] = peers[j]->wait(kEndWait);
+                if (peers[j]->failed() || states[j] == orch::ParticipantState::Error)
+                {
+                    failure = true;
+                    return;
+                }
+                if (!peerRt.stop_requested() && states[j] == orch::ParticipantState::Shutdown)
+                {
+                    ended[j] = true;
+                    continue;
+                }
+                failure = true;
+                others.push_back(names[j] + ": stopped itself before the simulation ended");
+                return;
+            }
+            // Atomically arbitrate first-arrival via claim_stop_reason(reject_if_failed=true) so
+            // any preceding self-stop, direct SIGTERM, or failure prevents cooperative success.
+            if (!peerRt.try_claim_stop(stop_reason))
+            {
+                states[j] = peers[j]->wait(kEndWait);
+                failure = true;
+                if (!peers[j]->failed())
+                {
+                    others.push_back(names[j] + ": stopped itself before the simulation ended");
+                }
+                return;
+            }
+            peers[j]->stop(stop_reason);
+            states[j] = peers[j]->wait(kEndWait);
+            ended[j] = true;
+        }
+    };
 
     for (;;)
     {
@@ -434,66 +506,13 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         }
         if (is_controller_normal_end(ctrlState))
         {
-            for (std::size_t j = 0; j < peers.size(); ++j)
-            {
-                if (ended[j])
-                {
-                    continue;
-                }
-                ParticipantRuntime& peerRt = peers[j]->runtime();
-                // Preserve step 0 when Stop arrives right after pre-start hold release, without
-                // repeating step 0 if it already ran or blocking indefinitely if initial sync stalled.
-                if (peerRt.uses_virtual_time() && peerRt.steps_completed() == 0)
-                {
-                    static_cast<void>(peerRt.wait_until_finished(kEndWait, [this, &peerRt, &any_peer_stop_requested] {
-                        return peerRt.steps_completed() > 0 || any_peer_failed() || any_peer_stop_requested()
-                               || peerRt.state() == orch::ParticipantState::Aborting
-                               || peerRt.peer_status(kControllerName).state == orch::ParticipantState::Error;
-                    }));
-                }
-                if (any_peer_failed())
-                {
-                    failure = true;
-                    return others;
-                }
-                // Acceptance boundary: after observing Controller's normal end and before calling
-                // Peer::stop(), check existing stop_requested(), failure, and own lifecycle state.
-                if (peerRt.stop_requested())
-                {
-                    states[j] = peers[j]->wait(kEndWait);
-                    failure = true;
-                    if (!peers[j]->failed())
-                    {
-                        others.push_back(names[j] + ": stopped itself before the simulation ended");
-                    }
-                    return others;
-                }
-                if (has_finished(PeerStatus{peerRt.state()}))
-                {
-                    states[j] = peers[j]->wait(kEndWait);
-                    if (peers[j]->failed() || states[j] == orch::ParticipantState::Error)
-                    {
-                        failure = true;
-                        return others;
-                    }
-                    if (!peerRt.stop_requested() && states[j] == orch::ParticipantState::Shutdown)
-                    {
-                        ended[j] = true;
-                        continue;
-                    }
-                    failure = true;
-                    others.push_back(names[j] + ": stopped itself before the simulation ended");
-                    return others;
-                }
-                peers[j]->stop("SimulationController ended");
-                states[j] = peers[j]->wait(kEndWait);
-                ended[j] = true;
-            }
+            // Global normal end takes precedence over simultaneous stdin EOF.
+            run_cooperative_shutdown("SimulationController ended", /*wait_first_step=*/true);
             return others;
         }
         // Voluntary stop request on any managed peer while Controller is still Running (e.g.
         // external SIGTERM via StopOnSignal or app-initiated request_stop): wait for it to finish
-        // and classify as failure.
+        // and classify as failure before checking cooperative stdin EOF.
         for (std::size_t j = 0; j < peers.size(); ++j)
         {
             if (!ended[j] && peers[j]->runtime().stop_requested())
@@ -506,6 +525,12 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 }
                 return others;
             }
+        }
+        if (watch_stdin_eof && detail::poll_stdin_pipe_eof())
+        {
+            // Cooperative individual stop requested by closing the dedicated stdin pipe write-end.
+            run_cooperative_shutdown("cooperative individual stop", /*wait_first_step=*/false);
+            return others;
         }
     }
 }
@@ -552,6 +577,58 @@ namespace detail {
 void set_abort_wait(std::chrono::milliseconds wait) noexcept
 {
     abort_wait_ms.store(wait.count(), std::memory_order_relaxed);
+}
+
+bool stdin_is_dedicated_pipe() noexcept
+{
+#ifdef _WIN32
+    const HANDLE handle = ::GetStdHandle(STD_INPUT_HANDLE);
+    return handle != nullptr && handle != INVALID_HANDLE_VALUE && ::GetFileType(handle) == FILE_TYPE_PIPE;
+#else
+    struct stat st{};
+    return ::fstat(STDIN_FILENO, &st) == 0 && S_ISFIFO(st.st_mode);
+#endif
+}
+
+#ifndef _WIN32
+bool poll_fd_pipe_eof(int fd) noexcept
+{
+    if (fd < 0)
+    {
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode))
+    {
+        return false;
+    }
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    const int rc = ::poll(&pfd, 1, 0);
+    return classify_posix_poll_eof(rc, (pfd.revents & POLLHUP) != 0, (pfd.revents & POLLERR) != 0,
+                                   (pfd.revents & POLLNVAL) != 0);
+}
+#endif
+
+bool poll_stdin_pipe_eof() noexcept
+{
+#ifdef _WIN32
+    const HANDLE handle = ::GetStdHandle(STD_INPUT_HANDLE);
+    const bool is_pipe =
+        handle != nullptr && handle != INVALID_HANDLE_VALUE && ::GetFileType(handle) == FILE_TYPE_PIPE;
+    if (!is_pipe)
+    {
+        return false;
+    }
+    DWORD available = 0;
+    const BOOL ok = ::PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr);
+    const DWORD err = ok ? 0u : ::GetLastError();
+    return classify_windows_pipe_peek(/*stdin_is_pipe=*/true, ok != 0, static_cast<std::uint32_t>(err));
+#else
+    return poll_fd_pipe_eof(STDIN_FILENO);
+#endif
 }
 
 } // namespace detail

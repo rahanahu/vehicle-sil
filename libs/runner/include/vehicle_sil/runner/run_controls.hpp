@@ -6,6 +6,8 @@
 #pragma once
 
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/process/process.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
@@ -142,6 +144,73 @@ struct PreparedDynamicScenario
     std::string error{};
     std::vector<config::Finding> findings{};
     std::string findings_file{};
+};
+
+/// Why an internal individual peer-stop request was rejected at intake or acceptance.
+enum class PeerStopRejection
+{
+    None,
+    NotRunning,          ///< run is not in Phase::Running, detached, or global stop arrived first
+    UnsupportedRun,      ///< run does not support individual managed peer stop
+    Busy,                ///< another individual peer operation is already pending or in flight
+    InvalidRequest,      ///< empty participant name or connection_id == 0
+    UnknownParticipant,  ///< participant is not a managed running child of this run
+    ConnectionMismatch,  ///< hub peer is not connected or connection_id / incarnation differs
+    PrecedingFault,      ///< a preceding required fault or departure won first-arrival
+    TargetNotRunning,    ///< target is not currently Running in SIL Kit or already exited
+};
+
+/// Single-shot arbitration decision determined at intake (on early rejection) or at RunWatch's
+/// PeerRecord acceptance boundary (ready for scenario/09 integration).
+struct PeerStopDecision
+{
+    bool accepted = false;
+    PeerStopRejection rejection = PeerStopRejection::None;
+    std::string participant{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    std::string detail{};
+};
+
+/// How an individual peer-stop operation completed.
+enum class PeerStopCompletion
+{
+    Rejected,    ///< rejected at intake or RunWatch acceptance point
+    Stopped,     ///< normal cooperative stop: exit 0 + Shutdown + tree/reader/Hub/Monitor gone
+    ForcedStop,  ///< unresponsive child: forced kill + tree/reader/Hub/Monitor gone confirmed (warning 1)
+    HandedOver,  ///< global stop/end arrived after acceptance before completion; handed over once
+    Failed,      ///< unconfirmed reap or unbacked exit cause (Run fails)
+};
+
+struct PeerStopOutcome
+{
+    PeerStopCompletion completion = PeerStopCompletion::Rejected;
+    PeerStopDecision decision{};
+    std::optional<process::ExitStatus> exit{};
+    bool forced = false;
+    bool reap_unconfirmed = false;
+    std::string detail{};
+};
+
+/// Internal individual peer-stop request bound to this RunControls (Run), participant name,
+/// existing Hub connection_id, and optional incarnation/session.
+struct PeerStopRequest
+{
+    std::string participant{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{}; ///< when non-empty, must match Hub PeerInfo::incarnation
+    /// Invoked once at the acceptance/rejection boundary without holding intake/PeerRecord locks.
+    std::function<void(const PeerStopDecision&)> on_decision{};
+    /// Invoked once when the operation finishes or is rejected/handed over without holding locks.
+    std::function<void(const PeerStopOutcome&)> on_complete{};
+};
+
+/// Synchronous result of RunControls::request_peer_stop() intake (before RunWatch arbitrates).
+struct PeerStopIntake
+{
+    bool accepted_for_watch = false;
+    PeerStopRejection rejection = PeerStopRejection::None;
+    std::string detail{};
 };
 
 /// The controls of one run: the stop requests (borrowed), the time commands and the phase.
@@ -323,6 +392,12 @@ public:
     /// publishes `"state"`, and marks the run idle for the next `run_scenario`.
     void complete_dynamic_scenario(const std::function<void()>& emit_result);
 
+    /// Internal intake for 1 individual peer-stop operation bound to this Run, participant name,
+    /// and existing Hub connection_id (+ optional incarnation). Rejects concurrent/late requests
+    /// immediately (no queue, no scheduled auto-run) and closes intake once global stop/end arrives.
+    /// Never holds the intake lock during processing or callbacks. Thread safe.
+    PeerStopIntake request_peer_stop(PeerStopRequest request);
+
 private:
     friend struct detail::RunControlsAccess;
     /// The state of `facts`, the phase, the pacing and the stop requests, without `rev`. Under
@@ -355,6 +430,11 @@ private:
     int notified_stops_ = 0;
     /// Highest stops_.count() already woken for hold_before_start() in publish(). Under TimeCommands' mutex.
     int notified_hold_stops_ = 0;
+    /// Internal single-op individual peer-stop intake (under TimeCommands' mutex; zero extra locks).
+    bool peer_stop_intake_open_ = false;
+    bool peer_stop_busy_ = false;
+    std::optional<PeerStopRequest> pending_peer_stop_{};
+    std::atomic<bool> peer_stop_pending_{false};
     /// Dynamic scenario submission and completion serialization (outer to TimeCommands' mutex).
     mutable std::mutex dynamic_mutex_;
     std::optional<DynamicScenarioHandler> dynamic_handler_{};

@@ -281,9 +281,18 @@ public:
     /// Aborts the simulation, for example when a participant hangs or failed. Never throws.
     void abort() noexcept;
 
-    /// While the controller is Running and has not been asked to stop: the first required
+    /// While the controller is Running and has not been asked to stop: the first monitored required
     /// participant that has left the simulation (Error, or a stopping or terminal state), if any.
     [[nodiscard]] std::optional<std::string> failed_participant() const;
+
+    /// In autonomous_participants mode, atomically checks under ParticipantRuntime::peers_mutex_
+    /// that the controller is Running, no monitored required peer has already left, and
+    /// `participant` is Running, then lifts `participant`'s required-running monitoring obligation
+    /// once. Returns the arbitration outcome without affecting other monitored peers.
+    [[nodiscard]] PeerStopAcceptResult accept_individual_stop(const std::string& participant);
+
+    /// Whether `participant` is currently required to stay running by PeerRecord monitoring.
+    [[nodiscard]] bool is_peer_required_running(const std::string& participant) const;
 
     /// Wall-clock time between the controller's step at T = 0 and its step at stop_at, i.e. how
     /// long the simulation took to advance by stop_at (with time_control: including the time it

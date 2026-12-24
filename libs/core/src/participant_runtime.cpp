@@ -923,6 +923,21 @@ void ParticipantRuntime::mark_aborted() noexcept
     wake_waiters();
 }
 
+bool ParticipantRuntime::try_claim_stop(std::string_view reason) noexcept
+{
+    if (!started() || has_finished(PeerStatus{lifecycle_->State()}))
+    {
+        return false;
+    }
+    if (!claim_stop_reason(reason, /*reject_if_failed=*/true))
+    {
+        return false;
+    }
+    stop_cv_.notify_all();
+    wake_waiters();
+    return true;
+}
+
 void ParticipantRuntime::request_stop(std::string_view reason) noexcept
 {
     static_cast<void>(claim_stop_reason(reason, /*reject_if_failed=*/false));
@@ -1710,6 +1725,132 @@ PeerStatus ParticipantRuntime::peer_status(const std::string& participant_name) 
     const std::lock_guard lock(peers_mutex_);
     const auto it = peers_.find(participant_name);
     return it == peers_.end() ? PeerStatus{} : it->second.status;
+}
+
+bool ParticipantRuntime::is_peer_connected(const std::string& participant_name) const noexcept
+{
+    if (monitor_ == nullptr)
+    {
+        return false;
+    }
+    try
+    {
+        return monitor_->IsParticipantConnected(participant_name);
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
+}
+
+void ParticipantRuntime::set_peer_must_stay_running(const std::string& participant_name, bool required)
+{
+    const std::lock_guard lock(peers_mutex_);
+    peers_[participant_name].must_stay_running = required;
+}
+
+bool ParticipantRuntime::is_peer_must_stay_running(const std::string& participant_name) const
+{
+    const std::lock_guard lock(peers_mutex_);
+    const auto it = peers_.find(participant_name);
+    return it != peers_.end() && it->second.must_stay_running;
+}
+
+std::optional<std::string> ParticipantRuntime::first_finished_required_peer(
+    const std::vector<std::string>& preferred_order) const
+{
+    const std::lock_guard lock(peers_mutex_);
+    for (const auto& name : preferred_order)
+    {
+        const auto it = peers_.find(name);
+        if (it != peers_.end() && it->second.must_stay_running && has_finished(it->second.status))
+        {
+            return name;
+        }
+    }
+    for (const auto& [name, record] : peers_)
+    {
+        if (record.must_stay_running && has_finished(record.status))
+        {
+            return name;
+        }
+    }
+    return std::nullopt;
+}
+
+PeerStopAcceptResult ParticipantRuntime::accept_individual_stop(
+    const std::string& target, const std::vector<std::string>& preferred_order)
+{
+    if (stop_requested() || lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    bool prev_must_stay_running = false;
+    {
+        const std::lock_guard lock(peers_mutex_);
+        if (const auto self_it = peers_.find(options_.participant_name);
+            self_it != peers_.end() && self_it->second.status.state &&
+            *self_it->second.status.state != orch::ParticipantState::Running)
+        {
+            return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+        }
+        const auto check_failed = [&](const std::string& name, const PeerRecord& record)
+            -> std::optional<PeerStopAcceptResult> {
+            if (!record.must_stay_running || !has_finished(record.status))
+            {
+                return std::nullopt;
+            }
+            if (name == target)
+            {
+                return PeerStopAcceptResult{PeerStopAcceptStatus::TargetAlreadyLeft, name};
+            }
+            return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, name};
+        };
+        for (const auto& name : preferred_order)
+        {
+            if (const auto it = peers_.find(name); it != peers_.end())
+            {
+                if (auto res = check_failed(name, it->second))
+                {
+                    return *res;
+                }
+            }
+        }
+        for (const auto& [name, record] : peers_)
+        {
+            if (auto res = check_failed(name, record))
+            {
+                return *res;
+            }
+        }
+        const auto target_it = peers_.find(target);
+        if (target_it == peers_.end())
+        {
+            return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
+        }
+        if (has_finished(target_it->second.status))
+        {
+            return PeerStopAcceptResult{PeerStopAcceptStatus::TargetAlreadyLeft, target};
+        }
+        if (!is_running(target_it->second.status))
+        {
+            return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
+        }
+        prev_must_stay_running = target_it->second.must_stay_running;
+        target_it->second.must_stay_running = false;
+    }
+    // Re-check controller stop/state outside peers_mutex_ (no nested control_mutex_); if global
+    // stop or stop_at raced across the lock boundary, restore the prior obligation and reject.
+    if (stop_requested() || lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        if (prev_must_stay_running)
+        {
+            const std::lock_guard lock(peers_mutex_);
+            peers_[target].must_stay_running = true;
+        }
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
 }
 
 std::vector<std::string> ParticipantRuntime::peer_names() const

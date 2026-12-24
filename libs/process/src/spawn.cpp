@@ -421,18 +421,40 @@ HANDLE start(const std::filesystem::path& executable, const std::vector<std::str
 
 void make_pipe(Handle& read, Handle& write)
 {
-    SECURITY_ATTRIBUTES inherit{};
-    inherit.nLength = sizeof(inherit);
-    inherit.bInheritHandle = TRUE;
     HANDLE r = nullptr;
     HANDLE w = nullptr;
-    if (!CreatePipe(&r, &w, &inherit, 0))
+    // Create both ends non-inheritable so no concurrent spawn can ever inherit the parent's end.
+    if (!CreatePipe(&r, &w, nullptr, 0))
     {
         throw StartError(last_error_message("CreatePipe"), StartError::Cause::System);
     }
-    read.h = r;
-    write.h = w;
-    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+    Handle readGuard(r);
+    Handle writeGuard(w);
+    if (!SetHandleInformation(writeGuard.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+    {
+        throw StartError(last_error_message("SetHandleInformation"), StartError::Cause::System);
+    }
+    read.h = readGuard.release();
+    write.h = writeGuard.release();
+}
+
+void make_input_pipe(Handle& read, Handle& write)
+{
+    HANDLE r = nullptr;
+    HANDLE w = nullptr;
+    // Create both ends non-inheritable so the parent write-end is never inheritable at any point.
+    if (!CreatePipe(&r, &w, nullptr, 0))
+    {
+        throw StartError(last_error_message("CreatePipe"), StartError::Cause::System);
+    }
+    Handle readGuard(r);
+    Handle writeGuard(w);
+    if (!SetHandleInformation(readGuard.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+    {
+        throw StartError(last_error_message("SetHandleInformation"), StartError::Cause::System);
+    }
+    read.h = readGuard.release();
+    write.h = writeGuard.release();
 }
 
 HANDLE open_null_for_child()
@@ -491,8 +513,13 @@ void make_pipe(int& read, int& write)
     const int rc = ::pipe(fds);
     if (rc == 0)
     {
-        ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-        ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        if (::fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0)
+        {
+            const int err = errno;
+            ::close(fds[0]);
+            ::close(fds[1]);
+            throw StartError(std::string("fcntl(FD_CLOEXEC) failed: ") + std::strerror(err), StartError::Cause::System);
+        }
     }
 #endif
     if (rc != 0)
@@ -503,7 +530,18 @@ void make_pipe(int& read, int& write)
     write = above_std(fds[1]);
     if (read < 0 || write < 0)
     {
-        throw StartError(std::string("fcntl(F_DUPFD_CLOEXEC) failed: ") + std::strerror(errno), StartError::Cause::System);
+        const int err = errno;
+        if (read >= 0)
+        {
+            ::close(read);
+            read = -1;
+        }
+        if (write >= 0)
+        {
+            ::close(write);
+            write = -1;
+        }
+        throw StartError(std::string("fcntl(F_DUPFD_CLOEXEC) failed: ") + std::strerror(err), StartError::Cause::System);
     }
 }
 

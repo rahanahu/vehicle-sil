@@ -78,6 +78,10 @@ void RunControls::set_phase(Phase phase)
     // the state, never in between (the state of a phase follows its phase event).
     time_.look([this, phase](const TimeFacts& facts) {
         phase_.store(phase);
+        if (phase == Phase::Stopping || phase == Phase::Ended)
+        {
+            peer_stop_intake_open_ = false;
+        }
         if (on_phase_)
         {
             on_phase_(phase);
@@ -211,6 +215,129 @@ void detail::RunControlsAccess::look_time(RunControls& controls, SimulationContr
     {
         controls.time_.wake_hold();
     }
+}
+
+void detail::RunControlsAccess::open_peer_stop_intake(RunControls& controls)
+{
+    controls.time_.look([&controls](const TimeFacts& facts) {
+        const Phase p = controls.phase_.load();
+        if (controls.stops_.count() == 0 && (p == Phase::Waiting || p == Phase::Running) &&
+            facts.situation.stage == ControlStage::Attached)
+        {
+            controls.peer_stop_intake_open_ = true;
+        }
+    });
+}
+
+std::optional<PeerStopRequest> detail::RunControlsAccess::close_peer_stop_intake(RunControls& controls)
+{
+    std::optional<PeerStopRequest> dropped;
+    controls.time_.look([&controls, &dropped](const TimeFacts&) {
+        controls.peer_stop_intake_open_ = false;
+        if (controls.pending_peer_stop_)
+        {
+            dropped = std::move(controls.pending_peer_stop_);
+            controls.pending_peer_stop_.reset();
+            controls.peer_stop_pending_.store(false, std::memory_order_release);
+            controls.peer_stop_busy_ = false;
+        }
+    });
+    return dropped;
+}
+
+bool detail::RunControlsAccess::has_pending_peer_stop(const RunControls& controls) noexcept
+{
+    return controls.peer_stop_pending_.load(std::memory_order_acquire);
+}
+
+std::optional<PeerStopRequest> detail::RunControlsAccess::take_pending_peer_stop(RunControls& controls)
+{
+    std::optional<PeerStopRequest> taken;
+    controls.time_.look([&controls, &taken](const TimeFacts&) {
+        if (controls.pending_peer_stop_)
+        {
+            taken = std::move(controls.pending_peer_stop_);
+            controls.pending_peer_stop_.reset();
+            controls.peer_stop_pending_.store(false, std::memory_order_release);
+        }
+    });
+    return taken;
+}
+
+void detail::RunControlsAccess::finish_peer_stop(RunControls& controls)
+{
+    controls.time_.look([&controls](const TimeFacts&) { controls.peer_stop_busy_ = false; });
+}
+
+PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
+{
+    PeerStopIntake intake;
+    std::function<void(const PeerStopDecision&)> on_decision;
+    std::function<void(const PeerStopOutcome&)> on_complete;
+    std::string participant = request.participant;
+    const control::ConnectionId connection_id = request.connection_id;
+    std::string incarnation = request.incarnation;
+
+    time_.look([&](const TimeFacts& facts) {
+        if (request.participant.empty() || request.connection_id == 0)
+        {
+            intake.rejection = PeerStopRejection::InvalidRequest;
+            intake.detail = "individual stop requires a non-empty participant name and non-zero connection_id";
+            return;
+        }
+        if (stops_.count() > 0 || phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
+        {
+            intake.rejection = PeerStopRejection::NotRunning;
+            intake.detail = "the simulation is not running or a global stop has already been requested";
+            return;
+        }
+        if (!peer_stop_intake_open_)
+        {
+            intake.rejection = PeerStopRejection::UnsupportedRun;
+            intake.detail = "this run does not accept individual peer stops";
+            return;
+        }
+        if (peer_stop_busy_)
+        {
+            intake.rejection = PeerStopRejection::Busy;
+            intake.detail = "another individual peer operation is already in progress";
+            return;
+        }
+        pending_peer_stop_ = std::move(request);
+        peer_stop_busy_ = true;
+        peer_stop_pending_.store(true, std::memory_order_release);
+        intake.accepted_for_watch = true;
+        if (on_stop_wake_)
+        {
+            on_stop_wake_();
+        }
+    });
+
+    if (!intake.accepted_for_watch)
+    {
+        on_decision = std::move(request.on_decision);
+        on_complete = std::move(request.on_complete);
+        PeerStopDecision decision;
+        decision.accepted = false;
+        decision.rejection = intake.rejection;
+        decision.participant = std::move(participant);
+        decision.connection_id = connection_id;
+        decision.incarnation = std::move(incarnation);
+        decision.detail = intake.detail;
+        if (on_decision)
+        {
+            on_decision(decision);
+        }
+        if (on_complete)
+        {
+            PeerStopOutcome outcome;
+            outcome.completion = PeerStopCompletion::Rejected;
+            outcome.decision = std::move(decision);
+            outcome.detail = intake.detail;
+            on_complete(outcome);
+        }
+    }
+    return intake;
 }
 
 RunState RunControls::state()

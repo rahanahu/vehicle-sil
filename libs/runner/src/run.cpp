@@ -392,7 +392,8 @@ RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, 
   can_recorder_(), notes_(ctx_, participants_),
   scenario_(ctx_, out_, control_, samples_, can_recorder_), recorder_(ctx_, control_, samples_, can_recorder_),
   start_(ctx_, out_, control_, notes_, scenario_, recorder_, can_recorder_, participants_, fault_sim_, outcome_),
-  watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, can_recorder_, start_, participants_, fault_sim_, outcome_),
+  watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, can_recorder_, start_, participants_, fault_sim_, outcome_,
+         {}, control_.shared_hub().get()),
   participants_(ctx_, out_, outcome_, plan_.base),
   fault_sim_(ctx_, out_)
 {
@@ -686,6 +687,38 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
             BeforePausedStateGuard(const BeforePausedStateGuard&) = delete;
             BeforePausedStateGuard& operator=(const BeforePausedStateGuard&) = delete;
         } const beforePausedState(ctx_.controls, [this] { watch_.drain_live_can(); });
+        struct PeerStopIntakeCleanupGuard
+        {
+            RunControls& controls;
+            explicit PeerStopIntakeCleanupGuard(RunControls& c) : controls(c) {}
+            ~PeerStopIntakeCleanupGuard()
+            {
+                if (auto dropped = detail::RunControlsAccess::close_peer_stop_intake(controls))
+                {
+                    PeerStopDecision decision;
+                    decision.accepted = false;
+                    decision.rejection = PeerStopRejection::NotRunning;
+                    decision.participant = dropped->participant;
+                    decision.connection_id = dropped->connection_id;
+                    decision.incarnation = dropped->incarnation;
+                    decision.detail = "the simulation is stopping or has ended";
+                    if (dropped->on_decision)
+                    {
+                        dropped->on_decision(decision);
+                    }
+                    if (dropped->on_complete)
+                    {
+                        PeerStopOutcome out;
+                        out.completion = PeerStopCompletion::Rejected;
+                        out.decision = std::move(decision);
+                        out.detail = out.decision.detail;
+                        dropped->on_complete(out);
+                    }
+                }
+            }
+            PeerStopIntakeCleanupGuard(const PeerStopIntakeCleanupGuard&) = delete;
+            PeerStopIntakeCleanupGuard& operator=(const PeerStopIntakeCleanupGuard&) = delete;
+        } const peerStopCleanup{ctx_.controls};
         // The bridges of --connect first, each Running in SIL Kit before an ECU starts: a frame an
         // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
         // take part in the coordinated start (it runs in real time), so it does not hold it up.
