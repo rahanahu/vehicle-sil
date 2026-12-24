@@ -443,6 +443,18 @@ private:
     /// Member wrapper for SIL Kit's asynchronous simulation step handler so re-registration inside
     /// the step handler never dereferences captures of a destroyed lambda on return.
     void run_async_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration);
+    /// Controller-only (called before start() when T == d > 1 ns): installs an initial H = 1 ns
+    /// async step handler that runs logical step (0, d) once before switching to the H = 1 ns
+    /// internal start-sync step.
+    void arm_initial_start_sync_step();
+    /// Controller-only (called from step 0 when T == d > 1 ns on SIL Kit's I/O thread):
+    /// re-registers the async step handler with duration T - 1 ns so the internal H = 1 ns sync
+    /// step arms the existing T / F = T + 1 ns stop-sync handler and completes H once without
+    /// entering on_step().
+    void arm_start_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step);
+    /// Handles H = 1 ns under step_gate_ without invoking on_step(), arming the existing T / F
+    /// stop-sync handler and completing H once.
+    void on_start_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step) noexcept;
     /// Controller-only (called from step T - d on SIL Kit's I/O thread): re-registers the async
     /// step handler with 1 ns duration so step T runs with logical step size and F = T + 1 ns
     /// invokes `on_sync_step` with T's entry steady_clock timestamp without completing F.
@@ -454,7 +466,7 @@ private:
     /// to the existing step-failure path.
     void fail_unexpected_stop_sync_step(std::chrono::nanoseconds raw_now, std::chrono::nanoseconds raw_duration,
                                         std::chrono::nanoseconds expected_now,
-                                        std::chrono::nanoseconds expected_duration, bool unexpected_order);
+                                        std::chrono::nanoseconds expected_duration, bool unexpected_order) noexcept;
     /// @returns true to complete the step now, false if the StepHold holds it.
     bool on_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration);
     /// Runs the step handler; on an exception records step_error_, reports a SIL Kit error and

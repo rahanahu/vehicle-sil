@@ -183,14 +183,22 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
                 const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
                 if (now.time_since_epoch() == stop_at - step)
                 {
-                    runtime_->arm_stop_sync_step(SimTime{stop_at}, [this](std::int64_t stop_wall_ns) {
+                    auto on_sync_step = [this](std::int64_t stop_wall_ns) {
                         if (failed_participant().has_value())
                         {
                             return;
                         }
                         static_cast<void>(runtime_->request_scheduled_stop(
                             "SimulationController: stop_at reached", wall_stop_ns_, stop_wall_ns));
-                    });
+                    };
+                    if (stop_at == step && stop_at > std::chrono::nanoseconds(1))
+                    {
+                        runtime_->arm_start_sync_step(SimTime{stop_at}, std::move(on_sync_step));
+                    }
+                    else
+                    {
+                        runtime_->arm_stop_sync_step(SimTime{stop_at}, std::move(on_sync_step));
+                    }
                 }
                 else if (now.time_since_epoch() == stop_at)
                 {
@@ -230,6 +238,15 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
                 runtime_->request_stop("SimulationController: stop_at reached");
             }
         });
+        if (uses_stop_sync_step())
+        {
+            const SimDuration stop_at = *options_.stop_at;
+            const SimDuration step = options_.time_control ? options_.time_control->step : stop_at;
+            if (stop_at == step && stop_at > std::chrono::nanoseconds(1))
+            {
+                runtime_->arm_initial_start_sync_step();
+            }
+        }
     }
     runtime_->set_stop_observer([this] { end_gate(); });
     if (gate_)

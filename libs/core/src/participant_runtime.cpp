@@ -1231,6 +1231,131 @@ void ParticipantRuntime::run_async_step(std::chrono::nanoseconds now, std::chron
     complete.enabled = on_step(now, duration);
 }
 
+void ParticipantRuntime::arm_initial_start_sync_step()
+{
+    constexpr auto kSyncTime = std::chrono::nanoseconds(1);
+    const auto logical_step = options_.virtual_time->step;
+    time_sync_->SetSimulationStepHandlerAsync(
+        [this, logical_step, handled = false](std::chrono::nanoseconds now,
+                                              std::chrono::nanoseconds duration) mutable {
+            constexpr auto kExpectedNow = std::chrono::nanoseconds(0);
+            constexpr auto kExpectedDuration = std::chrono::nanoseconds(1);
+            auto* const self = this;
+            const auto step = logical_step;
+            if (handled)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, kExpectedDuration,
+                                                     /*unexpected_order=*/true);
+                return;
+            }
+            handled = true;
+            if (now != kExpectedNow || duration != kExpectedDuration)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, kExpectedDuration,
+                                                     /*unexpected_order=*/false);
+                return;
+            }
+            try
+            {
+                self->run_async_step(now, step);
+            }
+            catch (...)
+            {
+                // Never leak exceptions out of SIL Kit's I/O thread; do not read lambda captures
+                // after run_async_step(), which may have replaced this handler.
+            }
+        },
+        kSyncTime);
+}
+
+void ParticipantRuntime::arm_start_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step)
+{
+    constexpr auto kSyncTime = std::chrono::nanoseconds(1);
+    const auto remaining = to_silkit_time(stop_at) - kSyncTime;
+    time_sync_->SetSimulationStepHandlerAsync(
+        [this, stop_at, remaining, on_sync_step = std::move(on_sync_step),
+         handled = false](std::chrono::nanoseconds now, std::chrono::nanoseconds duration) mutable {
+            constexpr auto kExpectedNow = std::chrono::nanoseconds(1);
+            auto* const self = this;
+            const auto target_stop_at = stop_at;
+            const auto expected_duration = remaining;
+            if (handled)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, expected_duration,
+                                                     /*unexpected_order=*/true);
+                return;
+            }
+            handled = true;
+            if (now != kExpectedNow || duration != expected_duration)
+            {
+                self->fail_unexpected_stop_sync_step(now, duration, kExpectedNow, expected_duration,
+                                                     /*unexpected_order=*/false);
+                return;
+            }
+            // Move/copy all needed state onto the stack before on_start_sync_step() calls
+            // arm_stop_sync_step() and destroys this lambda closure.
+            auto callback = std::move(on_sync_step);
+            self->on_start_sync_step(target_stop_at, std::move(callback));
+        },
+        remaining);
+}
+
+void ParticipantRuntime::on_start_sync_step(SimTime stop_at,
+                                            std::function<void(std::int64_t)> on_sync_step) noexcept
+{
+    const CompleteSimulationStepOnExit complete{time_sync_};
+    bool failed = false;
+    {
+        const std::lock_guard gate(step_gate_);
+        if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
+            || failed_before_start_.load(std::memory_order_acquire) || has_failed() || stop_requested())
+        {
+            return;
+        }
+        try
+        {
+            arm_stop_sync_step(stop_at, std::move(on_sync_step));
+        }
+        catch (const std::exception& e)
+        {
+            failed = true;
+            try
+            {
+                const std::string detail = *e.what() != '\0' ? e.what() : "exception without message";
+                fail_step("failed to arm stop-sync step at t=1 ns: " + detail);
+            }
+            catch (...)
+            {
+                report_failure("failed to arm stop-sync step at t=1 ns");
+            }
+            if (!stop_delivered_.load(std::memory_order_acquire))
+            {
+                deliver_stop(false);
+            }
+        }
+        catch (...)
+        {
+            failed = true;
+            try
+            {
+                fail_step("failed to arm stop-sync step at t=1 ns: unknown exception");
+            }
+            catch (...)
+            {
+                report_failure("failed to arm stop-sync step at t=1 ns");
+            }
+            if (!stop_delivered_.load(std::memory_order_acquire))
+            {
+                deliver_stop(false);
+            }
+        }
+    }
+    if (failed)
+    {
+        wake_waiters();
+    }
+}
+
 void ParticipantRuntime::arm_stop_sync_step(SimTime stop_at, std::function<void(std::int64_t)> on_sync_step)
 {
     const auto stop_ns = to_silkit_time(stop_at);
@@ -1247,7 +1372,14 @@ void ParticipantRuntime::arm_stop_sync_step(SimTime stop_at, std::function<void(
                     t_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::steady_clock::now().time_since_epoch())
                                     .count();
-                    run_async_step(now, logical_step);
+                    try
+                    {
+                        run_async_step(now, logical_step);
+                    }
+                    catch (...)
+                    {
+                        // Never leak exceptions out of SIL Kit's I/O thread.
+                    }
                     return;
                 }
                 fail_unexpected_stop_sync_step(now, duration, stop_ns, kSyncStep, /*unexpected_order=*/false);
@@ -1296,36 +1428,48 @@ void ParticipantRuntime::fail_unexpected_stop_sync_step(std::chrono::nanoseconds
                                                         std::chrono::nanoseconds raw_duration,
                                                         std::chrono::nanoseconds expected_now,
                                                         std::chrono::nanoseconds expected_duration,
-                                                        bool unexpected_order)
+                                                        bool unexpected_order) noexcept
 {
     const CompleteSimulationStepOnExit complete{time_sync_};
+    bool failed = false;
     {
         const std::lock_guard gate(step_gate_);
         if (steps_disabled_.load(std::memory_order_acquire) || !step_error_.empty()
-            || failed_before_start_.load(std::memory_order_acquire))
+            || failed_before_start_.load(std::memory_order_acquire) || has_failed() || stop_requested())
         {
             return;
         }
-        std::string message;
-        if (unexpected_order)
+        failed = true;
+        try
         {
-            message = "SIL Kit delivered an unexpected step at t=" + std::to_string(raw_now.count())
-                      + " ns (duration " + std::to_string(raw_duration.count()) + " ns) after stop-sync step";
+            std::string message;
+            if (unexpected_order)
+            {
+                message = "SIL Kit delivered an unexpected step at t=" + std::to_string(raw_now.count())
+                          + " ns (duration " + std::to_string(raw_duration.count()) + " ns) after stop-sync step";
+            }
+            else
+            {
+                message = "SIL Kit delivered an unexpected stop-sync step at t=" + std::to_string(raw_now.count())
+                          + " ns (duration " + std::to_string(raw_duration.count()) + " ns), expected t="
+                          + std::to_string(expected_now.count()) + " ns (duration "
+                          + std::to_string(expected_duration.count()) + " ns)";
+            }
+            fail_step(std::move(message));
         }
-        else
+        catch (...)
         {
-            message = "SIL Kit delivered an unexpected stop-sync step at t=" + std::to_string(raw_now.count())
-                      + " ns (duration " + std::to_string(raw_duration.count()) + " ns), expected t="
-                      + std::to_string(expected_now.count()) + " ns (duration "
-                      + std::to_string(expected_duration.count()) + " ns)";
+            report_failure("SIL Kit delivered an unexpected stop-sync step");
         }
-        fail_step(std::move(message));
         if (!stop_delivered_.load(std::memory_order_acquire))
         {
             deliver_stop(false);
         }
     }
-    wake_waiters();
+    if (failed)
+    {
+        wake_waiters();
+    }
 }
 
 bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nanoseconds duration)
@@ -1339,6 +1483,16 @@ bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nano
     now_ns_.store(now.count(), std::memory_order_release);
     if (!step_entered_.load(std::memory_order_relaxed))
     {
+        if (options_.wait_for_controller_ready && now != std::chrono::nanoseconds::zero())
+        {
+            const std::lock_guard gate(step_gate_);
+            if (!steps_disabled_.load(std::memory_order_acquire) && step_error_.empty()
+                && !failed_before_start_.load(std::memory_order_acquire))
+            {
+                fail_step("SIL Kit started autonomous batch participant '" + options_.participant_name
+                          + "' at t=" + std::to_string(now.count()) + " ns, expected t=0 ns");
+            }
+        }
         step_entered_.store(true, std::memory_order_release);
         wake_waiters();
     }
