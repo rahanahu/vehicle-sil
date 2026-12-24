@@ -616,7 +616,20 @@ TargetList interpret_list(NetworkKind kind, std::string_view tool, const config:
     }
     try
     {
-        return read_target_list(run.standard_output);
+        TargetList list = read_target_list(run.standard_output);
+        if (list.error_code.empty() && (run.signal || *run.exit_code != 0))
+        {
+            const std::string line = last_line(run.standard_error);
+            return failed_list(tool, "tool-bad-output",
+                               run.command_text +
+                                   (run.signal ? " was ended by signal " + std::to_string(*run.signal)
+                                               : " ended with exit code " + std::to_string(*run.exit_code)) +
+                                   " without reporting an error in its list" +
+                                   (line.empty() ? std::string{} : "; it wrote: " + line) +
+                                   ": check the bridge and driver, or use the bridge built with the vehicle-sil of this "
+                                   "vehicle_sil_launch");
+        }
+        return list;
     }
     catch (const config::DescriptionError& e)
     {

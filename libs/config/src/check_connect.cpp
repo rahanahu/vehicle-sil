@@ -633,7 +633,7 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                 out.outside[entry.outside_index].arguments.reset();
             }
         };
-        if (tools == nullptr)
+        if (tools == nullptr || !tools->find)
         {
             xl_scope_state = XlVirtualScopeState::Unknown;
             for (const XlVirtualEntry& entry : xl_virtual_entries)
@@ -641,11 +641,11 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                 out.outside[entry.outside_index].resolved_device = "xl-virtual-unknown";
             }
         }
-        else if (xl_tool_missing || xl_describe_failed || xl_tool_path.empty())
+        else if (xl_tool_missing || xl_describe_failed)
         {
             xl_scope_state = XlVirtualScopeState::ToolBroken;
         }
-        else if (!tools->resolve_xl_virtual)
+        else if (!tools->resolve_xl_virtual || xl_tool_path.empty())
         {
             xl_scope_state = XlVirtualScopeState::Unknown;
             for (const XlVirtualEntry& entry : xl_virtual_entries)

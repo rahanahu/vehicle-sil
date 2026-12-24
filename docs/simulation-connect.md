@@ -312,7 +312,7 @@ The text after the `--connect` arguments starts in one column. The arguments are
 | `tool-missing` | The bridge is neither next to `vehicle_sil_launch` nor on `PATH`. This is an answer, not a failure: the exit code stays 0. |
 | `tool-cannot-start` | The bridge could not be started. On Windows also when it ends with exit status `0xC0000135` or `0xC0000139` before it starts (a DLL is missing or of another version; the Vector XL bridge needs `vxlapi64.dll` of the Vector XL Driver Library). |
 | `tool-timeout` | The bridge did not end within 30 seconds. |
-| `tool-bad-output` | The bridge wrote no list that the launcher reads (a bridge of another vehicle-sil), or nested deeper than 64 levels. The message quotes the line of its stderr that says why. |
+| `tool-bad-output` | The bridge wrote no list that the launcher reads (a bridge of another vehicle-sil), nested deeper than 64 levels, or exited with a non-zero status or signal without reporting an error in its list. The message quotes the line of its stderr that says why. |
 
 The `code` of a requested target (`--request` or `--connect`) that cannot be used (`request.connect[].code`):
 

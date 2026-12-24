@@ -312,7 +312,7 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `tool-missing` | ブリッジが `vehicle_sil_launch` の隣にも `PATH` にもありません。これは答えで、失敗ではありません（終了コードは 0 のまま）。 |
 | `tool-cannot-start` | ブリッジを起動できません。Windows では、起動の前に終了状態 `0xC0000135` か `0xC0000139` で終わったときも（DLL がないか、版が違います。Vector XL のブリッジには Vector XL Driver Library の `vxlapi64.dll` が要ります）。 |
 | `tool-timeout` | ブリッジが 30 秒の間に終わりませんでした。 |
-| `tool-bad-output` | ブリッジが、ランチャーの読める一覧を書きませんでした（ほかの vehicle-sil のブリッジ）。64 段より深い入れ子も。文は、ブリッジの標準エラーの、理由を書いた行を引きます。 |
+| `tool-bad-output` | ブリッジが、ランチャーの読める一覧を書きませんでした（ほかの vehicle-sil のブリッジ）。64 段より深い入れ子や、一覧にエラーを書かずに非 0 の終了コードまたはシグナルで終了した場合も含みます。文は、ブリッジの標準エラーの、理由を書いた行を引きます。 |
 
 要求した先（`--request` または `--connect`）が使えないときの `code`（`request.connect[].code`）です。
 

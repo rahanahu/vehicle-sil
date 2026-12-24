@@ -2460,6 +2460,35 @@ TEST_CASE(xl_virtual_bus_scope_uses_hw_type_and_hw_index_not_order_or_serial)
         CHECK(fileOnly.findings[0].severity == Severity::Warning &&
               fileOnly.findings[0].code == "connect-target-shared");
         CHECK(fileOnly.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+
+        // Direct C++ caller passing non-null ConnectTools with find == nullptr: no connect-tool-missing
+        // error is emitted, so virtual bus scope must be Unknown (preserving conservative warnings/loops)
+        // rather than ToolBroken, and resolve_xl_virtual must not be called with an empty path.
+        FakeTools fakeNoFind;
+        fakeNoFind.xl_virtual = interleaved;
+        ConnectTools noFindTools = fakeNoFind.tools();
+        noFindTools.find = nullptr;
+        const ConnectCheck noFindJoined =
+            check_connections(joined.config, joined.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &noFindTools);
+        CHECK(fakeNoFind.xl_virtual_calls == 0u);
+        CHECK(noFindJoined.findings.size() == 1u);
+        CHECK(noFindJoined.findings[0].severity == Severity::Error &&
+              noFindJoined.findings[0].code == "connect-shared-loop");
+        CHECK(noFindJoined.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+        CHECK(noFindJoined.outside[0].resolved_device == "xl-virtual-unknown");
+        CHECK(noFindJoined.outside[1].resolved_device == "xl-virtual-unknown");
+        CHECK(!noFindJoined.outside[0].arguments.has_value() && !noFindJoined.outside[1].arguments.has_value());
+
+        const Setup unjoined = two_cans();
+        const ConnectCheck noFindUnjoined =
+            check_connections(unjoined.config, unjoined.results, {{"C1", "virtual:1"}, {"C2", "virtual:3"}}, &noFindTools);
+        CHECK(fakeNoFind.xl_virtual_calls == 0u);
+        CHECK(noFindUnjoined.findings.size() == 1u);
+        CHECK(noFindUnjoined.findings[0].severity == Severity::Warning &&
+              noFindUnjoined.findings[0].code == "connect-target-shared");
+        CHECK(noFindUnjoined.findings[0].message.find("unknown without querying the XL driver") != std::string::npos);
+        CHECK(noFindUnjoined.outside[0].resolved_device == "xl-virtual-unknown");
+        CHECK(noFindUnjoined.outside[1].resolved_device == "xl-virtual-unknown");
     }
 
     // 7. Enumeration failure / missing channel / duplicate number / duplicate 4-tuple:
