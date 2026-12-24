@@ -1953,7 +1953,12 @@ TEST_CASE(peer_start_active_role_bridge_occupant_rejects_before_describe_and_on_
         const IndividualStartPreparation prep = prepare_individual_start(initial_req, opts);
         CHECK(prep.ready());
         CHECK_EQ(spy.calls, std::size_t{1});
-        CHECK(prep.resolved_assignments == (std::vector<BusAssignment>{{"CAN0", "VehicleCAN"}}));
+        CHECK_EQ(prep.resolved_assignments.size(), std::size_t{1});
+        if (prep.resolved_assignments.size() == std::size_t{1})
+        {
+            CHECK(prep.resolved_assignments[0].executable_port == std::string("CAN0"));
+            CHECK(prep.resolved_assignments[0].simulation_bus == std::string("VehicleCAN"));
+        }
 
         IndividualRevalidationContext rev;
         rev.vehicle_config = &*prep.prepared->run_fixed_config;
