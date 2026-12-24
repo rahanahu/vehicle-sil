@@ -178,13 +178,17 @@ void peer_reference(const Options& o)
                "    command: [./not_built_diag_d]\n"
                "    enabled: false\n");
 
-    // 1a. check --json agrees on step_ms, network_names wiring, and disabled batch exclusion.
+    // 1a. check --json agrees on step_ms, network_names wiring, and disabled batch exclusion
+    //     for absolute peer-ref, relative peer-ref (from another CWD), and equivalent direct paths.
     const Captured refCheck = launch(o, {"check", "--json", shown_path(refVehicle / "sim.yaml")}, elsewhere);
     expect_code(refCheck, 0, "peer-referenced check --json");
+    const Captured refRelCheck = launch(o, {"check", "--json", "../vehicle_ref/sim.yaml"}, elsewhere);
+    expect_code(refRelCheck, 0, "peer-referenced relative-path check --json");
     const Captured directCheck = launch(o, {"check", "--json", shown_path(directVehicle / "sim.yaml")}, elsewhere);
     expect_code(directCheck, 0, "equivalent direct check --json");
     for (const auto& [label, checkOut] :
          std::vector<std::pair<std::string, std::string>>{{"peer-ref", refCheck.standard_output},
+                                                          {"peer-ref-rel", refRelCheck.standard_output},
                                                           {"direct", directCheck.standard_output}})
     {
         require(contains(checkOut, "\"result\": \"passed\"") && contains(checkOut, "\"errors\": 0"),
@@ -210,6 +214,11 @@ void peer_reference(const Options& o)
         const auto disabledD = events_with(lines, {"\"event\":\"participant\"", "\"name\":\"DiagD\"", "\"state\":\"disabled\""});
         require(startedA.size() == 1 && startedB.size() == 1 && disabledD.size() == 1,
                 "expected started EcuA/EcuB and disabled DiagD:\n" + out_of(lines));
+        require(contains(startedA[0], "\"--autonomous-batch-start\"") &&
+                    contains(startedB[0], "\"--autonomous-batch-start\""),
+                "peer-referenced managed ECUs receive --autonomous-batch-start:\n" + out_of(lines));
+        require(!contains(out_of(lines), "asking EcuA to stop") && !contains(out_of(lines), "asking EcuB to stop"),
+                "no OS stop request on healthy peer-referenced autonomous children:\n" + out_of(lines));
         const fs::path launchedA = vehicle_sil::process::path_from_utf8(first_command_arg_from_started_event(startedA[0]));
         const fs::path launchedB = vehicle_sil::process::path_from_utf8(first_command_arg_from_started_event(startedB[0]));
         require(fs::equivalent(launchedA, dirA / ecuExeName),
@@ -252,6 +261,66 @@ void peer_reference(const Options& o)
                 "direct EcuA and EcuB ran with cwd=directVehicle");
         require(contains(lines.back(), "\"result\":\"passed\"") && contains(lines.back(), "\"delivered\":true"),
                 "direct run passed with delivered MAIN_BUS traffic:\n" + lines.back());
+    }
+
+    // 1d. Unbounded FreeRun (no stop_at, autonomous_batch_start) invoked via relative config path
+    //     from another CWD (`../vehicle_ref/freerun.yaml`): verifies autonomous batch arguments,
+    //     per-peer working_directory, CAN delivery, and clean shutdown detection without OS stop.
+    {
+        write_file(refVehicle / "freerun.yaml",
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - name: MAIN_BUS\n"
+                   "    kind: can\n"
+                   "participants:\n"
+                   "  - peer: dirA/peer.yaml\n"
+                   "    network_names:\n"
+                   "      MAIN_BUS: BUS_A\n"
+                   "  - peer: dirB/peer.yaml\n"
+                   "    network_names:\n"
+                   "      MAIN_BUS: BUS_B\n"
+                   "  - name: DiagD\n"
+                   "    command: [./not_built_diag_d]\n"
+                   "    enabled: false\n");
+        for (const fs::path& marker : {dirA / "EcuA.pid", dirB / "EcuB.pid", dirB / "EcuB.heard",
+                                       refVehicle / "EcuA.pid", refVehicle / "EcuB.pid"})
+        {
+            std::error_code ignored;
+            fs::remove(marker, ignored);
+        }
+        Live live(o, elsewhere,
+                  {"serve", "--once", "--stdin-commands", "--start-paused", "../vehicle_ref/freerun.yaml"});
+        live.wait_standing(0);
+        live.write("{\"command\":\"run_until\",\"at_ms\":60,\"id\":1}\n");
+        live.wait_standing(60);
+        live.write("{\"command\":\"stop\",\"id\":2}\n");
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0, "peer-referenced FreeRun serve --once passed:\n" + out_of(lines));
+        const auto startedA = events_with(lines, {"\"event\":\"participant\"", "\"name\":\"EcuA\"", "\"state\":\"started\""});
+        const auto startedB = events_with(lines, {"\"event\":\"participant\"", "\"name\":\"EcuB\"", "\"state\":\"started\""});
+        const auto endedA = events_with(lines, {"\"event\":\"participant\"", "\"name\":\"EcuA\"", "\"state\":\"ended\""});
+        const auto endedB = events_with(lines, {"\"event\":\"participant\"", "\"name\":\"EcuB\"", "\"state\":\"ended\""});
+        require(startedA.size() == 1 && startedB.size() == 1 && endedA.size() == 1 && endedB.size() == 1,
+                "expected started and ended EcuA/EcuB in FreeRun:\n" + out_of(lines));
+        require(contains(startedA[0], "\"--autonomous-batch-start\"") &&
+                    contains(startedB[0], "\"--autonomous-batch-start\""),
+                "FreeRun peer-referenced ECUs receive --autonomous-batch-start:\n" + out_of(lines));
+        require(fs::equivalent(vehicle_sil::process::path_from_utf8(first_command_arg_from_started_event(startedA[0])),
+                               dirA / ecuExeName) &&
+                    fs::equivalent(
+                        vehicle_sil::process::path_from_utf8(first_command_arg_from_started_event(startedB[0])),
+                        dirB / ecuExeName),
+                "FreeRun relative-path config launched dirA/ecu and dirB/ecu:\n" + out_of(lines));
+        require(fs::exists(dirA / "EcuA.pid") && !fs::exists(refVehicle / "EcuA.pid") &&
+                    fs::exists(dirB / "EcuB.pid") && !fs::exists(refVehicle / "EcuB.pid") &&
+                    fs::exists(dirB / "EcuB.heard"),
+                "FreeRun peer-referenced ECUs ran in dirA/dirB and delivered CAN traffic");
+        require(contains(lines.back(), "\"result\":\"stopped\"") && contains(lines.back(), "\"end\":\"stopped\"") &&
+                    !contains(lines.back(), "\"state\":\"stop_requested\"") &&
+                    !contains(out_of(lines), "asking EcuA to stop") && !contains(out_of(lines), "asking EcuB to stop"),
+                "FreeRun stopped cleanly without OS stop requests:\n" + lines.back());
+        require(all_gone(dirA, {"EcuA.pid"}, 30s) && all_gone(dirB, {"EcuB.pid"}, 30s),
+                "FreeRun peer-referenced children reaped cleanly");
     }
 
     // -------------------------------------------------------------------------
@@ -537,6 +606,11 @@ void peer_reference_manual(const Options& o)
                                dirA / helperExeName) &&
                     contains(evPeerTool, "\"./rel.cfg\""),
                 "PeerRelTool event command[0] is dirA/tool and keeps ./rel.cfg:\n" + evPeerTool);
+        require(!contains(evDirect, "\"--autonomous-batch-start\"") &&
+                    !contains(evPeer, "\"--autonomous-batch-start\"") &&
+                    !contains(evPeerFlag, "\"--autonomous-batch-start\""),
+                "manual coordinated run keeps autonomous_batch_start off:\n" + evDirect + "\n" + evPeer + "\n" +
+                    evPeerFlag);
 
         ByHand runDirectHand(json_unescape(evDirect, "command_line"), wdDirect);
         ByHand runPeerHand(json_unescape(evPeer, "command_line"), wdPeer);
