@@ -525,8 +525,9 @@ TEST_CASE(a_saved_description_is_taken_for_the_same_name_command_and_executable_
     saved[0].name = "Engine";
     saved[0].command = {"engine_ecu", "--mode", "x"};
     saved[0].executable = *stamp;
+    saved[0].working_directory = canonical_directory_utf8(dir);
     saved[0].output = "{}";
-    const DescribeSource source = describe_from_saved(saved);
+    const DescribeSource source = describe_from_saved(saved, canonical_directory_utf8(dir));
     const std::vector<std::string> arguments{"--mode", "x", "--describe", "--name", "Engine"};
     const std::optional<DescribeRun> run = source(participant("Engine", {"engine_ecu", "--mode", "x"}), exe, arguments);
     CHECK(run.has_value() && run->exit_code == 0 && run->standard_output == "{}" && !run->start_error &&
@@ -534,6 +535,13 @@ TEST_CASE(a_saved_description_is_taken_for_the_same_name_command_and_executable_
     CHECK(!source(participant("Engine2", {"engine_ecu", "--mode", "x"}), exe, arguments));
     CHECK(!source(participant("Engine", {"engine_ecu", "--mode", "y"}), exe, arguments));
     CHECK(!source(participant("Engine", {"engine_ecu", "--mode", "x"}), dir / "missing", arguments));
+    // Missing/empty or mismatched working_directory must never match (falls back to not_described).
+    std::vector<SavedDescription> legacy = saved;
+    legacy[0].working_directory.clear();
+    CHECK(!describe_from_saved(legacy, canonical_directory_utf8(dir))(
+        participant("Engine", {"engine_ecu", "--mode", "x"}), exe, arguments));
+    CHECK(!describe_from_saved(saved, canonical_directory_utf8(dir / "other"))(
+        participant("Engine", {"engine_ecu", "--mode", "x"}), exe, arguments));
     // Built again: another size.
     std::ofstream(exe, std::ios::binary) << "built again";
     CHECK(!source(participant("Engine", {"engine_ecu", "--mode", "x"}), exe, arguments));

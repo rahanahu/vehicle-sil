@@ -1138,7 +1138,8 @@ class ConfigService:
             if effective_version is None or await self.read_version(relative) != after_version:
                 return
         elif checked_version.peer_files:
-            effective_version = checked_version
+            # Never reuse an earlier read's peer provenance for a check result that omitted peer_files.
+            return
         else:
             effective_version = after_version
         if self.launcher.path != launcher_path or self.launcher.stamp != launcher_stamp:
@@ -1172,32 +1173,6 @@ class ConfigService:
                     items=tuple(network_names(passed_check)),
                 ),
             )
-
-    @staticmethod
-    def _with_peer_files(
-        inspection: ConfigInspection,
-        preflight_sha: str | None,
-        preflight_peers: tuple[dict[str, object], ...],
-        preflight_inputs_sha: str | None = None,
-        *,
-        before_sha: str | None = None,
-    ) -> ConfigInspection:
-        if inspection.peer_files or not preflight_peers:
-            return inspection
-        if inspection.file_sha256 is not None:
-            if inspection.file_sha256 != preflight_sha:
-                return inspection
-        elif before_sha is None or preflight_sha != before_sha:
-            return inspection
-        return ConfigInspection(
-            hot=inspection.hot,
-            participants=inspection.participants,
-            networks=inspection.networks,
-            file_sha256=inspection.file_sha256,
-            result=inspection.result,
-            peer_files=preflight_peers,
-            inputs_sha256=preflight_inputs_sha,
-        )
 
     async def resolve_run(
         self,
@@ -1243,6 +1218,9 @@ class ConfigService:
                 preflight_sha, preflight_peers, preflight_inputs_sha = await self._preflight_peer_boundary(
                     config.relative, version=before_version,
                 )
+            inspect_kwargs: dict[str, object] = {}
+            if not force_live_inspect and before_version is not None and before_version.may_reference_peers:
+                inspect_kwargs["allow_prepare_on_resident"] = False
             inspection = await inspect_fn(
                 config.relative,
                 variant=req.variant,
@@ -1250,18 +1228,12 @@ class ConfigService:
                 enable=raw_enable,
                 manual=raw_manual,
                 need_metadata=need_metadata,
+                **inspect_kwargs,
             )
             if inspection.peer_files:
                 await asyncio.to_thread(
                     self._ensure_peer_files_in_root, config.relative, {"peer_files": list(inspection.peer_files)},
                 )
-            inspection = self._with_peer_files(
-                inspection,
-                preflight_sha,
-                preflight_peers,
-                preflight_inputs_sha,
-                before_sha=before_version.sha256 if before_version is not None else None,
-            )
             verified_after = await self._store_verified_inspection(
                 _inspection_key(
                     config.relative,
@@ -1277,6 +1249,9 @@ class ConfigService:
                 trace_env=trace_env,
                 launcher_path=launcher_path,
                 launcher_stamp=launcher_stamp,
+                preflight_sha=preflight_sha,
+                preflight_peers=preflight_peers,
+                preflight_inputs_sha=preflight_inputs_sha,
             )
             checked_version = verified_after
 
@@ -2190,6 +2165,9 @@ class ConfigService:
         trace_env: str | None,
         launcher_path: Path,
         launcher_stamp: tuple | None,
+        preflight_sha: str | None = None,
+        preflight_peers: tuple[dict[str, object], ...] = (),
+        preflight_inputs_sha: str | None = None,
     ) -> ConfigVersion | None:
         """Race-safely stores verified metadata/inspection from `inspect_config` without clobbering newer versions."""
         after_version = await self.read_version(relative)
@@ -2199,16 +2177,24 @@ class ConfigService:
         if before_version is None or after_version != before_version:
             self._invalidate_inspection_if_version(insp_key, before_version)
             return None
+        if not inspection.peer_files and preflight_peers:
+            # `inspection` lacks same-read peer provenance (e.g., resident `prepare` or hot-guard).
+            # Never merge preflight's peer versions onto another read's metadata or cache it;
+            # only verify and return the single-read preflight version for downstream TOCTOU checks.
+            if preflight_sha != before_version.sha256 or (
+                inspection.file_sha256 is not None and inspection.file_sha256 != before_version.sha256
+            ):
+                self._invalidate_inspection_if_version(insp_key, before_version)
+                return None
+            effective = await self._enrich_version_with_peers(
+                before_version,
+                preflight_peers,
+                expected_inputs_sha=preflight_inputs_sha,
+            )
+            if effective is None or inspection.result not in (None, "passed"):
+                self._invalidate_inspection_if_version(insp_key, before_version)
+            return effective
         if inspection.file_sha256 is None:
-            if inspection.peer_files:
-                effective = await self._enrich_version_with_peers(
-                    before_version,
-                    inspection.peer_files,
-                    expected_inputs_sha=inspection.inputs_sha256,
-                )
-                if effective is None:
-                    self._invalidate_inspection_if_version(insp_key, before_version)
-                return effective
             return before_version
         if inspection.file_sha256 != before_version.sha256:
             self._invalidate_inspection_if_version(insp_key, before_version)

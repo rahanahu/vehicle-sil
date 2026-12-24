@@ -1270,3 +1270,142 @@ def test_resolve_run_trace_env_preserves_peer_files_and_blocks_staged_check_pois
             await svc.cleanup()
 
     asyncio.run(scenario())
+
+
+def test_resolve_run_resident_prepare_does_not_mix_preflight_peers_into_cache(tmp_path: Path) -> None:
+    """Resident `prepare` events carry no peer_files/inputs_sha256: if peer.yaml flips Motor1->Motor2 during
+    prepare and back to Motor1 before returning, resolve_run must NOT stitch preflight's peer provenance onto
+    prepare's participants or cache Motor2, while keeping checked_version peer validation and staged check caching."""
+    import asyncio
+    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.contracts import RunRequest
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.runtime_protocol import ConfigInspection, HotDecision
+
+    root = tmp_path / "root"
+    root.mkdir()
+    peer_file = root / "peer.yaml"
+
+    def peer_yaml(name: str) -> str:
+        return f"vehicle_sil_peer: 1\nname: {name}\ncommand: [./ecu]\n"
+
+    peer_file.write_text(peer_yaml("Motor1"), encoding="utf-8")
+    sim_file = root / "sim.yaml"
+    sim_file.write_text(
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n  - peer: peer.yaml\n",
+        encoding="utf-8",
+    )
+
+    launcher = Launcher(TEXT_LAUNCHER)
+    launcher.usable = True
+    launcher._stamp = ("fake", 1)
+
+    def cur_check_doc() -> dict:
+        sim_sha = sha(sim_file.read_bytes())
+        peer_bytes = peer_file.read_bytes()
+        peer_sha = sha(peer_bytes)
+        name = "Motor2" if b"Motor2" in peer_bytes else "Motor1"
+        inputs_sha = _compute_inputs_sha256(
+            sim_sha, [("peer.yaml", _canonical_inputs_path(peer_file.resolve()), peer_sha)],
+        )
+        return {
+            "result": "passed",
+            "participants": [{"name": name, "status": "described"}],
+            "networks": [{"name": "CAN1"}],
+            "findings": [],
+            "file_sha256": sim_sha,
+            "inputs_sha256": inputs_sha,
+            "peer_files": [{"peer": "peer.yaml", "file": "peer.yaml", "sha256": peer_sha}],
+            "hot_eligibility": {"eligible": True, "reason": None, "message": None},
+        }
+
+    async def runner(argv: list[str], request: Path, descriptions: Path | None, text: bytes | None):
+        return 0, cur_check_doc()
+
+    async def scenario() -> None:
+        svc = ConfigService(root, launcher, check_runner=runner)
+        try:
+            cfg = svc.resolve("sim.yaml")
+
+            # 1-3) Preflight sees Motor1; resident `prepare` reads Motor2 (no peer_files), then disk reverts to Motor1.
+            async def flip_prepare_inspect(relative: str, **kwargs) -> ConfigInspection:
+                peer_file.write_text(peer_yaml("Motor2"), encoding="utf-8")
+                try:
+                    insp = ConfigInspection(
+                        hot=HotDecision(True),
+                        participants=["Motor2"],
+                        networks=["CAN1"],
+                        file_sha256=sha(sim_file.read_bytes()),
+                        result="passed",
+                    )
+                finally:
+                    peer_file.write_text(peer_yaml("Motor1"), encoding="utf-8")
+                return insp
+
+            req = RunRequest(file="sim.yaml", connect={"CAN1": "vcan_unlisted"})
+            resolved = await svc.resolve_run(
+                cfg, req, None, need_metadata=True, force_live_inspect=True, inspect_fn=flip_prepare_inspect,
+            )
+
+            # 4) Run start aborted by unlisted connect target; checked_version still tracks Motor1 peer provenance.
+            assert resolved.checked_version is not None and len(resolved.checked_version.peer_files) == 1
+            with pytest.raises(Refused) as exc:
+                svc.validate_connect_targets(
+                    "sim.yaml",
+                    resolved.intent.get("connect", {}),
+                    resolved.known_networks,
+                    resolved.checked_stamp,
+                    resolved.checked_sha256,
+                    checked_version=resolved.checked_version,
+                )
+            assert (exc.value.status, exc.value.code) == (400, "target-not-listed")
+
+            # Verified caches MUST NOT be poisoned with Motor2.
+            assert await svc.cached_names("sim.yaml", None) is None
+            assert await svc.cached_networks("sim.yaml", None) is None
+            assert await svc.cached_inspection("sim.yaml") is None
+
+            # 5) Re-check with --disable Motor1 succeeds cleanly (NOT 400 unknown-participant).
+            chk = await svc.check({"file": "sim.yaml", "disable": ["Motor1"]})
+            assert chk["check"]["result"] == "passed"
+            assert chk["disable"] == ["Motor1"]
+            assert await svc.cached_names("sim.yaml", None) == ["Motor1"]
+
+            # Adjacent check: unchanged control with resident `prepare` + staged check (same-read peer_files vs omitted).
+            svc._names.clear()
+            svc._networks.clear()
+            svc._inspections.clear()
+
+            async def steady_prepare_inspect(relative: str, **kwargs) -> ConfigInspection:
+                return ConfigInspection(
+                    hot=HotDecision(True),
+                    participants=["Motor1"],
+                    networks=["CAN1"],
+                    file_sha256=sha(sim_file.read_bytes()),
+                    result="passed",
+                )
+
+            steady = await svc.resolve_run(
+                cfg, RunRequest(file="sim.yaml"), None,
+                need_metadata=False, force_live_inspect=True, inspect_fn=steady_prepare_inspect,
+            )
+            assert steady.checked_version is not None and len(steady.checked_version.peer_files) == 1
+            assert await svc.cached_names("sim.yaml", None) is None
+
+            # Staged check omitting peer_files on a peer config refuses to mix checked_version.peer_files into cache.
+            staged_no_peers = cur_check_doc()
+            staged_no_peers.pop("peer_files")
+            staged_no_peers.pop("inputs_sha256")
+            await svc.record_staged_check("sim.yaml", None, steady.checked_version, staged_no_peers)
+            assert await svc.cached_names("sim.yaml", None) is None
+
+            # Real staged check WITH same-read peer_files caches Motor1 cleanly.
+            await svc.record_staged_check("sim.yaml", None, steady.checked_version, cur_check_doc())
+            assert await svc.cached_names("sim.yaml", None) == ["Motor1"]
+            assert await svc.cached_networks("sim.yaml", None) == ["CAN1"]
+        finally:
+            await svc.cleanup()
+
+    asyncio.run(scenario())

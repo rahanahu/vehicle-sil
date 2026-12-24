@@ -337,9 +337,7 @@ DescribeSource describe_from_saved(std::vector<SavedDescription> saved, std::str
             participant.base_dir.empty() ? default_dir : canonical_directory_utf8(participant.base_dir);
         for (const SavedDescription& entry : saved)
         {
-            const bool dir_matches =
-                entry.working_directory == effective_dir ||
-                (entry.working_directory.empty() && participant.base_dir.empty());
+            const bool dir_matches = !entry.working_directory.empty() && entry.working_directory == effective_dir;
             if (entry.name == participant.name && entry.command == participant.command && entry.executable == *now &&
                 dir_matches)
             {

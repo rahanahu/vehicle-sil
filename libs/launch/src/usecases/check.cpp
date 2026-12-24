@@ -1135,12 +1135,17 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                     entry.result.ecu = std::move(outcome.ecu);
                     if (slot.before && slot.before == slot.after)
                     {
-                        SavedDescription& saved = described.emplace_back();
-                        saved.name = p.name;
-                        saved.command = p.command;
-                        saved.executable = *slot.before;
-                        saved.working_directory = canonical_directory_utf8(p.base_dir.empty() ? absBase : p.base_dir);
-                        saved.output = slot.run->standard_output;
+                        const std::string working_directory =
+                            canonical_directory_utf8(p.base_dir.empty() ? absBase : p.base_dir);
+                        if (!working_directory.empty())
+                        {
+                            SavedDescription& saved = described.emplace_back();
+                            saved.name = p.name;
+                            saved.command = p.command;
+                            saved.executable = *slot.before;
+                            saved.working_directory = working_directory;
+                            saved.output = slot.run->standard_output;
+                        }
                     }
                 }
             }

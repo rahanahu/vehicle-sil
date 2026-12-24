@@ -1015,3 +1015,149 @@ def test_peer_identical_byte_retarget_toctou_during_describe_and_save_against_re
             await svc.cleanup()
 
     asyncio.run(scenario())
+
+
+def test_peer_reference_resident_prepare_does_not_poison_cache_against_real_launcher(tmp_path: Path) -> None:
+    """Real-launcher E2E regression for P2: preflight sees Motor1, resident `serve` `prepare` sees Motor2
+    (no peer_files in prepare event), peer reverts to Motor1 before prepare returns, run aborts on unlisted
+    connect target, and subsequent check with --disable Motor1 succeeds without cache poisoning."""
+    import asyncio
+    import json
+    import subprocess
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.contracts import RunRequest
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.refusal import Refused
+    from vehicle_sil_gui.runtime_protocol import parse_prepare_event
+
+    root = tmp_path / "root"
+    root.mkdir()
+    ecu = tmp_path / "ecu.py"
+    ecu.write_text(
+        'import json, sys\n'
+        'if "--describe" in sys.argv:\n'
+        '    name = sys.argv[sys.argv.index("--name") + 1]\n'
+        '    print(json.dumps({"vehicle_sil_ecu": 1, "name": name, "step_ns": 1000000,\n'
+        '                      "networks": [{"name": "CAN1", "kind": "can", "use": "raw", "nodes": []}]}))\n',
+        encoding="utf-8",
+    )
+    py_exe = sys.executable.replace("\\", "/")
+    peer_file = root / "peer.yaml"
+
+    def peer_yaml(name: str) -> str:
+        return f"vehicle_sil_peer: 1\nname: {name}\ncommand: [{py_exe!r}, {ecu.as_posix()!r}]\n"
+
+    peer_file.write_text(peer_yaml("Motor1"), encoding="utf-8")
+    (root / "sim.yaml").write_text(
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n"
+        "  - peer: peer.yaml\n"
+        f"  - name: Dashboard\n    command: [{py_exe!r}, {ecu.as_posix()!r}]\n",
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        proc = subprocess.Popen(
+            [str(Path(LAUNCHER)), "serve", "sim.yaml"],
+            cwd=root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def send_prepare(cmd_id: int) -> dict:
+            assert proc.stdin and proc.stdout
+            proc.stdin.write(json.dumps({"command": "prepare", "id": cmd_id}) + "\n")
+            proc.stdin.flush()
+            while True:
+                line = proc.stdout.readline()
+                assert line, "resident launcher exited before prepare response"
+                ev = json.loads(line)
+                if ev.get("event") == "prepare" and ev.get("id") == cmd_id:
+                    return ev
+
+        launcher = Launcher(Path(LAUNCHER))
+        await launcher.probe()
+        launcher.usable = True
+        if launcher.stamp is None:
+            lst = Path(LAUNCHER).stat()
+            launcher._stamp = (lst.st_mtime_ns, lst.st_size)
+        configs = ConfigService(root, launcher)
+        try:
+            ev0 = await asyncio.to_thread(send_prepare, 1)
+            assert ev0["accepted"] is True and ev0["metadata"]["participants"] == ["Motor1", "Dashboard"]
+
+            # 1-3) Preflight sees Motor1; resident `prepare` reads Motor2; peer.yaml reverts to Motor1 before return.
+            async def flip_during_prepare(relative: str, **kwargs):
+                peer_file.write_text(peer_yaml("Motor2"), encoding="utf-8")
+                try:
+                    ev = await asyncio.to_thread(send_prepare, 2)
+                    assert ev["accepted"] is True and ev["metadata"]["participants"] == ["Motor2", "Dashboard"]
+                    parsed = parse_prepare_event(ev)
+                    assert parsed is not None
+                finally:
+                    peer_file.write_text(peer_yaml("Motor1"), encoding="utf-8")
+                return parsed
+
+            cfg = configs.resolve("sim.yaml")
+            req = RunRequest(file="sim.yaml", connect={"CAN1": "vcan_unlisted"})
+            resolved = await configs.resolve_run(
+                cfg, req, None, need_metadata=True, force_live_inspect=True, inspect_fn=flip_during_prepare,
+            )
+
+            # 4) Abort run start on unlisted connect target.
+            with pytest.raises(Refused) as exc:
+                configs.validate_connect_targets(
+                    resolved.config.relative,
+                    resolved.intent.get("connect", {}),
+                    resolved.known_networks,
+                    resolved.checked_stamp,
+                    resolved.checked_sha256,
+                    checked_version=resolved.checked_version,
+                )
+            assert (exc.value.status, exc.value.code) == (400, "target-not-listed")
+
+            # Cache MUST NOT hold Motor2.
+            assert await configs.cached_names("sim.yaml", None) is None
+            assert await configs.cached_inspection("sim.yaml") is None
+
+            # 5) Re-check with --disable Motor1 succeeds cleanly (NOT 400 unknown-participant).
+            chk = await configs.check({"file": "sim.yaml", "disable": ["Motor1"]})
+            assert chk["check"]["result"] == "passed"
+            assert chk["disable"] == ["Motor1"]
+            assert [p["name"] for p in chk["check"]["participants"]] == ["Motor1", "Dashboard"]
+            assert chk["check"]["participants"][0]["status"] == "disabled"
+
+            # Unchanged control: steady Motor1 resident `prepare` + staged check caches Motor1 cleanly.
+            configs._names.clear()
+            configs._networks.clear()
+            configs._inspections.clear()
+
+            async def steady_prepare(relative: str, **kwargs):
+                ev = await asyncio.to_thread(send_prepare, 3)
+                assert ev["accepted"] is True and ev["metadata"]["participants"] == ["Motor1", "Dashboard"]
+                parsed = parse_prepare_event(ev)
+                assert parsed is not None
+                return parsed
+
+            steady = await configs.resolve_run(
+                cfg, RunRequest(file="sim.yaml"), None,
+                need_metadata=False, force_live_inspect=True, inspect_fn=steady_prepare,
+            )
+            assert steady.checked_version is not None and len(steady.checked_version.peer_files) == 1
+            await configs.record_staged_check("sim.yaml", None, steady.checked_version, chk["check"])
+            assert await configs.cached_names("sim.yaml", None) == ["Motor1", "Dashboard"]
+            assert await configs.cached_networks("sim.yaml", None) == ["CAN1"]
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            await configs.cleanup()
+
+    asyncio.run(scenario())

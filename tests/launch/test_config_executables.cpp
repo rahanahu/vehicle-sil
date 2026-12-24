@@ -461,3 +461,104 @@ TEST_CASE(peer_reference_same_target_set_symlink_retarget_changes_inputs_sha256)
     CHECK(cached.participants[3].status == ParticipantStatus::NotDescribed);
 #endif
 }
+
+TEST_CASE(peer_reference_legacy_saved_description_without_working_directory_is_not_reused_or_laundered)
+{
+    const fs::path root = scratch("peer_ref_legacy_desc");
+    const fs::path dirA = root / "A";
+    const fs::path dirB = root / "B";
+    fs::create_directories(dirA);
+    fs::create_directories(dirB);
+
+    const fs::path helperSrc(VEHICLE_SIL_PROCESS_HELPER);
+    const std::string absExe = process::utf8_from_path(fs::absolute(helperSrc));
+    {
+        std::ofstream(dirA / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":10000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(dirB / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":20000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        const std::string directSim =
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - { name: CAN1, kind: can }\n"
+            "participants:\n"
+            "  - name: Engine\n"
+            "    step_ms: 10\n"
+            "    command: [\"" +
+            absExe + "\", --out-file, desc.json]\n";
+        std::ofstream(dirA / "sim.yaml") << directSim;
+        std::ofstream(dirB / "sim.yaml") << directSim;
+        std::ofstream(dirB / "peer.yaml")
+            << "vehicle_sil_peer: 1\nname: Engine\ncommand: [\"" << absExe << "\", --out-file, desc.json]\n";
+        std::ofstream(dirB / "peer-sim.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - peer: peer.yaml\n"
+               "    step_ms: 10\n";
+    }
+
+    // Generate valid saved description for A (with working_directory) and confirm normal reuse still works.
+    const fs::path aDesc = root / "a.json";
+    RunRequest writeA;
+    writeA.host.config = process::utf8_from_path(dirA / "sim.yaml");
+    writeA.host.write_descriptions = process::utf8_from_path(aDesc);
+    const Checked checkedA = check_file(writeA);
+    CHECK(checkedA.passed());
+    CHECK(checkedA.participants[0].status == ParticipantStatus::Described);
+
+    RunRequest reuseA;
+    reuseA.host.config = process::utf8_from_path(dirA / "sim.yaml");
+    reuseA.host.descriptions = process::utf8_from_path(aDesc);
+    const Checked hitA = check_file(reuseA);
+    CHECK(hitA.passed());
+    CHECK(hitA.participants[0].status == ParticipantStatus::Described);
+
+    // Strip working_directory from A's saved description to build a legacy file (no working_directory key).
+    const SavedDescriptions parsedA = read_saved_descriptions(aDesc);
+    CHECK(parsedA.problem.empty() && parsedA.entries.size() == 1);
+    const fs::path oldDesc = root / "old.json";
+    {
+        std::ifstream in(aDesc, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::size_t keyPos = text.find("\"working_directory\"");
+        CHECK(keyPos != std::string::npos);
+        const std::size_t afterComma = text.find(',', keyPos);
+        CHECK(afterComma != std::string::npos);
+        text.erase(keyPos, afterComma - keyPos + 1);
+        std::ofstream(oldDesc, std::ios::binary) << text;
+    }
+
+    // Legacy file without working_directory MUST drop to NotDescribed on direct B/sim.yaml and MUST NOT
+    // launder A's output into copied.json under B's working_directory.
+    const fs::path copiedDesc = root / "copied.json";
+    RunRequest checkBWithOld;
+    checkBWithOld.host.config = process::utf8_from_path(dirB / "sim.yaml");
+    checkBWithOld.host.descriptions = process::utf8_from_path(oldDesc);
+    checkBWithOld.host.write_descriptions = process::utf8_from_path(copiedDesc);
+    const Checked bWithOld = check_file(checkBWithOld);
+    CHECK(bWithOld.participants.size() == 1);
+    CHECK(bWithOld.participants[0].status == ParticipantStatus::NotDescribed);
+    const SavedDescriptions copied = read_saved_descriptions(copiedDesc);
+    CHECK(copied.problem.empty() && copied.entries.empty());
+
+    // B/peer-sim.yaml with copied.json also remains NotDescribed (cannot reuse laundered A description).
+    RunRequest checkBPeerWithCopied;
+    checkBPeerWithCopied.host.config = process::utf8_from_path(dirB / "peer-sim.yaml");
+    checkBPeerWithCopied.host.descriptions = process::utf8_from_path(copiedDesc);
+    const Checked bPeerWithCopied = check_file(checkBPeerWithCopied);
+    CHECK(bPeerWithCopied.participants.size() == 1);
+    CHECK(bPeerWithCopied.participants[0].status == ParticipantStatus::NotDescribed);
+
+    // Live checks on both B configs catch the real step-mismatch (10ms vs 20ms).
+    RunRequest liveBDirect;
+    liveBDirect.host.config = process::utf8_from_path(dirB / "sim.yaml");
+    const Checked bDirectLive = check_file(liveBDirect);
+    CHECK(!bDirectLive.passed());
+    CHECK(lines(bDirectLive.findings).find("step-mismatch") != std::string::npos);
+
+    RunRequest liveBPeer;
+    liveBPeer.host.config = process::utf8_from_path(dirB / "peer-sim.yaml");
+    const Checked bPeerLive = check_file(liveBPeer);
+    CHECK(!bPeerLive.passed());
+    CHECK(lines(bPeerLive.findings).find("step-mismatch") != std::string::npos);
+}
