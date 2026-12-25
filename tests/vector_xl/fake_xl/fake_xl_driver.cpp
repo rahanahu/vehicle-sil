@@ -170,6 +170,10 @@ void enqueue(Port& port, backend::ReceivedEvent event)
 
 Frame echo_reply(const Frame& frame)
 {
+    if (!frame.extended && !frame.remote && frame.id == 0x701u && frame.dlc == 1u && !frame.data.empty())
+    {
+        return Frame{0x709u, false, false, 1u, {frame.data[0]}};
+    }
     Frame reply = frame;
     reply.remote = false;
     const std::size_t length = std::min<std::size_t>(frame.dlc, backend::kMaxDataBytes);
@@ -543,6 +547,11 @@ Status open_driver()
     if (const char* off = std::getenv("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS"); off != nullptr && *off != '\0')
     {
         s.bus_off_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::strtoul(off, nullptr, 10));
+    }
+    if (const char* refuse = std::getenv("VEHICLE_SIL_FAKE_XL_REFUSE_CHIP_STATE");
+        refuse != nullptr && std::string_view(refuse) == "1")
+    {
+        s.chip_state_refused = true;
     }
     // Optional test-only channel table override:
     // "name,hwType,isVirtual(0|1),canCapable(0|1),hwIndex,hwChannel,serial,transceiver;..."

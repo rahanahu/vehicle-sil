@@ -10,6 +10,7 @@
 #include "vehicle_sil/step/real_time_clock.hpp"
 #include "vehicle_sil/step/real_time_driver.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -34,13 +35,157 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace vehicle_sil::diagnostic_example {
+
+#ifndef _WIN32
+bool fd_is_dedicated_pipe(int fd) noexcept
+{
+    if (fd < 0)
+    {
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode))
+    {
+        return false;
+    }
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0)
+    {
+        return false;
+    }
+#ifdef O_PATH
+    if ((flags & O_PATH) != 0)
+    {
+        return false;
+    }
+#endif
+    return (flags & O_ACCMODE) == O_RDONLY;
+}
+
+bool poll_fd_pipe_eof(int fd) noexcept
+{
+    if (!fd_is_dedicated_pipe(fd))
+    {
+        return false;
+    }
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    const int rc = ::poll(&pfd, 1, 0);
+    return classify_posix_stdin_poll_eof(rc, (pfd.revents & POLLHUP) != 0, (pfd.revents & POLLERR) != 0,
+                                         (pfd.revents & POLLNVAL) != 0);
+}
+#endif
+
 namespace {
 
 constexpr unsigned kMaxChannelNumber = 64;
 constexpr auto kSignalPollInterval = std::chrono::milliseconds(20);
+#ifdef _WIN32
+constexpr std::size_t kMaxStdinDrainReadsPerPoll = 64;
+#endif
+
+bool stdin_is_dedicated_pipe() noexcept
+{
+#ifdef _WIN32
+    const HANDLE handle = ::GetStdHandle(STD_INPUT_HANDLE);
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE || ::GetFileType(handle) != FILE_TYPE_PIPE)
+    {
+        return false;
+    }
+    DWORD avail = 0;
+    const BOOL ok = ::PeekNamedPipe(handle, nullptr, 0, nullptr, &avail, nullptr);
+    const DWORD err = ok != 0 ? 0u : ::GetLastError();
+    return classify_windows_stdin_pipe_startup(/*file_type_is_pipe=*/true, ok != 0, static_cast<std::uint32_t>(err));
+#else
+    return fd_is_dedicated_pipe(STDIN_FILENO);
+#endif
+}
+
+bool poll_stdin_pipe_eof() noexcept
+{
+#ifdef _WIN32
+    const HANDLE handle = ::GetStdHandle(STD_INPUT_HANDLE);
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE || ::GetFileType(handle) != FILE_TYPE_PIPE)
+    {
+        return false;
+    }
+    DWORD available = 0;
+    BOOL ok = ::PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr);
+    DWORD err = ok != 0 ? 0u : ::GetLastError();
+    char discard[4096];
+    for (std::size_t reads = 0; ok != 0 && available > 0 && reads < kMaxStdinDrainReadsPerPoll; ++reads)
+    {
+        DWORD got = 0;
+        const DWORD toRead = (std::min)(available, static_cast<DWORD>(sizeof(discard)));
+        const BOOL readOk = ::ReadFile(handle, discard, toRead, &got, nullptr);
+        ok = ::PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr);
+        err = ok != 0 ? 0u : ::GetLastError();
+        if (!readOk || got == 0)
+        {
+            break;
+        }
+    }
+    return classify_windows_stdin_pipe_peek(/*stdin_is_pipe=*/true, ok != 0, static_cast<std::uint32_t>(err));
+#else
+    return poll_fd_pipe_eof(STDIN_FILENO);
+#endif
+}
+
+} // namespace
+
+std::string sanitize_monitor_unavailable_reason(std::string_view reason)
+{
+    std::string out;
+    out.reserve(reason.size());
+    bool pendingSpace = false;
+    for (const char c : reason)
+    {
+        if (c == '\r' || c == '\n')
+        {
+            if (!out.empty())
+            {
+                pendingSpace = true;
+            }
+            continue;
+        }
+        if (pendingSpace)
+        {
+            if (c != ' ' && out.back() != ' ')
+            {
+                out.push_back(' ');
+            }
+            pendingSpace = false;
+        }
+        out.push_back(c);
+    }
+    while (!out.empty() && out.back() == ' ')
+    {
+        out.pop_back();
+    }
+    return out.empty() ? std::string("chip-state query unavailable") : out;
+}
+
+namespace {
+
+std::string format_monitor_unavailable_line(std::string_view reason)
+{
+    std::string line;
+    line.reserve(kMonitorUnavailablePrefix.size() + reason.size() + 1);
+    line.append(kMonitorUnavailablePrefix);
+    line.append(reason);
+    line.push_back('\n');
+    return line;
+}
 
 std::atomic<int> g_stop_requested{0};
 static_assert(std::atomic<int>::is_always_lock_free);
@@ -86,7 +231,14 @@ public:
 #ifdef SIGBREAK
         old_break_ = std::signal(SIGBREAK, on_stop_signal);
 #endif
+#ifndef _WIN32
+        old_pipe_ = std::signal(SIGPIPE, SIG_IGN);
+#endif
 #ifdef _WIN32
+        if (g_stopped_event != nullptr)
+        {
+            (void)ResetEvent(g_stopped_event);
+        }
         (void)SetConsoleCtrlHandler(on_console_close, TRUE);
 #endif
     }
@@ -100,10 +252,25 @@ public:
 #ifdef _WIN32
         (void)SetConsoleCtrlHandler(on_console_close, FALSE);
 #endif
-        std::signal(SIGINT, old_int_);
-        std::signal(SIGTERM, old_term_);
+#ifndef _WIN32
+        if (old_pipe_ != SIG_ERR)
+        {
+            std::signal(SIGPIPE, old_pipe_);
+        }
+#endif
+        if (old_int_ != SIG_ERR)
+        {
+            std::signal(SIGINT, old_int_);
+        }
+        if (old_term_ != SIG_ERR)
+        {
+            std::signal(SIGTERM, old_term_);
+        }
 #ifdef SIGBREAK
-        std::signal(SIGBREAK, old_break_);
+        if (old_break_ != SIG_ERR)
+        {
+            std::signal(SIGBREAK, old_break_);
+        }
 #endif
     }
 
@@ -122,6 +289,9 @@ private:
     Handler old_term_ = SIG_DFL;
 #ifdef SIGBREAK
     Handler old_break_ = SIG_DFL;
+#endif
+#ifndef _WIN32
+    Handler old_pipe_ = SIG_DFL;
 #endif
 };
 
@@ -166,6 +336,8 @@ struct DirectRunState
     std::atomic<bool> first_step_reached{false};
     std::optional<std::string> failure_reason;
     std::optional<DiagnosticResult> pending_result;
+    std::optional<std::string> pending_monitor_unavailable;
+    bool monitor_unavailable_reported = false;
 
     void notify_first_step() noexcept
     {
@@ -206,6 +378,27 @@ struct DirectRunState
         }
         cv.notify_one();
     }
+
+    void notify_monitor_unavailable(std::string_view reason) noexcept
+    {
+        try
+        {
+            std::string clean = sanitize_monitor_unavailable_reason(reason);
+            {
+                const std::lock_guard lock(mutex);
+                if (monitor_unavailable_reported)
+                {
+                    return;
+                }
+                monitor_unavailable_reported = true;
+                pending_monitor_unavailable = std::move(clean);
+            }
+            cv.notify_one();
+        }
+        catch (...)
+        {
+        }
+    }
 };
 
 } // namespace
@@ -215,6 +408,7 @@ std::string direct_xl_usage()
     return "usage:\n"
            "  vehicle_sil_diagnostic_xl --xl-target <virtual|physical> --xl-channel <n>\n"
            "                            --expect-xl <hw_type,hw_index,serial,hw_channel>\n"
+           "                            [--stop-on-stdin-eof]\n"
            "\n"
            "Runs the test-only diagnostic example (0x701 -> 0x709, 1-byte correlation, 30 ms timeout)\n"
            "directly on a Vector XL CAN channel without SIL Kit. Prints 'vector-xl-ready' on stdout\n"
@@ -224,6 +418,7 @@ std::string direct_xl_usage()
            "  --xl-channel <n>       1-based channel number within the target\n"
            "  --expect-xl <4-tuple>  expected hw_type,hw_index,serial,hw_channel from\n"
            "                         vehicle_sil_vector_xl_bridge --list-targets --json (can object)\n"
+           "  --stop-on-stdin-eof    stop cleanly when a dedicated standard-input pipe reaches EOF\n"
            "  --help, -h             this text\n";
 }
 
@@ -233,6 +428,7 @@ DirectXlOptions parse_direct_xl_options(const std::vector<std::string_view>& arg
     bool haveTarget = false;
     bool haveChannel = false;
     bool haveExpected = false;
+    bool haveStopOnStdinEof = false;
 
     for (std::size_t i = 0; i < args.size(); ++i)
     {
@@ -249,6 +445,20 @@ DirectXlOptions parse_direct_xl_options(const std::vector<std::string_view>& arg
         const std::string_view body = arg.substr(2);
         const std::size_t eq = body.find('=');
         const std::string_view key = eq == std::string_view::npos ? body : body.substr(0, eq);
+        if (key == "stop-on-stdin-eof")
+        {
+            if (eq != std::string_view::npos)
+            {
+                throw DirectXlUsageError("--stop-on-stdin-eof takes no value");
+            }
+            if (haveStopOnStdinEof)
+            {
+                throw DirectXlUsageError("--stop-on-stdin-eof is given twice");
+            }
+            options.stop_on_stdin_eof = true;
+            haveStopOnStdinEof = true;
+            continue;
+        }
         const bool known = key == "xl-target" || key == "xl-channel" || key == "expect-xl";
         if (!known)
         {
@@ -347,17 +557,70 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
         }
         cli::write_text(stderr, text);
     };
+    const auto stdinIsPipe = [&]() -> bool {
+        if (config.stdin_is_pipe)
+        {
+            return config.stdin_is_pipe();
+        }
+        return stdin_is_dedicated_pipe();
+    };
+    const auto pollStdinEof = [&]() noexcept -> bool {
+        if (config.poll_stdin_eof)
+        {
+            try
+            {
+                return config.poll_stdin_eof();
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+        return poll_stdin_pipe_eof();
+    };
 
     // 1. Notification state, signal guard, clock, and stop predicate declared FIRST so they
     //    outlive all threads and joins on both normal exit and exception unwind.
     DirectRunState state;
     ScopedStopSignals signals(config.handle_stop_signals);
     step::SteadyRealTimeClock clock;
+    std::atomic<bool> stdinEofStop{false};
+
+    // Only the owner thread ever inspects standard input; worker threads read lock-free atomics.
+    const auto pollOwnerStdinStop = [&]() noexcept -> bool {
+        if (!options.stop_on_stdin_eof)
+        {
+            return false;
+        }
+        if (stdinEofStop.load(std::memory_order_acquire))
+        {
+            return true;
+        }
+        if (pollStdinEof())
+        {
+            stdinEofStop.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    };
 
     const auto stopRequested = [&]() noexcept {
-        return signals.signal_received() ||
+        return signals.signal_received() || stdinEofStop.load(std::memory_order_acquire) ||
                (config.stop_requested != nullptr && config.stop_requested->load(std::memory_order_acquire));
     };
+
+    if (options.stop_on_stdin_eof)
+    {
+        if (!stdinIsPipe())
+        {
+            writeErr("error: --stop-on-stdin-eof requires standard input to be a dedicated pipe\n");
+            return cli::kExitSetupFailed;
+        }
+        if (pollOwnerStdinStop())
+        {
+            return cli::kExitOk;
+        }
+    }
 
     // 2. Resource ownership order (reverse destruction order guarantees ordered cleanup on any unwind):
     //    xl_driver -> xl_port -> adapter -> channel -> diagnostic -> host -> rt_driver.
@@ -389,6 +652,21 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
     };
 
     const auto onFailure = [&state](const std::string& reason) { state.notify_failure(reason); };
+    const auto flushMonitorNotice = [&](std::unique_lock<std::mutex>& lock) {
+        while (state.pending_monitor_unavailable)
+        {
+            const std::string reason = std::move(*state.pending_monitor_unavailable);
+            state.pending_monitor_unavailable.reset();
+            lock.unlock();
+            writeErr(format_monitor_unavailable_line(reason));
+            lock.lock();
+        }
+    };
+
+    if (stopRequested())
+    {
+        return cli::kExitOk;
+    }
 
     try
     {
@@ -398,7 +676,24 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
         const vector_xl::XlChannelInfo selected =
             vector_xl::select_channel(channels, options.target, options.channel, options.expected);
 
-        xl_port = std::make_unique<vector_xl::XlCanPort>(*xl_driver, selected, config.port_options);
+        vector_xl::XlCanPortOptions portOptions = config.port_options;
+        auto userOnMonitorUnavailable = std::move(portOptions.on_monitor_unavailable);
+        portOptions.on_monitor_unavailable =
+            [&state, prev = std::move(userOnMonitorUnavailable)](std::string_view reason) {
+                if (prev)
+                {
+                    try
+                    {
+                        prev(reason);
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                state.notify_monitor_unavailable(reason);
+            };
+
+        xl_port = std::make_unique<vector_xl::XlCanPort>(*xl_driver, selected, std::move(portOptions));
 
         // Prepare notification target BEFORE ExternalPortAdapter calls xl_port->start().
         can_bridge::ExternalPortAdapterOptions adapterOptions;
@@ -434,16 +729,30 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
 
     // 3. Ready gate: emit 'vector-xl-ready' once from the owner thread only after port activation
     //    and the first Host application step completed normally, with no stop or fault winning first.
-    //    Cross-thread events (first step, fault, result) wake cv immediately; bounded wait_for polls
-    //    the async-signal-safe stop flag (POSIX signal handlers cannot lock or notify a cv).
+    //    Cross-thread events (first step, fault, monitor-unavailable, result) wake cv immediately;
+    //    bounded wait_for polls OS signals and (when enabled) dedicated-stdin EOF on the owner thread.
     bool readyEmitted = false;
     {
         std::unique_lock lock(state.mutex);
-        while (!state.cv.wait_for(lock, kSignalPollInterval, [&] {
-            return state.first_step_reached.load(std::memory_order_acquire) || state.failure_reason.has_value() ||
-                   stopRequested();
-        }))
+        while (true)
         {
+            flushMonitorNotice(lock);
+            if (options.stop_on_stdin_eof && !stdinEofStop.load(std::memory_order_acquire))
+            {
+                lock.unlock();
+                (void)pollOwnerStdinStop();
+                lock.lock();
+                if (state.pending_monitor_unavailable)
+                {
+                    continue;
+                }
+            }
+            if (state.first_step_reached.load(std::memory_order_acquire) || state.failure_reason.has_value() ||
+                stopRequested())
+            {
+                break;
+            }
+            state.cv.wait_for(lock, kSignalPollInterval);
         }
         readyEmitted = state.first_step_reached.load(std::memory_order_acquire) && !state.failure_reason &&
                        !stopRequested();
@@ -464,6 +773,7 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
         std::unique_lock lock(state.mutex);
         while (true)
         {
+            flushMonitorNotice(lock);
             if (state.pending_result)
             {
                 const DiagnosticResult snap = *state.pending_result;
@@ -471,20 +781,33 @@ int run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& c
                 lock.unlock();
                 static_cast<void>(writeOut(format_result_line(snap)));
                 lock.lock();
+                continue;
+            }
+            if (options.stop_on_stdin_eof && !stdinEofStop.load(std::memory_order_acquire))
+            {
+                lock.unlock();
+                (void)pollOwnerStdinStop();
+                lock.lock();
+                if (state.pending_monitor_unavailable || state.pending_result)
+                {
+                    continue;
+                }
             }
             if (state.failure_reason || stopRequested())
             {
                 break;
             }
-            state.cv.wait_for(lock, kSignalPollInterval, [&] {
-                return state.pending_result.has_value() || state.failure_reason.has_value() || stopRequested();
-            });
+            state.cv.wait_for(lock, kSignalPollInterval);
         }
     }
 
     // 5. Ordered owner teardown; `clock` and `state` stay alive throughout all joins.
     teardown();
 
+    {
+        std::unique_lock lock(state.mutex);
+        flushMonitorNotice(lock);
+    }
     if (readyEmitted && state.pending_result)
     {
         static_cast<void>(writeOut(format_result_line(*state.pending_result)));

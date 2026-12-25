@@ -18,12 +18,15 @@
 //  - Environment (read by open_driver, for process level tests):
 //      VEHICLE_SIL_FAKE_XL_FAIL_OPEN=1   open_driver fails with kStatusDriverUnavailable
 //      VEHICLE_SIL_FAKE_XL_IGNORE_CHANNEL_MODE=1  like set_ignore_channel_mode(true)
-//      VEHICLE_SIL_FAKE_XL_ECHO=<index>  an echo node on that channel answers every data frame
-//                                        with the same identifier and inverted data bytes, and
-//                                        every remote frame with a data frame of DLC bytes 0,1,2...
+//      VEHICLE_SIL_FAKE_XL_ECHO=<index>  an echo node on that channel answers standard 1-byte
+//                                        diagnostic request 0x701 with 0x709 (same correlation
+//                                        byte), every other data frame with the same identifier
+//                                        and inverted data bytes, and every remote frame with a
+//                                        data frame of DLC bytes 0,1,2...
 //      VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS=<ms>  like set_device_lost(true), <ms> after open_driver
 //      VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS=<ms>  from <ms> after open_driver, request_chip_state answers bus off
 //                                        on every channel, whatever set_chip_state says and activations do
+//      VEHICLE_SIL_FAKE_XL_REFUSE_CHIP_STATE=1  like set_chip_state_refused(true)
 //  - mark_identity (the device mark, read at each call): "<identity>@<scope>", the scope
 //    VEHICLE_SIL_FAKE_DEVICE_SCOPE where it is set, else "pid<this process>", so that tests that
 //    run at the same time on the same fake channel do not find each other.
