@@ -78,6 +78,12 @@ void RunNotes::note_time(SimulationController& controller, TimeNote note)
 {
     if (ctx_.events == nullptr)
     {
+        // Running can be announced before the gate settles at zero. Later steps
+        // also settle without a command. Detach publishes the final state.
+        if (note != TimeNote::Last && ctx_.controls.has_state_observer())
+        {
+            ctx_.controls.publish();
+        }
         return;
     }
     // The time event and the state of the same look share one TimeState snapshot under
