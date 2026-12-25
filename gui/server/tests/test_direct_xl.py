@@ -179,6 +179,7 @@ orig_argv = sys.argv[2:]
 
 sock = socket.create_connection(("127.0.0.1", port), timeout=15.0)
 sock_lock = threading.Lock()
+cmd_lock = threading.Lock()
 
 
 def send_msg(payload):
@@ -188,6 +189,31 @@ def send_msg(payload):
             sock.sendall(raw)
         except OSError:
             pass
+
+
+def _shutdown_sock():
+    with sock_lock:
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _finish_stop_event(event_name, mode_pair):
+    acquired = cmd_lock.acquire(timeout=1.0)
+    try:
+        mode = mode_pair[0]
+        code = int(mode_pair[1])
+        send_msg({"event": event_name, "mode": mode})
+        if mode == "exit":
+            _shutdown_sock()
+            os._exit(code)
+        elif mode == "signal":
+            _shutdown_sock()
+            _crash_with_signal(code)
+    finally:
+        if acquired:
+            cmd_lock.release()
 
 
 sigterm_mode = ["exit", 0]
@@ -227,15 +253,10 @@ if sys.platform != "win32" and hasattr(signal, "SIGTERM"):
             if not raw_sigs:
                 break
             if _usr1_num in raw_sigs:
+                _shutdown_sock()
                 os._exit(1)
             if _term_num in raw_sigs:
-                mode = sigterm_mode[0]
-                code = int(sigterm_mode[1])
-                send_msg({"event": "sigterm", "mode": mode})
-                if mode == "exit":
-                    os._exit(code)
-                elif mode == "signal":
-                    _crash_with_signal(code)
+                _finish_stop_event("sigterm", sigterm_mode)
 
     threading.Thread(target=_sigterm_worker, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: None)
@@ -249,10 +270,7 @@ elif hasattr(signal, "SIGBREAK"):
 
     def _sigbreak_worker():
         while _break_q.get():
-            mode, code = sigterm_mode[0], int(sigterm_mode[1])
-            send_msg({"event": "sigterm", "mode": mode})
-            if mode == "exit":
-                os._exit(code)
+            _finish_stop_event("sigterm", sigterm_mode)
 
     threading.Thread(target=_sigbreak_worker, daemon=True).start()
     signal.signal(signal.SIGBREAK, lambda *_: _break_q.put(1))
@@ -264,11 +282,7 @@ if "--stop-on-stdin-eof" in orig_argv:
                 pass
         except OSError:
             pass
-        send_msg({"event": "stdin_eof", "mode": stdin_eof_mode[0]})
-        if stdin_eof_mode[0] == "signal":
-            _crash_with_signal(int(stdin_eof_mode[1]))
-        elif stdin_eof_mode[0] == "exit":
-            os._exit(int(stdin_eof_mode[1]))
+        _finish_stop_event("stdin_eof", stdin_eof_mode)
 
     threading.Thread(target=_watch_stdin, daemon=True).start()
 
@@ -282,27 +296,7 @@ for raw_line in reader:
     cmd = json.loads(line)
     op = cmd["op"]
     req_id = cmd.get("id")
-    if op == "set_sigterm":
-        sigterm_mode[0] = cmd["mode"]
-        sigterm_mode[1] = int(cmd.get("code", 0))
-        if sigterm_mode[0] == "signal":
-            _prepare_crash_signal(sigterm_mode[1])
-        send_msg({"ack": req_id})
-    elif op == "set_stdin_eof":
-        stdin_eof_mode[0] = cmd["mode"]
-        stdin_eof_mode[1] = int(cmd.get("code", 0))
-        if stdin_eof_mode[0] == "signal":
-            _prepare_crash_signal(stdin_eof_mode[1])
-        send_msg({"ack": req_id})
-    elif op == "write_fd":
-        fd = int(cmd["fd"])
-        data = bytes.fromhex(cmd["hex"])
-        view = memoryview(data)
-        total = 0
-        while total < len(view):
-            total += os.write(fd, view[total:])
-        send_msg({"ack": req_id, "written": total})
-    elif op == "repeat_fd":
+    if op == "repeat_fd":
         fd = int(cmd["fd"])
         unit = bytes.fromhex(cmd["unit_hex"])
         count = int(cmd["count"])
@@ -312,45 +306,65 @@ for raw_line in reader:
         total = 0
         while total < len(view):
             total += os.write(fd, view[total:])
-        send_msg({"ack": req_id, "written": total})
-    elif op == "close_fd":
-        os.close(int(cmd["fd"]))
-        send_msg({"ack": req_id})
-    elif op == "spawn_pipe_holder":
-        code = (
-            "import os, sys, time\\n"
-            "delay = float(sys.argv[1])\\n"
-            "msg = bytes.fromhex(sys.argv[2])\\n"
-            "time.sleep(delay)\\n"
-            "if msg:\\n"
-            "    try:\\n"
-            "        os.write(1, msg)\\n"
-            "    except OSError:\\n"
-            "        pass\\n"
-            "time.sleep(60.0)\\n"
-        )
-        p = subprocess.Popen(
-            [
-                sys.executable,
-                "-S",
-                "-c",
-                code,
-                str(cmd.get("write_after_s", 0.0)),
-                cmd.get("late_stdout_hex", ""),
-            ],
-            stdin=subprocess.DEVNULL,
-            close_fds=False,
-            start_new_session=(os.name != "nt"),
-        )
-        send_msg({"ack": req_id, "holder_pid": p.pid})
-    elif op == "exit":
-        code = int(cmd.get("code", 0))
-        send_msg({"ack": req_id})
-        try:
-            sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-        os._exit(code)
+        with cmd_lock:
+            send_msg({"ack": req_id, "written": total})
+        continue
+    with cmd_lock:
+        if op == "set_sigterm":
+            sigterm_mode[0] = cmd["mode"]
+            sigterm_mode[1] = int(cmd.get("code", 0))
+            if sigterm_mode[0] == "signal":
+                _prepare_crash_signal(sigterm_mode[1])
+            send_msg({"ack": req_id})
+        elif op == "set_stdin_eof":
+            stdin_eof_mode[0] = cmd["mode"]
+            stdin_eof_mode[1] = int(cmd.get("code", 0))
+            if stdin_eof_mode[0] == "signal":
+                _prepare_crash_signal(stdin_eof_mode[1])
+            send_msg({"ack": req_id})
+        elif op == "write_fd":
+            fd = int(cmd["fd"])
+            data = bytes.fromhex(cmd["hex"])
+            view = memoryview(data)
+            total = 0
+            while total < len(view):
+                total += os.write(fd, view[total:])
+            send_msg({"ack": req_id, "written": total})
+        elif op == "close_fd":
+            os.close(int(cmd["fd"]))
+            send_msg({"ack": req_id})
+        elif op == "spawn_pipe_holder":
+            code = (
+                "import os, sys, time\\n"
+                "delay = float(sys.argv[1])\\n"
+                "msg = bytes.fromhex(sys.argv[2])\\n"
+                "time.sleep(delay)\\n"
+                "if msg:\\n"
+                "    try:\\n"
+                "        os.write(1, msg)\\n"
+                "    except OSError:\\n"
+                "        pass\\n"
+                "time.sleep(60.0)\\n"
+            )
+            p = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    code,
+                    str(cmd.get("write_after_s", 0.0)),
+                    cmd.get("late_stdout_hex", ""),
+                ],
+                stdin=subprocess.DEVNULL,
+                close_fds=False,
+                start_new_session=(os.name != "nt"),
+            )
+            send_msg({"ack": req_id, "holder_pid": p.pid})
+        elif op == "exit":
+            code = int(cmd.get("code", 0))
+            send_msg({"ack": req_id})
+            _shutdown_sock()
+            os._exit(code)
 """
 
 
