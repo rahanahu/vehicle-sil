@@ -372,12 +372,7 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
                             "does not offer a compatible silkit standard control agent required for individual start");
     }
 
-    control::ConnectionId confirmed_h = 0;
-    std::string confirmed_incarnation;
-
-    while (true)
-    {
-        const std::uint64_t peerGen = controller.runtime().peer_generation();
+    const auto check_startup_peer = [&](PeerStatus& status) {
         if (participants_.poll_child_exit_now(0))
         {
             std::exception_ptr err;
@@ -389,7 +384,7 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
             std::exception_ptr err;
             return fail_startup(err, "ended_before_start");
         }
-        const PeerStatus status = controller.runtime().peer_status(run.name);
+        status = controller.runtime().peer_status(run.name);
         if (has_finished(status))
         {
             std::exception_ptr err;
@@ -397,6 +392,20 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
             return fail_startup(
                 err, run.exit ? "ended_before_start" : "left_simulation",
                 "left the simulation before startup completed (state " + std::string(orch::to_string(*status.state)) + ")");
+        }
+        return true;
+    };
+
+    control::ConnectionId confirmed_h = 0;
+    std::string confirmed_incarnation;
+
+    while (true)
+    {
+        const std::uint64_t peerGen = controller.runtime().peer_generation();
+        PeerStatus status;
+        if (!check_startup_peer(status))
+        {
+            return false;
         }
         if (is_running(status))
         {
@@ -434,6 +443,12 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         }
         if (global_stop_claimed())
         {
+            // The child may have exited or the peer failed while we checked the link and sample.
+            // Preserve that failure before aborting the simulation ourselves.
+            if (!check_startup_peer(status))
+            {
+                return false;
+            }
             std::exception_ptr err;
             return interrupt_startup(err);
         }

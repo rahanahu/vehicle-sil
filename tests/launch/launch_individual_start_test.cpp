@@ -1181,6 +1181,10 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             RunRequest rreq;
             rreq.intent.start_paused = true;
 
+            const auto stop_run = [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            };
             TestThread driver([&] {
                 const auto hub = endpoint.wait_hub();
                 const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
@@ -1210,9 +1214,8 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
                 require(sample_int_of(*hub, "B", *lv.snapshot, "u") == 42, "pre-start hold: u != 42");
                 require(sample_int_of(*hub, "B", *lv.snapshot, "u_writes") == 1, "pre-start hold: u_writes != 1");
 
-                stops.request(runner::stop_source::kStopCommand);
-                controls.publish();
-            });
+                stop_run();
+            }, stop_run);
 
             RunLent lent;
             lent.controls = &controls;
@@ -1381,6 +1384,8 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
 
         // Next fresh Run (normal unpaused start, stop_at_ms = 10 -> only step 0 ns executes)
         //      OMITTING initial_inputs -> default u=0, u_writes=0, 0 --initial-inputs argument.
+        // Records are sorted by filename (PID first), which need not follow launch order.
+        tracker.clear();
         fs::remove(peer_dir / "B.pid");
         {
             std::shared_ptr<control::Hub> hub;
@@ -1416,13 +1421,12 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             require(sample_int_of(*hub, "B", *prun.initial_sample, "u_writes") == 0,
                     "standalone omitted inputs: expected u_writes == 0");
 
-            // Cumulative across both Runs: describe == 2, spawn == 2, second spawn had NO --initial-inputs!
-            require(tracker.count("B", "describe") == 2 && tracker.count("B", "spawn") == 2,
-                    "standalone omitted inputs: expected cumulative describe=2, spawn=2");
+            require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 1,
+                    "standalone omitted inputs: expected describe=1, spawn=1");
             const auto spawns = tracker.spawns_of("B");
-            require(spawns.size() == 2 && spawns[1].initial_inputs.empty(),
+            require(spawns.size() == 1 && spawns[0].initial_inputs.empty(),
                     "standalone omitted inputs: --initial-inputs must not be passed when omitted");
-            wait_pid_gone(spawns[1].pid);
+            wait_pid_gone(spawns[0].pid);
         }
 
         // Real child executable advertising autonomous-batch-start without control offer (--no-control)
@@ -3131,7 +3135,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                             "fault-then-Stop: hub_holder did not lock Hub::mutex_");
                 }
                 fault_then_stopper = TestThread(
-                    [&] {
+                    [&, late_pid] {
                         const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
                         while (!hook_left.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl)
                         {
@@ -4401,10 +4405,13 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                 cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                               "\"paused_at_ns\":0,"});
                 pidB = read_pid_file(peer_dir / "B.pid");
+                // If submitter construction throws, destroy go before joining killer.
+                // A broken promise makes get() throw without triggering the child exit.
+                TestThread killer;
                 std::promise<void> go;
                 const std::shared_future<void> ready = go.get_future().share();
-                TestThread killer([&] {
-                    ready.wait();
+                killer = TestThread([&, ready] {
+                    ready.get();
                     write_file_atomic(die_file, "die\n");
                     if ((iter % 2) == 1)
                     {
