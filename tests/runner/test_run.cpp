@@ -5,6 +5,7 @@
 // writes. The start-boundary tests also start a helper process.
 
 #include "run_support.hpp"
+#include "run_controls_support.hpp"
 #include "launch_test_util.hpp"
 
 #include "vehicle_sil/runner/detail/run_detail.hpp"
@@ -2742,6 +2743,53 @@ TEST_CASE(run_socket_dir_cleans_only_matching_sockets_and_resists_tampering)
         CHECK(!fs::exists(created));
     }
 #endif
+}
+
+TEST_CASE(note_time_tells_settled_pauses_without_an_event_stream)
+{
+    using namespace vehicle_sil::runner::detail;
+    vehicle_sil::runner::test::run_controls_support::Told told(true, false, false);
+    RunControls& controls = told.controls;
+    RunPlan plan;
+    plan.check.config.emplace();
+    RunObservers observers;
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunNotes notes(ctx, participants);
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(options);
+    ParticipantRuntime peer(vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    peer.set_step_handler([](SimTime, SimDuration) {});
+    attach_controller(controls.time(), controller, 10, std::nullopt);
+
+    // Force the order where Running is published before the gate settles at zero.
+    controls.set_phase(Phase::Running);
+    CHECK(!told.states.back().paused_at_ns);
+    vehicle_sil::unit::start_together(controller, {&peer}, 30s);
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == SimTime{});
+    notes.note_time(controller, TimeNote::Start);
+    CHECK(told.states.back() == controls.state());
+    CHECK(told.states.back().paused && told.states.back().paused_at_ms == 0 && told.states.back().paused_at_ns == 0);
+    const auto count = told.states.size();
+    notes.note_time(controller, TimeNote::Poll);
+    CHECK(told.states.size() == count);
+
+    controller.run_until(SimTime{} + 20ms);
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == SimTime{} + 20ms);
+    notes.note_time(controller, TimeNote::Poll);
+    CHECK(told.states.back() == controls.state());
+    CHECK(told.states.back().paused_at_ns == 20'000'000);
+
+    controls.time().detach();
+    controller.stop("test done");
+    peer.stop("test done");
 }
 
 TEST_CASE(note_time_emits_time_and_state_from_one_gate_snapshot)

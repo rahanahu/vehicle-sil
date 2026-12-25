@@ -68,8 +68,8 @@ enum class TimeNote
 }
 
 /// What has been written as events of `serve` / `serve --once`, so that each thing is written once
-/// and the time not too often. Without an event stream (`RunContext::events` is null) every call
-/// does nothing.
+/// and the time not too often. Without an event stream, note_time() still publishes changes to
+/// the state observer of the run.
 ///
 /// Threads and locks: the main thread only, for all of it (the state below and the RunOutcome
 /// it is shown). No lock of its own; the RunEvents keep themselves.
