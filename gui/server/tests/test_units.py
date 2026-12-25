@@ -1133,10 +1133,11 @@ def test_process_ask_to_stop_posix_and_windows_delivery_status(monkeypatch) -> N
                 [
                     sys.executable,
                     "-c",
-                    "import signal, sys, time\n"
-                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                    "import os, signal, sys\n"
+                    "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
                     "sys.stdout.write('armed\\n'); sys.stdout.flush()\n"
-                    "time.sleep(60)\n",
+                    "signal.sigwait({signal.SIGTERM})\n"
+                    "os._exit(0)\n",
                 ],
                 cwd=None,
                 stdin=False,
@@ -1156,14 +1157,14 @@ def test_process_ask_to_stop_posix_and_windows_delivery_status(monkeypatch) -> N
                 await process.wait_bounded(proc, process.KILL_WAIT_S)
                 process.close_pipes(proc)
 
-        for err in (PermissionError("denied"), OSError("einval")):
-            with monkeypatch.context() as m:
-                m.setattr(process, "WINDOWS", False)
-                m.setattr(os, "killpg", lambda _pid, _sig, exc=err: (_ for _ in ()).throw(exc))
-                live_stub = SimpleNamespace(pid=99999, returncode=None)
-                dead_stub = SimpleNamespace(pid=99999, returncode=0)
-                assert process.ask_to_stop(live_stub) is False  # type: ignore[arg-type]
-                assert process.ask_to_stop(dead_stub) is True  # type: ignore[arg-type]
+            for err in (PermissionError("denied"), OSError("einval")):
+                with monkeypatch.context() as m:
+                    m.setattr(process, "WINDOWS", False)
+                    m.setattr(os, "killpg", lambda _pid, _sig, exc=err: (_ for _ in ()).throw(exc))
+                    live_stub = SimpleNamespace(pid=99999, returncode=None)
+                    dead_stub = SimpleNamespace(pid=99999, returncode=0)
+                    assert process.ask_to_stop(live_stub) is False  # type: ignore[arg-type]
+                    assert process.ask_to_stop(dead_stub) is True  # type: ignore[arg-type]
 
         # 2. Windows path (mocked):
         #    - already-exited proc returns True without calling os.kill;
@@ -1201,6 +1202,7 @@ def test_process_ask_to_stop_posix_and_windows_delivery_status(monkeypatch) -> N
 
 
 def test_process_kill_tree_windows_suppresses_taskkill_and_proc_kill_errors(monkeypatch) -> None:
+    import signal
     import subprocess
     from types import SimpleNamespace
 
@@ -1218,13 +1220,13 @@ def test_process_kill_tree_windows_suppresses_taskkill_and_proc_kill_errors(monk
 
         m.setattr(subprocess, "run", fake_run)
 
-        # Already-exited process returns True and never invokes taskkill or proc.kill().
+        # Already-exited process returns False (no force-kill delivered) and never invokes taskkill or proc.kill().
         exited_proc = SimpleNamespace(
             pid=100,
             returncode=0,
             kill=lambda: (_ for _ in ()).throw(AssertionError("unexpected proc.kill on exited child")),
         )
-        assert process.kill_tree(exited_proc) is True  # type: ignore[arg-type]
+        assert process.kill_tree(exited_proc) is False  # type: ignore[arg-type]
         assert run_calls == []
 
         # TimeoutExpired and OSError from taskkill are suppressed; fallback proc.kill() runs and returns True.
@@ -1256,14 +1258,14 @@ def test_process_kill_tree_windows_suppresses_taskkill_and_proc_kill_errors(monk
         )
         assert process.kill_tree(already_killed_win) is True  # type: ignore[arg-type]
 
-        # When taskkill fails (rc != 0), ProcessLookupError -> True while PermissionError/OSError on a live child -> False.
+        # When taskkill fails (rc != 0), ProcessLookupError / PermissionError / OSError all return False.
         run_rc = 1
         vanished_proc = SimpleNamespace(
             pid=301,
             returncode=None,
             kill=lambda: (_ for _ in ()).throw(ProcessLookupError()),
         )
-        assert process.kill_tree(vanished_proc) is True  # type: ignore[arg-type]
+        assert process.kill_tree(vanished_proc) is False  # type: ignore[arg-type]
         for proc_err in (PermissionError("WinError 5: Access is denied"), OSError("invalid handle")):
             refused_proc = SimpleNamespace(
                 pid=303,
@@ -1272,13 +1274,17 @@ def test_process_kill_tree_windows_suppresses_taskkill_and_proc_kill_errors(monk
             )
             assert process.kill_tree(refused_proc) is False  # type: ignore[arg-type]
 
-    # POSIX path: os.killpg success or ProcessLookupError -> True; PermissionError/OSError -> has_exited(proc).
+    # POSIX path: os.killpg still signals exited leader's group for descendant cleanup, returning True only when
+    # the leader had not yet exited; ProcessLookupError / PermissionError / OSError -> False.
+    assert process._USE_EXIT_PROTOCOL is (sys.version_info < (3, 14))
     if sys.platform != "win32":
         with monkeypatch.context() as m:
             m.setattr(process, "WINDOWS", False)
             killpg_exc: BaseException | None = None
+            killpg_calls: list[tuple[int, int]] = []
 
-            def fake_killpg(_pid: int, _sig: int) -> None:
+            def fake_killpg(pid: int, sig: int) -> None:
+                killpg_calls.append((pid, sig))
                 if killpg_exc is not None:
                     raise killpg_exc
 
@@ -1286,12 +1292,14 @@ def test_process_kill_tree_windows_suppresses_taskkill_and_proc_kill_errors(monk
             live_posix = SimpleNamespace(pid=401, returncode=None)
             dead_posix = SimpleNamespace(pid=402, returncode=0)
             assert process.kill_tree(live_posix) is True  # type: ignore[arg-type]
+            assert process.kill_tree(dead_posix) is False  # type: ignore[arg-type]
+            assert killpg_calls == [(401, signal.SIGKILL), (402, signal.SIGKILL)]
             killpg_exc = ProcessLookupError()
-            assert process.kill_tree(live_posix) is True  # type: ignore[arg-type]
+            assert process.kill_tree(live_posix) is False  # type: ignore[arg-type]
             for err in (PermissionError("denied"), OSError("eperm")):
                 killpg_exc = err
                 assert process.kill_tree(live_posix) is False  # type: ignore[arg-type]
-                assert process.kill_tree(dead_posix) is True  # type: ignore[arg-type]
+                assert process.kill_tree(dead_posix) is False  # type: ignore[arg-type]
 
 
 def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
@@ -1304,21 +1312,26 @@ def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
             proc = await process.start([sys.executable, "-c", "import time; time.sleep(60)"], cwd=None, stdin=False)
             pid = proc.pid
             try:
-                assert await process.kill_tree_bounded(proc, timeout_s=scaled(2.0))
+                assert await process.kill_tree_bounded(proc, timeout_s=scaled(2.0)) is True
                 assert await process.wait_bounded(proc, scaled(5.0))
                 assert wait_until(lambda: not alive(pid), 5)
-                # Group already gone -> ProcessLookupError -> True.
-                assert await process.kill_tree_bounded(proc, timeout_s=scaled(1.0))
+                # Group already gone / leader already exited -> False (no force-kill delivered to a live target).
+                assert await process.kill_tree_bounded(proc, timeout_s=scaled(1.0)) is False
             finally:
                 process.close_pipes(proc)
 
             with monkeypatch.context() as m:
                 m.setattr(process, "WINDOWS", False)
+                bounded_killpg_calls: list[int] = []
+                m.setattr(os, "killpg", lambda pid, _sig: bounded_killpg_calls.append(pid))
+                dead_group_stub = SimpleNamespace(pid=88888, returncode=0)
+                assert await process.kill_tree_bounded(dead_group_stub) is False  # type: ignore[arg-type]
+                assert bounded_killpg_calls == [88888]
                 m.setattr(os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
                 live_stub = SimpleNamespace(pid=99999, returncode=None)
                 dead_stub = SimpleNamespace(pid=99999, returncode=0)
                 assert not await process.kill_tree_bounded(live_stub)  # type: ignore[arg-type]
-                assert await process.kill_tree_bounded(dead_stub)  # type: ignore[arg-type]
+                assert not await process.kill_tree_bounded(dead_stub)  # type: ignore[arg-type]
 
         # 2. Windows path (mocked):
         #    (a) already-exited proc never spawns taskkill;
@@ -1365,9 +1378,9 @@ def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
 
             m.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
-            # (a) Already-exited parent PID must never be passed to taskkill.
+            # (a) Already-exited parent PID must never be passed to taskkill and returns False.
             exited_proc = SimpleNamespace(pid=111, returncode=0, kill=lambda: (_ for _ in ()).throw(AssertionError("unexpected kill")))
-            assert await process.kill_tree_bounded(exited_proc, timeout_s=0.05)  # type: ignore[arg-type]
+            assert not await process.kill_tree_bounded(exited_proc, timeout_s=0.05)  # type: ignore[arg-type]
             assert taskkill_calls == []
 
             # (b) Hung taskkill times out without stalling concurrent event-loop work;
@@ -1403,9 +1416,8 @@ def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
             assert kill_attempts == 1
             assert taskkill_calls[-1] == ("taskkill", "/T", "/F", "/PID", "222")
 
-            # (c) Non-zero taskkill while fallback proc.kill() is refused -> False;
-            #     fallback proc.kill() succeeding without raising (before returncode updates asynchronously) -> True;
-            #     concurrent exit (ProcessLookupError) -> True.
+            # (c) Non-zero taskkill while fallback proc.kill() is refused or target already vanished -> False;
+            #     fallback proc.kill() succeeding without raising (before returncode updates asynchronously) -> True.
             mode = "fail"
             assert not await process.kill_tree_bounded(stuck_proc, timeout_s=0.1)  # type: ignore[arg-type]
             fallback_kills = 0
@@ -1422,7 +1434,7 @@ def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
                 returncode=None,
                 kill=lambda: (_ for _ in ()).throw(ProcessLookupError()),
             )
-            assert await process.kill_tree_bounded(vanished_proc, timeout_s=0.1)  # type: ignore[arg-type]
+            assert not await process.kill_tree_bounded(vanished_proc, timeout_s=0.1)  # type: ignore[arg-type]
 
             # (d) Succeeding taskkill -> True (even when proc.returncode has not updated yet).
             mode = "ok"
@@ -1444,6 +1456,218 @@ def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
                 assert await process.wait_bounded(real_child, scaled(5.0))
             finally:
                 process.close_pipes(real_child)
+
+    asyncio.run(main())
+
+
+def test_process_windows_cpython_popen_terminate_winerror5_and_os_process_gone(monkeypatch) -> None:
+    """Exercises `os_process_gone`, `kill_tree`, and `kill_tree_bounded` against CPython's stdlib Windows
+    `Popen.terminate()` semantics (`PermissionError` / `WinError 5` swallowed into `Popen.returncode = rc`
+    when the child already exited before IOCP updates `Process.returncode`)."""
+    from conftest import scaled
+    import subprocess
+    from types import SimpleNamespace
+
+    sub_src = Path(subprocess.__file__).read_text(encoding="utf-8")
+    s_i = sub_src.index("        def terminate(self):")
+    e_i = sub_src.index("        kill = terminate", s_i) + len("        kill = terminate\n")
+    ns: dict[str, object] = {}
+    exec("class _WinPopenExt:\n" + "\n".join(line[4:] for line in sub_src[s_i:e_i].splitlines()) + "\n", ns)
+    win_terminate = getattr(ns["_WinPopenExt"], "terminate")
+
+    class FakeWinApi:
+        WAIT_OBJECT_0 = 0
+        WAIT_TIMEOUT = 258
+        STILL_ACTIVE = 259
+
+        def __init__(self, rc: int | None = None, *, deny_live: bool = False) -> None:
+            self.rc = rc
+            self.deny_live = deny_live
+            self.terminate_calls = 0
+
+        def WaitForSingleObject(self, _handle: int, _ms: int) -> int:
+            return self.WAIT_TIMEOUT if self.rc is None else self.WAIT_OBJECT_0
+
+        def GetExitCodeProcess(self, _handle: int) -> int:
+            return self.STILL_ACTIVE if self.rc is None else self.rc
+
+        def TerminateProcess(self, _handle: int, code: int) -> None:
+            self.terminate_calls += 1
+            if self.rc is not None or self.deny_live:
+                err = PermissionError(13, "Access is denied")
+                err.winerror = 5  # type: ignore[attr-defined]
+                raise err
+            self.rc = code
+
+    class WinPopenStub:
+        def __init__(self, rc: int | None = None, *, deny_live: bool = False, hide_poll_once: bool = False) -> None:
+            self._handle = 4242
+            self.returncode: int | None = None
+            self.winapi = FakeWinApi(rc, deny_live=deny_live)
+            self._hide_poll_once = hide_poll_once
+
+        def poll(self) -> int | None:
+            if self._hide_poll_once:
+                self._hide_poll_once = False
+                return None
+            if self.returncode is None and self.winapi.WaitForSingleObject(self._handle, 0) == self.winapi.WAIT_OBJECT_0:
+                self.returncode = self.winapi.GetExitCodeProcess(self._handle)
+            return self.returncode
+
+        def terminate(self) -> None:
+            globs = dict(win_terminate.__globals__)
+            globs["_winapi"] = self.winapi
+            bound = type(win_terminate)(
+                win_terminate.__code__, globs, win_terminate.__name__, win_terminate.__defaults__, win_terminate.__closure__
+            )
+            bound(self)
+
+        kill = terminate
+
+    class WinAsyncProcStub:
+        def __init__(
+            self,
+            pid: int,
+            rc: int | None = None,
+            *,
+            deny_live: bool = False,
+            hide_poll_once: bool = False,
+        ) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.popen = WinPopenStub(rc, deny_live=deny_live, hide_poll_once=hide_poll_once)
+            self._transport = SimpleNamespace(_proc=self.popen, close=lambda: None)
+
+        def kill(self) -> None:
+            self.popen.kill()
+
+    async def main() -> None:
+        with monkeypatch.context() as m:
+            m.setattr(process, "WINDOWS", True)
+            sync_tk_calls: list[list[str]] = []
+            async_tk_calls: list[tuple[object, ...]] = []
+            tk_rc = 128
+            on_taskkill: object = None
+
+            def fake_run(cmd, **_kw):
+                sync_tk_calls.append(list(cmd))
+                if callable(on_taskkill):
+                    on_taskkill()
+                return SimpleNamespace(returncode=tk_rc)
+
+            class FakeTkProc:
+                def __init__(self, code: int) -> None:
+                    self.returncode: int | None = None
+                    self._code = code
+                    self._transport = SimpleNamespace(close=lambda: None)
+
+                def kill(self) -> None:
+                    self.returncode = 1
+
+                async def wait(self) -> int:
+                    if callable(on_taskkill):
+                        on_taskkill()
+                    self.returncode = self._code
+                    return self._code
+
+            async def fake_exec(*argv, **_kw):
+                async_tk_calls.append(argv)
+                return FakeTkProc(tk_rc)
+
+            m.setattr(subprocess, "run", fake_run)
+            m.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+            # 1. Already-exited Win32 child (before IOCP updates proc.returncode): os_process_gone is True via poll(),
+            #    and both kill_tree & kill_tree_bounded return False without spawning taskkill or calling TerminateProcess.
+            for pre_rc in (0, 1, 0xC0000135, 0xC0000005):
+                dead_sync = WinAsyncProcStub(4100, rc=pre_rc)
+                assert process.os_process_gone(dead_sync) is True  # type: ignore[arg-type]
+                assert process.kill_tree(dead_sync) is False  # type: ignore[arg-type]
+                assert dead_sync.popen.winapi.terminate_calls == 0
+
+                dead_async = WinAsyncProcStub(4101, rc=pre_rc)
+                assert await process.kill_tree_bounded(dead_async, timeout_s=0.1) is False  # type: ignore[arg-type]
+                assert dead_async.popen.winapi.terminate_calls == 0
+            assert sync_tk_calls == [] and async_tk_calls == []
+
+            # 2. Microsecond race: child is still alive at initial os_process_gone(), exits during taskkill (rc=128),
+            #    and even if post-taskkill poll() misses the microsecond window so CPython Popen.terminate() catches
+            #    WinError 5 and sets popen.returncode = rc without raising, kill_tree / kill_tree_bounded return False!
+            for race_rc in (1, 0xC0000005, 0xC0000135):
+                race_sync = WinAsyncProcStub(4200, rc=None)
+
+                def _exit_during_tk_sync(p: WinAsyncProcStub = race_sync, c: int = race_rc) -> None:
+                    p.popen.winapi.rc = c
+                    p.popen._hide_poll_once = True
+
+                on_taskkill = _exit_during_tk_sync
+                assert process.os_process_gone(race_sync) is False  # type: ignore[arg-type]
+                assert process.kill_tree(race_sync) is False  # type: ignore[arg-type]
+                assert race_sync.popen.winapi.terminate_calls == 1
+                assert race_sync.popen.returncode == race_rc
+                assert race_sync.returncode is None
+                assert process.os_process_gone(race_sync) is True  # type: ignore[arg-type]
+
+                race_async = WinAsyncProcStub(4201, rc=None)
+
+                def _exit_during_tk_async(p: WinAsyncProcStub = race_async, c: int = race_rc) -> None:
+                    p.popen.winapi.rc = c
+                    p.popen._hide_poll_once = True
+
+                on_taskkill = _exit_during_tk_async
+                assert process.os_process_gone(race_async) is False  # type: ignore[arg-type]
+                assert await process.kill_tree_bounded(race_async, timeout_s=0.1) is False  # type: ignore[arg-type]
+                assert race_async.popen.winapi.terminate_calls == 1
+                assert race_async.popen.returncode == race_rc
+                assert race_async.returncode is None
+                assert process.os_process_gone(race_async) is True  # type: ignore[arg-type]
+
+            on_taskkill = None
+
+            # 3. Live Win32 child where taskkill fails (128) and fallback Popen.terminate() succeeds:
+            #    TerminateProcess sets kernel exit code 1 while popen.returncode stays None -> returns True.
+            live_fb_sync = WinAsyncProcStub(4300, rc=None)
+            assert process.kill_tree(live_fb_sync) is True  # type: ignore[arg-type]
+            assert live_fb_sync.popen.returncode is None and live_fb_sync.popen.winapi.rc == 1
+
+            live_fb_async = WinAsyncProcStub(4301, rc=None)
+            assert await process.kill_tree_bounded(live_fb_async, timeout_s=0.1) is True  # type: ignore[arg-type]
+            assert live_fb_async.popen.returncode is None and live_fb_async.popen.winapi.rc == 1
+
+            # 4. Live Win32 child where taskkill fails (128) and TerminateProcess raises WinError 5 with STILL_ACTIVE:
+            denied_sync = WinAsyncProcStub(4400, rc=None, deny_live=True)
+            assert process.kill_tree(denied_sync) is False  # type: ignore[arg-type]
+            denied_async = WinAsyncProcStub(4401, rc=None, deny_live=True)
+            assert await process.kill_tree_bounded(denied_async, timeout_s=0.1) is False  # type: ignore[arg-type]
+
+            # 5. Live Win32 child where taskkill succeeds (rc=0): returns True without calling fallback TerminateProcess.
+            tk_rc = 0
+            tk_win_sync = WinAsyncProcStub(4500, rc=None)
+            assert process.kill_tree(tk_win_sync) is True  # type: ignore[arg-type]
+            assert tk_win_sync.popen.winapi.terminate_calls == 0
+            tk_win_async = WinAsyncProcStub(4501, rc=None)
+            assert await process.kill_tree_bounded(tk_win_async, timeout_s=0.1) is True  # type: ignore[arg-type]
+            assert tk_win_async.popen.winapi.terminate_calls == 0
+
+        # 6. POSIX os_process_gone + mocked-Windows real POSIX child (must NOT call destructive POSIX Popen.poll()).
+        if sys.platform != "win32":
+            real_p = await process.start([sys.executable, "-c", "import time; time.sleep(60)"], cwd=None, stdin=False)
+            try:
+                inner_real = real_p._transport._proc  # type: ignore[attr-defined]
+                orig_poll = inner_real.poll
+                inner_real.poll = lambda: (_ for _ in ()).throw(AssertionError("POSIX Popen.poll must not be called"))
+                try:
+                    assert process.os_process_gone(real_p) is False
+                    with monkeypatch.context() as m:
+                        m.setattr(process, "WINDOWS", True)
+                        assert process.os_process_gone(real_p) is False
+                finally:
+                    inner_real.poll = orig_poll
+                assert process.kill_tree(real_p) is True
+                assert await process.wait_bounded(real_p, scaled(5.0))
+                assert process.os_process_gone(real_p) is True
+            finally:
+                process.close_pipes(real_p)
 
     asyncio.run(main())
 

@@ -28,8 +28,8 @@ POSIX = sys.platform != "win32"
 
 
 def _derive_stop_all_complete(results: tuple[DirectXlStopResult, ...] | list[DirectXlStopResult]) -> bool:
-    """Canonical `stop-all` `complete` rule across `(request, release)` pairs."""
-    return all(r.release == "released" and r.request in ("sent", "not-sent", "already-ending") for r in results)
+    """Canonical `stop-all` `complete` rule: confirmed termination and resource release across all targets."""
+    return all(r.release == "released" for r in results)
 
 
 SEL_A1 = DirectXlSelection(
@@ -566,6 +566,76 @@ def test_real_fake_xl_multi_instance_virtual_bus_crosstalk_and_fault_stop_race(
         assert snap_pre_real.terminal_reason == "exited-before-ready"
         assert snap_pre_real.error is not None and "device removed" in snap_pre_real.error
         assert res_pre_real.error == snap_pre_real.error
+
+        # Real unmocked `pidfd` / `/proc/<pid>/stat` + `kill_all()` race against post-diagnostic C++ device-loss `exit 1`:
+        # When the kernel child has already exited 1 (zombie / pre-callback reap) before asyncio reads buffered `stderr`
+        # or processes `waitpid`, `owner.kill_all()` MUST still drain the buffered device-loss fault line and classify
+        # as `runtime-fault` with `force_kill_succeeded=False` (never `ended` / `force-stopped` / `error=None`), then
+        # allow clean reopen! Falls back to `/proc/<pid>/stat` when `os.pidfd_open` is absent on portable Linux Python.
+        if POSIX and (hasattr(os, "pidfd_open") or Path("/proc/self/stat").is_file()):
+            import select
+            import time
+
+            clean_fake_xl_env.setenv("VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS", str(max(400, int(scaled(0.5) * 1000))))
+            for emergency in (False, True):
+                ow_pidfd = DirectXlOwner(instance=f"G-real-pidfd-{int(emergency)}")
+                d_pidfd = ow_pidfd.start(ROW_DIAG, fake_bin, SEL_P1)
+                try:
+                    assert await d_pidfd.wait_ready(timeout_s=scaled(10.0)) is True
+                    diag_pidfd = await d_pidfd.wait_diagnostic(timeout_s=scaled(10.0))
+                    assert diag_pidfd == DirectXlDiagnosticResult(
+                        outcome="timed_out", correlation=1, correlation_hex="0x01"
+                    )
+                    if emergency:
+                        proc_real = d_pidfd._record.proc
+                        assert proc_real is not None
+                        if hasattr(os, "pidfd_open"):
+                            pfd = os.pidfd_open(proc_real.pid)
+                            try:
+                                readable, _, _ = select.select([pfd], [], [], scaled(10.0))
+                                assert readable
+                                assert proc_real.returncode is None
+                                ow_pidfd.kill_all()
+                            finally:
+                                os.close(pfd)
+                        else:
+                            stat_path = Path(f"/proc/{proc_real.pid}/stat")
+                            deadline = time.monotonic() + scaled(10.0)
+                            observed_exit = False
+                            while time.monotonic() < deadline:
+                                try:
+                                    txt = stat_path.read_text(encoding="utf-8")
+                                except FileNotFoundError:
+                                    observed_exit = True
+                                    break
+                                rparen = txt.rfind(")")
+                                if rparen > 0 and txt[rparen + 2 : rparen + 3] == "Z":
+                                    observed_exit = True
+                                    break
+                                time.sleep(0.0005)
+                            assert observed_exit, "timed out waiting for fake-XL child kernel exit"
+                            assert proc_real.returncode is None
+                            ow_pidfd.kill_all()
+                    snap_pidfd = await d_pidfd.wait_closed(timeout_s=scaled(10.0))
+                    assert snap_pidfd.released is True
+                    assert snap_pidfd.exit_code == 1
+                    assert snap_pidfd.force_kill_attempted is emergency
+                    assert snap_pidfd.force_kill_succeeded is (False if emergency else None)
+                    assert snap_pidfd.state == "failed"
+                    assert snap_pidfd.terminal_reason == "runtime-fault"
+                    assert snap_pidfd.diagnostic_result == diag_pidfd
+                    assert snap_pidfd.error is not None and "device lost (fake)" in snap_pidfd.error
+                    assert snap_pidfd.fault_reason == snap_pidfd.error
+                finally:
+                    if not d_pidfd.snapshot().released:
+                        ow_pidfd.kill_all()
+                        await d_pidfd.wait_closed(timeout_s=scaled(5.0))
+
+            clean_fake_xl_env.delenv("VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS", raising=False)
+            ow_reopen = DirectXlOwner(instance="G-real-pidfd-reopen")
+            d_reopen = ow_reopen.start(ROW_DIAG, fake_bin, SEL_P1)
+            assert await d_reopen.wait_ready(timeout_s=scaled(10.0)) is True
+            assert (await ow_reopen.stop(d_reopen.target, timeout_s=scaled(10.0))).exit_code == 0
 
     asyncio.run(scenario())
 

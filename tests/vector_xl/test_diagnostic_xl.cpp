@@ -936,7 +936,10 @@ TEST_CASE(diagnostic_xl_stop_on_stdin_eof_and_classifiers)
         }
 
         // Named FIFO opened O_RDWR holds a self-writer reference (cannot reach EOF) and must be rejected
-        // with exit 3 and 0 activations, whereas O_RDONLY | O_NONBLOCK is accepted and detects writer close.
+        // with exit 3 and 0 activations; on Linux, O_PATH FIFO descriptors report O_ACCMODE == O_RDONLY
+        // yet cannot poll POLLHUP (reporting POLLNVAL) and must likewise be rejected with exit 3 when
+        // --stop-on-stdin-eof is enabled while remaining ignored when --stop-on-stdin-eof is omitted;
+        // normal O_RDONLY | O_NONBLOCK FIFOs (both pre-closed and live) are accepted and recover cleanly.
         {
             const auto fifoPath =
                 std::filesystem::temp_directory_path() /
@@ -991,6 +994,130 @@ TEST_CASE(diagnostic_xl_stop_on_stdin_eof_and_classifiers)
                 ::close(rdwrFd);
             }
 
+#ifdef O_PATH
+            {
+                const int preRdFd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
+                const int preWrFd = ::open(fifoPath.c_str(), O_WRONLY | O_NONBLOCK);
+                const int pathFd = ::open(fifoPath.c_str(), O_PATH);
+                CHECK(preRdFd >= 0);
+                CHECK(preWrFd >= 0);
+                CHECK(pathFd >= 0);
+                if (preWrFd >= 0)
+                {
+                    ::close(preWrFd);
+                }
+
+                if (pathFd >= 0)
+                {
+                    CHECK(!fd_is_dedicated_pipe(pathFd));
+                    CHECK(!poll_fd_pipe_eof(pathFd));
+
+                    const int savedStdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+                    CHECK(savedStdin >= 0);
+                    if (savedStdin >= 0)
+                    {
+                        struct RestoreStdin
+                        {
+                            int saved;
+                            ~RestoreStdin()
+                            {
+                                (void)::dup2(saved, STDIN_FILENO);
+                                ::close(saved);
+                            }
+                        } restoreStdin{savedStdin};
+
+                        CHECK_EQ(::dup2(pathFd, STDIN_FILENO), STDIN_FILENO);
+
+                        // With --stop-on-stdin-eof: rejected immediately with exit 3, 0 activations, 0 TX frames.
+                        {
+                            fake_xl::reset();
+                            fake_xl::TestNode observer(kVirtual1Idx);
+                            DirectXlOptions opts = virtual1_options();
+                            opts.stop_on_stdin_eof = true;
+                            CapturedIo io;
+                            const int exitCode = run_direct_xl(opts, io.make_config());
+                            CHECK_EQ(exitCode, kExitSetupFailed);
+                            CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+                            CHECK(!observer.receive(0ms).has_value());
+                            CHECK_EQ(io.ready_count, 0u);
+                            CHECK(io.all_stdout().empty());
+                            CHECK(io.all_stderr().find("dedicated pipe") != std::string::npos);
+                            CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+                        }
+
+                        // Without --stop-on-stdin-eof: stdin is ignored, session runs and stops cleanly on request.
+                        {
+                            fake_xl::reset();
+                            fake_xl::TestNode responder(kVirtual1Idx);
+                            CapturedIo io;
+                            std::atomic<bool> stop{false};
+                            int exitCode = -1;
+                            std::thread runner(
+                                [&] { exitCode = run_direct_xl(virtual1_options(), io.make_config(20ms, &stop)); });
+                            CHECK(io.wait_ready());
+                            const auto req = responder.receive(scaled_timeout(3000ms));
+                            CHECK(req.has_value());
+                            if (req)
+                            {
+                                responder.send(fake_xl::Frame{kResponseId, false, false, 1, {req->data[0]}});
+                            }
+                            const auto diagLine = io.wait_result_line();
+                            CHECK(diagLine.has_value());
+                            if (diagLine)
+                            {
+                                CHECK(*diagLine == "[diagnostic] result=succeeded correlation=0x01\n");
+                            }
+                            stop.store(true, std::memory_order_release);
+                            runner.join();
+                            CHECK_EQ(exitCode, kExitOk);
+                            CHECK_EQ(fake_xl::activations(kVirtual1Idx), 1u);
+                            CHECK_EQ(io.ready_count, 1u);
+                            CHECK(io.all_stderr().empty());
+                            CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+                        }
+                    }
+                    ::close(pathFd);
+                }
+
+                if (preRdFd >= 0)
+                {
+                    CHECK(fd_is_dedicated_pipe(preRdFd));
+                    CHECK(poll_fd_pipe_eof(preRdFd));
+
+                    fake_xl::reset();
+                    fake_xl::TestNode observer(kVirtual1Idx);
+                    const int savedStdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+                    CHECK(savedStdin >= 0);
+                    if (savedStdin >= 0)
+                    {
+                        struct RestoreStdin
+                        {
+                            int saved;
+                            ~RestoreStdin()
+                            {
+                                (void)::dup2(saved, STDIN_FILENO);
+                                ::close(saved);
+                            }
+                        } restoreStdin{savedStdin};
+
+                        CHECK_EQ(::dup2(preRdFd, STDIN_FILENO), STDIN_FILENO);
+                        DirectXlOptions opts = virtual1_options();
+                        opts.stop_on_stdin_eof = true;
+                        CapturedIo io;
+                        const int exitCode = run_direct_xl(opts, io.make_config());
+                        CHECK_EQ(exitCode, kExitOk);
+                        CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+                        CHECK(!observer.receive(0ms).has_value());
+                        CHECK_EQ(io.ready_count, 0u);
+                        CHECK(io.all_stdout().empty());
+                        CHECK(io.all_stderr().empty());
+                        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+                    }
+                    ::close(preRdFd);
+                }
+            }
+#endif
+
             const int rdonlyFd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
             CHECK(rdonlyFd >= 0);
             if (rdonlyFd >= 0)
@@ -1001,8 +1128,59 @@ TEST_CASE(diagnostic_xl_stop_on_stdin_eof_and_classifiers)
                 if (wrFd >= 0)
                 {
                     CHECK(!poll_fd_pipe_eof(rdonlyFd));
-                    ::close(wrFd);
-                    CHECK(poll_fd_pipe_eof(rdonlyFd));
+
+                    // Clean next-run recovery on the same channel with a live O_RDONLY FIFO:
+                    // starts, exchanges 0x701 -> 0x709, and stops with exit 0 when wrFd closes.
+                    fake_xl::reset();
+                    fake_xl::TestNode responder(kVirtual1Idx);
+                    const int savedStdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+                    CHECK(savedStdin >= 0);
+                    if (savedStdin >= 0)
+                    {
+                        struct RestoreStdin
+                        {
+                            int saved;
+                            ~RestoreStdin()
+                            {
+                                (void)::dup2(saved, STDIN_FILENO);
+                                ::close(saved);
+                            }
+                        } restoreStdin{savedStdin};
+
+                        CHECK_EQ(::dup2(rdonlyFd, STDIN_FILENO), STDIN_FILENO);
+                        DirectXlOptions opts = virtual1_options();
+                        opts.stop_on_stdin_eof = true;
+                        CapturedIo io;
+                        int exitCode = -1;
+                        std::thread runner([&] { exitCode = run_direct_xl(opts, io.make_config(20ms)); });
+                        CHECK(io.wait_ready());
+                        const auto req = responder.receive(scaled_timeout(3000ms));
+                        CHECK(req.has_value());
+                        if (req)
+                        {
+                            responder.send(fake_xl::Frame{kResponseId, false, false, 1, {req->data[0]}});
+                        }
+                        const auto diagLine = io.wait_result_line();
+                        CHECK(diagLine.has_value());
+                        if (diagLine)
+                        {
+                            CHECK(*diagLine == "[diagnostic] result=succeeded correlation=0x01\n");
+                        }
+                        CHECK(fake_xl::port_state(kVirtual1Idx).open);
+
+                        ::close(wrFd);
+                        runner.join();
+                        CHECK_EQ(exitCode, kExitOk);
+                        CHECK(poll_fd_pipe_eof(rdonlyFd));
+                        CHECK_EQ(io.ready_count, 1u);
+                        CHECK(io.all_stderr().empty());
+                        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+                    }
+                    else
+                    {
+                        ::close(wrFd);
+                        CHECK(poll_fd_pipe_eof(rdonlyFd));
+                    }
                 }
                 ::close(rdonlyFd);
             }

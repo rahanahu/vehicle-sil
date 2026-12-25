@@ -44,8 +44,8 @@ POSIX = sys.platform != "win32"
 
 
 def _derive_stop_all_complete(results: tuple[DirectXlStopResult, ...] | list[DirectXlStopResult]) -> bool:
-    """Canonical `stop-all` `complete` rule across `(request, release)` pairs."""
-    return all(r.release == "released" and r.request in ("sent", "not-sent", "already-ending") for r in results)
+    """Canonical `stop-all` `complete` rule: confirmed termination and resource release across all targets."""
+    return all(r.release == "released" for r in results)
 
 # Canonical test selections matching fake XL default channels and distinct hardware/virtual combinations.
 SEL_A1 = DirectXlSelection(
@@ -212,34 +212,50 @@ def _crash_with_signal(sig_num):
     os.kill(os.getpid(), sig_num)
 
 
-if hasattr(signal, "SIGTERM"):
+if sys.platform != "win32" and hasattr(signal, "SIGTERM"):
     _sig_r, _sig_w = os.pipe()
     os.set_blocking(_sig_w, False)
+    _usr1_num = int(getattr(signal, "SIGUSR1", -1))
+    _term_num = int(signal.SIGTERM)
 
     def _sigterm_worker():
         while True:
             try:
-                if not os.read(_sig_r, 16):
-                    break
+                raw_sigs = os.read(_sig_r, 32)
             except OSError:
                 break
-            mode = sigterm_mode[0]
-            code = int(sigterm_mode[1])
+            if not raw_sigs:
+                break
+            if _usr1_num in raw_sigs:
+                os._exit(1)
+            if _term_num in raw_sigs:
+                mode = sigterm_mode[0]
+                code = int(sigterm_mode[1])
+                send_msg({"event": "sigterm", "mode": mode})
+                if mode == "exit":
+                    os._exit(code)
+                elif mode == "signal":
+                    _crash_with_signal(code)
+
+    threading.Thread(target=_sigterm_worker, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    if _usr1_num > 0:
+        signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.set_wakeup_fd(_sig_w, warn_on_full_buffer=False)
+elif hasattr(signal, "SIGBREAK"):
+    import queue as _q
+
+    _break_q = _q.SimpleQueue()
+
+    def _sigbreak_worker():
+        while _break_q.get():
+            mode, code = sigterm_mode[0], int(sigterm_mode[1])
             send_msg({"event": "sigterm", "mode": mode})
             if mode == "exit":
                 os._exit(code)
-            elif mode == "signal":
-                _crash_with_signal(code)
 
-    threading.Thread(target=_sigterm_worker, daemon=True).start()
-
-    def _on_sigterm(_signum, _frame):
-        try:
-            os.write(_sig_w, b"T")
-        except OSError:
-            pass
-
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    threading.Thread(target=_sigbreak_worker, daemon=True).start()
+    signal.signal(signal.SIGBREAK, lambda *_: _break_q.put(1))
 
 if "--stop-on-stdin-eof" in orig_argv:
     def _watch_stdin():
@@ -1732,8 +1748,8 @@ def test_cooperative_stop_ignored_force_kill_failure_frozen_result_late_exit_and
             # 2c. Observable cooperative-stop delivery failure (`process.ask_to_stop` -> `False` while child alive):
             #     - First attempt (where force-kill also fails) reports `request="failed", release="remaining",
             #       reason="stop-failed"` (`complete=False`).
-            #     - Explicit retry `stop()` / `stop_all()` (`action="retried"`) where `kill_tree_bounded` SUCCEEDS
-            #       transitions to `request="sent", release="released", reason="force-stopped"` (`complete=True`!).
+            #     - Explicit retry `stop()` / `stop_all()` where `kill_tree_bounded` SUCCEEDS preserves sticky
+            #       `request="failed"` while reaching `release="released", reason="force-stopped"` (`complete=True`!).
             real_ask_to_stop = process.ask_to_stop
             monkeypatch.setattr(process, "ask_to_stop", lambda _p: False)
             d_coop_fail = owner.start(ROW_DIAG, exe, SEL_A1, stop_grace_s=0.05, kill_wait_s=0.05)
@@ -1752,7 +1768,7 @@ def test_cooperative_stop_ignored_force_kill_failure_frozen_result_late_exit_and
             retry_batch = await owner.stop_all(timeout_s=scaled(5.0))
             assert len(retry_batch) == 1
             coop_fail_released = retry_batch[0]
-            assert coop_fail_released.request == "sent"
+            assert coop_fail_released.request == "failed"
             assert coop_fail_released.release == "released"
             assert coop_fail_released.reason == "force-stopped"
             assert coop_fail_released.force_kill_attempted is True
@@ -1841,9 +1857,9 @@ def test_cooperative_stop_ignored_force_kill_failure_frozen_result_late_exit_and
         assert captured_spawn_kwargs[0]["creationflags"] == flag_group
         assert captured_spawn_kwargs[1]["creationflags"] == (flag_group | flag_no_win)
 
-        # 3b. Already-exited parent PID MUST NOT invoke `taskkill` (protects against recycled PID kill):
+        # 3b. Already-exited parent PID MUST NOT invoke `taskkill` (protects against recycled PID kill) and returns False:
         exited_target = FakeProc(pid=7777, returncode=0)
-        assert await process.kill_tree_bounded(exited_target, timeout_s=0.1) is True  # type: ignore[arg-type]
+        assert await process.kill_tree_bounded(exited_target, timeout_s=0.1) is False  # type: ignore[arg-type]
         assert taskkill_calls == []
 
         # 3c. Hanging `taskkill` times out within `timeout_s`, gets killed, returns `False` when target stays alive,
@@ -2111,7 +2127,7 @@ def test_two_phase_stop_all_gate_begin_stop_all_shielded_cancel_and_allowed_flag
             assert r3.matched is True and r3.peer == "DiagBrokenPipe"
             assert r3.request == "failed" and r3.release == "released" and r3.reason == "force-stopped"
             assert r3.force_kill_attempted is True and r3.force_kill_succeeded is True
-            assert _derive_stop_all_complete(direct_results) is False  # D3 had request="failed"
+            assert _derive_stop_all_complete(direct_results) is True  # all D1..D4 confirmed released; r3 keeps request="failed"
 
             # D4 (normal fast exit popped before `h.wait()`): diagnostic_result & peer preserved!
             r4 = by_target[d4.target]
@@ -2411,7 +2427,8 @@ def test_overlapping_stop_preserves_fault_and_setup_failure_and_15_pair_complete
             assert snap_mid3.error == "error: expected serial 12345, found 99999"
 
             # 2. Failed cooperative stop (`ask_to_stop -> False`) WITHOUT force-kill recovery stays `request="failed"`
-            #    across subsequent `stop_all()` (`complete=False`, never overwritten by `"already-ending"`!).
+            #    across subsequent `stop_all()` (never overwritten to `"sent"` or `"already-ending"`), and reaches
+            #    `complete=True` once voluntary termination and resource release are confirmed.
             monkeypatch.setattr(process, "ask_to_stop", lambda _p: False)
             real_kill_bounded = process.kill_tree_bounded
             kill_gate = asyncio.Event()
@@ -2442,7 +2459,7 @@ def test_overlapping_stop_preserves_fault_and_setup_failure_and_15_pair_complete
             obs_after_voluntary = await owner.observe(d_fail_sticky.target, timeout_s=scaled(2.0))
             assert obs_after_voluntary.request == "failed"
             assert obs_after_voluntary.release == "released"
-            assert _derive_stop_all_complete([obs_after_voluntary]) is False
+            assert _derive_stop_all_complete([obs_after_voluntary]) is True
 
             monkeypatch.setattr(process, "ask_to_stop", real_ask)
             monkeypatch.setattr(process, "kill_tree_bounded", real_kill_bounded)
@@ -2630,8 +2647,8 @@ def test_fast_force_kill_refusal_immediate_unreleased_retry_and_delayed_reap_pro
 ) -> None:
     """Verifies fast `kill_tree_bounded -> False` enters `state='unreleased', allowed_stop=True` immediately
     without waiting `kill_wait_s` (allowing immediate explicit retry `stop()`), delayed kernel reap after a
-    succeeding retry promotes `request='failed'` to `'sent'` (`complete=True`), and duplicate `request_stop()`
-    does not overwrite `'initiated'`."""
+    succeeding retry preserves `request='failed'` while settling `release='released'` (`complete=True`), and
+    duplicate `request_stop()` preserves `request='sent'`."""
 
     async def scenario() -> None:
         async with mock_child_harness(tmp_path) as harness:
@@ -2726,13 +2743,13 @@ def test_fast_force_kill_refusal_immediate_unreleased_retry_and_delayed_reap_pro
             retry_results = await owner.stop_all(timeout_s=scaled(5.0))
             assert retry_attempt == 2
             assert len(retry_results) == 1
-            assert retry_results[0].request == "sent"
+            assert retry_results[0].request == "failed"
             assert retry_results[0].release == "released"
             assert retry_results[0].reason == "force-stopped"
             assert retry_results[0].force_kill_succeeded is True
             assert _derive_stop_all_complete(retry_results) is True
 
-            # 3. Duplicate `request_stop()` while stopping preserves `last_stop_action == "initiated"` (`request="sent"`).
+            # 3. Duplicate `request_stop()` while stopping preserves `request == "sent"` on `observe()`.
             monkeypatch.setattr(process, "ask_to_stop", real_ask)
             monkeypatch.setattr(process, "kill_tree_bounded", real_kill_bounded)
             d_dup = owner.start(ROW_DIAG, exe, SEL_A1, stop_grace_s=5.0)
@@ -2859,7 +2876,7 @@ def test_kill_all_no_retry_spin_windows_sibling_isolation_and_post_exit_pipe_dra
             def kill_w2_group() -> None:
                 if POSIX:
                     try:
-                        os.killpg(proc_w2.pid, signal.SIGKILL)
+                        os.killpg(proc_w2.pid, signal.SIGUSR1)
                     except OSError:
                         real_w2_kill()
                 else:
@@ -3012,7 +3029,7 @@ def test_failed_force_kill_exit_preservation_late_fault_teardown_crash_signals_a
 
             # 1b. Failed cooperative stop (`ask_to_stop -> False`) + failed 1st force-kill (`unreleased`) +
             #     explicit retry `stop_all()` where retry force-kill ALSO fails (`False`) while child voluntarily exits `0`:
-            #     MUST keep `force_kill_succeeded=False` and sticky `request="failed"` (`complete=False`)!
+            #     MUST keep `force_kill_succeeded=False` and sticky `request="failed"` while confirming `complete=True`!
             monkeypatch.setattr(process, "ask_to_stop", lambda _p: False)
             d_vol_retry = owner.start(ROW_DIAG, exe, SEL_A1, stop_grace_s=0.03, kill_wait_s=0.5)
             c_vol_retry = await harness.next_child()
@@ -3034,7 +3051,7 @@ def test_failed_force_kill_exit_preservation_late_fault_teardown_crash_signals_a
             assert retry_vol_res[0].exit_code == 0
             assert retry_vol_res[0].force_kill_attempted is True
             assert retry_vol_res[0].force_kill_succeeded is False
-            assert _derive_stop_all_complete(retry_vol_res) is False
+            assert _derive_stop_all_complete(retry_vol_res) is True
             monkeypatch.setattr(process, "ask_to_stop", real_ask)
 
             # 2. `unreleased` child (`force_kill_attempted=True, force_kill_succeeded=False`) later exiting `1` with
@@ -3242,7 +3259,7 @@ def test_post_unreleased_exit_drain_kill_all_delivery_preready_fault_and_clock_g
                             nonlocal killed
                             if not killed:
                                 killed = True
-                                os.killpg(p.pid, signal.SIGKILL)
+                                os.killpg(p.pid, signal.SIGUSR1)
                             else:
                                 raise PermissionError("WinError 5: Access is denied")
 
@@ -3300,6 +3317,7 @@ def test_post_unreleased_exit_drain_kill_all_delivery_preready_fault_and_clock_g
                 assert closed_kaf.terminal_reason == "runtime-fault"
                 assert closed_kaf.fault_reason == "error: device lost before kill"
                 assert closed_kaf.force_kill_succeeded is False
+                assert (await ow_ka_fault.observe(d_kaf.target, timeout_s=scaled(2.0))).request == "failed"
 
             # 3. Pre-`ready` `exit 1` device fault & pre-`ready` `SIGSEGV` crash overlapping `stop()` / mid-spawn
             #    `begin_stop()` preserve `state="failed", terminal_reason="exited-before-ready"` and `error`.
@@ -3409,18 +3427,26 @@ def test_default_spawner_end_to_end_stdin_eof_and_sigterm_paths(tmp_path: Path) 
     with open(tmp_script, "w", encoding="utf-8") as fh:
         fh.write(
             f"#!{sys.executable} -S\n"
-            "import signal, sys, time\n"
+            "import os, signal, sys, time\n"
             "args = sys.argv[1:]\n"
+            "has_sigwait = hasattr(signal, 'pthread_sigmask') and hasattr(signal, 'sigwait')\n"
             "stop = [False]\n"
-            "signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))\n"
+            "if '--stop-on-stdin-eof' not in args:\n"
+            "    if has_sigwait:\n"
+            "        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+            "    else:\n"
+            "        signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))\n"
             "sys.stdout.write('vector-xl-ready\\n')\n"
             "sys.stdout.flush()\n"
             "if '--stop-on-stdin-eof' in args:\n"
             "    sys.stdin.buffer.read()\n"
-            "    raise SystemExit(0)\n"
+            "    os._exit(0)\n"
+            "if has_sigwait:\n"
+            "    signal.sigwait({signal.SIGTERM})\n"
+            "    os._exit(0)\n"
             "while not stop[0]:\n"
             "    time.sleep(0.01)\n"
-            "raise SystemExit(0)\n"
+            "os._exit(0)\n"
         )
         fh.flush()
     os.chmod(tmp_script, 0o755)
@@ -3433,5 +3459,989 @@ def test_default_spawner_end_to_end_stdin_eof_and_sigterm_paths(tmp_path: Path) 
             assert await d.wait_ready(timeout_s=scaled(5.0)) is True
             res = await owner.stop(d.target, timeout_s=scaled(5.0))
             assert res.request == "sent" and res.release == "released" and res.exit_code == 0
+
+    asyncio.run(scenario())
+
+
+def _write_atomic_executable(path: Path, source: str) -> Path:
+    tmp = path.with_name(f"{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(source)
+        fh.flush()
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+    return path
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX real process-group zombie and inherited-pipe semantics")
+def test_posix_escalation_zombie_races_both_orders_and_same_group_inherited_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies real-OS POSIX escalation/kill_all ordering against zombie self-exits (fault exit 1 with/without stderr,
+    cooperative exit 0 / SIGTERM, setup/usage exit 3/4, SIGSEGV, real SIGKILL, retry request promotion vs zombie exit 0)
+    and same-group inherited-pipe descendant cleanup + D_next isolation on the default spawner."""
+
+    # 1. Default `process.start` spawner with a same-group forked grandchild holding inherited stdout/stderr open
+    #    while ignoring SIGTERM: `stop()` observes direct child exit 0 before pipe EOF, SIGKILLs the remaining group,
+    #    releases reservation, and allows immediate `D_next` on the exact same row & channel without interference!
+    same_group_bin = _write_atomic_executable(
+        tmp_path / "same_group_pipe_holder",
+        f"#!{sys.executable} -S\n"
+        "import os, signal, sys, time\n"
+        "desc_path = os.environ['DIRECT_XL_DESC_PID_FILE']\n"
+        "tmp_path = desc_path + '.tmp'\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    with open(tmp_path, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(str(os.getpid()))\n"
+        "        fh.flush()\n"
+        "    os.replace(tmp_path, desc_path)\n"
+        "    time.sleep(30.0)\n"
+        "    try:\n"
+        "        os.write(1, b'vector-xl-ready\\n[diagnostic] result=succeeded correlation=0xEE\\n')\n"
+        "        os.write(2, b'error: stale grandchild interference\\n')\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    os._exit(0)\n"
+        "while not os.path.exists(desc_path):\n"
+        "    time.sleep(0.001)\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+        "sys.stdout.write('vector-xl-ready\\n')\n"
+        "sys.stdout.flush()\n"
+        "signal.sigwait({signal.SIGTERM})\n"
+        "os._exit(0)\n",
+    )
+    clean_bin = _write_atomic_executable(
+        tmp_path / "clean_successor_bin",
+        f"#!{sys.executable} -S\n"
+        "import os, signal, sys\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+        "sys.stdout.write('vector-xl-ready\\n[diagnostic] result=timed_out correlation=0x05\\n')\n"
+        "sys.stdout.flush()\n"
+        "signal.sigwait({signal.SIGTERM})\n"
+        "os._exit(0)\n",
+    )
+
+    def _wait_zombie(pg: int, deadline: float) -> None:
+        stat_path = Path(f"/proc/{pg}/stat")
+        while time.monotonic() < deadline and stat_path.exists():
+            try:
+                txt = stat_path.read_text(encoding="utf-8")
+                rparen = txt.rfind(")")
+                if rparen > 0 and txt[rparen + 2 : rparen + 3] == "Z":
+                    return
+            except OSError:
+                return
+            time.sleep(0.0005)
+
+    async def scenario() -> None:
+        desc_file = tmp_path / "desc.pid"
+        monkeypatch.setenv("DIRECT_XL_DESC_PID_FILE", str(desc_file))
+        owner_inh = DirectXlOwner(instance="G-inh-group", cwd=tmp_path, output_grace_s=0.02)
+        d_inh = owner_inh.start(ROW_DIAG, same_group_bin, SEL_A2, stop_grace_s=0.05)
+        desc_pid: int | None = None
+        try:
+            assert await d_inh.wait_ready(timeout_s=scaled(5.0)) is True
+            desc_pid = int(desc_file.read_text(encoding="utf-8").strip())
+            stop_inh = await owner_inh.stop(d_inh.target, timeout_s=scaled(2.0))
+            assert stop_inh.exit_code == 0
+            assert stop_inh.release == "released"
+            assert stop_inh.reason == "stopped"
+            assert owner_inh.reserved_channels() == frozenset()
+
+            # Start `D_next` on the exact same row and channel immediately and verify zero old-descendant interference.
+            d_next = owner_inh.start(ROW_DIAG, clean_bin, SEL_A2, stop_grace_s=0.05)
+            assert await d_next.wait_ready(timeout_s=scaled(5.0)) is True
+            diag_next = await d_next.wait_diagnostic(timeout_s=scaled(5.0))
+            assert diag_next == DirectXlDiagnosticResult(outcome="timed_out", correlation=5, correlation_hex="0x05")
+            assert d_next.snapshot().error is None
+            res_next = await owner_inh.stop(d_next.target, timeout_s=scaled(2.0))
+            assert res_next.release == "released" and res_next.exit_code == 0
+        finally:
+            owner_inh.kill_all()
+            if desc_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(desc_pid, signal.SIGKILL)
+            await d_inh.wait_closed(timeout_s=scaled(2.0))
+        monkeypatch.delenv("DIRECT_XL_DESC_PID_FILE", raising=False)
+
+        # 2. Real POSIX child racing at the `os.killpg(pg, SIGKILL)` syscall boundary (unmodified `os.killpg` return
+        #    value!) in BOTH orders across post-ready runtime fault (with and without stderr), cooperative exit 0,
+        #    cooperative SIGTERM death, pre-ready exit 3/4, and genuine SIGKILL:
+        race_bin = _write_atomic_executable(
+            tmp_path / "escalation_race_bin",
+            f"#!{sys.executable} -S\n"
+            "import os, signal, sys, time\n"
+            "mode = os.environ['RACE_CHILD_MODE']\n"
+            "gate = os.environ['RACE_GATE_FILE']\n"
+            "err_line = os.environ.get('RACE_STDERR_LINE', '')\n"
+            "emit_ready = os.environ.get('RACE_EMIT_READY', '1') == '1'\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if emit_ready:\n"
+            "    sys.stdout.write('vector-xl-ready\\n')\n"
+            "    sys.stdout.flush()\n"
+            "else:\n"
+            "    armed = gate + '.armed'\n"
+            "    with open(armed + '.tmp', 'w', encoding='utf-8') as fh:\n"
+            "        fh.write('1'); fh.flush()\n"
+            "    os.replace(armed + '.tmp', armed)\n"
+            "while not os.path.exists(gate):\n"
+            "    time.sleep(0.0005)\n"
+            "if err_line:\n"
+            "    sys.stderr.write(err_line + '\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    flushed = gate + '.err'\n"
+            "    with open(flushed + '.tmp', 'w', encoding='utf-8') as ef:\n"
+            "        ef.write('1'); ef.flush()\n"
+            "    os.replace(flushed + '.tmp', flushed)\n"
+            "if mode == 'stay_alive':\n"
+            "    time.sleep(30.0)\n"
+            "if mode == 'sigterm_self':\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    time.sleep(5.0)\n"
+            "sys.exit(int(mode))\n",
+        )
+
+        real_killpg = os.killpg
+        case_idx = 0
+
+        async def run_escalation_case(
+            *,
+            mode: str,
+            err_line: str,
+            emit_ready: bool,
+            trigger_before_escalation: bool,
+            use_kill_all: bool = False,
+        ) -> tuple[DirectXlStopResult, DirectXlSnapshot]:
+            nonlocal case_idx
+            case_idx += 1
+            gate_file = tmp_path / f"gate_{case_idx}"
+            armed_file = Path(f"{gate_file}.armed")
+            monkeypatch.setenv("RACE_CHILD_MODE", mode)
+            monkeypatch.setenv("RACE_GATE_FILE", str(gate_file))
+            monkeypatch.setenv("RACE_STDERR_LINE", err_line)
+            monkeypatch.setenv("RACE_EMIT_READY", "1" if emit_ready else "0")
+
+            ow = DirectXlOwner(instance=f"G-race-{case_idx}", cwd=tmp_path, use_stdin_eof_stop=False)
+            d = ow.start(ROW_DIAG, race_bin, SEL_A2, stop_grace_s=0.02)
+            if emit_ready:
+                assert await d.wait_ready(timeout_s=scaled(5.0)) is True
+            else:
+                deadline = time.monotonic() + scaled(5.0)
+                while not armed_file.exists() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.002)
+                assert armed_file.exists()
+
+            def delayed_killpg(pg: int, sig: int) -> None:
+                if sig == signal.SIGKILL and not gate_file.exists():
+                    gate_file.write_text("go", encoding="utf-8")
+                    if mode != "stay_alive":
+                        _wait_zombie(pg, time.monotonic() + scaled(2.0))
+                    elif err_line:
+                        err_marker = Path(f"{gate_file}.err")
+                        dl = time.monotonic() + scaled(2.0)
+                        while not err_marker.exists() and time.monotonic() < dl:
+                            time.sleep(0.0005)
+                real_killpg(pg, sig)
+
+            try:
+                with monkeypatch.context() as m:
+                    m.setattr(os, "killpg", delayed_killpg)
+                    if use_kill_all:
+                        if trigger_before_escalation:
+                            gate_file.write_text("go", encoding="utf-8")
+                            proc_obj = d._record.proc
+                            assert proc_obj is not None
+                            _wait_zombie(proc_obj.pid, time.monotonic() + scaled(2.0))
+                        ow.kill_all()
+                        snap = await d.wait_closed(timeout_s=scaled(5.0))
+                        res = await ow.observe(d.target, timeout_s=scaled(2.0))
+                    else:
+                        h = ow.begin_stop(d.target)
+                        if trigger_before_escalation:
+                            gate_file.write_text("go", encoding="utf-8")
+                        res = await h.wait(scaled(5.0))
+                        snap = d.snapshot()
+                return res, snap
+            finally:
+                gate_file.write_text("go", encoding="utf-8")
+                ow.kill_all()
+                await d.wait_closed(timeout_s=scaled(5.0))
+
+        # 2a. Post-ready runtime fault (`exit 1` with stderr): control (`None`) AND escalation zombie race (`False`)
+        #     AND `kill_all()` zombie race (`False`) all preserve `failed` / `runtime-fault` / `'Fault: XL port lost'`.
+        ctrl_res, ctrl_snap = await run_escalation_case(
+            mode="1", err_line="Fault: XL port lost", emit_ready=True, trigger_before_escalation=True
+        )
+        assert (ctrl_res.exit_code, ctrl_res.force_kill_succeeded, ctrl_res.release) == (1, None, "released")
+        assert (ctrl_snap.state, ctrl_snap.terminal_reason, ctrl_snap.error) == (
+            "failed",
+            "runtime-fault",
+            "Fault: XL port lost",
+        )
+        for via_kill_all in (False, True):
+            race_res, race_snap = await run_escalation_case(
+                mode="1",
+                err_line="Fault: XL port lost",
+                emit_ready=True,
+                trigger_before_escalation=via_kill_all,
+                use_kill_all=via_kill_all,
+            )
+            assert (race_res.exit_code, race_res.force_kill_attempted, race_res.force_kill_succeeded, race_res.release) == (
+                1,
+                True,
+                False,
+                "released",
+            )
+            assert (race_snap.state, race_snap.terminal_reason, race_snap.error) == (
+                "failed",
+                "runtime-fault",
+                "Fault: XL port lost",
+            )
+
+        # 2b. Post-ready runtime fault (`exit 1` WITHOUT stderr) losing vs winning against `SIGKILL`:
+        noerr_res, noerr_snap = await run_escalation_case(
+            mode="1", err_line="", emit_ready=True, trigger_before_escalation=False
+        )
+        assert (noerr_res.exit_code, noerr_res.force_kill_succeeded) == (1, False)
+        assert (noerr_snap.state, noerr_snap.terminal_reason, noerr_snap.error) == (
+            "failed",
+            "runtime-fault",
+            "direct diagnostic exited with code 1",
+        )
+        sigkill_res, sigkill_snap = await run_escalation_case(
+            mode="stay_alive", err_line="", emit_ready=True, trigger_before_escalation=False
+        )
+        assert (sigkill_res.exit_code, sigkill_res.force_kill_succeeded) == (-signal.SIGKILL, True)
+        assert (sigkill_snap.state, sigkill_snap.terminal_reason, sigkill_snap.error) == (
+            "ended",
+            "force-stopped",
+            None,
+        )
+        wedged_fault_res, wedged_fault_snap = await run_escalation_case(
+            mode="stay_alive", err_line="Fault: XL port lost", emit_ready=True, trigger_before_escalation=False
+        )
+        assert (
+            wedged_fault_res.exit_code,
+            wedged_fault_res.force_kill_attempted,
+            wedged_fault_res.force_kill_succeeded,
+            wedged_fault_res.release,
+        ) == (-signal.SIGKILL, True, True, "released")
+        assert (
+            wedged_fault_snap.state,
+            wedged_fault_snap.terminal_reason,
+            wedged_fault_snap.fault_reason,
+            wedged_fault_snap.error,
+        ) == ("failed", "runtime-fault", "Fault: XL port lost", "Fault: XL port lost")
+        assert _derive_stop_all_complete([wedged_fault_res]) is True
+
+        # 2c. Cooperative exit (`0` and `-SIGTERM`) becoming zombie just before escalation `SIGKILL` -> `stopped`:
+        for coop_mode, expected_rc in (("0", 0), ("sigterm_self", -signal.SIGTERM)):
+            c_res, c_snap = await run_escalation_case(
+                mode=coop_mode, err_line="", emit_ready=True, trigger_before_escalation=False
+            )
+            assert (c_res.exit_code, c_res.force_kill_succeeded) == (expected_rc, False)
+            assert (c_snap.state, c_snap.terminal_reason, c_snap.error) == ("ended", "stopped", None)
+
+        # 2d. Pre-ready startup failures (`exit 3` setup-failed, `exit 4` usage-error) vs pre-ready real `SIGKILL`:
+        for pre_code, pre_err, pre_reason in (
+            ("3", "error: channel mismatch", "setup-failed"),
+            ("4", "error: bad flag", "usage-error"),
+        ):
+            p_res, p_snap = await run_escalation_case(
+                mode=pre_code, err_line=pre_err, emit_ready=False, trigger_before_escalation=False
+            )
+            assert (p_res.exit_code, p_res.force_kill_succeeded) == (int(pre_code), False)
+            assert (p_snap.state, p_snap.terminal_reason, p_snap.error) == ("failed", pre_reason, pre_err)
+
+        pre_kill_res, pre_kill_snap = await run_escalation_case(
+            mode="stay_alive", err_line="", emit_ready=False, trigger_before_escalation=False
+        )
+        assert (pre_kill_res.exit_code, pre_kill_res.force_kill_succeeded) == (-signal.SIGKILL, True)
+        assert (pre_kill_snap.state, pre_kill_snap.terminal_reason) == ("ended", "force-stopped")
+
+        # 3. Retry `stop_delivery == "failed"` + zombie voluntary `exit 0` right before retry `os.killpg(SIGKILL)`:
+        #    `os.killpg` returns 0 on the zombie, yet reconciliation sees `exit_code == 0 != -SIGKILL`, sets
+        #    `force_kill_succeeded = False`, and keeps `request == "failed"` while confirming `complete=True`!
+        async with mock_child_harness(tmp_path) as harness:
+            real_ask = process.ask_to_stop
+            real_kb = process.kill_tree_bounded
+            ow_retry = DirectXlOwner(instance="G-retry-zombie", spawner=harness.spawner, use_stdin_eof_stop=False)
+            d_rz = ow_retry.start(ROW_DIAG, "/opt/bin/vehicle_sil_diagnostic_xl", SEL_A1, stop_grace_s=0.02, kill_wait_s=0.05)
+            c_rz = await harness.next_child()
+            await c_rz.ignore_sigterm()
+            await c_rz.write_stdout(b"vector-xl-ready\n")
+            assert await d_rz.wait_ready(timeout_s=scaled(5.0)) is True
+
+            with monkeypatch.context() as m:
+                m.setattr(process, "ask_to_stop", lambda _p: False)
+                m.setattr(process, "kill_tree_bounded", lambda _p, timeout_s=2.0: asyncio.sleep(0, result=False))
+                first_rz = await ow_retry.stop(d_rz.target, timeout_s=scaled(5.0))
+                assert first_rz.request == "failed" and first_rz.release == "remaining"
+                assert d_rz.snapshot().state == "unreleased"
+
+            # Now on retry `stop_all()`, child exits 0 into a zombie right before `os.killpg(SIGKILL)` runs:
+            gate_retry = tmp_path / "retry_zombie_gate"
+
+            async def zombie_before_retry_kb(proc_obj: asyncio.subprocess.Process, timeout_s: float = 2.0) -> bool:
+                await c_rz.exit_now(0)
+                _wait_zombie(proc_obj.pid, time.monotonic() + scaled(2.0))
+                return await real_kb(proc_obj, timeout_s=timeout_s)
+
+            with monkeypatch.context() as m:
+                m.setattr(process, "ask_to_stop", real_ask)
+                m.setattr(process, "kill_tree_bounded", zombie_before_retry_kb)
+                retry_rz = await ow_retry.stop_all(timeout_s=scaled(5.0))
+            _ = gate_retry
+            assert len(retry_rz) == 1
+            assert retry_rz[0].exit_code == 0
+            assert retry_rz[0].force_kill_attempted is True
+            assert retry_rz[0].force_kill_succeeded is False
+            assert retry_rz[0].reason == "stopped"
+            assert retry_rz[0].request == "failed"
+            assert _derive_stop_all_complete(retry_rz) is True
+            await _verify_clean_recovery(ow_retry, harness)
+
+    asyncio.run(scenario())
+
+
+def test_windows_mock_exit1_terminateprocess_vs_runtime_fault_and_vanished_kill_races(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies mocked-Windows (`process.WINDOWS = True`) terminal reconciliation distinguishing `TerminateProcess`
+    (`exit 1`, empty stderr, force-kill delivered -> `ended / force-stopped`) from child runtime faults (`exit 1`
+    with stderr fault OR `exit 1` without stderr when force-kill was not delivered -> `failed / runtime-fault`),
+    plus `exit 0 / 3 / 4` preservation and zero spurious `unreleased` state on microsecond pre-reap exit."""
+
+    class WinStubProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdin = None
+            self._exited = asyncio.Event()
+            self._transport = None
+
+        def finish(self, code: int, *, err: bytes = b"") -> None:
+            if err:
+                self.stderr.feed_data(err)
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+            self.returncode = code
+            self._exited.set()
+
+        async def wait(self) -> int:
+            await self._exited.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+    async def run_win_case(
+        *,
+        emit_ready: bool,
+        exit_code: int,
+        stderr_bytes: bytes,
+        kill_delivered: bool,
+    ) -> tuple[DirectXlStopResult, DirectXlSnapshot, list[str]]:
+        monkeypatch.setattr(process, "WINDOWS", True)
+        monkeypatch.setattr(process, "ask_to_stop", lambda _p: True)
+        stub = WinStubProc(pid=5150)
+        states_seen: list[str] = []
+
+        async def spawner(_argv: list[str], _cwd: Any, _stdin: bool, _nw: bool) -> Any:
+            return stub
+
+        async def fake_kb(_p: Any, timeout_s: float = 2.0) -> bool:
+            # Child exit notification lands on the next event-loop callback turn (simulating Proactor IOCP lag).
+            asyncio.get_running_loop().call_soon(lambda: stub.finish(exit_code, err=stderr_bytes))
+            return kill_delivered
+
+        monkeypatch.setattr(process, "kill_tree_bounded", fake_kb)
+        ow_holder: list[DirectXlOwner] = []
+
+        def on_change() -> None:
+            if ow_holder and (s := ow_holder[0].snapshot("D1")) is not None:
+                states_seen.append(s.state)
+
+        ow = DirectXlOwner(instance="G-win-reconcile", spawner=spawner, on_state_changed=on_change, use_stdin_eof_stop=False)
+        ow_holder.append(ow)
+        d = ow.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.01, kill_wait_s=0.2)
+        for _ in range(5):
+            if d._record.proc is not None:
+                break
+            await asyncio.sleep(0)
+        if emit_ready:
+            stub.stdout.feed_data(b"vector-xl-ready\n")
+            assert await d.wait_ready(timeout_s=scaled(2.0)) is True
+        res = await ow.stop(d.target, timeout_s=scaled(2.0))
+        snap = d.snapshot()
+        return res, snap, states_seen
+
+    async def scenario() -> None:
+        # 1. Windows `TerminateProcess` / `taskkill /F` on a live hung child (`exit 1`, empty stderr, delivered=True):
+        res_tp, snap_tp, _ = await run_win_case(emit_ready=True, exit_code=1, stderr_bytes=b"", kill_delivered=True)
+        assert (res_tp.exit_code, res_tp.force_kill_succeeded, res_tp.reason) == (1, True, "force-stopped")
+        assert (snap_tp.state, snap_tp.terminal_reason, snap_tp.error) == ("ended", "force-stopped", None)
+
+        # 2. Windows runtime fault (`exit 1` WITH stderr fault) overlapping `taskkill` delivery=True:
+        res_flt, snap_flt, _ = await run_win_case(
+            emit_ready=True,
+            exit_code=1,
+            stderr_bytes=b"error: XL channel stopped working (device lost)\n",
+            kill_delivered=True,
+        )
+        assert (res_flt.exit_code, res_flt.force_kill_succeeded, res_flt.reason) == (1, False, "runtime-fault")
+        assert (snap_flt.state, snap_flt.terminal_reason, snap_flt.fault_reason) == (
+            "failed",
+            "runtime-fault",
+            "error: XL channel stopped working (device lost)",
+        )
+
+        # 3. Windows runtime fault (`exit 1` WITHOUT stderr) where child exited microseconds before `taskkill`
+        #    (`kill_delivered=False` before IOCP updated `returncode`): zero spurious `unreleased` state!
+        res_noerr, snap_noerr, states_noerr = await run_win_case(
+            emit_ready=True, exit_code=1, stderr_bytes=b"", kill_delivered=False
+        )
+        assert "unreleased" not in states_noerr
+        assert (res_noerr.exit_code, res_noerr.force_kill_succeeded, res_noerr.reason) == (1, False, "runtime-fault")
+        assert (snap_noerr.state, snap_noerr.terminal_reason, snap_noerr.error) == (
+            "failed",
+            "runtime-fault",
+            "direct diagnostic exited with code 1",
+        )
+
+        # 4. Windows `exit 0`, pre-ready `exit 3`, and pre-ready `exit 4` even when `kill_delivered=True`:
+        res_w0, snap_w0, _ = await run_win_case(emit_ready=True, exit_code=0, stderr_bytes=b"", kill_delivered=True)
+        assert (res_w0.force_kill_succeeded, snap_w0.state, snap_w0.terminal_reason) == (False, "ended", "stopped")
+
+        res_w3, snap_w3, _ = await run_win_case(emit_ready=False, exit_code=3, stderr_bytes=b"", kill_delivered=True)
+        assert (res_w3.force_kill_succeeded, snap_w3.state, snap_w3.terminal_reason) == (False, "failed", "setup-failed")
+
+        res_w4, snap_w4, _ = await run_win_case(
+            emit_ready=False, exit_code=4, stderr_bytes=b"error: bad option\n", kill_delivered=True
+        )
+        assert (res_w4.force_kill_succeeded, snap_w4.state, snap_w4.terminal_reason, snap_w4.error) == (
+            False,
+            "failed",
+            "usage-error",
+            "error: bad option",
+        )
+
+        # 5. POSIX `ThreadedChildWatcher` race: worker thread already reaped `pid` in the kernel (`os.kill(pid, 0)`
+        #    raises `ProcessLookupError` and `kill_tree_bounded` returns `False`), while `call_soon_threadsafe`
+        #    delivers `returncode` several milliseconds later -> zero spurious `unreleased` state!
+        if POSIX:
+            monkeypatch.setattr(process, "WINDOWS", False)
+            monkeypatch.setattr(process, "ask_to_stop", lambda _p: True)
+            posix_stub = WinStubProc(pid=6160)
+            posix_states: list[str] = []
+
+            async def posix_spawner(_argv: list[str], _cwd: Any, _stdin: bool, _nw: bool) -> Any:
+                return posix_stub
+
+            async def posix_vanished_kb(_p: Any, timeout_s: float = 2.0) -> bool:
+                asyncio.get_running_loop().call_later(
+                    0.015,
+                    lambda: posix_stub.finish(1, err=b"Fault: XL port lost\n"),
+                )
+                return False
+
+            real_os_kill = os.kill
+
+            def fake_os_kill(pid: int, sig: int) -> None:
+                if pid == 6160 and sig == 0:
+                    raise ProcessLookupError(3, "No such process")
+                real_os_kill(pid, sig)
+
+            with monkeypatch.context() as m:
+                m.setattr(process, "kill_tree_bounded", posix_vanished_kb)
+                m.setattr(process, "kill_tree", lambda _p: False)
+                m.setattr(os, "kill", fake_os_kill)
+                ow_p_holder: list[DirectXlOwner] = []
+
+                def on_p_change() -> None:
+                    if ow_p_holder and (s := ow_p_holder[0].snapshot("D1")) is not None:
+                        posix_states.append(s.state)
+
+                ow_p = DirectXlOwner(
+                    instance="G-posix-reap-lag", spawner=posix_spawner, on_state_changed=on_p_change, use_stdin_eof_stop=False
+                )
+                ow_p_holder.append(ow_p)
+                d_p = ow_p.start(ROW_DIAG, "/opt/diag", SEL_A1, stop_grace_s=0.01, kill_wait_s=0.5)
+                for _ in range(5):
+                    if d_p._record.proc is not None:
+                        break
+                    await asyncio.sleep(0)
+                posix_stub.stdout.feed_data(b"vector-xl-ready\n")
+                assert await d_p.wait_ready(timeout_s=scaled(2.0)) is True
+                res_p = await ow_p.stop(d_p.target, timeout_s=scaled(2.0))
+                snap_p = d_p.snapshot()
+                assert "unreleased" not in posix_states
+                assert (res_p.exit_code, res_p.force_kill_succeeded, res_p.release, res_p.reason) == (
+                    1,
+                    False,
+                    "released",
+                    "runtime-fault",
+                )
+                assert (snap_p.state, snap_p.terminal_reason, snap_p.error) == (
+                    "failed",
+                    "runtime-fault",
+                    "Fault: XL port lost",
+                )
+
+    asyncio.run(scenario())
+
+
+def test_windows_cpython_proactor_pre_reap_crashes_reopen_and_post_exit_drain_invariants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies CPython Windows `Popen.terminate()` (`WinError 5` swallowed into `_proc.returncode = rc`),
+    NT crash exit codes (`0xC0000135`, `0xC0000005`), 2-turn `_WaitHandleFuture` + `5 ms` IOCP lag without
+    spurious `unreleased` or `409` on immediate same-channel `start()`, mid-drain `force_kill_succeeded` /
+    `request="failed"` monotonicity, and `1-5 ms` lagged `stderr` drain under `kill_all()` and `shutdown()`."""
+    import subprocess
+
+    sub_src = Path(subprocess.__file__).read_text(encoding="utf-8")
+    s_i = sub_src.index("        def terminate(self):")
+    e_i = sub_src.index("        kill = terminate", s_i) + len("        kill = terminate\n")
+    ns: dict[str, Any] = {}
+    exec("class _WinExt:\n" + "\n".join(line[4:] for line in sub_src[s_i:e_i].splitlines()) + "\n", ns)
+    win_terminate = ns["_WinExt"].terminate
+
+    class FakeWinApi:
+        WAIT_OBJECT_0 = 0
+        WAIT_TIMEOUT = 258
+        STILL_ACTIVE = 259
+
+        def __init__(self, rc: int | None) -> None:
+            self.rc = rc
+
+        def WaitForSingleObject(self, _h: int, _ms: int) -> int:
+            return self.WAIT_TIMEOUT if self.rc is None else self.WAIT_OBJECT_0
+
+        def GetExitCodeProcess(self, _h: int) -> int:
+            return self.STILL_ACTIVE if self.rc is None else self.rc
+
+        def TerminateProcess(self, _h: int, code: int) -> None:
+            if self.rc is not None:
+                err = PermissionError(13, "Access is denied")
+                err.winerror = 5  # type: ignore[attr-defined]
+                raise err
+            self.rc = code
+
+    class WinPopen:
+        def __init__(self, rc: int | None) -> None:
+            self._handle = 77
+            self.returncode: int | None = None
+            self.winapi = FakeWinApi(rc)
+            self.hide_poll = False
+
+        def poll(self) -> int | None:
+            if self.hide_poll:
+                return None
+            if self.returncode is None and self.winapi.WaitForSingleObject(self._handle, 0) == self.winapi.WAIT_OBJECT_0:
+                self.returncode = self.winapi.GetExitCodeProcess(self._handle)
+            return self.returncode
+
+        def kill(self) -> None:
+            globs = dict(win_terminate.__globals__)
+            globs["_winapi"] = self.winapi
+            type(win_terminate)(
+                win_terminate.__code__, globs, win_terminate.__name__, win_terminate.__defaults__, win_terminate.__closure__
+            )(self)
+
+    class ProactorWinProc:
+        """Models `_WindowsSubprocessTransport` where `_WaitHandleFuture.set_result(True)` schedules `_process_exited`
+        via `add_done_callback` (2 loop turns) or after `iocp_delay_s` threadpool wait completion."""
+
+        def __init__(self, pid: int, rc: int | None = None) -> None:
+            self.pid = pid
+            self._trc: int | None = None
+            self.popen = WinPopen(rc)
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdin: Any = None
+            self._exited = asyncio.Event()
+            self._wait_handle_fut: asyncio.Future[bool] | None = None
+            self._transport = SimpleNamespace(_proc=self.popen, close=lambda: None)
+
+        @property
+        def returncode(self) -> int | None:
+            return self._trc
+
+        def arm_proactor_wait_handle(self) -> None:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[bool] = loop.create_future()
+
+            def _on_handle_signaled(_f: asyncio.Future[bool]) -> None:
+                self.popen.hide_poll = False
+                rc = self.popen.poll()
+                assert rc is not None
+                self.stdout.feed_eof()
+                self._trc = rc
+                self._exited.set()
+
+            fut.add_done_callback(_on_handle_signaled)
+            self._wait_handle_fut = fut
+
+        def signal_kernel_exit(
+            self,
+            code: int,
+            *,
+            err: bytes = b"",
+            iocp_delay_s: float = 0.0,
+            stderr_lag_s: float | None = None,
+        ) -> None:
+            self.popen.winapi.rc = code
+            loop = asyncio.get_running_loop()
+
+            def _deliver_pipe() -> None:
+                if err:
+                    self.stderr.feed_data(err)
+                self.stderr.feed_eof()
+
+            def _complete_wait_handle() -> None:
+                if stderr_lag_s is None:
+                    _deliver_pipe()
+                else:
+                    loop.call_later(stderr_lag_s, _deliver_pipe)
+                if self._wait_handle_fut is not None and not self._wait_handle_fut.done():
+                    self._wait_handle_fut.set_result(True)
+
+            if iocp_delay_s <= 0.0:
+                loop.call_soon(_complete_wait_handle)
+            else:
+                loop.call_later(iocp_delay_s, _complete_wait_handle)
+
+        def kill(self) -> None:
+            self.popen.kill()
+
+        async def wait(self) -> int:
+            await self._exited.wait()
+            assert self._trc is not None
+            return self._trc
+
+    class FakeTk128:
+        returncode = 128
+        _transport = None
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return 128
+
+    async def scenario() -> None:
+        # 1. Windows CPython `Popen.terminate` `WinError 5` swallowing + NT crash codes + 2-turn / 5ms Proactor lag:
+        with monkeypatch.context() as m:
+            m.setattr(process, "WINDOWS", True)
+            m.setattr(process, "ask_to_stop", lambda _p: True)
+            m.setattr(process.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=128))
+            m.setattr(asyncio, "create_subprocess_exec", lambda *_a, **_kw: asyncio.sleep(0, result=FakeTk128()))
+
+            # 1a. Pre-ready `0xC0000135` (`STATUS_DLL_NOT_FOUND`) overlapping `kill_all()` before IOCP reap:
+            p_dll = ProactorWinProc(5201, rc=0xC0000135)
+            p_dll.popen.hide_poll = True  # force `proc.kill()` -> `Popen.terminate()` `WinError 5` path
+            ow_dll = DirectXlOwner(
+                instance="G-win-dll",
+                spawner=lambda *_: (p_dll.arm_proactor_wait_handle() or asyncio.sleep(0, result=p_dll)),  # type: ignore[func-returns-value]
+                use_stdin_eof_stop=False,
+            )
+            d_dll = ow_dll.start(ROW_DIAG, "diag.exe", SEL_P1)
+            for _ in range(5):
+                if d_dll._record.proc is not None:
+                    break
+                await asyncio.sleep(0)
+            ow_dll.kill_all()
+            p_dll.signal_kernel_exit(0xC0000135)
+            s_dll = await d_dll.wait_closed(timeout_s=scaled(2.0))
+            assert (s_dll.exit_code, s_dll.force_kill_succeeded, s_dll.state, s_dll.terminal_reason) == (
+                0xC0000135,
+                False,
+                "failed",
+                "exited-before-ready",
+            )
+
+            # 1b. Post-ready `0xC0000005` (`STATUS_ACCESS_VIOLATION`) overlapping `kill_all()` AND `stop()` escalation
+            #     (including even if `kill_tree_bounded` had reported `True`): never misclassified as `force-stopped`!
+            for use_ka in (True, False):
+                p_av = ProactorWinProc(5202)
+                ow_av = DirectXlOwner(
+                    instance=f"G-win-av-{int(use_ka)}",
+                    spawner=lambda *_, proc=p_av: (proc.arm_proactor_wait_handle() or asyncio.sleep(0, result=proc)),  # type: ignore[func-returns-value]
+                    use_stdin_eof_stop=False,
+                )
+                d_av = ow_av.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.01, kill_wait_s=0.4)
+                for _ in range(5):
+                    if d_av._record.proc is not None:
+                        break
+                    await asyncio.sleep(0)
+                p_av.stdout.feed_data(b"vector-xl-ready\n")
+                assert await d_av.wait_ready(timeout_s=scaled(2.0)) is True
+                p_av.popen.winapi.rc = 0xC0000005
+                p_av.popen.hide_poll = True
+                if use_ka:
+                    ow_av.kill_all()
+                    p_av.signal_kernel_exit(0xC0000005)
+                    s_av = await d_av.wait_closed(timeout_s=scaled(2.0))
+                else:
+                    orig_kb_av = process.kill_tree_bounded
+
+                    async def av_race_kb(proc_obj: Any, timeout_s: float = 2.0) -> bool:
+                        p_av.signal_kernel_exit(0xC0000005, iocp_delay_s=0.005)
+                        return await orig_kb_av(proc_obj, timeout_s=timeout_s)
+
+                    with monkeypatch.context() as m_av_kb:
+                        m_av_kb.setattr(process, "kill_tree_bounded", av_race_kb)
+                        r_av = await ow_av.stop(d_av.target, timeout_s=scaled(2.0))
+                    assert (r_av.release, r_av.reason, r_av.force_kill_succeeded) == ("released", "runtime-fault", False)
+                    s_av = d_av.snapshot()
+                assert (s_av.exit_code, s_av.force_kill_succeeded, s_av.state, s_av.terminal_reason) == (
+                    0xC0000005,
+                    False,
+                    "failed",
+                    "runtime-fault",
+                )
+
+            # Even if `taskkill` returned 0 right as the child crashed with `0xC0000005`, exit code != 1 rejects force-stop:
+            with monkeypatch.context() as m_deliv:
+                p_av_d = ProactorWinProc(5203)
+                m_deliv.setattr(
+                    process,
+                    "kill_tree_bounded",
+                    lambda _p, timeout_s=2.0: (
+                        p_av_d.signal_kernel_exit(0xC0000005) or asyncio.sleep(0, result=True)  # type: ignore[func-returns-value]
+                    ),
+                )
+                ow_av_d = DirectXlOwner(
+                    instance="G-win-av-deliv",
+                    spawner=lambda *_: (p_av_d.arm_proactor_wait_handle() or asyncio.sleep(0, result=p_av_d)),  # type: ignore[func-returns-value]
+                    use_stdin_eof_stop=False,
+                )
+                d_av_d = ow_av_d.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.01, kill_wait_s=0.3)
+                for _ in range(5):
+                    if d_av_d._record.proc is not None:
+                        break
+                    await asyncio.sleep(0)
+                p_av_d.stdout.feed_data(b"vector-xl-ready\n")
+                assert await d_av_d.wait_ready(timeout_s=scaled(2.0)) is True
+                r_av_d = await ow_av_d.stop(d_av_d.target, timeout_s=scaled(2.0))
+                assert (r_av_d.exit_code, r_av_d.force_kill_succeeded, r_av_d.reason) == (0xC0000005, False, "runtime-fault")
+
+            # 1c. Post-ready silent `exit 1` pre-reap race + 2-turn `_WaitHandleFuture` (`0 ms`) & `5 ms` IOCP lag
+            #     -> zero `unreleased`, sticky `request="failed"` on retry, and immediate same-channel `owner.start()` reopen!
+            for iocp_lag, err_payload in ((0.0, b""), (0.005, b"Fault: XL port lost\n")):
+                p_lag = ProactorWinProc(5210)
+                seen_states: list[str] = []
+                holder: list[DirectXlOwner] = []
+
+                async def spawn_seq(*_a: Any) -> Any:
+                    if not p_lag._exited.is_set() and p_lag._wait_handle_fut is None:
+                        p_lag.arm_proactor_wait_handle()
+                        return p_lag
+                    p_next = ProactorWinProc(5211)
+                    p_next.arm_proactor_wait_handle()
+                    return p_next
+
+                ow_lag = DirectXlOwner(
+                    instance=f"G-win-lag-{int(iocp_lag * 1000)}",
+                    spawner=spawn_seq,
+                    on_state_changed=lambda: (
+                        seen_states.append(s.state) if (holder and (s := holder[0].snapshot("D1")) is not None) else None
+                    ),
+                    use_stdin_eof_stop=False,
+                )
+                holder.append(ow_lag)
+                d_lag = ow_lag.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.01, kill_wait_s=0.5)
+                for _ in range(5):
+                    if d_lag._record.proc is not None:
+                        break
+                    await asyncio.sleep(0)
+                p_lag.stdout.feed_data(b"vector-xl-ready\n")
+                assert await d_lag.wait_ready(timeout_s=scaled(2.0)) is True
+
+                # Child exits 1 in the kernel right as escalation runs, with `_WaitHandleFuture` 2-turn / 5ms IOCP lag:
+                orig_kb = process.kill_tree_bounded
+
+                async def race_win_kb(proc_obj: Any, timeout_s: float = 2.0) -> bool:
+                    p_lag.popen.hide_poll = True  # exercise `Popen.terminate()` `WinError 5` swallowing too
+                    p_lag.signal_kernel_exit(1, err=err_payload, iocp_delay_s=iocp_lag)
+                    return await orig_kb(proc_obj, timeout_s=timeout_s)
+
+                with monkeypatch.context() as m_kb:
+                    m_kb.setattr(process, "kill_tree_bounded", race_win_kb)
+                    res_lag = await ow_lag.stop(d_lag.target, timeout_s=scaled(2.0))
+
+                assert "unreleased" not in seen_states
+                assert (res_lag.release, res_lag.reason, res_lag.exit_code, res_lag.force_kill_succeeded) == (
+                    "released",
+                    "runtime-fault",
+                    1,
+                    False,
+                )
+                expected_err = "Fault: XL port lost" if err_payload else "direct diagnostic exited with code 1"
+                assert d_lag.snapshot().state == "failed" and d_lag.snapshot().error == expected_err
+                assert ow_lag.reserved_channels() == frozenset()
+
+                # Follow one step beyond the transition: immediate reopen on the exact same row and channel MUST succeed!
+                d_reopen = ow_lag.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.05)
+                assert d_reopen.target == "D2"
+                for _ in range(5):
+                    if d_reopen._record.proc is not None:
+                        break
+                    await asyncio.sleep(0)
+                p2: ProactorWinProc = d_reopen._record.proc  # type: ignore[assignment]
+                p2.stdout.feed_data(b"vector-xl-ready\n")
+                assert await d_reopen.wait_ready(timeout_s=scaled(2.0)) is True
+                p2.signal_kernel_exit(0)
+                res_reopen = await ow_lag.stop(d_reopen.target, timeout_s=scaled(2.0))
+                assert (res_reopen.release, res_reopen.reason, res_reopen.exit_code) == ("released", "stopped", 0)
+
+            # Retry `stop_all()` on Windows when child self-exited `1` right before retry `taskkill=128` + `Popen.terminate`:
+            p_wretry = ProactorWinProc(5220)
+            ow_wretry = DirectXlOwner(
+                instance="G-win-retry-sticky",
+                spawner=lambda *_: (p_wretry.arm_proactor_wait_handle() or asyncio.sleep(0, result=p_wretry)),  # type: ignore[func-returns-value]
+                use_stdin_eof_stop=False,
+            )
+            d_wr = ow_wretry.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.01, kill_wait_s=0.2)
+            for _ in range(5):
+                if d_wr._record.proc is not None:
+                    break
+                await asyncio.sleep(0)
+            p_wretry.stdout.feed_data(b"vector-xl-ready\n")
+            assert await d_wr.wait_ready(timeout_s=scaled(2.0)) is True
+            with monkeypatch.context() as m_fail:
+                m_fail.setattr(process, "ask_to_stop", lambda _p: False)
+                m_fail.setattr(process, "kill_tree_bounded", lambda _p, timeout_s=2.0: asyncio.sleep(0, result=False))
+                first_wr = await ow_wretry.stop(d_wr.target, timeout_s=scaled(2.0))
+                assert (first_wr.request, first_wr.release, d_wr.snapshot().state) == ("failed", "remaining", "unreleased")
+            p_wretry.popen.hide_poll = True
+            p_wretry.signal_kernel_exit(1, iocp_delay_s=0.005)
+            retry_wr = await ow_wretry.stop_all(timeout_s=scaled(2.0))
+            assert len(retry_wr) == 1
+            assert (retry_wr[0].request, retry_wr[0].release, retry_wr[0].reason, retry_wr[0].force_kill_succeeded) == (
+                "failed",
+                "released",
+                "runtime-fault",
+                False,
+            )
+
+        # 2. Mid-drain `(exit_code=0, force_kill_succeeded=False, request="failed")` monotonicity during `output_grace_s`:
+        if POSIX:
+            async with mock_child_harness(tmp_path) as harness:
+                real_kb = process.kill_tree_bounded
+                mid_drain_snaps: list[tuple[int | None, bool | None, str]] = []
+                ow_holder: list[DirectXlOwner] = []
+
+                def on_drain_change() -> None:
+                    if ow_holder and (s := ow_holder[0].snapshot("D1")) is not None and s.exit_code is not None:
+                        mid_drain_snaps.append((s.exit_code, s.force_kill_succeeded, s.state))
+
+                ow_md = DirectXlOwner(
+                    instance="G-mid-drain-monotonic",
+                    spawner=harness.spawner,
+                    on_state_changed=on_drain_change,
+                    output_grace_s=0.25,
+                    use_stdin_eof_stop=False,
+                )
+                ow_holder.append(ow_md)
+                d_md = ow_md.start(ROW_DIAG, "/opt/bin/diag", SEL_A1, stop_grace_s=0.01, kill_wait_s=0.05)
+                c_md = await harness.next_child()
+                holder_md = await c_md.spawn_pipe_holder()
+                harness.detached_pids.append(holder_md)
+                await c_md.ignore_sigterm()
+                await c_md.write_stdout(b"vector-xl-ready\n")
+                assert await d_md.wait_ready(timeout_s=scaled(5.0)) is True
+
+                with monkeypatch.context() as m_f1:
+                    m_f1.setattr(process, "ask_to_stop", lambda _p: False)
+                    m_f1.setattr(process, "kill_tree_bounded", lambda _p, timeout_s=2.0: asyncio.sleep(0, result=False))
+                    r1_md = await ow_md.stop(d_md.target, timeout_s=scaled(5.0))
+                    assert (r1_md.request, r1_md.release) == ("failed", "remaining")
+
+                async def zombie_exit0_kb(proc_obj: asyncio.subprocess.Process, timeout_s: float = 2.0) -> bool:
+                    await c_md.exit_now(0)
+                    stat_p = Path(f"/proc/{proc_obj.pid}/stat")
+                    dl = time.monotonic() + scaled(2.0)
+                    while time.monotonic() < dl and stat_p.exists():
+                        try:
+                            txt = stat_p.read_text(encoding="utf-8")
+                            rp = txt.rfind(")")
+                            if rp > 0 and txt[rp + 2 : rp + 3] == "Z":
+                                break
+                        except OSError:
+                            break
+                        time.sleep(0.0005)
+                    return await real_kb(proc_obj, timeout_s=timeout_s)
+
+                with monkeypatch.context() as m_f2:
+                    m_f2.setattr(process, "kill_tree_bounded", zombie_exit0_kb)
+                    mid_res = await ow_md.stop(d_md.target, timeout_s=0.04)
+
+                # Timed-out mid-drain result and live mid-drain snapshots MUST already reflect reconciled False / "failed":
+                assert mid_res.exit_code == 0
+                assert mid_res.force_kill_succeeded is False
+                assert mid_res.request == "failed"
+                assert mid_drain_snaps and all(code == 0 and fk is False for code, fk, _st in mid_drain_snaps)
+
+                with contextlib.suppress(OSError):
+                    os.kill(holder_md, signal.SIGKILL)
+                final_md = await ow_md.observe(d_md.target, timeout_s=scaled(5.0))
+                assert (final_md.request, final_md.release, final_md.reason, final_md.exit_code, final_md.force_kill_succeeded) == (
+                    "failed",
+                    "released",
+                    "stopped",
+                    0,
+                    False,
+                )
+
+        # 3. Deterministic `1-5 ms` lagged `stderr` arrival after `exit_task` under BOTH `kill_all()` AND expired
+        #    `shutdown_deadline`: guards the `20 ms` post-exit drain floor on both emergency kill and short shutdown!
+        for win_mode in ((False, True) if POSIX else (True,)):
+            for via_shutdown in (False, True):
+                with monkeypatch.context() as m_lag:
+                    m_lag.setattr(process, "WINDOWS", win_mode)
+                    m_lag.setattr(process, "ask_to_stop", lambda _p: True)
+                    m_lag.setattr(process, "kill_tree", lambda _p: not via_shutdown)
+                    p_pipe = ProactorWinProc(5300 + int(win_mode) * 10 + int(via_shutdown))
+                    ow_pipe = DirectXlOwner(
+                        instance=f"G-pipe-lag-{int(win_mode)}-{int(via_shutdown)}",
+                        spawner=lambda *_, proc=p_pipe: (proc.arm_proactor_wait_handle() or asyncio.sleep(0, result=proc)),  # type: ignore[func-returns-value]
+                        use_stdin_eof_stop=False,
+                    )
+                    d_pipe = ow_pipe.start(ROW_DIAG, "diag.exe", SEL_P1, stop_grace_s=0.05, kill_wait_s=0.2)
+                    for _ in range(5):
+                        if d_pipe._record.proc is not None:
+                            break
+                        await asyncio.sleep(0)
+                    p_pipe.stdout.feed_data(b"vector-xl-ready\n")
+                    assert await d_pipe.wait_ready(timeout_s=scaled(2.0)) is True
+
+                    if not via_shutdown:
+                        ow_pipe.kill_all()
+                        p_pipe.signal_kernel_exit(1, err=b"error: XL device lost\n", stderr_lag_s=0.002)
+                        s_pipe = await d_pipe.wait_closed(timeout_s=scaled(2.0))
+                    else:
+                        async def slow_kb(_p: Any, timeout_s: float = 2.0) -> bool:
+                            await asyncio.sleep(0.03)  # push past `shutdown(timeout_s=0.02)` deadline before exit!
+                            p_pipe.signal_kernel_exit(1, err=b"error: XL device lost\n", stderr_lag_s=0.002)
+                            return True
+
+                        m_lag.setattr(process, "kill_tree_bounded", slow_kb)
+                        await ow_pipe.shutdown(timeout_s=0.02)
+                        s_pipe = await d_pipe.wait_closed(timeout_s=scaled(2.0))
+
+                    assert (s_pipe.exit_code, s_pipe.force_kill_succeeded, s_pipe.state, s_pipe.terminal_reason) == (
+                        1,
+                        False,
+                        "failed",
+                        "runtime-fault",
+                    )
+                    assert s_pipe.error == "error: XL device lost"
+                    assert s_pipe.fault_reason == "error: XL device lost"
 
     asyncio.run(scenario())

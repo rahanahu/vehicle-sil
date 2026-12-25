@@ -57,7 +57,17 @@ bool fd_is_dedicated_pipe(int fd) noexcept
         return false;
     }
     const int flags = ::fcntl(fd, F_GETFL);
-    return flags >= 0 && (flags & O_ACCMODE) == O_RDONLY;
+    if (flags < 0)
+    {
+        return false;
+    }
+#ifdef O_PATH
+    if ((flags & O_PATH) != 0)
+    {
+        return false;
+    }
+#endif
+    return (flags & O_ACCMODE) == O_RDONLY;
 }
 
 bool poll_fd_pipe_eof(int fd) noexcept

@@ -24,12 +24,12 @@ WINDOWS = sys.platform == "win32"
 READ_CHUNK = 64 * 1024
 OUTPUT_GRACE_S = 2.0  # after a child has exited, how long the rest of its output is read
 KILL_WAIT_S = 2.0  # after SIGKILL / taskkill, how long the exit is waited for
-_USE_EXIT_PROTOCOL = sys.version_info < (3, 13)
+_USE_EXIT_PROTOCOL = sys.version_info < (3, 14)
 _EXIT_EVENTS: weakref.WeakKeyDictionary[asyncio.subprocess.Process, asyncio.Event] = weakref.WeakKeyDictionary()
 
 
 class _ExitAwareProtocol(asyncio.subprocess.SubprocessStreamProtocol):
-    """Signals an Event on process exit, independent of EOF on inherited pipes (CPython < 3.13, gh-119710)."""
+    """Signals an Event on process exit, independent of EOF on inherited pipes (CPython < 3.14, gh-119710)."""
 
     def __init__(self, limit: int, loop: asyncio.AbstractEventLoop) -> None:
         super().__init__(limit=limit, loop=loop)
@@ -43,6 +43,30 @@ class _ExitAwareProtocol(asyncio.subprocess.SubprocessStreamProtocol):
 def has_exited(proc: asyncio.subprocess.Process) -> bool:
     """Whether process exit has been observed, independent of inherited output pipe EOF."""
     return proc.returncode is not None
+
+
+def os_process_gone(proc: asyncio.subprocess.Process) -> bool:
+    """Whether the OS process has already exited/vanished, even before asyncio updates `proc.returncode`."""
+    if has_exited(proc):
+        return True
+    if WINDOWS:
+        inner = getattr(getattr(proc, "_transport", None), "_proc", None)
+        if inner is None:
+            return False
+        if getattr(inner, "returncode", None) is not None:
+            return True
+        if sys.platform == "win32" or hasattr(inner, "_handle"):
+            if callable(poll := getattr(inner, "poll", None)):
+                with contextlib.suppress(OSError):
+                    return poll() is not None
+            return False
+    try:
+        os.kill(proc.pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 async def start(
@@ -161,9 +185,10 @@ async def run_to_end(argv: Sequence[str], cwd: str | os.PathLike | None, timeout
 async def wait_exit(proc: asyncio.subprocess.Process) -> int:
     """Wait for process exit independently of EOF on its inherited output pipes.
 
-    On Python 3.13+, Process.wait() resolves as soon as the process exits. On Python 3.11 and 3.12
-    (CPython gh-119710), Process.wait() can remain pending until descendants close those pipes, so
-    start() attaches an event signalled from SubprocessStreamProtocol.process_exited().
+    On Python 3.14+, Process.wait() resolves as soon as the process exits. On Python 3.11–3.13
+    (CPython gh-119710, unfixed in 3.13.0–3.13.5), Process.wait() can remain pending until
+    descendants close those pipes, so start() attaches an event signalled from
+    SubprocessStreamProtocol.process_exited().
     """
     if proc.returncode is not None:
         return proc.returncode
@@ -295,7 +320,7 @@ def ask_to_stop(proc: asyncio.subprocess.Process) -> bool:
     Returns True when signal delivery succeeded or the process had already exited, and False when
     signal delivery was refused while the process remained alive.
     """
-    if WINDOWS and has_exited(proc):
+    if WINDOWS and os_process_gone(proc):
         return True
     try:
         if WINDOWS:
@@ -306,19 +331,20 @@ def ask_to_stop(proc: asyncio.subprocess.Process) -> bool:
     except ProcessLookupError:
         return True
     except (PermissionError, OSError):
-        return has_exited(proc)
+        return os_process_gone(proc) if WINDOWS else has_exited(proc)
 
 
 def kill_tree(proc: asyncio.subprocess.Process) -> bool:
     """Kills the child and what it started: SIGKILL to its process group, or taskkill /T /F on Windows.
     On POSIX it also works after the child has exited, as long as others of its group are left.
 
-    Returns True when force-termination succeeded or the process had already exited, and False when
-    force-termination failed while the process remained alive.
+    Returns True only when force-termination was delivered to a not-yet-exited target, and False when
+    the process had already exited/vanished or force-termination failed.
     """
     if WINDOWS:
-        if has_exited(proc):
-            return True
+        if os_process_gone(proc):
+            return False
+        inner = getattr(getattr(proc, "_transport", None), "_proc", None)
         tk_ok = False
         proc_kill_ok = False
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
@@ -331,22 +357,19 @@ def kill_tree(proc: asyncio.subprocess.Process) -> bool:
                 check=False,
             )
             tk_ok = res.returncode == 0
-        if not has_exited(proc):
+        if not tk_ok and not os_process_gone(proc):
             try:
                 proc.kill()
-                proc_kill_ok = True
-            except ProcessLookupError:
-                proc_kill_ok = True
-            except (PermissionError, OSError):
+                proc_kill_ok = inner is None or getattr(inner, "returncode", None) is None
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
-        return tk_ok or proc_kill_ok or has_exited(proc)
+        return tk_ok or proc_kill_ok
+    pre_exited = has_exited(proc)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-        return True
-    except ProcessLookupError:
-        return True
-    except (PermissionError, OSError):
-        return has_exited(proc)
+        return not pre_exited
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
 
 
 async def kill_tree_bounded(
@@ -354,13 +377,15 @@ async def kill_tree_bounded(
     timeout_s: float = KILL_WAIT_S,
 ) -> bool:
     """Force-kills the child process tree asynchronously within `timeout_s`.
+    On POSIX it also works after the child has exited, as long as others of its group are left.
 
-    Returns True when force-termination succeeded or the process had already exited, and False when
-    force-termination timed out or failed while the process remained alive.
+    Returns True only when force-termination was delivered to a not-yet-exited target, and False when
+    the process had already exited/vanished or force-termination timed out or failed.
     """
     if WINDOWS:
-        if has_exited(proc):
-            return True
+        if os_process_gone(proc):
+            return False
+        inner = getattr(getattr(proc, "_transport", None), "_proc", None)
         tk_ok = False
         proc_kill_ok = False
         tk_proc: asyncio.subprocess.Process | None = None
@@ -391,19 +416,16 @@ async def kill_tree_bounded(
                 tk_transport = getattr(tk_proc, "_transport", None)
                 if tk_transport is not None:
                     tk_transport.close()
-        if not has_exited(proc):
+        if not tk_ok and not os_process_gone(proc):
             try:
                 proc.kill()
-                proc_kill_ok = True
-            except ProcessLookupError:
-                proc_kill_ok = True
-            except (PermissionError, OSError):
+                proc_kill_ok = inner is None or getattr(inner, "returncode", None) is None
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
-        return tk_ok or proc_kill_ok or has_exited(proc)
+        return tk_ok or proc_kill_ok
+    pre_exited = has_exited(proc)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-        return True
-    except ProcessLookupError:
-        return True
-    except (PermissionError, OSError):
-        return has_exited(proc)
+        return not pre_exited
+    except (ProcessLookupError, PermissionError, OSError):
+        return False

@@ -36,7 +36,6 @@ StopRequestStatus = Literal["sent", "not-sent", "already-ending", "failed", "unk
 StopReleaseStatus = Literal["released", "remaining", "unknown"]
 DiagnosticOutcomeKind = Literal["succeeded", "timed_out", "send_failed"]
 _StopDelivery = Literal["none", "spawn-pending", "not-sent", "already-ending", "sent", "failed"]
-_StopAction = Literal["initiated", "retried", "already-ending", "observe"]
 DirectXlSpawner = Callable[[list[str], str | os.PathLike[str] | None, bool, bool], Coroutine[Any, Any, asyncio.subprocess.Process]]
 
 READY_LINE = "vector-xl-ready"
@@ -287,7 +286,6 @@ class _DirectRecord:
     stop_reason: str | None = None
     stop_kind: Literal["external", "internal"] | None = None
     stop_delivery: _StopDelivery = "none"
-    last_stop_action: _StopAction | None = None
     shutdown_deadline: float | None = None
     force_kill_attempted: bool = False
     force_kill_succeeded: bool | None = None
@@ -338,10 +336,12 @@ class DirectXlAccepted:
 
 
 class DirectXlStopHandle:
-    """Synchronous stop handle bound directly to `(record, action)` or an already-settled result."""
+    """Synchronous stop handle bound directly to a target record or an already-settled result."""
     def __init__(self, owner: DirectXlOwner, target: str, *, record: _DirectRecord | None = None,
-                 action: _StopAction = "already-ending", settled: DirectXlStopResult | None = None) -> None:
-        self._owner, self.target, self._record, self._action, self._settled = owner, target, record, action, settled
+                 already_ending: bool = False, settled: DirectXlStopResult | None = None) -> None:
+        self._owner, self.target, self._record, self._already_ending, self._settled = (
+            owner, target, record, already_ending, settled,
+        )
 
     async def wait(self, timeout_s: float | None = None) -> DirectXlStopResult:
         checked = _opt_timeout(timeout_s)
@@ -349,7 +349,7 @@ class DirectXlStopHandle:
             return self._settled
         assert self._record is not None
         await self._owner._await_record_settlement(self._record, timeout_s=checked, wake_on_escalation_failure=True)
-        return self._owner._snapshot_stop_result(self._record, action=self._action)
+        return self._owner._snapshot_stop_result(self._record, already_ending=self._already_ending)
 
 
 class DirectXlOwner:
@@ -528,12 +528,12 @@ class DirectXlOwner:
                 ok = process.ask_to_stop(proc)
         except Exception:
             ok = False
-        record.stop_delivery = "sent" if (ok or process.has_exited(proc)) else "failed"
+        record.stop_delivery = "sent" if ok else ("already-ending" if process.has_exited(proc) else "failed")
 
     def _initiate_stop_on_record(
         self, record: _DirectRecord, *, reason: str, hurry_grace_s: float | None = None,
         shutdown_deadline: float | None = None, notify: bool = True,
-    ) -> Literal["initiated", "retried", "already-ending"]:
+    ) -> bool:
         clean_reason = _require_clean_str(reason, "reason", code="invalid-reason")
         timing_updated = False
         if hurry_grace_s is not None and hurry_grace_s < record.stop_grace_s:
@@ -543,20 +543,20 @@ class DirectXlOwner:
         if record.escalation_exhausted and not record.released and not record.proc_exited():
             record.escalation_exhausted = False
             self._notify_record(record, external=notify)
-            return "retried"
+            return True
         if record.stop_reason is not None or record.proc_exited():
             if record.stop_delivery == "none" and record.proc_exited():
                 record.stop_delivery = "already-ending"
             if timing_updated:
                 _pulse(record)
-            return "already-ending"
+            return False
         record.stop_reason, record.stop_kind = clean_reason, "external"
         if record.proc is not None:
             self._deliver_cooperative_stop(record, record.proc)
         else:
             record.stop_delivery = "spawn-pending" if record.spawn_started else "not-sent"
         self._notify_record(record, external=notify)
-        return "initiated"
+        return True
 
     def begin_stop(self, target_id: str, *, reason: str = "user-stop",
                    hurry_grace_s: float | None = None, shutdown_deadline: float | None = None) -> DirectXlStopHandle:
@@ -564,8 +564,8 @@ class DirectXlOwner:
         clean_reason, checked_hurry, checked_deadline = _check_stop_args(reason, hurry_grace_s, shutdown_deadline)
         if (record := self._records_by_target.get(target_id)) is None:
             return DirectXlStopHandle(self, target_id, settled=self._unmatched_stop_result(target_id))
-        act = self._initiate_stop_on_record(record, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline)
-        return DirectXlStopHandle(self, target_id, record=record, action=act)
+        started = self._initiate_stop_on_record(record, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline)
+        return DirectXlStopHandle(self, target_id, record=record, already_ending=not started)
 
     def begin_stop_all(self, *, reason: str = "stop-all",
                        hurry_grace_s: float | None = None, shutdown_deadline: float | None = None) -> tuple[DirectXlStopHandle, ...]:
@@ -575,11 +575,11 @@ class DirectXlOwner:
         handles: list[DirectXlStopHandle] = []
         notified = False
         for rec in records:
-            act = self._initiate_stop_on_record(
+            started = self._initiate_stop_on_record(
                 rec, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline, notify=False,
             )
-            notified = notified or act in ("initiated", "retried")
-            handles.append(DirectXlStopHandle(self, rec.target_id, record=rec, action=act))
+            notified = notified or started
+            handles.append(DirectXlStopHandle(self, rec.target_id, record=rec, already_ending=not started))
         if notified:
             self._safe_notify_state_changed()
         return tuple(handles)
@@ -587,13 +587,11 @@ class DirectXlOwner:
     def request_stop(self, target_id: str, *, reason: str = "user-stop") -> bool:
         if not isinstance(target_id, str) or (record := self._records_by_target.get(target_id)) is None:
             return False
-        action = self._initiate_stop_on_record(record, reason=reason)
-        if record.last_stop_action is None or action in ("initiated", "retried"):
-            record.last_stop_action = action
+        self._initiate_stop_on_record(record, reason=reason)
         return True
 
-    def _snapshot_stop_result(self, record: _DirectRecord, *, action: _StopAction) -> DirectXlStopResult:
-        already = action == "already-ending" or record.stop_delivery == "already-ending"
+    def _snapshot_stop_result(self, record: _DirectRecord, *, already_ending: bool = False) -> DirectXlStopResult:
+        already = already_ending or record.stop_delivery == "already-ending"
         if record.released:
             release: StopReleaseStatus = "released"
             reason = record.terminal_reason
@@ -641,7 +639,7 @@ class DirectXlOwner:
         if isinstance(found := self._lookup_or_settled(target_id), DirectXlStopResult):
             return found
         await self._await_record_settlement(found, timeout_s=checked, wake_on_escalation_failure=True)
-        return self._snapshot_stop_result(found, action=found.last_stop_action or "observe")
+        return self._snapshot_stop_result(found)
 
     @contextlib.contextmanager
     def stop_all_gate(self) -> Iterator[None]:
@@ -691,20 +689,16 @@ class DirectXlOwner:
         return tuple(await asyncio.gather(*(h.wait(checked) for h in handles))) if handles else ()
 
     def _apply_kill_all_to_record(self, rec: _DirectRecord) -> None:
-        if rec.stop_reason is None:
-            rec.stop_reason = "kill-all"
-        if rec.stop_kind is None:
-            rec.stop_kind = "external"
-        rec.stop_grace_s, rec.kill_wait_s, rec.output_grace_s, rec.escalation_exhausted = 0.0, min(rec.kill_wait_s, 0.2), 0.0, False
+        rec.stop_reason, rec.stop_kind = rec.stop_reason or "kill-all", rec.stop_kind or "external"
+        rec.stop_grace_s, rec.kill_wait_s, rec.output_grace_s, rec.escalation_exhausted = 0.0, min(rec.kill_wait_s, 0.2), min(rec.output_grace_s, 0.02), False
         if rec.proc is not None:
             if not process.has_exited(rec.proc):
-                rec.force_kill_attempted = True
+                rec.force_kill_attempted, killed = True, False
+                with contextlib.suppress(Exception):
+                    killed = bool(process.kill_tree(rec.proc))
                 if rec.stop_delivery in ("none", "spawn-pending"):
-                    rec.stop_delivery = "sent"
-                try:
-                    killed = process.kill_tree(rec.proc)
-                except Exception:
-                    killed = False
+                    gone = process.os_process_gone(rec.proc) if process.WINDOWS else process.has_exited(rec.proc)
+                    rec.stop_delivery = "sent" if killed else ("already-ending" if gone else "failed")
                 rec.force_kill_succeeded = bool(rec.force_kill_succeeded or killed)
             elif rec.stop_delivery in ("none", "spawn-pending"):
                 rec.stop_delivery = "already-ending"
@@ -772,30 +766,34 @@ class DirectXlOwner:
                         await ev.wait()
                 except TimeoutError:
                     break
-        is_retry = False
+        need_kill = not record.force_kill_succeeded
         while not exit_task.done() and not process.has_exited(proc):
             record.escalation_exhausted = False
             eff_kill = record.kill_wait_s if record.shutdown_deadline is None else min(
                 record.kill_wait_s, max(0.01, (record.shutdown_deadline - self._now()) * 0.75),
             )
             kill_deadline = self._now() + eff_kill
-            record.force_kill_attempted = True
-            killed = await process.kill_tree_bounded(proc, timeout_s=eff_kill)
-            record.force_kill_succeeded = bool(record.force_kill_succeeded or killed)
-            if is_retry and record.force_kill_succeeded and record.stop_delivery == "failed":
-                record.stop_delivery = "sent"
+            if need_kill:
+                record.force_kill_attempted = True
+                killed = await process.kill_tree_bounded(proc, timeout_s=eff_kill)
+                record.force_kill_succeeded = bool(record.force_kill_succeeded or killed)
             if record.force_kill_succeeded and not exit_task.done() and not process.has_exited(proc) and (
                 rem_wait := max(0.0, kill_deadline - self._now())
             ) > 0:
                 self._notify_record(record)
                 with contextlib.suppress(TimeoutError):
                     await _wait_until(record, lambda: exit_task.done() or process.has_exited(proc), rem_wait)
+            elif not exit_task.done() and not process.has_exited(proc):
+                await asyncio.sleep(0)
+                if not exit_task.done() and not process.has_exited(proc) and process.os_process_gone(proc):
+                    with contextlib.suppress(TimeoutError):
+                        await _wait_until(record, lambda: exit_task.done() or process.has_exited(proc), max(0.2, kill_deadline - self._now()))
             if exit_task.done() or process.has_exited(proc):
                 break
             record.escalation_exhausted = True
             self._notify_record(record)
             await _wait_until(record, lambda: exit_task.done() or process.has_exited(proc) or not record.escalation_exhausted)
-            is_retry = True
+            need_kill = True
         record.escalation_exhausted = False
 
     async def _read_stdout(self, record: _DirectRecord, proc: asyncio.subprocess.Process) -> None:
@@ -830,6 +828,8 @@ class DirectXlOwner:
                     self._notify_record(record)
                 continue
             record.stderr.append(line)
+            if record.exit_code is not None and record.force_kill_succeeded:
+                self._reconcile_force_kill(record)
 
     def _classify_terminal(self, record: _DirectRecord) -> None:
         if record.terminal_reason in ("never-spawned", "spawn-failed", "reader-error"):
@@ -840,10 +840,10 @@ class DirectXlOwner:
             return
         default_msg = (
             f"direct diagnostic terminated by signal {-code}"
-            if (code is not None and code < 0)
+            if (code is not None and code < 0 and not process.WINDOWS)
             else f"direct diagnostic exited with code {code}"
         )
-        if not record.force_kill_succeeded:
+        if not record.force_kill_succeeded or summary is not None:
             unexpected_signal = (
                 code is not None and code < 0 and (record.use_stdin_eof_stop or process.WINDOWS or code != -signal.SIGTERM)
             )
@@ -869,9 +869,15 @@ class DirectXlOwner:
             record.terminal_reason = "runtime-fault"
             record.fault_reason = record.error = summary or default_msg
 
+    def _reconcile_force_kill(self, record: _DirectRecord) -> None:
+        if record.force_kill_attempted:
+            code, delivered = record.exit_code, bool(record.force_kill_succeeded)
+            record.force_kill_succeeded = (delivered and code == -getattr(signal, "SIGKILL", 9)) if not process.WINDOWS else (
+                delivered and code == 1 and record.stderr.summary() is None
+            )
+
     def _finalize_and_release(self, record: _DirectRecord) -> None:
-        if record.force_kill_attempted and record.force_kill_succeeded is None:
-            record.force_kill_succeeded = True
+        self._reconcile_force_kill(record)
         if record.stop_delivery == "spawn-pending":
             record.stop_delivery = "already-ending"
         record.proc, record.escalation_exhausted = None, False
@@ -882,7 +888,7 @@ class DirectXlOwner:
         if self._records_by_row.get(record.row.row_key) is record:
             self._records_by_row.pop(record.row.row_key, None)
         settled_snap = self._build_snapshot(record)
-        settled_stop = self._snapshot_stop_result(record, action=record.last_stop_action or "observe")
+        settled_stop = self._snapshot_stop_result(record)
         _put_bounded(self._settled_by_row, record.row.row_key, settled_snap)
         _put_bounded(self._settled_by_target, record.target_id, (settled_snap, settled_stop))
         _pulse(record)
@@ -891,8 +897,7 @@ class DirectXlOwner:
 
     async def _supervise(self, record: _DirectRecord, argv: list[str]) -> None:
         proc: asyncio.subprocess.Process | None = None
-        stdout_task = stderr_task = None
-        exit_task: asyncio.Task[int] | None = None
+        stdout_task = stderr_task = exit_task = None
         try:
             if record.stop_reason is not None or self._closing:
                 self._retire_never_spawned(record)
@@ -937,35 +942,30 @@ class DirectXlOwner:
                 await self._escalate_until_exit(record, proc, exit_task)
 
             record.exit_code, record.escalation_exhausted = await exit_task, False
+            self._reconcile_force_kill(record)
             _pulse(record)
             if not (stdout_task.done() and stderr_task.done()):
                 self._safe_notify_state_changed()
             if not process.WINDOWS:
                 process.kill_tree(proc)
             loop = asyncio.get_running_loop()
-            drain_deadline = loop.time() + record.output_grace_s
-            seen_shutdown_deadline: float | None = None
-            while not (stdout_task.done() and stderr_task.done()) and not self._killed_all:
-                ev = record.changed
+            started_drain, drain_floor, sh_cap, seen_sd = loop.time(), min(record.output_grace_s, 0.02), None, None
+            while not (stdout_task.done() and stderr_task.done()):
+                ev, drain_deadline = record.changed, started_drain + record.output_grace_s
                 if record.shutdown_deadline is not None:
-                    if self._now() >= record.shutdown_deadline:
-                        break
-                    if record.shutdown_deadline != seen_shutdown_deadline:
-                        seen_shutdown_deadline = record.shutdown_deadline
-                        sh_rem = max(0.0, (seen_shutdown_deadline - self._now()) * 0.5)
-                        drain_deadline = min(drain_deadline, loop.time() + sh_rem)
-                if (stdout_task.done() and stderr_task.done()) or self._killed_all or (remaining := drain_deadline - loop.time()) <= 0:
+                    if record.shutdown_deadline != seen_sd:
+                        seen_sd = record.shutdown_deadline
+                        sh_cap = max(started_drain + drain_floor, loop.time() + max(0.0, (seen_sd - self._now()) * 0.5))
+                    if sh_cap is not None:
+                        drain_deadline = min(drain_deadline, sh_cap)
+                if (stdout_task.done() and stderr_task.done()) or (remaining := drain_deadline - loop.time()) <= 0:
                     break
-                try:
+                with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(remaining):
                         await ev.wait()
-                except TimeoutError:
-                    break
         finally:
             if pending := [t for t in (stdout_task, stderr_task, exit_task) if t is not None]:
-                for task in pending:
-                    if not task.done():
-                        task.cancel()
+                for task in pending: task.cancel()
                 with contextlib.suppress(BaseException):
                     await asyncio.gather(*pending, return_exceptions=True)
             if proc is not None and not process.has_exited(proc):
@@ -976,14 +976,12 @@ class DirectXlOwner:
                         await process.wait_bounded(proc, record.kill_wait_s)
                     record.force_kill_succeeded = bool(record.force_kill_succeeded or killed)
                 except BaseException:
-                    try:
+                    killed = False
+                    with contextlib.suppress(Exception):
                         killed = process.kill_tree(proc)
-                    except Exception:
-                        killed = False
-                    record.force_kill_succeeded = bool(record.force_kill_succeeded or killed or process.has_exited(proc))
+                    record.force_kill_succeeded = bool(record.force_kill_succeeded or killed)
             if proc is not None and process.has_exited(proc):
-                if record.exit_code is None:
-                    record.exit_code = proc.returncode
+                record.exit_code = proc.returncode if record.exit_code is None else record.exit_code
                 if not process.WINDOWS:
                     process.kill_tree(proc)
                 process.close_pipes(proc)

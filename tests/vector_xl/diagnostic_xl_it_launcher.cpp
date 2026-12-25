@@ -1000,6 +1000,186 @@ int run_stdin_eof_stop(const Options& o)
         ok = expect(fifoErrText.find("dedicated pipe") != std::string::npos,
                     "O_RDWR FIFO stdin wrote dedicated-pipe error to stderr") &&
              ok;
+
+#ifdef O_PATH
+        // Linux O_PATH FIFO descriptor: rejected with exit 3 and 0 stdout when --stop-on-stdin-eof is set,
+        // ignored when --stop-on-stdin-eof is omitted, while O_RDONLY FIFOs (pre-closed and live recovery
+        // on the same channel) continue to exit 0 cleanly.
+        {
+            const std::vector<std::string> defaultArgs{"--xl-target", "virtual", "--xl-channel", "1",
+                                                       "--expect-xl", "100,0,0,0"};
+            const int rdFd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
+            const int wrFd = ::open(fifoPath.c_str(), O_WRONLY);
+            const int pathFd = ::open(fifoPath.c_str(), O_PATH);
+            if (rdFd < 0 || wrFd < 0 || pathFd < 0)
+            {
+                if (rdFd >= 0)
+                {
+                    ::close(rdFd);
+                }
+                if (wrFd >= 0)
+                {
+                    ::close(wrFd);
+                }
+                if (pathFd >= 0)
+                {
+                    ::close(pathFd);
+                }
+                throw std::runtime_error("open() failed for O_PATH FIFO stdin test");
+            }
+            ::close(wrFd);
+
+            // (a) O_PATH FIFO with --stop-on-stdin-eof -> exit 3, empty stdout, dedicated-pipe error on stderr.
+            {
+                int outP[2] = {-1, -1};
+                int errP[2] = {-1, -1};
+                if (::pipe(outP) != 0 || ::pipe(errP) != 0)
+                {
+                    ::close(rdFd);
+                    ::close(pathFd);
+                    throw std::runtime_error("pipe() failed for O_PATH --stop-on-stdin-eof test");
+                }
+                const pid_t pid =
+                    spawn_posix_sigpipe_dfl(o.diagnosticXl, eofArgs, pathFd, outP[1], errP[1],
+                                            {rdFd, pathFd, outP[0], outP[1], errP[0], errP[1]});
+                ::close(outP[1]);
+                ::close(errP[1]);
+                const std::string outText = drain_fd_bounded(outP[0], deadline);
+                const std::string errText = drain_fd_bounded(errP[0], deadline);
+                const PosixWaitOutcome waitRes = wait_posix_pid(pid, deadline);
+                ::close(outP[0]);
+                ::close(errP[0]);
+                ok = expect(!waitRes.timed_out && !waitRes.signaled && waitRes.exit_code == cli::kExitSetupFailed,
+                            "O_PATH FIFO stdin with --stop-on-stdin-eof rejected with exit 3") &&
+                     ok;
+                ok = expect(outText.empty(), "O_PATH FIFO stdin with --stop-on-stdin-eof emitted no stdout") && ok;
+                ok = expect(errText.find("dedicated pipe") != std::string::npos,
+                            "O_PATH FIFO stdin with --stop-on-stdin-eof wrote dedicated-pipe error to stderr") &&
+                     ok;
+            }
+
+            // (b) Pre-closed O_RDONLY FIFO on the same FIFO node with --stop-on-stdin-eof -> exit 0, empty output.
+            {
+                int outP[2] = {-1, -1};
+                int errP[2] = {-1, -1};
+                if (::pipe(outP) != 0 || ::pipe(errP) != 0)
+                {
+                    ::close(rdFd);
+                    ::close(pathFd);
+                    throw std::runtime_error("pipe() failed for pre-closed O_RDONLY FIFO test");
+                }
+                const pid_t pid =
+                    spawn_posix_sigpipe_dfl(o.diagnosticXl, eofArgs, rdFd, outP[1], errP[1],
+                                            {rdFd, pathFd, outP[0], outP[1], errP[0], errP[1]});
+                ::close(rdFd);
+                ::close(outP[1]);
+                ::close(errP[1]);
+                const std::string outText = drain_fd_bounded(outP[0], deadline);
+                const std::string errText = drain_fd_bounded(errP[0], deadline);
+                const PosixWaitOutcome waitRes = wait_posix_pid(pid, deadline);
+                ::close(outP[0]);
+                ::close(errP[0]);
+                ok = expect(!waitRes.timed_out && !waitRes.signaled && waitRes.exit_code == cli::kExitOk,
+                            "pre-closed O_RDONLY FIFO stdin with --stop-on-stdin-eof exited 0") &&
+                     ok;
+                ok = expect(outText.empty(), "pre-closed O_RDONLY FIFO stdin emitted no stdout") && ok;
+                ok = expect(errText.empty(), "pre-closed O_RDONLY FIFO stdin emitted no stderr") && ok;
+            }
+
+            // (c) O_PATH FIFO without --stop-on-stdin-eof -> runs normally and stops cleanly on SIGTERM.
+            {
+                const ScopedEnv echo("VEHICLE_SIL_FAKE_XL_ECHO", "0");
+                int outP[2] = {-1, -1};
+                int errP[2] = {-1, -1};
+                if (::pipe(outP) != 0 || ::pipe(errP) != 0)
+                {
+                    ::close(pathFd);
+                    throw std::runtime_error("pipe() failed for O_PATH default CLI test");
+                }
+                const pid_t pid =
+                    spawn_posix_sigpipe_dfl(o.diagnosticXl, defaultArgs, pathFd, outP[1], errP[1],
+                                            {pathFd, outP[0], outP[1], errP[0], errP[1]});
+                ::close(pathFd);
+                ::close(outP[1]);
+                ::close(errP[1]);
+
+                std::string seenOut;
+                const bool gotResult = wait_fd_contains(
+                    outP[0], seenOut, "[diagnostic] result=succeeded correlation=0x01\n", deadline);
+                int midStatus = 0;
+                const pid_t midRc = ::waitpid(pid, &midStatus, WNOHANG);
+                (void)::kill(pid, SIGTERM);
+                seenOut += drain_fd_bounded(outP[0], deadline);
+                const std::string errText = drain_fd_bounded(errP[0], deadline);
+                const PosixWaitOutcome waitRes = wait_posix_pid(pid, deadline);
+                ::close(outP[0]);
+                ::close(errP[0]);
+                ok = expect(gotResult, "O_PATH FIFO without --stop-on-stdin-eof recorded succeeded result") && ok;
+                ok = expect(count_exact_lines(seenOut, "vector-xl-ready") == 1u,
+                            "O_PATH FIFO without --stop-on-stdin-eof emitted vector-xl-ready once") &&
+                     ok;
+                ok = expect(midRc == 0, "O_PATH FIFO without --stop-on-stdin-eof stayed running before SIGTERM") && ok;
+                ok = expect(!waitRes.timed_out && !waitRes.signaled && waitRes.exit_code == cli::kExitOk,
+                            "O_PATH FIFO without --stop-on-stdin-eof exited 0 on SIGTERM") &&
+                     ok;
+                ok = expect(errText.empty(), "O_PATH FIFO without --stop-on-stdin-eof emitted no stderr") && ok;
+            }
+
+            // (d) Clean next-run recovery on the same channel with a live O_RDONLY FIFO and --stop-on-stdin-eof.
+            {
+                const ScopedEnv echo("VEHICLE_SIL_FAKE_XL_ECHO", "0");
+                const int liveRd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
+                const int liveWr = ::open(fifoPath.c_str(), O_WRONLY);
+                if (liveRd < 0 || liveWr < 0)
+                {
+                    if (liveRd >= 0)
+                    {
+                        ::close(liveRd);
+                    }
+                    if (liveWr >= 0)
+                    {
+                        ::close(liveWr);
+                    }
+                    throw std::runtime_error("open() failed for live O_RDONLY FIFO recovery test");
+                }
+                int outP[2] = {-1, -1};
+                int errP[2] = {-1, -1};
+                if (::pipe(outP) != 0 || ::pipe(errP) != 0)
+                {
+                    ::close(liveRd);
+                    ::close(liveWr);
+                    throw std::runtime_error("pipe() failed for live O_RDONLY FIFO recovery test");
+                }
+                const pid_t pid =
+                    spawn_posix_sigpipe_dfl(o.diagnosticXl, eofArgs, liveRd, outP[1], errP[1],
+                                            {liveRd, liveWr, outP[0], outP[1], errP[0], errP[1]});
+                ::close(liveRd);
+                ::close(outP[1]);
+                ::close(errP[1]);
+
+                std::string seenOut;
+                const bool gotResult = wait_fd_contains(
+                    outP[0], seenOut, "[diagnostic] result=succeeded correlation=0x01\n", deadline);
+                int midStatus = 0;
+                const pid_t midRc = ::waitpid(pid, &midStatus, WNOHANG);
+                ::close(liveWr);
+                seenOut += drain_fd_bounded(outP[0], deadline);
+                const std::string errText = drain_fd_bounded(errP[0], deadline);
+                const PosixWaitOutcome waitRes = wait_posix_pid(pid, deadline);
+                ::close(outP[0]);
+                ::close(errP[0]);
+                ok = expect(gotResult, "live O_RDONLY FIFO recovery recorded succeeded result") && ok;
+                ok = expect(count_exact_lines(seenOut, "vector-xl-ready") == 1u,
+                            "live O_RDONLY FIFO recovery emitted vector-xl-ready once") &&
+                     ok;
+                ok = expect(midRc == 0, "live O_RDONLY FIFO recovery stayed running while writer stayed open") && ok;
+                ok = expect(!waitRes.timed_out && !waitRes.signaled && waitRes.exit_code == cli::kExitOk,
+                            "live O_RDONLY FIFO recovery exited 0 when writer closed") &&
+                     ok;
+                ok = expect(errText.empty(), "live O_RDONLY FIFO recovery emitted no stderr") && ok;
+            }
+        }
+#endif
     }
 
     // 7. POSIX SIGPIPE == SIG_DFL broken-pipe resilience:
