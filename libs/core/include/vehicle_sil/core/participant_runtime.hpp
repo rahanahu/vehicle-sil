@@ -390,6 +390,10 @@ public:
     /// true once request_stop() has been called, or stop() after start(). Thread safe.
     [[nodiscard]] bool stop_requested() const;
 
+    /// True if this runtime recorded a local failure, including report_failure()
+    /// outside the step handler. A controller abort alone does not set it.
+    [[nodiscard]] bool has_failed() const;
+
     /// Message of the exception that the step handler threw, empty if none.
     [[nodiscard]] std::string step_error() const;
 
@@ -470,8 +474,6 @@ private:
     /// request waits for the first step with virtual time unless `now`. After a failure, `now`
     /// waits for the Error until `deadline`; otherwise it keeps the request.
     void deliver_stop(bool now, std::chrono::steady_clock::time_point deadline = {}) noexcept;
-    /// true once the step handler failed or report_failure() was called.
-    [[nodiscard]] bool has_failed() const;
     /// @param replayed true for statuses re-read by resync_peers(): they never overwrite a newer one.
     void on_status(const SilKit::Services::Orchestration::ParticipantStatus& status, bool replayed);
     /// Member wrapper for SIL Kit's asynchronous simulation step handler so re-registration inside

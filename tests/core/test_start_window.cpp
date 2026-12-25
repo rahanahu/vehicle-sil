@@ -1827,7 +1827,14 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
         CHECK(commitRes.status == PeerStopAcceptStatus::OtherRequiredFailed);
         CHECK(commitRes.failed_peer == "A");
 
+        // The same refused stop can mean a local failure (A) or a healthy
+        // ECU already shut down by the controller (B).
         controller.abort();
+        CHECK(b.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
+        CHECK(!b.try_claim_stop("late cooperative stop"));
+        CHECK(!b.stop_requested());
+        CHECK(!b.has_failed());
+        CHECK(a.has_failed());
         a.stop("cleanup");
         b.stop("cleanup");
         controller.stop("cleanup");

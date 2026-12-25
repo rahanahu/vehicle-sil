@@ -389,6 +389,30 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         return std::any_of(peers.begin(), peers.end(),
                            [](const auto& p) { return p->runtime().stop_requested(); });
     };
+    // A native AbortSimulation can finish this ECU while it is trying to
+    // claim a cooperative stop. Judge the same final state whether we saw
+    // it in the watch loop or after the claim was refused.
+    const auto record_unclaimed_end = [&](std::size_t i) {
+        const auto& rt = peers[i]->runtime();
+        if (peers[i]->failed() || rt.has_failed() || states[i] == orch::ParticipantState::Error)
+        {
+            failure = true;
+        }
+        else if (rt.stop_requested())
+        {
+            failure = true;
+            others.push_back(names[i] + ": stopped itself before the simulation ended");
+        }
+        else if (states[i] != orch::ParticipantState::Shutdown)
+        {
+            failure = true;
+            others.push_back(names[i] + ": could not confirm shutdown (state " + state_text(states[i]) + ")");
+        }
+        else
+        {
+            ended[i] = true;
+        }
+    };
     const bool watch_stdin_eof = watch_cooperative_stop_stdin && detail::stdin_is_dedicated_pipe();
     const auto run_cooperative_shutdown = [&](std::string_view stop_reason, bool wait_first_step) {
         for (std::size_t j = 0; j < peers.size(); ++j)
@@ -413,34 +437,15 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 failure = true;
                 return;
             }
-            if (has_finished(PeerStatus{peerRt.state()}))
-            {
-                states[j] = peers[j]->wait(kEndWait);
-                if (peers[j]->failed() || states[j] == orch::ParticipantState::Error)
-                {
-                    failure = true;
-                    return;
-                }
-                if (!peerRt.stop_requested() && states[j] == orch::ParticipantState::Shutdown)
-                {
-                    ended[j] = true;
-                    continue;
-                }
-                failure = true;
-                others.push_back(names[j] + ": stopped itself before the simulation ended");
-                return;
-            }
-            // Atomically arbitrate first-arrival via claim_stop_reason(reject_if_failed=true) so
-            // any preceding self-stop, direct SIGTERM, or failure prevents cooperative success.
             if (!peerRt.try_claim_stop(stop_reason))
             {
                 states[j] = peers[j]->wait(kEndWait);
-                failure = true;
-                if (!peers[j]->failed())
+                record_unclaimed_end(j);
+                if (failure)
                 {
-                    others.push_back(names[j] + ": stopped itself before the simulation ended");
+                    return;
                 }
-                return;
+                continue;
             }
             peers[j]->stop(stop_reason);
             states[j] = peers[j]->wait(kEndWait);
@@ -478,21 +483,12 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         }
         if (states[i].has_value())
         {
-            if (states[i] == orch::ParticipantState::Error)
+            record_unclaimed_end(i);
+            if (failure)
             {
-                failure = true;
                 return others;
             }
-            if (!rt.stop_requested() && !peers[i]->failed() && states[i] == orch::ParticipantState::Shutdown)
-            {
-                // An autonomous participant with !stop_requested() and !failed() only reaches
-                // Shutdown via SIL Kit's native AbortSimulation() path.
-                ended[i] = true;
-                continue;
-            }
-            failure = true;
-            others.push_back(names[i] + ": stopped itself before the simulation ended");
-            return others;
+            continue;
         }
 
         const auto ctrlState = rt.peer_status(kControllerName).state;
@@ -521,11 +517,7 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
             if (!ended[j] && peers[j]->runtime().stop_requested())
             {
                 states[j] = peers[j]->wait(kEndWait);
-                failure = true;
-                if (!peers[j]->failed())
-                {
-                    others.push_back(names[j] + ": stopped itself before the simulation ended");
-                }
+                record_unclaimed_end(j);
                 return others;
             }
         }

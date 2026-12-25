@@ -2398,14 +2398,19 @@ void autonomous_batch_failures(const Options& o)
         const Captured res = launch(o, {"run", "--json", "sim.yaml"}, dir);
         expect_code(res, 1, "B non-zero exit 42 while Running fails with exit 1");
         const std::string runPart = res.standard_output.substr(0, res.standard_output.find("  \"check\": {"));
-        require(contains(runPart, "\"result\": \"failed\"") &&
-                    contains(runPart, "\"errors\": 1") &&
+        // B's failure can abort A before A claims its own stop. Verify the
+        // exit code of each process as well as the single finding for B.
+        const auto a = runPart.find("\"name\": \"A\"");
+        const auto b = runPart.find("\"name\": \"B\"");
+        require(a < b && b != std::string::npos && json_int(runPart.substr(a, b - a), "exit_code") == 0 &&
+                    json_int(runPart.substr(b), "exit_code") == 42 &&
+                    contains(runPart, "\"result\": \"failed\"") &&
+                    json_int(runPart, "errors") == 1 &&
                     contains(runPart, "\"simulation\": \"aborted\"") &&
                     contains(runPart, "\"code\": \"participant-failed\"") &&
                     contains(runPart, "\"participant\": \"B\"") &&
-                    contains(runPart, "\"exit_code\": 42") &&
                     !contains(runPart, "\"participant\": \"A\""),
-                "non-zero exit 42 preserves primary cause and actual exit_code 42:\n" + res.standard_output);
+                "expected only B to fail with exit 42 and A to exit 0 on abort:\n" + res.standard_output);
         require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped");
     }
 }
