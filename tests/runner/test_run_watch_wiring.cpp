@@ -32,13 +32,30 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -824,4 +841,257 @@ TEST_CASE(find_unconfirmed_shutdown_exit_prefers_error_and_respects_interrupt_an
         CHECK_EQ(refreshes, 0);
         CHECK_EQ(waits, 0);
     }
+}
+
+TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_early_exit_log_throws)
+{
+    using vehicle_sil::test::scaled_timeout;
+    struct LogBoom : std::runtime_error
+    {
+        using std::runtime_error::runtime_error;
+    };
+    const auto kill_and_wait_os_exit = [](long pid) {
+        CHECK(pid > 0);
+#ifdef _WIN32
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        CHECK(h != nullptr);
+        CHECK(TerminateProcess(h, 9) != 0);
+        CHECK(WaitForSingleObject(h, static_cast<DWORD>(scaled_timeout(30s).count())) == WAIT_OBJECT_0);
+        CloseHandle(h);
+#else
+        CHECK(::kill(static_cast<pid_t>(pid), SIGKILL) == 0);
+#ifdef __linux__
+        CHECK(vehicle_sil::unit::eventually(
+            [pid] {
+                std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+                std::string content;
+                std::getline(stat, content);
+                const std::size_t rparen = content.rfind(')');
+                return rparen != std::string::npos && rparen + 2 < content.size() && content[rparen + 2] == 'Z';
+            },
+            30s));
+#else
+        CHECK(vehicle_sil::unit::eventually([pid] { return ::kill(static_cast<pid_t>(pid), 0) != 0; }, 30s));
+#endif
+#endif
+    };
+
+    // Counterexample B: Pending individual stop for required participant B is taken, then
+    // poll_child_exit_now(B) is the FIRST observer of B's exit and out_.say("B ...") throws!
+    // Must preserve outcome.end.failed_participant == "B", release peer_stop_busy_, invoke
+    // on_decision(PrecedingFault) once and on_complete(Rejected) once (no orphan, no duplicate),
+    // and propagate exact LogBoom.
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"B"};
+    options.time_control = TimeControlOptions{.step = 10ms};
+    options.autonomous_participants = true;
+    SimulationController controller(options);
+
+    // Keep in-process SIL Kit peer B Running throughout so FailureCheck::left_participant() does
+    // not preempt poll_child_exit_now().
+    auto pB = vehicle_sil::unit::coordinated_options("B", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+    pB.lifecycle_mode = LifecycleMode::Autonomous;
+    pB.wait_for_controller_ready = options.participant_name;
+    ParticipantRuntime peerB(pB);
+    peerB.set_step_handler([](SimTime, SimDuration) {});
+
+    struct TempDir
+    {
+        std::filesystem::path path;
+        TempDir()
+        {
+            do
+            {
+                path = std::filesystem::temp_directory_path() /
+                       ("vehicle-sil-watch-early-" + std::to_string(std::random_device{}()));
+            } while (!std::filesystem::create_directory(path));
+        }
+        ~TempDir()
+        {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } const temp_dir;
+    const std::filesystem::path pid_b_file = temp_dir.path / "B.pid";
+    const std::filesystem::path pid_c_file = temp_dir.path / "C.pid";
+    const auto read_pid = [](const std::filesystem::path& file) {
+        long pid = 0;
+        std::ifstream in(file);
+        in >> pid;
+        CHECK(pid > 0);
+        return pid;
+    };
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    {
+        ParticipantConfig b;
+        b.name = "B";
+        b.required = true;
+        b.describe = true;
+        b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--out", "b_ready\n",
+                     "--sleep-ms", "600000", "--uri", "{registry_uri}"};
+        check.config->participants.push_back(b);
+        ParticipantResult cb;
+        cb.status = ParticipantStatus::NotChecked;
+        cb.executable = VEHICLE_SIL_PROCESS_HELPER;
+        check.participants.push_back(cb);
+    }
+    {
+        ParticipantConfig c;
+        c.name = "C";
+        c.required = false;
+        c.describe = false;
+        c.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_c_file.string(), "--out", "c_ready\n",
+                     "--sleep-ms", "600000", "--uri", "{registry_uri}"};
+        check.config->participants.push_back(c);
+        ParticipantResult cc;
+        cc.status = ParticipantStatus::NotChecked;
+        cc.executable = VEHICLE_SIL_PROCESS_HELPER;
+        check.participants.push_back(cc);
+    }
+
+    RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{});
+    plan.autonomous_batch_start = true;
+    plan.timeout = scaled_timeout(30s);
+
+    std::mutex ready_mu;
+    std::condition_variable ready_cv;
+    bool b_ready = false;
+    bool c_ready = false;
+    std::atomic<long> pidB{0};
+    std::atomic<long> pidC{0};
+
+    std::atomic<int> decisions{0};
+    std::atomic<int> completions{0};
+    std::atomic<bool> got_preceding_fault{false};
+    std::atomic<bool> got_rejected{false};
+    std::atomic<bool> probe_not_busy{false};
+    std::atomic<bool> probe_rejected_not_running{false};
+    std::atomic<bool> watch_armed{false};
+    std::atomic<bool> injected_b_exit{false};
+    std::atomic<bool> threw_b_log{false};
+
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, {}, false);
+    controls.set_time_lock({});
+    attach_controller(controls.time(), controller, 10, std::nullopt);
+    RunOutcome outcome = planned_outcome(plan);
+
+    RunObservers observers;
+    observers.write_line = [&](std::string_view line) {
+        if (line.find("[B] b_ready") != std::string_view::npos)
+        {
+            {
+                const std::lock_guard lock(ready_mu);
+                b_ready = true;
+            }
+            ready_cv.notify_all();
+        }
+        if (line.find("[C] c_ready") != std::string_view::npos)
+        {
+            {
+                const std::lock_guard lock(ready_mu);
+                c_ready = true;
+            }
+            ready_cv.notify_all();
+        }
+        // look_at_children(false) scans slot 0 (B, still alive) then slot 1 (C, already dead).
+        // When C's exit line is emitted here, B has already passed look_at_children(false): kill
+        // B now and enqueue B's peer stop so poll_child_exit_now(0) is guaranteed to be the first
+        // observer of B's exit!
+        if (watch_armed.load(std::memory_order_acquire) &&
+            line.find("[vehicle_sil_launch] C ") != std::string_view::npos &&
+            !injected_b_exit.exchange(true, std::memory_order_acq_rel))
+        {
+            kill_and_wait_os_exit(pidB.load(std::memory_order_acquire));
+            PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = 42;
+            req.on_decision = [&](const PeerStopDecision& d) {
+                decisions.fetch_add(1, std::memory_order_acq_rel);
+                got_preceding_fault.store(!d.accepted && d.rejection == PeerStopRejection::PrecedingFault,
+                                          std::memory_order_release);
+            };
+            req.on_complete = [&](const PeerStopOutcome& o) {
+                completions.fetch_add(1, std::memory_order_acq_rel);
+                got_rejected.store(o.completion == PeerStopCompletion::Rejected, std::memory_order_release);
+                // Intake is still open here: a probe succeeds iff peer_stop_busy_ was cleared!
+                PeerStopRequest probe;
+                probe.participant = "__busy_probe__";
+                probe.connection_id = 1;
+                probe.on_decision = [&](const PeerStopDecision& pd) {
+                    probe_rejected_not_running.store(
+                        !pd.accepted && pd.rejection == PeerStopRejection::NotRunning, std::memory_order_release);
+                };
+                const auto intake = controls.request_peer_stop(std::move(probe));
+                probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
+            };
+            CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        }
+        else if (line.find("[vehicle_sil_launch] B ") != std::string_view::npos &&
+                 injected_b_exit.load(std::memory_order_acquire) &&
+                 !threw_b_log.exchange(true, std::memory_order_acq_rel))
+        {
+            throw LogBoom("early exit log boom");
+        }
+    };
+
+    control::Hub hub;
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({}, {});
+    RunCanRecorder can_recorder;
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
+    RunNotes notes(ctx, participants);
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    RunRecorder recorder(ctx, control, samples, can_recorder);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
+                   {}, &hub);
+
+    CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+    {
+        std::unique_lock lock(ready_mu);
+        CHECK(ready_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_ready && c_ready; }));
+    }
+    pidB.store(read_pid(pid_b_file), std::memory_order_release);
+    pidC.store(read_pid(pid_c_file), std::memory_order_release);
+    vehicle_sil::unit::start_together(controller, {&peerB}, scaled_timeout(30s));
+    controls.set_phase(Phase::Running);
+    RunControlsAccess::open_peer_stop_intake(controls);
+
+    // Pre-kill optional participant C so tick 1's look_at_children(false) triggers our hook after
+    // checking slot 0 (B).
+    kill_and_wait_os_exit(pidC.load(std::memory_order_acquire));
+    watch_armed.store(true, std::memory_order_release);
+
+    bool caught = false;
+    try
+    {
+        static_cast<void>(watch.watch(controller));
+    }
+    catch (const LogBoom& e)
+    {
+        caught = std::string_view(e.what()) == "early exit log boom";
+    }
+    controller.abort();
+    participants.end_children(true, 0);
+
+    CHECK(caught);
+    CHECK(injected_b_exit.load(std::memory_order_acquire));
+    CHECK(threw_b_log.load(std::memory_order_acquire));
+    CHECK(outcome.end.failed_participant == "B");
+    CHECK(outcome.participants[0].exit.has_value());
+    CHECK_EQ(decisions.load(std::memory_order_acquire), 1);
+    CHECK(got_preceding_fault.load(std::memory_order_acquire));
+    CHECK_EQ(completions.load(std::memory_order_acquire), 1);
+    CHECK(got_rejected.load(std::memory_order_acquire));
+    CHECK(probe_not_busy.load(std::memory_order_acquire));
+    CHECK(probe_rejected_not_running.load(std::memory_order_acquire));
 }

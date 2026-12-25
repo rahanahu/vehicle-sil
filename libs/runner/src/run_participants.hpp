@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -243,9 +244,12 @@ public:
     [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const;
     /// Whether slot `i` currently owns a managed autonomous standard ECU eligible for individual stop.
     [[nodiscard]] bool can_individually_stop(std::size_t i) const;
-    /// Non-blocking poll of slot `i` right before individual stop acceptance; if exited, records
-    /// `run.exit` / `Ending::Exited` and emits participant_ended once.
+    /// Non-blocking poll of slot `i` right before individual stop acceptance; if newly exited,
+    /// records `run.exit` / `Ending::Exited` without emitting external output yet so the caller
+    /// can record run failure state before calling `emit_child_exit(i)`.
     [[nodiscard]] std::optional<process::ExitStatus> poll_child_exit_now(std::size_t i);
+    /// Emits the launcher log line and `participant_ended` event for an already-recorded `run.exit`.
+    void emit_child_exit(std::size_t i);
 
     /// Whether a single individual peer operation is currently in flight (not yet handed over).
     [[nodiscard]] bool has_active_peer_stop() const noexcept
@@ -261,8 +265,9 @@ public:
     /// Current deadline of the in-flight individual peer operation, if any.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> active_peer_stop_deadline() const noexcept;
 
-    /// Begins the single in-flight individual cooperative stop for fixed slot `slot` by closing
-    /// only its dedicated stdin write-end. Precondition: !has_active_peer_stop().
+    /// Begins the single in-flight individual cooperative stop for fixed slot `slot`: commits
+    /// `active_op_` ownership and closes only its dedicated stdin write-end before external output.
+    /// Precondition: !has_active_peer_stop().
     void begin_individual_stop(std::size_t slot, PeerStopDecision decision,
                                std::chrono::steady_clock::time_point deadline,
                                std::function<void(const PeerStopOutcome&)> on_complete);
@@ -275,6 +280,7 @@ public:
         std::string failure_reason{};
         std::optional<PeerStopOutcome> completed_outcome{};
         std::function<void(const PeerStopOutcome&)> on_complete{};
+        std::exception_ptr output_error{};
     };
     /// Advances the in-flight individual stop non-blockingly on one RunWatch tick.
     [[nodiscard]] ActiveStopStep step_active_peer_stop(SimulationController& controller, control::Hub& hub,

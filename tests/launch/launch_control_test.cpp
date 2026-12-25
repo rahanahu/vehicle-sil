@@ -5001,6 +5001,538 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             wait_pid_gone(read_pid_file(sub / "A.pid"), 30s);
             wait_pid_gone(read_pid_file(sub / "B.pid"), 30s);
         }
+
+        // (16c) Counterexample A: External log output (watching.write_line) throws once on
+        //       "stopping B (individual stop)" right after acceptance.
+        //       MUST still have closed B's stdin before throwing (B exits on stdin EOF inside
+        //       on_decision while controller is still paused), attempt on_decision(Accepted) once,
+        //       attempt on_complete(HandedOver) once, release busy, reap children, and propagate
+        //       the exact original LogBoom exception.
+        {
+            struct LogBoom : std::runtime_error
+            {
+                using std::runtime_error::runtime_error;
+            };
+            const fs::path sub = dir / "row7_throw_accept_log";
+            fs::create_directories(sub);
+            std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+            std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+            write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+            runner::StopRequests stops;
+            std::mutex state_mu;
+            std::condition_variable state_cv;
+            bool running_paused = false;
+            runner::RunControls::Observers cobs;
+            cobs.on_phase = [&](runner::Phase p) {
+                if (p == runner::Phase::Running)
+                {
+                    {
+                        const std::lock_guard lock(state_mu);
+                        running_paused = true;
+                    }
+                    state_cv.notify_all();
+                }
+            };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+            std::shared_ptr<control::Hub> hub;
+            std::mutex hub_mu;
+            std::condition_variable hub_cv;
+            launch::RunRequest asked = sim_of(sub);
+            asked.intent.start_paused = true;
+
+            std::atomic<long> pidA{0};
+            std::atomic<long> pidB{0};
+            std::atomic<int> decision_calls{0};
+            std::atomic<int> complete_calls{0};
+            std::atomic<bool> decided_accepted{false};
+            std::atomic<bool> b_exited_during_decision{false};
+            std::atomic<bool> busy_during_decision{false};
+            std::atomic<bool> not_busy_at_complete{false};
+            std::atomic<runner::PeerStopCompletion> got_completion{runner::PeerStopCompletion::Failed};
+            std::thread driver([&] {
+                {
+                    std::unique_lock lock(state_mu);
+                    require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
+                            "row7_16c: timed out waiting for running paused state");
+                }
+                std::shared_ptr<control::Hub> h;
+                {
+                    std::unique_lock lock(hub_mu);
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                            "row7_16c: hub missing");
+                    h = hub;
+                }
+                pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
+                pidB.store(read_pid_file(sub / "B.pid"), std::memory_order_release);
+                const auto lvB = connected_peer_of(*h, "B");
+                runner::PeerStopRequest req;
+                req.participant = "B";
+                req.connection_id = lvB.connection_id;
+                req.incarnation = lvB.incarnation;
+                req.on_decision = [&, h](const runner::PeerStopDecision& d) {
+                    decision_calls.fetch_add(1, std::memory_order_acq_rel);
+                    decided_accepted.store(d.accepted && d.participant == "B", std::memory_order_release);
+                    // Active op is still in-flight until watch() unwinds: busy must be true here.
+                    const auto busy_probe = controls.request_peer_stop(runner::PeerStopRequest{"A", 1, {}, {}, {}});
+                    busy_during_decision.store(busy_probe.rejection == runner::PeerStopRejection::Busy,
+                                               std::memory_order_release);
+                    // Controller is still Running & paused at 0 ns and end_children() has NOT run
+                    // yet. B disconnecting from the hub and exiting (zombie before parent waitpid)
+                    // here proves close_input() already ran BEFORE out_.say threw!
+                    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+                    bool exited = false;
+                    while (std::chrono::steady_clock::now() < deadline)
+                    {
+                        const auto latest = h->latest_of({"B"});
+                        const bool hub_gone = latest.empty() || !latest.front().connected;
+#ifdef __linux__
+                        const bool os_done = is_zombie_linux(static_cast<pid_t>(pidB.load(std::memory_order_acquire))) ||
+                                             !process_alive_posix(pidB.load(std::memory_order_acquire));
+#else
+                        const bool os_done = true;
+#endif
+                        if (hub_gone && os_done)
+                        {
+                            exited = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(5ms);
+                    }
+                    b_exited_during_decision.store(exited, std::memory_order_release);
+                };
+                req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                    complete_calls.fetch_add(1, std::memory_order_acq_rel);
+                    got_completion.store(o.completion, std::memory_order_release);
+                    const auto after_probe = controls.request_peer_stop(runner::PeerStopRequest{"A", 1, {}, {}, {}});
+                    not_busy_at_complete.store(after_probe.rejection != runner::PeerStopRejection::Busy,
+                                               std::memory_order_release);
+                };
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "row7_16c: intake rejected");
+            });
+
+            launch::RunLent lent;
+            lent.controls = &controls;
+            runner::RunObservers watching;
+            std::atomic<bool> threw_once{false};
+            watching.write_line = [&](std::string_view line) {
+                if (line.find("stopping B (individual stop)") != std::string_view::npos &&
+                    !threw_once.exchange(true, std::memory_order_acq_rel))
+                {
+                    throw LogBoom("accept log boom");
+                }
+            };
+            watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                {
+                    const std::lock_guard lock(hub_mu);
+                    hub = h;
+                }
+                hub_cv.notify_all();
+            };
+            bool caught = false;
+            try
+            {
+                static_cast<void>(launch::run_file(asked, watching, lent));
+            }
+            catch (const LogBoom& e)
+            {
+                caught = std::string_view(e.what()) == "accept log boom";
+            }
+            catch (...)
+            {
+                driver.join();
+                throw;
+            }
+            driver.join();
+            require(caught, "row7_16c: expected LogBoom to propagate cleanly");
+            require(decision_calls.load(std::memory_order_acquire) == 1 && decided_accepted.load(std::memory_order_acquire),
+                    "row7_16c: expected on_decision(Accepted) exactly once");
+            require(b_exited_during_decision.load(std::memory_order_acquire),
+                    "row7_16c: close_input() must run before out_.say throws");
+            require(busy_during_decision.load(std::memory_order_acquire),
+                    "row7_16c: busy must remain set while accepted op is active");
+            require(complete_calls.load(std::memory_order_acquire) == 1 &&
+                        got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::HandedOver,
+                    "row7_16c: expected on_complete(HandedOver) exactly once");
+            require(not_busy_at_complete.load(std::memory_order_acquire),
+                    "row7_16c: busy must be cleared before HandedOver completion");
+            wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
+            wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
+        }
+
+        // (16d) Completion Stopped: External log output throws once on "B exited with code 0"
+        //       after cooperative Stopped is committed.
+        //       MUST still deliver on_complete(Stopped) once (NEVER HandedOver), release busy
+        //       before on_complete, reap remaining children, and propagate exact LogBoom.
+        {
+            struct LogBoom : std::runtime_error
+            {
+                using std::runtime_error::runtime_error;
+            };
+            const fs::path sub = dir / "row7_throw_stopped_log";
+            fs::create_directories(sub);
+            std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+            std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+            write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+            runner::StopRequests stops;
+            std::mutex state_mu;
+            std::condition_variable state_cv;
+            bool running_paused = false;
+            runner::RunControls::Observers cobs;
+            cobs.on_phase = [&](runner::Phase p) {
+                if (p == runner::Phase::Running)
+                {
+                    {
+                        const std::lock_guard lock(state_mu);
+                        running_paused = true;
+                    }
+                    state_cv.notify_all();
+                }
+            };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+            std::shared_ptr<control::Hub> hub;
+            std::mutex hub_mu;
+            std::condition_variable hub_cv;
+            launch::RunRequest asked = sim_of(sub);
+            asked.intent.start_paused = true;
+
+            std::atomic<long> pidA{0};
+            std::atomic<long> pidB{0};
+            std::atomic<int> decision_calls{0};
+            std::atomic<int> complete_calls{0};
+            std::atomic<runner::PeerStopCompletion> got_completion{runner::PeerStopCompletion::Failed};
+            std::atomic<bool> probe_not_busy{false};
+            std::atomic<bool> probe_rejected_not_running{false};
+            std::thread driver([&] {
+                {
+                    std::unique_lock lock(state_mu);
+                    require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
+                            "row7_16d: timed out waiting for running paused state");
+                }
+                std::shared_ptr<control::Hub> h;
+                {
+                    std::unique_lock lock(hub_mu);
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                            "row7_16d: hub missing");
+                    h = hub;
+                }
+                pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
+                pidB.store(read_pid_file(sub / "B.pid"), std::memory_order_release);
+                const auto lvB = connected_peer_of(*h, "B");
+                runner::PeerStopRequest req;
+                req.participant = "B";
+                req.connection_id = lvB.connection_id;
+                req.incarnation = lvB.incarnation;
+                req.on_decision = [&](const runner::PeerStopDecision& d) {
+                    decision_calls.fetch_add(1, std::memory_order_acq_rel);
+                    require(d.accepted, "row7_16d: expected Accepted");
+                };
+                req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                    complete_calls.fetch_add(1, std::memory_order_acq_rel);
+                    got_completion.store(o.completion, std::memory_order_release);
+                    // Intake is still open here while watch() hasn't unwound: submitting a probe
+                    // proves peer_stop_busy_ == false (not Busy); unwind then rejects it NotRunning.
+                    runner::PeerStopRequest probe;
+                    probe.participant = "__busy_probe__";
+                    probe.connection_id = 1;
+                    probe.on_decision = [&](const runner::PeerStopDecision& pd) {
+                        probe_rejected_not_running.store(!pd.accepted && pd.rejection == runner::PeerStopRejection::NotRunning,
+                                                         std::memory_order_release);
+                    };
+                    const auto intake = controls.request_peer_stop(std::move(probe));
+                    probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
+                };
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "row7_16d: intake rejected");
+            });
+
+            launch::RunLent lent;
+            lent.controls = &controls;
+            runner::RunObservers watching;
+            std::atomic<bool> threw_once{false};
+            watching.write_line = [&](std::string_view line) {
+                if (line.find("B exited with code 0") != std::string_view::npos &&
+                    !threw_once.exchange(true, std::memory_order_acq_rel))
+                {
+                    throw LogBoom("stopped log boom");
+                }
+            };
+            watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                {
+                    const std::lock_guard lock(hub_mu);
+                    hub = h;
+                }
+                hub_cv.notify_all();
+            };
+            bool caught = false;
+            try
+            {
+                static_cast<void>(launch::run_file(asked, watching, lent));
+            }
+            catch (const LogBoom& e)
+            {
+                caught = std::string_view(e.what()) == "stopped log boom";
+            }
+            catch (...)
+            {
+                driver.join();
+                throw;
+            }
+            driver.join();
+            require(caught, "row7_16d: expected LogBoom to propagate cleanly");
+            require(decision_calls.load(std::memory_order_acquire) == 1, "row7_16d: expected 1 on_decision");
+            require(complete_calls.load(std::memory_order_acquire) == 1 &&
+                        got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::Stopped,
+                    "row7_16d: committed Stopped must NOT be lost or converted to HandedOver");
+            require(probe_not_busy.load(std::memory_order_acquire) &&
+                        probe_rejected_not_running.load(std::memory_order_acquire),
+                    "row7_16d: busy must be cleared before on_complete(Stopped)");
+            wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
+            wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
+        }
+
+#ifndef _WIN32
+        // (16e) Completion ForcedStop: BOTH external log output throw ("was ended by force") AND
+        //       notes_.publish_findings(false) throw (RunEvents::finding) MUST still deliver
+        //       on_complete(ForcedStop) once (NEVER lost, NEVER HandedOver), release busy before
+        //       on_complete, reap children, and propagate the exact original exception.
+        for (const bool throw_on_finding : {false, true})
+        {
+            struct ForcedBoom : std::runtime_error
+            {
+                using std::runtime_error::runtime_error;
+            };
+            class ThrowingFindingEvents final : public launch::RunEventSink
+            {
+            public:
+                ThrowingFindingEvents(launch::RunEventSink& inner, std::atomic<bool>& threw)
+                  : inner_(inner), threw_(threw)
+                {
+                }
+                void phase(runner::Phase p) override { inner_.phase(p); }
+                void check(const launch::Checked& r) override { inner_.check(r); }
+                void command(const runner::Command& c, std::string_view s) override { inner_.command(c, s); }
+                void state(const runner::RunState& s) override { inner_.state(s); }
+                void registry(const std::string& uri) override { inner_.registry(uri); }
+                void control_server(const std::string& a, bool t, bool c) override { inner_.control_server(a, t, c); }
+                void participant(const std::string& n, runner::ParticipantState s) override { inner_.participant(n, s); }
+                void participant_not_started(const std::string& n, const std::string& m) override
+                {
+                    inner_.participant_not_started(n, m);
+                }
+                void participant_failed(const std::string& n, std::string_view r, const std::string& m) override
+                {
+                    inner_.participant_failed(n, r, m);
+                }
+                void participant_started(const std::string& n, long p, const std::vector<std::string>& c,
+                                         const std::string& l) override
+                {
+                    inner_.participant_started(n, p, c, l);
+                }
+                void participant_ended(const std::string& n, const process::ExitStatus& s) override
+                {
+                    inner_.participant_ended(n, s);
+                }
+                void participant_manual(const std::string& n, const std::vector<std::string>& c, const std::string& w,
+                                        const std::string& cl,
+                                        const std::vector<std::pair<std::string, std::string>>& e) override
+                {
+                    inner_.participant_manual(n, c, w, cl, e);
+                }
+                void control_link(const std::string& n, std::string_view s, std::optional<std::size_t> v,
+                                  std::optional<int> ver) override
+                {
+                    inner_.control_link(n, s, v, ver);
+                }
+                void scenario_step(const scenario::ScenarioStepRun& s) override { inner_.scenario_step(s); }
+                void log(const std::string& src, const std::string& line) override { inner_.log(src, line); }
+                void can_status(std::string_view s, const std::vector<std::string>& n) override
+                {
+                    inner_.can_status(s, n);
+                }
+                void can_batch(const std::vector<std::string>& n,
+                               std::span<const runner::CapturedCanFrame> f) override
+                {
+                    inner_.can_batch(n, f);
+                }
+                void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& q,
+                                 const std::vector<std::pair<std::string, std::uint64_t>>& u) override
+                {
+                    inner_.can_dropped(q, u);
+                }
+                void outside(const std::string& n, std::uint64_t t, std::uint64_t f) override
+                {
+                    inner_.outside(n, t, f);
+                }
+                void finding(const std::string& file, const config::Finding& f) override
+                {
+                    if (f.code == "participant-forced-stop" && !threw_.exchange(true, std::memory_order_acq_rel))
+                    {
+                        throw ForcedBoom("forced finding boom");
+                    }
+                    inner_.finding(file, f);
+                }
+                void time(const runner::TimeEvent& t) override { inner_.time(t); }
+                std::size_t waiting_events() const override { return inner_.waiting_events(); }
+
+            private:
+                launch::RunEventSink& inner_;
+                std::atomic<bool>& threw_;
+            };
+
+            const std::string tag = throw_on_finding ? "row7_throw_forced_finding" : "row7_throw_forced_log";
+            const fs::path sub = dir / tag;
+            fs::create_directories(sub);
+            std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
+            std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+            write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+            EventCapture cap;
+            launch::EventStreamOptions eopts;
+            eopts.heartbeat = 0ms;
+            launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+            std::atomic<bool> threw_once{false};
+            ThrowingFindingEvents throwing_events(stream, threw_once);
+
+            runner::StopRequests stops;
+            std::mutex state_mu;
+            std::condition_variable state_cv;
+            bool running_paused = false;
+            runner::RunControls::Observers cobs;
+            if (throw_on_finding)
+            {
+                cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+            }
+            cobs.on_phase = [&](runner::Phase p) {
+                if (throw_on_finding)
+                {
+                    stream.phase(p);
+                }
+                if (p == runner::Phase::Running)
+                {
+                    {
+                        const std::lock_guard lock(state_mu);
+                        running_paused = true;
+                    }
+                    state_cv.notify_all();
+                }
+            };
+            cobs.on_state = [&](const runner::RunState& st) {
+                if (throw_on_finding)
+                {
+                    stream.state(st);
+                }
+            };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+            std::shared_ptr<control::Hub> hub;
+            std::mutex hub_mu;
+            std::condition_variable hub_cv;
+            launch::RunRequest asked = sim_of(sub);
+            asked.intent.start_paused = true;
+            asked.host.stop_timeout_ms = scaled_timeout(250ms).count();
+
+            std::atomic<long> pidA{0};
+            std::atomic<long> pidB{0};
+            std::atomic<int> decision_calls{0};
+            std::atomic<int> complete_calls{0};
+            std::atomic<runner::PeerStopCompletion> got_completion{runner::PeerStopCompletion::Failed};
+            std::atomic<bool> probe_not_busy{false};
+            std::atomic<bool> probe_rejected_not_running{false};
+            std::thread driver([&] {
+                {
+                    std::unique_lock lock(state_mu);
+                    require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
+                            tag + ": timed out waiting for running paused state");
+                }
+                std::shared_ptr<control::Hub> h;
+                {
+                    std::unique_lock lock(hub_mu);
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                            tag + ": hub missing");
+                    h = hub;
+                }
+                pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
+                pidB.store(read_pid_file(sub / "B.pid"), std::memory_order_release);
+                const auto lvB = connected_peer_of(*h, "B");
+                require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
+                        tag + ": SIGSTOP B failed");
+                runner::PeerStopRequest req;
+                req.participant = "B";
+                req.connection_id = lvB.connection_id;
+                req.incarnation = lvB.incarnation;
+                req.on_decision = [&](const runner::PeerStopDecision& d) {
+                    decision_calls.fetch_add(1, std::memory_order_acq_rel);
+                    require(d.accepted, tag + ": expected Accepted");
+                };
+                req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                    complete_calls.fetch_add(1, std::memory_order_acq_rel);
+                    got_completion.store(o.completion, std::memory_order_release);
+                    runner::PeerStopRequest probe;
+                    probe.participant = "__busy_probe__";
+                    probe.connection_id = 1;
+                    probe.on_decision = [&](const runner::PeerStopDecision& pd) {
+                        probe_rejected_not_running.store(!pd.accepted && pd.rejection == runner::PeerStopRejection::NotRunning,
+                                                         std::memory_order_release);
+                    };
+                    const auto intake = controls.request_peer_stop(std::move(probe));
+                    probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
+                };
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, tag + ": intake rejected");
+            });
+
+            launch::RunLent lent;
+            lent.controls = &controls;
+            if (throw_on_finding)
+            {
+                lent.events = &throwing_events;
+            }
+            runner::RunObservers watching;
+            watching.write_line = [&](std::string_view line) {
+                if (!throw_on_finding &&
+                    line.find("B was ended by force (did not respond to individual stop)") != std::string_view::npos &&
+                    !threw_once.exchange(true, std::memory_order_acq_rel))
+                {
+                    throw ForcedBoom("forced log boom");
+                }
+            };
+            watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                {
+                    const std::lock_guard lock(hub_mu);
+                    hub = h;
+                }
+                hub_cv.notify_all();
+            };
+            bool caught = false;
+            const std::string expected_msg = throw_on_finding ? "forced finding boom" : "forced log boom";
+            try
+            {
+                static_cast<void>(launch::run_file(asked, watching, lent));
+            }
+            catch (const ForcedBoom& e)
+            {
+                caught = std::string_view(e.what()) == expected_msg;
+            }
+            catch (...)
+            {
+                driver.join();
+                throw;
+            }
+            driver.join();
+            require(caught, tag + ": expected ForcedBoom to propagate cleanly");
+            require(decision_calls.load(std::memory_order_acquire) == 1, tag + ": expected 1 on_decision");
+            require(complete_calls.load(std::memory_order_acquire) == 1 &&
+                        got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::ForcedStop,
+                    tag + ": committed ForcedStop must NOT be lost or converted to HandedOver");
+            require(probe_not_busy.load(std::memory_order_acquire) &&
+                        probe_rejected_not_running.load(std::memory_order_acquire),
+                    tag + ": busy must be cleared before on_complete(ForcedStop)");
+            wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
+            wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
+        }
+#endif
     }
 }
 

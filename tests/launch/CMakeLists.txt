@@ -724,6 +724,8 @@ if(TARGET vehicle_sil_launch_test_ecu)
   set_tests_properties(launch_control.a_write_in_the_start_window_reaches_each_process_before_its_first_step
                        PROPERTIES COST 12)
   set_tests_properties(launch_control.the_start_is_limited_before_and_after_the_hold_but_not_in_it PROPERTIES COST 15)
+  set_tests_properties(launch_control.individual_stop_unresponsive_forced_and_unconfirmed PROPERTIES COST 15)
+  set_tests_properties(launch_control.individual_stop_handover_and_boundary_races PROPERTIES COST 35)
 endif()
 
 # End-to-end CAN/J1939 scenario assertion tests (real check_file, run_file, test_file + real SIL Kit + real Runner).

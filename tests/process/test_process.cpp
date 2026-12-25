@@ -943,31 +943,81 @@ TEST_CASE(process_posix_eperm_and_unconfirmed_reap_never_misclassify_or_hang)
 TEST_CASE(process_output_poll_error_never_reports_clean_eof)
 {
 #ifndef _WIN32
-    // 1. 3 unread lines (2 stdout + 1 stderr) left in pipe when poll fails with ENOMEM:
-    //    finish_output() MUST return false, stay false on repeated calls, and mark output_failed().
+    // 1. 3 unread lines (2 stdout + 1 stderr, plus stdin EOF line) left in pipes when poll fails
+    //    with ENOMEM: finish_output() MUST return false, stay false on repeated calls, and mark
+    //    output_failed(). Exact order is synchronized deterministically without sleeps:
+    //      (1) reader delivers "ready"
+    //      (2) next poll hook parks (bounded wait + RAII release guard) before calling ::poll
+    //      (3) parent closes child stdin
+    //      (4) child writes remaining lines and exits normally (0, no signal)
+    //      (5) parent confirms ExitStatus{0, nullopt}
+    //      (6) parent releases poll hook gate
+    //      (7) reader verifies unread pipe data is ready and injects ENOMEM
+    //      (8) parent verifies finish_output() fails (and stays false on repeat) + g_injected
     {
-        static std::atomic<int> g_poll_calls{0};
-        static std::atomic<bool> g_injected{false};
-        g_poll_calls.store(0, std::memory_order_release);
-        g_injected.store(false, std::memory_order_release);
+        struct PollSync
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool ready_delivered = false;
+            bool hook_parked = false;
+            bool release_hook = false;
+            bool injected = false;
+            bool unread_ready = false;
+            std::chrono::milliseconds wait_limit{};
+        };
+        static std::atomic<PollSync*> g_sync{nullptr};
+
+        PollSync sync;
+        sync.wait_limit = scaled_timeout(30s);
+        struct SyncPtrGuard
+        {
+            explicit SyncPtrGuard(PollSync* ptr) { g_sync.store(ptr, std::memory_order_release); }
+            ~SyncPtrGuard() { g_sync.store(nullptr, std::memory_order_release); }
+            SyncPtrGuard(const SyncPtrGuard&) = delete;
+            SyncPtrGuard& operator=(const SyncPtrGuard&) = delete;
+        } const sync_ptr_guard(&sync);
 
         const auto hook = +[](struct pollfd* fds, nfds_t nfds, int timeout) noexcept -> int {
-            const int call = g_poll_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
-            if (call == 2)
+            PollSync* const s = g_sync.load(std::memory_order_acquire);
+            if (s != nullptr)
             {
-                // Wait until unread output data is actually ready on stdout/stderr, then inject
-                // ENOMEM without consuming it so 3 undelivered lines remain in the pipes.
-                const int rc = ::poll(fds, nfds, 5000);
-                if (rc > 0)
+                try
                 {
-                    for (nfds_t i = 0; i < nfds; ++i)
+                    bool should_inject = false;
                     {
-                        fds[i].revents = 0;
+                        std::unique_lock lock(s->mutex);
+                        if (s->ready_delivered && !s->injected)
+                        {
+                            s->hook_parked = true;
+                            s->cv.notify_all();
+                            const bool released =
+                                s->cv.wait_for(lock, s->wait_limit, [&] { return s->release_hook; });
+                            should_inject = released;
+                        }
+                    }
+                    if (should_inject)
+                    {
+                        const int rc = ::poll(fds, nfds, 0);
+                        if (rc > 0)
+                        {
+                            for (nfds_t i = 0; i < nfds; ++i)
+                            {
+                                fds[i].revents = 0;
+                            }
+                        }
+                        {
+                            const std::lock_guard lock(s->mutex);
+                            s->unread_ready = (rc > 0);
+                            s->injected = true;
+                        }
+                        errno = ENOMEM;
+                        return -1;
                     }
                 }
-                g_injected.store(true, std::memory_order_release);
-                errno = ENOMEM;
-                return -1;
+                catch (...)
+                {
+                }
             }
             return ::poll(fds, nfds, timeout);
         };
@@ -975,16 +1025,56 @@ TEST_CASE(process_output_poll_error_never_reports_clean_eof)
         Lines lines;
         ProcessOptions opts = lines.options();
         opts.input = true;
+        auto base_on_line = std::move(opts.on_line);
+        opts.on_line = [base = std::move(base_on_line), &sync](Stream stream, std::string_view line) {
+            if (stream == Stream::Output && line == "ready")
+            {
+                const std::lock_guard lock(sync.mutex);
+                sync.ready_delivered = true;
+            }
+            base(stream, line);
+        };
         {
             vehicle_sil::process::detail::ScopedPosixPollHook guard(hook);
             Process p(kHelper,
                       {"--out", "ready\n", "--read-stdin", "--out", "u1\n", "--out", "u2\n", "--err", "e1\n"},
                       std::move(opts));
+            // Declared after `p` so any early failure/exception wakes a parked reader thread
+            // BEFORE `~Process()` joins `reader_`.
+            struct ReleaseHookGuard
+            {
+                PollSync& s;
+                explicit ReleaseHookGuard(PollSync& sync_ref) : s(sync_ref) {}
+                ~ReleaseHookGuard()
+                {
+                    {
+                        const std::lock_guard lock(s.mutex);
+                        s.release_hook = true;
+                    }
+                    s.cv.notify_all();
+                }
+                ReleaseHookGuard(const ReleaseHookGuard&) = delete;
+                ReleaseHookGuard& operator=(const ReleaseHookGuard&) = delete;
+            } const release_guard(sync);
+
             CHECK(lines.wait_for("out: ready"));
+            {
+                std::unique_lock lock(sync.mutex);
+                CHECK(sync.cv.wait_for(lock, sync.wait_limit, [&] { return sync.hook_parked; }));
+            }
             CHECK(p.close_input());
             CHECK(p.wait_for(scaled_timeout(30s)) == (ExitStatus{0, std::nullopt}));
-            CHECK(g_injected.load(std::memory_order_acquire));
+            {
+                const std::lock_guard lock(sync.mutex);
+                sync.release_hook = true;
+            }
+            sync.cv.notify_all();
             CHECK(!p.finish_output(scaled_timeout(5s)));
+            {
+                const std::lock_guard lock(sync.mutex);
+                CHECK(sync.injected);
+                CHECK(sync.unread_ready);
+            }
             CHECK(!p.output_closed());
             CHECK(p.output_failed());
             // Idempotent second call must still report failure, never clean EOF.
@@ -992,6 +1082,7 @@ TEST_CASE(process_output_poll_error_never_reports_clean_eof)
         }
         const auto snapshot = lines.take();
         CHECK(std::find(snapshot.begin(), snapshot.end(), "out: ready") != snapshot.end());
+        CHECK(std::find(snapshot.begin(), snapshot.end(), "out: stdin 0") == snapshot.end());
         CHECK(std::find(snapshot.begin(), snapshot.end(), "out: u1") == snapshot.end());
         CHECK(std::find(snapshot.begin(), snapshot.end(), "out: u2") == snapshot.end());
         CHECK(std::find(snapshot.begin(), snapshot.end(), "err: e1") == snapshot.end());
