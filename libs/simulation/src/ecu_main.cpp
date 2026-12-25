@@ -15,6 +15,7 @@
 #include "ecu_main_describe_stdout.hpp"
 #include "ecu_main_stop_on_signal.hpp"
 #include "ecu_main_text.hpp"
+#include "simulation_internal.hpp"
 
 #include <cstddef>
 #include <exception>
@@ -344,6 +345,9 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
             throw std::invalid_argument("EcuMainOptions::name is not ASCII or UTF-8 text (the bytes " +
                                         hex_bytes(options.name) + "): give the ECU a UTF-8 name in main()");
         }
+        // Consume and clear VEHICLE_SIL_COOPERATIVE_STOP_STDIN while strictly single-threaded
+        // before constructing Simulation or running user code so child processes never inherit it.
+        const bool env_cooperative_stop_stdin = detail::consume_cooperative_stop_stdin_from_environment();
         if (c.registry_uri)
         {
             SilKitOptions silkit;
@@ -366,6 +370,8 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
             {
                 silkit.participant_configuration = silkit_configuration(*c.silkit_config, name, *c.registry_uri, renames);
             }
+            const bool cooperative_stop_stdin = c.autonomous_batch_start && env_cooperative_stop_stdin;
+            const detail::ScopedCooperativeStopStdin cooperative_stop_guard(cooperative_stop_stdin);
             sim.emplace(silkit);
             stop_on_signal.emplace(name);
         }

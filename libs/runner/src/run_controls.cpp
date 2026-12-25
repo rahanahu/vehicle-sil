@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/runner/run_controls.hpp"
 
+#include "run_context.hpp"
 #include "time_commands_internal.hpp"
 
 #include <algorithm>
@@ -78,6 +79,10 @@ void RunControls::set_phase(Phase phase)
     // the state, never in between (the state of a phase follows its phase event).
     time_.look([this, phase](const TimeFacts& facts) {
         phase_.store(phase);
+        if (phase == Phase::Stopping || phase == Phase::Ended)
+        {
+            peer_stop_intake_open_ = false;
+        }
         if (on_phase_)
         {
             on_phase_(phase);
@@ -211,6 +216,133 @@ void detail::RunControlsAccess::look_time(RunControls& controls, SimulationContr
     {
         controls.time_.wake_hold();
     }
+}
+
+void detail::RunControlsAccess::open_peer_stop_intake(RunControls& controls)
+{
+    controls.time_.look([&controls](const TimeFacts& facts) {
+        const Phase p = controls.phase_.load();
+        if (!controls.stops_.requested() && !detail::TimeCommandsAccess::stop_requested(controls.time_) &&
+            (p == Phase::Waiting || p == Phase::Running) && facts.situation.stage == ControlStage::Attached)
+        {
+            controls.peer_stop_intake_open_ = true;
+        }
+    });
+}
+
+std::optional<PeerStopRequest> detail::RunControlsAccess::close_peer_stop_intake(RunControls& controls)
+{
+    std::optional<PeerStopRequest> dropped;
+    controls.time_.look([&controls, &dropped](const TimeFacts&) {
+        controls.peer_stop_intake_open_ = false;
+        if (controls.pending_peer_stop_)
+        {
+            dropped = std::move(controls.pending_peer_stop_);
+            controls.pending_peer_stop_.reset();
+            controls.peer_stop_pending_.store(false, std::memory_order_release);
+            controls.peer_stop_busy_ = false;
+        }
+    });
+    return dropped;
+}
+
+bool detail::RunControlsAccess::has_pending_peer_stop(const RunControls& controls) noexcept
+{
+    return controls.peer_stop_pending_.load(std::memory_order_acquire);
+}
+
+std::optional<PeerStopRequest> detail::RunControlsAccess::take_pending_peer_stop(RunControls& controls)
+{
+    std::optional<PeerStopRequest> taken;
+    controls.time_.look([&controls, &taken](const TimeFacts&) {
+        if (controls.pending_peer_stop_)
+        {
+            taken = std::move(controls.pending_peer_stop_);
+            controls.pending_peer_stop_.reset();
+            controls.peer_stop_pending_.store(false, std::memory_order_release);
+        }
+    });
+    return taken;
+}
+
+void detail::RunControlsAccess::finish_peer_stop(RunControls& controls)
+{
+    controls.time_.look([&controls](const TimeFacts&) { controls.peer_stop_busy_ = false; });
+}
+
+void detail::notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection code, std::string detail)
+{
+    PeerStopDecision decision;
+    decision.accepted = false;
+    decision.rejection = code;
+    decision.participant = std::move(req.participant);
+    decision.connection_id = req.connection_id;
+    decision.incarnation = std::move(req.incarnation);
+    decision.detail = detail;
+    std::exception_ptr first_error;
+    if (req.on_decision)
+    {
+        try_notify(first_error, [&] { req.on_decision(decision); });
+    }
+    if (req.on_complete)
+    {
+        PeerStopOutcome out;
+        out.completion = PeerStopCompletion::Rejected;
+        out.decision = std::move(decision);
+        out.detail = std::move(detail);
+        try_notify(first_error, [&] { req.on_complete(out); });
+    }
+    if (first_error)
+    {
+        std::rethrow_exception(first_error);
+    }
+}
+
+PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
+{
+    PeerStopIntake intake;
+
+    time_.look([&](const TimeFacts& facts) {
+        if (request.participant.empty() || request.connection_id == 0)
+        {
+            intake.rejection = PeerStopRejection::InvalidRequest;
+            intake.detail = "individual stop requires a non-empty participant name and non-zero connection_id";
+            return;
+        }
+        if (stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+            phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
+        {
+            intake.rejection = PeerStopRejection::NotRunning;
+            intake.detail = "the simulation is not running or a global stop has already been requested";
+            return;
+        }
+        if (!peer_stop_intake_open_)
+        {
+            intake.rejection = PeerStopRejection::UnsupportedRun;
+            intake.detail = "this run does not accept individual peer stops";
+            return;
+        }
+        if (peer_stop_busy_)
+        {
+            intake.rejection = PeerStopRejection::Busy;
+            intake.detail = "another individual peer operation is already in progress";
+            return;
+        }
+        pending_peer_stop_ = std::move(request);
+        peer_stop_busy_ = true;
+        peer_stop_pending_.store(true, std::memory_order_release);
+        intake.accepted_for_watch = true;
+        if (on_stop_wake_)
+        {
+            on_stop_wake_();
+        }
+    });
+
+    if (!intake.accepted_for_watch)
+    {
+        detail::notify_peer_stop_rejected(std::move(request), intake.rejection, intake.detail);
+    }
+    return intake;
 }
 
 RunState RunControls::state()

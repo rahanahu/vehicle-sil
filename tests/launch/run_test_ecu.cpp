@@ -198,6 +198,10 @@ public:
             {
                 pid_ = true;
             }
+            else if (word == "dump-coop-env")
+            {
+                dump_coop_env_ = true;
+            }
             else if (word == "exit-at-ms")
             {
                 in >> exit_at_ >> exit_code_;
@@ -251,6 +255,10 @@ public:
             else if (word == "grandchild")
             {
                 in >> grandchild_;
+            }
+            else if (word == "detached-stdout-holder")
+            {
+                in >> detached_stdout_holder_;
             }
             else if (word == "variables")
             {
@@ -497,6 +505,12 @@ public:
                 in >> gate_at_ >> gate_entered_file_ >> gate_release_file_;
             }
         }
+        if (dump_coop_env_)
+        {
+            const char* const v = std::getenv("VEHICLE_SIL_COOPERATIVE_STOP_STDIN");
+            vehicle_sil::test::write_text_atomic(name_ + ".coop-env",
+                                                 v == nullptr ? std::string("unset\n") : std::string(v) + "\n");
+        }
         if (mark_at_ >= 0 && !mark_file_.empty())
         {
             ecu.on_step([this](vehicle_sil::SimTime now) {
@@ -577,6 +591,25 @@ public:
                                  static_cast<long long>(vehicle_sil::test::scaled_timeout(std::chrono::seconds(30)).count()));
                 }
             }
+#ifndef _WIN32
+            if (!detached_stdout_holder_.empty())
+            {
+                const std::string holder_pid_file = name_ + "-stdout-holder.pid";
+                const pid_t child = ::fork();
+                if (child == 0)
+                {
+                    static_cast<void>(::setsid());
+                    ::execl(detached_stdout_holder_.c_str(), detached_stdout_holder_.c_str(),
+                            "--pid-file", holder_pid_file.c_str(), "--sleep-ms", "600000",
+                            static_cast<char*>(nullptr));
+                    ::_exit(127);
+                }
+                if (child > 0 && !vehicle_sil::test::pid_written(holder_pid_file, std::chrono::seconds(30)))
+                {
+                    std::fprintf(stderr, "test ECU: detached stdout holder did not write %s\n", holder_pid_file.c_str());
+                }
+            }
+#endif
             if (exit_after_ >= 0)
             {
                 std::thread([after = exit_after_, code = exit_after_code_] {
@@ -774,6 +807,7 @@ private:
     std::string name_;
     vehicle_sil::Peer* peer_ = nullptr;
     bool pid_ = false;
+    bool dump_coop_env_ = false;
     bool step_variables_ = false;
     std::int64_t first_step_ms_ = -1;
     std::int64_t last_step_ms_ = -1;
@@ -787,6 +821,7 @@ private:
     std::thread exit_watcher_;
     std::thread clean_stop_watcher_;
     std::string grandchild_;
+    std::string detached_stdout_holder_;
     long long exit_at_ = -1;
     int exit_code_ = 0;
     long long clean_stop_at_ = -1;

@@ -45,6 +45,10 @@ std::string ending_cell(const runner::ParticipantRun& p)
     case runner::Ending::Exited:
         return status();
     case runner::Ending::Stopped:
+        if (p.stopped_cooperatively)
+        {
+            return "stopped, " + status();
+        }
         return "stopped (" + std::string(runner::stop_request_name()) + "), " + status();
     case runner::Ending::Killed:
         return "killed";

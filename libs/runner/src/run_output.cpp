@@ -167,7 +167,9 @@ bool RunOutput::open_logs(RunOutcome& outcome)
 void RunOutput::on_line(std::size_t index, std::string_view line)
 {
     const std::lock_guard lock(mutex_);
-    on_line_held(index, line);
+    // ProcessOptions::on_line must not throw. Keep draining both pipes and surface an
+    // observer failure on the watch thread, or at the final drain if the watch already ended.
+    try_notify(reader_error_, [&] { on_line_held(index, line); });
 }
 
 void RunOutput::on_line_held(std::size_t index, std::string_view line)
@@ -233,13 +235,24 @@ void RunOutput::on_line_held(std::size_t index, std::string_view line)
 void RunOutput::on_extra_line(const std::string& source, std::string_view line)
 {
     const std::lock_guard lock(mutex_);
-    if (ctx_.events != nullptr)
+    try_notify(reader_error_, [&] {
+        if (ctx_.events != nullptr)
+        {
+            ctx_.events->log(source, printable(line));
+        }
+        else
+        {
+            write("[" + source + "] " + printable(line));
+        }
+    });
+}
+
+void RunOutput::take_reader_error(std::exception_ptr& error)
+{
+    const std::lock_guard lock(mutex_);
+    if (!error)
     {
-        ctx_.events->log(source, printable(line));
-    }
-    else
-    {
-        write("[" + source + "] " + printable(line));
+        error = std::exchange(reader_error_, {});
     }
 }
 
@@ -299,9 +312,13 @@ std::string RunOutput::last_line(std::size_t index)
     return last_lines_[index].failure();
 }
 
-void RunOutput::outside_due(std::chrono::steady_clock::time_point now)
+void RunOutput::poll_output(std::chrono::steady_clock::time_point now)
 {
     const std::lock_guard lock(mutex_);
+    if (reader_error_)
+    {
+        std::rethrow_exception(std::exchange(reader_error_, {}));
+    }
     for (std::size_t i = 0; i < outside_.size(); ++i)
     {
         if (const auto counts = outside_[i].due(now))

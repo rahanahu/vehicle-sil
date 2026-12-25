@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/process/process.hpp"
 
+#ifdef VEHICLE_SIL_ENABLE_PROCESS_TEST_HOOKS
+#include "process_test_hooks.hpp"
+#endif
+
 #include "spawn.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -111,14 +116,7 @@ Process::Process(const std::filesystem::path& executable, const std::vector<std:
     Handle inWrite; // ours
     if (options_.input)
     {
-        Handle pipeRead;
-        Handle pipeWrite;
-        detail::make_pipe(pipeRead, pipeWrite);
-        // The other way round than make_pipe(): the child inherits the read end.
-        SetHandleInformation(pipeRead.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetHandleInformation(pipeWrite.h, HANDLE_FLAG_INHERIT, 0);
-        in.h = pipeRead.release();
-        inWrite.h = pipeWrite.release();
+        detail::make_input_pipe(in, inWrite);
     }
     else
     {
@@ -158,7 +156,15 @@ Process::Process(const std::filesystem::path& executable, const std::vector<std:
 
 Process::~Process()
 {
-    kill_tree();
+    if (abandon_dtor_wait_)
+    {
+        // Forced termination or reaping already failed/timed out: never re-enter a blocking wait.
+        static_cast<void>(poll());
+    }
+    else
+    {
+        kill_tree();
+    }
     finish_output(std::chrono::milliseconds(0));
     close_input();
     for (void* handle : {process_, job_})
@@ -169,6 +175,8 @@ Process::~Process()
         }
     }
 }
+
+bool Process::has_open_input() const noexcept { return in_ != nullptr; }
 
 bool Process::write_input(std::string_view bytes)
 {
@@ -188,13 +196,15 @@ bool Process::write_input(std::string_view bytes)
     return true;
 }
 
-void Process::close_input() noexcept
+bool Process::close_input() noexcept
 {
-    if (in_ != nullptr)
+    if (in_ == nullptr)
     {
-        CloseHandle(in_);
-        in_ = nullptr;
+        return false;
     }
+    CloseHandle(in_);
+    in_ = nullptr;
+    return true;
 }
 
 void Process::read_output()
@@ -204,6 +214,7 @@ void Process::read_output()
     HANDLE pipes[2] = {out_, err_};
     LineSplitter* splitters[2] = {&out, &err};
     char buffer[4096];
+    bool io_error = false;
     while (pipes[0] != nullptr || pipes[1] != nullptr)
     {
         {
@@ -223,7 +234,11 @@ void Process::read_output()
             DWORD available = 0;
             if (!PeekNamedPipe(pipes[i], nullptr, 0, nullptr, &available, nullptr))
             {
-                splitters[i]->finish(); // every writer has closed it
+                if (GetLastError() != ERROR_BROKEN_PIPE)
+                {
+                    io_error = true;
+                }
+                splitters[i]->finish();
                 CloseHandle(pipes[i]);
                 pipes[i] = nullptr;
                 continue;
@@ -233,7 +248,18 @@ void Process::read_output()
                 continue;
             }
             DWORD got = 0;
-            if (!ReadFile(pipes[i], buffer, available < sizeof(buffer) ? available : sizeof(buffer), &got, nullptr) || got == 0)
+            if (!ReadFile(pipes[i], buffer, available < sizeof(buffer) ? available : sizeof(buffer), &got, nullptr))
+            {
+                if (GetLastError() != ERROR_BROKEN_PIPE)
+                {
+                    io_error = true;
+                }
+                splitters[i]->finish();
+                CloseHandle(pipes[i]);
+                pipes[i] = nullptr;
+                continue;
+            }
+            if (got == 0)
             {
                 splitters[i]->finish();
                 CloseHandle(pipes[i]);
@@ -243,12 +269,13 @@ void Process::read_output()
             splitters[i]->append(buffer, got);
             readAny = true;
         }
-        if (!readAny)
+        if (!readAny && (pipes[0] != nullptr || pipes[1] != nullptr))
         {
             std::unique_lock lock(mutex_);
             closed_.wait_for(lock, std::chrono::milliseconds(10), [this] { return stop_reading_; });
         }
     }
+    const bool clean_eof = !io_error && pipes[0] == nullptr && pipes[1] == nullptr;
     for (int i = 0; i < 2; ++i)
     {
         if (pipes[i] != nullptr)
@@ -258,24 +285,9 @@ void Process::read_output()
         }
     }
     const std::lock_guard lock(mutex_);
-    output_closed_ = true;
+    output_eof_clean_ = clean_eof && !stop_reading_;
+    reader_done_ = true;
     closed_.notify_all();
-}
-
-bool Process::finish_output(std::chrono::milliseconds timeout)
-{
-    bool closed = false;
-    {
-        std::unique_lock lock(mutex_);
-        closed = closed_.wait_for(lock, timeout, [this] { return output_closed_; });
-        stop_reading_ = true;
-        closed_.notify_all();
-    }
-    if (reader_.joinable())
-    {
-        reader_.join();
-    }
-    return closed;
 }
 
 std::optional<ExitStatus> Process::poll() { return wait_for(std::chrono::milliseconds(0)); }
@@ -286,7 +298,9 @@ std::optional<ExitStatus> Process::wait_for(std::chrono::milliseconds timeout)
     {
         return status_;
     }
-    if (WaitForSingleObject(process_, static_cast<DWORD>(timeout.count())) != WAIT_OBJECT_0)
+    const auto clamped = std::clamp<std::chrono::milliseconds::rep>(
+        timeout.count(), 0, static_cast<std::chrono::milliseconds::rep>(INFINITE - 1));
+    if (WaitForSingleObject(process_, static_cast<DWORD>(clamped)) != WAIT_OBJECT_0)
     {
         return std::nullopt;
     }
@@ -298,23 +312,120 @@ std::optional<ExitStatus> Process::wait_for(std::chrono::milliseconds timeout)
 
 bool Process::request_stop() noexcept
 {
-    if (poll())
+    if (process_ == nullptr || poll())
     {
         return false;
     }
     return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid_) != 0;
 }
 
-void Process::kill_tree() noexcept
+ForceStopResult Process::request_force_stop() noexcept
 {
+    if (auto status = poll())
+    {
+        return ForceStopResult{ForceStopOutcome::AlreadyExited, status, 0};
+    }
+    if (process_ == nullptr)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, ERROR_INVALID_HANDLE};
+    }
+    force_stop_attempted_ = true;
+    DWORD jobErr = 0;
+    bool jobTerminated = false;
     if (job_ != nullptr)
     {
-        TerminateJobObject(job_, 1);
+        if (TerminateJobObject(job_, static_cast<UINT>(kWindowsForceStopExitCode)) != 0)
+        {
+            jobTerminated = true;
+        }
+        else
+        {
+            jobErr = GetLastError();
+        }
     }
-    if (!poll() && process_ != nullptr)
+    else
     {
-        TerminateProcess(process_, 1);
-        static_cast<void>(wait_for(std::chrono::milliseconds(5000)));
+        jobErr = ERROR_INVALID_HANDLE;
+    }
+    DWORD procErr = 0;
+    bool procTerminated = false;
+    if (TerminateProcess(process_, static_cast<UINT>(kWindowsForceStopExitCode)) != 0)
+    {
+        procTerminated = true;
+    }
+    else
+    {
+        procErr = GetLastError();
+        // TerminateProcess returns ERROR_ACCESS_DENIED if TerminateJobObject already terminated it.
+        if (procErr == ERROR_ACCESS_DENIED && jobTerminated)
+        {
+            procErr = 0;
+        }
+    }
+    if (jobErr != 0)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, poll(), static_cast<int>(jobErr)};
+    }
+    if (!jobTerminated && !procTerminated)
+    {
+        if (auto status = poll())
+        {
+            return ForceStopResult{ForceStopOutcome::AlreadyExited, status, 0};
+        }
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, static_cast<int>(procErr)};
+    }
+    if (procErr != 0)
+    {
+        if (auto status = poll())
+        {
+            return ForceStopResult{ForceStopOutcome::Sent, status, 0};
+        }
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, static_cast<int>(procErr)};
+    }
+    return ForceStopResult{ForceStopOutcome::Sent, std::nullopt, 0};
+}
+
+ForceStopResult Process::request_force_stop_descendants() noexcept
+{
+    if (job_ == nullptr)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, status_, ERROR_INVALID_HANDLE};
+    }
+    if (check_descendants().state == DescendantsState::None)
+    {
+        return ForceStopResult{ForceStopOutcome::AlreadyExited, status_, 0};
+    }
+    force_stop_attempted_ = true;
+    if (TerminateJobObject(job_, static_cast<UINT>(kWindowsForceStopExitCode)) != 0)
+    {
+        return ForceStopResult{ForceStopOutcome::Sent, status_, 0};
+    }
+    const DWORD err = GetLastError();
+    abandon_dtor_wait_ = true;
+    return ForceStopResult{ForceStopOutcome::Failed, status_, static_cast<int>(err)};
+}
+
+void Process::kill_tree() noexcept
+{
+    const ForceStopResult forced = request_force_stop();
+    if (forced.outcome == ForceStopOutcome::AlreadyExited)
+    {
+        static_cast<void>(request_force_stop_descendants());
+        return;
+    }
+    if (forced.outcome == ForceStopOutcome::Failed)
+    {
+        static_cast<void>(poll());
+        return;
+    }
+    if (!wait_for(std::chrono::milliseconds(5000)))
+    {
+        abandon_dtor_wait_ = true;
     }
 }
 
@@ -470,128 +581,197 @@ bool process_has_exited(HANDLE handle, bool hasSync)
 
 } // namespace
 
-bool Process::others_running()
+DescendantsCheck Process::check_descendants() noexcept
 {
-    if (!poll() || job_ == nullptr)
+    if (!poll())
     {
-        return false;
+        return DescendantsCheck{DescendantsState::LeaderRunning, 0};
     }
-    // The IDs of the processes in the job, without the first one: the count of the job may still
-    // hold the first process for a moment after its end, and QueryInformationJobObject() can
-    // succeed (TRUE) with NumberOfAssignedProcesses > NumberOfProcessIdsInList while a terminated
-    // process is still draining from the job. Only ERROR_MORE_DATA means the buffer was too small.
-    static_assert(alignof(ULONG_PTR) >= alignof(JOBOBJECT_BASIC_PROCESS_ID_LIST));
-    static_assert(offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) % sizeof(ULONG_PTR) == 0);
-    static_assert(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) ==
-                  offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) + sizeof(ULONG_PTR));
-    constexpr std::size_t kHeaderSlots = offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / sizeof(ULONG_PTR);
-    constexpr std::size_t kInitialCapacity = 64;
-    constexpr std::size_t kMaxCapacity = 4096;
-    constexpr int kMaxRetries = 3;
-
-    std::size_t capacity = kInitialCapacity;
-    std::vector<ULONG_PTR> storage;
-    JOBOBJECT_BASIC_PROCESS_ID_LIST header{};
-    for (int attempt = 0;; ++attempt)
+    if (job_ == nullptr)
     {
-        storage.assign(kHeaderSlots + capacity, 0);
-        const DWORD bufferBytes = static_cast<DWORD>(storage.size() * sizeof(ULONG_PTR));
-        const BOOL ok = QueryInformationJobObject(job_, JobObjectBasicProcessIdList, storage.data(), bufferBytes, nullptr);
-        if (ok != 0)
-        {
-            std::memcpy(&header, storage.data(), sizeof(header));
-            break;
-        }
-        const DWORD err = GetLastError();
-        if (err != ERROR_MORE_DATA)
-        {
-            return false;
-        }
-        std::memcpy(&header, storage.data(), sizeof(header));
-        if (attempt >= kMaxRetries || capacity >= kMaxCapacity)
-        {
-            // More processes than our cap can enumerate: others are running.
-            return true;
-        }
-        const std::size_t assigned = static_cast<std::size_t>(header.NumberOfAssignedProcesses);
-        const std::size_t needed = assigned < kMaxCapacity ? assigned + 8 : kMaxCapacity;
-        capacity = std::min(std::max(capacity * 2, needed), kMaxCapacity);
+        return DescendantsCheck{DescendantsState::Error, ERROR_INVALID_HANDLE};
     }
-
-    ConhostPaths conhostPaths;
-    bool conhostPathsChecked = false;
-    const ULONG_PTR* ids = storage.data() + kHeaderSlots;
-    const std::size_t count = std::min<std::size_t>(header.NumberOfProcessIdsInList, capacity);
-    for (std::size_t i = 0; i < count; ++i)
+    try
     {
-        if (ids[i] == static_cast<ULONG_PTR>(pid_))
+        // The IDs of the processes in the job, without the first one: the count of the job may still
+        // hold the first process for a moment after its end, and QueryInformationJobObject() can
+        // succeed (TRUE) with NumberOfAssignedProcesses > NumberOfProcessIdsInList while a terminated
+        // process is still draining from the job. Only ERROR_MORE_DATA means the buffer was too small.
+        static_assert(alignof(ULONG_PTR) >= alignof(JOBOBJECT_BASIC_PROCESS_ID_LIST));
+        static_assert(offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) % sizeof(ULONG_PTR) == 0);
+        static_assert(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) ==
+                      offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) + sizeof(ULONG_PTR));
+        constexpr std::size_t kHeaderSlots = offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / sizeof(ULONG_PTR);
+        constexpr std::size_t kInitialCapacity = 64;
+        constexpr std::size_t kMaxCapacity = 4096;
+        constexpr int kMaxRetries = 3;
+
+        std::size_t capacity = kInitialCapacity;
+        std::vector<ULONG_PTR> storage;
+        JOBOBJECT_BASIC_PROCESS_ID_LIST header{};
+        for (int attempt = 0;; ++attempt)
         {
-            continue;
-        }
-        bool hasSync = true;
-        Handle other(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(ids[i])));
-        if (other.h == nullptr)
-        {
-            DWORD openErr = GetLastError();
-            if (openErr == ERROR_ACCESS_DENIED)
+            storage.assign(kHeaderSlots + capacity, 0);
+            const DWORD bufferBytes = static_cast<DWORD>(storage.size() * sizeof(ULONG_PTR));
+            const BOOL ok = QueryInformationJobObject(job_, JobObjectBasicProcessIdList, storage.data(), bufferBytes, nullptr);
+            if (ok != 0)
             {
-                hasSync = false;
-                HANDLE fallback = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(ids[i]));
-                if (fallback != nullptr && fallback != INVALID_HANDLE_VALUE)
-                {
-                    other.h = fallback;
-                }
-                else
-                {
-                    openErr = GetLastError();
-                }
+                std::memcpy(&header, storage.data(), sizeof(header));
+                break;
             }
+            const DWORD err = GetLastError();
+            if (err != ERROR_MORE_DATA)
+            {
+                // Job query failed: never misclassify OS query errors as "no descendants".
+                return DescendantsCheck{DescendantsState::Error, static_cast<int>(err)};
+            }
+            std::memcpy(&header, storage.data(), sizeof(header));
+            if (attempt >= kMaxRetries || capacity >= kMaxCapacity)
+            {
+                // More processes than our cap can enumerate: others are running.
+                return DescendantsCheck{DescendantsState::Running, 0};
+            }
+            const std::size_t assigned = static_cast<std::size_t>(header.NumberOfAssignedProcesses);
+            const std::size_t needed = assigned < kMaxCapacity ? assigned + 8 : kMaxCapacity;
+            capacity = std::min(std::max(capacity * 2, needed), kMaxCapacity);
+        }
+
+        ConhostPaths conhostPaths;
+        bool conhostPathsChecked = false;
+        const ULONG_PTR* ids = storage.data() + kHeaderSlots;
+        const std::size_t count = std::min<std::size_t>(header.NumberOfProcessIdsInList, capacity);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (ids[i] == static_cast<ULONG_PTR>(pid_))
+            {
+                continue;
+            }
+            bool hasSync = true;
+            Handle other(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(ids[i])));
             if (other.h == nullptr)
             {
-                if (openErr == ERROR_INVALID_PARAMETER)
+                DWORD openErr = GetLastError();
+                if (openErr == ERROR_ACCESS_DENIED)
                 {
-                    // Already exited before OpenProcess().
-                    continue;
+                    hasSync = false;
+                    HANDLE fallback = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(ids[i]));
+                    if (fallback != nullptr && fallback != INVALID_HANDLE_VALUE)
+                    {
+                        other.h = fallback;
+                    }
+                    else
+                    {
+                        openErr = GetLastError();
+                    }
                 }
-                // Cannot inspect (e.g. access denied): conservatively report it as still running.
-                return true;
+                if (other.h == nullptr)
+                {
+                    if (openErr == ERROR_INVALID_PARAMETER)
+                    {
+                        // Already exited before OpenProcess().
+                        continue;
+                    }
+                    // Cannot inspect (e.g. access denied): report OS error rather than empty.
+                    return DescendantsCheck{DescendantsState::Error, static_cast<int>(openErr)};
+                }
             }
+            // Guard against PID reuse between QueryInformationJobObject() and OpenProcess().
+            BOOL inJob = FALSE;
+            if (IsProcessInJob(other.h, job_, &inJob) != 0 && inJob == FALSE)
+            {
+                continue;
+            }
+            if (process_has_exited(other.h, hasSync))
+            {
+                continue;
+            }
+            if (!conhostPathsChecked)
+            {
+                conhostPaths = system_conhost_paths();
+                conhostPathsChecked = true;
+            }
+            // Headless runs start console programs with CREATE_NO_WINDOW inside this job, causing
+            // Windows to spawn <system32>\conhost.exe in the same job. It may outlive the participant
+            // briefly during teardown; it is not a child started by the participant.
+            if (is_system_conhost(other.h, conhostPaths))
+            {
+                continue;
+            }
+            // A process (including conhost.exe) that exits between the check above and
+            // QueryFullProcessImageNameW() can fail image-path lookup; re-check whether it has exited
+            // before reporting it as still running.
+            if (process_has_exited(other.h, hasSync))
+            {
+                continue;
+            }
+            return DescendantsCheck{DescendantsState::Running, 0};
         }
-        // Guard against PID reuse between QueryInformationJobObject() and OpenProcess().
-        BOOL inJob = FALSE;
-        if (IsProcessInJob(other.h, job_, &inJob) != 0 && inJob == FALSE)
-        {
-            continue;
-        }
-        if (process_has_exited(other.h, hasSync))
-        {
-            continue;
-        }
-        if (!conhostPathsChecked)
-        {
-            conhostPaths = system_conhost_paths();
-            conhostPathsChecked = true;
-        }
-        // Headless runs start console programs with CREATE_NO_WINDOW inside this job, causing
-        // Windows to spawn <system32>\conhost.exe in the same job. It may outlive the participant
-        // briefly during teardown; it is not a child started by the participant.
-        if (is_system_conhost(other.h, conhostPaths))
-        {
-            continue;
-        }
-        // A process (including conhost.exe) that exits between the check above and
-        // QueryFullProcessImageNameW() can fail image-path lookup; re-check whether it has exited
-        // before reporting it as still running.
-        if (process_has_exited(other.h, hasSync))
-        {
-            continue;
-        }
-        return true;
+        return DescendantsCheck{DescendantsState::None, 0};
     }
-    return false;
+    catch (...)
+    {
+        return DescendantsCheck{DescendantsState::Error, ERROR_OUTOFMEMORY};
+    }
 }
 
 #else // POSIX
+
+#ifdef VEHICLE_SIL_ENABLE_PROCESS_TEST_HOOKS
+namespace detail {
+
+namespace {
+std::atomic<PosixKillHook> g_posix_kill_hook{nullptr};
+std::atomic<PosixPollHook> g_posix_poll_hook{nullptr};
+} // namespace
+
+ScopedPosixKillHook::ScopedPosixKillHook(PosixKillHook hook) noexcept :
+  previous_(g_posix_kill_hook.exchange(hook, std::memory_order_acq_rel))
+{
+}
+
+ScopedPosixKillHook::~ScopedPosixKillHook()
+{
+    g_posix_kill_hook.store(previous_, std::memory_order_release);
+}
+
+ScopedPosixPollHook::ScopedPosixPollHook(PosixPollHook hook) noexcept :
+  previous_(g_posix_poll_hook.exchange(hook, std::memory_order_acq_rel))
+{
+}
+
+ScopedPosixPollHook::~ScopedPosixPollHook()
+{
+    g_posix_poll_hook.store(previous_, std::memory_order_release);
+}
+
+} // namespace detail
+#endif
+
+namespace {
+
+int posix_kill(pid_t pid, int sig) noexcept
+{
+#ifdef VEHICLE_SIL_ENABLE_PROCESS_TEST_HOOKS
+    if (const auto hook = detail::g_posix_kill_hook.load(std::memory_order_acquire))
+    {
+        return hook(pid, sig);
+    }
+#endif
+    return ::kill(pid, sig);
+}
+
+int posix_output_poll(pollfd* fds, nfds_t nfds, int timeout) noexcept
+{
+#ifdef VEHICLE_SIL_ENABLE_PROCESS_TEST_HOOKS
+    if (const auto hook = detail::g_posix_poll_hook.load(std::memory_order_acquire))
+    {
+        return hook(fds, nfds, timeout);
+    }
+#endif
+    return ::poll(fds, nfds, timeout);
+}
+
+} // namespace
 
 Process::Process(const std::filesystem::path& executable, const std::vector<std::string>& arguments, ProcessOptions options) :
   options_(std::move(options))
@@ -672,7 +852,15 @@ Process::Process(const std::filesystem::path& executable, const std::vector<std:
 
 Process::~Process()
 {
-    kill_tree();
+    if (abandon_dtor_wait_)
+    {
+        // Forced termination or reaping already failed/timed out: never re-enter a blocking wait.
+        static_cast<void>(poll());
+    }
+    else
+    {
+        kill_tree();
+    }
     finish_output(std::chrono::milliseconds(0));
     close_input();
     close_pidfd();
@@ -693,6 +881,8 @@ void Process::close_pidfd() noexcept
         pidfd_ = -1;
     }
 }
+
+bool Process::has_open_input() const noexcept { return in_ >= 0; }
 
 bool Process::write_input(std::string_view bytes)
 {
@@ -716,13 +906,15 @@ bool Process::write_input(std::string_view bytes)
     return true;
 }
 
-void Process::close_input() noexcept
+bool Process::close_input() noexcept
 {
-    if (in_ >= 0)
+    if (in_ < 0)
     {
-        ::close(in_);
-        in_ = -1;
+        return false;
     }
+    ::close(in_);
+    in_ = -1;
+    return true;
 }
 
 void Process::read_output()
@@ -732,16 +924,18 @@ void Process::read_output()
     int fds[2] = {out_, err_};
     LineSplitter* splitters[2] = {&out, &err};
     char buffer[4096];
+    bool io_error = false;
     bool woken = false;
     while (!woken && (fds[0] >= 0 || fds[1] >= 0))
     {
         pollfd waits[3] = {{fds[0], POLLIN, 0}, {fds[1], POLLIN, 0}, {wake_read_, POLLIN, 0}};
-        if (::poll(waits, 3, -1) < 0)
+        if (posix_output_poll(waits, 3, -1) < 0)
         {
             if (errno == EINTR)
             {
                 continue;
             }
+            io_error = true;
             break;
         }
         for (int i = 0; i < 2; ++i)
@@ -750,20 +944,41 @@ void Process::read_output()
             {
                 continue;
             }
+            if ((waits[i].revents & POLLNVAL) != 0)
+            {
+                io_error = true;
+                splitters[i]->finish();
+                ::close(fds[i]);
+                fds[i] = -1;
+                continue;
+            }
             const ssize_t got = ::read(fds[i], buffer, sizeof(buffer));
             if (got > 0)
             {
                 splitters[i]->append(buffer, static_cast<std::size_t>(got));
             }
-            else if (got == 0 || (errno != EINTR && errno != EAGAIN))
+            else if (got == 0)
             {
                 splitters[i]->finish();
                 ::close(fds[i]);
                 fds[i] = -1;
             }
+            else if (errno != EINTR && errno != EAGAIN)
+            {
+                io_error = true;
+                splitters[i]->finish();
+                ::close(fds[i]);
+                fds[i] = -1;
+            }
+        }
+        if ((waits[2].revents & (POLLERR | POLLNVAL)) != 0)
+        {
+            io_error = true;
+            break;
         }
         woken = waits[2].revents != 0;
     }
+    const bool clean_eof = !io_error && fds[0] < 0 && fds[1] < 0;
     for (int i = 0; i < 2; ++i)
     {
         if (fds[i] >= 0)
@@ -773,28 +988,9 @@ void Process::read_output()
         }
     }
     const std::lock_guard lock(mutex_);
-    output_closed_ = true;
+    output_eof_clean_ = clean_eof && !stop_reading_;
+    reader_done_ = true;
     closed_.notify_all();
-}
-
-bool Process::finish_output(std::chrono::milliseconds timeout)
-{
-    bool closed = false;
-    {
-        std::unique_lock lock(mutex_);
-        closed = closed_.wait_for(lock, timeout, [this] { return output_closed_; });
-    }
-    if (reader_.joinable())
-    {
-        if (!closed)
-        {
-            const char wake = 1;
-            ssize_t ignored = ::write(wake_write_, &wake, 1);
-            static_cast<void>(ignored);
-        }
-        reader_.join();
-    }
-    return closed;
 }
 
 std::optional<ExitStatus> Process::poll()
@@ -826,7 +1022,7 @@ std::optional<ExitStatus> Process::poll()
 
 std::optional<ExitStatus> Process::wait_for(std::chrono::milliseconds timeout)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds(0));
     while (true)
     {
         if (auto status = poll())
@@ -845,7 +1041,7 @@ std::optional<ExitStatus> Process::wait_for(std::chrono::milliseconds timeout)
                 std::clamp<std::chrono::milliseconds::rep>(left.count(), 1, std::numeric_limits<int>::max()));
             pollfd pfd{pidfd_, POLLIN, 0};
             const int rc = ::poll(&pfd, 1, waitMs);
-            if (rc < 0 && errno != EINTR)
+            if ((rc < 0 && errno != EINTR) || (rc > 0 && (pfd.revents & POLLNVAL) != 0))
             {
                 close_pidfd();
             }
@@ -858,11 +1054,108 @@ std::optional<ExitStatus> Process::wait_for(std::chrono::milliseconds timeout)
 
 bool Process::request_stop() noexcept
 {
-    if (poll())
+    if (pid_ <= 0 || poll())
     {
         return false;
     }
-    return ::kill(-pid_, SIGTERM) == 0;
+    return posix_kill(-pid_, SIGTERM) == 0;
+}
+
+ForceStopResult Process::request_force_stop() noexcept
+{
+    if (auto status = poll())
+    {
+        return ForceStopResult{ForceStopOutcome::AlreadyExited, status, 0};
+    }
+    if (pid_ <= 0)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, EINVAL};
+    }
+    force_stop_attempted_ = true;
+    int groupErr = 0;
+    bool groupKilled = false;
+    // The group outlives its first process while others are in it (and its ID is not reused
+    // while it is in use). Once it was seen empty, its ID may belong to another group.
+    if (!group_gone_)
+    {
+        if (posix_kill(-pid_, SIGKILL) == 0)
+        {
+            groupKilled = true;
+        }
+        else
+        {
+            const int err = errno;
+            if (err == ESRCH)
+            {
+                group_gone_ = true;
+            }
+            else
+            {
+                groupErr = err;
+            }
+        }
+    }
+    int pidErr = 0;
+    bool pidKilled = false;
+    if (posix_kill(pid_, SIGKILL) == 0)
+    {
+        pidKilled = true;
+    }
+    else
+    {
+        const int err = errno;
+        if (err != ESRCH)
+        {
+            pidErr = err;
+        }
+    }
+    if (pidErr != 0)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, poll(), pidErr};
+    }
+    if (groupErr != 0)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, poll(), groupErr};
+    }
+    if (pidKilled || groupKilled)
+    {
+        return ForceStopResult{ForceStopOutcome::Sent, std::nullopt, 0};
+    }
+    if (auto status = poll())
+    {
+        return ForceStopResult{ForceStopOutcome::AlreadyExited, status, 0};
+    }
+    abandon_dtor_wait_ = true;
+    return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, ESRCH};
+}
+
+ForceStopResult Process::request_force_stop_descendants() noexcept
+{
+    if (pid_ <= 0)
+    {
+        abandon_dtor_wait_ = true;
+        return ForceStopResult{ForceStopOutcome::Failed, status_, EINVAL};
+    }
+    if (group_gone_)
+    {
+        return ForceStopResult{ForceStopOutcome::AlreadyExited, status_, 0};
+    }
+    force_stop_attempted_ = true;
+    if (posix_kill(-pid_, SIGKILL) == 0)
+    {
+        return ForceStopResult{ForceStopOutcome::Sent, status_, 0};
+    }
+    const int err = errno;
+    if (err == ESRCH)
+    {
+        group_gone_ = true;
+        return ForceStopResult{ForceStopOutcome::AlreadyExited, status_, 0};
+    }
+    abandon_dtor_wait_ = true;
+    return ForceStopResult{ForceStopOutcome::Failed, status_, err};
 }
 
 void Process::kill_tree() noexcept
@@ -871,43 +1164,159 @@ void Process::kill_tree() noexcept
     {
         return;
     }
-    // The group outlives its first process while others are in it (and its ID is not reused
-    // while it is in use). Once it was seen empty, its ID may belong to another group. Limit: if it
-    // emptied after the first process was reaped and its number was reused before this call, the
-    // signal reaches that other group (not guarded: it needs the whole range of process IDs to
-    // wrap around in between).
-    if (!group_gone_ && ::kill(-pid_, SIGKILL) != 0 && errno == ESRCH)
+    const ForceStopResult forced = request_force_stop();
+    if (forced.outcome == ForceStopOutcome::AlreadyExited)
     {
-        group_gone_ = true;
+        static_cast<void>(request_force_stop_descendants());
+        return;
     }
+    if (forced.outcome == ForceStopOutcome::Failed)
+    {
+        // OS rejected termination (e.g. EPERM): never enter a blocking waitpid.
+        static_cast<void>(poll());
+        return;
+    }
+    // Bounded wait for the leader to be reaped (never indefinite waitpid(..., 0)).
+    if (!wait_for(std::chrono::milliseconds(5000)))
+    {
+        abandon_dtor_wait_ = true;
+    }
+}
+
+DescendantsCheck Process::check_descendants() noexcept
+{
+    // Before the first process is reaped, it is a member of its group itself.
     if (!poll())
     {
-        ::kill(pid_, SIGKILL);
-        int status = 0;
-        pid_t waited = 0;
-        while ((waited = ::waitpid(pid_, &status, 0)) < 0 && errno == EINTR)
-        {
-        }
-        status_ = waited == pid_ ? detail::exit_status_of(status) : std::optional<ExitStatus>(ExitStatus{-1, std::nullopt});
-        close_pidfd();
+        return DescendantsCheck{DescendantsState::LeaderRunning, 0};
     }
+    if (pid_ <= 0)
+    {
+        return DescendantsCheck{DescendantsState::Error, EINVAL};
+    }
+    if (group_gone_)
+    {
+        return DescendantsCheck{DescendantsState::None, 0};
+    }
+    int rc = 0;
+    int err = 0;
+    do
+    {
+        rc = posix_kill(-pid_, 0);
+        err = rc == 0 ? 0 : errno;
+    } while (rc < 0 && err == EINTR);
+    if (rc == 0)
+    {
+        return DescendantsCheck{DescendantsState::Running, 0};
+    }
+    if (err == ESRCH)
+    {
+        group_gone_ = true;
+        return DescendantsCheck{DescendantsState::None, 0};
+    }
+    // EPERM means the process group still exists (at least one process we lack permission
+    // to signal); never misclassify non-ESRCH errors as "no remaining descendants".
+    return DescendantsCheck{DescendantsState::Error, err};
+}
+
+#endif
+
+bool Process::finish_output(std::chrono::milliseconds timeout)
+{
+    if (reader_.joinable())
+    {
+        std::unique_lock lock(mutex_);
+        if (!closed_.wait_for(lock, timeout, [this] { return reader_done_; }))
+        {
+            // Commit cancellation before waking the reader. EOF can be ready in
+            // the very same poll as the wake, or arrive during the final callback.
+            stop_reading_ = true;
+#ifdef _WIN32
+            closed_.notify_all();
+#else
+            const char wake = 1;
+            ssize_t ignored = ::write(wake_write_, &wake, 1);
+            static_cast<void>(ignored);
+#endif
+        }
+        lock.unlock();
+        reader_.join();
+    }
+    return output_closed();
+}
+
+bool Process::output_closed() const noexcept
+{
+    const std::lock_guard lock(mutex_);
+    return output_eof_clean_;
+}
+
+bool Process::output_failed() const noexcept
+{
+    const std::lock_guard lock(mutex_);
+    return reader_done_ && !output_eof_clean_;
 }
 
 bool Process::others_running()
 {
-    // Before the first process is reaped, it is a member of its group itself.
-    if (!poll() || group_gone_)
-    {
-        return false;
-    }
-    if (::kill(-pid_, 0) == 0)
-    {
-        return true;
-    }
-    group_gone_ = errno == ESRCH;
-    return false;
+    const DescendantsState state = check_descendants().state;
+    return state == DescendantsState::Running || state == DescendantsState::Error;
 }
 
-#endif
+TreeReapResult Process::wait_tree_reaped(std::chrono::milliseconds timeout) noexcept
+{
+    const auto bounded = std::max(timeout, std::chrono::milliseconds(0));
+    const bool positive_wait = bounded > std::chrono::milliseconds(0);
+    const auto deadline = std::chrono::steady_clock::now() + bounded;
+    const auto status = wait_for(bounded);
+    if (!status)
+    {
+        if (force_stop_attempted_ && positive_wait)
+        {
+            abandon_dtor_wait_ = true;
+        }
+        return TreeReapResult{TreeReapStatus::LeaderStillRunning, std::nullopt, 0};
+    }
+    std::chrono::milliseconds sleepStep{1};
+    constexpr std::chrono::milliseconds kMaxSleepStep{5};
+    while (true)
+    {
+        const DescendantsCheck desc = check_descendants();
+        switch (desc.state)
+        {
+        case DescendantsState::None:
+            abandon_dtor_wait_ = false;
+            return TreeReapResult{TreeReapStatus::Confirmed, status, 0};
+        case DescendantsState::Error:
+            if (force_stop_attempted_)
+            {
+                abandon_dtor_wait_ = true;
+            }
+            return TreeReapResult{TreeReapStatus::Error, status, desc.os_error};
+        case DescendantsState::Running:
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+            {
+                if (force_stop_attempted_ && positive_wait)
+                {
+                    abandon_dtor_wait_ = true;
+                }
+                return TreeReapResult{TreeReapStatus::DescendantsRemaining, status, 0};
+            }
+            std::this_thread::sleep_for(
+                std::min<std::chrono::steady_clock::duration>(sleepStep, deadline - now));
+            sleepStep = std::min(sleepStep * 2, kMaxSleepStep);
+            break;
+        }
+        case DescendantsState::LeaderRunning:
+            if (force_stop_attempted_ && positive_wait)
+            {
+                abandon_dtor_wait_ = true;
+            }
+            return TreeReapResult{TreeReapStatus::LeaderStillRunning, std::nullopt, 0};
+        }
+    }
+}
 
 } // namespace vehicle_sil::process

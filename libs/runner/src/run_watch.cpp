@@ -265,6 +265,67 @@ void RunWatch::note_timing(SimulationController& controller)
     t.late_ms = ceil_ms(s.current_lateness);
 }
 
+void RunWatch::close_peer_stops(std::exception_ptr& error)
+{
+    auto dropped = RunControlsAccess::close_peer_stop_intake(ctx_.controls);
+    auto handed = participants_.hand_over_active_peer_stop();
+    if (handed)
+    {
+        RunControlsAccess::finish_peer_stop(ctx_.controls);
+    }
+    if (dropped)
+    {
+        try_notify(error, [&] {
+            notify_peer_stop_rejected(std::move(*dropped), PeerStopRejection::NotRunning,
+                                      "the simulation is stopping or has ended");
+        });
+    }
+    if (handed && handed->second)
+    {
+        try_notify(error, [&] { handed->second(handed->first); });
+    }
+}
+
+void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step)
+{
+    const PeerStopOutcome& result = *step.completed_outcome;
+    const ParticipantRun& run = outcome_.participants[step.slot];
+    if (result.completion == PeerStopCompletion::Failed && outcome_.end.failed_participant.empty())
+    {
+        outcome_.end.failed_participant = run.name;
+        outcome_.end.failure_reason = result.detail;
+    }
+    RunControlsAccess::finish_peer_stop(ctx_.controls);
+
+    // Publish only committed results. A failed observer cannot change a completion to HandedOver.
+    std::exception_ptr error;
+    if (run.exit)
+    {
+        participants_.emit_child_exit(run, error);
+    }
+    else if (result.completion == PeerStopCompletion::ForcedStop)
+    {
+        out_.take_reader_error(error);
+        try_notify(error, [&] { out_.say(run.name + " was ended by force (did not respond to individual stop)"); });
+        try_notify(error, [&] { out_.event([&](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); }); });
+        try_notify(error, [&] { notes_.publish_findings(outcome_, false); });
+    }
+    else if (step.force_error)
+    {
+        try_notify(error, [&] {
+            out_.say("cannot force-stop " + run.name + " (os error " + std::to_string(*step.force_error) + ")");
+        });
+    }
+    if (step.on_complete)
+    {
+        try_notify(error, [&] { step.on_complete(result); });
+    }
+    if (error)
+    {
+        std::rethrow_exception(error);
+    }
+}
+
 RunWatch::Watched RunWatch::watch(SimulationController& controller)
 {
     WatchOptions watch;
@@ -281,8 +342,44 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     // first: a write to an ECU that has just gone fails its step, and the cause is the ECU.
     bool forScenario = false;
     bool processFailed = false;
+    bool leftSimulationFailure = false;
     bool initialCheck = true;
     std::uint64_t seenGateWake = 0;
+    // Core has already checked the obligation and Running at the observation
+    // point. Preserve a positive result even when the wait predicate sees it
+    // first and stop_at wins before the watch gets another turn.
+    const auto record_left_failure = [&](const LeftParticipant& left) {
+        if (outcome_.end.failed_participant.empty())
+        {
+            FailureCheck immediate(std::chrono::milliseconds(0));
+            outcome_.end.failed_participant = left.name;
+            outcome_.end.failure_reason = immediate.check(left, std::chrono::steady_clock::now())->reason;
+            leftSimulationFailure = true;
+        }
+        processFailed = true;
+    };
+    const auto record_failed_peer = [&](const std::string& name) {
+        const auto state = controller.runtime().peer_status(name).state;
+        record_left_failure({name, state ? orch::to_string(*state) : std::string("unknown"),
+                             state == orch::ParticipantState::Error});
+    };
+    const auto observe_left = [&] {
+        auto left = FailureCheck::left_participant(controller);
+        if (left && ctx_.plan.autonomous_batch_start)
+        {
+            record_left_failure(*left);
+        }
+        return left;
+    };
+    const auto reject_after_departure = [&] {
+        if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
+        {
+            RunControlsAccess::finish_peer_stop(ctx_.controls);
+            notify_peer_stop_rejected(std::move(*req), PeerStopRejection::PrecedingFault,
+                                      "required participant '" + outcome_.end.failed_participant +
+                                          "' already left the simulation");
+        }
+    };
     // F can win before Shutdown is visible to wait_until_finished(). A later operator
     // Stop neither interrupts that end nor keeps waking the watch while it shuts down.
     const auto interrupt_pending = [this, &controller] {
@@ -294,16 +391,16 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         return !ctx_.plan.autonomous_batch_start || stop_kind(ctx_.controls.stops().first()) != StopKind::Operator ||
                TimeCommandsAccess::cancel_stop_sync(controller);
     };
-    watch.interrupted = [this, &forScenario, &watch, &controller, &interrupt_pending] {
+    watch.interrupted = [this, &forScenario, &watch, &observe_left, &interrupt_pending] {
         if (interrupt_pending())
         {
-            if (ctx_.plan.autonomous_batch_start && (watch.failed() || FailureCheck::left_participant(controller)))
+            if (ctx_.plan.autonomous_batch_start && (watch.failed() || observe_left()))
             {
                 return false; // do not erase a required participant failure observed just before Stop
             }
             return true;
         }
-        if (!scenario_.over() || watch.failed() || FailureCheck::left_participant(controller))
+        if (!scenario_.over() || watch.failed() || observe_left())
         {
             return false; // the checks after this one decide a failure
         }
@@ -314,9 +411,68 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         return !controller.runtime().stop_requested() &&
                controller.runtime().state() == orch::ParticipantState::Running;
     };
-    watch.failed = [this, &controller, &processFailed, &seenGateWake, controller_running] {
+    const auto global_stop_claimed = [this] {
+        return ctx_.controls.stops().requested() || TimeCommandsAccess::stop_requested(ctx_.commands);
+    };
+    // Both the regular scan and the last poll before acceptance use the same observation
+    // point. Re-read the controller *after* polling (stop_at may have won), but before
+    // publishing an exit: a slow or throwing observer cannot erase a known failure.
+    const auto note_exit = [&](const ParticipantRun& run, std::exception_ptr& error,
+                               std::optional<PeerStopRequest> request = {}) {
+        const bool running = controller_running();
+        if (running && (stops_run(run) || (run.required && (ctx_.plan.autonomous_batch_start || failed_exit(run)))))
+        {
+            if (outcome_.end.failed_participant.empty())
+            {
+                outcome_.end.failed_participant = run.name;
+            }
+            processFailed = true;
+            if (!request)
+            {
+                request = RunControlsAccess::take_pending_peer_stop(ctx_.controls);
+            }
+        }
+        if (request)
+        {
+            RunControlsAccess::finish_peer_stop(ctx_.controls);
+        }
+        participants_.emit_child_exit(run, error);
+        if (request)
+        {
+            try_notify(error, [&] {
+                if (!running)
+                {
+                    notify_peer_stop_rejected(std::move(*request), PeerStopRejection::NotRunning,
+                                              "global stop or run end arrived before individual stop acceptance");
+                }
+                else
+                {
+                    const auto reason = processFailed ? PeerStopRejection::PrecedingFault
+                                                      : PeerStopRejection::TargetNotRunning;
+                    notify_peer_stop_rejected(std::move(*request), reason,
+                                              "participant '" + run.name + "' already " + exit_text(*run.exit));
+                }
+            });
+        }
+    };
+    // Complete a pass even when an optional peer's notification failed. Already
+    // observed exits and the active stop are excluded by poll_child_exit_now().
+    const auto scan_children = [&](std::exception_ptr& error) {
+        for (std::size_t i = 0; i < outcome_.participants.size() && !processFailed; ++i)
+        {
+            if (participants_.poll_child_exit_now(i))
+            {
+                note_exit(outcome_.participants[i], error);
+            }
+        }
+    };
+    const auto check_failures = [&] {
         if (processFailed)
         {
+            if (leftSimulationFailure)
+            {
+                reject_after_departure();
+            }
             return true; // seen in this round already
         }
         // Sample gate_wake_seq before note_time() so any gate stop during or after note_time()
@@ -329,7 +485,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         drain_live_can();
         notes_.note_time(controller, TimeNote::Poll);
         const auto now = now_();
-        out_.outside_due(now);
+        out_.poll_output(now);
         recorder_.drain();
         const TimeState time = controller.time_state();
         // A required participant whose process failed, or a bridge of --connect whose process
@@ -393,33 +549,19 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             processFailed = true;
             return true;
         }
-        std::vector<bool> known;
-        for (const auto& run : outcome_.participants)
+        std::exception_ptr exit_error;
+        scan_children(exit_error);
+        if (exit_error)
         {
-            known.push_back(run.exit.has_value());
+            std::rethrow_exception(exit_error);
         }
-        static_cast<void>(participants_.look_at_children(false));
+        if (processFailed)
+        {
+            return true;
+        }
         if (!controller_running())
         {
-            // Controller entered global stop while children were inspected: merge into post-reap
-            // judgment (end_children + post-reap Shutdown check / assess_run) instead of Aborted.
             return false;
-        }
-        for (std::size_t i = 0; i < known.size(); ++i)
-        {
-            const ParticipantRun& run = outcome_.participants[i];
-            // A bridge of --connect whatever its exit code: one that was asked to stop from outside
-            // ends with 0, and the network is not connected any more all the same.
-            // In autonomous batch-start mode, a required participant exiting (even with code 0) while
-            // the controller is still Running cannot stop the simulation and is an unexpected departure.
-            if (!known[i] &&
-                ((run.required && (failed_exit(run) || (ctx_.plan.autonomous_batch_start && run.exit))) ||
-                 (stops_run(run) && run.exit)))
-            {
-                outcome_.end.failed_participant = run.name;
-                processFailed = true;
-                return true;
-            }
         }
         if (fault_sim_.active())
         {
@@ -431,10 +573,161 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                 return true;
             }
         }
+        if (ctx_.plan.autonomous_batch_start && hub_ != nullptr)
+        {
+            if (observe_left())
+            {
+                reject_after_departure();
+                return true;
+            }
+            if (participants_.has_active_peer_stop())
+            {
+                if (!global_stop_claimed() && controller_running())
+                {
+                    auto step = participants_.step_active_peer_stop(controller, *hub_, now, global_stop_claimed);
+                    if (step.completed_outcome)
+                    {
+                        processFailed = step.completed_outcome->completion == PeerStopCompletion::Failed;
+                        complete_peer_stop(step);
+                        return processFailed;
+                    }
+                    if (!step.failed_peer.empty())
+                    {
+                        // Another required peer failed right before individual completion commit:
+                        // record that known fault immediately and leave active_op_ for HandedOver.
+                        record_failed_peer(step.failed_peer);
+                        return true;
+                    }
+                }
+            }
+            else if (RunControlsAccess::has_pending_peer_stop(ctx_.controls))
+            {
+                if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
+                {
+                    const auto reject_and_release = [&](PeerStopRejection code, std::string detail) {
+                        RunControlsAccess::finish_peer_stop(ctx_.controls);
+                        notify_peer_stop_rejected(std::move(*req), code, std::move(detail));
+                    };
+                    if (global_stop_claimed() || !controller_running())
+                    {
+                        reject_and_release(PeerStopRejection::NotRunning,
+                                           "global stop or run end arrived before individual stop acceptance");
+                    }
+                    else
+                    {
+                        const auto slot = participants_.find_participant_index(req->participant);
+                        if (!slot || !participants_.can_individually_stop(*slot))
+                        {
+                            reject_and_release(PeerStopRejection::UnknownParticipant,
+                                               "participant '" + req->participant +
+                                                   "' is not an active managed ECU in this run");
+                        }
+                        else
+                        {
+                            if (participants_.poll_child_exit_now(*slot))
+                            {
+                                note_exit(outcome_.participants[*slot], exit_error, std::move(req));
+                                if (exit_error)
+                                {
+                                    std::rethrow_exception(exit_error);
+                                }
+                                return processFailed;
+                            }
+                            else
+                            {
+                                const auto latest = hub_->latest_of({req->participant});
+                                const bool hub_matches =
+                                    !latest.empty() && latest.front().connected &&
+                                    latest.front().connection_id == req->connection_id &&
+                                    (req->incarnation.empty() || latest.front().incarnation == req->incarnation);
+                                if (!hub_matches)
+                                {
+                                    reject_and_release(
+                                        PeerStopRejection::ConnectionMismatch,
+                                        "participant '" + req->participant +
+                                            "' is not connected on the requested connection_id/incarnation");
+                                }
+                                else
+                                {
+                                    const PeerStopAcceptResult acc =
+                                        controller.accept_individual_stop(req->participant, global_stop_claimed);
+                                    if (acc.status == PeerStopAcceptStatus::Accepted)
+                                    {
+                                        PeerStopDecision decision;
+                                        decision.accepted = true;
+                                        decision.rejection = PeerStopRejection::None;
+                                        decision.participant = req->participant;
+                                        decision.connection_id = latest.front().connection_id;
+                                        decision.incarnation = latest.front().incarnation;
+                                        const auto& accepted_decision = participants_.begin_individual_stop(
+                                            *slot, std::move(decision),
+                                            now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms),
+                                            std::move(req->on_complete));
+                                        std::exception_ptr error;
+                                        try_notify(error, [&] {
+                                            out_.say("stopping " + accepted_decision.participant + " (individual stop)");
+                                        });
+                                        if (req->on_decision)
+                                        {
+                                            try_notify(error, [&] { req->on_decision(accepted_decision); });
+                                        }
+                                        if (error)
+                                        {
+                                            std::rethrow_exception(error);
+                                        }
+                                    }
+                                    else if (acc.status == PeerStopAcceptStatus::OtherRequiredFailed ||
+                                             acc.status == PeerStopAcceptStatus::TargetAlreadyLeft)
+                                    {
+                                        // Record known required peer departure immediately before
+                                        // notifying user callbacks so stop_at or a throwing callback
+                                        // cannot erase the already-observed fault.
+                                        record_failed_peer(acc.failed_peer);
+                                        reject_and_release(PeerStopRejection::PrecedingFault,
+                                                           "required participant '" + acc.failed_peer +
+                                                               "' already left the simulation");
+                                        return true;
+                                    }
+                                    else if (acc.status == PeerStopAcceptStatus::ControllerNotRunning)
+                                    {
+                                        reject_and_release(PeerStopRejection::NotRunning,
+                                                           "the simulation is stopping or no longer Running");
+                                    }
+                                    else
+                                    {
+                                        reject_and_release(PeerStopRejection::TargetNotRunning,
+                                                           "participant '" + req->participant +
+                                                               "' is not currently Running");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return false;
+    };
+    watch.failed = [&] {
+        const bool failed = check_failures();
+        // A notification can outlast both shutdown and the deadline. Keep any
+        // recorded fault and let the next wait return confirmed Shutdown, but
+        // only waive the timeout if shutdown itself was observed in time.
+        if (ctx_.plan.autonomous_batch_start && (failed || watch.deadline) &&
+            controller.runtime().state() == orch::ParticipantState::Shutdown &&
+            controller.wait_until_finished(std::chrono::milliseconds(0)) == orch::ParticipantState::Shutdown)
+        {
+            if (watch.deadline && TimeCommandsAccess::shutdown_by(controller, *watch.deadline))
+            {
+                watch.deadline.reset();
+            }
+            return false;
+        }
+        return failed;
     };
     if (ctx_.plan.timeout)
     {
+        watch.clock = [this] { return now_(); };
         // From the start, or from the hold before the first step (it counts as standing still).
         const std::int64_t held = start_.hold_began_ns();
         if (const std::int64_t heldMs = start_.hold_ms(); heldMs >= 0)
@@ -448,7 +741,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                          *ctx_.plan.timeout;
         outcome_.end.timed_out_while_holding = start_.hold_timed_out();
     }
-    watch.before_abort = [this](const WatchResult& why) {
+    watch.before_abort = [this, &leftSimulationFailure](const WatchResult& why) {
         std::string clause;
         if (why.end == WatchEnd::TimedOut)
         {
@@ -459,15 +752,18 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         else
         {
             const std::string who = why.failure ? why.failure->participant : outcome_.end.failed_participant;
-            notes_.note_failed(outcome_, who, why.failure ? "left_simulation" : "process_ended");
-            out_.say("participant '" + who + "' failed" + (why.failure ? ": it " + why.failure->reason : std::string{}) +
-                "; aborting the simulation");
+            const bool is_left = why.failure.has_value() || leftSimulationFailure;
+            const std::string& left_reason = why.failure ? why.failure->reason : outcome_.end.failure_reason;
             // Who failed and why, as settle() keeps it.
             if (why.failure && outcome_.end.failed_participant.empty())
             {
                 outcome_.end.failed_participant = why.failure->participant;
                 outcome_.end.failure_reason = why.failure->reason;
             }
+            notes_.note_failed(outcome_, who, is_left ? "left_simulation" : "process_ended");
+            out_.say("participant '" + who + "' failed" +
+                     (is_left && !left_reason.empty() ? ": it " + left_reason : std::string{}) +
+                     "; aborting the simulation");
             clause = failure_clause(outcome_.end, outcome_.participants, outcome_.outside);
         }
         // The time commands end before the abort, which wakes whoever waits for the time: no call
@@ -515,7 +811,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         [] { return std::chrono::steady_clock::now(); },
     };
     target.wait_until_finished = [this, &controller, &wait, &stopping, &initialCheck,
-                                  &seenGateWake, &interrupt_pending](std::chrono::milliseconds timeout) {
+                                  &seenGateWake, &interrupt_pending, controller_running,
+                                  &observe_left, global_stop_claimed](std::chrono::milliseconds timeout) {
         if (stopping)
         {
             return controller.wait_until_finished(timeout);
@@ -530,13 +827,37 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (ctx_.scenario == nullptr)
         {
-            return controller.wait_until_finished(timeout, [this, &controller, &seenGateWake, &interrupt_pending] {
+            std::chrono::milliseconds wait_timeout = timeout;
+            // After natural stop wins, neither a pending request nor an expired
+            // individual deadline can make progress until control is handed over.
+            const bool peer_ops = ctx_.plan.autonomous_batch_start && controller_running();
+            if (const auto op_deadline = participants_.active_peer_stop_deadline();
+                peer_ops && op_deadline && !global_stop_claimed())
+            {
+                const auto now_wall = now_();
+                if (now_wall >= *op_deadline)
+                {
+                    wait_timeout = std::chrono::milliseconds(0);
+                }
+                else
+                {
+                    const auto rem = std::chrono::ceil<std::chrono::milliseconds>(*op_deadline - now_wall);
+                    wait_timeout = std::min(wait_timeout, std::max(rem, std::chrono::milliseconds(1)));
+                    if (participants_.active_peer_stop_confirming())
+                    {
+                        wait_timeout = std::min(wait_timeout, std::chrono::milliseconds(25));
+                    }
+                }
+            }
+            return controller.wait_until_finished(wait_timeout, [this, &observe_left, &seenGateWake,
+                                                                 &interrupt_pending, peer_ops] {
                 if (interrupt_pending() ||
-                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake ||
+                    (peer_ops && RunControlsAccess::has_pending_peer_stop(ctx_.controls)))
                 {
                     return true;
                 }
-                if (const auto left = FailureCheck::left_participant(controller))
+                if (const auto left = observe_left())
                 {
                     return left->error || ctx_.plan.autonomous_batch_start;
                 }
@@ -550,7 +871,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         return wait_scenario_watch(wait, timeout);
     };
     target.left_participant = [&controller] { return FailureCheck::left_participant(controller); };
-    target.stop = [this, &controller, &forScenario, &stopping](std::string_view reason) {
+    std::exception_ptr watch_exception;
+    target.stop = [this, &controller, &forScenario, &stopping, &watch_exception](std::string_view reason) {
         stopping = true;
         std::string clause;
         if (forScenario)
@@ -562,24 +884,50 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         {
             if (outcome_.end.interrupted_by.empty())
             {
-                ctx_.note_interrupt(outcome_.end);
+                try_notify(watch_exception, [&] { ctx_.note_interrupt(outcome_.end); });
             }
             clause = "it was " + outcome_.end.stop_text();
         }
         // End the time commands before stopping the controller so no waiting call sees the
         // simulation over before the refusals say how it ended (settle()'s detach() then changes
         // nothing).
-        ctx_.commands.detach(std::move(clause));
+        try_notify(watch_exception, [&] { ctx_.commands.detach(std::move(clause)); });
         controller.stop(!forScenario ? reason
                         : scenario_.refused() ? std::string_view("the scenario was not begun")
                                               : std::string_view("the scenario is over"));
     };
     target.abort = [&controller] { controller.abort(); };
-    const WatchResult watched = watch_simulation(target, watch);
-    if (const std::string line = stand_still_.stopping(sim_ms(controller, controller.time_state()), std::chrono::steady_clock::now());
-        !line.empty())
+    WatchResult watched;
+    try
     {
-        out_.say(line);
+        watched = watch_simulation(target, watch);
+        if (const std::string line =
+                stand_still_.stopping(sim_ms(controller, controller.time_state()), std::chrono::steady_clock::now());
+            !line.empty())
+        {
+            out_.say(line);
+        }
+    }
+    catch (...)
+    {
+        if (!watch_exception)
+        {
+            watch_exception = std::current_exception();
+        }
+    }
+    if (ctx_.plan.autonomous_batch_start && hub_ != nullptr)
+    {
+        // An earlier observer (including a reader) can fail before this poll's
+        // process scan. Take the last nonblocking look before aborting the run.
+        if (watch_exception && !processFailed && controller_running())
+        {
+            scan_children(watch_exception);
+        }
+        close_peer_stops(watch_exception);
+    }
+    if (watch_exception)
+    {
+        std::rethrow_exception(watch_exception);
     }
     return Watched{watched, forScenario};
 }

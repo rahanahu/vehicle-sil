@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "run_start.hpp"
 
+#include "time_commands_internal.hpp"
 #include "vehicle_sil/runner/detail/run_words.hpp"
 
 #include <silkit/services/orchestration/string_utils.hpp>
@@ -656,6 +657,10 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         outcome_.end.simulation = SimulationEnd::Aborted;
         before_start_failed_ = true;
         return false;
+    }
+    if (ctx_.plan.autonomous_batch_start)
+    {
+        RunControlsAccess::open_peer_stop_intake(ctx_.controls);
     }
     if (ctx_.plan.allow_scenarios)
     {

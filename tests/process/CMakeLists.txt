@@ -16,6 +16,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_process_tests
     test_process.cpp
   LINK vehicle_sil::process)
 add_dependencies(vehicle_sil_process_tests vehicle_sil_process_helper)
+target_include_directories(vehicle_sil_process_tests PRIVATE ${PROJECT_SOURCE_DIR}/libs/process/src)
 target_compile_definitions(vehicle_sil_process_tests PRIVATE
   VEHICLE_SIL_PROCESS_HELPER="$<TARGET_FILE:vehicle_sil_process_helper>"
   VEHICLE_SIL_PROCESS_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch")

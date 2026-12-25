@@ -9,6 +9,7 @@
 // on a run, and the template form passing its arguments to the application.
 #include "ecu_main_command_line.hpp"
 #include "silkit_test_util.hpp"
+#include "simulation_internal.hpp"
 #include "test_harness.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
@@ -29,6 +30,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -2743,4 +2748,161 @@ TEST_CASE(ecu_main_initial_inputs_wide_argv_subsequence_resolution)
                                                         "C:\\run\\a.bin"};
         CHECK(resolve_initial_inputs_wide_arg(narrow, wide, wide_narrow).kind == WidePathMatch::Kind::Ambiguous);
     }
+}
+
+TEST_CASE(ecu_main_stdin_eof_classifiers_and_cooperative_stop)
+{
+    using vehicle_sil::detail::classify_posix_poll_eof;
+    using vehicle_sil::detail::classify_windows_pipe_peek;
+    using vehicle_sil::detail::kWindowsErrorBrokenPipe;
+
+    // 1. Windows consoleless dedicated-pipe classifier: ONLY (stdin_is_pipe && !peek_ok && ERROR_BROKEN_PIPE)
+    //    triggers cooperative stop; open/empty pipe, invalid handle, or other Win32 errors NEVER do.
+    CHECK(classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, kWindowsErrorBrokenPipe));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/true, 0u));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/true, kWindowsErrorBrokenPipe));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/false, /*peek_ok=*/false, kWindowsErrorBrokenPipe));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, 6u /*ERROR_INVALID_HANDLE*/));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, 5u /*ERROR_ACCESS_DENIED*/));
+    CHECK(!classify_windows_pipe_peek(/*stdin_is_pipe=*/true, /*peek_ok=*/false, 233u /*ERROR_PIPE_NOT_CONNECTED*/));
+
+    // 2. POSIX poll(0) classifier: ONLY (rc > 0 && POLLHUP && !POLLERR && !POLLNVAL) triggers stop.
+    CHECK(classify_posix_poll_eof(1, /*has_hup=*/true, /*has_err=*/false, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(0, /*has_hup=*/false, /*has_err=*/false, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(1, /*has_hup=*/false, /*has_err=*/false, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(1, /*has_hup=*/true, /*has_err=*/true, /*has_nval=*/false));
+    CHECK(!classify_posix_poll_eof(1, /*has_hup=*/true, /*has_err=*/false, /*has_nval=*/true));
+    CHECK(!classify_posix_poll_eof(-1, /*has_hup=*/true, /*has_err=*/false, /*has_nval=*/false));
+
+#ifndef _WIN32
+    // 3. Real POSIX pipe fd check: empty open pipe -> false, data written -> false, write-end closed -> true,
+    //    /dev/null -> false, invalid fd -> false.
+    {
+        int fds[2] = {-1, -1};
+        CHECK_EQ(::pipe(fds), 0);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(fds[0]));
+        const char ch = 'x';
+        CHECK_EQ(::write(fds[1], &ch, 1), 1);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(fds[0]));
+        ::close(fds[1]);
+        CHECK(vehicle_sil::detail::poll_fd_pipe_eof(fds[0]));
+        ::close(fds[0]);
+
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        CHECK(devnull >= 0);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(devnull));
+        ::close(devnull);
+        CHECK(!vehicle_sil::detail::poll_fd_pipe_eof(-1));
+    }
+#endif
+}
+
+TEST_CASE(direct_simulation_ignores_piped_stdin_eof_without_launcher_opt_in)
+{
+#ifndef _WIN32
+    using namespace std::chrono_literals;
+    namespace orch = SilKit::Services::Orchestration;
+
+    // 1. Environment check returns false when unset / "0", true only for "1", and
+    //    consume_cooperative_stop_stdin_from_environment() clears it immediately so child processes
+    //    spawned by a managed ECU never inherit VEHICLE_SIL_COOPERATIVE_STOP_STDIN.
+    CHECK(!vehicle_sil::detail::cooperative_stop_stdin_from_environment());
+    CHECK(!vehicle_sil::detail::consume_cooperative_stop_stdin_from_environment());
+    {
+        const char* const var = vehicle_sil::detail::kCooperativeStopStdinVariable.data();
+        CHECK_EQ(::setenv(var, "1", 1), 0);
+        CHECK(vehicle_sil::detail::cooperative_stop_stdin_from_environment());
+        CHECK(vehicle_sil::detail::consume_cooperative_stop_stdin_from_environment());
+        CHECK(std::getenv(var) == nullptr);
+        CHECK(!vehicle_sil::detail::consume_cooperative_stop_stdin_from_environment());
+
+        CHECK_EQ(::setenv(var, "0", 1), 0);
+        CHECK(!vehicle_sil::detail::consume_cooperative_stop_stdin_from_environment());
+        CHECK(std::getenv(var) == nullptr);
+    }
+
+    // 2. Direct public C++ Simulation(SilKitOptions{.controller=false, .autonomous_batch_start=true})
+    //    with normal piped stdin closed at EOF (printf 'input\n' | ./sim) MUST NOT stop while
+    //    SimulationController is Running and paused at T=0.
+    int pipe_fds[2] = {-1, -1};
+    CHECK_EQ(::pipe(pipe_fds), 0);
+    const char payload[] = "input\n";
+    CHECK_EQ(::write(pipe_fds[1], payload, sizeof(payload) - 1), static_cast<ssize_t>(sizeof(payload) - 1));
+    ::close(pipe_fds[1]);
+    pipe_fds[1] = -1;
+
+    const int saved_stdin = ::dup(STDIN_FILENO);
+    CHECK(saved_stdin >= 0);
+    struct RestoreStdin
+    {
+        int saved = -1;
+        int pipe_read = -1;
+        ~RestoreStdin()
+        {
+            if (saved >= 0)
+            {
+                ::dup2(saved, STDIN_FILENO);
+                ::close(saved);
+            }
+            if (pipe_read >= 0)
+            {
+                ::close(pipe_read);
+            }
+        }
+    } const restore{saved_stdin, pipe_fds[0]};
+    CHECK_EQ(::dup2(pipe_fds[0], STDIN_FILENO), STDIN_FILENO);
+    CHECK(vehicle_sil::detail::stdin_is_dedicated_pipe());
+    CHECK(vehicle_sil::detail::poll_stdin_pipe_eof());
+
+    vehicle_sil::unit::InProcessRegistry reg;
+    const std::string& uri = reg.uri;
+
+    vehicle_sil::SimulationControllerOptions ctrl_opts;
+    ctrl_opts.registry_uri = uri;
+    ctrl_opts.required_participants = {"DirectEcu"};
+    ctrl_opts.autonomous_participants = true;
+    vehicle_sil::TimeControlOptions tc;
+    tc.step = 10ms;
+    tc.start_paused = true;
+    ctrl_opts.time_control = tc;
+    vehicle_sil::SimulationController controller(ctrl_opts);
+
+    std::atomic<bool> sim_returned{false};
+    std::string sim_error;
+    std::thread sim_thread([&] {
+        try
+        {
+            vehicle_sil::SilKitOptions opts;
+            opts.registry_uri = uri;
+            opts.controller = false;
+            opts.autonomous_batch_start = true;
+            opts.start_timeout = scaled_timeout(30s);
+            vehicle_sil::Simulation sim(opts);
+            static_cast<void>(sim.add_ecu("DirectEcu", 10ms));
+            sim.run();
+        }
+        catch (const std::exception& e)
+        {
+            sim_error = e.what();
+        }
+        sim_returned.store(true, std::memory_order_release);
+    });
+
+    controller.start(scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(vehicle_sil::SimTime{}));
+
+    // Advance one step after observing paused T=0: DirectEcu must stay Running across multiple
+    // kPoll (50 ms) iterations despite stdin being a closed pipe at EOF!
+    std::this_thread::sleep_for(180ms);
+    CHECK(!sim_returned.load(std::memory_order_acquire));
+    CHECK(!controller.failed_participant().has_value());
+    controller.run_until(vehicle_sil::SimTime{} + 10ms);
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(vehicle_sil::SimTime{} + 10ms));
+    CHECK(!sim_returned.load(std::memory_order_acquire));
+    CHECK(controller.runtime().peer_status("DirectEcu").state == orch::ParticipantState::Running);
+
+    controller.stop("done");
+    sim_thread.join();
+    CHECK(sim_error.empty());
+#endif
 }

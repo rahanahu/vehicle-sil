@@ -4,6 +4,7 @@
 // participant that holds its communication-ready handler open keeps everyone before the first
 // step until it completes; the controller's start window runs a function there; the observer of
 // the other participants' lifecycle states.
+#include "participant_runtime_probe.hpp"
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
 
@@ -1654,4 +1655,188 @@ TEST_CASE(autonomous_batch_start_rejects_nonzero_first_step_while_plain_autonomo
 
     a.stop("cleanup");
     controller.stop("cleanup");
+}
+
+TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
+{
+    const InProcessRegistry registry;
+    // 1. Monitoring obligation starts at constructor with zero gap; lifting ONLY B lets B shut
+    //    down cleanly while A and C stay monitored and advance to stop_at; stopping A (first ECU)
+    //    leaves C running with zero special role for A; is_peer_connected transitions true -> false.
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B", "C"};
+        c.stop_at = 40ms;
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        CHECK(controller.is_peer_required_running("A"));
+        CHECK(controller.is_peer_required_running("B"));
+        CHECK(controller.is_peer_required_running("C"));
+
+        std::optional<ParticipantRuntime> a, b, pc;
+        a.emplace(autonomous_batch_options("A", registry.uri, 10ms));
+        b.emplace(autonomous_batch_options("B", registry.uri, 10ms));
+        pc.emplace(autonomous_batch_options("C", registry.uri, 10ms));
+        std::atomic<int> a_steps{0}, b_steps{0}, c_steps{0};
+        a->set_step_handler([&](SimTime, SimDuration) { a_steps.fetch_add(1, std::memory_order_relaxed); });
+        b->set_step_handler([&](SimTime, SimDuration) { b_steps.fetch_add(1, std::memory_order_relaxed); });
+        pc->set_step_handler([&](SimTime, SimDuration) { c_steps.fetch_add(1, std::memory_order_relaxed); });
+
+        std::thread ta([&] { a->start(scaled_timeout(60s)); });
+        std::thread tb([&] { b->start(scaled_timeout(60s)); });
+        std::thread tc([&] { pc->start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+        tc.join();
+
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(controller.runtime().is_peer_connected("B"));
+
+        // Preceding global stop predicate (e.g. StopRequests claimed with first != 0, count == 0
+        // or TimeCommands::apply("stop")) MUST reject at the peers_mutex_ commitment point and
+        // preserve B's must_stay_running obligation.
+        const PeerStopAcceptResult rejectedByGlobal =
+            controller.accept_individual_stop("B", [] { return true; });
+        CHECK(rejectedByGlobal.status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.is_peer_required_running("B"));
+
+        // Accept individual stop for B: lifts ONLY B's obligation.
+        const PeerStopAcceptResult accB = controller.accept_individual_stop("B", [] { return false; });
+        CHECK(accB.status == PeerStopAcceptStatus::Accepted);
+        CHECK(controller.is_peer_required_running("A"));
+        CHECK(!controller.is_peer_required_running("B"));
+        CHECK(controller.is_peer_required_running("C"));
+
+        // B claims cooperative stop via try_claim_stop (first-arrival wins once, second fails),
+        // stops, and destroys its ParticipantRuntime (disconnecting from SIL Kit just like an exiting ECU).
+        CHECK(b->try_claim_stop("cooperative individual stop"));
+        CHECK(!b->try_claim_stop("duplicate stop"));
+        b->stop("cooperative individual stop");
+        b.reset();
+        CHECK(controller.runtime().wait_for_peer(
+            "B", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Shutdown; },
+            scaled_timeout(30s)));
+        CHECK(!controller.failed_participant().has_value());
+
+        // B no longer has a running obligation. A second stop after departure
+        // must not promote an inactive target to a required failure.
+        CHECK(controller.accept_individual_stop("B").status == PeerStopAcceptStatus::TargetNotRunning);
+
+        // Positive Monitor disconnect confirmation: a query exception MUST leave disconnect
+        // unconfirmed (false), and once recovered it returns true for disconnected B.
+        {
+            const vehicle_sil::detail::MonitorConnectedProbe throwing_probe =
+                [](const std::string& who, bool real_connected) -> bool {
+                if (who == "B")
+                {
+                    throw std::runtime_error("injected monitor query failure");
+                }
+                return real_connected;
+            };
+            vehicle_sil::detail::set_monitor_connected_probe(&throwing_probe);
+            CHECK(!controller.runtime().is_peer_disconnected_confirmed("B"));
+            vehicle_sil::detail::set_monitor_connected_probe(nullptr);
+            const auto disc_deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+            while (!controller.runtime().is_peer_disconnected_confirmed("B") &&
+                   std::chrono::steady_clock::now() < disc_deadline)
+            {
+                std::this_thread::sleep_for(5ms);
+            }
+            CHECK(controller.runtime().is_peer_disconnected_confirmed("B"));
+            CHECK(!controller.runtime().is_peer_disconnected_confirmed("A"));
+        }
+
+        // Individual completion commit check orders against global stop pending (last under lock).
+        CHECK(controller.check_individual_stop_commit([] { return true; }).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.check_individual_stop_commit([] { return false; }).status == PeerStopAcceptStatus::Accepted);
+
+        // Advance to 20ms: A and C continue seamlessly without B.
+        controller.run_until(SimTime{} + 20ms);
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{} + 20ms));
+        CHECK(!controller.failed_participant().has_value());
+
+        // Stop A (first ECU — zero special role!): C continues cleanly to stop_at = 40ms.
+        const PeerStopAcceptResult accA = controller.accept_individual_stop("A");
+        CHECK(accA.status == PeerStopAcceptStatus::Accepted);
+        CHECK(!controller.is_peer_required_running("A"));
+        CHECK(controller.is_peer_required_running("C"));
+        CHECK(a->try_claim_stop("cooperative individual stop"));
+        a->stop("cooperative individual stop");
+        a.reset();
+        CHECK(controller.runtime().wait_for_peer(
+            "A", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Shutdown; },
+            scaled_timeout(30s)));
+        CHECK(!controller.failed_participant().has_value());
+
+        controller.resume();
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        CHECK(controller.wall_time_to_stop_at().has_value());
+        pc->stop("done");
+        pc.reset();
+        CHECK(c_steps.load() >= 4);
+    }
+
+    // 2. Preceding required departure (A fails before accept_individual_stop("B"), and B leaves
+    //    before accept_individual_stop("B")): both reject without lifting obligations, preserving
+    //    the known failure in failed_participant().
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        // A fails via report_failure -> try_claim_stop on A must lose to preceding failure.
+        a.report_failure("injected fault");
+        CHECK(!a.try_claim_stop("late cooperative stop"));
+        CHECK(controller.runtime().wait_for_peer(
+            "A", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Error; },
+            scaled_timeout(30s)));
+
+        const PeerStopAcceptResult accB = controller.accept_individual_stop("B");
+        CHECK(accB.status == PeerStopAcceptStatus::OtherRequiredFailed);
+        CHECK(accB.failed_peer == "A");
+        CHECK(controller.is_peer_required_running("B"));
+        CHECK(controller.failed_participant() == std::optional<std::string>("A"));
+
+        const PeerStopAcceptResult accA = controller.accept_individual_stop("A");
+        CHECK(accA.status == PeerStopAcceptStatus::TargetAlreadyLeft);
+        CHECK(accA.failed_peer == "A");
+        CHECK(controller.is_peer_required_running("A"));
+
+        // Individual completion commit check also catches another required peer failure (A).
+        const PeerStopAcceptResult commitRes = controller.check_individual_stop_commit([] { return false; });
+        CHECK(commitRes.status == PeerStopAcceptStatus::OtherRequiredFailed);
+        CHECK(commitRes.failed_peer == "A");
+
+        // The same refused stop can mean a local failure (A) or a healthy
+        // ECU already shut down by the controller (B).
+        controller.abort();
+        CHECK(b.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
+        CHECK(!b.try_claim_stop("late cooperative stop"));
+        CHECK(!b.stop_requested());
+        CHECK(!b.has_failed());
+        CHECK(a.has_failed());
+        a.stop("cleanup");
+        b.stop("cleanup");
+        controller.stop("cleanup");
+    }
 }

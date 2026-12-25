@@ -178,6 +178,12 @@ struct ParticipantRun
     /// After end_children() finished stopping/killing this participant, its main process was still
     /// not confirmed exited or processes in its process group / job object were still running.
     bool reap_unconfirmed = false;
+    /// Ended via cooperative individual stop (dedicated stdin EOF -> exit 0 + SIL Kit Shutdown)
+    /// rather than OS SIGTERM / Ctrl+Break.
+    bool stopped_cooperatively = false;
+    /// After individual stop acceptance, the child did not respond within stop_timeout_ms, was
+    /// forcefully terminated, and full tree reaping + Hub/Monitor disconnect were confirmed.
+    bool forced_individual_stop = false;
     /// Its log file (--log-dir) as shown, or "".
     std::string log{};
     ControlLink control = ControlLink::None;

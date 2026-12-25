@@ -19,6 +19,7 @@
 // lock, and the order of the command events stays the order in which the commands took effect.
 #include "time_commands_internal.hpp"
 
+#include "run_context.hpp"
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/runner/detail/run_samples.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
@@ -130,7 +131,7 @@ struct TimeCommands::State
     /// Borrowed stop requests of the enclosing RunControls (outlives TimeCommands); read lock-free.
     const StopRequests* stops = nullptr;
     /// True once a "stop" command has been accepted through TimeCommands::apply().
-    bool stop_requested = false;
+    std::atomic<bool> stop_requested{false};
 };
 
 namespace {
@@ -139,7 +140,8 @@ namespace {
 /// the attached controller (stop_requested or T + 1 ns stop-sync cutoff at published time >= T).
 template <typename S> bool has_stop_request(const S& s) noexcept
 {
-    if (s.stop_requested || (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0)))
+    if (s.stop_requested.load(std::memory_order_acquire) ||
+        (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0)))
     {
         return true;
     }
@@ -337,6 +339,10 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
             detail::TimeCommandsAccess::cancel_stop_sync(*s.controller);
         }
     }
+    if (out.accepted && name == "stop")
+    {
+        s.stop_requested.store(true, std::memory_order_release);
+    }
     if (s.on_command)
     {
         s.on_command(out, source);
@@ -354,7 +360,6 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     // in the order of the other commands. Wake hold_before_start() so it sees the stop at once.
     if (name == "stop")
     {
-        s.stop_requested = true;
         ++s.hold_wake_generation;
         s.cv.notify_all();
         return out;
@@ -507,6 +512,12 @@ bool detail::TimeCommandsAccess::uses_stop_sync(const SimulationController& cont
 bool detail::TimeCommandsAccess::cancel_stop_sync(SimulationController& controller) noexcept
 {
     return controller.cancel_stop_sync();
+}
+
+bool detail::TimeCommandsAccess::shutdown_by(const SimulationController& controller,
+                                            std::chrono::steady_clock::time_point deadline)
+{
+    return controller.shutdown_by(deadline);
 }
 
 void detail::TimeCommandsAccess::set_stops(TimeCommands& commands, const StopRequests& stops)
@@ -681,6 +692,11 @@ std::uint64_t detail::TimeCommandsAccess::gate_wake_seq(const TimeCommands& comm
     return commands.state_->wait_signal->gate_wake_seq.load(std::memory_order_acquire);
 }
 
+bool detail::TimeCommandsAccess::stop_requested(const TimeCommands& commands) noexcept
+{
+    return commands.state_->stop_requested.load(std::memory_order_acquire);
+}
+
 void detail::TimeCommandsAccess::set_gate_wake(TimeCommands& commands, std::function<void()> wake)
 {
     TimeCommands::State::WaitSignal& signal = *commands.state_->wait_signal;
@@ -712,6 +728,9 @@ void TimeCommands::set_on_detach(std::function<void(const ControllerSnapshot& sn
 void TimeCommands::detach(std::string end)
 {
     State& s = *state_;
+    // Even if the last observer fails, release the borrowed controller before the
+    // runner destroys it and wake the callers that were waiting for this detach.
+    std::exception_ptr error;
     {
         const std::lock_guard lock(s.mutex);
         const bool was_detached = s.detached;
@@ -729,7 +748,7 @@ void TimeCommands::detach(std::string end)
             {
                 ControllerSnapshot snap = controller_snapshot_of(*s.controller, /*holding=*/false, /*ended=*/true);
                 snap.time.time_epoch = s.time_epoch;
-                s.on_detach(snap);
+                detail::try_notify(error, [&] { s.on_detach(snap); });
             }
             s.controller->set_gate_observer({});
         }
@@ -738,7 +757,7 @@ void TimeCommands::detach(std::string end)
         s.holding = false;
         if (!was_detached)
         {
-            tell(s);
+            detail::try_notify(error, [&] { tell(s); });
         }
         // The lock never came (the configuration could not be read): the simulation does not
         // start, and the commands that waited are told so.
@@ -746,6 +765,10 @@ void TimeCommands::detach(std::string end)
     }
     s.cv.notify_all();
     s.wait_signal->notify();
+    if (error)
+    {
+        std::rethrow_exception(error);
+    }
 }
 
 TimeCommands::Hold TimeCommands::hold_before_start(const std::function<bool()>& give_up, std::chrono::milliseconds poll,

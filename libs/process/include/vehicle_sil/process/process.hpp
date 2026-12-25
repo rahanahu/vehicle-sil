@@ -61,6 +61,57 @@ struct ProcessOptions
     std::vector<std::pair<std::string, std::string>> environment{};
 };
 
+/// What Process::check_descendants() observed for the process's group (POSIX) or job (Windows).
+enum class DescendantsState
+{
+    LeaderRunning, ///< Leader has not exited / been reaped yet.
+    None,          ///< Leader reaped and OS confirmed no remaining descendants (POSIX ESRCH / Windows job empty).
+    Running,       ///< Leader reaped and at least one descendant is still running in its group/job.
+    Error,         ///< OS refused or failed to query descendants (e.g. POSIX EPERM, Win32 job/process query error).
+};
+
+struct DescendantsCheck
+{
+    DescendantsState state = DescendantsState::LeaderRunning;
+    /// Non-zero errno (POSIX) or Win32 error code (Windows) when state == Error.
+    int os_error = 0;
+};
+
+/// Outcome of Process::request_force_stop() or Process::request_force_stop_descendants().
+enum class ForceStopOutcome
+{
+    Sent,          ///< Target was still running and OS accepted forced termination.
+    AlreadyExited, ///< Target had already exited before forced termination was sent.
+    Failed,        ///< OS rejected forced termination (see os_error); ~Process() will not block-wait.
+};
+
+struct ForceStopResult
+{
+    ForceStopOutcome outcome = ForceStopOutcome::Failed;
+    /// Populated when outcome == AlreadyExited (or if leader was already reaped on Failed).
+    std::optional<ExitStatus> exit{};
+    /// Non-zero errno (POSIX) or Win32 error code (Windows) when outcome == Failed.
+    int os_error = 0;
+};
+
+/// Outcome of Process::wait_tree_reaped().
+enum class TreeReapStatus
+{
+    Confirmed,            ///< Leader reaped and OS confirmed no descendants remain.
+    LeaderStillRunning,   ///< Timeout expired before leader exited / could be reaped.
+    DescendantsRemaining, ///< Leader reaped, but descendants still run in its group/job at deadline.
+    Error,                ///< Leader reaped, but OS query for descendants failed (see os_error).
+};
+
+struct TreeReapResult
+{
+    TreeReapStatus status = TreeReapStatus::LeaderStillRunning;
+    /// Populated whenever leader has exited (all statuses except LeaderStillRunning).
+    std::optional<ExitStatus> exit{};
+    /// Non-zero errno (POSIX) or Win32 error code (Windows) when status == Error.
+    int os_error = 0;
+};
+
 /// A process with its standard input from the null device (or a pipe: ProcessOptions::input) and its standard output and standard
 /// error read line by line (ProcessOptions::on_line). It inherits no other handle or descriptor of
 /// the caller. It and every process it starts belong together, so that they can be asked to stop
@@ -80,6 +131,11 @@ struct ProcessOptions
 class Process
 {
 public:
+    /// Dedicated Win32 termination code passed to TerminateJobObject()/TerminateProcess() by
+    /// request_force_stop() / request_force_stop_descendants() (DBG_TERMINATE_PROCESS, positive
+    /// 31-bit int). Never collides with ordinary application exit codes (0..255, ecu_main 1/130).
+    static constexpr int kWindowsForceStopExitCode = 0x40010004;
+
     /// Starts `executable arguments`. Throws StartError if it cannot be started.
     Process(const std::filesystem::path& executable, const std::vector<std::string>& arguments, ProcessOptions options);
     /// kill_tree() if it runs, then stops reading (finish_output() without waiting).
@@ -100,34 +156,72 @@ public:
     bool request_stop() noexcept;
 
     /// Ends it and every process of its group (POSIX: SIGKILL to the process group) or job
-    /// (Windows), and waits for its end. Also when it has ended already (for what it left).
+    /// (Windows), and waits bounded for its end (never indefinitely, and never waiting after an OS
+    /// termination error). Also when it has ended already (for what it left).
     void kill_tree() noexcept;
 
-    /// After its end: true if processes it started still run in its group or job.
+    /// Checks whether descendants remain in its group (POSIX) or job (Windows), distinguishing
+    /// confirmed empty (None) from surviving descendants (Running) and OS query errors (Error,
+    /// such as POSIX EPERM or Win32 job query failure).
+    [[nodiscard]] DescendantsCheck check_descendants() noexcept;
+
+    /// After its end: true if processes it started still run in its group or job, or if the OS
+    /// refused/failed to query them (never misclassifies EPERM or job query failure as empty).
     [[nodiscard]] bool others_running();
 
-    /// Waits up to `timeout` until both output streams have closed (every process that holds
-    /// them has ended) and every line has been passed on; then stops reading either way. true if
-    /// they closed. Idempotent.
+    /// Re-polls leader exit first. If the leader already exited, returns AlreadyExited with its
+    /// ExitStatus without sending forced termination. Otherwise requests forced termination of the
+    /// leader and its group/job (POSIX SIGKILL; Windows TerminateJobObject + TerminateProcess)
+    /// without waiting for reaping. On OS failure, marks the destructor non-blocking.
+    [[nodiscard]] ForceStopResult request_force_stop() noexcept;
+
+    /// Requests forced termination of any remaining descendants in the group (POSIX) or job
+    /// (Windows) without assuming the leader is still running.
+    [[nodiscard]] ForceStopResult request_force_stop_descendants() noexcept;
+
+    /// Waits up to `timeout` for both leader reaping and OS confirmation that no descendants
+    /// remain. If forced termination was previously attempted and reaping is not confirmed within
+    /// `timeout` (or fails), marks the destructor non-blocking so teardown never hangs.
+    [[nodiscard]] TreeReapResult wait_tree_reaped(std::chrono::milliseconds timeout) noexcept;
+
+    /// True once the output reader thread has seen both stdout and stderr reach clean EOF and has
+    /// delivered all lines (zero poll/read OS errors and no early finish_output cancellation).
+    /// Non-blocking; unlike finish_output(0ms), does not cancel reading early.
+    [[nodiscard]] bool output_closed() const noexcept;
+
+    /// True once the output reader thread exited without clean EOF on both streams (OS poll/read
+    /// error or early finish_output cancellation). Non-blocking.
+    [[nodiscard]] bool output_failed() const noexcept;
+
+    /// Waits up to `timeout` until the output reader thread exits (clean EOF or OS error), or stops
+    /// reading early at `timeout`; then joins the reader thread. Returns true iff both streams
+    /// reached clean EOF with all lines delivered before cancellation and zero OS read/poll errors. Idempotent.
     bool finish_output(std::chrono::milliseconds timeout);
 
     /// The process ID.
     [[nodiscard]] long id() const noexcept { return static_cast<long>(pid_); }
+    /// true if ProcessOptions::input was enabled and the parent write-end is still open.
+    [[nodiscard]] bool has_open_input() const noexcept;
     /// ProcessOptions::input: writes `bytes` to its standard input (blocks while the pipe is full).
     /// false if it cannot (no input, closed, the process has closed its end). POSIX: the caller
     /// ignores SIGPIPE, or a write after the process has closed its end ends the caller.
     bool write_input(std::string_view bytes);
-    /// Closes its standard input (the process reads its end). Idempotent.
-    void close_input() noexcept;
+    /// Closes its standard input write-end once (the process reads EOF). Idempotent. Returns true
+    /// iff the dedicated stdin write-end was open and closed by this call.
+    bool close_input() noexcept;
 
 private:
     void read_output();
 
     ProcessOptions options_;
     std::optional<ExitStatus> status_;
-    std::mutex mutex_;
+    bool force_stop_attempted_ = false;
+    bool abandon_dtor_wait_ = false;
+    mutable std::mutex mutex_;
     std::condition_variable closed_;
-    bool output_closed_ = false; ///< guarded by mutex_
+    bool stop_reading_ = false;    ///< guarded by mutex_: finish_output timed out before delivery
+    bool reader_done_ = false;      ///< guarded by mutex_: reader thread exited (EOF, error, or wake)
+    bool output_eof_clean_ = false; ///< guarded by mutex_: both stdout/stderr reached clean EOF
     std::thread reader_;
 #ifdef _WIN32
     void* process_ = nullptr; // HANDLE
@@ -135,7 +229,6 @@ private:
     void* out_ = nullptr;     // HANDLE, the read end of standard output
     void* err_ = nullptr;     // HANDLE, the read end of standard error
     void* in_ = nullptr;      // HANDLE, the write end of standard input (ProcessOptions::input)
-    bool stop_reading_ = false; ///< guarded by mutex_
     unsigned long pid_ = 0;
 #else
     void close_pidfd() noexcept;

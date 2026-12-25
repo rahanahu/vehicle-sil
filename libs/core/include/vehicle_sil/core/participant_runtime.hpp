@@ -156,6 +156,23 @@ struct PeerStatus
 /// (Stopping, Stopped, Error, ShuttingDown, Shutdown, Aborting), including a lost connection.
 [[nodiscard]] bool has_finished(const PeerStatus& status) noexcept;
 
+/// Result of arbitrating an individual cooperative stop against current PeerRecord monitoring
+/// obligations under ParticipantRuntime::peers_mutex_.
+enum class PeerStopAcceptStatus
+{
+    Accepted,             ///< target was Running, no required peer failed; target's must_stay_running cleared
+    ControllerNotRunning, ///< controller is stopping, not Running, or not in autonomous_participants mode
+    OtherRequiredFailed,  ///< another monitored required peer already finished (failed_peer names it)
+    TargetAlreadyLeft,    ///< monitored required target already finished (failed_peer names it)
+    TargetNotRunning,     ///< target is not currently Running
+};
+
+struct PeerStopAcceptResult
+{
+    PeerStopAcceptStatus status = PeerStopAcceptStatus::TargetNotRunning;
+    std::string failed_peer{};
+};
+
 /// Owns a SIL Kit participant, its lifecycle and, optionally, its time synchronisation.
 ///
 /// This class is protocol independent: it knows nothing about CAN, LIN or J1939. Bus controllers
@@ -364,8 +381,18 @@ public:
     /// VirtualTimeOptions::end are not counted).
     [[nodiscard]] std::uint64_t steps_completed() const noexcept { return steps_completed_.load(std::memory_order_acquire); }
 
+    /// Atomically claims first-arrival stop ownership only if the lifecycle has not finished and
+    /// no prior stop request or failure has been recorded. Used by autonomous managed children to
+    /// arbitrate cooperative shutdown (controller end or dedicated stdin EOF) against concurrent
+    /// self-stop, direct SIGTERM, or failure without a check-then-stop gap.
+    [[nodiscard]] bool try_claim_stop(std::string_view reason) noexcept;
+
     /// true once request_stop() has been called, or stop() after start(). Thread safe.
     [[nodiscard]] bool stop_requested() const;
+
+    /// True if this runtime recorded a local failure, including report_failure()
+    /// outside the step handler. A controller abort alone does not set it.
+    [[nodiscard]] bool has_failed() const;
 
     /// Message of the exception that the step handler threw, empty if none.
     [[nodiscard]] std::string step_error() const;
@@ -391,6 +418,13 @@ public:
     [[nodiscard]] SilKit::Services::Orchestration::ParticipantState state() const;
 
     [[nodiscard]] PeerStatus peer_status(const std::string& participant_name) const;
+    /// Whether SIL Kit's system monitor currently reports `participant_name` as connected.
+    [[nodiscard]] bool is_peer_connected(const std::string& participant_name) const noexcept;
+    /// Positive confirmation that `participant_name` is disconnected from SIL Kit: returns true
+    /// iff `monitor_` is valid, `IsParticipantConnected(participant_name)` succeeds without
+    /// throwing and returns false, AND the tracked `PeerStatus` is not Running. Any null monitor
+    /// or query exception returns false (unconfirmed).
+    [[nodiscard]] bool is_peer_disconnected_confirmed(const std::string& participant_name) const noexcept;
     /// The names of the participants peer_status() knows a state of (this one's too), in order.
     [[nodiscard]] std::vector<std::string> peer_names() const;
 
@@ -440,8 +474,6 @@ private:
     /// request waits for the first step with virtual time unless `now`. After a failure, `now`
     /// waits for the Error until `deadline`; otherwise it keeps the request.
     void deliver_stop(bool now, std::chrono::steady_clock::time_point deadline = {}) noexcept;
-    /// true once the step handler failed or report_failure() was called.
-    [[nodiscard]] bool has_failed() const;
     /// @param replayed true for statuses re-read by resync_peers(): they never overwrite a newer one.
     void on_status(const SilKit::Services::Orchestration::ParticipantStatus& status, bool replayed);
     /// Member wrapper for SIL Kit's asynchronous simulation step handler so re-registration inside
@@ -487,10 +519,33 @@ private:
     void resync_peers();
     std::mutex resync_mutex_; ///< guards the adding and removing of status handlers in resync_peers()
 
+    /// Controller-only: sets/queries the current required-running monitoring obligation on
+    /// `PeerRecord` under `peers_mutex_`.
+    void set_peer_must_stay_running(const std::string& participant_name, bool required);
+    [[nodiscard]] bool is_peer_must_stay_running(const std::string& participant_name) const;
+    /// Controller-only: returns the first peer with `must_stay_running && has_finished(status)`
+    /// under a single `peers_mutex_` lock, checking `preferred_order` first.
+    [[nodiscard]] std::optional<std::string> first_finished_required_peer(
+        const std::vector<std::string>& preferred_order) const;
+    /// Controller-only: under `(control_mutex_, peers_mutex_)` (fixed lock order, no nested
+    /// re-locking, no I/O or callbacks), verifies controller is Running without stop/failure, no
+    /// monitored required peer finished, `target` is Running, and finally `global_stop_pending`
+    /// (when set) is false, then clears `target`'s `must_stay_running` once without restore.
+    [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
+        const std::string& target, const std::vector<std::string>& preferred_order,
+        const std::function<bool()>& global_stop_pending = {});
+    /// Controller-only: under `(control_mutex_, peers_mutex_)`, orders individual stop completion
+    /// right before committing `Stopped`/`ForcedStop` against controller stop/failure, other
+    /// required peer departure, and finally `global_stop_pending` (when set).
+    [[nodiscard]] PeerStopAcceptResult check_individual_stop_commit(
+        const std::vector<std::string>& preferred_order,
+        const std::function<bool()>& global_stop_pending = {}) const;
+
     struct PeerRecord
     {
         PeerStatus status;
         std::chrono::system_clock::time_point enter_time{};
+        bool must_stay_running = false;
     };
 
     [[nodiscard]] std::optional<SilKit::Services::Orchestration::ParticipantState> final_state() const;
@@ -585,6 +640,8 @@ private:
     std::uint64_t peer_generation_ = 0; // guarded by peers_mutex_
     std::uint64_t wake_generation_ = 0; // guarded by peers_mutex_; bumped by wake_waiters()
     std::map<std::string, PeerRecord, std::less<>> peers_;
+    // Local lifecycle only. PeerRecord::enter_time uses a different, adjustable clock.
+    std::optional<std::chrono::steady_clock::time_point> shutdown_at_; // guarded by peers_mutex_
 };
 
 } // namespace vehicle_sil

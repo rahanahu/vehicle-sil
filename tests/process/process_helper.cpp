@@ -230,6 +230,7 @@ int main(int argc, char** argv)
         }
         else if (arg == "--read-stdin")
         {
+            std::fflush(nullptr);
             std::size_t bytes = 0;
             while (std::fgetc(stdin) != EOF)
             {

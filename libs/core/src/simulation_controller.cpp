@@ -164,6 +164,10 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
         runtimeOptions.virtual_time = VirtualTimeOptions{*options_.stop_at, std::nullopt};
     }
     runtime_ = std::make_unique<ParticipantRuntime>(std::move(runtimeOptions));
+    for (const auto& name : options_.required_participants)
+    {
+        runtime_->set_peer_must_stay_running(name, true);
+    }
     system_controller_ = SilKit::Experimental::Participant::CreateSystemController(&runtime_->participant());
 
     if (options_.time_control)
@@ -1014,20 +1018,41 @@ std::optional<std::string> SimulationController::failed_participant() const
     {
         return std::nullopt;
     }
-    for (const auto& name : options_.required_participants)
+    if (auto failed = runtime_->first_finished_required_peer(options_.required_participants))
     {
-        // Error, or already stopped and shut down (a failed peer may get there quickly).
-        if (has_finished(runtime_->peer_status(name)))
+        if (options_.autonomous_participants &&
+            (runtime_->state() != orch::ParticipantState::Running || runtime_->stop_requested()))
         {
-            if (options_.autonomous_participants &&
-                (runtime_->state() != orch::ParticipantState::Running || runtime_->stop_requested()))
-            {
-                return std::nullopt;
-            }
-            return name;
+            return std::nullopt;
         }
+        return failed;
     }
     return std::nullopt;
+}
+
+PeerStopAcceptResult SimulationController::accept_individual_stop(
+    const std::string& participant, const std::function<bool()>& global_stop_pending)
+{
+    if (!options_.autonomous_participants)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    return runtime_->accept_individual_stop(participant, options_.required_participants, global_stop_pending);
+}
+
+PeerStopAcceptResult SimulationController::check_individual_stop_commit(
+    const std::function<bool()>& global_stop_pending) const
+{
+    if (!options_.autonomous_participants)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    return runtime_->check_individual_stop_commit(options_.required_participants, global_stop_pending);
+}
+
+bool SimulationController::is_peer_required_running(const std::string& participant) const
+{
+    return runtime_->is_peer_must_stay_running(participant);
 }
 
 std::optional<std::chrono::nanoseconds> SimulationController::wall_time_to_stop_at() const

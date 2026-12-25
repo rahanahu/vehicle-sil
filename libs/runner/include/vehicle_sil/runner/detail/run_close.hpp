@@ -61,14 +61,25 @@ inline std::optional<CloseLeft> close_within(std::function<void()> close, std::c
     const auto began = std::chrono::steady_clock::now();
     bool cut = false;
     std::unique_lock lock(state->mutex);
-    while (!state->done && std::chrono::steady_clock::now() - began < limit)
+    try
     {
-        if (interrupted && interrupted())
+        while (!state->done && std::chrono::steady_clock::now() - began < limit)
         {
-            cut = true;
-            break;
+            if (interrupted && interrupted())
+            {
+                cut = true;
+                break;
+            }
+            state->changed.wait_for(lock, poll);
         }
-        state->changed.wait_for(lock, poll);
+    }
+    catch (...)
+    {
+        // As for an interrupted wait, close owns its state and can finish on
+        // its own. Never unwind past a joinable thread if the predicate throws.
+        lock.unlock();
+        thread.detach();
+        throw;
     }
     const bool done = state->done;
     lock.unlock();

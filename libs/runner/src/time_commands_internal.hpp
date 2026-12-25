@@ -4,9 +4,11 @@
 // time/state publication without exposing SimulationController in public headers (libs/runner internal).
 #pragma once
 
+#include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -44,6 +46,7 @@ struct TimeCommandsAccess
     [[nodiscard]] static bool uses_stop_sync(const SimulationController& controller) noexcept;
     /// False when F already committed stop_at, even if Shutdown is still pending.
     static bool cancel_stop_sync(SimulationController& controller) noexcept;
+    static bool shutdown_by(const SimulationController& controller, std::chrono::steady_clock::time_point deadline);
     /// Associates the enclosing RunControls' StopRequests (must outlive TimeCommands; read lock-free).
     static void set_stops(TimeCommands& commands, const StopRequests& stops);
     static void attach(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
@@ -73,6 +76,8 @@ struct TimeCommandsAccess
     static void end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result);
     /// Monotonic sequence incremented on every gate/pause WaitSignal notification (lock-free acquire).
     [[nodiscard]] static std::uint64_t gate_wake_seq(const TimeCommands& commands) noexcept;
+    /// True once an accepted "stop" command has been recorded on `commands` (lock-free acquire).
+    [[nodiscard]] static bool stop_requested(const TimeCommands& commands) noexcept;
     /// Registers or clears a leaf-lock wake callback invoked on every WaitSignal notification.
     /// Never acquires TimeCommands::State::mutex; clearing waits for any in-flight callback.
     static void set_gate_wake(TimeCommands& commands, std::function<void()> wake);
@@ -86,7 +91,17 @@ struct RunControlsAccess
     /// concurrent commands and gate transitions.
     static void look_time(RunControls& controls, SimulationController& controller, bool publish_state,
                           const std::function<void(const TimeState& gate)>& emit_time);
+    static void open_peer_stop_intake(RunControls& controls);
+    static std::optional<PeerStopRequest> close_peer_stop_intake(RunControls& controls);
+    [[nodiscard]] static bool has_pending_peer_stop(const RunControls& controls) noexcept;
+    static std::optional<PeerStopRequest> take_pending_peer_stop(RunControls& controls);
+    static void finish_peer_stop(RunControls& controls);
 };
+
+/// Invokes a rejected PeerStopRequest's `on_decision` and `on_complete` callbacks outside any
+/// lock, each at most once. If `on_decision` throws, `on_complete` is still attempted once before
+/// rethrowing the first exception so neither callback nor cleanup is lost.
+void notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection code, std::string detail);
 
 inline void attach_controller(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
                               std::optional<double> speed)

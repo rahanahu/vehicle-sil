@@ -2866,3 +2866,145 @@ TEST_CASE(reap_unconfirmed_is_emitted_only_when_true)
     CHECK(format_run_json(report_of(f)).find("\"reap_unconfirmed\": true\n}\n") != std::string::npos);
     CHECK(format_result_event(report_of(f), false).find("\"reap_unconfirmed\":true}}") != std::string::npos);
 }
+
+TEST_CASE(cooperative_and_forced_individual_stop_assess_and_format)
+{
+    // 1. Cooperative individual stop: 0 errors, 0 warnings, table says "stopped, exit code 0" (never "stopped (SIGTERM)").
+    {
+        RunOutcome o = passed_run();
+        o.end.simulation = SimulationEnd::Interrupted;
+        o.end.interrupted_by = "stop command";
+        o.end.interrupted_kind = StopKind::Operator;
+        o.participants[0].ending = Ending::Stopped;
+        o.participants[0].exit = ExitStatus{0, std::nullopt};
+        o.participants[0].stopped_cooperatively = true;
+
+        const RunReport r = report_of(o, /*strict=*/false);
+        CHECK_EQ(r.errors(), 0u);
+        CHECK_EQ(r.warnings(), 0u);
+        CHECK(r.result() == RunResult::Stopped);
+        CHECK_EQ(r.exit_code(), 0);
+        const std::string text = format_run_text(r);
+        CHECK(text.find("stopped, exit code 0\n") != std::string::npos);
+        CHECK(text.find("stopped (" + std::string(runner::stop_request_name()) + "), exit code 0") == std::string::npos);
+        const std::string json = format_run_json(r);
+        CHECK(json.find("\"ended\": \"stopped\"") != std::string::npos);
+        CHECK(json.find("\"exit_code\": 0") != std::string::npos);
+    }
+
+    // 2. Confirmed forced individual stop: 0 errors, 1 warning (participant-forced-stop); normal Stopped (exit 0),
+    //    --strict Failed (exit 1); previously passed dynamic scenario stays Passed.
+    {
+        RunOutcome o = passed_run();
+        o.end.simulation = SimulationEnd::Interrupted;
+        o.end.interrupted_by = "stop command";
+        o.end.interrupted_kind = StopKind::Operator;
+        o.participants.push_back(ParticipantRun{"Meter", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Killed});
+        o.participants.back().forced_individual_stop = true;
+        o.participants.back().reap_unconfirmed = false;
+        DynamicScenarioResult dyn;
+        dyn.scenario_id = 1;
+        dyn.result.file = "check.yaml";
+        dyn.result.status = ScenarioStatus::Passed;
+        o.scenario.allow_scenarios = true;
+        o.scenario.dynamic_results.push_back(dyn);
+
+        const RunReport normal = report_of(o, /*strict=*/false);
+        CHECK_EQ(normal.errors(), 0u);
+        CHECK_EQ(normal.warnings(), 1u);
+        CHECK(normal.result() == RunResult::Stopped);
+        CHECK_EQ(normal.exit_code(), 0);
+        CHECK(normal.run->scenario.dynamic_results[0].result.status == ScenarioStatus::Passed);
+        const auto warn_it = std::find_if(normal.findings.begin(), normal.findings.end(), [](const Finding& f) {
+            return f.severity == Severity::Warning && f.code == "participant-forced-stop" && f.participant == "Meter";
+        });
+        CHECK(warn_it != normal.findings.end());
+
+        const RunReport strict = report_of(o, /*strict=*/true);
+        CHECK_EQ(strict.errors(), 0u);
+        CHECK_EQ(strict.warnings(), 1u);
+        CHECK(strict.result() == RunResult::Failed);
+        CHECK_EQ(strict.exit_code(), 1);
+    }
+
+    // 3. Unconfirmed reap on forced individual stop: Error (participant-failed), NO forced-stop warning, Failed (exit 1)
+    //    in both normal and --strict, JSON carries reap_unconfirmed: true.
+    {
+        RunOutcome o = passed_run();
+        o.end.simulation = SimulationEnd::Aborted;
+        o.end.failed_participant = "Meter";
+        o.end.failure_reason = "forced individual stop could not confirm descendant reaping";
+        o.participants.push_back(ParticipantRun{"Meter", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Killed});
+        o.participants.back().forced_individual_stop = false;
+        o.participants.back().reap_unconfirmed = true;
+
+        const RunReport normal = report_of(o, /*strict=*/false);
+        CHECK_EQ(normal.errors(), 1u);
+        CHECK_EQ(normal.warnings(), 0u);
+        CHECK(normal.result() == RunResult::Failed);
+        CHECK_EQ(normal.exit_code(), 1);
+        CHECK(format_run_json(normal).find("\"reap_unconfirmed\": true") != std::string::npos);
+    }
+
+    // 4. Handed-over forced individual stop whose reap failed in end_children() (forced_individual_stop=true
+    //    AND reap_unconfirmed=true, without failed_participant set): MUST emit Error and FAIL the Run!
+    {
+        RunOutcome o = passed_run();
+        o.end.simulation = SimulationEnd::Interrupted;
+        o.end.interrupted_by = "stop command";
+        o.end.interrupted_kind = StopKind::Operator;
+        o.participants.push_back(ParticipantRun{"Meter", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Killed});
+        o.participants.back().forced_individual_stop = true;
+        o.participants.back().reap_unconfirmed = true;
+
+        const RunReport normal = report_of(o, /*strict=*/false);
+        CHECK_EQ(normal.errors(), 1u);
+        CHECK_EQ(normal.warnings(), 0u);
+        CHECK(normal.result() == RunResult::Failed);
+        CHECK_EQ(normal.exit_code(), 1);
+        CHECK(format_run_json(normal).find("\"reap_unconfirmed\": true") != std::string::npos);
+    }
+
+    // 5. settled_findings() emits participant-forced-stop live while running (simulation == NotStarted),
+    //    but suppresses it once the simulation has ended (handed-over forced stop waiting on end_children()).
+    {
+        RunOutcome live = passed_run();
+        live.end.simulation = SimulationEnd::NotStarted;
+        live.participants.push_back(
+            ParticipantRun{"Meter", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Killed});
+        live.participants.back().forced_individual_stop = true;
+        live.participants.back().reap_unconfirmed = false;
+        const auto live_findings = vehicle_sil::runner::detail::settled_findings(live);
+        CHECK(std::any_of(live_findings.begin(), live_findings.end(),
+                          [](const Finding& f) { return f.code == "participant-forced-stop"; }));
+
+        RunOutcome handed = live;
+        handed.end.simulation = SimulationEnd::Interrupted;
+        handed.end.interrupted_by = "stop command";
+        handed.end.interrupted_kind = StopKind::Operator;
+        const auto pre_reap_findings = vehicle_sil::runner::detail::settled_findings(handed);
+        CHECK(std::none_of(pre_reap_findings.begin(), pre_reap_findings.end(),
+                           [](const Finding& f) { return f.code == "participant-forced-stop"; }));
+    }
+
+    // 6. Cooperative (non-forced) handover whose output/tree reap failed in end_children()
+    //    (forced_individual_stop=false AND reap_unconfirmed=true): MUST emit Error and FAIL (exit 1, 0 warnings).
+    {
+        RunOutcome o = passed_run();
+        o.end.simulation = SimulationEnd::Interrupted;
+        o.end.interrupted_by = "stop command";
+        o.end.interrupted_kind = StopKind::Operator;
+        o.participants.push_back(
+            ParticipantRun{"Meter", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Exited});
+        o.participants.back().exit = ExitStatus{0, std::nullopt};
+        o.participants.back().forced_individual_stop = false;
+        o.participants.back().reap_unconfirmed = true;
+
+        const RunReport normal = report_of(o, /*strict=*/false);
+        CHECK_EQ(normal.errors(), 1u);
+        CHECK_EQ(normal.warnings(), 0u);
+        CHECK(normal.result() == RunResult::Failed);
+        CHECK_EQ(normal.exit_code(), 1);
+        CHECK(format_run_json(normal).find("\"reap_unconfirmed\": true") != std::string::npos);
+    }
+}

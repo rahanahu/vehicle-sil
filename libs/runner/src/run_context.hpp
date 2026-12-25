@@ -12,12 +12,31 @@
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 
 namespace vehicle_sil::runner::detail {
+
+/// Observer calls must not prevent another notification or interrupt reaping.
+/// The caller owns the first exception and rethrows it at the end of that work.
+template <class Notify>
+void try_notify(std::exception_ptr& first, Notify&& notify) noexcept
+{
+    try
+    {
+        notify();
+    }
+    catch (...)
+    {
+        if (!first)
+        {
+            first = std::current_exception();
+        }
+    }
+}
 
 /// What a run is given, fixed before it begins: the parts of the run (run_*.hpp) keep a reference.
 /// Three things: the plan (a value: what was settled before the run), the observers (what the run
@@ -50,10 +69,6 @@ struct RunContext
 
     /// The stop requests so far (of `controls`).
     [[nodiscard]] int interrupts() const { return controls.stops().count(); }
-    [[nodiscard]] std::string interrupt_name() const
-    {
-        return observers.interrupt_name ? observers.interrupt_name() : std::string("interrupt");
-    }
     /// What asked first to stop, as messages name it before it is noted (OutcomeEnd::stop_text()).
     [[nodiscard]] std::string stop_text() const
     {
@@ -65,8 +80,12 @@ struct RunContext
     /// writes them). The kind is of the first request, whatever came after it.
     void note_interrupt(OutcomeEnd& end) const
     {
-        end.interrupted_by = interrupt_name();
         end.interrupted_kind = stop_kind(controls.stops().first());
+        end.interrupted_by = "interrupt";
+        if (observers.interrupt_name)
+        {
+            end.interrupted_by = observers.interrupt_name();
+        }
     }
     /// run --start-paused with a control server: the run holds before the first step.
     [[nodiscard]] bool holds() const { return plan.holds_before_start; }

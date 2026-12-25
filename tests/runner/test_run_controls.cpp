@@ -10,6 +10,7 @@
 #include "silkit_test_util.hpp"
 
 #include "run_pacing.hpp"
+#include "run_participants.hpp"
 #include "time_commands_internal.hpp"
 
 #include "vehicle_sil/core/participant_runtime.hpp"
@@ -1952,4 +1953,186 @@ TEST_CASE(post_abort_and_request_stop_before_detach_refuse_relative_step_and_cle
         controller.stop("done");
         peer->stop("done");
     }
+}
+
+TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_queueing)
+{
+    using vehicle_sil::runner::PeerStopCompletion;
+    using vehicle_sil::runner::PeerStopDecision;
+    using vehicle_sil::runner::PeerStopIntake;
+    using vehicle_sil::runner::PeerStopOutcome;
+    using vehicle_sil::runner::PeerStopRejection;
+    using vehicle_sil::runner::PeerStopRequest;
+    using vehicle_sil::runner::detail::RunControlsAccess;
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    vehicle_sil::SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+    vehicle_sil::SimulationController controller(options);
+    auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(
+        vehicle_sil::unit::coordinated_options("Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+    peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+    Told t(/*start_paused=*/true);
+    vehicle_sil::runner::detail::attach_controller(t.controls.time(), controller, 10, std::nullopt);
+    vehicle_sil::unit::start_together(controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
+    t.controls.set_phase(Phase::Running);
+
+    int wakes = 0;
+    t.controls.set_stop_wake([&] { ++wakes; });
+
+    // 1. Invalid arguments rejected immediately before intake opens.
+    {
+        int decided = 0, completed = 0;
+        PeerStopRequest bad;
+        bad.participant = "";
+        bad.connection_id = 1;
+        bad.on_decision = [&](const PeerStopDecision& d) {
+            ++decided;
+            CHECK(!d.accepted && d.rejection == PeerStopRejection::InvalidRequest);
+        };
+        bad.on_complete = [&](const PeerStopOutcome& o) {
+            ++completed;
+            CHECK(o.completion == PeerStopCompletion::Rejected);
+        };
+        const PeerStopIntake r = t.controls.request_peer_stop(std::move(bad));
+        CHECK(!r.accepted_for_watch && r.rejection == PeerStopRejection::InvalidRequest);
+        CHECK_EQ(decided, 1);
+        CHECK_EQ(completed, 1);
+    }
+    {
+        PeerStopRequest bad;
+        bad.participant = "Member";
+        bad.connection_id = 0;
+        const PeerStopIntake r = t.controls.request_peer_stop(std::move(bad));
+        CHECK(!r.accepted_for_watch && r.rejection == PeerStopRejection::InvalidRequest);
+    }
+
+    // 2. Closed intake -> UnsupportedRun; throwing on_decision MUST still invoke on_complete(Rejected) once.
+    {
+        int decided = 0, completed = 0;
+        bool caught = false;
+        PeerStopRequest req;
+        req.participant = "Member";
+        req.connection_id = 7;
+        req.on_decision = [&](const PeerStopDecision& d) {
+            ++decided;
+            CHECK(!d.accepted && d.rejection == PeerStopRejection::UnsupportedRun);
+            throw std::runtime_error("decision callback boom");
+        };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            ++completed;
+            CHECK(o.completion == PeerStopCompletion::Rejected);
+        };
+        try
+        {
+            static_cast<void>(t.controls.request_peer_stop(std::move(req)));
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = std::string_view(e.what()) == "decision callback boom";
+        }
+        CHECK(caught);
+        CHECK_EQ(decided, 1);
+        CHECK_EQ(completed, 1);
+    }
+
+    // 3. Open intake: 1st accepted and wakes watcher; concurrent 2nd rejected immediately (Busy, no queue).
+    RunControlsAccess::open_peer_stop_intake(t.controls);
+    {
+        PeerStopRequest req1;
+        req1.participant = "Member";
+        req1.connection_id = 7;
+        req1.incarnation = "sess-1";
+        const PeerStopIntake r1 = t.controls.request_peer_stop(std::move(req1));
+        CHECK(r1.accepted_for_watch);
+        CHECK(RunControlsAccess::has_pending_peer_stop(t.controls));
+        CHECK_EQ(wakes, 1);
+
+        PeerStopRequest req2;
+        req2.participant = "Other";
+        req2.connection_id = 8;
+        const PeerStopIntake r2 = t.controls.request_peer_stop(std::move(req2));
+        CHECK(!r2.accepted_for_watch && r2.rejection == PeerStopRejection::Busy);
+
+        // Taking pending keeps busy = true until finish_peer_stop().
+        const auto taken = RunControlsAccess::take_pending_peer_stop(t.controls);
+        CHECK(taken.has_value());
+        CHECK(taken->participant == "Member" && taken->connection_id == 7 && taken->incarnation == "sess-1");
+        CHECK(!RunControlsAccess::has_pending_peer_stop(t.controls));
+
+        PeerStopRequest req3;
+        req3.participant = "Other";
+        req3.connection_id = 9;
+        const PeerStopIntake r3 = t.controls.request_peer_stop(std::move(req3));
+        CHECK(!r3.accepted_for_watch && r3.rejection == PeerStopRejection::Busy);
+
+        RunControlsAccess::finish_peer_stop(t.controls);
+    }
+
+    // 4. After finish_peer_stop, next request succeeds; once global stop is claimed (even during
+    //    StopRequests::request_first's before() window where first == -2 and count == 0!), intake
+    //    immediately rejects with NotRunning.
+    {
+        PeerStopRequest req4;
+        req4.participant = "Member";
+        req4.connection_id = 7;
+        CHECK(t.controls.request_peer_stop(std::move(req4)).accepted_for_watch);
+        const auto dropped = RunControlsAccess::close_peer_stop_intake(t.controls);
+        CHECK(dropped.has_value());
+        CHECK(dropped->participant == "Member");
+
+        RunControlsAccess::open_peer_stop_intake(t.controls);
+        bool checked_during_before = false;
+        const bool claimed = t.stops.request_first(vehicle_sil::runner::stop_source::kEndOfInput, [&] {
+            CHECK_EQ(t.stops.first(), vehicle_sil::runner::stop_source::kEndOfInput);
+            CHECK_EQ(t.stops.count(), 0);
+            CHECK(t.stops.requested());
+            PeerStopRequest mid;
+            mid.participant = "Member";
+            mid.connection_id = 7;
+            const PeerStopIntake rmid = t.controls.request_peer_stop(std::move(mid));
+            CHECK(!rmid.accepted_for_watch && rmid.rejection == PeerStopRejection::NotRunning);
+            checked_during_before = true;
+        });
+        CHECK(claimed);
+        CHECK(checked_during_before);
+        CHECK_EQ(t.stops.count(), 1);
+        PeerStopRequest req5;
+        req5.participant = "Member";
+        req5.connection_id = 7;
+        const PeerStopIntake r5 = t.controls.request_peer_stop(std::move(req5));
+        CHECK(!r5.accepted_for_watch && r5.rejection == PeerStopRejection::NotRunning);
+    }
+
+    t.controls.set_stop_wake({});
+    t.controls.time().detach("done");
+    controller.stop("done");
+    peer->stop("done");
+}
+
+TEST_CASE(is_os_forced_exit_distinguishes_platform_force_codes_from_app_exits)
+{
+    using vehicle_sil::process::ExitStatus;
+    using vehicle_sil::process::Process;
+    using vehicle_sil::runner::detail::is_os_forced_exit;
+
+    // Windows: only the dedicated kWindowsForceStopExitCode (no signal) counts as forced termination;
+    // normal app exit codes (0, 1, 7, 130) must never be misclassified as ForcedStop.
+    CHECK(!is_os_forced_exit(ExitStatus{0, std::nullopt}, /*windows=*/true));
+    CHECK(!is_os_forced_exit(ExitStatus{1, std::nullopt}, /*windows=*/true));
+    CHECK(!is_os_forced_exit(ExitStatus{7, std::nullopt}, /*windows=*/true));
+    CHECK(!is_os_forced_exit(ExitStatus{130, std::nullopt}, /*windows=*/true));
+    CHECK(is_os_forced_exit(ExitStatus{Process::kWindowsForceStopExitCode, std::nullopt}, /*windows=*/true));
+    CHECK(!is_os_forced_exit(ExitStatus{Process::kWindowsForceStopExitCode, 9}, /*windows=*/true));
+
+    // POSIX: only SIGKILL (9) counts as forced termination; SIGTERM/SIGSEGV and plain exits do not.
+    CHECK(is_os_forced_exit(ExitStatus{137, 9}, /*windows=*/false));
+    CHECK(!is_os_forced_exit(ExitStatus{143, 15}, /*windows=*/false));
+    CHECK(!is_os_forced_exit(ExitStatus{139, 11}, /*windows=*/false));
+    CHECK(!is_os_forced_exit(ExitStatus{0, std::nullopt}, /*windows=*/false));
+    CHECK(!is_os_forced_exit(ExitStatus{1, std::nullopt}, /*windows=*/false));
+    CHECK(!is_os_forced_exit(ExitStatus{Process::kWindowsForceStopExitCode, std::nullopt}, /*windows=*/false));
 }

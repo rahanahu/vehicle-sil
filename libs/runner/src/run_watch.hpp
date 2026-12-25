@@ -69,10 +69,11 @@ public:
     RunWatch(const RunContext& ctx, RunOutput& out, RunNotes& notes, RunSamples& samples, RunScenario& scenario,
              RunRecorder& recorder, RunCanRecorder& can_recorder, const RunStart& start, RunParticipants& participants,
              RunFaultSimulator& fault_sim, RunOutcome& outcome,
-             std::function<std::chrono::steady_clock::time_point()> now = {}) :
+             std::function<std::chrono::steady_clock::time_point()> now = {},
+             control::Hub* hub = nullptr) :
       ctx_(ctx), out_(out), notes_(notes), samples_(samples), scenario_(scenario), recorder_(recorder),
       can_recorder_(can_recorder), start_(start), participants_(participants), fault_sim_(fault_sim), outcome_(outcome),
-      now_(now ? std::move(now) : [] { return std::chrono::steady_clock::now(); })
+      now_(now ? std::move(now) : [] { return std::chrono::steady_clock::now(); }), hub_(hub)
     {
     }
 
@@ -85,6 +86,9 @@ public:
 
     /// Watches until the simulation is over (stopping or aborting it if it has to).
     [[nodiscard]] Watched watch(SimulationController& controller);
+
+    /// Drain once on leaving the watch, or on an early exit between opening intake and watching.
+    void close_peer_stops(std::exception_ptr& error);
 
     /// The simulation that `over` watched is over: ends the scenario, notes its timing and
     /// traffic, ends the time commands, and notes in the outcome how it ended. Returns the stop
@@ -103,6 +107,7 @@ public:
     void finish_live_can();
 
 private:
+    void complete_peer_stop(const RunParticipants::ActiveStopStep& step);
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.
     void note_timing(SimulationController& controller);
@@ -120,6 +125,7 @@ private:
     RunFaultSimulator& fault_sim_;
     RunOutcome& outcome_; ///< the main thread's
     std::function<std::chrono::steady_clock::time_point()> now_;
+    control::Hub* hub_ = nullptr;
     StandStill stand_still_;
     /// Serializes `{ take_live() + EventStream emit }` across RunWatch and TimeCommands/RunControls
     /// pre-state drain callbacks (order: [optional TimeCommands::State::mutex] ->

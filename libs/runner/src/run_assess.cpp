@@ -624,6 +624,23 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                     "own must send from control::Agent::set_step_sink(), not from another thread)",
                 &p);
         }
+        if (p.forced_individual_stop && !p.reap_unconfirmed)
+        {
+            add(config::Severity::Warning, "participant-forced-stop",
+                pre + "stopped by force after not responding to individual stop within " +
+                    std::to_string(outcome.end.stop_timeout_ms) +
+                    " ms; its process tree and output were reaped (" + lines_hint(p) + ")",
+                &p);
+        }
+        else if (p.reap_unconfirmed && outcome.end.failed_participant != p.name)
+        {
+            add(config::Severity::Error, "participant-failed",
+                pre +
+                    (p.forced_individual_stop ? "forced individual stop could not confirm process tree or output reaping ("
+                                              : "could not confirm process tree or output reaping (") +
+                    lines_hint(p) + ")",
+                &p);
+        }
         if (p.left_processes)
         {
             add(config::Severity::Warning, "left-processes",
@@ -1158,6 +1175,14 @@ std::vector<config::Finding> detail::settled_findings(const RunOutcome& outcome)
         }
         // Whom the launcher ended by force is known once the participants have ended.
         if (f.code == "ended-by-force")
+        {
+            continue;
+        }
+        // A forced individual stop that completed mid-run (simulation == NotStarted) has already
+        // confirmed process-tree reaping and disconnect, so it can be emitted live immediately.
+        // Once the simulation has ended (simulation != NotStarted), a handed-over forced stop has
+        // not yet been confirmed by end_children(): wait for final publish_findings(true).
+        if (f.code == "participant-forced-stop" && outcome.end.simulation != SimulationEnd::NotStarted)
         {
             continue;
         }

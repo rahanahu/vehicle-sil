@@ -281,9 +281,26 @@ public:
     /// Aborts the simulation, for example when a participant hangs or failed. Never throws.
     void abort() noexcept;
 
-    /// While the controller is Running and has not been asked to stop: the first required
+    /// While the controller is Running and has not been asked to stop: the first monitored required
     /// participant that has left the simulation (Error, or a stopping or terminal state), if any.
     [[nodiscard]] std::optional<std::string> failed_participant() const;
+
+    /// In autonomous_participants mode, atomically checks under `(control_mutex_, peers_mutex_)`
+    /// that the controller is Running without stop/failure, no monitored required peer has already
+    /// left, `participant` is Running, and `global_stop_pending` (when set) is false, then lifts
+    /// `participant`'s required-running monitoring obligation once without restore. Returns the
+    /// arbitration outcome without affecting other monitored peers.
+    [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
+        const std::string& participant, const std::function<bool()>& global_stop_pending = {});
+
+    /// In autonomous_participants mode, orders individual stop completion right before committing
+    /// `Stopped`/`ForcedStop` against controller stop/failure, other required peer departure, and
+    /// `global_stop_pending` (when set) under `(control_mutex_, peers_mutex_)`.
+    [[nodiscard]] PeerStopAcceptResult check_individual_stop_commit(
+        const std::function<bool()>& global_stop_pending = {}) const;
+
+    /// Whether `participant` is currently required to stay running by PeerRecord monitoring.
+    [[nodiscard]] bool is_peer_required_running(const std::string& participant) const;
 
     /// Wall-clock time between the controller's step at T = 0 and its step at stop_at, i.e. how
     /// long the simulation took to advance by stop_at (with time_control: including the time it
@@ -415,6 +432,12 @@ private:
     /// Compete with F without stopping the runtime: RunWatch must still check required peers.
     /// False if the scheduled stop already won.
     bool cancel_stop_sync() noexcept;
+    /// A final step can precede a blocked shutdown. Use the local lifecycle observation.
+    [[nodiscard]] bool shutdown_by(std::chrono::steady_clock::time_point deadline) const
+    {
+        const std::lock_guard lock(runtime_->peers_mutex_);
+        return runtime_->shutdown_at_ && *runtime_->shutdown_at_ <= deadline;
+    }
     [[nodiscard]] Gate& gate() const;
     /// The thread of the start window: waits for the window, runs the function, completes.
     void run_window(std::chrono::steady_clock::time_point deadline);

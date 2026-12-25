@@ -7,6 +7,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 
 namespace vehicle_sil::detail {
 
@@ -27,10 +28,15 @@ enum class StartProbePoint
 };
 
 using StartProbe = std::function<void(StartProbePoint)>;
+/// Optional test hook invoked inside ParticipantRuntime::is_peer_disconnected_confirmed() after
+/// querying SIL Kit's SystemMonitor. Returning true reports the participant as still connected;
+/// throwing simulates a SystemMonitor query error (leaving disconnect unconfirmed).
+using MonitorConnectedProbe = std::function<bool(const std::string& participant, bool real_connected)>;
 
 /// Sets the probe of every ParticipantRuntime in this process, or removes it (nullptr). The
 /// probe must outlive every runtime that could call it: set it before the runtime is created,
 /// remove it after the runtime is destroyed. The probe is called from two threads.
 void set_start_probe(const StartProbe* probe) noexcept;
+void set_monitor_connected_probe(const MonitorConnectedProbe* probe) noexcept;
 
 } // namespace vehicle_sil::detail
