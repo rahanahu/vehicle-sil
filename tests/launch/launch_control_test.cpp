@@ -4941,73 +4941,89 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         }
 
         // If the run ends after publishing Running but before entering the
-        // watch, reject a pending request exactly once and release the slot.
+        // watch, reject a pending request exactly once and close intake.
         {
             struct EarlyExitBoom : std::runtime_error
             {
                 using std::runtime_error::runtime_error;
             };
+            // The ECUs normally write PID files in their first step, which
+            // early shutdown can preempt. Capture both PIDs at launch instead.
+            struct EarlyExitEvents final : launch::EventStream
+            {
+                using EventStream::EventStream;
+                std::map<std::string, long> pids;
+                std::function<void()> on_running;
+
+                void participant_started(const std::string& name, long pid, const std::vector<std::string>&,
+                                         const std::string&) override
+                {
+                    pids.emplace(name, pid);
+                }
+                void log(const std::string& source, const std::string& line) override
+                {
+                    if (source == "vehicle_sil_launch" && line == "simulation running")
+                    {
+                        on_running();
+                    }
+                }
+            };
             const fs::path sub = dir / "early_exit_after_running";
             fs::create_directories(sub);
-            std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
-            std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+            std::ofstream(sub / "A.behaviour") << "variables\n";
+            std::ofstream(sub / "B.behaviour") << "variables\n";
             write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
+            EarlyExitEvents stream(
+                [](std::string_view bytes) { return launch::EventWrite{bytes.size(), false, {}}; }, {});
             runner::StopRequests stops;
-            std::atomic<int> decided{0};
-            std::atomic<int> completed{0};
-            std::atomic<bool> triggered{false};
-            runner::RunControls controls(stops, /*start_paused=*/true, {}, false);
+            runner::RunControls::Observers cobs;
+            cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+            cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+            cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+            std::vector<runner::PeerStopDecision> decisions;
+            std::vector<runner::PeerStopCompletion> completions;
+            stream.on_running = [&] {
+                // Queue outside the controls lock, then fail before RunWatch enters.
+                runner::PeerStopRequest req;
+                req.participant = "B";
+                req.connection_id = 1;
+                req.on_decision = [&](const runner::PeerStopDecision& d) { decisions.push_back(d); };
+                req.on_complete = [&](const runner::PeerStopOutcome& o) { completions.push_back(o.completion); };
+                const auto intake = controls.request_peer_stop(std::move(req));
+                require(intake.accepted_for_watch, "exit before watch: intake must be open right after Phase::Running");
+                throw EarlyExitBoom("boom before RunWatch entry");
+            };
 
             launch::RunRequest asked = sim_of(sub);
             asked.intent.start_paused = true;
             launch::RunLent lent;
             lent.controls = &controls;
-            runner::RunObservers watching;
-            watching.write_line = [&](std::string_view line) {
-                if (line.find("simulation running") != std::string_view::npos &&
-                    !triggered.exchange(true, std::memory_order_acq_rel))
-                {
-                    // Enqueue outside RunControls' lock right after Phase::Running is published
-                    // (still inside RunStart::wait_for_start(), before RunWatch::watch() enters),
-                    // then immediately throw to exercise pre-Watch abnormal unwind.
-                    runner::PeerStopRequest req;
-                    req.participant = "B";
-                    req.connection_id = 1;
-                    req.on_decision = [&](const runner::PeerStopDecision& d) {
-                        decided.fetch_add(1, std::memory_order_acq_rel);
-                        require(!d.accepted && d.rejection == runner::PeerStopRejection::NotRunning,
-                                "exit before watch: expected NotRunning on early exit");
-                    };
-                    req.on_complete = [&](const runner::PeerStopOutcome& o) {
-                        completed.fetch_add(1, std::memory_order_acq_rel);
-                        require(o.completion == runner::PeerStopCompletion::Rejected,
-                                "exit before watch: expected Rejected on early exit");
-                    };
-                    const auto intake = controls.request_peer_stop(std::move(req));
-                    require(intake.accepted_for_watch, "exit before watch: intake must be open right after Phase::Running");
-                    throw EarlyExitBoom("boom before RunWatch entry");
-                }
-            };
-
+            lent.events = &stream;
             bool caught = false;
             try
             {
-                static_cast<void>(launch::run_file(asked, watching, lent));
+                static_cast<void>(launch::run_file(asked, {}, lent));
             }
             catch (const EarlyExitBoom& e)
             {
                 caught = std::string_view(e.what()) == "boom before RunWatch entry";
             }
             require(caught, "exit before watch: expected EarlyExitBoom to propagate cleanly");
-            require(decided.load(std::memory_order_acquire) == 1, "exit before watch: expected 1 on_decision");
-            require(completed.load(std::memory_order_acquire) == 1, "exit before watch: expected 1 on_complete");
-            // Busy slot must NOT stay stuck after early exit.
+            // An assertion thrown from a callback could be masked by EarlyExitBoom.
+            require(decisions.size() == 1 && !decisions.front().accepted &&
+                        decisions.front().rejection == runner::PeerStopRejection::NotRunning,
+                    "exit before watch: expected one NotRunning decision");
+            require(completions.size() == 1 && completions.front() == runner::PeerStopCompletion::Rejected,
+                    "exit before watch: expected one Rejected completion");
             require(controls.request_peer_stop(runner::PeerStopRequest{"B", 1, {}, {}, {}}).rejection ==
                         runner::PeerStopRejection::NotRunning,
-                    "exit before watch: busy/intake not cleanly closed after early exit");
-            wait_pid_gone(read_pid_file(sub / "A.pid"), 30s);
-            wait_pid_gone(read_pid_file(sub / "B.pid"), 30s);
+                    "exit before watch: expected NotRunning after early exit");
+            require(stream.pids.size() == 2 && stream.pids.at("A") != stream.pids.at("B"),
+                    "exit before watch: expected two distinct ECU process IDs");
+            wait_pid_gone(stream.pids.at("A"), 30s);
+            wait_pid_gone(stream.pids.at("B"), 30s);
         }
 
         // A failing acceptance log must not delay stdin EOF or lose either
