@@ -1720,7 +1720,7 @@ bool Hub::with_live_connection(std::string_view participant, ConnectionId expect
     }
     const PeerEntry& entry = it->second;
     if (!entry.info.connected || entry.connection != expected_connection ||
-        entry.info.incarnation != expected_incarnation || entry.link == nullptr || !entry.link->is_ready() ||
+        entry.info.incarnation != expected_incarnation || entry.link == nullptr ||
         !entry.has_live_sample || entry.latest == nullptr)
     {
         return false;

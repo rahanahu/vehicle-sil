@@ -12,7 +12,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vehicle_sil::control_silkit {
@@ -169,6 +171,18 @@ public:
 
     /// One entry per participant that has sent a hello, by name.
     [[nodiscard]] std::vector<LinkInfo> links() const;
+    /// Latest LinkInfo for `participant` if a hello from that name was seen, else nullopt.
+    [[nodiscard]] std::optional<LinkInfo> link(std::string_view participant) const;
+    /// Invokes `fn(connection_id, incarnation)` while holding the transport's handler lock
+    /// (serializing receive handlers, final-word `end()`, lifecycle-Error `end()`, same-name
+    /// hello replacement, and transport close) if and only if the transport is open and
+    /// `participant` currently has an active connected, wire-compatible, probe-ready link
+    /// (matching `expected_connection` when non-zero). Releases the directory mutex before
+    /// invoking `fn`. `fn` must be short, non-blocking, and must not call back into this
+    /// transport, SIL Kit, I/O, or user callbacks.
+    [[nodiscard]] bool with_ready_link(
+        std::string_view participant, control::ConnectionId expected_connection,
+        const std::function<void(control::ConnectionId connection, std::string_view incarnation)>& fn) const;
     /// Returns an internally consistent snapshot of all counters. Thread-safe; do not call from
     /// a SIL Kit receive handler of this participant or from Hub::set_values_tap().
     [[nodiscard]] HubTransportStats stats() const;

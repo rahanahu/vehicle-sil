@@ -1215,6 +1215,12 @@ IndividualInitialRunResult run_initial_individual_peer(const IndividualStartRequ
         rev_ctx.vehicle_config =
             (has_vehicle_config && revalidation_peer.run_fixed_config) ? &*revalidation_peer.run_fixed_config : nullptr;
         rev_ctx.default_base = revalidation_peer.run_participant_base;
+        if (options.during_bus_revalidation)
+        {
+            rev_ctx.on_bus_evaluation = [&options, &revalidation_peer] {
+                options.during_bus_revalidation(revalidation_peer);
+            };
+        }
         IndividualRevalidationResult rev = revalidate_prepared_individual_start(revalidation_peer, rev_ctx);
         if (!rev.ok && global_stop_requested())
         {

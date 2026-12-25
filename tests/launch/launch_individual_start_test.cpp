@@ -1914,17 +1914,25 @@ void individual_initial_start_unregistered_bus_revalidation_and_inputs(const fs:
         // Modes 0..2: StopRequests, TimeCommands("stop"), and binary replacement injected in
         // before_revalidate AFTER --initial-inputs temp file is already staged on disk ->
         // spawn == 0, 0 leftover temp files in staged_tmp!
-        for (const int mode : {0, 1, 2})
+        // Modes 3..5: Binary replacement (with and without --initial-inputs) and operator Stop
+        // injected during scoped bus re-evaluation inside revalidate_prepared_individual_start ->
+        // final executable/stop checks run after bus re-evaluation so spawn == 0 and 0 leftovers!
+        for (const int mode : {0, 1, 2, 3, 4, 5})
         {
             tracker.clear();
+            copy_executable(ecu, peer_dir, "ecu_b");
             require(count_regular_files_in(staged_tmp) == 0, "staged_tmp not clean before mode " + std::to_string(mode));
 
+            const bool use_inputs = (mode != 4);
             std::size_t staged_files_at_hook = 0;
             runner::StopRequests stops;
             runner::RunControls controls(stops, /*start_paused=*/false);
             detail::IndividualStartRequest sreq;
             sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
-            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            if (use_inputs)
+            {
+                sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            }
             RunRequest rreq;
             rreq.intent.stop_at_ms = 10;
             RunLent lent;
@@ -1932,33 +1940,51 @@ void individual_initial_start_unregistered_bus_revalidation_and_inputs(const fs:
             runner::RunObservers obs;
             obs.write_line = [](std::string_view) {};
             detail::IndividualInitialRunOptions opts;
-            opts.before_revalidate = [&](const detail::PreparedIndividualPeer&) {
-                staged_files_at_hook = count_regular_files_in(staged_tmp);
-                if (mode == 0)
-                {
-                    stops.request(runner::stop_source::kStopCommand);
-                    controls.publish();
-                }
-                else if (mode == 1)
-                {
-                    require(controls.time().apply(runner::Command::make("stop"), "api").accepted,
-                            "post-stage TimeCommands stop rejected");
-                }
-                else
-                {
-                    replace_executable_same_size_same_mtime(b_exe);
-                }
-            };
+            if (mode <= 2)
+            {
+                opts.before_revalidate = [&](const detail::PreparedIndividualPeer&) {
+                    staged_files_at_hook = count_regular_files_in(staged_tmp);
+                    if (mode == 0)
+                    {
+                        stops.request(runner::stop_source::kStopCommand);
+                        controls.publish();
+                    }
+                    else if (mode == 1)
+                    {
+                        require(controls.time().apply(runner::Command::make("stop"), "api").accepted,
+                                "post-stage TimeCommands stop rejected");
+                    }
+                    else
+                    {
+                        replace_executable_same_size_same_mtime(b_exe);
+                    }
+                };
+            }
+            else
+            {
+                opts.during_bus_revalidation = [&](const detail::PreparedIndividualPeer&) {
+                    staged_files_at_hook = count_regular_files_in(staged_tmp);
+                    if (mode == 5)
+                    {
+                        stops.request(runner::stop_source::kStopCommand);
+                        controls.publish();
+                    }
+                    else
+                    {
+                        replace_executable_same_size_same_mtime(b_exe);
+                    }
+                };
+            }
 
             const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent, {}, opts);
-            require(staged_files_at_hook == 1,
-                    "expected --initial-inputs temp file already staged before pre-spawn revalidation (got " +
+            require(staged_files_at_hook == (use_inputs ? std::size_t{1} : std::size_t{0}),
+                    "unexpected staged --initial-inputs temp file count during pre-spawn revalidation (got " +
                         std::to_string(staged_files_at_hook) + ")");
             require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 0,
                     "post-stage mode " + std::to_string(mode) + ": expected describe=1, spawn=0");
             require(count_regular_files_in(staged_tmp) == 0,
                     "post-stage mode " + std::to_string(mode) + ": leaked staged --initial-inputs temp file");
-            if (mode < 2)
+            if (mode == 0 || mode == 1 || mode == 5)
             {
                 require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0 &&
                             res.report.errors() == 0,
@@ -1971,10 +1997,11 @@ void individual_initial_start_unregistered_bus_revalidation_and_inputs(const fs:
                             has_finding_code(res.revalidation->findings, "executable-changed",
                                              config::Severity::Error) &&
                             res.report.result() == RunResult::Failed && res.report.exit_code() == 1,
-                        "post-stage binary replacement expected executable-changed Failed(1):\n" +
-                            format_run_text(res.report));
+                        "post-stage binary replacement mode " + std::to_string(mode) +
+                            " expected executable-changed Failed(1):\n" + format_run_text(res.report));
             }
         }
+        copy_executable(ecu, peer_dir, "ecu_b");
 
         // Immediate recovery after pre-spawn rejections: normal start applies u=42, u_writes=1 and cleans up.
         {
@@ -2587,6 +2614,183 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     to_ns(prun.initial_sample->time) == 0 && prun.initial_sample->sequence == 1,
                 "real Hub control disconnect before commit: expected 0 ns seq 1 sample preserved");
 
+        // Concurrent child AgentTransport final-word teardown while Hub::mutex_ is held across the
+        // pre-commit -> commit transition (so HubTransport::State::end closes the link and publishes
+        // LinkState::Ended before Hub::agent_ended can acquire Hub::mutex_) -> handler_mutex
+        // serialization still rejects startup commitment (startup_connection_id == 0, Phase::Running
+        // never entered).
+        {
+            tracker.clear();
+            const fs::path race_trig = peer_dir / "drop_during_hub_hold.go";
+            const fs::path race_done = peer_dir / "drop_during_hub_hold.done";
+            fs::remove(race_trig);
+            fs::remove(race_done);
+            fs::remove(peer_dir / "B.pid");
+            write_file_atomic(peer_dir / "B.behaviour",
+                              "pid\nrange-variables\ndrop-control-on-file " + filename_utf8(race_trig) + " " +
+                                  filename_utf8(race_done) + "\n");
+
+            std::atomic<bool> race_saw_running{false};
+            std::shared_ptr<control::Hub> race_hub;
+            std::mutex hold_mu;
+            std::condition_variable hold_cv;
+            bool hub_locked = false;
+            bool release_hub = false;
+            std::thread hub_holder;
+
+            runner::StopRequests race_stops;
+            runner::RunControls::Observers race_cobs;
+            race_cobs.on_phase = [&](runner::Phase p) {
+                if (p == runner::Phase::Running)
+                {
+                    race_saw_running.store(true, std::memory_order_release);
+                }
+            };
+            runner::RunControls race_controls(race_stops, /*start_paused=*/true, std::move(race_cobs), false);
+            detail::IndividualStartRequest race_sreq;
+            race_sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            RunRequest race_rreq;
+            race_rreq.intent.start_paused = true;
+            RunLent race_lent;
+            race_lent.controls = &race_controls;
+
+            long race_pid = 0;
+            runner::RunObservers race_obs;
+            race_obs.write_line = [](std::string_view) {};
+            race_obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { race_hub = h; };
+            race_obs.before_startup_commit = [&] {
+                race_pid = read_pid_file(peer_dir / "B.pid");
+                require(race_hub != nullptr, "concurrent HubTransport end race: missing hub");
+                const auto lv_vec = race_hub->latest_of({"B"});
+                require(!lv_vec.empty() && lv_vec.front().connected && lv_vec.front().connection_id != 0,
+                        "concurrent HubTransport end race: expected live Hub connection");
+                const control::ConnectionId live_h = lv_vec.front().connection_id;
+                const std::string live_inc = lv_vec.front().incarnation;
+
+                hub_holder = std::thread([&, live_h, live_inc] {
+                    const bool held = race_hub->with_live_connection("B", live_h, live_inc, [&] {
+                        std::unique_lock lk(hold_mu);
+                        hub_locked = true;
+                        hold_cv.notify_all();
+                        hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return release_hub; });
+                    });
+                    require(held, "concurrent HubTransport end race: expected with_live_connection true");
+                });
+                {
+                    std::unique_lock lk(hold_mu);
+                    require(hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return hub_locked; }),
+                            "concurrent HubTransport end race: hub_holder did not lock Hub::mutex_");
+                }
+                // Trigger real child ~AgentTransport() final-word message while Hub::mutex_ is held;
+                // child last_word_wait (~200 ms) finishes once drop_done appears, meaning SIL Kit
+                // has already delivered the final message into HubTransport::State::end (which
+                // published LinkState::Ended and is now waiting on Hub::mutex_).
+                write_file_atomic(race_trig, "drop\n");
+                wait_for_file_exists(race_done);
+                {
+                    const std::lock_guard lk(hold_mu);
+                    release_hub = true;
+                }
+                hold_cv.notify_all();
+            };
+
+            const auto race_res = detail::run_initial_individual_peer(race_sreq, race_rreq, race_obs, race_lent);
+            {
+                const std::lock_guard lk(hold_mu);
+                release_hub = true;
+            }
+            hold_cv.notify_all();
+            if (hub_holder.joinable())
+            {
+                hub_holder.join();
+            }
+            wait_pid_gone(race_pid);
+
+            require(!race_saw_running.load(std::memory_order_acquire) &&
+                        race_res.report.result() == RunResult::Failed && race_res.report.exit_code() == 1 &&
+                        race_res.report.run.has_value() &&
+                        race_res.report.run->participants.at(0).startup_connection_id == 0,
+                    "concurrent HubTransport end race must reject startup commit:\n" +
+                        format_run_text(race_res.report));
+        }
+
+        // Opposite order: real child AgentTransport final-word teardown AFTER startup commitment
+        // (Phase::Running already entered while --start-paused at 0 ms) -> startup_connection_id != 0
+        // remains committed and optional peer departure does not fail the Run on operator Stop.
+        {
+            tracker.clear();
+            const fs::path post_trig = peer_dir / "drop_after_commit.go";
+            const fs::path post_done = peer_dir / "drop_after_commit.done";
+            fs::remove(post_trig);
+            fs::remove(post_done);
+            fs::remove(peer_dir / "B.pid");
+            write_file_atomic(peer_dir / "B.behaviour",
+                              "pid\nrange-variables\ndrop-control-on-file " + filename_utf8(post_trig) + " " +
+                                  filename_utf8(post_done) + "\n");
+
+            std::shared_ptr<control::Hub> post_hub;
+            std::mutex post_mu;
+            std::condition_variable post_cv;
+            runner::StopRequests post_stops;
+            runner::RunControls post_controls(post_stops, /*start_paused=*/true);
+            long post_pid = 0;
+            std::thread driver([&] {
+                wait_for_paused_running_at_zero(post_controls);
+                std::shared_ptr<control::Hub> h;
+                {
+                    std::unique_lock lk(post_mu);
+                    require(post_cv.wait_for(lk, scaled_timeout(30s), [&] { return post_hub != nullptr; }),
+                            "post-commit control end: hub missing");
+                    h = post_hub;
+                }
+                post_pid = read_pid_file(peer_dir / "B.pid");
+                auto sub = h->subscribe();
+                write_file_atomic(post_trig, "drop\n");
+                wait_for_file_exists(post_done);
+                const auto disc_deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+                while (true)
+                {
+                    const auto lv = h->latest_of({"B"});
+                    if (!lv.empty() && !lv.front().connected)
+                    {
+                        break;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    require(now < disc_deadline, "post-commit control end: timed out waiting for Hub disconnect");
+                    static_cast<void>(sub->poll(
+                        0, std::chrono::duration_cast<std::chrono::milliseconds>(disc_deadline - now) + 1ms));
+                }
+                sub->close();
+                post_stops.request(runner::stop_source::kStopCommand);
+                post_controls.publish();
+            });
+
+            detail::IndividualStartRequest post_sreq;
+            post_sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            RunRequest post_rreq;
+            post_rreq.intent.start_paused = true;
+            RunLent post_lent;
+            post_lent.controls = &post_controls;
+            runner::RunObservers post_obs;
+            post_obs.write_line = [](std::string_view) {};
+            post_obs.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                {
+                    const std::lock_guard lk(post_mu);
+                    post_hub = h;
+                }
+                post_cv.notify_all();
+            };
+
+            const auto post_res = detail::run_initial_individual_peer(post_sreq, post_rreq, post_obs, post_lent);
+            driver.join();
+            wait_pid_gone(post_pid);
+            require(post_res.report.result() == RunResult::Stopped && post_res.report.exit_code() == 0 &&
+                        post_res.report.run.has_value() &&
+                        post_res.report.run->participants.at(0).startup_connection_id != 0,
+                    "post-commit AgentTransport teardown must preserve committed startup_connection_id and Stopped(0):\n" +
+                        format_run_text(post_res.report));
+        }
+
         // Immediately following normal Run succeeds cleanly!
         tracker.clear();
         fs::remove(peer_dir / "B.pid");
@@ -2864,7 +3068,8 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
     }
 }
 
-void individual_initial_start_post_running_optional_and_scenario_exits(const fs::path& ecu, const fs::path& helper,
+void individual_initial_start_post_running_optional_and_scenario_exits(const fs::path& ecu,
+                                                                       [[maybe_unused]] const fs::path& helper,
                                                                        const fs::path& dir)
 {
     // =========================================================================
@@ -4078,7 +4283,9 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
                         "chmod retry: expected 0 leaked files after restoring 0700 before Run teardown");
             }
 
-            // (b) Permanent 0500 across Run teardown too: teardown finishes cleanly without throwing or hanging.
+            // (b) Permanent 0500 across Run teardown too: teardown finishes cleanly without throwing or
+            //     hanging, and reports non-zero Failed(1) because temporary initial-inputs file removal
+            //     could not be confirmed; once permissions are restored, a subsequent Run succeeds cleanly.
             rel_tracker.clear();
             fs::remove(nested_peer_dir / "B.pid");
             {
@@ -4108,12 +4315,39 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
                 const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
                 driver.join();
                 wait_pid_gone(pidB);
-                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
-                        "permanent 0500 teardown must finish cleanly without throwing or hanging");
+                const std::string text = format_run_text(res.report);
+                const std::string json = format_run_json(res.report);
+                require(!res.report.ok() && res.report.result() == RunResult::Failed &&
+                            res.report.exit_code() == 1 && res.report.run.has_value() &&
+                            res.report.run->participants.at(0).initial_inputs_cleanup_unconfirmed &&
+                            has_finding_code(res.report.findings, "participant-failed", config::Severity::Error) &&
+                            text.find("could not confirm temporary initial-inputs file removal") != std::string::npos &&
+                            json.find("\"reap_unconfirmed\": true") != std::string::npos,
+                        "permanent 0500 teardown must report Failed(1) with unconfirmed initial-inputs cleanup:\n" +
+                            text);
                 if (perm_guard)
                 {
                     perm_guard->restore();
                 }
+                for (const auto& entry : fs::directory_iterator(chmod_tmp))
+                {
+                    fs::remove_all(entry.path());
+                }
+
+                // Subsequent Run after restoring writable TMPDIR succeeds with exit_code() == 0 and 0 leftovers.
+                rel_tracker.clear();
+                fs::remove(nested_peer_dir / "B.pid");
+                detail::IndividualStartRequest next_sreq;
+                next_sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+                next_sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                RunRequest next_rreq;
+                next_rreq.intent.stop_at_ms = 10;
+                runner::RunObservers next_obs;
+                next_obs.write_line = [](std::string_view) {};
+                const auto next_res = detail::run_initial_individual_peer(next_sreq, next_rreq, next_obs);
+                require(next_res.report.ok() && next_res.report.result() == RunResult::Passed &&
+                            next_res.report.exit_code() == 0 && count_regular_files_in(chmod_tmp) == 0,
+                        "recovery Run after permanent 0500 cleanup failed:\n" + format_run_text(next_res.report));
                 fs::remove_all(chmod_tmp);
             }
         }

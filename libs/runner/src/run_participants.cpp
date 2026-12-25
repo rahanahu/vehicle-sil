@@ -222,21 +222,22 @@ std::string new_initial_inputs_nonce()
     return std::string(text);
 }
 
-std::optional<std::filesystem::path> write_initial_inputs_temp_file(const control::wire::Bytes& bytes,
-                                                                    std::string& error_out)
+bool write_initial_inputs_temp_file(const control::wire::Bytes& bytes,
+                                    std::filesystem::path& created_path_out,
+                                    std::string& error_out)
 {
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
     if (ec || dir.empty())
     {
         error_out = "cannot locate system temporary directory for initial inputs";
-        return std::nullopt;
+        return false;
     }
     dir = without_dots(std::filesystem::absolute(dir, ec));
     if (ec || dir.empty())
     {
         error_out = "cannot resolve temporary directory path for initial inputs";
-        return std::nullopt;
+        return false;
     }
     for (int attempt = 0; attempt < 32; ++attempt)
     {
@@ -252,8 +253,10 @@ std::optional<std::filesystem::path> write_initial_inputs_temp_file(const contro
                 continue;
             }
             error_out = "cannot create temporary initial-inputs file (Win32 error " + std::to_string(err) + ")";
-            return std::nullopt;
+            return false;
         }
+        // Track ownership immediately upon exclusive creation so partial-write + unlink denial never leaks.
+        created_path_out = candidate;
         std::size_t offset = 0;
         bool write_ok = true;
         while (offset < bytes.size())
@@ -267,14 +270,13 @@ std::optional<std::filesystem::path> write_initial_inputs_temp_file(const contro
             }
             offset += written;
         }
-        ::CloseHandle(h);
-        if (!write_ok)
+        const BOOL closed = ::CloseHandle(h);
+        if (!write_ok || !closed)
         {
-            std::filesystem::remove(candidate, ec);
             error_out = "cannot write temporary initial-inputs file";
-            return std::nullopt;
+            return false;
         }
-        return candidate;
+        return true;
 #else
         int fd = -1;
         do
@@ -289,8 +291,10 @@ std::optional<std::filesystem::path> write_initial_inputs_temp_file(const contro
             }
             error_out = "cannot create temporary initial-inputs file: " +
                         std::error_code(errno, std::generic_category()).message();
-            return std::nullopt;
+            return false;
         }
+        // Track ownership immediately upon exclusive creation so partial-write + unlink denial never leaks.
+        created_path_out = candidate;
         std::size_t offset = 0;
         bool write_ok = true;
         while (offset < bytes.size())
@@ -315,15 +319,14 @@ std::optional<std::filesystem::path> write_initial_inputs_temp_file(const contro
         const int close_rc = ::close(fd);
         if (!write_ok || close_rc != 0)
         {
-            std::filesystem::remove(candidate, ec);
             error_out = "cannot write temporary initial-inputs file";
-            return std::nullopt;
+            return false;
         }
-        return candidate;
+        return true;
 #endif
     }
     error_out = "cannot allocate unique temporary initial-inputs file";
-    return std::nullopt;
+    return false;
 }
 
 #ifndef _WIN32
@@ -437,18 +440,26 @@ void RunSocketDir::cleanup() noexcept
     {
         return;
     }
-    const std::string path = std::move(dir_);
-    dir_.clear();
 
-    const int dirfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int dirfd = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0)
     {
+        if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
+        {
+            dir_.clear();
+        }
         return;
     }
     struct stat st{};
-    if (::fstat(dirfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_dev != dev_ || st.st_ino != ino_ || st.st_uid != ::getuid())
+    if (::fstat(dirfd, &st) != 0)
     {
         ::close(dirfd);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_dev != dev_ || st.st_ino != ino_ || st.st_uid != ::getuid())
+    {
+        ::close(dirfd);
+        dir_.clear();
         return;
     }
     DIR* const dir = ::fdopendir(dirfd);
@@ -475,7 +486,10 @@ void RunSocketDir::cleanup() noexcept
         }
     }
     ::closedir(dir);
-    static_cast<void>(::rmdir(path.c_str()));
+    if (::rmdir(dir_.c_str()) == 0 || errno == ENOENT || errno == ENOTEMPTY || errno == EEXIST)
+    {
+        dir_.clear();
+    }
 #endif
 }
 
@@ -767,6 +781,16 @@ void RunParticipants::cleanup_all_initial_input_files() noexcept
     }
 }
 
+void RunParticipants::finalize_initial_input_cleanup() noexcept
+{
+    cleanup_all_initial_input_files();
+    const std::size_t n = std::min(initial_input_files_.size(), outcome_.participants.size());
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        outcome_.participants[i].initial_inputs_cleanup_unconfirmed = !initial_input_files_[i].empty();
+    }
+}
+
 StartTask RunParticipants::assemble_start_task(std::size_t i, std::vector<std::string> arguments,
                                                const std::filesystem::path& executable,
                                                const std::filesystem::path& participantWorkDir, bool bridge,
@@ -939,10 +963,8 @@ bool RunParticipants::start_children_with(
             }
             if (stage_err.empty())
             {
-                if (auto path = write_initial_inputs_temp_file(encoded, stage_err))
-                {
-                    initial_input_files_[0] = std::move(*path);
-                }
+                cleanup_initial_input_file(0);
+                static_cast<void>(write_initial_inputs_temp_file(encoded, initial_input_files_[0], stage_err));
             }
             if (!stage_err.empty())
             {
@@ -2234,7 +2256,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
         }
     }
     active_op_.reset();
-    cleanup_all_initial_input_files();
+    finalize_initial_input_cleanup();
     if (fault_sim != nullptr && !fault_sim->finished_tree())
     {
         outcome_.fault_simulator_reap_unconfirmed = true;

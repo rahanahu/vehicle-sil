@@ -849,9 +849,36 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         return fail();
     }
 
-    // 3. Re-resolve executable, verify runnable status, canonical working directory, and
-    // ExecutableIdentity right before child spawn (catches same-size/same-mtime swaps without
-    // false positives when ctx.default_base is a relative path or symlink alias to the same dir).
+    // 3. Re-verify bus conflicts against latest occupancy under the FIXED resolved_assignments
+    // (never re-selecting another bus if a conflict or change occurred) BEFORE the final
+    // executable/path/working-directory verification.
+    if (ctx.on_bus_evaluation)
+    {
+        ctx.on_bus_evaluation();
+    }
+    const config::ParticipantConfig& base_candidate =
+        prepared.is_registered ? *eligibility.candidate : prepared.effective_participant;
+    IndividualStartEvaluation eval = config::detail::evaluate_individual_start(
+        cfg_ctx, cfg_target, base_candidate, prepared.is_registered, prepared.result);
+    for (Finding& f : eval.findings)
+    {
+        out.findings.push_back(std::move(f));
+    }
+    if (eval.status != IndividualStartStatus::Ready || eval.resolved_assignments != prepared.resolved_assignments)
+    {
+        if (!has_blocking_finding(out.findings, prepared.strict))
+        {
+            add_error(out.findings, "bus-assignment-changed",
+                      "participant '" + target_name +
+                          "': bus assignment is no longer valid against current Run occupancy; confirm and start again",
+                      prepared.effective_participant.line, target_name);
+        }
+        return fail();
+    }
+
+    // 4. Final verification right before child spawn: re-resolve executable path, runnable status,
+    // canonical working directory, and ExecutableIdentity (catches replacements during bus checks
+    // and same-size/same-mtime swaps without extra --describe or relative/symlink base false positives).
     const std::filesystem::path raw_base =
         !ctx.default_base.empty() ? ctx.default_base : prepared.run_participant_base;
     const std::string default_working_dir = canonical_directory_utf8(raw_base);
@@ -902,28 +929,6 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
                       "' changed before launch" +
                       (id_error.empty() ? std::string{} : " (" + id_error + ")") + ": prepare and start again",
                   prepared.effective_participant.command_line, target_name);
-        return fail();
-    }
-
-    // 4. Re-verify bus conflicts against latest occupancy under the FIXED resolved_assignments
-    // (never re-selecting another bus if a conflict or change occurred).
-    const config::ParticipantConfig& base_candidate =
-        prepared.is_registered ? *eligibility.candidate : prepared.effective_participant;
-    IndividualStartEvaluation eval = config::detail::evaluate_individual_start(
-        cfg_ctx, cfg_target, base_candidate, prepared.is_registered, prepared.result);
-    for (Finding& f : eval.findings)
-    {
-        out.findings.push_back(std::move(f));
-    }
-    if (eval.status != IndividualStartStatus::Ready || eval.resolved_assignments != prepared.resolved_assignments)
-    {
-        if (!has_blocking_finding(out.findings, prepared.strict))
-        {
-            add_error(out.findings, "bus-assignment-changed",
-                      "participant '" + target_name +
-                          "': bus assignment is no longer valid against current Run occupancy; confirm and start again",
-                      prepared.effective_participant.line, target_name);
-        }
         return fail();
     }
 

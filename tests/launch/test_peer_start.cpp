@@ -1642,6 +1642,41 @@ TEST_CASE(peer_start_vehicle_symlink_base_pinning_selection_replay_and_path_shad
             // Restoring original symlink recovers revalidation and fresh preparation.
             restore_late_symlink();
             CHECK(revalidate_prepared_individual_start(*prep.prepared, rev_abs).ok);
+
+            // Executable replacement occurring during scoped bus conflict re-evaluation (after
+            // eligibility checks, both with and without initial_inputs) must still be caught by the
+            // final executable check right before child spawn, with zero extra --describe calls.
+            write_text(peer_shadow_dir / "desc.json",
+                       make_can_ecu_json("SymShadow", 10, "CAN0", std::nullopt, true, /*with_initial_inputs=*/true));
+            for (const bool with_inputs : {true, false})
+            {
+                DescribeSpy bus_swap_spy;
+                IndividualStartRequest req_bus = req;
+                if (with_inputs)
+                {
+                    req_bus.initial_inputs = {control::Write{"rpm_cmd", 1200.0}};
+                }
+                IndividualStartOptions bus_opts;
+                bus_opts.describe = bus_swap_spy.wrap(describe_by_running(5000ms, peer_shadow_dir));
+                const IndividualStartPreparation prep_bus = prepare_individual_start(req_bus, bus_opts);
+                CHECK(prep_bus.ready());
+                CHECK_EQ(bus_swap_spy.calls, std::size_t{1});
+
+                IndividualRevalidationContext rev_during_bus;
+                rev_during_bus.default_base = peer_shadow_dir;
+                rev_during_bus.on_bus_evaluation = [&] {
+                    replace_launch_path_with_unverified_script(late_link);
+                };
+                const IndividualRevalidationResult rej_during_bus =
+                    revalidate_prepared_individual_start(*prep_bus.prepared, rev_during_bus);
+                CHECK(!rej_during_bus.ok);
+                CHECK(has_code(rej_during_bus.findings, "executable-changed", Severity::Error));
+                CHECK_EQ(bus_swap_spy.calls, std::size_t{1});
+                restore_late_symlink();
+                CHECK(revalidate_prepared_individual_start(*prep_bus.prepared, rev_abs).ok);
+            }
+            write_text(peer_shadow_dir / "desc.json", make_can_ecu_json("SymShadow", 10, "CAN0"));
+
             const IndividualStartPreparation fresh = prepare_individual_start(req);
             CHECK(fresh.ready());
             CHECK(revalidate_prepared_individual_start(*fresh.prepared, rev_abs).ok);

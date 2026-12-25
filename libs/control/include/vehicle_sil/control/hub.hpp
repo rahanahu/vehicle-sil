@@ -43,8 +43,6 @@ public:
     /// agent_disconnected() as usual (see there: for a replaced connection it settles only the
     /// commands handed to it and not yet queued). An exception from it is ignored.
     virtual void close() {}
-    /// Whether this link is currently open and ready to exchange control commands (non-blocking).
-    [[nodiscard]] virtual bool is_ready() const noexcept { return true; }
 };
 
 using ConnectionId = std::uint64_t;
@@ -471,9 +469,9 @@ public:
     [[nodiscard]] bool connection_has_map_problems(ConnectionId connection) const;
 
     /// Invokes `fn()` under the hub's lock if and only if `participant` is currently connected on
-    /// `expected_connection` (non-zero) with `expected_incarnation` (non-empty), an open and
-    /// ready link (`AgentLink::is_ready()`), and a live sample on that connection. `fn` must be
-    /// short, non-blocking, and must not call back into the hub, transport, or user callbacks.
+    /// `expected_connection` (non-zero) with `expected_incarnation` (non-empty), a non-null link,
+    /// and a live sample on that connection. `fn` must be short, non-blocking, and must not call
+    /// back into the hub, transport, or user callbacks.
     [[nodiscard]] bool with_live_connection(std::string_view participant, ConnectionId expected_connection,
                                             std::string_view expected_incarnation,
                                             const std::function<void()>& fn) const;

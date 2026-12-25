@@ -737,7 +737,7 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
                 w.null("signal");
             }
             w.boolean("left_processes", p.left_processes);
-            if (p.reap_unconfirmed)
+            if (p.reap_unconfirmed || p.initial_inputs_cleanup_unconfirmed)
             {
                 w.boolean("reap_unconfirmed", true);
             }

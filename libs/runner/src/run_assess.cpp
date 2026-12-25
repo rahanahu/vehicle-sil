@@ -456,11 +456,20 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                 continue;
             }
         }
+        const auto note_unconfirmed_initial_inputs = [&]() {
+            if (p.initial_inputs_cleanup_unconfirmed)
+            {
+                add(config::Severity::Error, "participant-failed",
+                    pre + "could not confirm temporary initial-inputs file removal (" + lines_hint(p) + ")",
+                    &p);
+            }
+        };
         const bool blamed = !outcome.end.failed_participant.empty() && p.name == outcome.end.failed_participant;
         if (!p.start_error.empty())
         {
             const config::Severity start_weight = (!ran && blamed) ? config::Severity::Error : weight;
             add(start_weight, "start", pre + p.start_error + ": check the command in the configuration file", &p);
+            note_unconfirmed_initial_inputs();
             continue;
         }
         // An optional batch participant may end before or after the start without holding up the
@@ -673,6 +682,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                     lines_hint(p) + ")",
                 &p);
         }
+        note_unconfirmed_initial_inputs();
         if (p.left_processes)
         {
             add(config::Severity::Warning, "left-processes",
@@ -1226,7 +1236,8 @@ std::vector<config::Finding> detail::settled_findings(const RunOutcome& outcome)
         {
             const auto p = std::find_if(outcome.participants.begin(), outcome.participants.end(),
                                         [&f](const ParticipantRun& run) { return run.name == f.participant; });
-            if (p == outcome.participants.end() || (!p->reap_unconfirmed && !(p->exit && ended_by_itself(*p))))
+            if (p == outcome.participants.end() ||
+                (!p->reap_unconfirmed && !p->initial_inputs_cleanup_unconfirmed && !(p->exit && ended_by_itself(*p))))
             {
                 continue;
             }

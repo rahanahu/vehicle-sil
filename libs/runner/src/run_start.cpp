@@ -367,14 +367,11 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
             participants_.emit_child_exit(run, err);
             return fail_startup(err, "ended_before_start");
         }
-        const std::vector<control_silkit::LinkInfo> links = transport.links();
-        const auto link_it = std::find_if(links.begin(), links.end(), [&run](const control_silkit::LinkInfo& l) {
-            return l.participant == run.name;
-        });
-        if (link_it != links.end() && link_it->state == control_silkit::LinkState::VersionMismatch)
+        const std::optional<control_silkit::LinkInfo> link = transport.link(run.name);
+        if (link && link->state == control_silkit::LinkState::VersionMismatch)
         {
             return fail_startup(err, "left_simulation",
-                                "control wire version mismatch (" + std::to_string(link_it->version) + ")");
+                                "control wire version mismatch (" + std::to_string(link->version) + ")");
         }
         return fail_startup(err, "left_simulation",
                             "does not offer a compatible silkit standard control agent required for individual start");
@@ -413,26 +410,24 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         }
         if (is_running(status))
         {
-            const std::vector<control::LatestValues> latest = control_.hub().latest_of({run.name});
-            const std::vector<control_silkit::LinkInfo> links = transport.links();
-            const auto link_it = std::find_if(links.begin(), links.end(), [&run](const control_silkit::LinkInfo& l) {
-                return l.participant == run.name;
-            });
-            if (link_it != links.end() && link_it->state == control_silkit::LinkState::VersionMismatch)
+            const std::optional<control_silkit::LinkInfo> link = transport.link(run.name);
+            if (link && link->state == control_silkit::LinkState::VersionMismatch)
             {
                 std::exception_ptr err;
                 return fail_startup(err, "left_simulation",
-                                    "control wire version mismatch (" + std::to_string(link_it->version) + ")");
+                                    "control wire version mismatch (" + std::to_string(link->version) + ")");
             }
-            if (!latest.empty() && latest.front().connected && latest.front().connection_id != 0 &&
-                !latest.front().incarnation.empty() && link_it != links.end() &&
-                link_it->state == control_silkit::LinkState::Connected &&
-                link_it->version == static_cast<int>(control::wire::kVersion) && link_it->ready &&
-                link_it->connection_id == latest.front().connection_id)
+            if (link && link->state == control_silkit::LinkState::Connected &&
+                link->version == static_cast<int>(control::wire::kVersion) && link->ready &&
+                link->connection_id != 0)
             {
+                const std::vector<control::LatestValues> latest = control_.hub().latest_of({run.name});
                 const auto first =
-                    samples_ != nullptr ? samples_->current_connection_first_sample(0, latest.front().incarnation)
-                                        : nullptr;
+                    (!latest.empty() && latest.front().connected &&
+                     latest.front().connection_id == link->connection_id && !latest.front().incarnation.empty() &&
+                     samples_ != nullptr)
+                        ? samples_->current_connection_first_sample(0, latest.front().incarnation)
+                        : nullptr;
                 if (first)
                 {
                     if (first->time != SimTime{} || first->sequence != 1)
@@ -496,8 +491,8 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         participants_.emit_child_exit(run, err);
         return fail_startup(err, "ended_before_start");
     }
-    // Sample SIL Kit controller lifecycle state outside Hub::mutex_ so no SIL Kit call ever runs
-    // under Hub::mutex_ (preserving SIL Kit -> HubTransport::handler_mutex -> Hub::mutex_ order).
+    // Sample SIL Kit controller lifecycle state before acquiring any transport, Hub, or Core lock
+    // so zero SIL Kit API calls, blocking waits, file I/O, or user callbacks run under locks.
     if (controller.runtime().state() != orch::ParticipantState::Running)
     {
         std::exception_ptr err;
@@ -509,28 +504,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
                             "left the simulation before startup confirmation completed");
     }
-    {
-        const std::vector<control_silkit::LinkInfo> links2 = transport.links();
-        const auto link2 = std::find_if(links2.begin(), links2.end(), [&run](const control_silkit::LinkInfo& l) {
-            return l.participant == run.name;
-        });
-        if (link2 == links2.end() || link2->state != control_silkit::LinkState::Connected ||
-            link2->version != static_cast<int>(control::wire::kVersion) || !link2->ready ||
-            link2->connection_id != confirmed_h)
-        {
-            controller.runtime().refresh_peer_statuses();
-            std::exception_ptr err;
-            if (participants_.poll_child_exit_now(0))
-            {
-                participants_.emit_child_exit(run, err);
-                return fail_startup(err, "ended_before_start");
-            }
-            static_cast<void>(
-                participants_.gone_process(has_finished(controller.runtime().peer_status(run.name)), err));
-            return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
-                                "disconnected before startup confirmation completed");
-        }
-    }
 
     enum class StartupCommitState
     {
@@ -541,41 +514,50 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         Committed,
     };
     StartupCommitState commit_state = StartupCommitState::ConnectionInvalidated;
-    // Order connection invalidation against startup obligation commit under Hub::mutex_ ->
-    // (RunSamples::mutex_, ParticipantRuntime::(control_mutex_, peers_mutex_)), with zero SIL Kit
-    // calls, zero I/O, and zero user callbacks inside the lock.
-    static_cast<void>(
-        control_.hub().with_live_connection(run.name, confirmed_h, confirmed_incarnation, [&] {
-            const auto first2 = samples_ != nullptr
-                                    ? samples_->current_connection_first_sample(0, confirmed_incarnation)
-                                    : nullptr;
-            if (first2 == nullptr || first2->time != SimTime{} || first2->sequence != 1)
+    // Totally order transport/hub termination against startup obligation commit under
+    // HubTransport::handler_mutex -> State::mutex (released) -> Hub::mutex_ ->
+    // (RunSamples::mutex_ released, non-blocking poll_child_exit_now,
+    // ParticipantRuntime::(control_mutex_, peers_mutex_)), with zero SIL Kit calls, zero blocking
+    // waits or file I/O, and zero user callbacks inside locks.
+    static_cast<void>(transport.with_ready_link(
+        run.name, confirmed_h, [&](control::ConnectionId live_h, std::string_view live_incarnation) {
+            if (live_incarnation != confirmed_incarnation)
             {
                 commit_state = StartupCommitState::ConnectionInvalidated;
                 return;
             }
-            if (global_stop_claimed())
-            {
-                commit_state = StartupCommitState::GlobalStop;
-                return;
-            }
-            if (participants_.poll_child_exit_now(0))
-            {
-                commit_state = StartupCommitState::ChildExited;
-                return;
-            }
-            const PeerStopAcceptResult committed = controller.commit_startup_peer_obligation(
-                run.name, p.required, global_stop_claimed, /*check_lifecycle_state=*/false);
-            if (committed.status != PeerStopAcceptStatus::Accepted)
-            {
-                commit_state =
-                    global_stop_claimed() ? StartupCommitState::GlobalStop : StartupCommitState::ObligationRejected;
-                return;
-            }
-            run.startup_connection_id = confirmed_h;
-            run.initial_sample = *first2;
-            participants_.record_startup_incarnation(0, confirmed_incarnation);
-            commit_state = StartupCommitState::Committed;
+            static_cast<void>(control_.hub().with_live_connection(run.name, live_h, live_incarnation, [&] {
+                const auto first2 = samples_ != nullptr
+                                        ? samples_->current_connection_first_sample(0, live_incarnation)
+                                        : nullptr;
+                if (first2 == nullptr || first2->time != SimTime{} || first2->sequence != 1)
+                {
+                    commit_state = StartupCommitState::ConnectionInvalidated;
+                    return;
+                }
+                if (global_stop_claimed())
+                {
+                    commit_state = StartupCommitState::GlobalStop;
+                    return;
+                }
+                if (participants_.poll_child_exit_now(0))
+                {
+                    commit_state = StartupCommitState::ChildExited;
+                    return;
+                }
+                const PeerStopAcceptResult committed = controller.commit_startup_peer_obligation(
+                    run.name, p.required, global_stop_claimed, /*check_lifecycle_state=*/false);
+                if (committed.status != PeerStopAcceptStatus::Accepted)
+                {
+                    commit_state = global_stop_claimed() ? StartupCommitState::GlobalStop
+                                                         : StartupCommitState::ObligationRejected;
+                    return;
+                }
+                run.startup_connection_id = live_h;
+                run.initial_sample = *first2;
+                participants_.record_startup_incarnation(0, std::string(live_incarnation));
+                commit_state = StartupCommitState::Committed;
+            }));
         }));
 
     switch (commit_state)
@@ -595,6 +577,11 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
     }
     case StartupCommitState::ConnectionInvalidated:
     {
+        if (global_stop_claimed())
+        {
+            std::exception_ptr err;
+            return interrupt_startup(err);
+        }
         controller.runtime().refresh_peer_statuses();
         std::exception_ptr err;
         if (participants_.poll_child_exit_now(0))

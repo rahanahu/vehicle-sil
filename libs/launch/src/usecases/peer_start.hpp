@@ -251,6 +251,8 @@ struct IndividualRevalidationContext
     std::span<const config::detail::ActiveOccupant> occupants{};
     std::span<const config::detail::UnregisteredPeerOrigin> unregistered_history{};
     std::span<const std::string> outside{};
+    /// Optional observer invoked immediately before scoped bus conflict evaluation.
+    std::function<void()> on_bus_evaluation{};
 };
 
 /// Result of pre-spawn revalidation for 07.
@@ -263,8 +265,8 @@ struct IndividualRevalidationResult
 /// Pre-spawn revalidation invoked right before 07 spawns the child process (directly from launch
 /// or via a callback injected into runner so runner never includes launch headers).
 /// Re-checks manager/Run/stop/scenario state, target eligibility and same-name occupancy,
-/// executable path/status/cwd/ExecutableIdentity, and C-plan bus conflict rules under the FIXED
-/// resolved_assignments (never re-selecting another bus).
+/// C-plan bus conflict rules under the FIXED resolved_assignments (never re-selecting another
+/// bus), and finally executable path/status/cwd/ExecutableIdentity right before child spawn.
 /// Per contract-07, binding a PreparedIndividualPeer to one Run and one reservation lifetime is
 /// owned by 07 (07 passes the reservation's expected_run_id against live current_run_id and never
 /// carries a PreparedIndividualPeer across Runs).
@@ -279,6 +281,9 @@ struct IndividualInitialRunOptions
     /// Invoked once on the main thread right before pre-spawn revalidation when preparation
     /// succeeded and no stop request intervened before child creation.
     std::function<void(const PreparedIndividualPeer&)> before_revalidate{};
+    /// Invoked once on the main thread right before bus conflict re-evaluation inside pre-spawn
+    /// revalidation.
+    std::function<void(const PreparedIndividualPeer&)> during_bus_revalidation{};
 };
 
 /// Combined preparation, pre-spawn revalidation, and RunReport outcome of starting a fresh

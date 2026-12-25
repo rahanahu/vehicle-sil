@@ -350,6 +350,9 @@ public:
     /// (an ecu_main executable). Then waits up to stop_timeout_ms for each that joined to leave
     /// the simulation, so that the registry and the controller stay until they have.
     void end_manual(SimulationController& controller, bool ran, int interrupts_at_end, std::exception_ptr& error);
+    /// Attempts final removal of any remaining staged `--initial-inputs` temporary files and marks
+    /// `ParticipantRun::initial_inputs_cleanup_unconfirmed` on any slot whose removal is still unconfirmed.
+    void finalize_initial_input_cleanup() noexcept;
 
 private:
     /// A participant someone starts by hand: the lines (or the event) with where and how to start it.

@@ -74,6 +74,7 @@
 #include <csignal>
 #include <cstring>
 #include <fstream>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -5925,6 +5926,14 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
                     std::exception_ptr err;
                     participants.end_children(false, 0, err);
                     CHECK(!err);
+                    CHECK(outcome.participants[0].initial_inputs_cleanup_unconfirmed);
+                    const std::vector<Finding> end_findings = assess_run(outcome);
+                    CHECK(std::any_of(end_findings.begin(), end_findings.end(), [](const Finding& f) {
+                        return f.severity == Severity::Error && f.code == "participant-failed" &&
+                               f.participant == "Diag" &&
+                               f.message.find("could not confirm temporary initial-inputs file removal") !=
+                                   std::string::npos;
+                    }));
                     fs::permissions(staged_rel_dir, fs::perms::owner_all, fs::perm_options::replace);
                     // Unlink was blocked by 0500 / 0000 parent dir; path ownership must remain for destructor retry.
                     CHECK(fs::exists(staged_file));
@@ -5934,17 +5943,160 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
                     std::exception_ptr err;
                     participants.end_children(false, 0, err);
                     CHECK(!err);
+                    CHECK(!outcome.participants[0].initial_inputs_cleanup_unconfirmed);
                 }
 #else
                 (void)blocked_mode;
                 std::exception_ptr err;
                 participants.end_children(false, 0, err);
                 CHECK(!err);
+                CHECK(!outcome.participants[0].initial_inputs_cleanup_unconfirmed);
 #endif
             }
             CHECK(!fs::exists(staged_file));
             CHECK_EQ(count_entries(staged_rel_dir), std::size_t{0});
         }
+
+#ifndef _WIN32
+        // 1b. Partial write failure (RLIMIT_FSIZE=1) coupled with synchronous 0500 unlink denial:
+        //     exclusive file creation immediately records ownership on RunParticipants, preserves the
+        //     original "cannot write temporary initial-inputs file" start error, deletes the 1-byte
+        //     partial file on destructor retry once 0700 is restored (0 leftovers), and emits an
+        //     additional Error finding without losing start_error when 0500 persists through Run end.
+        if (::geteuid() != 0)
+        {
+            static const char* g_partial_write_chmod_dir = nullptr;
+            const auto on_sigxfsz = +[](int) noexcept {
+                if (const char* d = g_partial_write_chmod_dir; d != nullptr)
+                {
+                    static_cast<void>(::chmod(d, 0500));
+                }
+            };
+
+            for (const bool restore_before_finalize : {true, false})
+            {
+                const std::string dir_str = staged_rel_dir.native();
+                fs::permissions(staged_rel_dir, fs::perms::owner_all, fs::perm_options::replace);
+                CHECK_EQ(count_entries(staged_rel_dir), std::size_t{0});
+
+                struct ScopedFsizeAndSigxfsz
+                {
+                    struct rlimit saved_rlim{};
+                    struct sigaction saved_sa{};
+                    bool has_rlim = false;
+                    bool has_sa = false;
+                    ScopedFsizeAndSigxfsz(const char* target_dir, void (*handler)(int) noexcept)
+                    {
+                        g_partial_write_chmod_dir = target_dir;
+                        struct sigaction sa{};
+                        sa.sa_handler = handler;
+                        sigemptyset(&sa.sa_mask);
+                        sa.sa_flags = 0;
+                        has_sa = (::sigaction(SIGXFSZ, &sa, &saved_sa) == 0);
+                        if (::getrlimit(RLIMIT_FSIZE, &saved_rlim) == 0)
+                        {
+                            struct rlimit tiny = saved_rlim;
+                            tiny.rlim_cur = 1;
+                            has_rlim = (::setrlimit(RLIMIT_FSIZE, &tiny) == 0);
+                        }
+                    }
+                    void restore() noexcept
+                    {
+                        if (has_rlim)
+                        {
+                            static_cast<void>(::setrlimit(RLIMIT_FSIZE, &saved_rlim));
+                            has_rlim = false;
+                        }
+                        if (has_sa)
+                        {
+                            static_cast<void>(::sigaction(SIGXFSZ, &saved_sa, nullptr));
+                            has_sa = false;
+                        }
+                        g_partial_write_chmod_dir = nullptr;
+                    }
+                    ~ScopedFsizeAndSigxfsz() noexcept { restore(); }
+                };
+
+                IndividualInitialStartInput in = make_initial_input(dir.path, child_work_dir, false);
+                in.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                const RunPlan plan = plan_individual_initial_run(std::move(in), RunChoices{});
+
+                StopRequests stops;
+                RunControls controls(stops);
+                RunObservers observers;
+                RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+                RunOutcome outcome = planned_outcome(plan);
+                RunOutput output(ctx);
+
+                {
+                    RunParticipants participants(ctx, output, outcome, plan.base);
+                    int spawned = 0;
+                    {
+                        ScopedFsizeAndSigxfsz limit_guard(dir_str.c_str(), on_sigxfsz);
+                        CHECK(!participants.start_children_with(
+                            "silkit://127.0.0.1:8500", RunParticipants::Which::Others,
+                            [&](std::size_t, const StartTask&) -> long {
+                                ++spawned;
+                                return 2003;
+                            },
+                            [](std::size_t, std::size_t) {}, false, 1));
+                    }
+                    CHECK_EQ(spawned, 0);
+                    CHECK(outcome.participants[0].start_error ==
+                          std::string("cannot write temporary initial-inputs file"));
+                    // While 0500 blocked the immediate unlink, the 1-byte partial file is still on disk
+                    // and owned by RunParticipants.
+                    CHECK_EQ(count_entries(staged_rel_dir), std::size_t{1});
+
+                    if (restore_before_finalize)
+                    {
+                        fs::permissions(staged_rel_dir, fs::perms::owner_all, fs::perm_options::replace);
+                    }
+                    std::exception_ptr err;
+                    participants.end_children(false, 0, err);
+                    CHECK(!err);
+
+                    const std::vector<Finding> findings = assess_run(outcome);
+                    if (restore_before_finalize)
+                    {
+                        CHECK(!outcome.participants[0].initial_inputs_cleanup_unconfirmed);
+                        CHECK_EQ(count_entries(staged_rel_dir), std::size_t{0});
+                        CHECK_EQ(findings.size(), std::size_t{1});
+                        if (!findings.empty())
+                        {
+                            CHECK(findings[0].severity == Severity::Error);
+                            CHECK(findings[0].code == std::string("start"));
+                            CHECK(findings[0].message.find("cannot write temporary initial-inputs file") !=
+                                  std::string::npos);
+                        }
+                        // Restore 0500 -> 0700 already done; destructor sees 0 remaining files.
+                    }
+                    else
+                    {
+                        CHECK(outcome.participants[0].initial_inputs_cleanup_unconfirmed);
+                        CHECK_EQ(findings.size(), std::size_t{2});
+                        if (findings.size() == std::size_t{2})
+                        {
+                            // Original write failure cause remains the primary (first) Error finding.
+                            CHECK(findings[0].severity == Severity::Error);
+                            CHECK(findings[0].code == std::string("start"));
+                            CHECK(findings[0].message.find("cannot write temporary initial-inputs file") !=
+                                  std::string::npos);
+                            CHECK(findings[1].severity == Severity::Error);
+                            CHECK(findings[1].code == std::string("participant-failed"));
+                            CHECK(findings[1].message.find(
+                                      "could not confirm temporary initial-inputs file removal") !=
+                                  std::string::npos);
+                        }
+                        // Restoring 0700 right before ~RunParticipants() verifies destructor best-effort
+                        // cleanup still deletes the partial file without throwing.
+                        fs::permissions(staged_rel_dir, fs::perms::owner_all, fs::perm_options::replace);
+                    }
+                }
+                CHECK_EQ(count_entries(staged_rel_dir), std::size_t{0});
+            }
+        }
+#endif
     }
 
     // 2. Runner defense-in-depth: confirm_initial_peer_startup rejects targets without a compatible
@@ -6084,9 +6236,7 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         samples.tap(hub, 10ms, [] { return SimTime{}; }, false);
         struct DummyLink : control::AgentLink
         {
-            std::atomic<bool> ready{true};
             bool send(const control::Command&) override { return true; }
-            bool is_ready() const noexcept override { return ready.load(std::memory_order_acquire); }
         };
         auto link = std::make_shared<DummyLink>();
         control::PeerHello hello;
@@ -6326,8 +6476,8 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         std::atomic<bool> disconnect_calling{false};
         std::atomic<bool> disconnect_finished{false};
         std::atomic<bool> disconnect_completed_while_peers_held{false};
-        std::atomic<long> runner_tid{0};
-        std::atomic<long> disconnector_tid{0};
+        [[maybe_unused]] std::atomic<long> runner_tid{0};
+        [[maybe_unused]] std::atomic<long> disconnector_tid{0};
         control::ConnectionId target_h = 0;
         std::thread peers_holder;
         std::thread disconnector;
@@ -6557,16 +6707,15 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         }
     }
 
-    // 3b-iii. Hub live-connection & AgentLink::is_ready() verification inside with_live_connection:
+    // 3b-iii. Hub live-connection verification inside with_live_connection:
     //         even when HubTransport::links() still shows confirmed_h Connected/ready and RunSamples
     //         still holds a (0 ns, seq 1) sample for confirmed_incarnation, invalidating the Hub
-    //         connection (or rotating to an unready AgentLink) rejects startup commitment (H == 0).
-    for (const bool rotate_to_unready_link : {false, true})
+    //         connection (or rotating to a replacement Hub connection) rejects startup commitment (H == 0).
+    for (const bool rotate_to_replacement_link : {false, true})
     {
-        struct UnreadyReplacementLink : control::AgentLink
+        struct ReplacementLink : control::AgentLink
         {
             bool send(const control::Command&) override { return false; }
-            bool is_ready() const noexcept override { return false; }
         };
 
         StartBoundaryDirectory dir;
@@ -6580,12 +6729,12 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         controls.set_time_lock({});
         RunControl* control_ptr = nullptr;
         RunSamples* samples_ptr = nullptr;
-        auto replacement_link = std::make_shared<UnreadyReplacementLink>();
+        auto replacement_link = std::make_shared<ReplacementLink>();
         RunObservers observers;
         observers.before_startup_commit = [&] {
             const auto latest = control_ptr->hub().latest_of({"Diag"});
             CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
-            if (!rotate_to_unready_link)
+            if (!rotate_to_replacement_link)
             {
                 // Untap RunSamples first so current_connection_first_sample stays non-null (0 ns, seq 1)
                 // while HubTransport::links() also stays Connected/ready on confirmed_h: only
@@ -6691,6 +6840,395 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         CHECK(!outcome.participants[0].initial_sample.has_value());
         CHECK(controller.is_peer_required_running("Diag"));
         CHECK(outcome.end.failed_participant == "Diag");
+    }
+
+    // 3b-iv. Real AgentTransport final-word termination (published without sample, transitioning
+    //        HubTransport to LinkState::Ended before Hub::agent_ended acquires Hub::mutex_) vs
+    //        startup obligation commit across all orderings:
+    //        - mode 0: final-word Ended completes before commit while SIL Kit PeerStatus("Diag") is
+    //          still Running -> startup rejects (H == 0, must_stay_running == true).
+    //        - mode 1: final-word Ended is published in HubTransport while Hub::mutex_ is held (so
+    //          transport.link("Diag")->state == Ended and must_stay_running == true before
+    //          Hub::agent_ended can enter Hub::mutex_) -> handler_mutex serialization ensures
+    //          startup rejects (H == 0, must_stay_running == true).
+    //        - mode 2: concurrent final-word teardown racing the exact obligation-commit window
+    //          while peers_mutex_ is held -> handler_mutex prevents LinkState::Ended from ever
+    //          overtaking commit_startup_peer_obligation (never commits H != 0 after Ended was
+    //          published under active startup obligation).
+    //        - mode 3: final-word Ended immediately after startup commit -> H != 0 committed,
+    //          optional obligation lowered to false, post-commit departure does not fail controller.
+    for (const int end_mode : {0, 1, 2, 3})
+    {
+#ifdef __linux__
+        const auto linux_tid_sleeping = [](long tid) -> bool {
+            if (tid <= 0)
+            {
+                return false;
+            }
+            std::ifstream stat_in("/proc/self/task/" + std::to_string(tid) + "/stat");
+            std::string line;
+            if (!std::getline(stat_in, line))
+            {
+                return false;
+            }
+            const std::size_t rparen = line.rfind(')');
+            return rparen != std::string::npos && rparen + 2 < line.size() && line[rparen + 2] == 'S';
+        };
+#endif
+        StartBoundaryDirectory dir;
+        RunChoices choices;
+        choices.start_paused = true;
+        const RunPlan plan =
+            plan_individual_initial_run(make_initial_input(dir.path, dir.path, /*required_flag=*/false), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+
+        std::mutex sync_m;
+        std::condition_variable sync_cv;
+        bool hub_held = false;
+        bool release_hub = false;
+        bool peers_held = false;
+        bool release_peers = false;
+        std::atomic<bool> hook_leaving{false};
+        std::atomic<bool> finisher_done{false};
+        std::atomic<bool> ended_published_while_startup_required{false};
+        [[maybe_unused]] std::atomic<long> runner_tid{0};
+        control::ConnectionId target_h = 0;
+        std::string target_inc;
+        std::thread hub_holder;
+        std::thread peers_holder;
+        std::thread finisher;
+
+        RunControl* control_ptr = nullptr;
+        SimulationController* controller_ptr = nullptr;
+        control_silkit::HubTransport* transport_ptr = nullptr;
+        std::unique_ptr<control_silkit::AgentTransport> agent_transport;
+
+        RunObservers observers;
+        if (end_mode == 0)
+        {
+            observers.before_startup_commit = [&] {
+                const auto latest = control_ptr->hub().latest_of({"Diag"});
+                CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
+                // Destroy AgentTransport so it sends its final step message (without sample) while
+                // the peer's SIL Kit ParticipantRuntime stays Running.
+                agent_transport.reset();
+                CHECK(vehicle_sil::unit::eventually(
+                    [&] {
+                        const auto info = transport_ptr->link("Diag");
+                        return info.has_value() && info->state == control_silkit::LinkState::Ended;
+                    },
+                    vehicle_sil::test::scaled_timeout(10s)));
+                CHECK(is_running(controller_ptr->runtime().peer_status("Diag")));
+            };
+        }
+        else if (end_mode == 1)
+        {
+            observers.before_startup_commit = [&] {
+                const auto latest = control_ptr->hub().latest_of({"Diag"});
+                CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
+                target_h = latest.front().connection_id;
+                target_inc = latest.front().incarnation;
+#ifdef __linux__
+                runner_tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_release);
+#endif
+                hub_holder = std::thread([&] {
+                    const bool live =
+                        control_ptr->hub().with_live_connection("Diag", target_h, target_inc, [&] {
+                            std::unique_lock lk(sync_m);
+                            hub_held = true;
+                            sync_cv.notify_all();
+                            sync_cv.wait(lk, [&] { return release_hub; });
+                        });
+                    CHECK(live);
+                });
+                {
+                    std::unique_lock lk(sync_m);
+                    sync_cv.wait(lk, [&] { return hub_held; });
+                }
+                finisher = std::thread([&] {
+                    agent_transport.reset();
+                    finisher_done.store(true, std::memory_order_release);
+                });
+                // Wait until HubTransport::State::end has already published LinkState::Ended in
+                // names["Diag"] while hub->agent_ended() is still blocked on Hub::mutex_!
+                CHECK(vehicle_sil::unit::eventually(
+                    [&] {
+                        const auto info = transport_ptr->link("Diag");
+                        return info.has_value() && info->state == control_silkit::LinkState::Ended;
+                    },
+                    vehicle_sil::test::scaled_timeout(10s)));
+                CHECK(controller_ptr->is_peer_required_running("Diag"));
+                ended_published_while_startup_required.store(true, std::memory_order_release);
+
+                // Release Hub::mutex_ asynchronously once RunStart proceeds past before_startup_commit
+                // toward startup commit.
+                peers_holder = std::thread([&] {
+#ifdef __linux__
+                    static_cast<void>(vehicle_sil::unit::eventually(
+                        [&] {
+                            const long rtid = runner_tid.load(std::memory_order_acquire);
+                            return hook_leaving.load(std::memory_order_acquire) && linux_tid_sleeping(rtid);
+                        },
+                        300ms));
+#else
+                    static_cast<void>(vehicle_sil::unit::eventually(
+                        [&] { return hook_leaving.load(std::memory_order_acquire); }, 200ms));
+#endif
+                    {
+                        const std::lock_guard lk(sync_m);
+                        release_hub = true;
+                    }
+                    sync_cv.notify_all();
+                });
+                hook_leaving.store(true, std::memory_order_release);
+            };
+        }
+        else if (end_mode == 2)
+        {
+            observers.before_startup_commit = [&] {
+                const auto latest = control_ptr->hub().latest_of({"Diag"});
+                CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
+                target_h = latest.front().connection_id;
+#ifdef __linux__
+                runner_tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_release);
+#endif
+                peers_holder = std::thread([&] {
+                    bool held_once = false;
+                    static_cast<void>(controller_ptr->runtime().wait_for_peer(
+                        "Diag",
+                        [&](const PeerStatus&) {
+                            if (!held_once)
+                            {
+                                held_once = true;
+                                {
+                                    const std::lock_guard lk(sync_m);
+                                    peers_held = true;
+                                }
+                                sync_cv.notify_all();
+                                std::unique_lock lk(sync_m);
+                                sync_cv.wait_for(lk, vehicle_sil::test::scaled_timeout(2s),
+                                                 [&] { return release_peers; });
+                                const auto info = transport_ptr->link("Diag");
+                                if (info && info->state == control_silkit::LinkState::Ended)
+                                {
+                                    ended_published_while_startup_required.store(true, std::memory_order_release);
+                                }
+                            }
+                            return true;
+                        },
+                        vehicle_sil::test::scaled_timeout(30s)));
+                });
+                {
+                    std::unique_lock lk(sync_m);
+                    sync_cv.wait(lk, [&] { return peers_held; });
+                }
+                finisher = std::thread([&] {
+#ifdef __linux__
+                    static_cast<void>(vehicle_sil::unit::eventually(
+                        [&] {
+                            const long rtid = runner_tid.load(std::memory_order_acquire);
+                            return hook_leaving.load(std::memory_order_acquire) && linux_tid_sleeping(rtid);
+                        },
+                        500ms));
+#else
+                    static_cast<void>(vehicle_sil::unit::eventually(
+                        [&] { return hook_leaving.load(std::memory_order_acquire); }, 200ms));
+                    {
+                        std::unique_lock lk(sync_m);
+                        sync_cv.wait_for(lk, 20ms, [&] { return release_peers; });
+                    }
+#endif
+                    agent_transport.reset();
+                    finisher_done.store(true, std::memory_order_release);
+                    {
+                        const std::lock_guard lk(sync_m);
+                        release_peers = true;
+                    }
+                    sync_cv.notify_all();
+                });
+                hook_leaving.store(true, std::memory_order_release);
+            };
+        }
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.participants[0].manual = true;
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        control_ptr = &control;
+        RunSamples samples({"Diag"}, {});
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller_ptr = &controller;
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        transport_ptr = &transport;
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 42.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            agent.on_step_end(now);
+        });
+        agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 30ms});
+
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct TransportEndGuard
+        {
+            std::mutex& sync_m;
+            std::condition_variable& sync_cv;
+            bool& release_hub;
+            bool& release_peers;
+            std::thread& hub_holder;
+            std::thread& peers_holder;
+            std::thread& finisher;
+            RunSamples& samples;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~TransportEndGuard()
+            {
+                {
+                    const std::lock_guard lk(sync_m);
+                    release_hub = true;
+                    release_peers = true;
+                }
+                sync_cv.notify_all();
+                if (finisher.joinable())
+                {
+                    finisher.join();
+                }
+                if (peers_holder.joinable())
+                {
+                    peers_holder.join();
+                }
+                if (hub_holder.joinable())
+                {
+                    hub_holder.join();
+                }
+                samples.untap();
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{sync_m, sync_cv, release_hub, release_peers, hub_holder, peers_holder, finisher, samples, peer,
+                joiner, agent_transport};
+
+        const bool ok = start.wait_for_start(controller, transport);
+        if (finisher.joinable())
+        {
+            finisher.join();
+        }
+        if (peers_holder.joinable())
+        {
+            peers_holder.join();
+        }
+        if (hub_holder.joinable())
+        {
+            hub_holder.join();
+        }
+
+        if (end_mode == 0 || end_mode == 1)
+        {
+            CHECK(!ok);
+            CHECK(controls.phase() != Phase::Running);
+            CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+            CHECK(!outcome.participants[0].initial_sample.has_value());
+            CHECK(controller.is_peer_required_running("Diag"));
+            CHECK(outcome.end.failed_participant == std::string("Diag"));
+            if (end_mode == 1)
+            {
+                CHECK(ended_published_while_startup_required.load(std::memory_order_acquire));
+            }
+        }
+        else if (end_mode == 2)
+        {
+            CHECK(finisher_done.load(std::memory_order_acquire));
+            // Startup MUST NEVER commit H != 0 if LinkState::Ended was already published while the
+            // startup obligation (must_stay_running == true) was still uncommitted.
+            CHECK(!(ok && ended_published_while_startup_required.load(std::memory_order_acquire)));
+            if (ok)
+            {
+                CHECK_EQ(outcome.participants[0].startup_connection_id, target_h);
+                CHECK(!controller.is_peer_required_running("Diag"));
+                CHECK(vehicle_sil::unit::eventually(
+                    [&] {
+                        const auto info = transport.link("Diag");
+                        return info.has_value() && info->state == control_silkit::LinkState::Ended;
+                    },
+                    vehicle_sil::test::scaled_timeout(10s)));
+                controller.stop("done");
+            }
+            else
+            {
+                CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+                CHECK(controller.is_peer_required_running("Diag"));
+            }
+        }
+        else
+        {
+            CHECK(ok);
+            CHECK(controls.phase() == Phase::Running);
+            CHECK(outcome.participants[0].startup_connection_id != 0);
+            CHECK(!controller.is_peer_required_running("Diag"));
+
+            // Final-word termination without sample immediately after startup commit: handled as
+            // post-startup optional departure without failing the controller.
+            agent_transport.reset();
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    const auto info = transport.link("Diag");
+                    return info.has_value() && info->state == control_silkit::LinkState::Ended;
+                },
+                vehicle_sil::test::scaled_timeout(10s)));
+            peer.stop("post-commit optional exit");
+            CHECK(controller.runtime().wait_for_peer(
+                "Diag", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Shutdown; },
+                vehicle_sil::test::scaled_timeout(30s)));
+            CHECK(!controller.failed_participant().has_value());
+            controller.stop("done");
+        }
     }
 
     // 3c. Child process exit race at startup commit boundary while Hub connection H and SIL Kit
@@ -6806,6 +7344,232 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         } guard{samples, participants, peer, joiner, agent_transport};
 
         CHECK(!start.wait_for_start(controller, transport));
+        CHECK(controls.phase() != Phase::Running);
+        CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+        CHECK(!outcome.participants[0].initial_sample.has_value());
+        CHECK(outcome.participants[0].ending == Ending::ExitedBeforeStart);
+        CHECK(controller.is_peer_required_running("Diag"));
+    }
+
+    // 3d. Child OS process exits (code 7) WHILE RunStart is already blocked waiting to acquire
+    //     HubTransport's handler_mutex (e.g. behind an in-flight receive handler) and SIL Kit
+    //     Transport/Peer departure notifications have not arrived yet: the final non-blocking
+    //     poll_child_exit_now(0) inside (handler_mutex, Hub::mutex_) right before
+    //     commit_startup_peer_obligation MUST detect the exited child and reject startup
+    //     (0 false successes, startup_connection_id == 0, Ending::ExitedBeforeStart).
+    {
+#ifdef __linux__
+        const auto linux_tid_sleeping = [](long tid) -> bool {
+            if (tid <= 0)
+            {
+                return false;
+            }
+            std::ifstream stat_in("/proc/self/task/" + std::to_string(tid) + "/stat");
+            std::string line;
+            if (!std::getline(stat_in, line))
+            {
+                return false;
+            }
+            const std::size_t rparen = line.rfind(')');
+            return rparen != std::string::npos && rparen + 2 < line.size() && line[rparen + 2] == 'S';
+        };
+#endif
+        StartBoundaryDirectory dir;
+        const fs::path pid_file = dir.path / "diag_handler_wait_race.pid";
+        IndividualInitialStartInput in = make_initial_input(dir.path, dir.path, /*required_flag=*/false);
+        in.effective_participant.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file",
+                                            process::utf8_from_path(pid_file), "--on-stop", "7", "--sleep-ms",
+                                            "600000"};
+        RunChoices choices;
+        choices.start_paused = true;
+        const RunPlan plan = plan_individual_initial_run(std::move(in), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+
+        long child_pid = 0;
+        std::mutex sync_m;
+        std::condition_variable sync_cv;
+        bool handler_held = false;
+        bool release_handler = false;
+        std::atomic<bool> hook_leaving{false};
+        std::atomic<bool> child_terminated_while_waiting_on_handler{false};
+        [[maybe_unused]] std::atomic<long> runner_tid{0};
+        std::thread handler_holder;
+        std::thread killer;
+        control_silkit::HubTransport* transport_ptr = nullptr;
+
+        RunObservers observers;
+        observers.before_startup_commit = [&] {
+            CHECK(child_pid > 0);
+#ifdef __linux__
+            runner_tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_release);
+#endif
+            handler_holder = std::thread([&] {
+                const bool held = transport_ptr->with_ready_link(
+                    "Diag", 0, [&](control::ConnectionId, std::string_view) {
+                        std::unique_lock lk(sync_m);
+                        handler_held = true;
+                        sync_cv.notify_all();
+                        sync_cv.wait_for(lk, vehicle_sil::test::scaled_timeout(10s),
+                                         [&] { return release_handler; });
+                    });
+                CHECK(held);
+            });
+            {
+                std::unique_lock lk(sync_m);
+                sync_cv.wait(lk, [&] { return handler_held; });
+            }
+            killer = std::thread([&] {
+#ifdef __linux__
+                CHECK(vehicle_sil::unit::eventually(
+                    [&] {
+                        const long rtid = runner_tid.load(std::memory_order_acquire);
+                        return hook_leaving.load(std::memory_order_acquire) && linux_tid_sleeping(rtid);
+                    },
+                    vehicle_sil::test::scaled_timeout(5s)));
+#else
+                CHECK(vehicle_sil::unit::eventually(
+                    [&] { return hook_leaving.load(std::memory_order_acquire); },
+                    vehicle_sil::test::scaled_timeout(5s)));
+                {
+                    std::unique_lock lk(sync_m);
+                    sync_cv.wait_for(lk, 30ms, [&] { return release_handler; });
+                }
+#endif
+                // Terminate child OS process (exit 7) ONLY AFTER RunStart has already passed its
+                // pre-lock checks and is blocked waiting to acquire HubTransport::handler_mutex,
+                // while both HubTransport and SIL Kit PeerStatus("Diag") stay Connected/Running!
+#ifdef _WIN32
+                HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(child_pid));
+                CHECK(h != nullptr);
+                CHECK(TerminateProcess(h, 7) != 0);
+                CHECK(WaitForSingleObject(h, static_cast<DWORD>(vehicle_sil::test::scaled_timeout(30s).count())) ==
+                      WAIT_OBJECT_0);
+                CloseHandle(h);
+#else
+                CHECK(::kill(static_cast<pid_t>(child_pid), SIGTERM) == 0);
+                CHECK(vehicle_sil::test::wait_gone(child_pid, 30s));
+#endif
+                child_terminated_while_waiting_on_handler.store(true, std::memory_order_release);
+                {
+                    const std::lock_guard lk(sync_m);
+                    release_handler = true;
+                }
+                sync_cv.notify_all();
+            });
+            hook_leaving.store(true, std::memory_order_release);
+        };
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Diag"}, {});
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        transport_ptr = &transport;
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+        child_pid = vehicle_sil::test::read_pid(process::utf8_from_path(pid_file), 20s);
+        CHECK(child_pid > 0);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 42.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            agent.on_step_end(now);
+        });
+        auto agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 30ms});
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct HandlerWaitChildGuard
+        {
+            std::mutex& sync_m;
+            std::condition_variable& sync_cv;
+            bool& release_handler;
+            std::thread& killer;
+            std::thread& handler_holder;
+            RunSamples& samples;
+            RunParticipants& participants;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~HandlerWaitChildGuard()
+            {
+                {
+                    const std::lock_guard lk(sync_m);
+                    release_handler = true;
+                }
+                sync_cv.notify_all();
+                if (killer.joinable())
+                {
+                    killer.join();
+                }
+                if (handler_holder.joinable())
+                {
+                    handler_holder.join();
+                }
+                samples.untap();
+                std::exception_ptr end_err;
+                participants.end_children(false, 0, end_err);
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{sync_m, sync_cv, release_handler, killer, handler_holder, samples, participants, peer, joiner,
+                agent_transport};
+
+        CHECK(!start.wait_for_start(controller, transport));
+        if (killer.joinable())
+        {
+            killer.join();
+        }
+        if (handler_holder.joinable())
+        {
+            handler_holder.join();
+        }
+        CHECK(child_terminated_while_waiting_on_handler.load(std::memory_order_acquire));
         CHECK(controls.phase() != Phase::Running);
         CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
         CHECK(!outcome.participants[0].initial_sample.has_value());

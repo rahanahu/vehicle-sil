@@ -187,6 +187,9 @@ struct ParticipantRun
     /// After end_children() finished stopping/killing this participant, its main process was still
     /// not confirmed exited or processes in its process group / job object were still running.
     bool reap_unconfirmed = false;
+    /// After Run teardown attempted final cleanup of a staged `--initial-inputs` temporary file for
+    /// this participant, removal of the temporary file could still not be confirmed.
+    bool initial_inputs_cleanup_unconfirmed = false;
     /// Ended via cooperative individual stop (dedicated stdin EOF -> exit 0 + SIL Kit Shutdown)
     /// rather than OS SIGTERM / Ctrl+Break.
     bool stopped_cooperatively = false;

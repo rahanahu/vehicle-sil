@@ -9,7 +9,6 @@
 #include <silkit/services/pubsub/all.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -71,8 +70,8 @@ struct HubTransport::State
         std::uint64_t session = 0;
         control::ConnectionId connection = 0;
         LinkInfo info;
-        std::atomic<bool> open{true};   ///< written under Sender::mutex
-        std::atomic<bool> ready{false}; ///< written under Sender::mutex: the agent answered a probe
+        bool open = true;   ///< guarded by Sender::mutex
+        bool ready = false; ///< guarded by Sender::mutex: the agent answered a probe
         std::vector<control::ValueType> types; ///< of its variables, in order (fixed)
         // The receive handlers only (one thread): a sample that arrives in parts.
         control::Snapshot partial;
@@ -86,10 +85,6 @@ struct HubTransport::State
 
         bool send(const control::Command& command) override;
         void close() override;
-        [[nodiscard]] bool is_ready() const noexcept override
-        {
-            return open.load(std::memory_order_acquire) && ready.load(std::memory_order_acquire);
-        }
         /// Asks the agent whether it receives this side's commands, unless it has said so.
         /// @returns false if it is ready (no probe was sent).
         bool probe();
@@ -560,7 +555,7 @@ struct HubTransport::State
                 {
                     {
                         const std::lock_guard lock(sender->mutex);
-                        link->ready.store(true, std::memory_order_release);
+                        link->ready = true;
                     }
                     {
                         const std::lock_guard lock(mutex);
@@ -641,8 +636,7 @@ bool HubTransport::State::Link::send(const control::Command& command)
     // nobody, and nothing would ever settle it), nor to a participant that is leaving or has left
     // (if its agent's last word does not arrive, nothing would settle the command before this
     // transport is destroyed).
-    if (!open.load(std::memory_order_relaxed) || sender->closed || !ready.load(std::memory_order_relaxed) ||
-        has_finished(sender->runtime->peer_status(info.participant)))
+    if (!open || sender->closed || !ready || has_finished(sender->runtime->peer_status(info.participant)))
     {
         return false;
     }
@@ -659,13 +653,13 @@ bool HubTransport::State::Link::send(const control::Command& command)
 void HubTransport::State::Link::close()
 {
     const std::lock_guard lock(sender->mutex);
-    open.store(false, std::memory_order_release);
+    open = false;
 }
 
 bool HubTransport::State::Link::probe()
 {
     const std::lock_guard lock(sender->mutex);
-    if (ready.load(std::memory_order_relaxed) || !open.load(std::memory_order_relaxed) || sender->closed)
+    if (ready || !open || sender->closed)
     {
         return false;
     }
@@ -867,6 +861,78 @@ std::vector<LinkInfo> HubTransport::links() const
         out.push_back(info);
     }
     return out;
+}
+
+std::optional<LinkInfo> HubTransport::link(std::string_view participant) const
+{
+    const std::lock_guard lock(state_->mutex);
+    const auto it = state_->names.find(participant);
+    if (it == state_->names.end())
+    {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+bool HubTransport::with_ready_link(
+    std::string_view participant, control::ConnectionId expected_connection,
+    const std::function<void(control::ConnectionId, std::string_view)>& fn) const
+{
+    auto& s = *state_;
+    // Serializes against receive handlers (`on_hello`, `on_step` final-word `end()`,
+    // `on_submitted`), lifecycle-Error `on_status` `end()`, and `~HubTransport()`. Note that
+    // `~HubTransport()` sets `s.closed = true` while holding `s.handler_mutex` before running its
+    // post-lock `end()` loop (and `RunnerImpl` owns `HubTransport` on the main thread past
+    // `wait_for_start()`), so checking `s.closed` here under `s.handler_mutex` guarantees `fn`
+    // never overlaps with transport teardown.
+    const std::lock_guard handling(s.handler_mutex);
+    if (s.closed)
+    {
+        return false;
+    }
+    std::shared_ptr<State::Link> active;
+    control::ConnectionId connection = 0;
+    std::uint64_t session = 0;
+    {
+        const std::lock_guard lock(s.mutex);
+        const auto curr_it = s.current.find(participant);
+        if (curr_it == s.current.end())
+        {
+            return false;
+        }
+        const auto sess_it = s.sessions.find(curr_it->second);
+        if (sess_it == s.sessions.end() || sess_it->second == nullptr)
+        {
+            return false;
+        }
+        active = sess_it->second;
+        const auto name_it = s.names.find(participant);
+        if (name_it == s.names.end() || name_it->second.state != LinkState::Connected ||
+            name_it->second.version != wire::kVersion || !name_it->second.ready ||
+            name_it->second.connection_id == 0 || active->info.state != LinkState::Connected ||
+            active->info.version != wire::kVersion || !active->info.ready || active->connection == 0 ||
+            active->connection != name_it->second.connection_id ||
+            (expected_connection != 0 && active->connection != expected_connection))
+        {
+            return false;
+        }
+        connection = active->connection;
+        session = active->session;
+    }
+    if (s.sender != nullptr)
+    {
+        const std::lock_guard lock(s.sender->mutex);
+        if (s.sender->closed || !active->open || !active->ready)
+        {
+            return false;
+        }
+    }
+    if (fn)
+    {
+        const std::string incarnation = hex(session);
+        fn(connection, incarnation);
+    }
+    return true;
 }
 
 HubTransportStats HubTransport::stats() const

@@ -846,6 +846,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         can_log_->close(can_cutoff);
         outcome_.scenario.can_log = can_log_;
     }
+    participants_.finalize_initial_input_cleanup();
     // From here on the connection is the closing thread's: nothing of it is named after this.
     try_notify(run_exception, [&] { close_connection(std::move(connection)); });
     if (run_exception)
