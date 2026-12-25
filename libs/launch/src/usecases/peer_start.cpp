@@ -578,7 +578,9 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         }
         const std::optional<ExecutableIdentity> current_id =
             capture_executable_identity(probe.result.executable, probe.working_directory);
-        if (!current_id || process::shown_path(probe.result.executable) != request.expected_selection->executable_path ||
+        if (!current_id ||
+            !same_launch_executable_path(probe.result.executable,
+                                         process::path_from_utf8(request.expected_selection->executable_path)) ||
             *current_id != request.expected_selection->executable_identity)
         {
             add_error(findings, "selection-stale",
@@ -603,7 +605,10 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     {
         return finish_rejected(std::move(findings));
     }
-    if (request.expected_selection && *described.identity_after != request.expected_selection->executable_identity)
+    if (request.expected_selection &&
+        (!same_launch_executable_path(described.result.executable,
+                                      process::path_from_utf8(request.expected_selection->executable_path)) ||
+         *described.identity_after != request.expected_selection->executable_identity))
     {
         add_error(findings, "selection-stale",
                   "participant '" + target_name +
@@ -653,11 +658,11 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         return finish_rejected(std::move(findings));
     }
 
-    // 8. Validate initial inputs / sampling control link and mapped variable schema (06/07 handoff).
+    // 8. Validate control link and mapped variable schema.
     const config::SeenEcu seen(*eval.effective_participant, *described.result.ecu);
     control::MappedSchema mapped = seen.variables();
-    if (request.sample_every_step &&
-        !validate_control_link(*eval.effective_participant, seen, "--sample-every-step", findings))
+    if (!validate_control_link(*eval.effective_participant, seen,
+                               request.sample_every_step ? "--sample-every-step" : "individual Start", findings))
     {
         return finish_rejected(std::move(findings));
     }
@@ -844,9 +849,36 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         return fail();
     }
 
-    // 3. Re-resolve executable, verify runnable status, canonical working directory, and
-    // ExecutableIdentity right before child spawn (catches same-size/same-mtime swaps without
-    // false positives when ctx.default_base is a relative path or symlink alias to the same dir).
+    // 3. Re-verify bus conflicts against latest occupancy under the FIXED resolved_assignments
+    // (never re-selecting another bus if a conflict or change occurred) BEFORE the final
+    // executable/path/working-directory verification.
+    if (ctx.on_bus_evaluation)
+    {
+        ctx.on_bus_evaluation();
+    }
+    const config::ParticipantConfig& base_candidate =
+        prepared.is_registered ? *eligibility.candidate : prepared.effective_participant;
+    IndividualStartEvaluation eval = config::detail::evaluate_individual_start(
+        cfg_ctx, cfg_target, base_candidate, prepared.is_registered, prepared.result);
+    for (Finding& f : eval.findings)
+    {
+        out.findings.push_back(std::move(f));
+    }
+    if (eval.status != IndividualStartStatus::Ready || eval.resolved_assignments != prepared.resolved_assignments)
+    {
+        if (!has_blocking_finding(out.findings, prepared.strict))
+        {
+            add_error(out.findings, "bus-assignment-changed",
+                      "participant '" + target_name +
+                          "': bus assignment is no longer valid against current Run occupancy; confirm and start again",
+                      prepared.effective_participant.line, target_name);
+        }
+        return fail();
+    }
+
+    // 4. Final verification right before child spawn: re-resolve executable path, runnable status,
+    // canonical working directory, and ExecutableIdentity (catches replacements during bus checks
+    // and same-size/same-mtime swaps without extra --describe or relative/symlink base false positives).
     const std::filesystem::path raw_base =
         !ctx.default_base.empty() ? ctx.default_base : prepared.run_participant_base;
     const std::string default_working_dir = canonical_directory_utf8(raw_base);
@@ -876,6 +908,16 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
                   prepared.effective_participant.command_line, target_name);
         return fail();
     }
+    if (!same_launch_executable_path(rechecked.result.executable, prepared.result.executable))
+    {
+        add_error(out.findings, "executable-changed",
+                  "participant '" + target_name + "': executable '" +
+                      process::shown_path(prepared.result.executable) +
+                      "' changed to '" + process::shown_path(rechecked.result.executable) +
+                      "' before launch: prepare and start again",
+                  prepared.effective_participant.command_line, target_name);
+        return fail();
+    }
     std::string id_error;
     const std::optional<ExecutableIdentity> now_id =
         capture_executable_identity(rechecked.result.executable, rechecked.working_directory, &id_error);
@@ -887,28 +929,6 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
                       "' changed before launch" +
                       (id_error.empty() ? std::string{} : " (" + id_error + ")") + ": prepare and start again",
                   prepared.effective_participant.command_line, target_name);
-        return fail();
-    }
-
-    // 4. Re-verify bus conflicts against latest occupancy under the FIXED resolved_assignments
-    // (never re-selecting another bus if a conflict or change occurred).
-    const config::ParticipantConfig& base_candidate =
-        prepared.is_registered ? *eligibility.candidate : prepared.effective_participant;
-    IndividualStartEvaluation eval = config::detail::evaluate_individual_start(
-        cfg_ctx, cfg_target, base_candidate, prepared.is_registered, prepared.result);
-    for (Finding& f : eval.findings)
-    {
-        out.findings.push_back(std::move(f));
-    }
-    if (eval.status != IndividualStartStatus::Ready || eval.resolved_assignments != prepared.resolved_assignments)
-    {
-        if (!has_blocking_finding(out.findings, prepared.strict))
-        {
-            add_error(out.findings, "bus-assignment-changed",
-                      "participant '" + target_name +
-                          "': bus assignment is no longer valid against current Run occupancy; confirm and start again",
-                      prepared.effective_participant.line, target_name);
-        }
         return fail();
     }
 

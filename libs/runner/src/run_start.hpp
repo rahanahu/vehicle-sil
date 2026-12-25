@@ -13,6 +13,7 @@
 #include "run_participants.hpp"
 #include "run_recorder.hpp"
 #include "run_scenario.hpp"
+#include "vehicle_sil/runner/detail/run_samples.hpp"
 #include "vehicle_sil/runner/detail/run_start_limit.hpp"
 
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
@@ -119,6 +120,9 @@ class RunStart
 {
 public:
     RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
+             RunRecorder& recorder, RunCanRecorder& can_recorder, RunSamples& samples, RunParticipants& participants,
+             RunFaultSimulator& fault_sim, RunOutcome& outcome);
+    RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
              RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants,
              RunFaultSimulator& fault_sim, RunOutcome& outcome);
 
@@ -171,6 +175,11 @@ private:
     /// After the start: where each participant's control agent stands (RunControl::note_links()),
     /// from what the window found and, for the agents it did not wait for, the links now.
     void note_control(control_silkit::HubTransport& transport);
+    /// For `individual_initial_start`, verifies current connection, Ready, live 0 ns seq-1 sample,
+    /// child liveness, and commits the post-startup monitoring obligation before Phase::Running.
+    [[nodiscard]] bool confirm_initial_peer_startup(SimulationController& controller,
+                                                    control_silkit::HubTransport& transport,
+                                                    std::chrono::steady_clock::time_point deadline);
     /// --timeout-ms passed before the simulation started (a run that waits for a participant started
     /// by hand): `waiting_for` says for what. Returns false (it did not start).
     bool start_timed_out(const std::string& waiting_for);
@@ -188,6 +197,7 @@ private:
     RunControl& control_;
     RunNotes& notes_;
     RunScenario& scenario_;
+    RunSamples* samples_ = nullptr;
     RunParticipants& participants_;
     RunFaultSimulator& fault_sim_;
     RunOutcome& outcome_; ///< the main thread's

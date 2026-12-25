@@ -391,7 +391,7 @@ RunnerImpl::RunnerImpl(RunPlan plan, RunObservers observers, RunEvents* events, 
            ctx_.plan.allow_scenarios),
   can_recorder_(), notes_(ctx_, participants_),
   scenario_(ctx_, out_, control_, samples_, can_recorder_), recorder_(ctx_, control_, samples_, can_recorder_),
-  start_(ctx_, out_, control_, notes_, scenario_, recorder_, can_recorder_, participants_, fault_sim_, outcome_),
+  start_(ctx_, out_, control_, notes_, scenario_, recorder_, can_recorder_, samples_, participants_, fault_sim_, outcome_),
   watch_(ctx_, out_, notes_, samples_, scenario_, recorder_, can_recorder_, start_, participants_, fault_sim_, outcome_,
          {}, control_.shared_hub().get()),
   participants_(ctx_, out_, outcome_, plan_.base),
@@ -429,7 +429,7 @@ void RunnerImpl::discard_timeline()
 
 std::shared_ptr<control::Hub> RunnerImpl::prepare()
 {
-    if (ctx_.interrupts() > 0)
+    if (ctx_.stop_requested())
     {
         ctx_.note_interrupt(outcome_.end);
         return nullptr;
@@ -567,11 +567,18 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         c.registry_uri = uri;
         // A registry that other computers may reach: they must reach the controller too.
         c.listen_on_network = !is_loopback_registry_uri(listen);
-        for (const auto& p : ctx_.config.participants)
+        if (ctx_.plan.individual_initial_start && !ctx_.config.participants.empty())
         {
-            if (p.required && p.enabled)
+            c.required_participants.push_back(ctx_.config.participants[0].name);
+        }
+        else
+        {
+            for (const auto& p : ctx_.config.participants)
             {
-                c.required_participants.push_back(p.name);
+                if (p.required && p.enabled)
+                {
+                    c.required_participants.push_back(p.name);
+                }
             }
         }
         if (fault_sim_.active())
@@ -662,6 +669,13 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
             // start_dynamic() runs.
             connection->controller->guard_from(SimTime{});
             scenario_.prepare(std::chrono::milliseconds(ctx_.plan.timing.time_step_ms));
+        }
+        else if (ctx_.plan.individual_initial_start)
+        {
+            // Hold step 0 until wait_for_start() verifies initial control readiness, the step 0
+            // live sample, child liveness, and post-startup monitoring obligation before entering
+            // Phase::Running.
+            connection->controller->guard_from(SimTime{});
         }
     }
     catch (const std::exception& e)
@@ -797,6 +811,24 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // have ended); what is still open in the hub (of a process that was killed, or whose last
     // word did not arrive within its wait) is settled here. No sample is taken any more: the
     // tap goes before the transport does (a run that did not get to its watch still has it).
+    bool any_observed_samples = false;
+    for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
+    {
+        const RunSamples::ObservedSampleSummary summary = samples_.observed_samples(i);
+        outcome_.participants[i].observed_samples = summary.count;
+        if (summary.count > 0)
+        {
+            any_observed_samples = true;
+            if (!outcome_.participants[i].initial_sample && summary.first)
+            {
+                outcome_.participants[i].initial_sample = *summary.first;
+            }
+        }
+    }
+    if (!ran && any_observed_samples && recorder_.active())
+    {
+        try_notify(run_exception, [&] { recorder_.finish(*connection->controller, WatchResult{}, outcome_); });
+    }
     samples_.untap();
     can_recorder_.untap();
     if (can_log_)
@@ -814,6 +846,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         can_log_->close(can_cutoff);
         outcome_.scenario.can_log = can_log_;
     }
+    participants_.finalize_initial_input_cleanup();
     // From here on the connection is the closing thread's: nothing of it is named after this.
     try_notify(run_exception, [&] { close_connection(std::move(connection)); });
     if (run_exception)

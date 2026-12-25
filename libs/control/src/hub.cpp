@@ -1705,4 +1705,31 @@ std::shared_ptr<Subscription> Hub::subscribe(SubscriptionOptions options)
     return sub;
 }
 
+bool Hub::with_live_connection(std::string_view participant, ConnectionId expected_connection,
+                               std::string_view expected_incarnation, const std::function<void()>& fn) const
+{
+    if (expected_connection == 0 || expected_incarnation.empty())
+    {
+        return false;
+    }
+    const std::lock_guard lock(mutex_);
+    const auto it = peers_.find(participant);
+    if (it == peers_.end())
+    {
+        return false;
+    }
+    const PeerEntry& entry = it->second;
+    if (!entry.info.connected || entry.connection != expected_connection ||
+        entry.info.incarnation != expected_incarnation || entry.link == nullptr ||
+        !entry.has_live_sample || entry.latest == nullptr)
+    {
+        return false;
+    }
+    if (fn)
+    {
+        fn();
+    }
+    return true;
+}
+
 } // namespace vehicle_sil::control

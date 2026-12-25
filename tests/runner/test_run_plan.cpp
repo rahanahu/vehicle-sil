@@ -710,3 +710,188 @@ TEST_CASE(plan_run_selects_autonomous_batch_start_once_for_pure_sil_standard_ecu
         CHECK(!plan_run(g.report, nullptr, "dir", withFaults).autonomous_batch_start);
     }
 }
+
+TEST_CASE(plan_individual_initial_run_preserves_fixed_configuration_and_projects_single_peer)
+{
+    const vehicle_sil::ControlOffer good_control{"silkit", static_cast<int>(vehicle_sil::control::wire::kVersion),
+                                                 static_cast<int>(vehicle_sil::control::wire::kRevision)};
+
+    auto make_fixed_vehicle = []() {
+        SimulationConfig cfg;
+        NetworkConfig can1;
+        can1.name = "CAN_PT";
+        can1.kind = vehicle_sil::NetworkKind::Can;
+        cfg.networks.push_back(can1);
+        NetworkConfig can2;
+        can2.name = "CAN_BODY";
+        can2.kind = vehicle_sil::NetworkKind::Can;
+        cfg.networks.push_back(can2);
+
+        ParticipantConfig engine;
+        engine.name = "Engine";
+        engine.enabled = true;
+        engine.required = true;
+        engine.line = 12;
+        cfg.participants.push_back(engine);
+
+        ParticipantConfig diag;
+        diag.name = "Diag";
+        diag.enabled = false;
+        diag.required = false;
+        diag.line = 25;
+        cfg.participants.push_back(diag);
+
+        ParticipantConfig brake;
+        brake.name = "Brake";
+        brake.enabled = true;
+        brake.required = true;
+        brake.line = 38;
+        cfg.participants.push_back(brake);
+        return cfg;
+    };
+
+    auto make_described_result = [&](std::string name, std::int64_t step_us = 10000, bool with_samples = true) {
+        ParticipantResult res;
+        res.status = ParticipantStatus::Described;
+        res.executable = "/opt/ecus/" + name;
+        res.ecu.emplace();
+        res.ecu->description.name = std::move(name);
+        res.ecu->description.step = std::chrono::microseconds(step_us);
+        res.ecu->description.control = good_control;
+        res.ecu->description.features.push_back(
+            std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+        if (with_samples)
+        {
+            res.ecu->description.features.push_back(
+                std::string(vehicle_sil::ecu_executable::kFeatureSampleEveryStep));
+        }
+        return res;
+    };
+
+    // 1. Multi-ECU vehicle configuration: fixed_config retains all participants (including
+    //    disabled Diag) and all buses, while the initial execution view projects only Diag.
+    {
+        IndividualInitialStartInput in;
+        in.file = "vehicle.yaml";
+        in.participant_base = "/repo/peers/diag";
+        in.working_directory = "/repo/peers/diag";
+        in.fixed_config = make_fixed_vehicle();
+        in.effective_participant = in.fixed_config.participants[1];
+        in.effective_participant.enabled = true; // Effective launch definition without mutating fixed_config
+        in.result = make_described_result("Diag", 10000);
+        in.initial_timing.time_step_ms = 10;
+        in.initial_inputs.push_back(vehicle_sil::control::Write{"mode", std::int64_t{3}});
+
+        RunChoices choices;
+        choices.allow_scenarios = true;
+        choices.record_can = true;
+        const RunPlan plan = plan_individual_initial_run(in, choices, {}, /*control_server=*/true);
+
+        CHECK(plan.individual_initial_start);
+        CHECK(plan.autonomous_batch_start);
+        CHECK_EQ(plan.run_fixed_config().participants.size(), std::size_t{3});
+        CHECK(!plan.run_fixed_config().participants[1].enabled);
+        CHECK_EQ(plan.run_fixed_config().networks.size(), std::size_t{2});
+        CHECK(plan.can_networks == (std::vector<std::string>{"CAN_PT", "CAN_BODY"}));
+
+        CHECK_EQ(plan.config().participants.size(), std::size_t{1});
+        CHECK_EQ(plan.check.participants.size(), std::size_t{1});
+        CHECK(plan.config().participants[0].name == "Diag");
+        CHECK(plan.config().participants[0].enabled);
+        CHECK(!plan.config().participants[0].required);
+        CHECK(plan.members[0].sample_every_step);
+        CHECK_EQ(plan.initial_inputs.size(), std::size_t{1});
+
+        const RunOutcome outcome = planned_outcome(plan);
+        CHECK_EQ(outcome.participants.size(), std::size_t{1});
+        CHECK(outcome.participants[0].name == "Diag");
+        CHECK(!outcome.participants[0].required);
+        CHECK(outcome.participants[0].working_directory == "/repo/peers/diag");
+        CHECK(outcome.participants[0].step == std::optional<vehicle_sil::SimDuration>(std::chrono::milliseconds(10)));
+        CHECK(outcome.participants[0].effective_participant.has_value());
+        CHECK(outcome.participants[0].effective_participant->enabled);
+    }
+
+    // 2. Standalone portless peer without a vehicle configuration (0 networks).
+    {
+        IndividualInitialStartInput in;
+        in.file = "standalone_peer.yaml";
+        in.participant_base = "/repo/standalone";
+        in.working_directory = "/repo/standalone";
+        in.effective_participant.name = "StandaloneEcu";
+        in.effective_participant.enabled = true;
+        in.effective_participant.required = true;
+        in.result = make_described_result("StandaloneEcu", 5000);
+        in.initial_timing.time_step_ms = 5;
+
+        const RunPlan plan = plan_individual_initial_run(in, RunChoices{});
+        CHECK(plan.individual_initial_start);
+        CHECK(plan.can_networks.empty());
+        CHECK_EQ(plan.timing.time_step_ms, 5);
+        CHECK_EQ(plan.config().participants.size(), std::size_t{1});
+    }
+
+    // 3. Rejects unsupported targets or incompatible options without weakening batch checks.
+    const auto rejected = [](IndividualInitialStartInput candidate, const RunChoices& c = {}) {
+        try
+        {
+            static_cast<void>(plan_individual_initial_run(std::move(candidate), c));
+            return false;
+        }
+        catch (const std::invalid_argument&)
+        {
+            return true;
+        }
+    };
+
+    IndividualInitialStartInput base_in;
+    base_in.file = "vehicle.yaml";
+    base_in.participant_base = "dir";
+    base_in.fixed_config = make_fixed_vehicle();
+    base_in.effective_participant = base_in.fixed_config.participants[0];
+    base_in.result = make_described_result("Engine", 10000);
+    base_in.initial_timing.time_step_ms = 10;
+    CHECK(!rejected(base_in));
+
+    {
+        auto bad = base_in;
+        bad.effective_participant.manual = true;
+        CHECK(rejected(bad));
+    }
+    {
+        auto bad = base_in;
+        bad.effective_participant.describe = false;
+        CHECK(rejected(bad));
+    }
+    {
+        auto bad = base_in;
+        bad.effective_participant.role = ParticipantRole::Test;
+        CHECK(rejected(bad));
+    }
+    {
+        auto bad = base_in;
+        bad.result.ecu->description.features.clear();
+        CHECK(rejected(bad));
+    }
+    {
+        auto bad = base_in;
+        bad.result.ecu->description.step.reset();
+        CHECK(rejected(bad));
+    }
+    {
+        RunChoices badChoices;
+        badChoices.external_registry_uri = "silkit://127.0.0.1:18500";
+        CHECK(rejected(base_in, badChoices));
+    }
+    {
+        RunChoices badChoices;
+        badChoices.samples.mode = SamplesSelection::Mode::Participants;
+        badChoices.samples.participants = {"Brake"};
+        CHECK(rejected(base_in, badChoices));
+    }
+    {
+        RunChoices badChoices;
+        badChoices.stop_at_ms = 15;
+        CHECK(rejected(base_in, badChoices));
+    }
+}

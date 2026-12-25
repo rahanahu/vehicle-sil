@@ -2865,6 +2865,33 @@ TEST_CASE(reap_unconfirmed_is_emitted_only_when_true)
     f.fault_simulator_reap_unconfirmed = true;
     CHECK(format_run_json(report_of(f)).find("\"reap_unconfirmed\": true\n}\n") != std::string::npos);
     CHECK(format_result_event(report_of(f), false).find("\"reap_unconfirmed\":true}}") != std::string::npos);
+
+    // Temp-file cleanup failure alone fails the Run (participant-failed Error, exit 1) while omitting
+    // JSON reap_unconfirmed when process/tree reaping succeeded; true process reap failure still emits it.
+    RunOutcome file_only = passed_run();
+    file_only.end.simulation = SimulationEnd::Interrupted;
+    file_only.end.interrupted_by = "stop command";
+    file_only.end.interrupted_kind = StopKind::Operator;
+    file_only.participants[0].ending = Ending::Stopped;
+    file_only.participants[0].reap_unconfirmed = false;
+    file_only.participants[0].initial_inputs_cleanup_unconfirmed = true;
+    const RunReport file_rep = report_of(file_only);
+    CHECK(file_rep.result() == RunResult::Failed);
+    CHECK_EQ(file_rep.exit_code(), 1);
+    CHECK(std::any_of(file_rep.findings.begin(), file_rep.findings.end(), [](const Finding& fn) {
+        return fn.severity == Severity::Error && fn.code == "participant-failed" &&
+               fn.message.find("could not confirm temporary initial-inputs file removal") != std::string::npos;
+    }));
+    CHECK(format_run_json(file_rep).find("reap_unconfirmed") == std::string::npos);
+    CHECK(format_result_event(file_rep, false).find("reap_unconfirmed") == std::string::npos);
+    CHECK(format_run_json(file_rep).find("\"result\": \"failed\"") != std::string::npos);
+
+    file_only.participants[0].reap_unconfirmed = true;
+    const RunReport both_rep = report_of(file_only);
+    CHECK(both_rep.result() == RunResult::Failed);
+    CHECK_EQ(both_rep.exit_code(), 1);
+    CHECK(format_run_json(both_rep).find("\"reap_unconfirmed\": true") != std::string::npos);
+    CHECK(format_result_event(both_rep, false).find("\"reap_unconfirmed\":true") != std::string::npos);
 }
 
 TEST_CASE(cooperative_and_forced_individual_stop_assess_and_format)

@@ -863,6 +863,78 @@ std::vector<LinkInfo> HubTransport::links() const
     return out;
 }
 
+std::optional<LinkInfo> HubTransport::link(std::string_view participant) const
+{
+    const std::lock_guard lock(state_->mutex);
+    const auto it = state_->names.find(participant);
+    if (it == state_->names.end())
+    {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+bool HubTransport::with_ready_link(
+    std::string_view participant, control::ConnectionId expected_connection,
+    const std::function<void(control::ConnectionId, std::string_view)>& fn) const
+{
+    auto& s = *state_;
+    // Serializes against receive handlers (`on_hello`, `on_step` final-word `end()`,
+    // `on_submitted`), lifecycle-Error `on_status` `end()`, and `~HubTransport()`. Note that
+    // `~HubTransport()` sets `s.closed = true` while holding `s.handler_mutex` before running its
+    // post-lock `end()` loop (and `RunnerImpl` owns `HubTransport` on the main thread past
+    // `wait_for_start()`), so checking `s.closed` here under `s.handler_mutex` guarantees `fn`
+    // never overlaps with transport teardown.
+    const std::lock_guard handling(s.handler_mutex);
+    if (s.closed)
+    {
+        return false;
+    }
+    std::shared_ptr<State::Link> active;
+    control::ConnectionId connection = 0;
+    std::uint64_t session = 0;
+    {
+        const std::lock_guard lock(s.mutex);
+        const auto curr_it = s.current.find(participant);
+        if (curr_it == s.current.end())
+        {
+            return false;
+        }
+        const auto sess_it = s.sessions.find(curr_it->second);
+        if (sess_it == s.sessions.end() || sess_it->second == nullptr)
+        {
+            return false;
+        }
+        active = sess_it->second;
+        const auto name_it = s.names.find(participant);
+        if (name_it == s.names.end() || name_it->second.state != LinkState::Connected ||
+            name_it->second.version != wire::kVersion || !name_it->second.ready ||
+            name_it->second.connection_id == 0 || active->info.state != LinkState::Connected ||
+            active->info.version != wire::kVersion || !active->info.ready || active->connection == 0 ||
+            active->connection != name_it->second.connection_id ||
+            (expected_connection != 0 && active->connection != expected_connection))
+        {
+            return false;
+        }
+        connection = active->connection;
+        session = active->session;
+    }
+    if (s.sender != nullptr)
+    {
+        const std::lock_guard lock(s.sender->mutex);
+        if (s.sender->closed || !active->open || !active->ready)
+        {
+            return false;
+        }
+    }
+    if (fn)
+    {
+        const std::string incarnation = hex(session);
+        fn(connection, incarnation);
+    }
+    return true;
+}
+
 HubTransportStats HubTransport::stats() const
 {
     const auto& s = *state_;

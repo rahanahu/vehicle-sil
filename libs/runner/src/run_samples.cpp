@@ -29,6 +29,7 @@ void RunSamples::switch_incarnation_locked(Kept& kept, const std::string& incarn
         kept.curr.reset();
         kept.avail_history.clear();
         kept.last_step_time = SimTime{};
+        kept.current_first_sample.reset();
     }
 }
 
@@ -54,6 +55,15 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         if (sample)
         {
             kept.last_step_time = std::max(kept.last_step_time, sample->time);
+            ++kept.total_samples;
+            if (!kept.current_first_sample)
+            {
+                kept.current_first_sample = sample;
+            }
+            if (!kept.first_observed_sample)
+            {
+                kept.first_observed_sample = sample;
+            }
         }
         kept.latest.put(sample, controller, step_);
         if (keep_history_ && sample)
@@ -137,6 +147,7 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         if (kept_[i].incarnation == incarnation)
         {
             at = std::max(controller_now, kept_[i].last_step_time);
+            kept_[i].current_first_sample.reset();
             if (keep_history_)
             {
                 kept_[i].prev.reset();
@@ -157,11 +168,15 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         }
         const auto i = static_cast<std::size_t>(name - names_.begin());
         const std::lock_guard lock(mutex_);
-        if (kept_[i].incarnation == incarnation && keep_history_)
+        if (kept_[i].incarnation == incarnation)
         {
-            kept_[i].prev.reset();
-            kept_[i].curr.reset();
-            kept_[i].avail_history.clear();
+            kept_[i].current_first_sample.reset();
+            if (keep_history_)
+            {
+                kept_[i].prev.reset();
+                kept_[i].curr.reset();
+                kept_[i].avail_history.clear();
+            }
         }
     });
     if (tap_events)
@@ -380,6 +395,27 @@ std::vector<RunSamples::EventBatch> RunSamples::take_events_and_end()
     taken.swap(event_queue_);
     events_recording_ = false;
     return taken;
+}
+
+std::shared_ptr<const control::Snapshot> RunSamples::current_connection_first_sample(
+    std::size_t index, std::string_view incarnation) const
+{
+    const std::lock_guard lock(mutex_);
+    if (index >= kept_.size() || incarnation.empty() || kept_[index].incarnation != incarnation)
+    {
+        return nullptr;
+    }
+    return kept_[index].current_first_sample;
+}
+
+RunSamples::ObservedSampleSummary RunSamples::observed_samples(std::size_t index) const
+{
+    const std::lock_guard lock(mutex_);
+    if (index >= kept_.size())
+    {
+        return {};
+    }
+    return ObservedSampleSummary{kept_[index].total_samples, kept_[index].first_observed_sample};
 }
 
 RunTraffic RunSamples::finish(std::int64_t end_ms)

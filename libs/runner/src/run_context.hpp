@@ -9,6 +9,7 @@
 #include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
+#include "time_commands_internal.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include <algorithm>
@@ -69,6 +70,11 @@ struct RunContext
 
     /// The stop requests so far (of `controls`).
     [[nodiscard]] int interrupts() const { return controls.stops().count(); }
+    /// True once any global stop has been requested via `StopRequests` or an accepted `"stop"` command.
+    [[nodiscard]] bool stop_requested() const noexcept
+    {
+        return controls.stops().requested() || TimeCommandsAccess::stop_requested(commands);
+    }
     /// What asked first to stop, as messages name it before it is noted (OutcomeEnd::stop_text()).
     [[nodiscard]] std::string stop_text() const
     {
@@ -80,6 +86,12 @@ struct RunContext
     /// writes them). The kind is of the first request, whatever came after it.
     void note_interrupt(OutcomeEnd& end) const
     {
+        if (controls.stops().first() == 0 && TimeCommandsAccess::stop_requested(commands))
+        {
+            end.interrupted_kind = StopKind::Operator;
+            end.interrupted_by = std::string(stop_source_name(stop_source::kStopCommand));
+            return;
+        }
         end.interrupted_kind = stop_kind(controls.stops().first());
         end.interrupted_by = "interrupt";
         if (observers.interrupt_name)

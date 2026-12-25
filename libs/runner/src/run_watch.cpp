@@ -76,7 +76,12 @@ std::string failure_clause(const OutcomeEnd& end, const std::vector<ParticipantR
                    o->target + ") was lost: " + run->name + " reported " + o->link.lost;
         }
     }
-    // As the finding participant-failed says it (run_assess.cpp): the exit first, if it is known.
+    // As the finding participant-failed says it (run_assess.cpp): unconfirmed reaping reason
+    // first when reaping failed, else the exit if it is known.
+    if (run != participants.end() && run->reap_unconfirmed && !end.failure_reason.empty())
+    {
+        return out + ": " + end.failure_reason;
+    }
     if (run != participants.end() && run->exit && ended_by_itself(*run))
     {
         return out + ": its process " + exit_text(*run->exit);
@@ -341,6 +346,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     // A required participant that has failed comes before the scenario, whichever is seen
     // first: a write to an ECU that has just gone fails its step, and the cause is the ECU.
     bool forScenario = false;
+    bool forOptionalExit = false;
     bool processFailed = false;
     bool leftSimulationFailure = false;
     bool initialCheck = true;
@@ -371,27 +377,38 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         return left;
     };
+    std::exception_ptr watch_exception;
     const auto reject_after_departure = [&] {
         if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
         {
             RunControlsAccess::finish_peer_stop(ctx_.controls);
+            const auto it = std::find_if(outcome_.participants.begin(), outcome_.participants.end(),
+                                         [this](const ParticipantRun& p) {
+                                             return p.name == outcome_.end.failed_participant;
+                                         });
+            const std::string prefix =
+                (it == outcome_.participants.end() || it->required) ? "required participant '" : "participant '";
             notify_peer_stop_rejected(std::move(*req), PeerStopRejection::PrecedingFault,
-                                      "required participant '" + outcome_.end.failed_participant +
-                                          "' already left the simulation");
+                                      prefix + outcome_.end.failed_participant + "' already left the simulation");
         }
     };
     // F can win before Shutdown is visible to wait_until_finished(). A later operator
     // Stop neither interrupts that end nor keeps waking the watch while it shuts down.
     const auto interrupt_pending = [this, &controller] {
-        if (ctx_.interrupts() == 0)
+        if (!ctx_.stop_requested())
         {
             return false;
         }
+        const bool is_operator =
+            ctx_.controls.stops().first() != 0
+                ? stop_kind(ctx_.controls.stops().first()) == StopKind::Operator
+                : TimeCommandsAccess::stop_requested(ctx_.commands);
         // The count can become visible here before the command thread reaches the same claim.
-        return !ctx_.plan.autonomous_batch_start || stop_kind(ctx_.controls.stops().first()) != StopKind::Operator ||
+        return !ctx_.plan.autonomous_batch_start || !is_operator ||
                TimeCommandsAccess::cancel_stop_sync(controller);
     };
-    watch.interrupted = [this, &forScenario, &watch, &observe_left, &interrupt_pending] {
+    watch.interrupted = [this, &forScenario, &forOptionalExit, &watch, &observe_left,
+                         &interrupt_pending, &watch_exception] {
         if (interrupt_pending())
         {
             if (ctx_.plan.autonomous_batch_start && (watch.failed() || observe_left()))
@@ -400,12 +417,33 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             }
             return true;
         }
-        if (!scenario_.over() || watch.failed() || observe_left())
+        if (scenario_.over())
         {
-            return false; // the checks after this one decide a failure
+            if (watch.failed() || observe_left())
+            {
+                return false; // the checks after this one decide a failure
+            }
+            forScenario = true;
+            return true;
         }
-        forScenario = true;
-        return true;
+        if (ctx_.plan.autonomous_batch_start && participants_.should_close_for_optional_exit() &&
+            ctx_.scenario == nullptr && !TimeCommandsAccess::dynamic_scenario_running(ctx_.commands))
+        {
+            if (watch.failed() || observe_left())
+            {
+                return false;
+            }
+            if (TimeCommandsAccess::try_detach_for_no_virtual_ecus(ctx_.commands, watch_exception))
+            {
+                forOptionalExit = true;
+                return true;
+            }
+            if (interrupt_pending())
+            {
+                return true;
+            }
+        }
+        return false;
     };
     const auto controller_running = [&controller] {
         return !controller.runtime().stop_requested() &&
@@ -431,6 +469,11 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             {
                 request = RunControlsAccess::take_pending_peer_stop(ctx_.controls);
             }
+        }
+        else if (running && ctx_.plan.autonomous_batch_start && !run.required && !stops_run(run))
+        {
+            const auto idx = static_cast<std::size_t>(&run - outcome_.participants.data());
+            participants_.begin_optional_reap(idx, now_() + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms));
         }
         if (request)
         {
@@ -579,6 +622,33 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             {
                 reject_after_departure();
                 return true;
+            }
+            {
+                std::exception_ptr reap_error;
+                const auto reap_step = participants_.step_optional_child_reaps(controller, *hub_, now, reap_error);
+                if (reap_step.failure)
+                {
+                    if (outcome_.end.failed_participant.empty())
+                    {
+                        outcome_.end.failed_participant = reap_step.failure->participant;
+                        outcome_.end.failure_reason = reap_step.failure->reason;
+                    }
+                    processFailed = true;
+                    try_notify(reap_error, [&] { reject_after_departure(); });
+                    if (reap_error)
+                    {
+                        std::rethrow_exception(reap_error);
+                    }
+                    return true;
+                }
+                if (reap_step.reaped_post_start_abnormal)
+                {
+                    try_notify(reap_error, [&] { notes_.publish_findings(outcome_, false); });
+                }
+                if (reap_error)
+                {
+                    std::rethrow_exception(reap_error);
+                }
             }
             if (participants_.has_active_peer_stop())
             {
@@ -831,8 +901,13 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             // After natural stop wins, neither a pending request nor an expired
             // individual deadline can make progress until control is handed over.
             const bool peer_ops = ctx_.plan.autonomous_batch_start && controller_running();
-            if (const auto op_deadline = participants_.active_peer_stop_deadline();
-                peer_ops && op_deadline && !global_stop_claimed())
+            std::optional<std::chrono::steady_clock::time_point> op_deadline = participants_.active_peer_stop_deadline();
+            const bool optional_reaping = participants_.earliest_optional_reap_deadline().has_value();
+            if (const auto opt_dl = participants_.earliest_optional_reap_deadline())
+            {
+                op_deadline = op_deadline ? std::min(*op_deadline, *opt_dl) : *opt_dl;
+            }
+            if (peer_ops && op_deadline && !global_stop_claimed())
             {
                 const auto now_wall = now_();
                 if (now_wall >= *op_deadline)
@@ -843,7 +918,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                 {
                     const auto rem = std::chrono::ceil<std::chrono::milliseconds>(*op_deadline - now_wall);
                     wait_timeout = std::min(wait_timeout, std::max(rem, std::chrono::milliseconds(1)));
-                    if (participants_.active_peer_stop_confirming())
+                    if (participants_.active_peer_stop_confirming() || optional_reaping)
                     {
                         wait_timeout = std::min(wait_timeout, std::chrono::milliseconds(25));
                     }
@@ -853,7 +928,9 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                                                                  &interrupt_pending, peer_ops] {
                 if (interrupt_pending() ||
                     TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake ||
-                    (peer_ops && RunControlsAccess::has_pending_peer_stop(ctx_.controls)))
+                    (peer_ops && RunControlsAccess::has_pending_peer_stop(ctx_.controls)) ||
+                    (peer_ops && participants_.should_close_for_optional_exit() &&
+                     !TimeCommandsAccess::dynamic_scenario_running(ctx_.commands)))
                 {
                     return true;
                 }
@@ -864,21 +941,24 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                 return false;
             });
         }
-        if (ctx_.interrupts() > 0 || TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+        if (ctx_.stop_requested() || TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
         {
             return controller.wait_until_finished(std::chrono::milliseconds(0));
         }
         return wait_scenario_watch(wait, timeout);
     };
     target.left_participant = [&controller] { return FailureCheck::left_participant(controller); };
-    std::exception_ptr watch_exception;
-    target.stop = [this, &controller, &forScenario, &stopping, &watch_exception](std::string_view reason) {
+    target.stop = [this, &controller, &forScenario, &forOptionalExit, &stopping, &watch_exception](std::string_view reason) {
         stopping = true;
         std::string clause;
         if (forScenario)
         {
             clause = scenario_.refused() ? "it was stopped before its first step because the scenario was not begun"
                                          : "it was stopped because the scenario was over";
+        }
+        else if (forOptionalExit)
+        {
+            clause = "it ended because no virtual ECUs remained running";
         }
         else
         {
@@ -892,9 +972,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         // simulation over before the refusals say how it ended (settle()'s detach() then changes
         // nothing).
         try_notify(watch_exception, [&] { ctx_.commands.detach(std::move(clause)); });
-        controller.stop(!forScenario ? reason
-                        : scenario_.refused() ? std::string_view("the scenario was not begun")
-                                              : std::string_view("the scenario is over"));
+        controller.stop(forScenario      ? (scenario_.refused() ? std::string_view("the scenario was not begun")
+                                                                : std::string_view("the scenario is over"))
+                        : forOptionalExit ? std::string_view("no virtual ECUs remain running")
+                                          : reason);
     };
     target.abort = [&controller] { controller.abort(); };
     WatchResult watched;
@@ -929,13 +1010,14 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     {
         std::rethrow_exception(watch_exception);
     }
-    return Watched{watched, forScenario};
+    return Watched{watched, forScenario, forOptionalExit};
 }
 
 int RunWatch::settle(SimulationController& controller, const Watched& over)
 {
     const WatchResult& watched = over.result;
     const bool forScenario = over.for_scenario;
+    const bool forOptionalExit = over.for_optional_exit;
     // Last time event, then end the time commands right away (before finishing the scenario,
     // recorder and samples), so no waiting call sees the simulation over without how it ended.
     notes_.note_time(controller, TimeNote::Last);
@@ -992,6 +1074,18 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
                                        : "the scenario is over: the simulation was stopped";
             clause = scenario_.refused() ? "it was stopped before its first step because the scenario was not begun"
                                          : "it was stopped because the scenario was over";
+            break;
+        }
+        if (forOptionalExit)
+        {
+            outcome_.end.simulation = SimulationEnd::Ended;
+            outcome_.end.ended_without_virtual_ecus = true;
+            if (watched.state != orch::ParticipantState::Shutdown)
+            {
+                outcome_.end.controller_state = watched.state ? orch::to_string(*watched.state) : std::string("unknown");
+            }
+            line = "the simulation ended: no virtual ECUs remained running";
+            clause = "it ended because no virtual ECUs remained running";
             break;
         }
         outcome_.end.simulation = SimulationEnd::Interrupted;

@@ -166,6 +166,46 @@ void TimeGate::guard_from(std::optional<SimTime> t, Wall::time_point wall)
     }
 }
 
+void TimeGate::release_startup_guard(Wall::time_point wall)
+{
+    guard_.reset();
+    if (guarded_)
+    {
+        guarded_ = false;
+        step_guarded_ = false;
+        guard_overran_ = false;
+        if (!ended_ && state_.now == SimTime{} && first_)
+        {
+            const Wall::duration paused_for = std::chrono::duration_cast<Wall::duration>(state_.paused_for);
+            const Wall::duration current_paused =
+                (state_.paused && wall > paused_since_) ? (wall - paused_since_) : Wall::duration::zero();
+            const Wall::duration total_paused = std::max(Wall::duration::zero(), paused_for + current_paused);
+            if (wall > *first_)
+            {
+                first_ = std::clamp(wall - total_paused, *first_, wall);
+            }
+            if (state_.paused && wall < paused_since_)
+            {
+                const Wall::time_point min_paused_since = *first_ + paused_for;
+                if (min_paused_since < paused_since_)
+                {
+                    paused_since_ = std::max(wall, min_paused_since);
+                }
+            }
+            ran_ = Wall::duration::zero();
+            unbegun_lateness_.reset();
+            if (state_.paused)
+            {
+                base_.reset();
+            }
+            else
+            {
+                rebase(wall);
+            }
+        }
+    }
+}
+
 bool TimeGate::pause_for_handover(Wall::time_point wall)
 {
     if (ended_ || !held_ || !guarded_)

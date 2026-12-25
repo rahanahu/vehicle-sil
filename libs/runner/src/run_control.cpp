@@ -82,7 +82,7 @@ std::vector<std::string> RunControl::expected_agents() const
         // Also one without variables: its agent has what the launcher reads besides (the counters
         // of its networks), and whether its link is in the result must not depend on when its
         // hello came.
-        if (p.enabled && (p.required || used) && offers_control(i))
+        if (p.enabled && (p.required || used || ctx_.plan.individual_initial_start) && offers_control(i))
         {
             names.push_back(p.name);
         }
@@ -194,6 +194,11 @@ void RunControl::note_links(RunOutcome& outcome, const std::optional<ControlStar
         {
             run.control = ControlLink::Connected;
             run.control_variables = link->variables;
+            if (outcome.start.before_start_error.empty() && !ctx_.plan.individual_initial_start &&
+                run.startup_connection_id == 0)
+            {
+                run.startup_connection_id = link->connection_id;
+            }
             const auto peer = std::find_if(peers.begin(), peers.end(),
                                            [&run](const control::PeerInfo& p) { return p.participant == run.name; });
             if (peer != peers.end())

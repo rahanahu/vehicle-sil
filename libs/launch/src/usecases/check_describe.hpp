@@ -24,6 +24,10 @@ namespace vehicle_sil::launch::detail {
 /// Normalizes a canonical resolved path for `compute_inputs_sha256` so C++ and Python match on POSIX and Windows.
 [[nodiscard]] std::string canonical_inputs_path(const std::filesystem::path& path);
 
+/// Compares two executable launch paths after normalizing relative paths and `.` segments (matching
+/// RunParticipants::start_children_with) without dereferencing symbolic links.
+[[nodiscard]] bool same_launch_executable_path(const std::filesystem::path& a, const std::filesystem::path& b);
+
 /// Computes the combined SHA-256 over the main configuration digest and all referenced peer files.
 [[nodiscard]] std::string compute_inputs_sha256(std::string_view file_sha256,
                                                 const std::vector<PeerFileRecord>& peers);

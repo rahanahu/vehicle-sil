@@ -576,7 +576,7 @@ void RunScenario::start_dynamic(SimulationController& controller, control_silkit
         queue_cv_.notify_one();
     };
     ctx_.controls.enter_running_with_dynamic_scenario(std::move(handler),
-                                                      [&controller] { controller.guard_from(std::nullopt); });
+                                                      [&controller] { controller.release_startup_guard(); });
 }
 
 void RunScenario::dynamic_loop(SimulationController& controller)
@@ -1229,6 +1229,7 @@ void RunScenario::finish_dynamic_job(SimulationController& controller, DynamicSc
     ctx_.controls.complete_dynamic_scenario([this, scenario_id, &finalized] {
         out_.event([scenario_id, &finalized](RunEvents& e) { e.dynamic_scenario_result(scenario_id, finalized); });
     });
+    controller.runtime().wake_waiters();
 }
 
 void RunScenario::finish_dynamic(SimulationController& controller, const WatchResult& watched, RunOutcome& outcome)
