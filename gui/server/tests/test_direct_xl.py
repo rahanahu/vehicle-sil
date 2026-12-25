@@ -1335,9 +1335,9 @@ def test_ready_framing_accepts_lf_and_crlf_once_and_rejects_all_malformed_or_lat
             await c_post_stop.ignore_sigterm()
             await c_post_stop.write_stdout(b"vector-xl-ready\n")
             await asyncio.wait_for(chunk_in_parent.wait(), timeout=scaled(5.0))
+            await c_post_stop.close_stdout()
             assert owner.request_stop(d_post_stop.target, reason="stop-before-drain") is True
             release_chunk.set()
-            await c_post_stop.close_stdout()
             await asyncio.wait_for(chunk_drained.wait(), timeout=scaled(5.0))
             await asyncio.sleep(0)
             assert d_post_stop.snapshot().ready is False
@@ -1374,19 +1374,21 @@ def test_ready_framing_accepts_lf_and_crlf_once_and_rejects_all_malformed_or_lat
             for advance_s in (10.0, 10.5):
                 chunk_in_parent = asyncio.Event()
                 release_chunk = asyncio.Event()
+                chunk_drained = asyncio.Event()
                 harness.wrap_proc_hook = gate_stdout_once
                 d_dl = owner.start(ROW_DIAG, exe, SEL_A1, start_timeout_s=10.0)
                 c_dl = await harness.next_child()
+                await c_dl.ignore_sigterm()
                 await c_dl.write_stdout(b"vector-xl-ready\n")
                 await asyncio.wait_for(chunk_in_parent.wait(), timeout=scaled(5.0))
+                await c_dl.close_stdout()
                 # Advance manual clock to exact `start_deadline` (10.0) or past it (10.5) before `_read_stdout` checks.
                 clock.advance(advance_s)
                 release_chunk.set()
-                await c_dl.close_stdout()
                 await asyncio.wait_for(chunk_drained.wait(), timeout=scaled(5.0))
                 await asyncio.sleep(0)
                 assert d_dl.snapshot().ready is False
-                await owner.stop(d_dl.target, timeout_s=scaled(5.0))
+                await c_dl.exit_now(0)
                 closed_dl = await d_dl.wait_closed(timeout_s=scaled(5.0))
                 assert closed_dl.ready is False
                 harness.wrap_proc_hook = None
