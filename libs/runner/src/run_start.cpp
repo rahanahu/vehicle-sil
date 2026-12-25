@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "run_start.hpp"
 
+#include "run_watch.hpp"
 #include "time_commands_internal.hpp"
 #include "vehicle_sil/runner/detail/run_words.hpp"
 
@@ -53,7 +54,7 @@ namespace orch = SilKit::Services::Orchestration;
 
 void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationController& controller, const StartWindow& window)
 {
-    const auto cancelled = [this, &window] { return window.cancelled() || ctx_.interrupts() > 0; };
+    const auto cancelled = [this, &window] { return window.cancelled() || ctx_.stop_requested(); };
     // Not beyond the start's limit, and with room for the start to go on after it.
     const auto deadline = std::min(std::chrono::steady_clock::now() + ctx_.plan.control_hello_timeout,
                                    shared_.limit.at() - std::chrono::milliseconds(500));
@@ -193,10 +194,20 @@ void wait_for_pause_at_start(SimulationController& controller)
 } // namespace
 
 RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
+                   RunRecorder& recorder, RunCanRecorder& can_recorder, RunSamples& samples,
+                   RunParticipants& participants, RunFaultSimulator& fault_sim, RunOutcome& outcome) :
+  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), samples_(&samples),
+  participants_(participants), fault_sim_(fault_sim), outcome_(outcome),
+  window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
+{
+}
+
+RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
                    RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants,
                    RunFaultSimulator& fault_sim, RunOutcome& outcome) :
-  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), participants_(participants),
-  fault_sim_(fault_sim), outcome_(outcome), window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
+  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), samples_(nullptr),
+  participants_(participants), fault_sim_(fault_sim), outcome_(outcome),
+  window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
 {
 }
 
@@ -205,7 +216,7 @@ std::string RunStart::start_given_up(SimulationController& controller)
     // With a participant started by hand, a stop request ends the start too: without a limit,
     // it would wait for ever for one that stands still in a debugger. (Without one, the start
     // has its limit and a stop takes effect once it is over, as it always did.)
-    if (config::waits_for_manual(ctx_.config) && ctx_.interrupts() > 0)
+    if (config::waits_for_manual(ctx_.config) && ctx_.stop_requested())
     {
         return ctx_.stop_text();
     }
@@ -274,7 +285,247 @@ void RunStart::note_control(control_silkit::HubTransport& transport)
         const std::lock_guard lock(shared_.found_mutex);
         start = shared_.control_start;
     }
-    control_.note_links(outcome_, start, transport.links(), [this](std::size_t i) { return participants_.in_run(i); });
+    const std::vector<control_silkit::LinkInfo> now_links = transport.links();
+    control_.note_links(outcome_, start, now_links, [this](std::size_t i) { return participants_.in_run(i); });
+    const std::vector<control::PeerInfo> peers = control_.hub().peers();
+    for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
+    {
+        const ParticipantRun& run = outcome_.participants[i];
+        if (!participants_.in_run(i) || run.startup_connection_id == 0)
+        {
+            continue;
+        }
+        const auto peer = std::find_if(peers.begin(), peers.end(), [&run](const control::PeerInfo& p) {
+            return p.participant == run.name && p.connection_id == run.startup_connection_id;
+        });
+        if (peer != peers.end() && !peer->incarnation.empty())
+        {
+            participants_.record_startup_incarnation(i, peer->incarnation);
+        }
+    }
+}
+
+bool RunStart::confirm_initial_peer_startup(SimulationController& controller, control_silkit::HubTransport& transport,
+                                            std::chrono::steady_clock::time_point deadline)
+{
+    const config::ParticipantConfig& p = ctx_.config.participants[0];
+    ParticipantRun& run = outcome_.participants[0];
+    const auto global_stop_claimed = [this] { return ctx_.stop_requested(); };
+    const auto interrupt_startup = [&](std::exception_ptr& err) -> bool {
+        ctx_.note_interrupt(outcome_.end);
+        try_notify(err, [&] { out_.say(outcome_.end.stop_text() + " before the simulation started"); });
+        try_notify(err, [&] { ctx_.commands.detach(start_failure_clause(outcome_)); });
+        controller.abort();
+        if (err)
+        {
+            std::rethrow_exception(err);
+        }
+        return false;
+    };
+    const auto fail_startup = [&](std::exception_ptr& err, std::string_view event_reason,
+                                  std::string failure_reason = {}) -> bool {
+        outcome_.end.failed_participant = run.name;
+        if (run.exit)
+        {
+            run.ending = Ending::ExitedBeforeStart;
+        }
+        else if (!failure_reason.empty())
+        {
+            outcome_.end.failure_reason = std::move(failure_reason);
+        }
+        try_notify(err, [&] { notes_.note_failed(outcome_, run.name, event_reason); });
+        try_notify(err, [&] {
+            out_.say(run.name + " did not start" +
+                     (run.exit ? ": its process " + exit_text(*run.exit)
+                               : (!outcome_.end.failure_reason.empty() ? ": " + outcome_.end.failure_reason
+                                                                       : std::string{})));
+        });
+        try_notify(err, [&] { ctx_.commands.detach(start_failure_clause(outcome_)); });
+        controller.abort();
+        if (err)
+        {
+            std::rethrow_exception(err);
+        }
+        return false;
+    };
+
+    const auto commit_deadline =
+        hold_ms() >= 0
+            ? std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx_.plan.start_timeout_ms)
+            : std::max(deadline,
+                       std::chrono::steady_clock::now() + ctx_.plan.control_hello_timeout + std::chrono::milliseconds(1000));
+    const bool need_control = control_.offers_control(0);
+    control::ConnectionId confirmed_h = 0;
+    std::string confirmed_incarnation;
+    std::shared_ptr<const control::Snapshot> confirmed_sample;
+
+    while (true)
+    {
+        const std::uint64_t peerGen = controller.runtime().peer_generation();
+        if (global_stop_claimed())
+        {
+            std::exception_ptr err;
+            return interrupt_startup(err);
+        }
+        if (participants_.poll_child_exit_now(0))
+        {
+            std::exception_ptr err;
+            participants_.emit_child_exit(run, err);
+            return fail_startup(err, "ended_before_start");
+        }
+        if (run.exit)
+        {
+            std::exception_ptr err;
+            return fail_startup(err, "ended_before_start");
+        }
+        const PeerStatus status = controller.runtime().peer_status(run.name);
+        if (has_finished(status))
+        {
+            std::exception_ptr err;
+            static_cast<void>(participants_.gone_process(true, err));
+            return fail_startup(
+                err, run.exit ? "ended_before_start" : "left_simulation",
+                "left the simulation before startup completed (state " + std::string(orch::to_string(*status.state)) + ")");
+        }
+        if (is_running(status))
+        {
+            if (!need_control)
+            {
+                break;
+            }
+            const std::vector<control::LatestValues> latest = control_.hub().latest_of({run.name});
+            const std::vector<control_silkit::LinkInfo> links = transport.links();
+            const auto link_it = std::find_if(links.begin(), links.end(), [&run](const control_silkit::LinkInfo& l) {
+                return l.participant == run.name;
+            });
+            if (link_it != links.end() && link_it->state == control_silkit::LinkState::VersionMismatch)
+            {
+                std::exception_ptr err;
+                return fail_startup(err, "left_simulation",
+                                    "control wire version mismatch (" + std::to_string(link_it->version) + ")");
+            }
+            if (!latest.empty() && latest.front().connected && latest.front().connection_id != 0 &&
+                !latest.front().incarnation.empty() && link_it != links.end() &&
+                link_it->state == control_silkit::LinkState::Connected && link_it->ready &&
+                link_it->connection_id == latest.front().connection_id)
+            {
+                const auto first =
+                    samples_ != nullptr ? samples_->current_connection_first_sample(0, latest.front().incarnation)
+                                        : nullptr;
+                if (first)
+                {
+                    if (first->time != SimTime{} || first->sequence != 1)
+                    {
+                        std::exception_ptr err;
+                        return fail_startup(err, "left_simulation",
+                                            "initial live sample did not match expected step 0 sequence 1");
+                    }
+                    confirmed_h = latest.front().connection_id;
+                    confirmed_incarnation = latest.front().incarnation;
+                    confirmed_sample = first;
+                    break;
+                }
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= commit_deadline)
+        {
+            outcome_.start.timed_out = true;
+            if (!status.state.has_value())
+            {
+                run.missing_at_start = true;
+            }
+            else
+            {
+                outcome_.start.error = "participant '" + run.name +
+                                       "' did not complete initial control readiness and step 0 sample within " +
+                                       std::to_string(ctx_.plan.start_timeout_ms) + " ms";
+            }
+            std::exception_ptr err;
+            try_notify(err, [&] {
+                out_.say("the simulation did not start: " +
+                         (outcome_.start.error.empty()
+                              ? ("not joined within " + std::to_string(ctx_.plan.start_timeout_ms) +
+                                 " ms: " + run.name)
+                              : outcome_.start.error));
+            });
+            try_notify(err, [&] { ctx_.commands.detach(start_failure_clause(outcome_)); });
+            controller.abort();
+            if (err)
+            {
+                std::rethrow_exception(err);
+            }
+            return false;
+        }
+        controller.runtime().wait_for_peer_change(peerGen, std::min(commit_deadline, now + std::chrono::milliseconds(5)));
+    }
+
+    if (ctx_.observers.before_startup_commit)
+    {
+        ctx_.observers.before_startup_commit();
+    }
+
+    if (global_stop_claimed())
+    {
+        std::exception_ptr err;
+        return interrupt_startup(err);
+    }
+    if (participants_.poll_child_exit_now(0))
+    {
+        std::exception_ptr err;
+        participants_.emit_child_exit(run, err);
+        return fail_startup(err, "ended_before_start");
+    }
+    if (need_control)
+    {
+        const std::vector<control::LatestValues> latest2 = control_.hub().latest_of({run.name});
+        const std::vector<control_silkit::LinkInfo> links2 = transport.links();
+        const auto link2 = std::find_if(links2.begin(), links2.end(), [&run](const control_silkit::LinkInfo& l) {
+            return l.participant == run.name;
+        });
+        const auto first2 =
+            (!latest2.empty() && latest2.front().incarnation == confirmed_incarnation && samples_ != nullptr)
+                ? samples_->current_connection_first_sample(0, confirmed_incarnation)
+                : nullptr;
+        const bool still_valid =
+            !latest2.empty() && latest2.front().connected && latest2.front().connection_id == confirmed_h &&
+            latest2.front().incarnation == confirmed_incarnation && link2 != links2.end() &&
+            link2->state == control_silkit::LinkState::Connected && link2->ready &&
+            link2->connection_id == confirmed_h && first2 != nullptr && first2->time == SimTime{} &&
+            first2->sequence == 1;
+        if (!still_valid)
+        {
+            controller.runtime().refresh_peer_statuses();
+            std::exception_ptr err;
+            static_cast<void>(
+                participants_.gone_process(has_finished(controller.runtime().peer_status(run.name)), err));
+            return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
+                                "disconnected before startup confirmation completed");
+        }
+        confirmed_sample = first2;
+    }
+
+    const PeerStopAcceptResult committed =
+        controller.commit_startup_peer_obligation(run.name, p.required, global_stop_claimed);
+    if (committed.status != PeerStopAcceptStatus::Accepted)
+    {
+        std::exception_ptr err;
+        if (global_stop_claimed())
+        {
+            return interrupt_startup(err);
+        }
+        static_cast<void>(participants_.gone_process(true, err));
+        return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
+                            "left the simulation before startup confirmation completed");
+    }
+
+    if (need_control)
+    {
+        run.startup_connection_id = confirmed_h;
+        run.initial_sample = *confirmed_sample;
+        participants_.record_startup_incarnation(0, confirmed_incarnation);
+    }
+    return true;
 }
 
 bool StrangerWait::look(const std::string& name, State state, std::chrono::steady_clock::time_point now)
@@ -342,7 +593,7 @@ bool RunStart::stopped_for_shared_device(const std::vector<std::size_t>& bridges
 {
     // The first link line comes before the bridge's lifecycle starts, so it is read by now, but the
     // thread that reads the bridge's output may be a moment behind.
-    const Waited waited = out_.wait_for_link_lines(bridges, kOutsideFirstLineWait, [this] { return ctx_.interrupts() > 0; });
+    const Waited waited = out_.wait_for_link_lines(bridges, kOutsideFirstLineWait, [this] { return ctx_.stop_requested(); });
     if (waited == Waited::Interrupted)
     {
         interrupted_before_start();
@@ -419,7 +670,7 @@ bool RunStart::wait_for_bridges(SimulationController& controller)
             waited = Waited::Done;
             break;
         }
-        if (ctx_.interrupts() > 0)
+        if (ctx_.stop_requested())
         {
             waited = check_done() ? Waited::Done : Waited::Interrupted;
             break;
@@ -490,7 +741,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     while (true)
     {
         const auto peerGeneration = controller.runtime().peer_generation();
-        if (ctx_.interrupts() > 0)
+        if (ctx_.stop_requested())
         {
             interrupted_before_start();
             return false;
@@ -512,12 +763,23 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         const bool late = !onlyManual && std::chrono::steady_clock::now() >= deadline;
         notes_.note_joined(controller, outcome_);
         tell_strangers(controller);
-        const int ended = participants_.look_at_children(true);
+        std::exception_ptr child_error;
+        const int ended = participants_.look_at_children(true, false, child_error);
         if (ended >= 0 && !late)
         {
             outcome_.end.failed_participant = outcome_.participants[static_cast<std::size_t>(ended)].name;
-            notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
+            try_notify(child_error, [&] {
+                notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
+            });
+            if (child_error)
+            {
+                std::rethrow_exception(child_error);
+            }
             return false;
+        }
+        if (child_error)
+        {
+            std::rethrow_exception(child_error);
         }
         if (fault_sim_.active())
         {
@@ -610,7 +872,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     {
         // A stop request and --timeout-ms end the start of a run with a participant started by
         // hand as they end the wait above.
-        if (config::waits_for_manual(ctx_.config) && ctx_.interrupts() > 0)
+        if (config::waits_for_manual(ctx_.config) && ctx_.stop_requested())
         {
             interrupted_before_start();
             return false;
@@ -619,12 +881,24 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         {
             return start_timed_out(manual_timed_out_);
         }
-        if (const int gone = participants_.gone_process(!gone_before_start(ctx_, controller).empty()); gone >= 0)
+        std::exception_ptr gone_error;
+        const int gone = participants_.gone_process(!gone_before_start(ctx_, controller).empty(), gone_error);
+        if (gone >= 0)
         {
             // A participant's process ended before the simulation started: as in the wait above.
             outcome_.end.failed_participant = outcome_.participants[static_cast<std::size_t>(gone)].name;
-            notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
+            try_notify(gone_error, [&] {
+                notes_.note_failed(outcome_, outcome_.end.failed_participant, "ended_before_start");
+            });
+            if (gone_error)
+            {
+                std::rethrow_exception(gone_error);
+            }
             return false;
+        }
+        if (gone_error)
+        {
+            std::rethrow_exception(gone_error);
         }
         if (fault_sim_.active())
         {
@@ -640,24 +914,36 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         out_.say("the simulation did not start: " + outcome_.start.error);
         return false;
     }
-    note_control(transport);
     {
         const std::lock_guard lock(shared_.found_mutex);
         outcome_.start.before_start_error = shared_.before_start_error;
     }
     if (!outcome_.start.before_start_error.empty())
     {
+        std::exception_ptr bs_err;
+        try_notify(bs_err, [&] { note_control(transport); });
         // It runs (every participant got to its first step), but not as it was to: ended here.
-        out_.say("the simulation started, but what was to be done before it failed (" + outcome_.start.before_start_error +
-            "): aborting it");
+        try_notify(bs_err, [&] {
+            out_.say("the simulation started, but what was to be done before it failed (" +
+                     outcome_.start.before_start_error + "): aborting it");
+        });
         // The time commands end before the abort wakes anyone who waits for the time: from then on
         // they are refused with how the simulation ended (the run's later detach() changes nothing).
-        ctx_.commands.detach(before_start_clause(outcome_.start.before_start_error));
+        try_notify(bs_err, [&] { ctx_.commands.detach(before_start_clause(outcome_.start.before_start_error)); });
         controller.abort();
         outcome_.end.simulation = SimulationEnd::Aborted;
         before_start_failed_ = true;
+        if (bs_err)
+        {
+            std::rethrow_exception(bs_err);
+        }
         return false;
     }
+    if (ctx_.plan.individual_initial_start && !confirm_initial_peer_startup(controller, transport, deadline))
+    {
+        return false;
+    }
+    note_control(transport);
     if (ctx_.plan.autonomous_batch_start)
     {
         RunControlsAccess::open_peer_stop_intake(ctx_.controls);
@@ -669,6 +955,10 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     else
     {
         ctx_.controls.set_phase(Phase::Running);
+        if (ctx_.plan.individual_initial_start)
+        {
+            controller.release_startup_guard();
+        }
     }
     out_.say("simulation running");
     // Every participant starts at virtual time 0.

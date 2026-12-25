@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,21 @@ public:
     /// Atomically returns all remaining queued event batches and stops queueing new ones.
     [[nodiscard]] std::vector<EventBatch> take_events_and_end();
 
+    struct ObservedSampleSummary
+    {
+        std::uint64_t count = 0;
+        std::shared_ptr<const control::Snapshot> first{};
+    };
+
+    /// First live sample accepted on the currently connected connection of `incarnation` for
+    /// participant `index` (cleared on disconnect, reconnect, or incarnation switch).
+    [[nodiscard]] std::shared_ptr<const control::Snapshot> current_connection_first_sample(
+        std::size_t index, std::string_view incarnation) const;
+
+    /// Total live sample count and first observed live sample for participant `index` across the
+    /// run (preserved even if the participant disconnects before startup confirmation completes).
+    [[nodiscard]] ObservedSampleSummary observed_samples(std::size_t index) const;
+
     /// The run ended at `end_ms` (RunTiming::sim_ms): the traffic, from each participant's last
     /// step that began before it; then the tap goes. Main thread, once.
     [[nodiscard]] RunTraffic finish(std::int64_t end_ms);
@@ -160,6 +176,12 @@ private:
         std::deque<std::shared_ptr<const control::AvailabilitySnapshot>> avail_history;
         /// Latest step virtual time seen from values_tap or availability_tap on this incarnation.
         SimTime last_step_time{};
+        /// First live sample accepted on the current active connection (cleared on disconnect/reconnect).
+        std::shared_ptr<const control::Snapshot> current_first_sample{};
+        /// First live sample ever observed for this participant in this run (never erased on disconnect).
+        std::shared_ptr<const control::Snapshot> first_observed_sample{};
+        /// Total live samples observed for this participant in this run (never erased on disconnect).
+        std::uint64_t total_samples = 0;
     };
 
     static void switch_incarnation_locked(Kept& kept, const std::string& incarnation);
@@ -170,7 +192,7 @@ private:
     control::Hub* hub_ = nullptr;
     SimDuration step_{1};
     Now now_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     // Guarded by mutex_:
     std::vector<Kept> kept_;
     std::vector<std::string> scenario_; ///< per participant: the agent whose samples the scenario gets; empty: no scenario runs

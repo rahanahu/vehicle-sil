@@ -2000,3 +2000,93 @@ TEST_CASE(peer_start_active_role_bridge_occupant_rejects_before_describe_and_on_
         CHECK(has_code(blocked.findings, "external-bus-connected", Severity::Error));
     }
 }
+
+TEST_CASE(peer_start_initial_run_entry_validates_interrupts_usage_and_feature_gates_before_spawn)
+{
+    const fs::path root = scratch("initial_run_entry");
+    const fs::path peer_dir = root / "diag";
+    const fs::path diag_exe = copy_helper(peer_dir, "diag");
+    // Executable without autonomous-batch-start in --describe features must be rejected by
+    // run_initial_individual_peer before any child spawn.
+    write_text(peer_dir / "desc.json", make_can_ecu_json("Diag", 10, ""));
+    write_text(peer_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + diag_exe.filename().string() +
+                   ", --out-file, desc.json]\n");
+
+    // 1. Pre-requested operator Stop on initial Run: 0 describes, 0 spawns, Stopped(0) without "run-stopping" error.
+    {
+        DescribeSpy spy;
+        runner::StopRequests stops;
+        stops.request(runner::stop_source::kStopCommand);
+        runner::RunControls controls(stops);
+        RunLent lent;
+        lent.controls = &controls;
+
+        IndividualStartRequest req;
+        req.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        IndividualInitialRunOptions opts;
+        opts.prepare.describe = spy.wrap(describe_by_running(5000ms, peer_dir));
+
+        const IndividualInitialRunResult res = run_initial_individual_peer(req, {}, {}, lent, {}, opts);
+        CHECK_EQ(spy.calls, std::size_t{0});
+        CHECK(res.report.result() == RunResult::Stopped);
+        CHECK_EQ(res.report.exit_code(), 0);
+        CHECK_EQ(res.report.errors(), std::size_t{0});
+        CHECK(controls.phase() == runner::Phase::Ended);
+    }
+
+    // 1b. Pre-requested TimeCommands "stop" on lent RunControls (stops.first() == 0): 0 describes, 0 spawns, Stopped(0).
+    {
+        DescribeSpy spy;
+        runner::StopRequests stops;
+        runner::RunControls controls(stops);
+        CHECK(controls.time().apply(runner::Command::make("stop"), "api").accepted);
+        RunLent lent;
+        lent.controls = &controls;
+
+        IndividualStartRequest req;
+        req.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        IndividualInitialRunOptions opts;
+        opts.prepare.describe = spy.wrap(describe_by_running(5000ms, peer_dir));
+
+        const IndividualInitialRunResult res = run_initial_individual_peer(req, {}, {}, lent, {}, opts);
+        CHECK_EQ(spy.calls, std::size_t{0});
+        CHECK(res.report.result() == RunResult::Stopped);
+        CHECK_EQ(res.report.exit_code(), 0);
+        CHECK_EQ(res.report.errors(), std::size_t{0});
+        CHECK(controls.phase() == runner::Phase::Ended);
+    }
+
+    // 2. Conflicting vehicle_config_path vs RunHost::config -> Usage(4) with 0 describes.
+    {
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.vehicle_config_path = "a.yaml";
+        req.registered_name = "Diag";
+        RunRequest rreq;
+        rreq.host.config = "b.yaml";
+        IndividualInitialRunOptions opts;
+        opts.prepare.describe = spy.wrap(describe_by_running(5000ms, peer_dir));
+
+        const IndividualInitialRunResult res = run_initial_individual_peer(req, rreq, {}, {}, {}, opts);
+        CHECK_EQ(spy.calls, std::size_t{0});
+        CHECK(res.report.result() == RunResult::Usage);
+        CHECK_EQ(res.report.exit_code(), 4);
+    }
+
+    // 3. Executable lacking autonomous-batch-start feature -> Rejected after 1 --describe with 0 spawns.
+    {
+        DescribeSpy spy;
+        IndividualStartRequest req;
+        req.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        IndividualInitialRunOptions opts;
+        opts.prepare.describe = spy.wrap(describe_by_running(5000ms, peer_dir));
+
+        const IndividualInitialRunResult res = run_initial_individual_peer(req, {}, {}, {}, {}, opts);
+        CHECK_EQ(spy.calls, std::size_t{1});
+        CHECK(res.preparation.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(res.preparation.findings, "feature-unsupported", Severity::Error));
+        CHECK(res.report.result() == RunResult::CheckFailed);
+        CHECK_EQ(res.report.exit_code(), 1);
+    }
+}

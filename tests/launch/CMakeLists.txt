@@ -362,7 +362,10 @@ endif()
 if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
   add_executable(vehicle_sil_launch_test_ecu run_test_ecu.cpp)
   target_include_directories(vehicle_sil_launch_test_ecu PRIVATE ${PROJECT_SOURCE_DIR}/tests/process)
-  target_link_libraries(vehicle_sil_launch_test_ecu PRIVATE vehicle_sil::simulation vehicle_sil_test_support)
+  target_link_libraries(vehicle_sil_launch_test_ecu PRIVATE vehicle_sil::simulation vehicle_sil::process vehicle_sil_test_support)
+  if(WIN32)
+    target_link_libraries(vehicle_sil_launch_test_ecu PRIVATE shell32)
+  endif()
   vehicle_sil_target_defaults(vehicle_sil_launch_test_ecu)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_test_ecu)
 
@@ -669,7 +672,9 @@ endif()
 # a parameter written in the window before the start is what each ECU's process sees in its step
 # at 0, and the values the hub has at the end are those of the last steps.
 if(TARGET vehicle_sil_launch_test_ecu)
-  add_executable(vehicle_sil_launch_control_test launch_control_test.cpp)
+  add_executable(vehicle_sil_launch_control_test
+    launch_control_test.cpp
+    launch_individual_start_test.cpp)
   target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::launch vehicle_sil::control SilKit::SilKit
                                                           vehicle_sil_test_support)
   if(VEHICLE_SIL_BUILD_CONTROL_SERVER)
@@ -677,10 +682,11 @@ if(TARGET vehicle_sil_launch_test_ecu)
     target_compile_definitions(vehicle_sil_launch_control_test PRIVATE VEHICLE_SIL_TEST_HAS_CONTROL_GRPC=1)
   endif()
   # The names of the topics (a hand-made agent says hello and writes what is no message),
-  # and runner internals for observing gate_wake_seq deterministically.
+  # internal launch use-case headers, and runner internals for observing gate_wake_seq deterministically.
   target_include_directories(vehicle_sil_launch_control_test PRIVATE
                              ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
                              ${PROJECT_SOURCE_DIR}/libs/core/src
+                             ${PROJECT_SOURCE_DIR}/libs/launch/src
                              ${PROJECT_SOURCE_DIR}/libs/process/src
                              ${PROJECT_SOURCE_DIR}/libs/runner/src)
   vehicle_sil_target_defaults(vehicle_sil_launch_control_test)
@@ -716,7 +722,12 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         individual_stop_preceding_faults_and_global_races
                         individual_stop_unresponsive_forced_and_unconfirmed
                         individual_stop_signals_and_cooperative_exit_codes
-                        individual_stop_handover_and_boundary_races)
+                        individual_stop_handover_and_boundary_races
+                        individual_initial_start_standalone_and_registered_standby
+                        individual_initial_start_unregistered_bus_revalidation_and_inputs
+                        individual_initial_start_pre_commit_exits_stop_and_zero_hold
+                        individual_initial_start_post_running_optional_and_scenario_exits
+                        individual_initial_start_stop_reaping_and_ordinary_stdin)
     add_test(NAME launch_control.${part}
              COMMAND vehicle_sil_launch_control_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
                      ${CMAKE_CURRENT_BINARY_DIR}/control $<TARGET_FILE:vehicle_sil_process_helper> ${part})

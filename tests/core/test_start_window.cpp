@@ -7,6 +7,7 @@
 #include "participant_runtime_probe.hpp"
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
+#include "time_gate.hpp"
 
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
@@ -1837,6 +1838,143 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
         CHECK(a.has_failed());
         a.stop("cleanup");
         b.stop("cleanup");
+        controller.stop("cleanup");
+    }
+}
+
+TEST_CASE(autonomous_startup_peer_obligation_commit_and_guard_release)
+{
+    // 0. Deterministic TimeGate model check: releasing a startup step-0 guard after an arbitrary
+    //    startup verification wall delay rebases unpaused step-0 pacing without counting startup
+    //    verification wait time as step or gate lateness.
+    {
+        using detail::TimeGate;
+        const auto w = [](int ms) { return TimeGate::Wall::time_point(std::chrono::milliseconds(ms)); };
+
+        TimeGate gate(1.0, 10ms, /*start_paused=*/false);
+        gate.guard_from(SimTime{}, w(0));
+        CHECK(gate.begin_step(SimTime{}, 10ms, w(10)));
+        CHECK(gate.guarded());
+        CHECK(gate.step_guarded());
+
+        // Startup checks ran for 490 ms past step 0's initial 10 ms deadline; guard holds lateness at 0.
+        CHECK_EQ(gate.state(w(500)).current_lateness.count(), 0);
+        gate.release_startup_guard(w(500));
+        CHECK(!gate.guarded());
+        CHECK(!gate.step_guarded());
+        CHECK(gate.release_at() == std::optional<TimeGate::Wall::time_point>(w(510)));
+
+        const TimeState at_release = gate.state(w(500));
+        CHECK_EQ(at_release.current_lateness.count(), 0);
+        CHECK_EQ(at_release.running_for.count(), 0);
+        CHECK_EQ(at_release.late_steps, std::uint64_t{0});
+
+        gate.released(w(510));
+        CHECK(gate.begin_step(SimTime{} + 10ms, 10ms, w(510)));
+        const TimeState step1 = gate.state(w(510));
+        CHECK_EQ(step1.max_gate_lateness.count(), 0);
+        CHECK_EQ(step1.max_lateness.count(), 0);
+        CHECK_EQ(step1.late_steps, std::uint64_t{0});
+    }
+
+    const InProcessRegistry registry;
+
+    // 1. Optional initial peer awaited at startup: guarded at step 0 during startup verification,
+    //    rejects commit when global_stop_pending is true without altering obligation, lowers
+    //    must_stay_running to false on commit, rebases unpaused step-0 pacing on
+    //    release_startup_guard(), still accepts intentional individual stop while Running, and
+    //    does not promote an unsolicited departure to a required failure.
+    for (const bool intentional_stop : {true, false})
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Diag"};
+        c.stop_at = 30ms;
+        // Use a slow initial speed (1 s per 10 ms step) while checking post-release lateness so
+        // 4-vCPU / TSan scheduling pauses never race a 10 ms deadline, then switch to fastest.
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = false, .speed = 0.01};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+        controller.guard_from(SimTime{});
+        CHECK(controller.is_peer_required_running("Diag"));
+
+        std::optional<ParticipantRuntime> diag;
+        diag.emplace(autonomous_batch_options("Diag", registry.uri, 10ms));
+        std::atomic<int> diag_steps{0};
+        diag->set_step_handler([&](SimTime, SimDuration) { diag_steps.fetch_add(1, std::memory_order_relaxed); });
+
+        std::thread td([&] { diag->start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        td.join();
+
+        CHECK(eventually([&] { return diag_steps.load() >= 1 && controller.time_state().step_guarded; }, 30s));
+        CHECK(controller.runtime().now() == SimTime{});
+
+        // Global stop pending rejects commit and preserves initial obligation.
+        CHECK(controller.commit_startup_peer_obligation("Diag", false, [] { return true; }).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.is_peer_required_running("Diag"));
+
+        // Commit optional post-startup obligation (must_stay_running = false).
+        const PeerStopAcceptResult committed =
+            controller.commit_startup_peer_obligation("Diag", false, [] { return false; });
+        CHECK(committed.status == PeerStopAcceptStatus::Accepted);
+        CHECK(!controller.is_peer_required_running("Diag"));
+
+        if (intentional_stop)
+        {
+            // Intentional individual stop remains valid on an optional peer while Running.
+            CHECK(controller.accept_individual_stop("Diag").status == PeerStopAcceptStatus::Accepted);
+            CHECK(diag->try_claim_stop("cooperative individual stop"));
+        }
+
+        diag->stop("depart");
+        diag.reset();
+        CHECK(controller.runtime().wait_for_peer(
+            "Diag", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Shutdown; },
+            scaled_timeout(30s)));
+        CHECK(!controller.failed_participant().has_value());
+        CHECK(controller.accept_individual_stop("Diag").status == PeerStopAcceptStatus::TargetNotRunning);
+
+        // Release startup guard: unpaused pacing rebases to now without counting startup wait time.
+        controller.release_startup_guard();
+        CHECK_EQ(controller.time_state().current_lateness.count(), 0);
+        controller.set_speed(std::nullopt);
+        CHECK(controller.wait_until_finished(scaled_timeout(30s)) == std::optional(orch::ParticipantState::Shutdown));
+        CHECK(controller.wall_time_to_stop_at().has_value());
+        controller.stop("done");
+    }
+
+    // 2. If the startup-awaited peer already left before commit_startup_peer_obligation(), the
+    //    commit must reject with TargetAlreadyLeft and preserve failed_participant().
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Diag"};
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime diag(autonomous_batch_options("Diag", registry.uri, 10ms));
+        diag.set_step_handler([](SimTime, SimDuration) {});
+        std::thread td([&] { diag.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        td.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        diag.report_failure("pre-commit departure");
+        CHECK(controller.runtime().wait_for_peer(
+            "Diag", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Error; },
+            scaled_timeout(30s)));
+
+        const PeerStopAcceptResult rejected = controller.commit_startup_peer_obligation("Diag", false);
+        CHECK(rejected.status == PeerStopAcceptStatus::TargetAlreadyLeft);
+        CHECK(rejected.failed_peer == "Diag");
+        CHECK(controller.is_peer_required_running("Diag"));
+        CHECK(controller.failed_participant() == std::optional<std::string>("Diag"));
+
+        controller.abort();
+        diag.stop("cleanup");
         controller.stop("cleanup");
     }
 }

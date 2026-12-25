@@ -7,6 +7,7 @@
 
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
@@ -122,6 +123,14 @@ enum class ControlLink
 /// "version_mismatch", "not_offered").
 [[nodiscard]] const char* control_link_name(ControlLink link);
 
+/// Unsolicited exit-0 classification for an optional managed participant while the simulation ran.
+enum class OptionalExitWarning : std::uint8_t
+{
+    None,
+    CleanShutdown,   ///< exited unexpectedly with code 0 after confirmed SIL Kit Shutdown
+    WithoutShutdown, ///< exited with code 0 mid-run without confirmed SIL Kit Shutdown
+};
+
 /// Requested every-step sampling (`--sample-every-step`) was not satisfied by the connected
 /// agent's reported PeerInfo `step` and `sample_period`.
 struct SampleEveryStepMismatch
@@ -205,6 +214,21 @@ struct ParticipantRun
     /// had begun a later step (HubTransportStats::late_messages): 0 for an agent that publishes
     /// within its steps.
     std::uint64_t control_late_messages = 0;
+    /// Non-zero Hub ConnectionId confirmed at startup (before Phase::Running opens); never
+    /// overwritten by later reconnects.
+    control::ConnectionId startup_connection_id = 0;
+    /// First live sample accepted on `startup_connection_id` (or observed before pre-commit exit).
+    std::optional<control::Snapshot> initial_sample{};
+    /// Total live samples accepted by the Hub for this participant during the run.
+    std::uint64_t observed_samples = 0;
+    /// Effective participant definition used to launch this participant.
+    std::optional<config::ParticipantConfig> effective_participant{};
+    /// Resolved working directory used to launch this participant (UTF-8).
+    std::string working_directory{};
+    /// Inspected virtual-time step period of this participant, when described.
+    std::optional<SimDuration> step{};
+    /// Optional managed participant unsolicited exit-0 warning classification while running.
+    OptionalExitWarning optional_exit_warning = OptionalExitWarning::None;
 };
 
 /// What the launcher read of the state of a bridge of --connect while it ran and what it made of it
@@ -308,6 +332,8 @@ struct OutcomeStart
     /// --timeout-ms counted from when the launcher began to wait for the participants (a run that
     /// waits for a participant someone starts by hand), not from the start.
     bool timeout_from_wait = false;
+    /// Pre-spawn revalidation findings when an initial single-peer start was rejected right before spawn.
+    std::vector<config::Finding> pre_spawn_findings{};
 };
 
 /// How the simulation ended and why: the part that tells the run's end (what ended it, who
@@ -361,6 +387,9 @@ struct OutcomeEnd
     /// The scenario was over (passed or failed) and the launcher stopped the simulation for it,
     /// at ScenarioRun::over_at (SimulationEnd::Ended).
     bool stopped_by_scenario = false;
+    /// The launcher stopped the simulation automatically because no virtual ECUs remained running
+    /// after an optional participant's unexpected exit without an active test (SimulationEnd::Ended).
+    bool ended_without_virtual_ecus = false;
 };
 
 /// Snapshot of the launcher's Control Hub SIL Kit transport counters (HubTransport::stats()),

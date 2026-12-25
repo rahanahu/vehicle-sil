@@ -299,6 +299,13 @@ public:
     [[nodiscard]] PeerStopAcceptResult check_individual_stop_commit(
         const std::function<bool()>& global_stop_pending = {}) const;
 
+    /// In autonomous_participants mode, atomically verifies under `(control_mutex_, peers_mutex_)`
+    /// that the controller and `participant` are still Running without preceding required failure
+    /// or global stop, then sets `participant`'s post-startup `must_stay_running` obligation.
+    [[nodiscard]] PeerStopAcceptResult commit_startup_peer_obligation(
+        const std::string& participant, bool must_stay_running,
+        const std::function<bool()>& global_stop_pending = {});
+
     /// Whether `participant` is currently required to stay running by PeerRecord monitoring.
     [[nodiscard]] bool is_peer_required_running(const std::string& participant) const;
 
@@ -384,6 +391,9 @@ public:
     /// wait. May be called before start(): the step at 0 is then held from the beginning.
     /// Clears/sets the guard at `t` (empty clears).
     void guard_from(std::optional<SimTime> t);
+    /// Clears a startup step-0 guard when entering Running, rebasing unpaused step-0 pacing so
+    /// pre-Running startup verification wall time is never counted as step lateness.
+    void release_startup_guard();
     /// Atomically pauses the time gate while held by the guard (scenario-to-manual handover).
     /// @returns false if no time_control, stop requested, not Running, a required participant
     /// failed, or the gate is already ended / not held / not guarded.

@@ -81,7 +81,8 @@ public:
     struct Watched
     {
         WatchResult result;
-        bool for_scenario = false; ///< the scenario was over: the watch stopped the simulation for it
+        bool for_scenario = false;      ///< the scenario was over: the watch stopped the simulation for it
+        bool for_optional_exit = false; ///< sole active optional virtual ECU exited and was reaped without an active test
     };
 
     /// Watches until the simulation is over (stopping or aborting it if it has to).

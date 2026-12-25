@@ -208,6 +208,14 @@ public:
     [[nodiscard]] virtual std::size_t waiting_events() const = 0;
 };
 
+/// Result returned by `RunObservers::revalidate_initial_peer` right before spawning an initial
+/// single-peer child process.
+struct InitialPeerRevalidation
+{
+    bool ok = true;
+    std::vector<config::Finding> findings{};
+};
+
 /// Where the run's control server listens (ControlEndpoint::start()).
 struct ControlServerInfo
 {
@@ -259,6 +267,12 @@ struct RunObservers
     std::function<PreparedDynamicScenario(const DynamicScenarioRequest& request, std::int64_t step_ms,
                                           std::optional<std::int64_t> current_sim_ms)>
         prepare_dynamic_scenario{};
+    /// Optional pre-spawn revalidation callback for `individual_initial_start` runs, invoked on
+    /// the main thread right before staging `--initial-inputs` and spawning the child process.
+    std::function<InitialPeerRevalidation()> revalidate_initial_peer{};
+    /// Internal test synchronization hook invoked once in `RunStart` after initial control
+    /// connection, Ready, and the 0 ns initial sample are observed and right before final commit.
+    std::function<void()> before_startup_commit{};
 };
 
 } // namespace vehicle_sil::runner

@@ -362,6 +362,175 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     return plan;
 }
 
+RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const RunChoices& choices,
+                                    const RunLimits& limits, bool control_server)
+{
+    config::TimingValues values;
+    values.stop_at_ms = choices.stop_at_ms;
+    values.late_tolerance_ms = choices.late_tolerance_ms;
+    values.speed = choices.speed;
+    values.start_timeout_ms = choices.start_timeout_ms;
+    values.stop_timeout_ms = choices.stop_timeout_ms;
+    if (choices.timeout)
+    {
+        values.timeout_ms = choices.timeout->count();
+    }
+    values.time_step_ms = input.fixed_config.time_step_ms;
+    if (!config::valid_timing_values(values))
+    {
+        throw std::invalid_argument("plan_individual_initial_run: timing values are outside their allowed ranges");
+    }
+    if (choices.after_scenario == config::AfterScenario::Pause || choices.record_after_fail.has_value())
+    {
+        throw std::invalid_argument("plan_individual_initial_run: static scenario options are not supported");
+    }
+    if (!choices.external_registry_uri.empty() || input.fixed_config.registry_uri.has_value() ||
+        config::registry_on_network(input.fixed_config))
+    {
+        throw std::invalid_argument("plan_individual_initial_run: external or network registry is not supported");
+    }
+    if (!input.fixed_config.faults.empty() || !choices.faults.empty())
+    {
+        throw std::invalid_argument("plan_individual_initial_run: CAN fault injection is not supported");
+    }
+    const config::ParticipantConfig& p = input.effective_participant;
+    if (p.name.empty() || !p.enabled || p.manual || p.role != config::ParticipantRole::Ecu || !p.describe ||
+        input.result.status != config::ParticipantStatus::Described || !input.result.ecu)
+    {
+        throw std::invalid_argument("plan_individual_initial_run: target must be an enabled, described standard ECU");
+    }
+    const config::SeenEcu seen(p, *input.result.ecu);
+    if (!seen.step() || *seen.step() <= SimDuration::zero() ||
+        !seen.takes(ecu_executable::kFeatureAutonomousBatchStart))
+    {
+        throw std::invalid_argument(
+            "plan_individual_initial_run: target must be a virtual-time ECU supporting autonomous-batch-start");
+    }
+    if (!config::valid_positive_millis(input.initial_timing.time_step_ms) ||
+        !config::stop_on_time_step(choices.stop_at_ms, input.initial_timing.time_step_ms) ||
+        (input.fixed_config.time_step_ms &&
+         !config::stop_on_time_step(choices.stop_at_ms, *input.fixed_config.time_step_ms)))
+    {
+        throw std::invalid_argument("plan_individual_initial_run: stop_at_ms is not aligned with the planned time step");
+    }
+    if (choices.samples.mode == SamplesSelection::Mode::Participants)
+    {
+        if (choices.samples.participants.empty())
+        {
+            throw std::invalid_argument("plan_individual_initial_run: samples participant list cannot be empty");
+        }
+        for (const std::string& name : choices.samples.participants)
+        {
+            if (name != p.name)
+            {
+                throw std::invalid_argument("plan_individual_initial_run: samples names non-active participant '" +
+                                            name + "'");
+            }
+            if (!seen.control() || seen.control()->transport != "silkit" ||
+                seen.control()->wire_version != static_cast<int>(control::wire::kVersion) ||
+                !seen.takes(ecu_executable::kFeatureSampleEveryStep))
+            {
+                throw std::invalid_argument("plan_individual_initial_run: participant '" + name +
+                                            "' does not support --sample-every-step over silkit control");
+            }
+        }
+    }
+
+    RunPlan plan;
+    plan.individual_initial_start = true;
+    plan.fixed_config = std::move(input.fixed_config);
+
+    config::SimulationConfig view_config;
+    view_config.variant = plan.fixed_config->variant;
+    view_config.params = plan.fixed_config->params;
+    view_config.time_step_ms = plan.fixed_config->time_step_ms;
+    view_config.networks = plan.fixed_config->networks;
+    view_config.participants.push_back(std::move(input.effective_participant));
+
+    plan.check.file = std::move(input.file);
+    plan.check.findings = std::move(input.findings);
+    plan.check.run_timing = input.initial_timing;
+    plan.check.stop_at_ms = choices.stop_at_ms;
+    plan.check.checked_speed = choices.speed;
+    plan.check.checked_start_paused = choices.start_paused;
+    plan.check.checked_after_scenario = choices.after_scenario;
+    plan.check.start_timeout_ms = choices.start_timeout_ms;
+    plan.check.stop_timeout_ms = choices.stop_timeout_ms;
+    plan.check.config = std::move(view_config);
+    plan.check.participants.push_back(std::move(input.result));
+
+    plan.members.resize(1);
+    plan.recorded_variables = choices.recorded_variables;
+    plan.record_events = choices.record_events;
+    plan.record_can = choices.record_can;
+    plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : can_log::kDefaultCanMaxBytes;
+    plan.allow_scenarios = choices.allow_scenarios;
+    plan.live_can = choices.live_can;
+    for (const config::NetworkConfig& net : plan.fixed_config->networks)
+    {
+        if (net.valid && net.kind == NetworkKind::Can)
+        {
+            plan.can_networks.push_back(net.name);
+        }
+    }
+
+    if (input.sample_every_step)
+    {
+        plan.members[0].sample_every_step = true;
+    }
+    const auto merge_mask = [&](const std::vector<bool>& mask) {
+        if (!mask.empty() && mask[0])
+        {
+            plan.members[0].sample_every_step = true;
+        }
+    };
+    if (plan.allow_scenarios)
+    {
+        merge_mask(scenario::sample_every_step_all_participants(plan.check));
+    }
+    if (!choices.timeline.empty() && !plan.recorded_variables.empty())
+    {
+        merge_mask(scenario::sample_every_step_participants(plan.check, plan.recorded_variables));
+    }
+    if (choices.samples.mode == SamplesSelection::Mode::EveryStep)
+    {
+        merge_mask(scenario::sample_every_step_all_participants(plan.check));
+    }
+    else if (choices.samples.mode == SamplesSelection::Mode::Participants)
+    {
+        plan.members[0].sample_every_step = true;
+    }
+
+    plan.base = std::move(input.participant_base);
+    plan.stop_at_ms = choices.stop_at_ms;
+    plan.start_timeout_ms = choices.start_timeout_ms;
+    plan.stop_timeout_ms = choices.stop_timeout_ms;
+    plan.collect_control_metrics = choices.collect_control_metrics;
+    plan.after_scenario = choices.after_scenario;
+    plan.timing = input.initial_timing;
+    plan.timing.speed = config::planned_speed(plan.check.time_lock, choices.speed, {});
+    plan.timing.late_tolerance_ms = choices.late_tolerance_ms;
+    plan.timing.coarse_step_checked = std::any_of(
+        plan.check.findings.begin(), plan.check.findings.end(),
+        [](const config::Finding& f) { return f.code == "coarse-time-step"; });
+    plan.strict = choices.strict;
+    plan.control_server = control_server;
+    plan.holds_before_start = choices.start_paused && control_server;
+    plan.autonomous_batch_start = true;
+    plan.initial_working_directory = std::move(input.working_directory);
+    plan.initial_mapped_variables = std::move(input.mapped_variables);
+    plan.initial_inputs = std::move(input.initial_inputs);
+    plan.log_dir = choices.log_dir;
+    plan.timeline = process::path_from_utf8(choices.timeline);
+    plan.timeline_shown = choices.timeline;
+    plan.poll = limits.poll;
+    plan.outside_lost_after = limits.outside_lost_after;
+    plan.timeout = choices.timeout;
+    plan.control_hello_timeout = limits.control_hello_timeout;
+    plan.ecu_start_margin = limits.ecu_start_margin;
+    return plan;
+}
+
 RunOutcome planned_outcome(const RunPlan& plan)
 {
     const config::SimulationConfig& config = plan.config();
@@ -400,6 +569,18 @@ RunOutcome planned_outcome(const RunPlan& plan)
             run.for_network = plan.members[i].outside->network;
         }
         run.line = p.line;
+        if (p.enabled)
+        {
+            run.effective_participant = p;
+        }
+        if (p.describe && i < check.participants.size() && check.participants[i].ecu)
+        {
+            run.step = config::SeenEcu(p, *check.participants[i].ecu).step();
+        }
+        if (plan.individual_initial_start && i == 0 && !plan.initial_working_directory.empty())
+        {
+            run.working_directory = plan.initial_working_directory;
+        }
     }
     for (const config::NetworkOutside& o : check.outside)
     {

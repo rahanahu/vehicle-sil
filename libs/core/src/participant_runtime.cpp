@@ -1925,6 +1925,67 @@ PeerStopAcceptResult ParticipantRuntime::check_individual_stop_commit(
     return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
 }
 
+PeerStopAcceptResult ParticipantRuntime::commit_startup_peer_obligation(
+    const std::string& target, bool must_stay_running, const std::vector<std::string>& preferred_order,
+    const std::function<bool()>& global_stop_pending)
+{
+    if (lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    const std::scoped_lock lock(control_mutex_, peers_mutex_);
+    if (stop_requested_ || failed_)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    if (const auto self_it = peers_.find(options_.participant_name);
+        self_it != peers_.end() && self_it->second.status.state &&
+        *self_it->second.status.state != orch::ParticipantState::Running)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    const auto check_failed = [&](const std::string& name, const PeerRecord& record)
+        -> std::optional<PeerStopAcceptResult> {
+        if (!record.must_stay_running || !has_finished(record.status))
+        {
+            return std::nullopt;
+        }
+        if (name == target)
+        {
+            return PeerStopAcceptResult{PeerStopAcceptStatus::TargetAlreadyLeft, name};
+        }
+        return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, name};
+    };
+    for (const auto& name : preferred_order)
+    {
+        if (const auto it = peers_.find(name); it != peers_.end())
+        {
+            if (auto res = check_failed(name, it->second))
+            {
+                return *res;
+            }
+        }
+    }
+    for (const auto& [name, record] : peers_)
+    {
+        if (auto res = check_failed(name, record))
+        {
+            return *res;
+        }
+    }
+    const auto target_it = peers_.find(target);
+    if (target_it == peers_.end() || !is_running(target_it->second.status))
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
+    }
+    if (global_stop_pending && global_stop_pending())
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    target_it->second.must_stay_running = must_stay_running;
+    return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
+}
+
 std::vector<std::string> ParticipantRuntime::peer_names() const
 {
     const std::lock_guard lock(peers_mutex_);

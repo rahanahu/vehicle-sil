@@ -107,7 +107,12 @@
 
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/peer/peer.hpp"
+#include "vehicle_sil/process/paths.hpp"
 #include "vehicle_sil/simulation/ecu_main.hpp"
+
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -134,6 +139,68 @@ namespace {
 // the process with this code (stop-exit). A hang-after-end ECU sets it in its first step.
 constexpr int kStopDefault = -2;
 volatile std::sig_atomic_t g_stop_code = kStopDefault;
+std::atomic<bool> g_clean_stop_exit_zero{false};
+volatile const char g_test_binary_stamp[] = "VEHICLE_SIL_TEST_BINARY_STAMP_0";
+
+void write_path_atomic(const std::filesystem::path& path, const std::string& content)
+{
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    static std::atomic<std::uint64_t> seq{0};
+    std::filesystem::path tmp = path;
+    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(++seq);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+    }
+#ifdef _WIN32
+    if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        throw std::runtime_error("MoveFileExW failed for " + vehicle_sil::process::utf8_from_path(path));
+    }
+#else
+    std::filesystem::rename(tmp, path);
+#endif
+}
+
+std::vector<std::string> utf8_command_line_args(int argc, char** argv)
+{
+#ifdef _WIN32
+    int wargc = 0;
+    if (LPWSTR* const wargv = ::CommandLineToArgvW(::GetCommandLineW(), &wargc); wargv != nullptr)
+    {
+        std::vector<std::string> out;
+        out.reserve(static_cast<std::size_t>(wargc));
+        for (int i = 0; i < wargc; ++i)
+        {
+            const int len = ::WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+            if (len > 1)
+            {
+                std::string s(static_cast<std::size_t>(len - 1), '\0');
+                ::WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), len - 1, nullptr, nullptr);
+                out.push_back(std::move(s));
+            }
+            else
+            {
+                out.emplace_back();
+            }
+        }
+        ::LocalFree(wargv);
+        return out;
+    }
+#endif
+    std::vector<std::string> out;
+    out.reserve(static_cast<std::size_t>(argc > 0 ? argc : 0));
+    for (int i = 0; i < argc; ++i)
+    {
+        out.emplace_back(argv[i] != nullptr ? argv[i] : "");
+    }
+    return out;
+}
 
 #ifdef _WIN32
 BOOL WINAPI on_stop(DWORD event)
@@ -492,6 +559,11 @@ public:
             {
                 in >> clean_stop_on_file_;
             }
+            else if (word == "clean-exit0-on-file")
+            {
+                in >> clean_stop_on_file_;
+                clean_stop_exit_zero_ = true;
+            }
             else if (word == "clean-stop-at-ms")
             {
                 in >> clean_stop_at_;
@@ -631,6 +703,10 @@ public:
                 clean_stop_watcher_ = std::thread([this] {
                     if (wait_for_file(clean_stop_on_file_, &stop_watchers_))
                     {
+                        if (clean_stop_exit_zero_)
+                        {
+                            g_clean_stop_exit_zero.store(true, std::memory_order_release);
+                        }
                         peer_->request_stop("test clean stop");
                     }
                 });
@@ -817,6 +893,7 @@ private:
     std::string exit_on_file_;
     int exit_on_file_code_ = 0;
     std::string clean_stop_on_file_;
+    bool clean_stop_exit_zero_ = false;
     std::atomic<bool> stop_watchers_{false};
     std::thread exit_watcher_;
     std::thread clean_stop_watcher_;
@@ -890,6 +967,7 @@ private:
 
 int main(int argc, char** argv)
 {
+    (void)g_test_binary_stamp[0];
     if (argc == 4 && std::string(argv[1]) == "--autonomous")
     {
         vehicle_sil::ParticipantRuntimeOptions options;
@@ -911,12 +989,76 @@ int main(int argc, char** argv)
     static char no_control[] = "--no-control";
     bool describe = false;
     std::string name = "TestEcu";
+    std::string initial_inputs_arg;
     for (int i = 1; i < argc; ++i)
     {
         describe = describe || std::string(argv[i]) == "--describe";
         if (std::string(argv[i]) == "--name" && i + 1 < argc)
         {
             name = argv[i + 1];
+        }
+        else if (std::string(argv[i]) == "--initial-inputs" && i + 1 < argc)
+        {
+            initial_inputs_arg = argv[i + 1];
+        }
+        else if (std::string_view(argv[i]).rfind("--initial-inputs=", 0) == 0)
+        {
+            initial_inputs_arg = std::string(std::string_view(argv[i]).substr(17));
+        }
+    }
+    if (std::ifstream inv_cfg("test-ecu-record-invocations"); inv_cfg)
+    {
+        std::string inv_dir_text;
+        std::getline(inv_cfg, inv_dir_text);
+        if (!inv_dir_text.empty() && inv_dir_text.back() == '\r')
+        {
+            inv_dir_text.pop_back();
+        }
+        if (!inv_dir_text.empty())
+        {
+            static std::atomic<std::uint64_t> inv_seq{0};
+#ifdef _WIN32
+            const long self_pid = static_cast<long>(GetCurrentProcessId());
+#else
+            const long self_pid = static_cast<long>(::getpid());
+#endif
+            const auto stamp_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            const std::uint64_t seq = inv_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+            std::error_code ec;
+            const std::filesystem::path cwd_now = std::filesystem::canonical(std::filesystem::current_path(), ec);
+            const std::filesystem::path shown_cwd = ec ? std::filesystem::current_path() : cwd_now;
+            const std::vector<std::string> utf8_args = utf8_command_line_args(argc, argv);
+            std::string utf8_initial_inputs = initial_inputs_arg;
+            for (std::size_t i = 1; i < utf8_args.size(); ++i)
+            {
+                if (utf8_args[i] == "--initial-inputs" && i + 1 < utf8_args.size())
+                {
+                    utf8_initial_inputs = utf8_args[i + 1];
+                }
+                else if (std::string_view(utf8_args[i]).rfind("--initial-inputs=", 0) == 0)
+                {
+                    utf8_initial_inputs = std::string(std::string_view(utf8_args[i]).substr(17));
+                }
+            }
+            std::ostringstream rec;
+            rec << "pid=" << self_pid << "\n"
+                << "mode=" << (describe ? "describe" : "spawn") << "\n"
+                << "name=" << name << "\n"
+                << "cwd=" << vehicle_sil::process::shown_path(shown_cwd) << "\n"
+                << "initial_inputs=" << utf8_initial_inputs << "\n"
+                << "argv0=" << (!utf8_args.empty() ? utf8_args[0] : "") << "\n";
+            for (std::size_t i = 1; i < utf8_args.size(); ++i)
+            {
+                rec << "arg=" << utf8_args[i] << "\n";
+            }
+            const std::filesystem::path inv_dir = vehicle_sil::process::path_from_utf8(inv_dir_text);
+            std::filesystem::create_directories(inv_dir, ec);
+            const std::filesystem::path rec_file =
+                inv_dir / (std::to_string(self_pid) + "_" + std::to_string(stamp_ns) + "_" + std::to_string(seq) + ".rec");
+            write_path_atomic(rec_file, rec.str());
         }
     }
     std::string wait_before_connect;
@@ -980,6 +1122,7 @@ int main(int argc, char** argv)
 #else
     std::signal(SIGTERM, on_stop);
 #endif
-    return vehicle_sil::ecu_main<TestEcu>(static_cast<int>(args.size()), args.data(),
-                                          {.name = "TestEcu", .step = std::chrono::milliseconds(step)}, !describe);
+    const int rc = vehicle_sil::ecu_main<TestEcu>(static_cast<int>(args.size()), args.data(),
+                                                  {.name = "TestEcu", .step = std::chrono::milliseconds(step)}, !describe);
+    return (!describe && g_clean_stop_exit_zero.load(std::memory_order_acquire)) ? 0 : rc;
 }

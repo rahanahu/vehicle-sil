@@ -540,6 +540,13 @@ private:
     [[nodiscard]] PeerStopAcceptResult check_individual_stop_commit(
         const std::vector<std::string>& preferred_order,
         const std::function<bool()>& global_stop_pending = {}) const;
+    /// Controller-only: under `(control_mutex_, peers_mutex_)`, verifies the controller and
+    /// `target` are still Running without preceding required failure or global stop, then sets
+    /// `target`'s post-startup `must_stay_running` monitoring obligation atomically.
+    [[nodiscard]] PeerStopAcceptResult commit_startup_peer_obligation(
+        const std::string& target, bool must_stay_running,
+        const std::vector<std::string>& preferred_order,
+        const std::function<bool()>& global_stop_pending = {});
 
     struct PeerRecord
     {

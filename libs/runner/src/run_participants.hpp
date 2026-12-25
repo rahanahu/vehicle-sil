@@ -205,6 +205,7 @@ class RunParticipants
 public:
     /// `base`: the directory of the configuration file (the participants' working directory).
     RunParticipants(const RunContext& ctx, RunOutput& out, RunOutcome& outcome, std::filesystem::path base);
+    ~RunParticipants();
 
     /// Participant `i` is part of this run: the launcher started its process, or someone starts it
     /// by hand (manual).
@@ -239,6 +240,7 @@ public:
     /// required one or bridge (stops_run()) among them (or -1). With `bridges_only`, it looks at
     /// the bridges alone and leaves the others for a later look.
     int look_at_children(bool before_start, bool bridges_only = false);
+    int look_at_children(bool before_start, bool bridges_only, std::exception_ptr& error);
 
     /// Fixed slot index for `name`, or nullopt if unknown.
     [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const;
@@ -248,6 +250,29 @@ public:
     /// The watch must judge the recorded exit before reporting it.
     [[nodiscard]] bool poll_child_exit_now(std::size_t i);
     void emit_child_exit(const ParticipantRun& run, std::exception_ptr& error);
+    void record_startup_incarnation(std::size_t i, std::string incarnation);
+    void begin_optional_reap(std::size_t i, std::chrono::steady_clock::time_point deadline);
+
+    struct OptionalReapFailure
+    {
+        std::string participant{};
+        std::string reason{};
+    };
+    struct OptionalReapStep
+    {
+        std::optional<OptionalReapFailure> failure{};
+        bool reaped_post_start_abnormal = false;
+    };
+    [[nodiscard]] OptionalReapStep step_optional_child_reaps(
+        SimulationController& controller, control::Hub& hub, std::chrono::steady_clock::time_point now,
+        std::exception_ptr& error);
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> earliest_optional_reap_deadline() const noexcept;
+    [[nodiscard]] bool has_active_virtual_ecu() const noexcept;
+    [[nodiscard]] bool has_post_start_virtual_ecu() const noexcept;
+    [[nodiscard]] bool should_close_for_optional_exit() const noexcept
+    {
+        return close_on_sole_optional_exit_ && !has_active_virtual_ecu();
+    }
 
     /// Whether a single individual peer operation is currently in flight (not yet handed over).
     [[nodiscard]] bool has_active_peer_stop() const noexcept
@@ -306,6 +331,7 @@ public:
     /// has left the simulation (`left`), waiting a moment for its process (SIL Kit may see the
     /// connection end before the process can be waited for). -1 if none ended.
     [[nodiscard]] int gone_process(bool left);
+    [[nodiscard]] int gone_process(bool left, std::exception_ptr& error);
 
     /// Ensures the per-run POSIX socket directory exists (when the registry is local) and returns
     /// its path (empty on Windows or for network registries).
@@ -330,6 +356,12 @@ private:
     void show_manual(const config::ParticipantConfig& p, const std::filesystem::path& executable,
                      const std::string& written_executable, const std::vector<std::string>& arguments,
                      const std::filesystem::path& workDir);
+    [[nodiscard]] StartTask assemble_start_task(std::size_t i, std::vector<std::string> arguments,
+                                                const std::filesystem::path& executable,
+                                                const std::filesystem::path& participantWorkDir, bool bridge,
+                                                const std::string& listen_value);
+    void cleanup_initial_input_file(std::size_t i) noexcept;
+    void cleanup_all_initial_input_files() noexcept;
     [[nodiscard]] bool required_running(std::exception_ptr& error);
     /// Waits up to `timeout` until `done()` using bounded 1 -> 2 -> 4 -> 5 ms backoff; stops
     /// waiting once more than `interrupts_allowed` interrupts have come.
@@ -353,6 +385,10 @@ private:
     RunOutcome& outcome_; ///< the main thread's
     std::filesystem::path base_;
     RunSocketDir socket_dir_; ///< before children_: destroyed after children_ are killed and reaped
+    std::vector<std::filesystem::path> initial_input_files_;
+    std::vector<std::string> startup_incarnations_;
+    std::vector<std::optional<std::chrono::steady_clock::time_point>> optional_reap_deadlines_;
+    bool close_on_sole_optional_exit_ = false;
     std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads
     std::vector<std::unique_ptr<process::Process>> children_;
     std::optional<ActivePeerOp> active_op_{}; ///< at most 1 in-flight individual op; destroyed on completion

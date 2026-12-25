@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "run_participants.hpp"
 #include "run_faults.hpp"
+#include "time_commands_internal.hpp"
 
+#include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
+#include "vehicle_sil/process/paths.hpp"
 #include "vehicle_sil/runner/detail/run_words.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 
@@ -12,13 +16,24 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <exception>
+#include <random>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <dirent.h>
@@ -192,6 +207,117 @@ std::string command_text(const std::filesystem::path& executable, const std::vec
         out += plain ? argument : "'" + argument + "'";
     }
     return out;
+}
+
+std::string new_initial_inputs_nonce()
+{
+    static std::atomic<std::uint64_t> seq{0};
+    std::random_device device;
+    const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::uint64_t value = (std::uint64_t{device()} << 32) ^ std::uint64_t{device()};
+    value ^= now * 0x9E3779B97F4A7C15ULL;
+    value ^= seq.fetch_add(1, std::memory_order_relaxed) * 0x94D049BB133111EBULL;
+    char text[24];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(text);
+}
+
+std::optional<std::filesystem::path> write_initial_inputs_temp_file(const control::wire::Bytes& bytes,
+                                                                    std::string& error_out)
+{
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (ec || dir.empty())
+    {
+        error_out = "cannot locate system temporary directory for initial inputs";
+        return std::nullopt;
+    }
+    for (int attempt = 0; attempt < 32; ++attempt)
+    {
+        const std::filesystem::path candidate = dir / ("vsil-init-inputs-" + new_initial_inputs_nonce() + ".bin");
+#ifdef _WIN32
+        const HANDLE h = ::CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE || h == nullptr)
+        {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS)
+            {
+                continue;
+            }
+            error_out = "cannot create temporary initial-inputs file (Win32 error " + std::to_string(err) + ")";
+            return std::nullopt;
+        }
+        std::size_t offset = 0;
+        bool write_ok = true;
+        while (offset < bytes.size())
+        {
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - offset, 1u << 20));
+            DWORD written = 0;
+            if (!::WriteFile(h, bytes.data() + offset, chunk, &written, nullptr) || written == 0)
+            {
+                write_ok = false;
+                break;
+            }
+            offset += written;
+        }
+        ::CloseHandle(h);
+        if (!write_ok)
+        {
+            std::filesystem::remove(candidate, ec);
+            error_out = "cannot write temporary initial-inputs file";
+            return std::nullopt;
+        }
+        return candidate;
+#else
+        int fd = -1;
+        do
+        {
+            fd = ::open(candidate.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0)
+        {
+            if (errno == EEXIST)
+            {
+                continue;
+            }
+            error_out = "cannot create temporary initial-inputs file: " +
+                        std::error_code(errno, std::generic_category()).message();
+            return std::nullopt;
+        }
+        std::size_t offset = 0;
+        bool write_ok = true;
+        while (offset < bytes.size())
+        {
+            const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                write_ok = false;
+                break;
+            }
+            if (n == 0)
+            {
+                write_ok = false;
+                break;
+            }
+            offset += static_cast<std::size_t>(n);
+        }
+        const int close_rc = ::close(fd);
+        if (!write_ok || close_rc != 0)
+        {
+            std::filesystem::remove(candidate, ec);
+            error_out = "cannot write temporary initial-inputs file";
+            return std::nullopt;
+        }
+        return candidate;
+#endif
+    }
+    error_out = "cannot allocate unique temporary initial-inputs file";
+    return std::nullopt;
 }
 
 #ifndef _WIN32
@@ -600,8 +726,72 @@ std::vector<StartSlot> run_start_tasks(const std::vector<StartTask>& tasks, cons
 RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutcome& outcome, std::filesystem::path base) :
   ctx_(ctx), out_(out), outcome_(outcome), base_(std::move(base))
 {
-    gates_.resize(ctx.config.participants.size());
-    children_.resize(ctx.config.participants.size());
+    const std::size_t n = ctx.config.participants.size();
+    initial_input_files_.resize(n);
+    startup_incarnations_.resize(n);
+    optional_reap_deadlines_.resize(n);
+    gates_.resize(n);
+    children_.resize(n);
+}
+
+RunParticipants::~RunParticipants()
+{
+    cleanup_all_initial_input_files();
+}
+
+void RunParticipants::cleanup_initial_input_file(std::size_t i) noexcept
+{
+    if (i < initial_input_files_.size() && !initial_input_files_[i].empty())
+    {
+        std::error_code ignored;
+        std::filesystem::remove(initial_input_files_[i], ignored);
+        initial_input_files_[i].clear();
+    }
+}
+
+void RunParticipants::cleanup_all_initial_input_files() noexcept
+{
+    for (std::size_t i = 0; i < initial_input_files_.size(); ++i)
+    {
+        cleanup_initial_input_file(i);
+    }
+}
+
+StartTask RunParticipants::assemble_start_task(std::size_t i, std::vector<std::string> arguments,
+                                               const std::filesystem::path& executable,
+                                               const std::filesystem::path& participantWorkDir, bool bridge,
+                                               const std::string& listen_value)
+{
+    const config::ParticipantConfig& p = ctx_.config.participants[i];
+    StartTask task;
+    task.participant_index = i;
+    task.stops_on_failure = p.required || bridge || ctx_.plan.individual_initial_start;
+    task.cooperative_stop_stdin = ctx_.plan.autonomous_batch_start && !bridge && p.describe;
+    task.executable = executable;
+    task.arguments = std::move(arguments);
+    // A bridge in its own directory (bridge_working_directory()), a peer-referenced participant
+    // in its peer definition file's directory, and a direct participant in the configuration
+    // file's directory (honoring a pre-verified canonical working directory on individual initial start).
+    if (bridge)
+    {
+        task.working_directory = config::bridge_working_directory(executable);
+    }
+    else if (ctx_.plan.individual_initial_start && i == 0 && !ctx_.plan.initial_working_directory.empty())
+    {
+        task.working_directory = without_dots(process::path_from_utf8(ctx_.plan.initial_working_directory));
+    }
+    else
+    {
+        task.working_directory = participantWorkDir;
+    }
+    outcome_.participants[i].working_directory = process::utf8_from_path(task.working_directory);
+    task.environment.emplace_back(kListenOnNetworkVariable, listen_value);
+    task.environment.emplace_back("VEHICLE_SIL_COOPERATIVE_STOP_STDIN", task.cooperative_stop_stdin ? "1" : "0");
+#ifndef _WIN32
+    task.environment.emplace_back(kSocketDirectoryVariable, socket_dir_.path());
+#endif
+    task.gate = std::make_shared<ChildOutputGate>([this, i](std::string_view line) { out_.on_line(i, line); });
+    return task;
 }
 
 template <class Done>
@@ -683,6 +873,104 @@ bool RunParticipants::start_children_with(
     };
 
     const auto workDir = without_dots(std::filesystem::absolute(base_));
+    if (ctx_.plan.individual_initial_start && which == Which::Others)
+    {
+        const auto note_pre_spawn_interrupt = [this] {
+            ctx_.note_interrupt(outcome_.end);
+            out_.say(outcome_.end.stop_text() + " before the simulation started");
+        };
+        if (ctx_.stop_requested())
+        {
+            note_pre_spawn_interrupt();
+            return false;
+        }
+        if (ctx_.observers.revalidate_initial_peer)
+        {
+            InitialPeerRevalidation reval = ctx_.observers.revalidate_initial_peer();
+            if (ctx_.stop_requested())
+            {
+                note_pre_spawn_interrupt();
+                return false;
+            }
+            if (!reval.ok)
+            {
+                outcome_.start.pre_spawn_findings = std::move(reval.findings);
+                if (outcome_.start.pre_spawn_findings.empty())
+                {
+                    outcome_.start.error = "pre-spawn revalidation rejected individual peer start";
+                }
+                return false;
+            }
+        }
+        if (!ctx_.plan.initial_inputs.empty() && !outcome_.participants.empty())
+        {
+            std::vector<control::Write> actual_writes;
+            actual_writes.reserve(ctx_.plan.initial_inputs.size());
+            std::string stage_err;
+            for (control::Write w : ctx_.plan.initial_inputs)
+            {
+                if (ctx_.plan.initial_mapped_variables)
+                {
+                    if (const auto conv_err = ctx_.plan.initial_mapped_variables->to_actual(w))
+                    {
+                        stage_err = "initial input '" + w.name + "': " + *conv_err;
+                        break;
+                    }
+                }
+                actual_writes.push_back(std::move(w));
+            }
+            control::wire::Bytes encoded;
+            if (stage_err.empty())
+            {
+                control::wire::CommandMessage msg;
+                msg.session = 0;
+                msg.command.seq = 0;
+                msg.command.writes = std::move(actual_writes);
+                msg.command.at = std::nullopt;
+                msg.command.late = control::LatePolicy::Reject;
+                if (!control::wire::encode_command(msg, encoded))
+                {
+                    stage_err = "encoded initial inputs exceed the wire message size limit";
+                }
+            }
+            if (stage_err.empty())
+            {
+                if (auto path = write_initial_inputs_temp_file(encoded, stage_err))
+                {
+                    initial_input_files_[0] = std::move(*path);
+                }
+            }
+            if (!stage_err.empty())
+            {
+                ParticipantRun& run = outcome_.participants[0];
+                run.start_error = stage_err;
+                outcome_.end.failed_participant = run.name;
+                cleanup_initial_input_file(0);
+                std::exception_ptr notify_error;
+                try_notify(notify_error, [&] {
+                    out_.event([&](RunEvents& stream) { stream.participant_not_started(run.name, run.start_error); });
+                });
+                try_notify(notify_error, [&] { out_.say(run.name + " could not be started: " + run.start_error); });
+                if (notify_error)
+                {
+                    std::rethrow_exception(notify_error);
+                }
+                return false;
+            }
+        }
+    }
+    struct CleanupUnclaimedInitialInputs
+    {
+        RunParticipants& owner;
+        bool committed = false;
+        ~CleanupUnclaimedInitialInputs()
+        {
+            if (!committed)
+            {
+                owner.cleanup_all_initial_input_files();
+            }
+        }
+    } unstarted_inputs_guard{*this};
 #ifndef _WIN32
     if (!config::registry_on_network(ctx_.config))
     {
@@ -738,6 +1026,11 @@ bool RunParticipants::start_children_with(
             arguments = participant_arguments(ctx_.config, p, uri, ctx_.holds(), ctx_.plan.members[i].sample_every_step,
                                               ctx_.plan.start_timeout_ms, ctx_.plan.stop_timeout_ms,
                                               ctx_.plan.ecu_start_margin.count(), ctx_.plan.autonomous_batch_start);
+            if (i < initial_input_files_.size() && !initial_input_files_[i].empty())
+            {
+                arguments.emplace_back(ecu_executable::kInitialInputsArgument);
+                arguments.push_back(process::utf8_from_path(initial_input_files_[i]));
+            }
         }
         const std::filesystem::path& checked_executable = ctx_.check.participants[i].executable;
         const std::filesystem::path participantWorkDir =
@@ -755,29 +1048,8 @@ bool RunParticipants::start_children_with(
         }
 
         const std::filesystem::path executable = normalize_participant_executable(checked_executable);
-        StartTask task;
-        task.participant_index = i;
-        task.stops_on_failure = p.required || bridge;
-        task.cooperative_stop_stdin = ctx_.plan.autonomous_batch_start && !bridge && p.describe;
-        task.executable = executable;
-        task.arguments = std::move(arguments);
-        // A bridge in its own directory (bridge_working_directory()), a peer-referenced participant
-        // in its peer definition file's directory, and a direct participant in the configuration
-        // file's directory.
-        task.working_directory = bridge ? config::bridge_working_directory(executable) : participantWorkDir;
-        // Always, so that the value decides and not one that the launcher inherited: "1" if other
-        // computers may reach the registry, although these participants connect to it at a loopback
-        // address (uri_for_participants()), so that they do not listen on loopback only; else "0".
-        task.environment.emplace_back(kListenOnNetworkVariable, listen_value);
-        // Always set explicitly so ONLY a launcher-provisioned dedicated cooperative-stop stdin
-        // pipe opts an autonomous managed standard ECU into stdin-EOF cooperative shutdown.
-        task.environment.emplace_back("VEHICLE_SIL_COOPERATIVE_STOP_STDIN", task.cooperative_stop_stdin ? "1" : "0");
-#ifndef _WIN32
-        // Always, so that an inherited value does not leak into network runs or when no per-run
-        // directory was created (an empty value clears any inherited one).
-        task.environment.emplace_back(kSocketDirectoryVariable, socket_dir_.path());
-#endif
-        task.gate = std::make_shared<ChildOutputGate>([this, i](std::string_view line) { out_.on_line(i, line); });
+        StartTask task =
+            assemble_start_task(i, std::move(arguments), executable, participantWorkDir, bridge, listen_value);
         entries[i].kind = EntryKind::Task;
         entries[i].task_index = tasks.size();
         tasks.push_back(std::move(task));
@@ -814,6 +1086,7 @@ bool RunParticipants::start_children_with(
     // file order, claim every started child so end_children() reaps it even on partial failure, and
     // drain each child's ChildOutputGate under RunOutput::hold() right after its `started` event.
     bool ok = true;
+    std::exception_ptr fold_error;
     for (std::size_t i = 0; i < entries.size(); ++i)
     {
         const config::ParticipantConfig& p = ctx_.config.participants[i];
@@ -863,9 +1136,16 @@ bool RunParticipants::start_children_with(
             }
             else
             {
+                cleanup_initial_input_file(i);
                 run.start_error = slot.start_error;
-                out_.event([&](RunEvents& stream) { stream.participant_not_started(p.name, run.start_error); });
-                out_.say(p.name + " could not be started: " + run.start_error);
+                if (ctx_.plan.individual_initial_start && outcome_.end.failed_participant.empty())
+                {
+                    outcome_.end.failed_participant = p.name;
+                }
+                try_notify(fold_error, [&] {
+                    out_.event([&](RunEvents& stream) { stream.participant_not_started(p.name, run.start_error); });
+                });
+                try_notify(fold_error, [&] { out_.say(p.name + " could not be started: " + run.start_error); });
                 if (task.stops_on_failure)
                 {
                     ok = false;
@@ -874,6 +1154,11 @@ bool RunParticipants::start_children_with(
             break;
         }
         }
+    }
+    unstarted_inputs_guard.committed = ok && !fold_error;
+    if (fold_error)
+    {
+        std::rethrow_exception(fold_error);
     }
     return ok;
 }
@@ -948,10 +1233,9 @@ std::vector<OutsideOwn> RunParticipants::own_bridges() const
     return out;
 }
 
-int RunParticipants::look_at_children(bool before_start, bool bridges_only)
+int RunParticipants::look_at_children(bool before_start, bool bridges_only, std::exception_ptr& error)
 {
     int ended = -1;
-    std::exception_ptr error;
     for (std::size_t i = 0; i < children_.size(); ++i)
     {
         ParticipantRun& run = outcome_.participants[i];
@@ -963,12 +1247,19 @@ int RunParticipants::look_at_children(bool before_start, bool bridges_only)
         {
             run.ending = Ending::ExitedBeforeStart;
         }
-        if ((run.required || stops_run(run)) && ended < 0)
+        if ((run.required || stops_run(run) || (before_start && ctx_.plan.individual_initial_start)) && ended < 0)
         {
             ended = static_cast<int>(i);
         }
         emit_child_exit(run, error);
     }
+    return ended;
+}
+
+int RunParticipants::look_at_children(bool before_start, bool bridges_only)
+{
+    std::exception_ptr error;
+    const int ended = look_at_children(before_start, bridges_only, error);
     if (error)
     {
         std::rethrow_exception(error);
@@ -1020,6 +1311,206 @@ void RunParticipants::emit_child_exit(const ParticipantRun& run, std::exception_
     out_.take_reader_error(error);
     try_notify(error, [&] { out_.say(run.name + " " + exit_text(*run.exit)); });
     try_notify(error, [&] { out_.event([&](RunEvents& e) { e.participant_ended(run.name, *run.exit); }); });
+}
+
+void RunParticipants::record_startup_incarnation(std::size_t i, std::string incarnation)
+{
+    if (i < startup_incarnations_.size())
+    {
+        startup_incarnations_[i] = std::move(incarnation);
+    }
+}
+
+void RunParticipants::begin_optional_reap(std::size_t i, std::chrono::steady_clock::time_point deadline)
+{
+    if (i < optional_reap_deadlines_.size() && !optional_reap_deadlines_[i])
+    {
+        optional_reap_deadlines_[i] = deadline;
+    }
+}
+
+std::optional<std::chrono::steady_clock::time_point> RunParticipants::earliest_optional_reap_deadline() const noexcept
+{
+    std::optional<std::chrono::steady_clock::time_point> earliest;
+    for (std::size_t i = 0; i < optional_reap_deadlines_.size(); ++i)
+    {
+        if (i < children_.size() && children_[i] && optional_reap_deadlines_[i])
+        {
+            earliest = earliest ? std::min(*earliest, *optional_reap_deadlines_[i]) : *optional_reap_deadlines_[i];
+        }
+    }
+    return earliest;
+}
+
+bool RunParticipants::has_active_virtual_ecu() const noexcept
+{
+    for (std::size_t i = 0; i < children_.size() && i < outcome_.participants.size(); ++i)
+    {
+        const ParticipantRun& run = outcome_.participants[i];
+        if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
+        {
+            continue;
+        }
+        if (children_[i] != nullptr || (run.enabled && run.manual))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RunParticipants::has_post_start_virtual_ecu() const noexcept
+{
+    for (std::size_t i = 0; i < children_.size() && i < outcome_.participants.size(); ++i)
+    {
+        const ParticipantRun& run = outcome_.participants[i];
+        if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
+        {
+            continue;
+        }
+        if ((children_[i] != nullptr && run.ending != Ending::ExitedBeforeStart) ||
+            (run.enabled && run.manual))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
+    SimulationController& controller, control::Hub& hub, std::chrono::steady_clock::time_point now,
+    std::exception_ptr& error)
+{
+    OptionalReapStep step;
+    for (std::size_t i = 0; i < children_.size(); ++i)
+    {
+        ParticipantRun& run = outcome_.participants[i];
+        if (!children_[i] || run.required || stops_run(run) || (active_op_ && active_op_->slot == i))
+        {
+            continue;
+        }
+        if (!optional_reap_deadlines_[i])
+        {
+            if (run.exit.has_value() || has_finished(controller.runtime().peer_status(run.name)))
+            {
+                if (poll_child_exit_now(i))
+                {
+                    emit_child_exit(run, error);
+                }
+                optional_reap_deadlines_[i] = now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms);
+            }
+            else
+            {
+                continue;
+            }
+        }
+        process::Process& proc = *children_[i];
+        if (!run.exit)
+        {
+            if (poll_child_exit_now(i))
+            {
+                emit_child_exit(run, error);
+            }
+        }
+        const auto fail_reap = [&](std::string reason) -> OptionalReapStep {
+            run.reap_unconfirmed = true;
+            cleanup_initial_input_file(i);
+            optional_reap_deadlines_[i].reset();
+            step.failure = OptionalReapFailure{run.name, std::move(reason)};
+            return step;
+        };
+        const process::DescendantsCheck desc = proc.check_descendants();
+        if (desc.state == process::DescendantsState::Error)
+        {
+            return fail_reap("could not confirm process tree reaping after participant exit (os error " +
+                             std::to_string(desc.os_error) + ")");
+        }
+        if (proc.output_failed())
+        {
+            return fail_reap("output stream reading failed after participant exit");
+        }
+        if (run.exit && desc.state == process::DescendantsState::Running && now < *optional_reap_deadlines_[i])
+        {
+            run.left_processes = true;
+            static_cast<void>(proc.request_force_stop_descendants());
+        }
+        const auto hub_connection_gone = [&] {
+            const std::vector<control::LatestValues> latest = hub.latest_of({run.name});
+            if (latest.empty() || !latest.front().connected)
+            {
+                return true;
+            }
+            if (i < startup_incarnations_.size() && !startup_incarnations_[i].empty())
+            {
+                return latest.front().incarnation != startup_incarnations_[i];
+            }
+            return false;
+        };
+        const bool exited_before_start = (run.ending == Ending::ExitedBeforeStart);
+        const bool never_joined_silkit =
+            exited_before_start && !controller.runtime().peer_status(run.name).state.has_value();
+        if (!hub_connection_gone() ||
+            (!never_joined_silkit && !controller.runtime().is_peer_disconnected_confirmed(run.name)))
+        {
+            controller.runtime().refresh_peer_statuses();
+        }
+        const bool exit_ok = run.exit.has_value();
+        const bool tree_ok = desc.state == process::DescendantsState::None;
+        const bool output_ok = proc.output_closed();
+        const bool hub_ok = hub_connection_gone();
+        const bool monitor_ok =
+            never_joined_silkit || controller.runtime().is_peer_disconnected_confirmed(run.name);
+        if (exit_ok && tree_ok && output_ok && hub_ok && monitor_ok)
+        {
+            if (!exited_before_start && !run.exit->signal && run.exit->code == 0)
+            {
+                const PeerStatus peer = controller.runtime().peer_status(run.name);
+                run.optional_exit_warning = (peer.state != orch::ParticipantState::Shutdown)
+                                                ? OptionalExitWarning::WithoutShutdown
+                                                : OptionalExitWarning::CleanShutdown;
+            }
+            static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
+            children_[i].reset();
+            gates_[i].reset();
+            cleanup_initial_input_file(i);
+            optional_reap_deadlines_[i].reset();
+            if (!exited_before_start &&
+                (failed_exit(run) || run.optional_exit_warning != OptionalExitWarning::None))
+            {
+                step.reaped_post_start_abnormal = true;
+                close_on_sole_optional_exit_ = !has_post_start_virtual_ecu();
+            }
+            continue;
+        }
+        if (now < *optional_reap_deadlines_[i])
+        {
+            continue;
+        }
+        static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
+        std::string missing;
+        if (!exit_ok)
+        {
+            missing = "process exit";
+        }
+        else if (!tree_ok)
+        {
+            missing = "descendant reaping";
+        }
+        else if (!output_ok)
+        {
+            missing = "output stream closure";
+        }
+        else if (!hub_ok)
+        {
+            missing = "control hub disconnect";
+        }
+        else
+        {
+            missing = "SIL Kit monitor disconnect";
+        }
+        return fail_reap("could not confirm " + missing + " after participant exit");
+    }
+    return step;
 }
 
 std::optional<std::chrono::steady_clock::time_point> RunParticipants::active_peer_stop_deadline() const noexcept
@@ -1098,6 +1589,7 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         out.detail = std::move(detail);
         result.force_error = force_error;
         result.on_complete = std::move(op.on_complete);
+        cleanup_initial_input_file(i);
         active_op_.reset();
         return result;
     };
@@ -1128,6 +1620,7 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
         children_[i].reset();
         gates_[i].reset();
+        close_on_sole_optional_exit_ = false;
         if (op.forced_requested)
         {
             run.ending = Ending::Killed;
@@ -1378,13 +1871,24 @@ RunParticipants::hand_over_active_peer_stop()
     return std::pair{std::move(out), std::move(cb)};
 }
 
-int RunParticipants::gone_process(bool left)
+int RunParticipants::gone_process(bool left, std::exception_ptr& error)
 {
     int ended = -1;
     static_cast<void>(wait_until(std::chrono::milliseconds(left ? 2000 : 0), stop_level::kGraceful, [&] {
-        ended = look_at_children(true);
+        ended = look_at_children(true, false, error);
         return ended >= 0;
     }));
+    return ended;
+}
+
+int RunParticipants::gone_process(bool left)
+{
+    std::exception_ptr error;
+    const int ended = gone_process(left, error);
+    if (error)
+    {
+        std::rethrow_exception(error);
+    }
     return ended;
 }
 
@@ -1706,6 +2210,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
         }
     }
     active_op_.reset();
+    cleanup_all_initial_input_files();
     if (fault_sim != nullptr && !fault_sim->finished_tree())
     {
         outcome_.fault_simulator_reap_unconfirmed = true;

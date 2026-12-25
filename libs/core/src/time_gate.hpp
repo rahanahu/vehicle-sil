@@ -47,6 +47,8 @@ public:
     void set_speed(std::optional<double> speed, Wall::time_point wall);
     /// SimulationController::guard_from() at `wall`.
     void guard_from(std::optional<SimTime> t, Wall::time_point wall);
+    /// Clears a startup step-0 guard at `wall`, resetting unpaused step-0 wall pacing baseline.
+    void release_startup_guard(Wall::time_point wall);
     /// Pauses the gate atomically while held for the guard (for scenario-to-manual handover).
     /// @returns false if ended_, not held_, or not guarded_; otherwise clears pause_next_ and
     /// pause_target, marks paused at `wall`, and returns true.

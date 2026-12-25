@@ -92,8 +92,9 @@ struct TimeCommands::State
     bool scenario = false;
     /// The run accepts dynamic scenarios via run_scenario (fixed).
     bool allow_scenarios = false;
-    /// A dynamic scenario is currently executing (mutable under mutex).
+    /// A dynamic scenario is currently executing (mutable under mutex, mirrored atomically under mutex).
     bool dynamic_scenario_running = false;
+    std::atomic<bool> dynamic_scenario_running_atomic{false};
     /// The scenario passed and handed over to manual control.
     bool handed_over = false;
     std::optional<std::int64_t> handed_over_at_ms{};
@@ -452,39 +453,23 @@ template <typename S> void answer_waiting(S& s)
 Command TimeCommands::apply(const Command& command, std::string_view source, const std::function<void()>& accepted)
 {
     State& s = *state_;
-    const std::lock_guard lock(s.mutex);
-    // However this returns: what the command changed (or a stop request the caller made in
-    // `accepted`) is told after the command's event.
-    struct Tell
+    Command out;
+    bool notify_stop = false;
     {
-        State& s;
-        ~Tell() { tell(s); }
-    } const told{s};
-    // A command already refused before apply() (e.g. parse error) is never queued or executed.
-    if (command.is_refused())
-    {
-        Command out = command;
-        out.accepted = false;
-        out.pending = false;
-        out.time_epoch = s.time_epoch;
-        if (s.on_command)
+        const std::lock_guard lock(s.mutex);
+        // However this returns: what the command changed (or a stop request the caller made in
+        // `accepted`) is told after the command's event.
+        struct Tell
         {
-            s.on_command(out, source);
-        }
-        return out;
-    }
-    // Not known yet whether the time is locked: nothing but a stop is decided (a stop is taken
-    // whatever the lock is, and must not wait behind the others).
-    if (!s.lock_given && !s.detached && command.name != "stop")
-    {
-        Command out = command;
-        out.accepted = false;
-        if (s.waiting.size() >= kMaxWaitingCommands)
+            State& s;
+            ~Tell() { tell(s); }
+        } const told{s};
+        // A command already refused before apply() (e.g. parse error) is never queued or executed.
+        if (command.is_refused())
         {
-            out.reason = reason::kNotSetUp;
-            out.message = "the run has not read its configuration yet and keeps " + std::to_string(kMaxWaitingCommands) +
-                          " commands to answer once it has: " + command.name.value_or("") +
-                          " is refused; send it again once the configuration has been read";
+            out = command;
+            out.accepted = false;
+            out.pending = false;
             out.time_epoch = s.time_epoch;
             if (s.on_command)
             {
@@ -492,11 +477,37 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
             }
             return out;
         }
-        s.waiting.push_back({command, std::string(source), accepted});
-        out.pending = true;
-        return out;
+        // Not known yet whether the time is locked: nothing but a stop is decided (a stop is taken
+        // whatever the lock is, and must not wait behind the others).
+        if (!s.lock_given && !s.detached && command.name != "stop")
+        {
+            out = command;
+            out.accepted = false;
+            if (s.waiting.size() >= kMaxWaitingCommands)
+            {
+                out.reason = reason::kNotSetUp;
+                out.message = "the run has not read its configuration yet and keeps " + std::to_string(kMaxWaitingCommands) +
+                              " commands to answer once it has: " + command.name.value_or("") +
+                              " is refused; send it again once the configuration has been read";
+                out.time_epoch = s.time_epoch;
+                if (s.on_command)
+                {
+                    s.on_command(out, source);
+                }
+                return out;
+            }
+            s.waiting.push_back({command, std::string(source), accepted});
+            out.pending = true;
+            return out;
+        }
+        out = decide_and_do(s, command, source, accepted);
+        notify_stop = out.accepted && command.name == "stop";
     }
-    return decide_and_do(s, command, source, accepted);
+    if (notify_stop)
+    {
+        s.wait_signal->notify();
+    }
+    return out;
 }
 
 bool detail::TimeCommandsAccess::controller_stopping(const SimulationController& controller) noexcept
@@ -663,6 +674,7 @@ bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, 
         s.on_command(accepted_cmd, source);
     }
     s.dynamic_scenario_running = true;
+    s.dynamic_scenario_running_atomic.store(true, std::memory_order_release);
     tell(s);
     if (on_accepted)
     {
@@ -674,17 +686,31 @@ bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, 
 void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result)
 {
     TimeCommands::State& s = *commands.state_;
-    const std::lock_guard lock(s.mutex);
-    if (on_result)
+    bool ended = false;
     {
-        on_result();
+        const std::lock_guard lock(s.mutex);
+        if (on_result)
+        {
+            on_result();
+        }
+        if (s.dynamic_scenario_running)
+        {
+            // Ending a dynamic scenario re-enables writes without superseding an accepted time command.
+            s.dynamic_scenario_running = false;
+            s.dynamic_scenario_running_atomic.store(false, std::memory_order_release);
+            tell(s);
+            ended = true;
+        }
     }
-    if (s.dynamic_scenario_running)
+    if (ended)
     {
-        // Ending a dynamic scenario re-enables writes without superseding an accepted time command.
-        s.dynamic_scenario_running = false;
-        tell(s);
+        s.wait_signal->notify();
     }
+}
+
+bool detail::TimeCommandsAccess::dynamic_scenario_running(const TimeCommands& commands) noexcept
+{
+    return commands.state_->dynamic_scenario_running_atomic.load(std::memory_order_acquire);
 }
 
 std::uint64_t detail::TimeCommandsAccess::gate_wake_seq(const TimeCommands& commands) noexcept
@@ -725,6 +751,60 @@ void TimeCommands::set_on_detach(std::function<void(const ControllerSnapshot& sn
     s.on_detach = std::move(f);
 }
 
+namespace {
+
+template <typename S> void detach_locked(S& s, std::string end, std::exception_ptr& error)
+{
+    const bool was_detached = s.detached;
+    // How it ended, in the same step as `detached`: no refusal says that the simulation is
+    // not running without saying how it ended (the first detach() says it for good).
+    if (!was_detached)
+    {
+        ++s.time_epoch;
+        s.end = std::move(end);
+    }
+    if (s.controller != nullptr)
+    {
+        static_cast<void>(facts_of(s)); // the gate's speed, for the facts from now on
+        if (s.on_detach)
+        {
+            ControllerSnapshot snap = controller_snapshot_of(*s.controller, /*holding=*/false, /*ended=*/true);
+            snap.time.time_epoch = s.time_epoch;
+            detail::try_notify(error, [&] { s.on_detach(snap); });
+        }
+        s.controller->set_gate_observer({});
+    }
+    s.controller = nullptr;
+    s.detached = true;
+    s.holding = false;
+    if (!was_detached)
+    {
+        detail::try_notify(error, [&] { tell(s); });
+    }
+    // The lock never came (the configuration could not be read): the simulation does not
+    // start, and the commands that waited are told so.
+    answer_waiting(s);
+}
+
+} // namespace
+
+bool detail::TimeCommandsAccess::try_detach_for_no_virtual_ecus(TimeCommands& commands,
+                                                                std::exception_ptr& error)
+{
+    TimeCommands::State& s = *commands.state_;
+    {
+        const std::lock_guard lock(s.mutex);
+        if (s.detached || s.dynamic_scenario_running || has_stop_request(s))
+        {
+            return false;
+        }
+        detach_locked(s, "it ended because no virtual ECUs remained running", error);
+    }
+    s.cv.notify_all();
+    s.wait_signal->notify();
+    return true;
+}
+
 void TimeCommands::detach(std::string end)
 {
     State& s = *state_;
@@ -733,35 +813,7 @@ void TimeCommands::detach(std::string end)
     std::exception_ptr error;
     {
         const std::lock_guard lock(s.mutex);
-        const bool was_detached = s.detached;
-        // How it ended, in the same step as `detached`: no refusal says that the simulation is
-        // not running without saying how it ended (the first detach() says it for good).
-        if (!was_detached)
-        {
-            ++s.time_epoch;
-            s.end = std::move(end);
-        }
-        if (s.controller != nullptr)
-        {
-            static_cast<void>(facts_of(s)); // the gate's speed, for the facts from now on
-            if (s.on_detach)
-            {
-                ControllerSnapshot snap = controller_snapshot_of(*s.controller, /*holding=*/false, /*ended=*/true);
-                snap.time.time_epoch = s.time_epoch;
-                detail::try_notify(error, [&] { s.on_detach(snap); });
-            }
-            s.controller->set_gate_observer({});
-        }
-        s.controller = nullptr;
-        s.detached = true;
-        s.holding = false;
-        if (!was_detached)
-        {
-            detail::try_notify(error, [&] { tell(s); });
-        }
-        // The lock never came (the configuration could not be read): the simulation does not
-        // start, and the commands that waited are told so.
-        answer_waiting(s);
+        detach_locked(s, std::move(end), error);
     }
     s.cv.notify_all();
     s.wait_signal->notify();

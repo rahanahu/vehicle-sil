@@ -430,6 +430,10 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
     {
         add(config::Severity::Error, "setup", "cannot set up the simulation: " + outcome.setup.error, nullptr);
     }
+    for (const config::Finding& f : outcome.start.pre_spawn_findings)
+    {
+        out.push_back(f);
+    }
     const bool ran = outcome.end.simulation != SimulationEnd::NotStarted;
     for (const ParticipantRun& p : outcome.participants)
     {
@@ -452,15 +456,16 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                 continue;
             }
         }
+        const bool blamed = !outcome.end.failed_participant.empty() && p.name == outcome.end.failed_participant;
         if (!p.start_error.empty())
         {
-            add(weight, "start", pre + p.start_error + ": check the command in the configuration file", &p);
+            const config::Severity start_weight = (!ran && blamed) ? config::Severity::Error : weight;
+            add(start_weight, "start", pre + p.start_error + ": check the command in the configuration file", &p);
             continue;
         }
-        const bool blamed = !outcome.end.failed_participant.empty() && p.name == outcome.end.failed_participant;
-        // An optional participant may end before or after the start (it does not hold the start
-        // up): only its exit code counts, so that the same run gives the same result.
-        if (p.ending == Ending::ExitedBeforeStart && p.required)
+        // An optional batch participant may end before or after the start without holding up the
+        // batch; a startup-awaited initial target (`blamed` while `!ran`) fails startup.
+        if (p.ending == Ending::ExitedBeforeStart && (p.required || (!ran && blamed)))
         {
             add(config::Severity::Error, "ended-before-start",
                 pre + "it ended before the simulation started: " + process_text(p) +
@@ -479,7 +484,21 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
             if (!post_reap_without_abort)
             {
                 std::string what;
-                if (p.exit && ended_by_itself(p))
+                if (p.reap_unconfirmed && !outcome.end.failure_reason.empty())
+                {
+                    what = outcome.end.failure_reason;
+                    if (p.exit && ended_by_itself(p))
+                    {
+                        what += " (its process " + exit_text(*p.exit) + ")";
+                    }
+                }
+                else if (p.reap_unconfirmed)
+                {
+                    what = p.forced_individual_stop
+                               ? "forced individual stop could not confirm process tree or output reaping"
+                               : "could not confirm process tree or output reaping";
+                }
+                else if (p.exit && ended_by_itself(p))
                 {
                     what = "its process " + exit_text(*p.exit);
                 }
@@ -499,7 +518,9 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
             else
             {
                 const std::string what =
-                    !outcome.end.failure_reason.empty()
+                    (p.reap_unconfirmed && !outcome.end.failure_reason.empty())
+                        ? outcome.end.failure_reason
+                    : !outcome.end.failure_reason.empty()
                         ? "its process " + outcome.end.failure_reason
                         : (p.exit && ended_by_itself(p) ? "its process " + exit_text(*p.exit)
                                                         : std::string("it did not shut down cleanly"));
@@ -522,6 +543,17 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         else if (failed_exit(p))
         {
             add(weight, "exit-code", pre + "its process " + exit_text(*p.exit) + "; " + lines_hint(p), &p);
+        }
+        else if (!p.required && p.optional_exit_warning == OptionalExitWarning::WithoutShutdown)
+        {
+            add(config::Severity::Warning, "exit-code",
+                pre + "its process exited with code 0 without confirmed SIL Kit Shutdown; " + lines_hint(p), &p);
+        }
+        else if (!p.required && p.optional_exit_warning == OptionalExitWarning::CleanShutdown)
+        {
+            add(config::Severity::Warning, "exit-code",
+                pre + "its process exited unexpectedly with code 0 while the simulation was running; " + lines_hint(p),
+                &p);
         }
         // Only a participant the launcher had to stop or end: one that ended by itself just
         // before the request did end.
@@ -1057,8 +1089,10 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         !outcome.end.stopped_by_scenario)
     {
         add(config::Severity::Note, "ended-before-stop-at",
-            "the simulation ended before stop_at_ms (" + std::to_string(*outcome.end.stop_at_ms) +
-                " ms): a participant stopped it; if that is not expected, the lines above show which one",
+            "the simulation ended before stop_at_ms (" + std::to_string(*outcome.end.stop_at_ms) + " ms): " +
+                (outcome.end.ended_without_virtual_ecus
+                     ? std::string("no virtual ECUs remained running")
+                     : std::string("a participant stopped it; if that is not expected, the lines above show which one")),
             nullptr);
     }
     for (config::Finding& f : outside_findings(outcome))
@@ -1192,7 +1226,7 @@ std::vector<config::Finding> detail::settled_findings(const RunOutcome& outcome)
         {
             const auto p = std::find_if(outcome.participants.begin(), outcome.participants.end(),
                                         [&f](const ParticipantRun& run) { return run.name == f.participant; });
-            if (p == outcome.participants.end() || !(p->exit && ended_by_itself(*p)))
+            if (p == outcome.participants.end() || (!p->reap_unconfirmed && !(p->exit && ended_by_itself(*p))))
             {
                 continue;
             }

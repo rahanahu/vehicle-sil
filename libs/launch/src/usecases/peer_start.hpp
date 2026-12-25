@@ -17,10 +17,12 @@
 #include "vehicle_sil/control/variable_map.hpp"
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/probe.hpp"
+#include "vehicle_sil/launch/run.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -269,5 +271,37 @@ struct IndividualRevalidationResult
 [[nodiscard]] IndividualRevalidationResult revalidate_prepared_individual_start(
     const PreparedIndividualPeer& prepared,
     const IndividualRevalidationContext& ctx);
+
+/// Optional preparation overrides and pre-spawn hook for run_initial_individual_peer().
+struct IndividualInitialRunOptions
+{
+    IndividualStartOptions prepare{};
+    /// Invoked once on the main thread right before pre-spawn revalidation when preparation
+    /// succeeded and no stop request intervened before child creation.
+    std::function<void(const PreparedIndividualPeer&)> before_revalidate{};
+};
+
+/// Combined preparation, pre-spawn revalidation, and RunReport outcome of starting a fresh
+/// pure-SIL Run with a single individually prepared participant.
+struct IndividualInitialRunResult
+{
+    IndividualStartPreparation preparation{};
+    std::optional<IndividualRevalidationResult> revalidation{};
+    RunReport report{};
+};
+
+/// Prepares and executes a fresh pure-SIL Run for a single participant (registered row including
+/// standby `enabled: false`, vehicle-present unregistered peer, or vehicle-less standalone saved
+/// peer) through prepare_individual_start(), pre-spawn revalidate_prepared_individual_start(),
+/// single-use initial-inputs handoff, and the shared Runner execution, reaping, and assessment
+/// pipeline. Spawns zero participant processes when preparation returns SelectionRequired or
+/// Rejected, when a stop request arrives before spawn, or when pre-spawn revalidation fails.
+[[nodiscard]] IndividualInitialRunResult run_initial_individual_peer(
+    const IndividualStartRequest& start_request,
+    const RunRequest& run_request = {},
+    const runner::RunObservers& observers = {},
+    const RunLent& lent = {},
+    const runner::RunLimits& limits = {},
+    const IndividualInitialRunOptions& options = {});
 
 } // namespace vehicle_sil::launch::detail

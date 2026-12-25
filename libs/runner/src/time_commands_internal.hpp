@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 
@@ -76,6 +77,12 @@ struct TimeCommandsAccess
     static void end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result);
     /// Monotonic sequence incremented on every gate/pause WaitSignal notification (lock-free acquire).
     [[nodiscard]] static std::uint64_t gate_wake_seq(const TimeCommands& commands) noexcept;
+    /// True while a dynamic scenario is executing under TimeCommands' state (lock-free acquire).
+    [[nodiscard]] static bool dynamic_scenario_running(const TimeCommands& commands) noexcept;
+    /// Atomically detaches `commands` under TimeCommands' mutex when `!detached`, no dynamic
+    /// scenario is running, and no stop request has been claimed; returns false otherwise.
+    [[nodiscard]] static bool try_detach_for_no_virtual_ecus(TimeCommands& commands,
+                                                             std::exception_ptr& error);
     /// True once an accepted "stop" command has been recorded on `commands` (lock-free acquire).
     [[nodiscard]] static bool stop_requested(const TimeCommands& commands) noexcept;
     /// Registers or clears a leaf-lock wake callback invoked on every WaitSignal notification.

@@ -7,6 +7,7 @@
 // reached stop_at_ms, the hub has the values of the last steps before it; nothing arrived late.
 //
 // usage: vehicle_sil_launch_control_test <test ECU executable> <scratch directory> <process helper> <part>
+#include "launch_individual_start_test.hpp"
 #include "test_timeout_scale.hpp"
 #include "time_commands_internal.hpp"
 #include "topics.hpp"
@@ -5669,6 +5670,16 @@ int main(int argc, char** argv)
         {"individual_stop_unresponsive_forced_and_unconfirmed", individual_stop_unresponsive_forced_and_unconfirmed},
         {"individual_stop_signals_and_cooperative_exit_codes", individual_stop_signals_and_cooperative_exit_codes},
         {"individual_stop_handover_and_boundary_races", individual_stop_handover_and_boundary_races},
+        {"individual_initial_start_standalone_and_registered_standby",
+         launch::test_individual_start::individual_initial_start_standalone_and_registered_standby},
+        {"individual_initial_start_unregistered_bus_revalidation_and_inputs",
+         launch::test_individual_start::individual_initial_start_unregistered_bus_revalidation_and_inputs},
+        {"individual_initial_start_pre_commit_exits_stop_and_zero_hold",
+         launch::test_individual_start::individual_initial_start_pre_commit_exits_stop_and_zero_hold},
+        {"individual_initial_start_post_running_optional_and_scenario_exits",
+         launch::test_individual_start::individual_initial_start_post_running_optional_and_scenario_exits},
+        {"individual_initial_start_stop_reaping_and_ordinary_stdin",
+         launch::test_individual_start::individual_initial_start_stop_reaping_and_ordinary_stdin},
     };
     std::string names;
     for (const auto& [name, part] : parts)

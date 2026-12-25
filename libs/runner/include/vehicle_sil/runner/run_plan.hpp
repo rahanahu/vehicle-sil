@@ -8,6 +8,7 @@
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/control/variable_map.hpp"
 #include "vehicle_sil/runner/run_outcome.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
@@ -206,8 +207,24 @@ struct RunPlan
     /// Resolved executable path of vehicle_sil_can_bus_simulator (empty when `faults` is empty).
     std::filesystem::path can_bus_simulator_executable{};
 
-    /// The configuration of `check` (a check that passed has one).
+    /// True only for a managed single-peer initial Run created by plan_individual_initial_run().
+    bool individual_initial_start = false;
+    /// Untouched Run-fixed SimulationConfig when `individual_initial_start` is true (`check.config`
+    /// holds only the 1-peer initial execution view at index 0).
+    std::optional<config::SimulationConfig> fixed_config{};
+    /// Verified working directory for the single initial peer when `individual_initial_start` is true.
+    std::string initial_working_directory{};
+    /// Mapped variable schema and validated seen initial inputs for the single initial peer.
+    std::optional<control::MappedSchema> initial_mapped_variables{};
+    std::vector<control::Write> initial_inputs{};
+
+    /// The initial execution configuration of `check` (a check that passed has one).
     [[nodiscard]] const config::SimulationConfig& config() const { return *check.config; }
+    /// The Run's fixed configuration (`*fixed_config` when set, else `*check.config`).
+    [[nodiscard]] const config::SimulationConfig& run_fixed_config() const
+    {
+        return fixed_config ? *fixed_config : *check.config;
+    }
     /// run --scenario: the scenario the check read; null without one. Points into `scenario_check`.
     [[nodiscard]] const scenario::Scenario* scenario() const
     {
@@ -237,6 +254,31 @@ struct RunPlan
 /// The outcome a run of `plan` begins with: what the plan already says of the result (the limits,
 /// the timing, the participants in the plan's order, the scenario as not run, the networks
 /// connected outside), and nothing of what the run finds.
+/// Pre-inspected single-peer initial Run input passed from individual Start preparation without
+/// reverse runner -> launch dependencies.
+struct IndividualInitialStartInput
+{
+    std::string file{};
+    config::SimulationConfig fixed_config{};
+    std::filesystem::path participant_base{};
+    config::ParticipantConfig effective_participant{};
+    config::ParticipantResult result{};
+    std::string working_directory{};
+    config::RunTiming initial_timing{};
+    control::MappedSchema mapped_variables{};
+    std::vector<control::Write> initial_inputs{};
+    bool sample_every_step = false;
+    std::vector<config::Finding> findings{};
+};
+
+/// Builds a `RunPlan` for a managed single-peer initial Run, keeping `input.fixed_config`
+/// untouched (original `enabled` flags and full bus table, or 0 buses for a portless standalone
+/// peer) while projecting only the single target peer at index 0 of the initial execution view.
+[[nodiscard]] RunPlan plan_individual_initial_run(IndividualInitialStartInput input,
+                                                  const RunChoices& choices,
+                                                  const RunLimits& limits = {},
+                                                  bool control_server = false);
+
 [[nodiscard]] RunOutcome planned_outcome(const RunPlan& plan);
 
 } // namespace vehicle_sil::runner

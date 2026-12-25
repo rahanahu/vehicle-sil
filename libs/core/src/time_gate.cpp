@@ -166,6 +166,23 @@ void TimeGate::guard_from(std::optional<SimTime> t, Wall::time_point wall)
     }
 }
 
+void TimeGate::release_startup_guard(Wall::time_point wall)
+{
+    guard_.reset();
+    if (guarded_)
+    {
+        guarded_ = false;
+        step_guarded_ = false;
+        guard_overran_ = false;
+        if (!ended_ && !state_.paused && state_.now == SimTime{})
+        {
+            first_ = wall;
+            ran_ = Wall::duration::zero();
+            rebase(wall);
+        }
+    }
+}
+
 bool TimeGate::pause_for_handover(Wall::time_point wall)
 {
     if (ended_ || !held_ || !guarded_)
