@@ -156,7 +156,7 @@ enum class PeerStopRejection
     InvalidRequest,      ///< empty participant name or connection_id == 0
     UnknownParticipant,  ///< participant is not a managed running child of this run
     ConnectionMismatch,  ///< hub peer is not connected or connection_id / incarnation differs
-    PrecedingFault,      ///< a preceding required fault or departure won first-arrival
+    PrecedingFault,      ///< a required peer failed or departed before acceptance
     TargetNotRunning,    ///< target is not currently Running in SIL Kit or already exited
 };
 
@@ -173,14 +173,16 @@ struct PeerStopDecision
     std::string detail{};
 };
 
-/// How an individual peer-stop operation completed.
+/// Both Stopped and ForcedStop require a reaped process tree, clean EOF and
+/// delivery on stdout and stderr, and confirmed departure from the Hub and
+/// SIL Kit monitor. The run can then continue with the remaining ECUs.
 enum class PeerStopCompletion
 {
-    Rejected,    ///< rejected at intake or RunWatch acceptance point
-    Stopped,     ///< normal cooperative stop: exit 0 + Shutdown + tree/reader/Hub/Monitor gone
-    ForcedStop,  ///< unresponsive child: forced kill + tree/reader/Hub/Monitor gone confirmed (warning 1)
-    HandedOver,  ///< global stop/end arrived after acceptance before completion; handed over once
-    Failed,      ///< unconfirmed reap or unbacked exit cause (Run fails)
+    Rejected,    ///< the request was refused before the target's running obligation was lifted
+    Stopped,     ///< the child cooperated, reached SIL Kit Shutdown and exited with code 0
+    ForcedStop,  ///< the OS confirmed forced termination of an unresponsive child (one warning)
+    HandedOver,  ///< global shutdown took over an accepted stop before individual completion
+    Failed,      ///< an unexpected exit or missing confirmation fails the run
 };
 
 struct PeerStopOutcome
@@ -194,7 +196,8 @@ struct PeerStopOutcome
 };
 
 /// Internal individual peer-stop request bound to this RunControls (Run), participant name,
-/// existing Hub connection_id, and optional incarnation/session.
+/// existing Hub connection_id, and optional incarnation. The incarnation identifies
+/// the same process across Hub reconnects, even if the connection_id changes.
 struct PeerStopRequest
 {
     std::string participant{};

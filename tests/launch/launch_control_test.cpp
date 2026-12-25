@@ -4245,7 +4245,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 std::unique_lock lock(hub_mu);
                 require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                        "item6: hub missing");
+                        "handover callback failure: hub missing");
                 h = hub;
             }
             pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
@@ -4265,9 +4265,9 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     throw CallbackBoom("intentional handover callback exception");
                 }
             };
-            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "item6: intake rejected");
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "handover callback failure: intake rejected");
             require(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready && dec_f.get().accepted,
-                    "item6: B stop not accepted");
+                    "handover callback failure: B stop not accepted");
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
         });
@@ -4294,9 +4294,9 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             caught = std::string_view(e.what()) == "intentional handover callback exception";
         }
         driver.join();
-        require(caught, "item6: expected CallbackBoom to propagate cleanly without std::terminate");
+        require(caught, "handover callback failure: expected CallbackBoom to propagate cleanly without std::terminate");
         require(complete_calls.load(std::memory_order_acquire) == 1,
-                "item6: expected exactly 1 on_complete call (no duplicate)");
+                "handover callback failure: expected exactly 1 on_complete call (no duplicate)");
         wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
         wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
     }
@@ -4334,7 +4334,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 std::unique_lock lock(hub_mu);
                 require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                        "item3: hub missing");
+                        "global Stop already accepted: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
@@ -4342,7 +4342,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             const auto res = controls.time().apply(stop_cmd, "stdin", [&] {
                 stops.request(runner::stop_source::kStopCommand);
             });
-            require(res.accepted, "item3: global stop command must be accepted");
+            require(res.accepted, "global Stop already accepted: global stop command must be accepted");
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
         });
 
@@ -4363,9 +4363,9 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const std::string text = launch::format_run_text(report);
         require(outB.completion == runner::PeerStopCompletion::Rejected &&
                     outB.decision.rejection == runner::PeerStopRejection::NotRunning,
-                "item3: global stop preceding individual stop must reject as NotRunning, got " + outB.detail);
+                "global Stop already accepted: global stop preceding individual stop must reject as NotRunning, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
-                "item3: expected clean global stop (Stopped/0):\n" + text);
+                "global Stop already accepted: expected clean global stop (Stopped/0):\n" + text);
     }
 
 #ifndef _WIN32
@@ -4492,7 +4492,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
 
     // A global Stop can win after process exit and both disconnects have been
     // verified but before individual completion commits. Report HandedOver
-    // once and let global shutdown reap the child.
+    // once and leave the remaining cleanup to global shutdown.
     {
         const fs::path sub = dir / "global_stop_right_before_completion_commit";
         fs::create_directories(sub);
@@ -4761,7 +4761,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         require(probe_calls.load(std::memory_order_acquire) >= 3,
-                "same-incarnation reconnect: same-session H change must NOT be treated as disconnected early");
+                "a replacement connection from the same process must keep its stop pending");
         require(outB.completion == runner::PeerStopCompletion::Stopped,
                 "same-incarnation reconnect: expected Stopped after the replacement connection closed, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
@@ -5070,13 +5070,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 {
                     std::unique_lock lock(state_mu);
                     require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
-                            "16c: timed out waiting for running paused state");
+                            "acceptance log failure: timed out waiting for running paused state");
                 }
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
                     require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                            "16c: hub missing");
+                            "acceptance log failure: hub missing");
                     h = hub;
                 }
                 pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
@@ -5124,7 +5124,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     not_busy_at_complete.store(after_probe.rejection != runner::PeerStopRejection::Busy,
                                                std::memory_order_release);
                 };
-                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "16c: intake rejected");
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "acceptance log failure: intake rejected");
             });
 
             launch::RunLent lent;
@@ -5178,18 +5178,18 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 require(cleanup_errors == 1, "expected exactly one exception during handover cleanup");
                 require(escalations == 1, "cleanup stopped before A was ended");
             }
-            require(caught, "16c: expected the original acceptance exception");
+            require(caught, "acceptance log failure: expected the original acceptance exception");
             require(decision_calls.load(std::memory_order_acquire) == 1 && decided_accepted.load(std::memory_order_acquire),
-                    "16c: expected on_decision(Accepted) exactly once");
+                    "acceptance log failure: expected on_decision(Accepted) exactly once");
             require(b_exited_during_decision.load(std::memory_order_acquire),
-                    "16c: close_input() must run before out_.say throws");
+                    "acceptance log failure: close_input() must run before out_.say throws");
             require(busy_during_decision.load(std::memory_order_acquire),
-                    "16c: busy must remain set while accepted op is active");
+                    "acceptance log failure: busy must remain set while accepted op is active");
             require(complete_calls.load(std::memory_order_acquire) == 1 &&
                         got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::HandedOver,
-                    "16c: expected on_complete(HandedOver) exactly once");
+                    "acceptance log failure: expected on_complete(HandedOver) exactly once");
             require(not_busy_at_complete.load(std::memory_order_acquire),
-                    "16c: busy must be cleared before HandedOver completion");
+                    "acceptance log failure: busy must be cleared before HandedOver completion");
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }
@@ -5248,13 +5248,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 {
                     std::unique_lock lock(state_mu);
                     require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
-                            "16d: timed out waiting for running paused state");
+                            "committed stop: timed out waiting for running paused state");
                 }
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
                     require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                            "16d: hub missing");
+                            "committed stop: hub missing");
                     h = hub;
                 }
                 pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
@@ -5266,7 +5266,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 req.incarnation = lvB.incarnation;
                 req.on_decision = [&](const runner::PeerStopDecision& d) {
                     decision_calls.fetch_add(1, std::memory_order_acq_rel);
-                    require(d.accepted, "16d: expected Accepted");
+                    require(d.accepted, "committed stop: expected Accepted");
                 };
                 req.on_complete = [&, guard = NoCopy{}](const runner::PeerStopOutcome& o) {
                     static_cast<void>(guard);
@@ -5284,7 +5284,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     const auto intake = controls.request_peer_stop(std::move(probe));
                     probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
                 };
-                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "16d: intake rejected");
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "committed stop: intake rejected");
             });
 
             launch::RunLent lent;
@@ -5323,14 +5323,14 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             }
             driver.join();
             require(caught == !failed, "unexpected exception result at individual completion");
-            require(decision_calls.load(std::memory_order_acquire) == 1, "16d: expected 1 on_decision");
+            require(decision_calls.load(std::memory_order_acquire) == 1, "committed stop: expected 1 on_decision");
             require(complete_calls.load(std::memory_order_acquire) == 1 &&
                         got_completion.load(std::memory_order_acquire) ==
                             (failed ? runner::PeerStopCompletion::Failed : runner::PeerStopCompletion::Stopped),
-                    "16d: committed outcome was lost or changed");
+                    "committed stop: committed outcome was lost or changed");
             require(probe_not_busy.load(std::memory_order_acquire) &&
                         probe_rejected_not_running.load(std::memory_order_acquire),
-                    "16d: busy must be cleared before on_complete");
+                    "committed stop: busy must be cleared before on_complete");
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }
