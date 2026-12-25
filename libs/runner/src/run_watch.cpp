@@ -713,9 +713,16 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         {
             return false;
         }
-        // A rejection callback can outlast the final step. Keep the failure in
-        // the outcome, but never abort a controller that already reached Shutdown.
-        return !ctx_.plan.autonomous_batch_start || controller.runtime().state() != orch::ParticipantState::Shutdown;
+        // A rejection callback can outlast both the final step and the deadline.
+        // Keep the recorded failure, but let the next wait return the confirmed
+        // Shutdown without timing out an already finished simulation.
+        if (ctx_.plan.autonomous_batch_start &&
+            controller.wait_until_finished(std::chrono::milliseconds(0)) == orch::ParticipantState::Shutdown)
+        {
+            watch.deadline.reset();
+            return false;
+        }
+        return true;
     };
     if (ctx_.plan.timeout)
     {

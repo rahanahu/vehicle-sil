@@ -269,7 +269,7 @@ void Process::read_output()
             splitters[i]->append(buffer, got);
             readAny = true;
         }
-        if (!readAny)
+        if (!readAny && (pipes[0] != nullptr || pipes[1] != nullptr))
         {
             std::unique_lock lock(mutex_);
             closed_.wait_for(lock, std::chrono::milliseconds(10), [this] { return stop_reading_; });

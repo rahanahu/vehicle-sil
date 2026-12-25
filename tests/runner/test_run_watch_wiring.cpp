@@ -1040,7 +1040,9 @@ void check_required_exit(ExitCase path)
     {
         plan.stop_at_ms = 50;
     }
-    plan.timeout = scaled_timeout(30s);
+    // The first scan precedes the timeout check. Make the deadline due by
+    // the time the rejection returns without relying on callback duration.
+    plan.timeout = natural_end ? 0ms : scaled_timeout(30s);
 
     std::mutex ready_mu;
     std::condition_variable ready_cv;
@@ -1220,6 +1222,7 @@ void check_required_exit(ExitCase path)
     if (natural_end)
     {
         CHECK(outcome.end.simulation == SimulationEnd::ReachedStopAt);
+        CHECK(!outcome.end.timed_out);
     }
     else
     {
