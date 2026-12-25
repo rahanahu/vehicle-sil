@@ -638,6 +638,8 @@ private:
     std::uint64_t peer_generation_ = 0; // guarded by peers_mutex_
     std::uint64_t wake_generation_ = 0; // guarded by peers_mutex_; bumped by wake_waiters()
     std::map<std::string, PeerRecord, std::less<>> peers_;
+    // Local lifecycle only. PeerRecord::enter_time uses a different, adjustable clock.
+    std::optional<std::chrono::steady_clock::time_point> shutdown_at_; // guarded by peers_mutex_
 };
 
 } // namespace vehicle_sil

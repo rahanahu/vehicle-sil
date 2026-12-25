@@ -912,24 +912,26 @@ TEST_CASE(find_unconfirmed_shutdown_exit_prefers_error_and_respects_interrupt_an
 
 namespace {
 
-enum class ExitCase { LastPoll, NormalScan, EarlierError, NaturalEnd };
+enum class ExitCase { LastPoll, NormalScan, EarlierError, NaturalEnd, UnknownTarget, LateShutdown };
 
-void check_required_exit(ExitCase path)
+void check_stop_rejection(ExitCase path)
 {
     const bool before_scan = path != ExitCase::LastPoll;
     const bool earlier_error = path == ExitCase::EarlierError;
-    const bool natural_end = path == ExitCase::NaturalEnd;
+    const bool late_shutdown = path == ExitCase::LateShutdown;
+    const bool unknown_target = path == ExitCase::UnknownTarget || late_shutdown;
+    const bool natural_end = path == ExitCase::NaturalEnd || unknown_target;
     using vehicle_sil::test::scaled_timeout;
     struct LogBoom : std::runtime_error
     {
         using std::runtime_error::runtime_error;
     };
-    const auto kill_and_wait_os_exit = [](long pid) {
+    const auto kill_and_wait_os_exit = [](long pid, [[maybe_unused]] unsigned code = 7) {
         CHECK(pid > 0);
 #ifdef _WIN32
         HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
         CHECK(h != nullptr);
-        CHECK(TerminateProcess(h, 7) != 0);
+        CHECK(TerminateProcess(h, code) != 0);
         CHECK(WaitForSingleObject(h, static_cast<DWORD>(scaled_timeout(30s).count())) == WAIT_OBJECT_0);
         CloseHandle(h);
 #else
@@ -1006,8 +1008,8 @@ void check_required_exit(ExitCase path)
         b.name = "B";
         b.required = true;
         b.describe = true;
-        b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--on-stop", "7",
-                     "--out", "b_ready\n", "--sleep-ms", "600000", "--uri", "{registry_uri}"};
+        b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--on-stop",
+                     unknown_target ? "0" : "7", "--out", "b_ready\n", "--sleep-ms", "600000", "--uri", "{registry_uri}"};
         check.config->participants.push_back(b);
         ParticipantResult cb;
         cb.status = ParticipantStatus::NotChecked;
@@ -1040,9 +1042,8 @@ void check_required_exit(ExitCase path)
     {
         plan.stop_at_ms = 50;
     }
-    // The first scan precedes the timeout check. Make the deadline due by
-    // the time the rejection returns without relying on callback duration.
-    plan.timeout = natural_end ? 0ms : scaled_timeout(30s);
+    // A zero budget puts the deadline before the paused controller resumes.
+    plan.timeout = late_shutdown ? 0ms : scaled_timeout(30s);
 
     std::mutex ready_mu;
     std::condition_variable ready_cv;
@@ -1053,12 +1054,12 @@ void check_required_exit(ExitCase path)
 
     std::atomic<int> decisions{0};
     std::atomic<int> completions{0};
-    std::atomic<bool> got_preceding_fault{false};
+    std::atomic<bool> expected_rejection{false};
     std::atomic<bool> got_rejected{false};
     std::atomic<bool> probe_not_busy{false};
     std::atomic<bool> probe_rejected_not_running{false};
     std::atomic<bool> watch_armed{false};
-    std::atomic<bool> injected_b_exit{false};
+    std::atomic<bool> request_sent{false};
     std::atomic<bool> threw_b_log{false};
 
     StopRequests stops;
@@ -1067,10 +1068,13 @@ void check_required_exit(ExitCase path)
     attach_controller(controls.time(), controller, 10, std::nullopt);
     RunOutcome outcome = planned_outcome(plan);
 
-    const auto stop_exited_b = [&] {
-        kill_and_wait_os_exit(pidB.load(std::memory_order_acquire));
+    const auto request_stop = [&] {
+        if (!unknown_target)
+        {
+            kill_and_wait_os_exit(pidB.load(std::memory_order_acquire));
+        }
         PeerStopRequest req;
-        req.participant = "B";
+        req.participant = unknown_target ? "Missing" : "B";
         req.connection_id = 42;
         req.on_decision = [&](const PeerStopDecision& d) {
             if (natural_end)
@@ -1081,8 +1085,9 @@ void check_required_exit(ExitCase path)
                       SilKit::Services::Orchestration::ParticipantState::Shutdown);
             }
             decisions.fetch_add(1, std::memory_order_acq_rel);
-            got_preceding_fault.store(!d.accepted && d.rejection == PeerStopRejection::PrecedingFault,
-                                      std::memory_order_release);
+            const auto expected = unknown_target ? PeerStopRejection::UnknownParticipant
+                                                 : PeerStopRejection::PrecedingFault;
+            expected_rejection.store(!d.accepted && d.rejection == expected, std::memory_order_release);
         };
         req.on_complete = [&](const PeerStopOutcome& o) {
             completions.fetch_add(1, std::memory_order_acq_rel);
@@ -1131,12 +1136,12 @@ void check_required_exit(ExitCase path)
         // In the last-poll case C follows B. Its exit log is a barrier after the first poll of B.
         if (watch_armed.load(std::memory_order_acquire) &&
             line.find("[vehicle_sil_launch] C ") != std::string_view::npos &&
-            !injected_b_exit.exchange(true, std::memory_order_acq_rel))
+            !request_sent.exchange(true, std::memory_order_acq_rel))
         {
-            stop_exited_b();
+            request_stop();
         }
         else if (!natural_end && line.find("[vehicle_sil_launch] B ") != std::string_view::npos &&
-                 injected_b_exit.load(std::memory_order_acquire) &&
+                 request_sent.load(std::memory_order_acquire) &&
                  !threw_b_log.exchange(true, std::memory_order_acq_rel))
         {
             throw LogBoom("early exit log boom");
@@ -1156,7 +1161,11 @@ void check_required_exit(ExitCase path)
     RunRecorder recorder(ctx, control, samples, can_recorder);
     RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
     RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
-                   {}, &hub);
+                   [&] {
+                       // Simulate a slow observer returning after the deadline without sleeping.
+                       const auto now = std::chrono::steady_clock::now();
+                       return natural_end && decisions.load() ? now + scaled_timeout(60s) : now;
+                   }, &hub);
 
     CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
     {
@@ -1176,8 +1185,8 @@ void check_required_exit(ExitCase path)
     kill_and_wait_os_exit(pidC.load(std::memory_order_acquire));
     if (before_scan)
     {
-        injected_b_exit = true;
-        stop_exited_b();
+        request_sent = true;
+        request_stop();
     }
     watch_armed.store(true, std::memory_order_release);
     if (earlier_error)
@@ -1198,6 +1207,11 @@ void check_required_exit(ExitCase path)
     if (natural_end)
     {
         peerB.stop("done");
+        if (unknown_target)
+        {
+            // B stayed healthy through shutdown. Model a clean exit only now.
+            kill_and_wait_os_exit(pidB.load(std::memory_order_acquire), 0);
+        }
     }
     else
     {
@@ -1208,21 +1222,21 @@ void check_required_exit(ExitCase path)
     CHECK(!cleanup_error);
 
     CHECK(caught == !natural_end);
-    CHECK(injected_b_exit.load(std::memory_order_acquire));
+    CHECK(request_sent.load(std::memory_order_acquire));
     CHECK(threw_b_log.load(std::memory_order_acquire) == !natural_end);
-    CHECK(outcome.end.failed_participant == "B");
+    CHECK(outcome.end.failed_participant == (unknown_target ? "" : "B"));
     const auto& exit = outcome.participants[earlier_error ? 1 : 0].exit;
     CHECK(exit.has_value());
-    CHECK_EQ(exit->code, 7);
+    CHECK_EQ(exit->code, (unknown_target ? 0 : 7));
     CHECK(!exit->signal);
     CHECK_EQ(decisions.load(std::memory_order_acquire), 1);
-    CHECK(got_preceding_fault.load(std::memory_order_acquire));
+    CHECK(expected_rejection.load(std::memory_order_acquire));
     CHECK_EQ(completions.load(std::memory_order_acquire), 1);
     CHECK(got_rejected.load(std::memory_order_acquire));
     if (natural_end)
     {
-        CHECK(outcome.end.simulation == SimulationEnd::ReachedStopAt);
-        CHECK(!outcome.end.timed_out);
+        CHECK(outcome.end.simulation == (late_shutdown ? SimulationEnd::Aborted : SimulationEnd::ReachedStopAt));
+        CHECK(outcome.end.timed_out == late_shutdown);
     }
     else
     {
@@ -1235,17 +1249,22 @@ void check_required_exit(ExitCase path)
 
 TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_early_exit_log_throws)
 {
-    check_required_exit(ExitCase::LastPoll);
+    check_stop_rejection(ExitCase::LastPoll);
 }
 
 TEST_CASE(run_watch_records_required_exit_before_reporting_it_during_the_normal_scan)
 {
-    check_required_exit(ExitCase::NormalScan);
-    check_required_exit(ExitCase::EarlierError);
+    check_stop_rejection(ExitCase::NormalScan);
+    check_stop_rejection(ExitCase::EarlierError);
 }
-
 
 TEST_CASE(run_watch_keeps_both_the_required_fault_and_the_natural_end_during_rejection)
 {
-    check_required_exit(ExitCase::NaturalEnd);
+    check_stop_rejection(ExitCase::NaturalEnd);
+}
+
+TEST_CASE(run_watch_checks_shutdown_time_when_rejection_outlasts_the_deadline)
+{
+    check_stop_rejection(ExitCase::UnknownTarget);
+    check_stop_rejection(ExitCase::LateShutdown);
 }

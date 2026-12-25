@@ -709,23 +709,25 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         return false;
     };
     watch.failed = [&] {
-        if (!check_failures())
-        {
-            return false;
-        }
-        // A rejection callback can outlast both the final step and the deadline.
-        // Keep the recorded failure, but let the next wait return the confirmed
-        // Shutdown without timing out an already finished simulation.
-        if (ctx_.plan.autonomous_batch_start &&
+        const bool failed = check_failures();
+        // A notification can outlast both shutdown and the deadline. Keep any
+        // recorded fault and let the next wait return confirmed Shutdown, but
+        // only waive the timeout if shutdown itself was observed in time.
+        if (ctx_.plan.autonomous_batch_start && (failed || watch.deadline) &&
+            controller.runtime().state() == orch::ParticipantState::Shutdown &&
             controller.wait_until_finished(std::chrono::milliseconds(0)) == orch::ParticipantState::Shutdown)
         {
-            watch.deadline.reset();
+            if (watch.deadline && TimeCommandsAccess::shutdown_by(controller, *watch.deadline))
+            {
+                watch.deadline.reset();
+            }
             return false;
         }
-        return true;
+        return failed;
     };
     if (ctx_.plan.timeout)
     {
+        watch.clock = [this] { return now_(); };
         // From the start, or from the hold before the first step (it counts as standing still).
         const std::int64_t held = start_.hold_began_ns();
         if (const std::int64_t heldMs = start_.hold_ms(); heldMs >= 0)

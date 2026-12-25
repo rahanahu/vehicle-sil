@@ -2012,6 +2012,11 @@ void ParticipantRuntime::on_status(const orch::ParticipantStatus& status, bool r
         }
         record.status.state = status.state;
         record.enter_time = status.enterTime;
+        if (!replayed && status.state == orch::ParticipantState::Shutdown &&
+            status.participantName == options_.participant_name && started() && !shutdown_at_)
+        {
+            shutdown_at_ = std::chrono::steady_clock::now();
+        }
     }
     peers_cv_.notify_all();
     {

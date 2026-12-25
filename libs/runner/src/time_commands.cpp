@@ -514,6 +514,12 @@ bool detail::TimeCommandsAccess::cancel_stop_sync(SimulationController& controll
     return controller.cancel_stop_sync();
 }
 
+bool detail::TimeCommandsAccess::shutdown_by(const SimulationController& controller,
+                                            std::chrono::steady_clock::time_point deadline)
+{
+    return controller.shutdown_by(deadline);
+}
+
 void detail::TimeCommandsAccess::set_stops(TimeCommands& commands, const StopRequests& stops)
 {
     TimeCommands::State& s = *commands.state_;

@@ -432,6 +432,12 @@ private:
     /// Compete with F without stopping the runtime: RunWatch must still check required peers.
     /// False if the scheduled stop already won.
     bool cancel_stop_sync() noexcept;
+    /// A final step can precede a blocked shutdown. Use the local lifecycle observation.
+    [[nodiscard]] bool shutdown_by(std::chrono::steady_clock::time_point deadline) const
+    {
+        const std::lock_guard lock(runtime_->peers_mutex_);
+        return runtime_->shutdown_at_ && *runtime_->shutdown_at_ <= deadline;
+    }
     [[nodiscard]] Gate& gate() const;
     /// The thread of the start window: waits for the window, runs the function, completes.
     void run_window(std::chrono::steady_clock::time_point deadline);
