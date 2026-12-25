@@ -2204,9 +2204,9 @@ void write_trigger_file(const fs::path& path)
     fs::rename(tmp, path);
 }
 
-/// §9 a-1 + a-4 (stop_at & pre-start hold): ABC batch start, after Pause stop B->A->C and reverse
-/// C->B->A; verify surviving PIDs, Hub connections, virtual time, periodic counters continuous;
-/// 0-ECU keeps Run open until global Stop; next Run succeeds; also verify with stop_at_ms.
+/// Stop three paused ECUs in different orders. Survivors keep their processes,
+/// connections and step counters. Stopping the last ECU leaves the paused run
+/// available for global Stop. A new run must still start normally.
 void individual_stop_batch_orders_and_zero_ecu_pause(const fs::path& ecu, const fs::path&, const fs::path& dir)
 {
     const auto run_order = [&](const std::string& tag, const std::vector<std::string>& stop_order) {
@@ -2318,7 +2318,7 @@ void individual_stop_batch_orders_and_zero_ecu_pause(const fs::path& ecu, const 
                 require(!process_alive_posix(pids[victim]), tag + ": victim " + victim + " PID still alive");
 #endif
                 alive.erase(std::remove(alive.begin(), alive.end(), victim), alive.end());
-                // Run MUST remain in Phase::Running even at 0 ECUs!
+                // The paused run stays open after the last ECU stops.
                 require(controls.phase() == runner::Phase::Running,
                         tag + ": run closed prematurely after stopping " + victim);
                 if (!alive.empty())
@@ -2443,13 +2443,12 @@ void individual_stop_batch_orders_and_zero_ecu_pause(const fs::path& ecu, const 
     }
 }
 
-/// §9 a-2 + addendum_07a 4 races: child exit 0/7 and self-stop fixed right before Stop acceptance;
-/// required A fault + B individual stop + global Stop in same watch window; contrast with normal
-/// Stop-first + global Stop handover (no double-reap, no guessed individual success); Busy and
-/// ConnectionMismatch rejections.
+/// A required ECU that exits or stops itself before acceptance fails the run,
+/// even when a peer stop or global Stop is pending. After acceptance a global
+/// Stop takes over the same child. Busy and stale requests have no side effects.
 void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, const fs::path&, const fs::path& dir)
 {
-    // 1. Target B exits 0 or 7 right before Stop acceptance -> Run FAILS (cannot pass!).
+    // Before acceptance, losing B is a failure even when B exits with code 0.
     for (const int code : {0, 7})
     {
         const fs::path sub = dir / ("early_exit_" + std::to_string(code));
@@ -2509,12 +2508,12 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
-                "early_exit_" + std::to_string(code) + ": must FAIL:\n" + text);
+                "early_exit_" + std::to_string(code) + ": expected run failure:\n" + text);
         require(report.run && report.run->end.failed_participant == "B",
                 "early_exit_" + std::to_string(code) + ": failed_participant != B:\n" + text);
     }
 
-    // 2. Target B voluntary self-stop (clean-stop-on-file) right before Stop acceptance -> Run FAILS!
+    // A required ECU that stops itself before acceptance fails the run.
     {
         const fs::path sub = dir / "self_stop_before_accept";
         fs::create_directories(sub);
@@ -2571,12 +2570,11 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
-                "self_stop: must FAIL:\n" + text);
+                "self_stop: expected run failure:\n" + text);
         require(report.run && report.run->end.failed_participant == "B", "self_stop: failed_participant != B");
     }
 
-    // 3. Required A fault + B individual stop + global Stop injected in the same watch window ->
-    //    preserves A's known fault (cannot pass!).
+    // A has already failed. Neither a pending stop for B nor a global Stop can erase that fault.
     {
         const fs::path sub = dir / "a_fault_b_stop_global_stop_same_round";
         fs::create_directories(sub);
@@ -2613,7 +2611,7 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
             }
             const long pidA = read_pid_file(sub / "A.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            // Kill A first and wait until A is actually gone, then fire B individual stop AND global Stop together!
+            // Wait for A to exit before submitting both stop requests.
             write_trigger_file(sub / "a.die");
             wait_pid_gone(pidA, 30s);
             std::promise<runner::PeerStopOutcome> b_done;
@@ -2648,14 +2646,13 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
-                "a_fault+b_stop+global: known A fault MUST fail run:\n" + text);
+                "a_fault+b_stop+global: expected the run to fail after A exited:\n" + text);
         require(report.run && report.run->end.failed_participant == "A",
                 "a_fault+b_stop+global: failed_participant != A:\n" + text);
     }
 
-    // 4. Contrast: B individual Stop accepted FIRST (linger-ms 400 so it stays in flight),
-    //    verify ConnectionMismatch + Busy rejection, then global Stop arrives before B completes ->
-    //    HandedOver (zero double-stop/double-result, never guessed Stopped), A & C exit 0!
+    // Keep B in flight to check rejection of stale and concurrent requests.
+    // Global Stop then takes over B exactly once. A and C both exit 0.
     {
         const fs::path sub = dir / "stop_first_busy_and_handover";
         fs::create_directories(sub);
@@ -2766,16 +2763,15 @@ void individual_stop_preceding_faults_and_global_races(const fs::path& ecu, cons
     }
 }
 
-/// §9 a-3: Unresponsive child (SIGSTOP) -> confirmed forced stop yields Warning 1 (normal 0 / strict 1),
-/// retains buffered output, keeps remaining ECUs running, allows subsequent normal stop; already-exited
-/// without Shutdown right before force fails (never warning); surviving grandchild fails with
-/// reap_unconfirmed; OS EPERM rejection fails promptly with zero infinite wait.
+/// Confirmed forced termination produces one warning and lets the remaining ECUs
+/// continue. An unexplained exit, a surviving descendant or an OS refusal to
+/// terminate the child fails the run. All waits have a deadline.
 void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, const fs::path& helper,
                                                          const fs::path& dir)
 {
 #ifndef _WIN32
-    // 1. Confirmed forced stop on SIGSTOP-frozen B -> Warning 1 (normal 0 / strict 1), output retained,
-    //    A & C continue across step 20ms, subsequent normal stop of C succeeds!
+    // After a confirmed forced stop of B, retain its output and issue one warning.
+    // A and C still reach 20 ms and C can stop cooperatively.
     {
         const fs::path sub = dir / "forced_stop_warning_and_continue";
         fs::create_directories(sub);
@@ -2866,7 +2862,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
                 "forced stop must have 0 errors and 1 warning:\n" + text);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
                 "normal mode forced stop must be Stopped (0):\n" + text);
-        // Same outcome under --strict must be Failed (1)!
+        // Strict mode turns the same warning into exit code 1.
         launch::RunReport strict_copy = report;
         strict_copy.strict = true;
         require(strict_copy.result() == launch::RunResult::Failed && strict_copy.exit_code() == 1,
@@ -2874,8 +2870,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
     }
 #endif
 
-    // 2. Unbacked exit 0 during individual stop (exit-on-stop 0 -> Error without Shutdown) ->
-    //    Run FAILS, NEVER classified as forced-stop warning or cooperative success!
+    // An exit code of 0 without SIL Kit Shutdown is a failure.
     {
         const fs::path sub = dir / "exit_zero_without_shutdown";
         fs::create_directories(sub);
@@ -2930,12 +2925,11 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
-                "exit-on-stop 0 must FAIL:\n" + text);
+                "exit-on-stop 0 expected run failure:\n" + text);
         require(report.warnings() == 0, "exit-on-stop 0 must NOT emit forced-stop warning:\n" + text);
     }
 
-    // 3. Surviving grandchild on cooperative individual stop -> unconfirmed reap -> FAILURE, zero hang,
-    //    and end_children() cleans up the surviving grandchild!
+    // A surviving grandchild prevents confirmation. Global cleanup still reaps it.
     {
         const fs::path sub = dir / "surviving_grandchild";
         fs::create_directories(sub);
@@ -2993,15 +2987,14 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
-                "surviving grandchild must FAIL:\n" + text);
+                "surviving grandchild expected run failure:\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 "surviving grandchild must set ParticipantRun::reap_unconfirmed");
         wait_pid_gone(grandchild_pid, 10s);
     }
 
 #ifndef _WIN32
-    // 4. OS EPERM rejection on forced kill (ScopedPosixKillHook) -> reap_unconfirmed failure with
-    //    zero infinite wait in RunWatch, end_children, or ~Process()!
+    // If the OS refuses termination, report unconfirmed reaping and bound the wait.
     {
         const fs::path sub = dir / "os_eperm_rejection";
         fs::create_directories(sub);
@@ -3084,7 +3077,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         }
         const std::string text = launch::format_run_text(report);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
-                "EPERM rejection must FAIL:\n" + text);
+                "EPERM rejection expected run failure:\n" + text);
         require(report.warnings() == 0, "EPERM rejection must NOT emit forced-stop warning:\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 "EPERM rejection must mark reap_unconfirmed");
@@ -3092,13 +3085,12 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
 #endif
 }
 
-/// §9 a-4: Direct SIGTERM to ECU on POSIX (child 130, Launcher 1), real interrupt SIGINT to
-/// Launcher (Launcher 130, normal children 0), and pre-start hold + Stop (0 ms once each, no extra
-/// step while paused).
+/// A direct SIGTERM to a required ECU fails the run (child 130, launcher 1).
+/// SIGINT to the launcher interrupts the run (launcher 130, normal children 0).
 void individual_stop_signals_and_cooperative_exit_codes(const fs::path& ecu, const fs::path&, const fs::path& dir)
 {
 #ifndef _WIN32
-    // 1. Direct SIGTERM to required ECU B on POSIX -> child exits 130, Launcher FAILS (exit 1).
+    // Signal B directly while the launcher is still running.
     {
         const fs::path sub = dir / "direct_sigterm";
         fs::create_directories(sub);
@@ -3142,7 +3134,7 @@ void individual_stop_signals_and_cooperative_exit_codes(const fs::path& ecu, con
     }
 #endif
 
-    // 2. Real interrupt (SIGINT) to Launcher -> Launcher Interrupted (130), normal children exit 0.
+    // Signal the launcher and let it stop the children normally.
     {
         const fs::path sub = dir / "launcher_sigint";
         fs::create_directories(sub);
@@ -3208,19 +3200,16 @@ void individual_stop_signals_and_cooperative_exit_codes(const fs::path& ecu, con
     }
 }
 
-/// Regression suite for Round-2 fixes:
-/// - P2: request_peer_stop() immediately upon on_phase(Phase::Running) (never spurious UnsupportedRun)
-/// - P5c: in-flight cooperative individual Stop handed over to natural stop_at
-/// - P4c & P5d: in-flight forced individual Stop (SIGSTOP) handed over to global Stop and zero-hook stop_at
-/// - P9a & P9b: child crash (exit 7) and clean Shutdown+exit 0 in the poll()-to-SIGKILL zombie window
-/// - A clean exit at the deadline still permits a later disconnect check.
+/// Exercise the boundaries between acceptance, child exit, confirmation and
+/// global shutdown. A stop already in progress has one owner and one final
+/// notification even if an observer fails or shutdown wins the race.
 void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::path& helper, const fs::path& dir)
 {
     static_cast<void>(helper);
-    // 1. P2: request_peer_stop() immediately upon on_phase(Phase::Running) with start_paused=true.
+    // The Running notification may immediately request a stop, even when paused.
     for (int trial = 0; trial < 3; ++trial)
     {
-        const fs::path sub = dir / ("p2_phase_running_immediate_" + std::to_string(trial));
+        const fs::path sub = dir / ("phase_running_immediate_" + std::to_string(trial));
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -3252,11 +3241,11 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p2: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "immediate stop: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
-            require(running_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "p2: Phase::Running timeout");
+            require(running_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "immediate stop: Phase::Running timeout");
             std::promise<runner::PeerStopOutcome> done_p;
             auto done_f = done_p.get_future();
             runner::PeerStopRequest req;
@@ -3265,7 +3254,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             req.incarnation = lvB.incarnation;
             req.on_complete = [&](const runner::PeerStopOutcome& o) { done_p.set_value(o); };
             intake = controls.request_peer_stop(std::move(req));
-            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "p2: stop B timeout");
+            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "immediate stop: stop B timeout");
             outB = done_f.get();
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
@@ -3286,16 +3275,16 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(intake.accepted_for_watch,
-                "p2 trial " + std::to_string(trial) + ": immediate request_peer_stop rejected (" + intake.detail + ")");
+                "immediate stop trial " + std::to_string(trial) + ": immediate request_peer_stop rejected (" + intake.detail + ")");
         require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
-                "p2 trial " + std::to_string(trial) + ": expected Stopped, got " + outB.detail);
+                "immediate stop trial " + std::to_string(trial) + ": expected Stopped, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
-                "p2 trial " + std::to_string(trial) + ": expected clean Stopped:\n" + text);
+                "immediate stop trial " + std::to_string(trial) + ": expected clean Stopped:\n" + text);
     }
 
-    // 2. P5c: Cooperative lingering B handed over to natural stop_at -> Passed, both exit 0, 0 warnings.
+    // Natural completion takes over a cooperative stop while B is still exiting.
     {
-        const fs::path sub = dir / "p5c_coop_handover_stop_at";
+        const fs::path sub = dir / "coop_handover_stop_at";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\nlinger-ms " << scaled_timeout(600ms).count() << "\n";
@@ -3328,13 +3317,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p5c: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "cooperative handover at stop_at: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
             auto stp = runner::Command::make("step");
             stp.ms = 60;
-            require(controls.time().apply(stp, "stdin").accepted, "p5c: step 60 refused");
+            require(controls.time().apply(stp, "stdin").accepted, "cooperative handover at stop_at: step 60 refused");
             cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
 
             std::promise<void> acc_p;
@@ -3350,10 +3339,10 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 acc_p.set_value();
             };
             req.on_complete = [&](const runner::PeerStopOutcome& o) { done_p.set_value(o); };
-            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "p5c: intake rejected");
-            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "p5c: accept timeout");
-            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted, "p5c: resume refused");
-            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "p5c: complete timeout");
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "cooperative handover at stop_at: intake rejected");
+            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "cooperative handover at stop_at: accept timeout");
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted, "cooperative handover at stop_at: resume refused");
+            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "cooperative handover at stop_at: complete timeout");
             outB = done_f.get();
         });
 
@@ -3372,20 +3361,20 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         const std::string text = launch::format_run_text(report);
-        require(decB && decB->accepted, "p5c: B stop must be accepted");
+        require(decB && decB->accepted, "cooperative handover at stop_at: B stop must be accepted");
         require(outB.completion == runner::PeerStopCompletion::HandedOver && !outB.forced,
-                "p5c: expected cooperative HandedOver, got " + outB.detail);
+                "cooperative handover at stop_at: expected cooperative HandedOver, got " + outB.detail);
         require(report.result() == launch::RunResult::Passed && report.exit_code() == 0 && report.warnings() == 0,
-                "p5c: expected Passed (0 warnings):\n" + text);
+                "cooperative handover at stop_at: expected Passed (0 warnings):\n" + text);
         require(report.run && report.run->end.simulation == runner::SimulationEnd::ReachedStopAt,
-                "p5c: expected ReachedStopAt:\n" + text);
+                "cooperative handover at stop_at: expected ReachedStopAt:\n" + text);
     }
 
 #ifndef _WIN32
-    // 3. P4c: In-flight forced individual Stop handed over to Global Stop right after SIGKILL ->
-    //    NO false exit-code/did-not-end Error, 1 forced-stop warning, normal Stopped (0), --strict Failed (1).
+    // Request global Stop just after SIGKILL. A confirmed forced exit produces
+    // one warning, so only strict mode fails.
     {
-        const fs::path sub = dir / "p4c_forced_handover_global_stop";
+        const fs::path sub = dir / "forced_handover_global_stop";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -3409,27 +3398,27 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         asked.intent.start_paused = true;
         asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
 
-        static std::atomic<pid_t> g_p4c_target{0};
-        static std::atomic<bool> g_p4c_triggered{false};
-        static runner::StopRequests* g_p4c_stops = nullptr;
-        static runner::RunControls* g_p4c_controls = nullptr;
-        g_p4c_target.store(0);
-        g_p4c_triggered.store(false);
-        g_p4c_stops = &stops;
-        g_p4c_controls = &controls;
+        static std::atomic<pid_t> g_global_stop_target{0};
+        static std::atomic<bool> g_global_stop_triggered{false};
+        static runner::StopRequests* g_global_stop_stops = nullptr;
+        static runner::RunControls* g_global_stop_controls = nullptr;
+        g_global_stop_target.store(0);
+        g_global_stop_triggered.store(false);
+        g_global_stop_stops = &stops;
+        g_global_stop_controls = &controls;
 
         const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
             const int rc = ::kill(p, sig);
-            const pid_t t = g_p4c_target.load(std::memory_order_acquire);
-            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_p4c_triggered.exchange(true))
+            const pid_t t = g_global_stop_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_global_stop_triggered.exchange(true))
             {
-                if (g_p4c_stops != nullptr)
+                if (g_global_stop_stops != nullptr)
                 {
-                    g_p4c_stops->request(runner::stop_source::kStopCommand);
+                    g_global_stop_stops->request(runner::stop_source::kStopCommand);
                 }
-                if (g_p4c_controls != nullptr)
+                if (g_global_stop_controls != nullptr)
                 {
-                    g_p4c_controls->publish();
+                    g_global_stop_controls->publish();
                 }
             }
             return rc;
@@ -3441,13 +3430,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p4c: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "force then global Stop: hub missing");
                 h = hub;
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p4c: SIGSTOP B failed");
-            g_p4c_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "force then global Stop: SIGSTOP B failed");
+            g_global_stop_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
         });
 
@@ -3465,29 +3454,28 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         };
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
-        g_p4c_target.store(0, std::memory_order_release);
-        g_p4c_stops = nullptr;
-        g_p4c_controls = nullptr;
+        g_global_stop_target.store(0, std::memory_order_release);
+        g_global_stop_stops = nullptr;
+        g_global_stop_controls = nullptr;
 
         const std::string text = launch::format_run_text(report);
-        require(g_p4c_triggered.load(), "p4c: SIGKILL hook did not fire");
+        require(g_global_stop_triggered.load(), "force then global Stop: SIGKILL hook did not fire");
         require(outB.completion == runner::PeerStopCompletion::HandedOver && outB.forced,
-                "p4c: expected forced HandedOver, got " + outB.detail);
+                "force then global Stop: expected forced HandedOver, got " + outB.detail);
         require(report.errors() == 0 && report.warnings() == 1,
-                "p4c: expected 0 errors and 1 warning:\n" + text);
+                "force then global Stop: expected 0 errors and 1 warning:\n" + text);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
-                "p4c: normal mode must be Stopped (0):\n" + text);
+                "force then global Stop: normal mode must be Stopped (0):\n" + text);
         launch::RunReport strict_copy = report;
         strict_copy.strict = true;
         require(strict_copy.result() == launch::RunResult::Failed && strict_copy.exit_code() == 1,
-                "p4c: --strict must be Failed (1)");
+                "force then global Stop: --strict must be Failed (1)");
     }
 
-    // 4. P5d (zero-hook): SIGSTOPped B with stop_at_ms=80 -> op.deadline sends SIGKILL which unstalls
-    //    SIL Kit so A hits stop_at=80ms during forced-stop confirmation -> NO false exit-code Error,
-    //    1 forced-stop warning, ReachedStopAt, normal Passed (0), --strict Failed (1).
+    // Terminating B lets A advance to 80 ms while confirmation is pending.
+    // Keep the natural end and report exactly one forced-stop warning.
     {
-        const fs::path sub = dir / "p5d_zero_hook_forced_handover_stop_at";
+        const fs::path sub = dir / "forced_handover_at_stop_time";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -3520,17 +3508,17 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p5d: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "forced stop at stop_at: hub missing");
                 h = hub;
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
             auto stp = runner::Command::make("step");
             stp.ms = 60;
-            require(controls.time().apply(stp, "stdin").accepted, "p5d: step 60 refused");
+            require(controls.time().apply(stp, "stdin").accepted, "forced stop at stop_at: step 60 refused");
             cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
 
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p5d: SIGSTOP B failed");
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "forced stop at stop_at: SIGSTOP B failed");
             std::promise<void> acc_p;
             auto acc_f = acc_p.get_future();
             std::promise<runner::PeerStopOutcome> done_p;
@@ -3544,10 +3532,10 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 acc_p.set_value();
             };
             req.on_complete = [&](const runner::PeerStopOutcome& o) { done_p.set_value(o); };
-            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "p5d: intake rejected");
-            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "p5d: accept timeout");
-            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted, "p5d: resume refused");
-            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "p5d: complete timeout");
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "forced stop at stop_at: intake rejected");
+            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, "forced stop at stop_at: accept timeout");
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted, "forced stop at stop_at: resume refused");
+            require(done_f.wait_for(scaled_timeout(60s)) == std::future_status::ready, "forced stop at stop_at: complete timeout");
             outB = done_f.get();
         });
 
@@ -3566,28 +3554,27 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         const std::string text = launch::format_run_text(report);
-        require(decB && decB->accepted, "p5d: B stop must be accepted");
+        require(decB && decB->accepted, "forced stop at stop_at: B stop must be accepted");
         require((outB.completion == runner::PeerStopCompletion::HandedOver ||
                  outB.completion == runner::PeerStopCompletion::ForcedStop) &&
                     outB.forced,
-                "p5d: expected forced HandedOver/ForcedStop, got " + outB.detail);
+                "forced stop at stop_at: expected forced HandedOver/ForcedStop, got " + outB.detail);
         require(report.errors() == 0 && report.warnings() == 1,
-                "p5d: expected 0 errors and 1 forced-stop warning:\n" + text);
+                "forced stop at stop_at: expected 0 errors and 1 forced-stop warning:\n" + text);
         require(report.result() == launch::RunResult::Passed && report.exit_code() == 0,
-                "p5d: normal mode must be Passed (0):\n" + text);
+                "forced stop at stop_at: normal mode must be Passed (0):\n" + text);
         require(report.run && report.run->end.simulation == runner::SimulationEnd::ReachedStopAt,
-                "p5d: expected ReachedStopAt:\n" + text);
+                "forced stop at stop_at: expected ReachedStopAt:\n" + text);
         launch::RunReport strict_copy = report;
         strict_copy.strict = true;
         require(strict_copy.result() == launch::RunResult::Failed && strict_copy.exit_code() == 1,
-                "p5d: --strict must be Failed (1)");
+                "forced stop at stop_at: --strict must be Failed (1)");
     }
 
 #ifdef __linux__
-    // 5. P9a: Child crashes with exit 7 into a POSIX zombie between poll() and SIGKILL ->
-    //    MUST FAIL Run (never ForcedStop warning!).
+    // B exits 7 between the final poll and SIGKILL. Its exit status proves a failure.
     {
-        const fs::path sub = dir / "p9a_zombie_crash_exit7";
+        const fs::path sub = dir / "zombie_crash_exit7";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\nexit-on-stop 7\n";
@@ -3611,14 +3598,14 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         asked.intent.start_paused = true;
         asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
 
-        static std::atomic<pid_t> g_p9a_target{0};
-        static std::atomic<bool> g_p9a_injected{false};
-        g_p9a_target.store(0);
-        g_p9a_injected.store(false);
+        static std::atomic<pid_t> g_crash_target{0};
+        static std::atomic<bool> g_crash_injected{false};
+        g_crash_target.store(0);
+        g_crash_injected.store(false);
 
         const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
-            const pid_t t = g_p9a_target.load(std::memory_order_acquire);
-            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_p9a_injected.exchange(true))
+            const pid_t t = g_crash_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_crash_injected.exchange(true))
             {
                 static_cast<void>(::kill(-t, SIGCONT));
                 const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
@@ -3636,13 +3623,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p9a: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "crash before force: hub missing");
                 h = hub;
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p9a: SIGSTOP B failed");
-            g_p9a_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "crash before force: SIGSTOP B failed");
+            g_crash_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             if (outB.completion != runner::PeerStopCompletion::Failed)
             {
@@ -3665,19 +3652,19 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         };
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
-        g_p9a_target.store(0, std::memory_order_release);
+        g_crash_target.store(0, std::memory_order_release);
         const std::string text = launch::format_run_text(report);
-        require(g_p9a_injected.load(), "p9a: zombie hook did not fire");
+        require(g_crash_injected.load(), "crash before force: zombie hook did not fire");
         require(outB.completion == runner::PeerStopCompletion::Failed && !outB.forced,
-                "p9a: zombie crash exit 7 must Fail without forced warning, got " + outB.detail);
+                "crash before force: zombie crash exit 7 must Fail without forced warning, got " + outB.detail);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
-                "p9a: zombie crash exit 7 must FAIL Run with 0 warnings:\n" + text);
+                "crash before force: zombie crash exit 7 must FAIL Run with 0 warnings:\n" + text);
     }
 
-    // 6. P9b: Child finishes clean Shutdown + exit 0 into a POSIX zombie between poll() and SIGKILL ->
-    //    MUST complete cleanly as Stopped with 0 warnings (never ForcedStop warning!).
+    // B reaches Shutdown and exits 0 between the final poll and SIGKILL.
+    // The actual exit proves a cooperative stop and carries no warning.
     {
-        const fs::path sub = dir / "p9b_zombie_clean_exit0";
+        const fs::path sub = dir / "zombie_clean_exit0";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -3701,14 +3688,14 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         asked.intent.start_paused = true;
         asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
 
-        static std::atomic<pid_t> g_p9b_target{0};
-        static std::atomic<bool> g_p9b_injected{false};
-        g_p9b_target.store(0);
-        g_p9b_injected.store(false);
+        static std::atomic<pid_t> g_clean_shutdown_target{0};
+        static std::atomic<bool> g_clean_shutdown_injected{false};
+        g_clean_shutdown_target.store(0);
+        g_clean_shutdown_injected.store(false);
 
         const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
-            const pid_t t = g_p9b_target.load(std::memory_order_acquire);
-            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_p9b_injected.exchange(true))
+            const pid_t t = g_clean_shutdown_target.load(std::memory_order_acquire);
+            if (t > 0 && sig == SIGKILL && (p == -t || p == t) && !g_clean_shutdown_injected.exchange(true))
             {
                 static_cast<void>(::kill(-t, SIGCONT));
                 const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
@@ -3726,13 +3713,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p9b: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "clean exit before force: hub missing");
                 h = hub;
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p9b: SIGSTOP B failed");
-            g_p9b_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "clean exit before force: SIGSTOP B failed");
+            g_clean_shutdown_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
@@ -3752,21 +3739,20 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         };
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
-        g_p9b_target.store(0, std::memory_order_release);
+        g_clean_shutdown_target.store(0, std::memory_order_release);
         const std::string text = launch::format_run_text(report);
-        require(g_p9b_injected.load(), "p9b: zombie hook did not fire");
+        require(g_clean_shutdown_injected.load(), "clean exit before force: zombie hook did not fire");
         require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
-                "p9b: clean zombie exit 0 must complete as Stopped without forced warning, got " + outB.detail);
+                "clean exit before force: clean zombie exit 0 must complete as Stopped without forced warning, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
-                "p9b: clean zombie exit 0 must produce 0 warnings and exit 0:\n" + text);
+                "clean exit before force: clean zombie exit 0 must produce 0 warnings and exit 0:\n" + text);
     }
 #endif
 #endif
 
-    // 7. The first exit check is due at the stop deadline. Observe
-    // the actual OS exit before returning from acceptance, then keep the
-    // monitor unconfirmed for the first check. The next poll must still be
-    // allowed to confirm the clean stop.
+    // Observe OS exit before the first poll at the stop deadline. Delay
+    // disconnect confirmation until a later poll to exercise the bounded
+    // grace period after a clean exit.
     {
         const fs::path sub = dir / "clean_exit_at_deadline";
         fs::create_directories(sub);
@@ -3866,21 +3852,20 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
     }
 
 #ifndef _WIN32
-    // 8. P12d: Handed-over forced stop whose reap fails in end_children() (EPERM on descendant
-    //    checks) MUST FAIL the Run (exit 1) AND emit ZERO premature live participant-forced-stop
-    //    warning events before end_children() confirms reaping.
+    // If the OS refuses the descendant check after handover, reaping is
+    // unconfirmed. Fail the run without publishing a forced-stop warning.
     {
-        const fs::path sub = dir / "p12d_handover_forced_reap_unconfirmed";
+        const fs::path sub = dir / "handover_forced_reap_unconfirmed";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
         EventCapture cap;
-        static std::atomic<pid_t> g_p12d_target{0};
-        static std::atomic<bool> g_p12d_sent{false};
-        static runner::StopRequests* g_p12d_stops = nullptr;
-        static runner::RunControls* g_p12d_controls = nullptr;
+        static std::atomic<pid_t> g_unconfirmed_target{0};
+        static std::atomic<bool> g_unconfirmed_sent{false};
+        static runner::StopRequests* g_unconfirmed_stops = nullptr;
+        static runner::RunControls* g_unconfirmed_controls = nullptr;
         std::optional<launch::RunReport> report_opt;
         {
             launch::EventStreamOptions eopts;
@@ -3900,29 +3885,29 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             asked.intent.start_paused = true;
             asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
 
-            g_p12d_target.store(0);
-            g_p12d_sent.store(false);
-            g_p12d_stops = &stops;
-            g_p12d_controls = &controls;
+            g_unconfirmed_target.store(0);
+            g_unconfirmed_sent.store(false);
+            g_unconfirmed_stops = &stops;
+            g_unconfirmed_controls = &controls;
 
             const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
-                const pid_t t = g_p12d_target.load(std::memory_order_acquire);
+                const pid_t t = g_unconfirmed_target.load(std::memory_order_acquire);
                 if (t > 0 && (p == -t || p == t))
                 {
-                    if (sig == SIGKILL && p == -t && !g_p12d_sent.exchange(true))
+                    if (sig == SIGKILL && p == -t && !g_unconfirmed_sent.exchange(true))
                     {
                         const int rc = ::kill(p, sig);
-                        if (g_p12d_stops != nullptr)
+                        if (g_unconfirmed_stops != nullptr)
                         {
-                            g_p12d_stops->request(runner::stop_source::kStopCommand);
+                            g_unconfirmed_stops->request(runner::stop_source::kStopCommand);
                         }
-                        if (g_p12d_controls != nullptr)
+                        if (g_unconfirmed_controls != nullptr)
                         {
-                            g_p12d_controls->publish();
+                            g_unconfirmed_controls->publish();
                         }
                         return rc;
                     }
-                    if (g_p12d_sent.load(std::memory_order_acquire) && p == -t)
+                    if (g_unconfirmed_sent.load(std::memory_order_acquire) && p == -t)
                     {
                         errno = EPERM;
                         return -1;
@@ -3937,13 +3922,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
-                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p12d: hub missing");
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "unconfirmed tree after handover: hub missing");
                     h = hub;
                 }
                 const long pidB = read_pid_file(sub / "B.pid");
                 const auto lvB = connected_peer_of(*h, "B");
-                require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p12d: SIGSTOP B failed");
-                g_p12d_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+                require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "unconfirmed tree after handover: SIGSTOP B failed");
+                g_unconfirmed_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
                 outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             });
 
@@ -3962,35 +3947,34 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             report_opt.emplace(launch::run_file(asked, watching, lent));
             driver.join();
             cap.wait_for({"\"event\":\"state\"", "\"phase\":\"ended\""});
-            require(stream.wait_written(scaled_timeout(20s)), "p12d: event stream failed to flush all events");
-            require(stream.shutdown(), "p12d: event stream failed to shut down cleanly");
-            g_p12d_target.store(0, std::memory_order_release);
-            g_p12d_stops = nullptr;
-            g_p12d_controls = nullptr;
+            require(stream.wait_written(scaled_timeout(20s)), "unconfirmed tree after handover: event stream failed to flush all events");
+            require(stream.shutdown(), "unconfirmed tree after handover: event stream failed to shut down cleanly");
+            g_unconfirmed_target.store(0, std::memory_order_release);
+            g_unconfirmed_stops = nullptr;
+            g_unconfirmed_controls = nullptr;
         }
 
         const launch::RunReport& report = *report_opt;
         const std::string text = launch::format_run_text(report);
-        require(g_p12d_sent.load(), "p12d: SIGKILL hook did not fire");
+        require(g_unconfirmed_sent.load(), "unconfirmed tree after handover: SIGKILL hook did not fire");
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
-                "p12d: handed-over forced stop with reap_unconfirmed must FAIL (0 warnings):\n" + text);
+                "unconfirmed tree after handover: handed-over forced stop with reap_unconfirmed must FAIL (0 warnings):\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
-                "p12d: expected reap_unconfirmed == true:\n" + text);
+                "unconfirmed tree after handover: expected reap_unconfirmed == true:\n" + text);
         for (const std::string& line : cap.snapshot())
         {
             require(line.find("\"participant-forced-stop\"") == std::string::npos,
-                    "p12d: premature live participant-forced-stop warning emitted: " + line);
+                    "unconfirmed tree after handover: premature live participant-forced-stop warning emitted: " + line);
             require(line.find("\"left-processes\"") == std::string::npos,
-                    "p12d: EPERM descendant query error must not emit left-processes warning: " + line);
+                    "unconfirmed tree after handover: EPERM descendant query error must not emit left-processes warning: " + line);
         }
     }
 
-    // 9. P12e: Still-dying handed-over leader (poll()==nullopt at handover, reaped during
-    //    end_children() as exit 7 OR unbacked exit 0 without SIL Kit Shutdown) MUST restore
-    //    Ending::Exited and FAIL the Run (exit 1, 0 forced-stop warnings).
+    // The leader exits after handover. Keep its actual exit status. Both
+    // exit 7 and exit 0 without Shutdown fail the run without a warning.
     for (const int exit_code : {7, 0})
     {
-        const fs::path sub = dir / ("p12e_still_dying_exit_" + std::to_string(exit_code));
+        const fs::path sub = dir / ("exit_after_handover_" + std::to_string(exit_code));
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\nexit-on-stop " << exit_code << "\n";
@@ -4014,39 +3998,39 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         asked.intent.start_paused = true;
         asked.host.stop_timeout_ms = scaled_timeout(300ms).count();
 
-        static std::atomic<pid_t> g_p12e_target{0};
-        static std::atomic<bool> g_p12e_triggered{false};
-        static runner::StopRequests* g_p12e_stops = nullptr;
-        static runner::RunControls* g_p12e_controls = nullptr;
-        g_p12e_target.store(0);
-        g_p12e_triggered.store(false);
-        g_p12e_stops = &stops;
-        g_p12e_controls = &controls;
+        static std::atomic<pid_t> g_late_exit_target{0};
+        static std::atomic<bool> g_late_exit_triggered{false};
+        static runner::StopRequests* g_late_exit_stops = nullptr;
+        static runner::RunControls* g_late_exit_controls = nullptr;
+        g_late_exit_target.store(0);
+        g_late_exit_triggered.store(false);
+        g_late_exit_stops = &stops;
+        g_late_exit_controls = &controls;
 
         std::thread resume_thread;
-        static std::thread* g_p12e_resume = nullptr;
-        g_p12e_resume = &resume_thread;
+        static std::thread* g_late_exit_resume = nullptr;
+        g_late_exit_resume = &resume_thread;
 
         const process::detail::ScopedPosixKillHook hook([](pid_t p, int sig) noexcept -> int {
-            const pid_t t = g_p12e_target.load(std::memory_order_acquire);
+            const pid_t t = g_late_exit_target.load(std::memory_order_acquire);
             if (t > 0 && sig == SIGKILL && (p == -t || p == t))
             {
-                if (!g_p12e_triggered.exchange(true))
+                if (!g_late_exit_triggered.exchange(true))
                 {
-                    if (g_p12e_resume != nullptr)
+                    if (g_late_exit_resume != nullptr)
                     {
-                        *g_p12e_resume = std::thread([t] {
+                        *g_late_exit_resume = std::thread([t] {
                             std::this_thread::sleep_for(150ms);
                             static_cast<void>(::kill(-t, SIGCONT));
                         });
                     }
-                    if (g_p12e_stops != nullptr)
+                    if (g_late_exit_stops != nullptr)
                     {
-                        g_p12e_stops->request(runner::stop_source::kStopCommand);
+                        g_late_exit_stops->request(runner::stop_source::kStopCommand);
                     }
-                    if (g_p12e_controls != nullptr)
+                    if (g_late_exit_controls != nullptr)
                     {
-                        g_p12e_controls->publish();
+                        g_late_exit_controls->publish();
                     }
                 }
                 return 0;
@@ -4060,13 +4044,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p12e: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "exit after handover: hub missing");
                 h = hub;
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "p12e: SIGSTOP B failed");
-            g_p12e_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
+            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "exit after handover: SIGSTOP B failed");
+            g_late_exit_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
         });
 
@@ -4088,25 +4072,24 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         {
             resume_thread.join();
         }
-        g_p12e_target.store(0, std::memory_order_release);
-        g_p12e_stops = nullptr;
-        g_p12e_controls = nullptr;
-        g_p12e_resume = nullptr;
+        g_late_exit_target.store(0, std::memory_order_release);
+        g_late_exit_stops = nullptr;
+        g_late_exit_controls = nullptr;
+        g_late_exit_resume = nullptr;
 
         const std::string text = launch::format_run_text(report);
-        require(g_p12e_triggered.load(), "p12e(" + std::to_string(exit_code) + "): hook did not fire");
+        require(g_late_exit_triggered.load(), "exit after handover(" + std::to_string(exit_code) + "): hook did not fire");
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
-                "p12e(" + std::to_string(exit_code) + "): must FAIL with 0 warnings:\n" + text);
+                "exit after handover(" + std::to_string(exit_code) + "): expected failure with no warnings:\n" + text);
         require(report.run && report.run->participants[1].ending == runner::Ending::Exited &&
                     report.run->participants[1].exit && !report.run->participants[1].exit->signal &&
                     report.run->participants[1].exit->code == exit_code &&
                     !report.run->participants[1].forced_individual_stop,
-                "p12e(" + std::to_string(exit_code) + "): expected restored Ending::Exited:\n" + text);
+                "exit after handover(" + std::to_string(exit_code) + "): expected restored Ending::Exited:\n" + text);
     }
 
-    // 10. Item 5b: Held stdout write-end during BOTH cooperative and forced individual-stop
-    //     handover to global Stop MUST fail with reap_unconfirmed == true and 0 warnings
-    //     (never score as exit 0 pass and never downgrade to participant-forced-stop warning!).
+    // A descendant holds stdout across handover. Both cooperative and forced
+    // stops must fail with unconfirmed reaping and no forced-stop warning.
     for (const bool forced_mode : {false, true})
     {
         const std::string tag = forced_mode ? "held_stdout_forced_handover" : "held_stdout_coop_handover";
@@ -4212,7 +4195,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         require(outB.completion == runner::PeerStopCompletion::HandedOver,
                 tag + ": expected HandedOver, got " + outB.detail);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
-                tag + ": unconfirmed output reap must FAIL with 0 warnings:\n" + text);
+                tag + ": unconfirmed output reap expected failure with no warnings:\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 tag + ": expected reap_unconfirmed == true:\n" + text);
         for (const std::string& line : cap.snapshot())
@@ -4223,9 +4206,8 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
     }
 #endif
 
-    // 11. Item 6: Throwing user on_complete callback during HandedOver MUST propagate cleanly to
-    //     caller try/catch without std::terminate, without duplicate callback, and without
-    //     skipping end_children() (all child PIDs confirmed gone).
+    // Rethrow a HandedOver callback error only after reaping both children.
+    // The failed delivery must never be retried.
     {
         struct CallbackBoom : std::runtime_error
         {
@@ -4319,8 +4301,8 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
     }
 
-    // 12. Item 3 E2E: Global Stop via TimeCommands::apply("stop") preceding individual stop
-    //     MUST reject individual stop (NotRunning), never accept or hand over.
+    // An accepted time command to stop the run closes individual admission.
+    // A later request receives NotRunning and cannot enter handover.
     {
         const fs::path sub = dir / "global_stop_apply_precedes_individual_stop";
         fs::create_directories(sub);
@@ -4387,15 +4369,14 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
     }
 
 #ifndef _WIN32
-    // 13. P18 (Change 2 + Change 4): Forced individual stop + detached stdout holder + throwing
-    //     HandedOver on_complete MUST propagate exact exception without std::terminate, emit ZERO
-    //     premature live participant-forced-stop warnings before end_children(), and reap all children.
+    // A descendant keeps stdout open after forced termination. A throwing
+    // handover callback must not skip cleanup or publish a premature warning.
     {
-        struct P18Boom : std::runtime_error
+        struct HandoverFailure : std::runtime_error
         {
             using std::runtime_error::runtime_error;
         };
-        const fs::path sub = dir / "p18_forced_held_stdout_throwing_handover";
+        const fs::path sub = dir / "forced_held_stdout_throwing_handover";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\ndetached-stdout-holder "
@@ -4442,7 +4423,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p18: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "handover with stdout held: hub missing");
                 h = hub;
             }
             pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
@@ -4450,7 +4431,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             holder_pid.store(read_pid_file(sub / "B-stdout-holder.pid"), std::memory_order_release);
             const auto lvB = connected_peer_of(*h, "B");
             require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                    "p18: SIGSTOP B failed");
+                    "handover with stdout held: SIGSTOP B failed");
             std::promise<runner::PeerStopDecision> dec_p;
             auto dec_f = dec_p.get_future();
             runner::PeerStopRequest req;
@@ -4462,12 +4443,12 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 complete_calls.fetch_add(1, std::memory_order_acq_rel);
                 if (o.completion == runner::PeerStopCompletion::HandedOver)
                 {
-                    throw P18Boom("p18 forced handover throw");
+                    throw HandoverFailure("forced handover callback failed");
                 }
             };
-            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "p18: intake rejected");
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "handover with stdout held: intake rejected");
             require(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready && dec_f.get().accepted,
-                    "p18: B stop not accepted");
+                    "handover with stdout held: B stop not accepted");
             cap.wait_for({"\"event\":\"log\"", "by force (it did not respond to individual stop)"});
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
@@ -4490,27 +4471,28 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         {
             static_cast<void>(launch::run_file(asked, watching, lent));
         }
-        catch (const P18Boom& e)
+        catch (const HandoverFailure& e)
         {
-            caught = std::string_view(e.what()) == "p18 forced handover throw";
+            caught = std::string_view(e.what()) == "forced handover callback failed";
         }
         driver.join();
-        require(stream.wait_written(scaled_timeout(20s)), "p18: event stream flush failed");
-        require(stream.shutdown(), "p18: event stream shutdown failed");
-        require(caught, "p18: expected P18Boom to propagate cleanly");
-        require(complete_calls.load(std::memory_order_acquire) == 1, "p18: expected 1 on_complete call");
+        require(stream.wait_written(scaled_timeout(20s)), "handover with stdout held: event stream flush failed");
+        require(stream.shutdown(), "handover with stdout held: event stream shutdown failed");
+        require(caught, "handover with stdout held: expected HandoverFailure to propagate cleanly");
+        require(complete_calls.load(std::memory_order_acquire) == 1, "handover with stdout held: expected 1 on_complete call");
         for (const std::string& line : cap.snapshot())
         {
             require(line.find("\"participant-forced-stop\"") == std::string::npos,
-                    "p18: premature live participant-forced-stop emitted: " + line);
+                    "handover with stdout held: premature live participant-forced-stop emitted: " + line);
         }
         wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
         wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
     }
 #endif
 
-    // 14. Astra Row 2: Global Stop arriving AFTER exit/Hub/Monitor evidence is gathered and RIGHT
-    //     BEFORE individual completion commit MUST hand over (HandedOver, Stopped/0), not commit Stopped.
+    // A global Stop can win after process exit and both disconnects have been
+    // verified but before individual completion commits. Report HandedOver
+    // once and let global shutdown reap the child.
     {
         const fs::path sub = dir / "global_stop_right_before_completion_commit";
         fs::create_directories(sub);
@@ -4560,7 +4542,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 std::unique_lock lock(hub_mu);
                 require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                        "row2: hub missing");
+                        "global Stop before completion: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
@@ -4581,22 +4563,19 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         };
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
-        require(injected_stop.load(std::memory_order_acquire), "row2: probe did not fire");
+        require(injected_stop.load(std::memory_order_acquire), "global Stop before completion: probe did not fire");
         require(outB.completion == runner::PeerStopCompletion::HandedOver,
-                "row2: global Stop right before commit must HandedOver, got " + outB.detail);
+                "global Stop before completion: global Stop right before commit must HandedOver, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
-                "row2: expected clean Stopped/0:\n" + launch::format_run_text(report));
+                "global Stop before completion: expected clean Stopped/0:\n" + launch::format_run_text(report));
     }
 
-    // 15. Astra Row 5 + P19:
-    //     (a) Temporary Monitor query exception -> recovers -> B Stopped, A verifies VEHICLE_SIL_COOPERATIVE_STOP_STDIN
-    //         was cleared in ecu_main() (P19), and Run exits 0.
-    //     (b) Same-session H change (same incarnation reconnect under new connection_id H2 != H1)
-    //         MUST NOT be treated as disconnected until H2 disconnects.
-    //     (c) Persistent Monitor query exception until deadline -> B Failed, Run fails exit 1, 0 warnings.
+    // Monitor errors leave the disconnect unconfirmed. A later successful
+    // query permits completion, while a persistent error must fail the run.
     {
-        // (15a) Temporary Monitor query exception + P19 env-clear check.
-        const fs::path sub = dir / "row5_temp_monitor_error_and_p19";
+        // A transient error clears. Also check that ecu_main consumed the
+        // stdin opt-in so a subprocess cannot inherit it.
+        const fs::path sub = dir / "transient_monitor_error_and_stdin_opt_in";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\ndump-coop-env\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -4644,7 +4623,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 std::unique_lock lock(hub_mu);
                 require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                        "row5a: hub missing");
+                        "transient monitor error: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
@@ -4668,27 +4647,27 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         require(monitor_errors.load(std::memory_order_acquire) >= 3,
-                "row5a: expected >=2 injected monitor errors followed by recovery");
+                "transient monitor error: expected >=2 injected monitor errors followed by recovery");
         require(outB.completion == runner::PeerStopCompletion::Stopped,
-                "row5a: expected Stopped after transient monitor error recovery, got " + outB.detail);
+                "transient monitor error: expected Stopped after transient monitor error recovery, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
-                "row5a: expected clean Stopped/0:\n" + launch::format_run_text(report));
+                "transient monitor error: expected clean Stopped/0:\n" + launch::format_run_text(report));
         std::string coop_env;
         {
             std::ifstream f(sub / "A.coop-env");
             std::getline(f, coop_env);
         }
         require(coop_env == "unset",
-                "p19: managed ECU must clear VEHICLE_SIL_COOPERATIVE_STOP_STDIN, saw: " + coop_env);
+                "stdin opt-in: managed ECU must clear VEHICLE_SIL_COOPERATIVE_STOP_STDIN, saw: " + coop_env);
     }
     {
-        // (15b) Same-session H change: reconnecting B under the same incarnation with new H2 != H1
-        //       must hold individual completion until H2 disconnects.
+        // B reconnects with a new connection ID but the same incarnation.
+        // Its stop can complete only after that replacement connection closes.
         struct DummyLink : control::AgentLink
         {
             bool send(const control::Command&) override { return true; }
         };
-        const fs::path sub = dir / "row5_same_session_h_change";
+        const fs::path sub = dir / "reconnect_same_incarnation";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -4709,7 +4688,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         std::mutex hub_mu;
         std::condition_variable hub_cv;
         std::string b_incarnation;
-        std::atomic<control::ConnectionId> reconnected_h2{0};
+        std::atomic<control::ConnectionId> replacement_id{0};
         std::atomic<int> probe_calls{0};
         const vehicle_sil::detail::MonitorConnectedProbe probe =
             [&](const std::string& who, bool real_connected) -> bool {
@@ -4727,15 +4706,15 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     hello.participant = "B";
                     hello.incarnation = b_incarnation;
                     hello.max_pending = 16;
-                    const control::ConnectionId h2 = h->agent_connected(std::move(hello), std::make_shared<DummyLink>());
-                    reconnected_h2.store(h2, std::memory_order_release);
+                    const control::ConnectionId connection_id = h->agent_connected(std::move(hello), std::make_shared<DummyLink>());
+                    replacement_id.store(connection_id, std::memory_order_release);
                 }
                 else if (n == 3 && h != nullptr)
                 {
-                    const control::ConnectionId h2 = reconnected_h2.exchange(0, std::memory_order_acq_rel);
-                    if (h2 != 0)
+                    const control::ConnectionId connection_id = replacement_id.exchange(0, std::memory_order_acq_rel);
+                    if (connection_id != 0)
                     {
-                        h->agent_disconnected(h2);
+                        h->agent_disconnected(connection_id);
                     }
                 }
             }
@@ -4757,7 +4736,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 std::unique_lock lock(hub_mu);
                 require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                        "row5b: hub missing");
+                        "same-incarnation reconnect: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
@@ -4782,15 +4761,15 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         require(probe_calls.load(std::memory_order_acquire) >= 3,
-                "row5b: same-session H change must NOT be treated as disconnected early");
+                "same-incarnation reconnect: same-session H change must NOT be treated as disconnected early");
         require(outB.completion == runner::PeerStopCompletion::Stopped,
-                "row5b: expected Stopped once H2 disconnected, got " + outB.detail);
+                "same-incarnation reconnect: expected Stopped after the replacement connection closed, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
-                "row5b: expected clean Stopped/0:\n" + launch::format_run_text(report));
+                "same-incarnation reconnect: expected clean Stopped/0:\n" + launch::format_run_text(report));
     }
     {
-        // (15c) Persistent Monitor query exception until deadline -> Failed, Run fails exit 1, 0 warnings.
-        const fs::path sub = dir / "row5_persistent_monitor_error";
+        // Persistent Monitor query exception until deadline -> Failed, Run fails exit 1, 0 warnings.
+        const fs::path sub = dir / "persistent_monitor_error";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
         std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -4835,7 +4814,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 std::unique_lock lock(hub_mu);
                 require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                        "row5c: hub missing");
+                        "persistent monitor error: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
@@ -4857,24 +4836,24 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         require(outB.completion == runner::PeerStopCompletion::Failed,
-                "row5c: persistent monitor query error must fail individual stop, got " + outB.detail);
+                "persistent monitor error: persistent monitor query error must fail individual stop, got " + outB.detail);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
-                "row5c: persistent monitor query error must fail Run with 0 warnings:\n" +
+                "persistent monitor error: persistent monitor query error must fail Run with 0 warnings:\n" +
                     launch::format_run_text(report));
     }
 
-    // 16. Astra Row 7: Throwing on_decision(Accepted), throwing on_decision(Rejected) inside
-    //     RunWatch, and early exit right after Phase::Running before RunWatch enters.
+    // Once a request is pending, a failed observer must leave the decision,
+    // completion and child cleanup intact, including before RunWatch starts.
     {
         struct DecisionBoom : std::runtime_error
         {
             using std::runtime_error::runtime_error;
         };
-        // (16a) Throwing on_decision(Accepted) -> on_complete(HandedOver) still attempted once,
-        //       zero std::terminate, all children reaped.
+        // A throwing decision callback still gets one completion. Accepted
+        // requests transfer to global shutdown and refused requests stay rejected.
         for (const bool accepted_throw : {true, false})
         {
-            const std::string tag = accepted_throw ? "row7_throw_accept_decision" : "row7_throw_reject_decision";
+            const std::string tag = accepted_throw ? "throw_accept_decision" : "throw_reject_decision";
             const fs::path sub = dir / tag;
             fs::create_directories(sub);
             std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
@@ -4961,15 +4940,14 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }
 
-        // (16b) Early exit right after Phase::Running (before RunWatch::watch() enters):
-        //       a request accepted right at Phase::Running MUST still receive on_decision(NotRunning)
-        //       and on_complete(Rejected) once, without std::terminate or leaked children.
+        // If the run ends after publishing Running but before entering the
+        // watch, reject a pending request exactly once and release the slot.
         {
             struct EarlyExitBoom : std::runtime_error
             {
                 using std::runtime_error::runtime_error;
             };
-            const fs::path sub = dir / "row7_early_exit_after_running";
+            const fs::path sub = dir / "early_exit_after_running";
             fs::create_directories(sub);
             std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
             std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
@@ -4999,15 +4977,15 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     req.on_decision = [&](const runner::PeerStopDecision& d) {
                         decided.fetch_add(1, std::memory_order_acq_rel);
                         require(!d.accepted && d.rejection == runner::PeerStopRejection::NotRunning,
-                                "row7c: expected NotRunning on early exit");
+                                "exit before watch: expected NotRunning on early exit");
                     };
                     req.on_complete = [&](const runner::PeerStopOutcome& o) {
                         completed.fetch_add(1, std::memory_order_acq_rel);
                         require(o.completion == runner::PeerStopCompletion::Rejected,
-                                "row7c: expected Rejected on early exit");
+                                "exit before watch: expected Rejected on early exit");
                     };
                     const auto intake = controls.request_peer_stop(std::move(req));
-                    require(intake.accepted_for_watch, "row7c: intake must be open right after Phase::Running");
+                    require(intake.accepted_for_watch, "exit before watch: intake must be open right after Phase::Running");
                     throw EarlyExitBoom("boom before RunWatch entry");
                 }
             };
@@ -5021,33 +4999,27 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 caught = std::string_view(e.what()) == "boom before RunWatch entry";
             }
-            require(caught, "row7c: expected EarlyExitBoom to propagate cleanly");
-            require(decided.load(std::memory_order_acquire) == 1, "row7c: expected 1 on_decision");
-            require(completed.load(std::memory_order_acquire) == 1, "row7c: expected 1 on_complete");
+            require(caught, "exit before watch: expected EarlyExitBoom to propagate cleanly");
+            require(decided.load(std::memory_order_acquire) == 1, "exit before watch: expected 1 on_decision");
+            require(completed.load(std::memory_order_acquire) == 1, "exit before watch: expected 1 on_complete");
             // Busy slot must NOT stay stuck after early exit.
             require(controls.request_peer_stop(runner::PeerStopRequest{"B", 1, {}, {}, {}}).rejection ==
                         runner::PeerStopRejection::NotRunning,
-                    "row7c: busy/intake not cleanly closed after early exit");
+                    "exit before watch: busy/intake not cleanly closed after early exit");
             wait_pid_gone(read_pid_file(sub / "A.pid"), 30s);
             wait_pid_gone(read_pid_file(sub / "B.pid"), 30s);
         }
 
-        // (16c) Counterexample A: External log output (watching.write_line) throws once on
-        //       "stopping B (individual stop)" right after acceptance.
-        //       MUST still have closed B's stdin before throwing (B exits on stdin EOF inside
-        //       on_decision while controller is still paused), attempt on_decision(Accepted) once,
-        //       attempt on_complete(HandedOver) once, release busy, reap children, and propagate
-        //       the exact original LogBoom exception.
-        // Also fail the last controller snapshot and B's exit log during handover.
-        // A hangs after its last step, so an explicit
-        // escalation for A proves that normal cleanup continued past B (not just ~Process).
+        // A failing acceptance log must not delay stdin EOF or lose either
+        // callback. The first exception survives a failing final snapshot and
+        // exit log. Explicit escalation for A proves cleanup continued past B.
         for (const bool secondary : {false, true})
         {
             struct LogBoom : std::runtime_error
             {
                 using std::runtime_error::runtime_error;
             };
-            const fs::path sub = dir / (secondary ? "throw_during_handover" : "row7_throw_accept_log");
+            const fs::path sub = dir / (secondary ? "throw_during_handover" : "throw_accept_log");
             fs::create_directories(sub);
             std::ofstream(sub / "A.behaviour") << "pid variables " << (secondary ? "hang-after-end ignore-stop" : "");
             std::ofstream(sub / "B.behaviour") << "pid variables " << (secondary ? "exit-on-stop 7" : "");
@@ -5098,13 +5070,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 {
                     std::unique_lock lock(state_mu);
                     require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
-                            "row7_16c: timed out waiting for running paused state");
+                            "16c: timed out waiting for running paused state");
                 }
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
                     require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                            "row7_16c: hub missing");
+                            "16c: hub missing");
                     h = hub;
                 }
                 pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
@@ -5123,7 +5095,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                                                std::memory_order_release);
                     // Controller is still Running & paused at 0 ns and end_children() has NOT run
                     // yet. B disconnecting from the hub and exiting (zombie before parent waitpid)
-                    // here proves close_input() already ran BEFORE out_.say threw!
+                    // here proves stdin closed before the acceptance log failed.
                     const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
                     bool exited = false;
                     while (std::chrono::steady_clock::now() < deadline)
@@ -5152,7 +5124,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     not_busy_at_complete.store(after_probe.rejection != runner::PeerStopRejection::Busy,
                                                std::memory_order_release);
                 };
-                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "row7_16c: intake rejected");
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "16c: intake rejected");
             });
 
             launch::RunLent lent;
@@ -5206,27 +5178,24 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 require(cleanup_errors == 1, "expected exactly one exception during handover cleanup");
                 require(escalations == 1, "cleanup stopped before A was ended");
             }
-            require(caught, "row7_16c: expected the original acceptance exception");
+            require(caught, "16c: expected the original acceptance exception");
             require(decision_calls.load(std::memory_order_acquire) == 1 && decided_accepted.load(std::memory_order_acquire),
-                    "row7_16c: expected on_decision(Accepted) exactly once");
+                    "16c: expected on_decision(Accepted) exactly once");
             require(b_exited_during_decision.load(std::memory_order_acquire),
-                    "row7_16c: close_input() must run before out_.say throws");
+                    "16c: close_input() must run before out_.say throws");
             require(busy_during_decision.load(std::memory_order_acquire),
-                    "row7_16c: busy must remain set while accepted op is active");
+                    "16c: busy must remain set while accepted op is active");
             require(complete_calls.load(std::memory_order_acquire) == 1 &&
                         got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::HandedOver,
-                    "row7_16c: expected on_complete(HandedOver) exactly once");
+                    "16c: expected on_complete(HandedOver) exactly once");
             require(not_busy_at_complete.load(std::memory_order_acquire),
-                    "row7_16c: busy must be cleared before HandedOver completion");
+                    "16c: busy must be cleared before HandedOver completion");
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }
 
-        // (16d) Completion Stopped: External log output throws once on "B exited with code 0"
-        //       after cooperative Stopped is committed.
-        //       MUST still deliver on_complete(Stopped) once (NEVER HandedOver), release busy
-        //       before on_complete, reap remaining children, and propagate exact LogBoom.
-        // A failed stop must transfer the same callback once, even if its target cannot be copied.
+        // A committed clean stop survives a throwing exit log. A failed stop
+        // must deliver its callback even if copying its target would throw.
         for (const bool failed : {false, true})
         {
             struct NoCopy
@@ -5239,7 +5208,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             {
                 using std::runtime_error::runtime_error;
             };
-            const fs::path sub = dir / (failed ? "failed_stop_callback" : "row7_throw_stopped_log");
+            const fs::path sub = dir / (failed ? "failed_stop_callback" : "throw_stopped_log");
             fs::create_directories(sub);
             std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
             std::ofstream(sub / "B.behaviour") << "pid variables " << (failed ? "exit-on-stop 7" : "");
@@ -5279,13 +5248,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 {
                     std::unique_lock lock(state_mu);
                     require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return running_paused; }),
-                            "row7_16d: timed out waiting for running paused state");
+                            "16d: timed out waiting for running paused state");
                 }
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
                     require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
-                            "row7_16d: hub missing");
+                            "16d: hub missing");
                     h = hub;
                 }
                 pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
@@ -5297,7 +5266,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 req.incarnation = lvB.incarnation;
                 req.on_decision = [&](const runner::PeerStopDecision& d) {
                     decision_calls.fetch_add(1, std::memory_order_acq_rel);
-                    require(d.accepted, "row7_16d: expected Accepted");
+                    require(d.accepted, "16d: expected Accepted");
                 };
                 req.on_complete = [&, guard = NoCopy{}](const runner::PeerStopOutcome& o) {
                     static_cast<void>(guard);
@@ -5315,7 +5284,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     const auto intake = controls.request_peer_stop(std::move(probe));
                     probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
                 };
-                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "row7_16d: intake rejected");
+                require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "16d: intake rejected");
             });
 
             launch::RunLent lent;
@@ -5354,23 +5323,21 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             }
             driver.join();
             require(caught == !failed, "unexpected exception result at individual completion");
-            require(decision_calls.load(std::memory_order_acquire) == 1, "row7_16d: expected 1 on_decision");
+            require(decision_calls.load(std::memory_order_acquire) == 1, "16d: expected 1 on_decision");
             require(complete_calls.load(std::memory_order_acquire) == 1 &&
                         got_completion.load(std::memory_order_acquire) ==
                             (failed ? runner::PeerStopCompletion::Failed : runner::PeerStopCompletion::Stopped),
-                    "row7_16d: committed outcome was lost or changed");
+                    "16d: committed outcome was lost or changed");
             require(probe_not_busy.load(std::memory_order_acquire) &&
                         probe_rejected_not_running.load(std::memory_order_acquire),
-                    "row7_16d: busy must be cleared before on_complete");
+                    "16d: busy must be cleared before on_complete");
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }
 
 #ifndef _WIN32
-        // (16e) Completion ForcedStop: BOTH external log output throw ("was ended by force") AND
-        //       notes_.publish_findings(false) throw (RunEvents::finding) MUST still deliver
-        //       on_complete(ForcedStop) once (NEVER lost, NEVER HandedOver), release busy before
-        //       on_complete, reap children, and propagate the exact original exception.
+        // Once forced termination is confirmed, either the log or the finding
+        // observer can fail. Deliver ForcedStop once before propagating the error.
         for (const bool throw_on_finding : {false, true})
         {
             struct ForcedBoom : std::runtime_error
@@ -5455,7 +5422,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 std::atomic<bool>& threw_;
             };
 
-            const std::string tag = throw_on_finding ? "row7_throw_forced_finding" : "row7_throw_forced_log";
+            const std::string tag = throw_on_finding ? "throw_forced_finding" : "throw_forced_log";
             const fs::path sub = dir / tag;
             fs::create_directories(sub);
             std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";

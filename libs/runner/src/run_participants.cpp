@@ -1073,8 +1073,8 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         {
             return true;
         }
-        // When incarnation (session) is known, a same-session reconnect under a new connection_id
-        // (H) is still the same live process and must NOT be treated as disconnected.
+        // A new connection_id can belong to the same process. When the incarnation
+        // is known, wait until that incarnation has actually left the Hub.
         if (!op.decision.incarnation.empty())
         {
             return v.incarnation != op.decision.incarnation;

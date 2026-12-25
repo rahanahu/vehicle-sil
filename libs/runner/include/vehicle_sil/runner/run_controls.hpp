@@ -160,8 +160,9 @@ enum class PeerStopRejection
     TargetNotRunning,    ///< target is not currently Running in SIL Kit or already exited
 };
 
-/// Single-shot arbitration decision determined at intake (on early rejection) or at RunWatch's
-/// PeerRecord acceptance boundary (ready for scenario/09 integration).
+/// An intake refusal is final. Otherwise RunWatch checks the live connection and Core
+/// settles acceptance against required peer failures and a global stop. The decision
+/// identifies the target at that point, before its process has finished stopping.
 struct PeerStopDecision
 {
     bool accepted = false;
