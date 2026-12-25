@@ -489,6 +489,16 @@ void XlCanPort::Impl::receive_loop()
                     ExternalCanEvent warning{ExternalEventKind::Warning, {}, {}};
                     warning.detail = text;
                     handler(warning);
+                    if (options.on_monitor_unavailable)
+                    {
+                        try
+                        {
+                            options.on_monitor_unavailable(why);
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
                     interval = std::chrono::milliseconds{0};
                 }
                 else if (++refusals >= std::max(1u, options.bus_state_failures))

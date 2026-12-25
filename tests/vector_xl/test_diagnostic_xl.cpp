@@ -16,10 +16,14 @@
 #include "test_timeout_scale.hpp"
 
 #include "vehicle_sil/cli/args.hpp"
+#include "vehicle_sil/cli/console.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -27,6 +31,12 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 using namespace vehicle_sil::diagnostic_example;
@@ -68,6 +78,7 @@ struct CapturedIo
     std::vector<std::string> stderr_chunks;
     std::size_t ready_count = 0;
     std::vector<std::string> result_lines;
+    std::vector<std::string> monitor_unavailable_lines;
 
     DirectXlRuntimeConfig make_config(std::chrono::milliseconds bus_state_interval = 20ms,
                                       const std::atomic<bool>* stop_requested = nullptr)
@@ -98,6 +109,10 @@ struct CapturedIo
             {
                 const std::lock_guard lock(mutex);
                 stderr_chunks.emplace_back(text);
+                if (text.find(kMonitorUnavailablePrefix) == 0)
+                {
+                    monitor_unavailable_lines.emplace_back(text);
+                }
             }
             cv.notify_all();
         };
@@ -120,10 +135,26 @@ struct CapturedIo
         return result_lines.front();
     }
 
+    std::optional<std::string> wait_monitor_unavailable_line(std::chrono::milliseconds limit = 5000ms)
+    {
+        std::unique_lock lock(mutex);
+        if (!cv.wait_for(lock, scaled_timeout(limit), [this] { return !monitor_unavailable_lines.empty(); }))
+        {
+            return std::nullopt;
+        }
+        return monitor_unavailable_lines.front();
+    }
+
     std::size_t result_count()
     {
         const std::lock_guard lock(mutex);
         return result_lines.size();
+    }
+
+    std::size_t monitor_unavailable_count()
+    {
+        const std::lock_guard lock(mutex);
+        return monitor_unavailable_lines.size();
     }
 
     std::string all_stdout()
@@ -153,30 +184,41 @@ struct CapturedIo
 
 TEST_CASE(diagnostic_xl_cli_parsing_and_validation)
 {
-    // Valid space-separated and '=' forms.
+    // Valid space-separated, '=', and --stop-on-stdin-eof forms.
     {
         const auto opts = parse_direct_xl_options(
             {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0"});
         CHECK(!opts.help);
+        CHECK(!opts.stop_on_stdin_eof);
         CHECK(opts.target == XlTarget::Virtual);
         CHECK_EQ(opts.channel, 1u);
         CHECK(opts.expected == (ExpectedXlChannel{100, 0, 0, 0}));
     }
     {
         const auto opts = parse_direct_xl_options(
-            {"--xl-target=physical", "--xl-channel=2", "--expect-xl=200,0,12345,1"});
+            {"--xl-target=physical", "--xl-channel=2", "--expect-xl=200,0,12345,1", "--stop-on-stdin-eof"});
+        CHECK(!opts.help);
+        CHECK(opts.stop_on_stdin_eof);
         CHECK(opts.target == XlTarget::Physical);
         CHECK_EQ(opts.channel, 2u);
         CHECK(opts.expected == (ExpectedXlChannel{200, 0, 12345, 1}));
     }
     {
+        const auto opts = parse_direct_xl_options(
+            {"--stop-on-stdin-eof", "--xl-target", "virtual", "--xl-channel", "3", "--expect-xl", "100,1,0,2"});
+        CHECK(opts.stop_on_stdin_eof);
+        CHECK_EQ(opts.channel, 3u);
+    }
+    {
         CHECK(parse_direct_xl_options({"--help"}).help);
         CHECK(parse_direct_xl_options({"-h"}).help);
+        CHECK(direct_xl_usage().find("--stop-on-stdin-eof") != std::string::npos);
     }
 
     // Invalid combinations and malformed values.
     const std::vector<std::vector<std::string_view>> badArgs{
         {},
+        {"--stop-on-stdin-eof"},
         {"--xl-target", "virtual", "--xl-channel", "1"},
         {"--xl-target", "virtual", "--expect-xl", "100,0,0,0"},
         {"--xl-channel", "1", "--expect-xl", "100,0,0,0"},
@@ -192,6 +234,11 @@ TEST_CASE(diagnostic_xl_cli_parsing_and_validation)
         {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "4294967296,0,0,0"},
         {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0", "--bitrate", "250000"},
         {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0", "--xl-channel", "1"},
+        {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0", "--stop-on-stdin-eof="},
+        {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0", "--stop-on-stdin-eof=1"},
+        {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0", "--stop-on-stdin-eof=true"},
+        {"--stop-on-stdin-eof", "--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0",
+         "--stop-on-stdin-eof"},
         {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0", "extra"},
         {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl"},
     };
@@ -359,6 +406,8 @@ TEST_CASE(diagnostic_xl_realtime_request_filtering_and_reopen)
         CHECK_EQ(exitCode, kExitOk);
         CHECK_EQ(io.ready_count, 1u);
         CHECK_EQ(io.result_count(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 0u);
+        CHECK(io.all_stderr().empty());
         const std::string out = io.all_stdout();
         CHECK(out.find("vector-xl-ready\n") == 0u);
         CHECK(out.find("[diagnostic] result=succeeded correlation=0x01\n") > 0u);
@@ -401,6 +450,8 @@ TEST_CASE(diagnostic_xl_queue_full_and_no_response_with_zero_retries)
         runner.join();
         CHECK_EQ(exitCode, kExitOk);
         CHECK_EQ(io.result_count(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 0u);
+        CHECK(io.all_stderr().empty());
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 
@@ -431,6 +482,8 @@ TEST_CASE(diagnostic_xl_queue_full_and_no_response_with_zero_retries)
         runner.join();
         CHECK_EQ(exitCode, kExitOk);
         CHECK_EQ(io.result_count(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 0u);
+        CHECK(io.all_stderr().empty());
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 }
@@ -462,8 +515,10 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         CHECK_EQ(exitCode, kExitFailed);
         CHECK_EQ(io.ready_count, 1u);
         CHECK_EQ(io.result_count(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 0u);
         CHECK(io.all_stdout().find("[diagnostic] result=timed_out correlation=0x01\n") != std::string::npos);
         CHECK(io.all_stderr().find("device removed") != std::string::npos);
+        CHECK(io.all_stderr().find(kMonitorUnavailablePrefix) == std::string::npos);
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
 
         // Restore device: fresh open and first request must succeed.
@@ -492,26 +547,59 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 
-    // 2. Initial chip-state query refused -> existing Warning behavior (monitoring stops, NO Fault).
+    // 2. Initial chip-state query refused -> emits vector-xl-monitor-unavailable with XL reason once,
+    //    stops querying, never promotes to Fault, keeps running and exits 0 on normal stop.
     {
         fake_xl::reset();
         fake_xl::set_chip_state_refused(true);
         CapturedIo io;
         std::atomic<bool> stop{false};
+        std::atomic<std::size_t> callbackCount{0};
+        auto cfg = io.make_config(20ms, &stop);
+        cfg.port_options.on_monitor_unavailable = [&](std::string_view reason) {
+            callbackCount.fetch_add(1, std::memory_order_relaxed);
+            CHECK(reason.find("xlCanRequestChipState failed: no access (fake) (XL status 4)") != std::string_view::npos);
+            throw std::runtime_error("callback exception must not escape receive_loop");
+        };
         int exitCode = -1;
-        std::thread runner([&] { exitCode = run_direct_xl(physical1_options(), io.make_config(20ms, &stop)); });
+        std::thread runner([&] { exitCode = run_direct_xl(physical1_options(), cfg); });
 
         CHECK(io.wait_ready());
-        CHECK(vehicle_sil::unit::eventually([] { return fake_xl::chip_state_requests() >= 1; }, 5s));
-        // Wait for the diagnostic request to time out (~130 ms): still no Fault.
+        const auto noticeLine = io.wait_monitor_unavailable_line();
+        CHECK(noticeLine.has_value());
+        CHECK_EQ(fake_xl::chip_state_requests(), 1u);
+        // Wait for the diagnostic request to time out (~130 ms): still no Fault and no extra queries.
         const auto diagLine = io.wait_result_line();
         CHECK(diagLine.has_value());
+        if (diagLine)
+        {
+            CHECK(*diagLine == "[diagnostic] result=timed_out correlation=0x01\n");
+        }
         CHECK(fake_xl::port_state(kPhysical1Idx).open);
+        CHECK_EQ(fake_xl::chip_state_requests(), 1u);
 
         stop.store(true, std::memory_order_release);
         runner.join();
         CHECK_EQ(exitCode, kExitOk);
-        CHECK(io.all_stderr().empty());
+        CHECK_EQ(callbackCount.load(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 1u);
+        CHECK(io.all_stderr() ==
+              "vector-xl-monitor-unavailable xlCanRequestChipState failed: no access (fake) (XL status 4)\n");
+        CHECK(!fake_xl::port_state(kPhysical1Idx).open);
+
+        // Next legitimate operation after chip-state queries work again: 0 monitor-unavailable notices.
+        fake_xl::set_chip_state_refused(false);
+        CapturedIo ioNext;
+        std::atomic<bool> stopNext{false};
+        int exitNext = -1;
+        std::thread runnerNext([&] { exitNext = run_direct_xl(physical1_options(), ioNext.make_config(20ms, &stopNext)); });
+        CHECK(ioNext.wait_ready());
+        CHECK(vehicle_sil::unit::eventually([] { return fake_xl::chip_state_requests() >= 2; }, 5s));
+        stopNext.store(true, std::memory_order_release);
+        runnerNext.join();
+        CHECK_EQ(exitNext, kExitOk);
+        CHECK_EQ(ioNext.monitor_unavailable_count(), 0u);
+        CHECK(ioNext.all_stderr().empty());
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 
@@ -532,20 +620,43 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 
-    // 4. Stop winning before ready: never emits vector-xl-ready or result line, never hangs, exits 0, 0 handles left.
+    // 4. Stop winning before open (0 activations) and stop winning in ready gate after port open:
+    //    never emits vector-xl-ready or result line, never hangs, exits 0, 0 handles left.
     {
         fake_xl::reset();
         CapturedIo io;
         std::atomic<bool> stop{true};
         const int exitCode = run_direct_xl(virtual1_options(), io.make_config(20ms, &stop));
         CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+        CHECK_EQ(io.ready_count, 0u);
+        CHECK_EQ(io.result_count(), 0u);
+        CHECK(io.all_stdout().empty());
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+    {
+        fake_xl::reset();
+        DirectXlOptions opts = virtual1_options();
+        opts.stop_on_stdin_eof = true;
+        CapturedIo io;
+        std::size_t pollCall = 0;
+        auto cfg = io.make_config(20ms);
+        cfg.stdin_is_pipe = [] { return true; };
+        cfg.poll_stdin_eof = [&] {
+            // 1st poll (pre-open) returns false so XlCanPort activates; 2nd poll (ready gate) returns true.
+            return ++pollCall >= 2u;
+        };
+        const int exitCode = run_direct_xl(opts, cfg);
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(fake_xl::activations(kVirtual1Idx), 1u);
         CHECK_EQ(io.ready_count, 0u);
         CHECK_EQ(io.result_count(), 0u);
         CHECK(io.all_stdout().empty());
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 
-    // 5. Ready stdout write failure (returns false -> exit 3, no result line) and stdout throw unwind:
+    // 5. Ready stdout write failure (returns false -> exit 3, no result line), real broken POSIX pipe
+    //    under SIGPIPE == SIG_DFL with handle_stop_signals == true, and stdout throw unwind:
     //    tears down cleanly in order with 0 handles left.
     {
         fake_xl::reset();
@@ -558,6 +669,53 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         CHECK_EQ(io.result_count(), 0u);
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
+#ifndef _WIN32
+    {
+        fake_xl::reset();
+        int pipeFds[2] = {-1, -1};
+        CHECK_EQ(::pipe(pipeFds), 0);
+        if (pipeFds[0] >= 0 && pipeFds[1] >= 0)
+        {
+            ::close(pipeFds[0]);
+            std::FILE* brokenOut = ::fdopen(pipeFds[1], "w");
+            CHECK(brokenOut != nullptr);
+            if (brokenOut != nullptr)
+            {
+                struct RestoreSigpipe
+                {
+                    void (*prev)(int);
+                    ~RestoreSigpipe()
+                    {
+                        if (prev != SIG_ERR)
+                        {
+                            std::signal(SIGPIPE, prev);
+                        }
+                    }
+                } restore{std::signal(SIGPIPE, SIG_DFL)};
+
+                CapturedIo io;
+                auto cfg = io.make_config();
+                cfg.handle_stop_signals = true;
+                cfg.write_stdout = [brokenOut](std::string_view text) {
+                    return vehicle_sil::cli::write_text(brokenOut, text);
+                };
+                const int exitCode = run_direct_xl(virtual1_options(), cfg);
+                CHECK_EQ(exitCode, kExitSetupFailed);
+                CHECK(io.all_stderr().find("failed to write vector-xl-ready to stdout") != std::string::npos);
+                CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+
+                // ScopedStopSignals must restore the caller's SIG_DFL disposition on exit.
+                const auto restored = std::signal(SIGPIPE, SIG_DFL);
+                CHECK(restored == SIG_DFL);
+                std::fclose(brokenOut);
+            }
+            else
+            {
+                ::close(pipeFds[1]);
+            }
+        }
+    }
+#endif
     {
         fake_xl::reset();
         CapturedIo io;
@@ -664,6 +822,341 @@ TEST_CASE(diagnostic_xl_stop_suppresses_new_request_before_teardown)
         CHECK_EQ(io.ready_count, 1u);
         CHECK_EQ(io.result_count(), 1u);
         CHECK(io.all_stdout() == "vector-xl-ready\n[diagnostic] result=succeeded correlation=0x01\n");
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+}
+
+TEST_CASE(diagnostic_xl_stop_on_stdin_eof_and_classifiers)
+{
+    // 1. Pure Windows PeekNamedPipe (startup + poll) and POSIX poll(0) classifiers across all boundary conditions.
+    static_assert(classify_windows_stdin_pipe_startup(true, true, 0u));
+    static_assert(classify_windows_stdin_pipe_startup(true, false, kWindowsErrorBrokenPipe));
+    static_assert(!classify_windows_stdin_pipe_startup(false, true, 0u));
+    static_assert(!classify_windows_stdin_pipe_startup(false, false, kWindowsErrorBrokenPipe));
+    static_assert(!classify_windows_stdin_pipe_startup(true, false, 0u));
+    static_assert(!classify_windows_stdin_pipe_startup(true, false, 1u));   // ERROR_INVALID_FUNCTION (Winsock socket)
+    static_assert(!classify_windows_stdin_pipe_startup(true, false, 5u));   // ERROR_ACCESS_DENIED (write-only pipe)
+    static_assert(!classify_windows_stdin_pipe_startup(true, false, 6u));   // ERROR_INVALID_HANDLE
+    static_assert(!classify_windows_stdin_pipe_startup(true, false, 87u));  // ERROR_INVALID_PARAMETER (Winsock socket)
+    static_assert(!classify_windows_stdin_pipe_startup(true, false, 230u)); // ERROR_BAD_PIPE (unconnected named pipe)
+
+    static_assert(classify_windows_stdin_pipe_peek(true, false, kWindowsErrorBrokenPipe));
+    static_assert(!classify_windows_stdin_pipe_peek(false, false, kWindowsErrorBrokenPipe));
+    static_assert(!classify_windows_stdin_pipe_peek(true, true, 0u));
+    static_assert(!classify_windows_stdin_pipe_peek(true, true, kWindowsErrorBrokenPipe));
+    static_assert(!classify_windows_stdin_pipe_peek(true, false, 0u));
+    static_assert(!classify_windows_stdin_pipe_peek(true, false, 5u));   // ERROR_ACCESS_DENIED
+    static_assert(!classify_windows_stdin_pipe_peek(true, false, 6u));   // ERROR_INVALID_HANDLE
+    static_assert(!classify_windows_stdin_pipe_peek(true, false, 230u)); // ERROR_BAD_PIPE
+
+    static_assert(classify_posix_stdin_poll_eof(1, true, false, false));
+    static_assert(!classify_posix_stdin_poll_eof(0, true, false, false));
+    static_assert(!classify_posix_stdin_poll_eof(-1, true, false, false));
+    static_assert(!classify_posix_stdin_poll_eof(1, false, false, false));
+    static_assert(!classify_posix_stdin_poll_eof(1, true, true, false));
+    static_assert(!classify_posix_stdin_poll_eof(1, true, false, true));
+
+    CHECK(sanitize_monitor_unavailable_reason("xlCanRequestChipState failed\r\ndetail line\n") ==
+          "xlCanRequestChipState failed detail line");
+    CHECK(sanitize_monitor_unavailable_reason("\r\n   \n") == "chip-state query unavailable");
+    CHECK(sanitize_monitor_unavailable_reason("") == "chip-state query unavailable");
+
+#ifndef _WIN32
+    // 2. Real POSIX descriptors: pipe (open empty, open with unread byte, closed writer),
+    //    /dev/null, regular file, and invalid descriptor.
+    {
+        CHECK(!fd_is_dedicated_pipe(-1));
+        CHECK(!poll_fd_pipe_eof(-1));
+
+        const int nullFd = ::open("/dev/null", O_RDONLY);
+        CHECK(nullFd >= 0);
+        if (nullFd >= 0)
+        {
+            CHECK(!fd_is_dedicated_pipe(nullFd));
+            CHECK(!poll_fd_pipe_eof(nullFd));
+            ::close(nullFd);
+        }
+
+        std::FILE* tmp = std::tmpfile();
+        CHECK(tmp != nullptr);
+        if (tmp != nullptr)
+        {
+            const int regFd = ::fileno(tmp);
+            CHECK(!fd_is_dedicated_pipe(regFd));
+            CHECK(!poll_fd_pipe_eof(regFd));
+            std::fclose(tmp);
+        }
+
+        int fds[2] = {-1, -1};
+        CHECK_EQ(::pipe(fds), 0);
+        if (fds[0] >= 0 && fds[1] >= 0)
+        {
+            CHECK(fd_is_dedicated_pipe(fds[0]));
+            CHECK(!fd_is_dedicated_pipe(fds[1])); // write-only pipe end must be rejected
+            CHECK(!poll_fd_pipe_eof(fds[1]));
+            CHECK(!poll_fd_pipe_eof(fds[0]));
+
+            // Redirecting STDIN_FILENO to an O_WRONLY pipe end must fail startup with exit 3 and 0 activations.
+            {
+                fake_xl::reset();
+                const int savedStdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+                CHECK(savedStdin >= 0);
+                if (savedStdin >= 0)
+                {
+                    struct RestoreStdin
+                    {
+                        int saved;
+                        ~RestoreStdin()
+                        {
+                            (void)::dup2(saved, STDIN_FILENO);
+                            ::close(saved);
+                        }
+                    } restoreStdin{savedStdin};
+
+                    CHECK_EQ(::dup2(fds[1], STDIN_FILENO), STDIN_FILENO);
+                    DirectXlOptions opts = virtual1_options();
+                    opts.stop_on_stdin_eof = true;
+                    CapturedIo io;
+                    const int exitCode = run_direct_xl(opts, io.make_config());
+                    CHECK_EQ(exitCode, kExitSetupFailed);
+                    CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+                    CHECK_EQ(io.ready_count, 0u);
+                    CHECK(io.all_stdout().empty());
+                    CHECK(io.all_stderr().find("dedicated pipe") != std::string::npos);
+                    CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+                }
+            }
+
+            const char byte = 'x';
+            CHECK_EQ(::write(fds[1], &byte, 1), 1);
+            CHECK(!poll_fd_pipe_eof(fds[0]));
+            ::close(fds[1]);
+            CHECK(poll_fd_pipe_eof(fds[0]));
+            ::close(fds[0]);
+        }
+
+        // Named FIFO opened O_RDWR holds a self-writer reference (cannot reach EOF) and must be rejected
+        // with exit 3 and 0 activations, whereas O_RDONLY | O_NONBLOCK is accepted and detects writer close.
+        {
+            const auto fifoPath =
+                std::filesystem::temp_directory_path() /
+                ("vehicle_sil_diag_xl_fifo_" + std::to_string(static_cast<long>(::getpid())) + ".fifo");
+            std::error_code ec;
+            std::filesystem::remove(fifoPath, ec);
+            CHECK_EQ(::mkfifo(fifoPath.c_str(), 0600), 0);
+            struct RemoveFifo
+            {
+                std::filesystem::path path;
+                ~RemoveFifo()
+                {
+                    std::error_code rmEc;
+                    std::filesystem::remove(path, rmEc);
+                }
+            } removeFifo{fifoPath};
+
+            const int rdwrFd = ::open(fifoPath.c_str(), O_RDWR | O_NONBLOCK);
+            CHECK(rdwrFd >= 0);
+            if (rdwrFd >= 0)
+            {
+                CHECK(!fd_is_dedicated_pipe(rdwrFd));
+                CHECK(!poll_fd_pipe_eof(rdwrFd));
+
+                fake_xl::reset();
+                const int savedStdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+                CHECK(savedStdin >= 0);
+                if (savedStdin >= 0)
+                {
+                    struct RestoreStdin
+                    {
+                        int saved;
+                        ~RestoreStdin()
+                        {
+                            (void)::dup2(saved, STDIN_FILENO);
+                            ::close(saved);
+                        }
+                    } restoreStdin{savedStdin};
+
+                    CHECK_EQ(::dup2(rdwrFd, STDIN_FILENO), STDIN_FILENO);
+                    DirectXlOptions opts = virtual1_options();
+                    opts.stop_on_stdin_eof = true;
+                    CapturedIo io;
+                    const int exitCode = run_direct_xl(opts, io.make_config());
+                    CHECK_EQ(exitCode, kExitSetupFailed);
+                    CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+                    CHECK_EQ(io.ready_count, 0u);
+                    CHECK(io.all_stdout().empty());
+                    CHECK(io.all_stderr().find("dedicated pipe") != std::string::npos);
+                    CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+                }
+                ::close(rdwrFd);
+            }
+
+            const int rdonlyFd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
+            CHECK(rdonlyFd >= 0);
+            if (rdonlyFd >= 0)
+            {
+                CHECK(fd_is_dedicated_pipe(rdonlyFd));
+                const int wrFd = ::open(fifoPath.c_str(), O_WRONLY | O_NONBLOCK);
+                CHECK(wrFd >= 0);
+                if (wrFd >= 0)
+                {
+                    CHECK(!poll_fd_pipe_eof(rdonlyFd));
+                    ::close(wrFd);
+                    CHECK(poll_fd_pipe_eof(rdonlyFd));
+                }
+                ::close(rdonlyFd);
+            }
+        }
+    }
+#endif
+
+    // 3. Default CLI (stop_on_stdin_eof == false): never inspects stdin or stops on stdin EOF.
+    {
+        fake_xl::reset();
+        CapturedIo io;
+        std::atomic<bool> stop{false};
+        std::atomic<std::size_t> isPipeCalls{0};
+        std::atomic<std::size_t> pollCalls{0};
+        auto cfg = io.make_config(20ms, &stop);
+        cfg.stdin_is_pipe = [&] {
+            isPipeCalls.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        };
+        cfg.poll_stdin_eof = [&] {
+            pollCalls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        };
+
+        int exitCode = -1;
+        std::thread runner([&] { exitCode = run_direct_xl(virtual1_options(), cfg); });
+        CHECK(io.wait_ready());
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
+        CHECK(fake_xl::port_state(kVirtual1Idx).open);
+        stop.store(true, std::memory_order_release);
+        runner.join();
+
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(isPipeCalls.load(), 0u);
+        CHECK_EQ(pollCalls.load(), 0u);
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+
+    // 4. --stop-on-stdin-eof with non-pipe stdin -> exit 3 before opening driver/port, no ready.
+    {
+        fake_xl::reset();
+        DirectXlOptions opts = virtual1_options();
+        opts.stop_on_stdin_eof = true;
+        CapturedIo io;
+        std::atomic<std::size_t> pollCalls{0};
+        auto cfg = io.make_config();
+        cfg.stdin_is_pipe = [] { return false; };
+        cfg.poll_stdin_eof = [&] {
+            pollCalls.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        };
+
+        const int exitCode = run_direct_xl(opts, cfg);
+        CHECK_EQ(exitCode, kExitSetupFailed);
+        CHECK_EQ(pollCalls.load(), 0u);
+        CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
+        CHECK(io.all_stderr().find("--stop-on-stdin-eof") != std::string::npos);
+        CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+
+    // 5. --stop-on-stdin-eof with dedicated pipe already closed before open -> clean exit 0, 0 opens, no ready.
+    {
+        fake_xl::reset();
+        DirectXlOptions opts = virtual1_options();
+        opts.stop_on_stdin_eof = true;
+        CapturedIo io;
+        auto cfg = io.make_config();
+        cfg.stdin_is_pipe = [] { return true; };
+        cfg.poll_stdin_eof = [] { return true; };
+
+        const int exitCode = run_direct_xl(opts, cfg);
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(io.ready_count, 0u);
+        CHECK(io.all_stdout().empty());
+        CHECK(io.all_stderr().empty());
+        CHECK_EQ(fake_xl::activations(kVirtual1Idx), 0u);
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+
+    // 6. --stop-on-stdin-eof live cooperative stop: polls exclusively on owner thread, closes port cleanly,
+    //    and allows immediate re-open on the same channel.
+    {
+        fake_xl::reset();
+        DirectXlOptions opts = virtual1_options();
+        opts.stop_on_stdin_eof = true;
+        fake_xl::TestNode responder(kVirtual1Idx);
+        CapturedIo io;
+        std::atomic<bool> pipeClosed{false};
+        std::atomic<std::size_t> pollCalls{0};
+        std::atomic<std::size_t> foreignThreadCalls{0};
+        std::thread::id ownerThreadId{};
+
+        auto cfg = io.make_config(20ms);
+        cfg.stdin_is_pipe = [&] {
+            if (std::this_thread::get_id() != ownerThreadId)
+            {
+                foreignThreadCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+            return true;
+        };
+        cfg.poll_stdin_eof = [&] {
+            if (std::this_thread::get_id() != ownerThreadId)
+            {
+                foreignThreadCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+            pollCalls.fetch_add(1, std::memory_order_relaxed);
+            return pipeClosed.load(std::memory_order_acquire);
+        };
+
+        int exitCode = -1;
+        std::thread runner([&] {
+            ownerThreadId = std::this_thread::get_id();
+            exitCode = run_direct_xl(opts, cfg);
+        });
+
+        CHECK(io.wait_ready());
+        if (const auto req = responder.receive(scaled_timeout(3000ms)))
+        {
+            responder.send(fake_xl::Frame{kResponseId, false, false, 1, {req->data[0]}});
+        }
+        const auto diagLine = io.wait_result_line();
+        CHECK(diagLine.has_value());
+        if (diagLine)
+        {
+            CHECK(*diagLine == "[diagnostic] result=succeeded correlation=0x01\n");
+        }
+        CHECK(fake_xl::port_state(kVirtual1Idx).open);
+
+        // Close dedicated pipe write-end without any signal or external stop flag.
+        pipeClosed.store(true, std::memory_order_release);
+        runner.join();
+
+        CHECK_EQ(exitCode, kExitOk);
+        CHECK_EQ(foreignThreadCalls.load(), 0u);
+        CHECK(pollCalls.load() >= 2u);
+        CHECK(io.all_stderr().empty());
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+
+        // Immediate re-open on the same channel succeeds cleanly.
+        CapturedIo ioReopen;
+        std::atomic<bool> pipeClosed2{false};
+        auto cfg2 = ioReopen.make_config(20ms);
+        cfg2.stdin_is_pipe = [] { return true; };
+        cfg2.poll_stdin_eof = [&] { return pipeClosed2.load(std::memory_order_acquire); };
+        int exitCode2 = -1;
+        std::thread runner2([&] { exitCode2 = run_direct_xl(opts, cfg2); });
+        CHECK(ioReopen.wait_ready());
+        CHECK(fake_xl::port_state(kVirtual1Idx).open);
+        pipeClosed2.store(true, std::memory_order_release);
+        runner2.join();
+        CHECK_EQ(exitCode2, kExitOk);
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 }

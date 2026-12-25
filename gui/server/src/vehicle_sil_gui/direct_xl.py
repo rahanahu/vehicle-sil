@@ -1,0 +1,994 @@
+"""Internal lifecycle owner for direct Vector XL diagnostic child processes (`D1`, `D2`, ...)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict, deque
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Set as AbstractSet
+import contextlib
+from dataclasses import dataclass, field, replace
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import signal
+from typing import Any, Literal
+
+from . import process
+from .refusal import Refused
+
+__all__ = [
+    "ChannelKey", "DEFAULT_START_TIMEOUT_MS", "DEFAULT_STOP_TIMEOUT_MS", "DiagnosticOutcomeKind",
+    "DirectXlAccepted", "DirectXlDiagnosticResult", "DirectXlNotice", "DirectXlOwner", "DirectXlRow",
+    "DirectXlSelection", "DirectXlSnapshot", "DirectXlSpawner", "DirectXlState", "DirectXlStopHandle",
+    "DirectXlStopResult", "DirectXlTarget", "MAX_SETTLED_HISTORY", "MAX_STDERR_BYTES", "MAX_STDERR_LINE",
+    "MAX_STDOUT_LINE", "MONITOR_UNAVAILABLE_CODE", "MONITOR_UNAVAILABLE_PREFIX", "READY_LINE",
+    "StopReleaseStatus", "StopRequestStatus", "VIRTUAL_BUS_CROSSTALK_CODE", "VIRTUAL_BUS_CROSSTALK_MESSAGE",
+    "build_direct_xl_argv", "validate_channel_key",
+]
+
+_LOG = logging.getLogger(__name__)
+DirectXlTarget = Literal["virtual", "physical"]
+ChannelKey = tuple[DirectXlTarget, int, int, int, int]
+DirectXlState = Literal["starting", "running", "stopping", "unreleased", "ended", "failed"]
+StopRequestStatus = Literal["sent", "not-sent", "already-ending", "failed", "unknown"]
+StopReleaseStatus = Literal["released", "remaining", "unknown"]
+DiagnosticOutcomeKind = Literal["succeeded", "timed_out", "send_failed"]
+_StopDelivery = Literal["none", "spawn-pending", "not-sent", "already-ending", "sent", "failed"]
+_StopAction = Literal["initiated", "retried", "already-ending", "observe"]
+DirectXlSpawner = Callable[[list[str], str | os.PathLike[str] | None, bool, bool], Coroutine[Any, Any, asyncio.subprocess.Process]]
+
+READY_LINE = "vector-xl-ready"
+MONITOR_UNAVAILABLE_PREFIX, MONITOR_UNAVAILABLE_BARE, MONITOR_UNAVAILABLE_CODE = (
+    "vector-xl-monitor-unavailable ", "vector-xl-monitor-unavailable", "monitor-unavailable",
+)
+VIRTUAL_BUS_CROSSTALK_CODE = "virtual-bus-crosstalk"
+VIRTUAL_BUS_CROSSTALK_MESSAGE = "multiple direct diagnostic instances on the same Vector Virtual CAN bus may receive the same response"
+DEFAULT_START_TIMEOUT_MS, DEFAULT_STOP_TIMEOUT_MS = 30_000, 10_000
+MAX_STDOUT_LINE = MAX_STDERR_LINE = process.READ_CHUNK
+MAX_STDERR_BYTES, MAX_SETTLED_HISTORY, _MAX_SINGLE_STDERR_LINE, _U32_LIMIT = 4096, 256, 1024, 1 << 32
+_DIAGNOSTIC_RE = re.compile(r"^\[diagnostic\] result=(succeeded|timed_out|send_failed) correlation=0x([0-9A-Fa-f]{2})$")
+_TARGET_ID_RE = re.compile(r"^D([1-9][0-9]*)$")
+
+
+def _is_strict_int(value: object) -> bool: return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _require_clean_str(value: object, field_name: str, *, code: str) -> str:
+    if not isinstance(value, str) or not value.strip() or any(
+        (cp := ord(ch)) < 0x20 or cp == 0x7F or 0xD800 <= cp <= 0xDFFF for ch in value
+    ):
+        raise Refused(400, code, f"{field_name} must be a non-empty string without control characters")
+    return value
+
+
+def _require_finite(value: float, field_name: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (
+        value < 0 if allow_zero else value <= 0
+    ):
+        raise Refused(400, "invalid-timeout", f"{field_name} must be a {'non-negative' if allow_zero else 'positive'} finite number")
+    return float(value)
+
+
+def _opt_timeout(timeout_s: float | None, field_name: str = "timeout_s") -> float | None:
+    return None if timeout_s is None else _require_finite(timeout_s, field_name, allow_zero=True)
+
+
+def _check_stop_args(reason: str, hurry_grace_s: float | None, shutdown_deadline: float | None) -> tuple[str, float | None, float | None]:
+    return (_require_clean_str(reason, "reason", code="invalid-reason"),
+            _opt_timeout(hurry_grace_s, "hurry_grace_s"), _opt_timeout(shutdown_deadline, "shutdown_deadline"))
+
+
+def _put_bounded(store: OrderedDict[Any, Any], key: Any, value: Any) -> None:
+    store.pop(key, None)
+    store[key] = value
+    while len(store) > MAX_SETTLED_HISTORY:
+        store.popitem(last=False)
+
+
+def _call_safe(fn: Callable[..., Any] | None, *args: Any) -> None:
+    if fn is not None:
+        try:
+            fn(*args)
+        except Exception:
+            _LOG.exception("DirectXlOwner subscriber callback raised")
+
+
+def _pulse(record: _DirectRecord) -> None:
+    old, record.changed = record.changed, asyncio.Event()
+    old.set()
+
+
+async def _wait_until(record: _DirectRecord, predicate: Callable[[], bool], timeout_s: float | None = None) -> None:
+    checked = _opt_timeout(timeout_s)
+    if not predicate():
+        async with (asyncio.timeout(checked) if checked is not None else contextlib.nullcontext()):
+            while not predicate():
+                ev = record.changed
+                if not predicate():
+                    await ev.wait()
+
+
+def validate_channel_key(key: object) -> ChannelKey:
+    """Validates a 5-tuple `(target, hw_type, hw_index, serial, hw_channel)` reservation key."""
+    if not isinstance(key, tuple) or len(key) != 5:
+        raise Refused(400, "invalid-selection", "channel key must be a 5-tuple (target, hw_type, hw_index, serial, hw_channel)")
+    target, hw_type, hw_index, serial, hw_channel = key
+    if not isinstance(target, str) or target not in ("virtual", "physical"):
+        raise Refused(400, "invalid-selection", "target must be 'virtual' or 'physical'")
+    for name, val in (("hw_type", hw_type), ("hw_index", hw_index), ("serial", serial), ("hw_channel", hw_channel)):
+        if not (_is_strict_int(val) and 0 <= int(val) < _U32_LIMIT):  # type: ignore[arg-type]
+            raise Refused(400, "invalid-selection", f"{name} must be an integer in 0..4294967295")
+    return ("virtual" if target == "virtual" else "physical", int(hw_type), int(hw_index), int(serial), int(hw_channel))
+
+
+@dataclass(frozen=True)
+class DirectXlRow:
+    """Origin-qualified row identity and display peer name."""
+    peer: str
+    origin: str = "default"
+    definition_version: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_clean_str(self.peer, "peer", code="invalid-row")
+        _require_clean_str(self.origin, "origin", code="invalid-row")
+        if self.definition_version is not None:
+            _require_clean_str(self.definition_version, "definition_version", code="invalid-row")
+
+    @property
+    def row_key(self) -> tuple[str, str]: return (self.origin, self.peer)
+
+
+@dataclass(frozen=True)
+class DirectXlSelection:
+    """Pinned Vector XL channel selection and basis metadata."""
+    value: str
+    target: DirectXlTarget
+    number: int
+    hw_type: int
+    hw_index: int
+    serial: int
+    hw_channel: int
+    selection_basis: str
+    definition_version: str | None = None
+    executable_version: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_clean_str(self.value, "value", code="invalid-selection")
+        validate_channel_key((self.target, self.hw_type, self.hw_index, self.serial, self.hw_channel))
+        if not _is_strict_int(self.number) or not (1 <= self.number <= 64):
+            raise Refused(400, "invalid-selection", "number must be an integer from 1 to 64")
+        _require_clean_str(self.selection_basis, "selection_basis", code="invalid-selection")
+        if self.definition_version is not None:
+            _require_clean_str(self.definition_version, "definition_version", code="invalid-selection")
+        if self.executable_version is not None:
+            _require_clean_str(self.executable_version, "executable_version", code="invalid-selection")
+
+    @property
+    def channel_key(self) -> ChannelKey: return (self.target, self.hw_type, self.hw_index, self.serial, self.hw_channel)
+    @property
+    def virtual_bus_key(self) -> tuple[int, int] | None: return (self.hw_type, self.hw_index) if self.target == "virtual" else None
+    @property
+    def expect_xl_arg(self) -> str: return f"{self.hw_type},{self.hw_index},{self.serial},{self.hw_channel}"
+
+
+def build_direct_xl_argv(executable: Path | str, selection: DirectXlSelection, *, use_stdin_eof_stop: bool) -> list[str]:
+    """Builds the fixed direct Vector XL executable command line without user argv injection."""
+    if not isinstance(executable, (str, os.PathLike)):
+        raise Refused(400, "invalid-executable", "executable must be a path or string")
+    exe_text = _require_clean_str(os.fspath(executable), "executable", code="invalid-executable")
+    if not isinstance(selection, DirectXlSelection):
+        raise Refused(400, "invalid-selection", "selection must be a DirectXlSelection")
+    argv = [exe_text, "--xl-target", selection.target, "--xl-channel", str(selection.number), "--expect-xl", selection.expect_xl_arg]
+    return [*argv, "--stop-on-stdin-eof"] if use_stdin_eof_stop else argv
+
+
+@dataclass(frozen=True)
+class DirectXlDiagnosticResult:
+    outcome: DiagnosticOutcomeKind
+    correlation: int
+    correlation_hex: str
+
+
+@dataclass(frozen=True)
+class DirectXlNotice:
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class DirectXlSnapshot:
+    instance: str
+    target: str
+    peer: str
+    origin: str
+    row_key: tuple[str, str]
+    value: str
+    selection: DirectXlSelection
+    channel_key: ChannelKey
+    state: DirectXlState
+    ready: bool
+    released: bool
+    stop_requested: bool
+    stop_reason: str | None
+    terminal_reason: str | None
+    exit_code: int | None
+    diagnostic_result: DirectXlDiagnosticResult | None
+    monitor_unavailable: str | None
+    virtual_bus_crosstalk: bool
+    notices: tuple[DirectXlNotice, ...]
+    fault_reason: str | None
+    error: str | None
+    force_kill_attempted: bool
+    force_kill_succeeded: bool | None
+    allowed_start: bool
+    allowed_stop: bool
+
+
+@dataclass(frozen=True)
+class DirectXlStopResult:
+    target: str
+    matched: bool
+    request: StopRequestStatus
+    release: StopReleaseStatus
+    reason: str | None
+    peer: str | None = None
+    origin: str | None = None
+    value: str | None = None
+    exit_code: int | None = None
+    diagnostic_result: DirectXlDiagnosticResult | None = None
+    monitor_unavailable: str | None = None
+    error: str | None = None
+    force_kill_attempted: bool = False
+    force_kill_succeeded: bool | None = None
+    kind: Literal["direct"] = "direct"
+
+
+class _BoundedStderr:
+    """Retains the newest non-notice stderr lines within a fixed byte budget (including joining newlines)."""
+    def __init__(self, max_bytes: int = MAX_STDERR_BYTES) -> None:
+        self._max_bytes, self._bytes, self._lines = max_bytes, 0, deque[tuple[str, int]]()
+
+    def append(self, line: str) -> None:
+        if not (trimmed := line.strip()):
+            return
+        raw = trimmed[:_MAX_SINGLE_STDERR_LINE].encode("utf-8", "replace")
+        if len(raw) > self._max_bytes:
+            trimmed = raw[-self._max_bytes :].decode("utf-8", "ignore")
+            raw = trimmed.encode("utf-8", "replace")
+        else:
+            trimmed = trimmed[:_MAX_SINGLE_STDERR_LINE]
+        cost = len(raw) + 1
+        while self._lines and self._bytes + len(raw) > self._max_bytes:
+            self._bytes -= self._lines.popleft()[1]
+        self._lines.append((trimmed, cost))
+        self._bytes += cost
+
+    def summary(self) -> str | None: return "\n".join(text for text, _ in self._lines) if self._lines else None
+
+
+@dataclass(eq=False)
+class _DirectRecord:
+    """Single-spawn authoritative record bound to one issued `D` target identifier."""
+    target_id: str
+    row: DirectXlRow
+    selection: DirectXlSelection
+    start_deadline: float
+    stop_grace_s: float
+    kill_wait_s: float
+    output_grace_s: float
+    use_stdin_eof_stop: bool
+    proc: asyncio.subprocess.Process | None = None
+    task: asyncio.Task[None] | None = None
+    spawn_started: bool = False
+    ready: bool = False
+    released: bool = False
+    stop_reason: str | None = None
+    stop_kind: Literal["external", "internal"] | None = None
+    stop_delivery: _StopDelivery = "none"
+    last_stop_action: _StopAction | None = None
+    shutdown_deadline: float | None = None
+    force_kill_attempted: bool = False
+    force_kill_succeeded: bool | None = None
+    escalation_exhausted: bool = False
+    exit_code: int | None = None
+    terminal_reason: str | None = None
+    fault_reason: str | None = None
+    error: str | None = None
+    diagnostic_result: DirectXlDiagnosticResult | None = None
+    monitor_unavailable: str | None = None
+    stderr: _BoundedStderr = field(default_factory=_BoundedStderr)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def proc_exited(self) -> bool: return self.proc is not None and process.has_exited(self.proc)
+
+    def derived_state(self) -> DirectXlState:
+        if not self.released:
+            if self.escalation_exhausted and not self.proc_exited():
+                return "unreleased"
+            return "stopping" if (self.stop_reason is not None or self.proc_exited()) else ("running" if self.ready else "starting")
+        return "ended" if self.terminal_reason in ("never-spawned", "stopped", "force-stopped", "exited") else "failed"
+
+
+class DirectXlAccepted:
+    """Handle returned synchronously upon acceptance of a direct diagnostic start."""
+    def __init__(self, owner: DirectXlOwner, record: _DirectRecord) -> None:
+        self._owner, self._record = owner, record
+        self.instance, self.target, self.row, self.selection = owner.instance, record.target_id, record.row, record.selection
+
+    def snapshot(self) -> DirectXlSnapshot: return self._owner._build_snapshot(self._record)
+
+    async def wait_ready(self, timeout_s: float | None = None) -> bool:
+        rec, owner = self._record, self._owner
+        await _wait_until(rec, lambda: rec.ready or rec.stop_reason is not None or owner.is_closing or rec.released, timeout_s)
+        return rec.ready
+
+    async def wait_diagnostic(self, timeout_s: float | None = None) -> DirectXlDiagnosticResult | None:
+        await _wait_until(self._record, lambda: self._record.diagnostic_result is not None or self._record.released, timeout_s)
+        return self._record.diagnostic_result
+
+    async def wait_monitor_unavailable(self, timeout_s: float | None = None) -> str | None:
+        await _wait_until(self._record, lambda: self._record.monitor_unavailable is not None or self._record.released, timeout_s)
+        return self._record.monitor_unavailable
+
+    async def wait_closed(self, timeout_s: float | None = None) -> DirectXlSnapshot:
+        await _wait_until(self._record, lambda: self._record.released or (self._record.task is not None and self._record.task.done()), timeout_s)
+        return self.snapshot()
+
+
+class DirectXlStopHandle:
+    """Synchronous stop handle bound directly to `(record, action)` or an already-settled result."""
+    def __init__(self, owner: DirectXlOwner, target: str, *, record: _DirectRecord | None = None,
+                 action: _StopAction = "already-ending", settled: DirectXlStopResult | None = None) -> None:
+        self._owner, self.target, self._record, self._action, self._settled = owner, target, record, action, settled
+
+    async def wait(self, timeout_s: float | None = None) -> DirectXlStopResult:
+        checked = _opt_timeout(timeout_s)
+        if self._settled is not None:
+            return self._settled
+        assert self._record is not None
+        await self._owner._await_record_settlement(self._record, timeout_s=checked, wake_on_escalation_failure=True)
+        return self._owner._snapshot_stop_result(self._record, action=self._action)
+
+
+class DirectXlOwner:
+    """Internal owner for direct Vector XL diagnostic child processes within one GUI `instance`."""
+    def __init__(
+        self, *, instance: str, cwd: Path | None = None,
+        sil_reserved_channels: Callable[[], AbstractSet[ChannelKey] | Iterable[ChannelKey]] | None = None,
+        participant_start_timeout_ms: int = DEFAULT_START_TIMEOUT_MS,
+        participant_stop_timeout_ms: int = DEFAULT_STOP_TIMEOUT_MS,
+        kill_wait_s: float = process.KILL_WAIT_S, output_grace_s: float = process.OUTPUT_GRACE_S,
+        use_stdin_eof_stop: bool | None = None, on_state_changed: Callable[[], None] = lambda: None,
+        on_terminal: Callable[[DirectXlSnapshot], None] | None = None,
+        spawner: DirectXlSpawner | None = None, clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._instance = _require_clean_str(instance, "instance", code="invalid-instance")
+        if not _is_strict_int(participant_start_timeout_ms) or participant_start_timeout_ms < 1:
+            raise Refused(400, "invalid-timeout", "participant_start_timeout_ms must be a positive integer")
+        if not _is_strict_int(participant_stop_timeout_ms) or participant_stop_timeout_ms < 1:
+            raise Refused(400, "invalid-timeout", "participant_stop_timeout_ms must be a positive integer")
+        self._cwd, self._sil_reserved_channels = cwd, sil_reserved_channels
+        self._start_timeout_s, self._stop_grace_s = participant_start_timeout_ms / 1000.0, participant_stop_timeout_ms / 1000.0
+        self._kill_wait_s = _require_finite(kill_wait_s, "kill_wait_s")
+        self._output_grace_s = _require_finite(output_grace_s, "output_grace_s")
+        self._use_stdin_eof_stop = process.WINDOWS if use_stdin_eof_stop is None else bool(use_stdin_eof_stop)
+        self._on_state_changed, self._on_terminal, self._clock = on_state_changed, on_terminal, clock
+        self._spawner: DirectXlSpawner = spawner or (lambda argv, c, s, nw: process.start(argv, c, stdin=s, no_window=nw))
+        self._seq = 0
+        self._closing = self._killed_all = self._stop_all_active = False
+        self._records_by_target: dict[str, _DirectRecord] = {}
+        self._records_by_row: dict[tuple[str, str], _DirectRecord] = {}
+        self._settled_by_row: OrderedDict[tuple[str, str], DirectXlSnapshot] = OrderedDict()
+        self._settled_by_target: OrderedDict[str, tuple[DirectXlSnapshot, DirectXlStopResult]] = OrderedDict()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def instance(self) -> str: return self._instance
+    @property
+    def is_closing(self) -> bool: return self._closing
+    @property
+    def is_stop_all_active(self) -> bool: return self._stop_all_active
+
+    def _now(self) -> float: return self._clock() if self._clock is not None else asyncio.get_running_loop().time()
+    def _safe_notify_state_changed(self) -> None: _call_safe(self._on_state_changed)
+
+    def _notify_record(self, record: _DirectRecord, *, external: bool = True) -> None:
+        _pulse(record)
+        if external:
+            self._safe_notify_state_changed()
+
+    def _external_sil_channels(self) -> set[ChannelKey]:
+        return set() if self._sil_reserved_channels is None else {validate_channel_key(k) for k in self._sil_reserved_channels()}
+
+    def reserved_channels(self) -> frozenset[ChannelKey]:
+        return frozenset(rec.selection.channel_key for rec in self._records_by_target.values())
+
+    def conflicting_channels(self, keys: Iterable[ChannelKey]) -> tuple[ChannelKey, ...]:
+        validated, owned = [validate_channel_key(k) for k in keys], self.reserved_channels()
+        return tuple(dict.fromkeys(key for key in validated if key in owned))
+
+    def can_reserve_channels(self, keys: Iterable[ChannelKey]) -> bool: return not self.conflicting_channels(keys)
+
+    def _virtual_bus_counts(self) -> dict[tuple[int, int], int]:
+        counts: dict[tuple[int, int], int] = {}
+        for rec in self._records_by_target.values():
+            if (vbus := rec.selection.virtual_bus_key) is not None:
+                counts[vbus] = counts.get(vbus, 0) + 1
+        return counts
+
+    def _allowed_start_for_row(self, row_key: tuple[str, str]) -> bool:
+        return not self._closing and not self._stop_all_active and self._records_by_row.get(row_key) is None
+
+    def _build_snapshot(self, rec: _DirectRecord, *, virtual_bus_counts: dict[tuple[int, int], int] | None = None) -> DirectXlSnapshot:
+        vcounts = virtual_bus_counts if virtual_bus_counts is not None else self._virtual_bus_counts()
+        crosstalk = bool(not rec.released and self._records_by_target.get(rec.target_id) is rec
+                         and (vbus := rec.selection.virtual_bus_key) is not None and vcounts.get(vbus, 0) >= 2)
+        notices = tuple(n for n in (
+            DirectXlNotice(VIRTUAL_BUS_CROSSTALK_CODE, VIRTUAL_BUS_CROSSTALK_MESSAGE) if crosstalk else None,
+            DirectXlNotice(MONITOR_UNAVAILABLE_CODE, rec.monitor_unavailable) if rec.monitor_unavailable is not None else None,
+        ) if n is not None)
+        allowed_start = rec.released and self._allowed_start_for_row(rec.row.row_key)
+        allowed_stop = (not rec.released) and not self._closing and not rec.proc_exited() and (
+            rec.escalation_exhausted or rec.stop_reason is None
+        )
+        return DirectXlSnapshot(
+            instance=self._instance, target=rec.target_id, peer=rec.row.peer, origin=rec.row.origin,
+            row_key=rec.row.row_key, value=rec.selection.value, selection=rec.selection,
+            channel_key=rec.selection.channel_key, state=rec.derived_state(), ready=rec.ready,
+            released=rec.released, stop_requested=rec.stop_reason is not None, stop_reason=rec.stop_reason,
+            terminal_reason=rec.terminal_reason, exit_code=rec.exit_code, diagnostic_result=rec.diagnostic_result,
+            monitor_unavailable=rec.monitor_unavailable, virtual_bus_crosstalk=crosstalk, notices=notices,
+            fault_reason=rec.fault_reason, error=rec.error, force_kill_attempted=rec.force_kill_attempted,
+            force_kill_succeeded=rec.force_kill_succeeded, allowed_start=allowed_start, allowed_stop=allowed_stop,
+        )
+
+    def _refresh_settled(self, snap: DirectXlSnapshot) -> DirectXlSnapshot:
+        cur = self._allowed_start_for_row(snap.row_key)
+        return snap if snap.allowed_start == cur else replace(snap, allowed_start=cur)
+
+    def targets(self) -> tuple[DirectXlSnapshot, ...]:
+        counts = self._virtual_bus_counts()
+        return tuple(self._build_snapshot(rec, virtual_bus_counts=counts) for rec in self._records_by_target.values())
+
+    def snapshot(self, target_id: str) -> DirectXlSnapshot | None:
+        return self._build_snapshot(rec) if (rec := self._records_by_target.get(target_id)) is not None else None
+
+    def last_settled_for_row(self, row_key: tuple[str, str] | DirectXlRow) -> DirectXlSnapshot | None:
+        key = row_key.row_key if isinstance(row_key, DirectXlRow) else row_key
+        return self._refresh_settled(snap) if (snap := self._settled_by_row.get(key)) is not None else None
+
+    def last_settled(self, target_id: str) -> DirectXlSnapshot | None:
+        return self._refresh_settled(entry[0]) if (entry := self._settled_by_target.get(target_id)) is not None else None
+
+    def start(
+        self, row: DirectXlRow, executable: Path | str, selection: DirectXlSelection, *,
+        start_timeout_s: float | None = None, stop_grace_s: float | None = None,
+        kill_wait_s: float | None = None, output_grace_s: float | None = None, use_stdin_eof_stop: bool | None = None,
+    ) -> DirectXlAccepted:
+        """Synchronously validates, reserves row + channel before any `await`, issues `D<n>`, and starts supervision."""
+        if not isinstance(row, DirectXlRow):
+            raise Refused(400, "invalid-row", "row must be a DirectXlRow")
+        eff_eof = self._use_stdin_eof_stop if use_stdin_eof_stop is None else bool(use_stdin_eof_stop)
+        argv = build_direct_xl_argv(executable, selection, use_stdin_eof_stop=eff_eof)
+        eff_start = self._start_timeout_s if start_timeout_s is None else _require_finite(start_timeout_s, "start_timeout_s")
+        eff_grace = self._stop_grace_s if stop_grace_s is None else _require_finite(stop_grace_s, "stop_grace_s")
+        eff_kill = self._kill_wait_s if kill_wait_s is None else _require_finite(kill_wait_s, "kill_wait_s")
+        eff_out = self._output_grace_s if output_grace_s is None else _require_finite(output_grace_s, "output_grace_s")
+
+        if self._closing:
+            raise Refused(503, "shutting-down", "direct Vector XL owner is shutting down")
+        if self._stop_all_active:
+            raise Refused(409, "stopping-all", "cannot start a direct diagnostic instance during stop-all")
+        if (existing_row := self._records_by_row.get(row.row_key)) is not None:
+            raise Refused(409, "row-already-active", f"row {row.peer!r} ({row.origin!r}) already owns direct target {existing_row.target_id}",
+                          {"target": existing_row.target_id, "peer": row.peer, "origin": row.origin})
+        ch_key = selection.channel_key
+        if (existing := next((r for r in self._records_by_target.values() if r.selection.channel_key == ch_key), None)) is not None:
+            raise Refused(409, "channel-in-use", f"Vector XL channel {selection.value!r} is already owned by direct target {existing.target_id}",
+                          {"owner": "direct", "target": existing.target_id, "peer": existing.row.peer})
+        if ch_key in self._external_sil_channels():
+            raise Refused(409, "channel-in-use", f"Vector XL channel {selection.value!r} is reserved by an active SIL bridge",
+                          {"owner": "sil", "channel": ch_key})
+
+        self._seq += 1
+        target_id = f"D{self._seq}"
+        record = _DirectRecord(
+            target_id=target_id, row=row, selection=selection, start_deadline=self._now() + eff_start,
+            stop_grace_s=eff_grace, kill_wait_s=eff_kill, output_grace_s=eff_out, use_stdin_eof_stop=eff_eof,
+        )
+        self._records_by_target[target_id] = self._records_by_row[row.row_key] = record
+        record.task = asyncio.create_task(self._supervise(record, argv))
+        self._safe_notify_state_changed()
+        return DirectXlAccepted(self, record)
+
+    def _unmatched_stop_result(self, target_id: str) -> DirectXlStopResult:
+        if (m := _TARGET_ID_RE.match(target_id)) is not None and 1 <= int(m.group(1)) <= self._seq:
+            return DirectXlStopResult(target=target_id, matched=False, request="already-ending", release="released", reason="already-released")
+        return DirectXlStopResult(target=target_id, matched=False, request="not-sent", release="released", reason="unknown-target")
+
+    def _lookup_or_settled(self, target_id: str) -> _DirectRecord | DirectXlStopResult:
+        _require_clean_str(target_id, "target_id", code="invalid-target")
+        if (record := self._records_by_target.get(target_id)) is not None:
+            return record
+        return settled[1] if (settled := self._settled_by_target.get(target_id)) is not None else self._unmatched_stop_result(target_id)
+
+    def _deliver_cooperative_stop(self, record: _DirectRecord, proc: asyncio.subprocess.Process) -> None:
+        if record.stop_delivery in ("sent", "failed", "already-ending"):
+            return
+        if process.has_exited(proc):
+            record.stop_delivery = "already-ending"
+            return
+        try:
+            if record.use_stdin_eof_stop:
+                if (ok := proc.stdin is not None):
+                    proc.stdin.close()
+            else:
+                ok = process.ask_to_stop(proc)
+        except Exception:
+            ok = False
+        record.stop_delivery = "sent" if (ok or process.has_exited(proc)) else "failed"
+
+    def _initiate_stop_on_record(
+        self, record: _DirectRecord, *, reason: str, hurry_grace_s: float | None = None,
+        shutdown_deadline: float | None = None, notify: bool = True,
+    ) -> Literal["initiated", "retried", "already-ending"]:
+        clean_reason = _require_clean_str(reason, "reason", code="invalid-reason")
+        timing_updated = False
+        if hurry_grace_s is not None and hurry_grace_s < record.stop_grace_s:
+            record.stop_grace_s, timing_updated = hurry_grace_s, True
+        if shutdown_deadline is not None and (record.shutdown_deadline is None or shutdown_deadline < record.shutdown_deadline):
+            record.shutdown_deadline, timing_updated = shutdown_deadline, True
+        if record.escalation_exhausted and not record.released and not record.proc_exited():
+            record.escalation_exhausted = False
+            self._notify_record(record, external=notify)
+            return "retried"
+        if record.stop_reason is not None or record.proc_exited():
+            if record.stop_delivery == "none" and record.proc_exited():
+                record.stop_delivery = "already-ending"
+            if timing_updated:
+                _pulse(record)
+            return "already-ending"
+        record.stop_reason, record.stop_kind = clean_reason, "external"
+        if record.proc is not None:
+            self._deliver_cooperative_stop(record, record.proc)
+        else:
+            record.stop_delivery = "spawn-pending" if record.spawn_started else "not-sent"
+        self._notify_record(record, external=notify)
+        return "initiated"
+
+    def begin_stop(self, target_id: str, *, reason: str = "user-stop",
+                   hurry_grace_s: float | None = None, shutdown_deadline: float | None = None) -> DirectXlStopHandle:
+        _require_clean_str(target_id, "target_id", code="invalid-target")
+        clean_reason, checked_hurry, checked_deadline = _check_stop_args(reason, hurry_grace_s, shutdown_deadline)
+        if (record := self._records_by_target.get(target_id)) is None:
+            return DirectXlStopHandle(self, target_id, settled=self._unmatched_stop_result(target_id))
+        act = self._initiate_stop_on_record(record, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline)
+        return DirectXlStopHandle(self, target_id, record=record, action=act)
+
+    def begin_stop_all(self, *, reason: str = "stop-all",
+                       hurry_grace_s: float | None = None, shutdown_deadline: float | None = None) -> tuple[DirectXlStopHandle, ...]:
+        clean_reason, checked_hurry, checked_deadline = _check_stop_args(reason, hurry_grace_s, shutdown_deadline)
+        if not (records := list(self._records_by_target.values())):
+            return ()
+        handles: list[DirectXlStopHandle] = []
+        notified = False
+        for rec in records:
+            act = self._initiate_stop_on_record(
+                rec, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline, notify=False,
+            )
+            notified = notified or act in ("initiated", "retried")
+            handles.append(DirectXlStopHandle(self, rec.target_id, record=rec, action=act))
+        if notified:
+            self._safe_notify_state_changed()
+        return tuple(handles)
+
+    def request_stop(self, target_id: str, *, reason: str = "user-stop") -> bool:
+        if not isinstance(target_id, str) or (record := self._records_by_target.get(target_id)) is None:
+            return False
+        action = self._initiate_stop_on_record(record, reason=reason)
+        if record.last_stop_action is None or action in ("initiated", "retried"):
+            record.last_stop_action = action
+        return True
+
+    def _snapshot_stop_result(self, record: _DirectRecord, *, action: _StopAction) -> DirectXlStopResult:
+        already = action == "already-ending" or record.stop_delivery == "already-ending"
+        if record.released:
+            release: StopReleaseStatus = "released"
+            reason = record.terminal_reason
+            req: StopRequestStatus = (
+                "not-sent" if record.terminal_reason == "never-spawned"
+                else "failed" if record.stop_delivery == "failed"
+                else "already-ending" if (already or record.stop_delivery == "none")
+                else "unknown" if record.stop_delivery == "spawn-pending" else "sent"
+            )
+        elif record.stop_delivery == "none":
+            req, release, reason = (
+                ("already-ending", "unknown", "release-timeout") if record.proc_exited()
+                else ("unknown", "remaining", "still-running") if record.proc is not None
+                else ("unknown", "unknown", "spawn-pending")
+            )
+        else:
+            force_failed = bool(record.force_kill_attempted and record.force_kill_succeeded is False
+                                and record.proc is not None and not record.proc_exited())
+            release = "remaining" if force_failed else "unknown"
+            if record.stop_delivery in ("spawn-pending", "not-sent"):
+                req, reason = "unknown", ("spawn-pending" if record.stop_delivery == "spawn-pending" else "release-timeout")
+            elif record.stop_delivery == "failed":
+                req, reason = "failed", ("stop-failed" if force_failed else "release-timeout")
+            else:
+                req, reason = ("already-ending" if already else "sent"), ("force-kill-failed" if force_failed else "release-timeout")
+        return DirectXlStopResult(
+            target=record.target_id, matched=True, request=req, release=release, reason=reason,
+            peer=record.row.peer, origin=record.row.origin, value=record.selection.value,
+            exit_code=record.exit_code, diagnostic_result=record.diagnostic_result,
+            monitor_unavailable=record.monitor_unavailable, error=record.error,
+            force_kill_attempted=record.force_kill_attempted, force_kill_succeeded=record.force_kill_succeeded,
+        )
+
+    async def _await_record_settlement(self, record: _DirectRecord, *, timeout_s: float | None, wake_on_escalation_failure: bool) -> None:
+        with contextlib.suppress(TimeoutError):
+            await _wait_until(record, lambda: record.released or (record.task is not None and record.task.done()) or bool(
+                wake_on_escalation_failure and record.escalation_exhausted and not record.proc_exited() and record.force_kill_succeeded is False
+            ), timeout_s)
+
+    async def stop(self, target_id: str, *, timeout_s: float | None = None, reason: str = "user-stop") -> DirectXlStopResult:
+        return await self.begin_stop(target_id, reason=reason).wait(_opt_timeout(timeout_s))
+
+    async def observe(self, target_id: str, *, timeout_s: float | None = None) -> DirectXlStopResult:
+        checked = _opt_timeout(timeout_s)
+        if isinstance(found := self._lookup_or_settled(target_id), DirectXlStopResult):
+            return found
+        await self._await_record_settlement(found, timeout_s=checked, wake_on_escalation_failure=True)
+        return self._snapshot_stop_result(found, action=found.last_stop_action or "observe")
+
+    @contextlib.contextmanager
+    def stop_all_gate(self) -> Iterator[None]:
+        if self._closing:
+            raise Refused(503, "shutting-down", "direct Vector XL owner is shutting down")
+        if self._stop_all_active:
+            raise Refused(409, "stop-all-active", "a stop-all operation is already in progress")
+        self._stop_all_active = True
+        try:
+            self._safe_notify_state_changed()
+            yield
+        finally:
+            self._stop_all_active = False
+            self._safe_notify_state_changed()
+
+    async def stop_all(self, *, timeout_s: float | None = None, reason: str = "stop-all") -> tuple[DirectXlStopResult, ...]:
+        checked, clean_reason = _opt_timeout(timeout_s), _require_clean_str(reason, "reason", code="invalid-reason")
+        stack = contextlib.ExitStack()
+        stack.enter_context(self.stop_all_gate())
+        try:
+            handles = self.begin_stop_all(reason=clean_reason)
+        except BaseException:
+            stack.close()
+            raise
+        if not handles:
+            stack.close()
+            return ()
+
+        async def _finish_batch() -> tuple[DirectXlStopResult, ...]:
+            with stack:
+                return tuple(await asyncio.gather(*(h.wait(checked) for h in handles)))
+
+        batch_task = asyncio.create_task(_finish_batch())
+        self._bg_tasks.add(batch_task)
+        batch_task.add_done_callback(self._bg_tasks.discard)
+        batch_task.add_done_callback(lambda _: stack.close())
+        return await asyncio.shield(batch_task)
+
+    async def shutdown(self, *, timeout_s: float | None = None) -> tuple[DirectXlStopResult, ...]:
+        checked = _opt_timeout(timeout_s)
+        self._closing = True
+        handles = self.begin_stop_all(
+            reason="shutdown", hurry_grace_s=None if checked is None else max(0.0, checked * 0.4),
+            shutdown_deadline=None if checked is None else self._now() + checked,
+        )
+        self._safe_notify_state_changed()
+        return tuple(await asyncio.gather(*(h.wait(checked) for h in handles))) if handles else ()
+
+    def _apply_kill_all_to_record(self, rec: _DirectRecord) -> None:
+        if rec.stop_reason is None:
+            rec.stop_reason = "kill-all"
+        if rec.stop_kind is None:
+            rec.stop_kind = "external"
+        rec.stop_grace_s, rec.kill_wait_s, rec.output_grace_s, rec.escalation_exhausted = 0.0, min(rec.kill_wait_s, 0.2), 0.0, False
+        if rec.proc is not None:
+            if not process.has_exited(rec.proc):
+                rec.force_kill_attempted = True
+                if rec.stop_delivery in ("none", "spawn-pending"):
+                    rec.stop_delivery = "sent"
+                try:
+                    killed = process.kill_tree(rec.proc)
+                except Exception:
+                    killed = False
+                rec.force_kill_succeeded = bool(rec.force_kill_succeeded or killed)
+            elif rec.stop_delivery in ("none", "spawn-pending"):
+                rec.stop_delivery = "already-ending"
+        elif not rec.spawn_started:
+            rec.stop_delivery = "not-sent"
+        _pulse(rec)
+
+    def kill_all(self) -> None:
+        self._closing = self._killed_all = True
+        for rec in list(self._records_by_target.values()):
+            self._apply_kill_all_to_record(rec)
+        self._safe_notify_state_changed()
+
+    def _retire_never_spawned(self, record: _DirectRecord) -> None:
+        if record.stop_reason is None:
+            record.stop_reason, record.stop_kind = ("kill-all" if self._killed_all else "shutdown"), "external"
+        record.stop_delivery, record.terminal_reason = "not-sent", "never-spawned"
+
+    def _latch_internal_stop(self, record: _DirectRecord, reason: str, *, error: str | None = None) -> None:
+        if error is not None and record.terminal_reason is None:
+            record.terminal_reason, record.error = reason, error
+        if record.stop_reason is None:
+            record.stop_reason, record.stop_kind = reason, "internal"
+            self._notify_record(record)
+
+    async def _watch_active(self, record: _DirectRecord, proc: asyncio.subprocess.Process,
+                            exit_task: asyncio.Task[int], stdout_task: asyncio.Task[None], stderr_task: asyncio.Task[None]) -> None:
+        readers: dict[str, asyncio.Task[None]] = {"stdout": stdout_task, "stderr": stderr_task}
+        while not exit_task.done() and not process.has_exited(proc) and record.stop_reason is None and not self._closing:
+            for name in [k for k, t in readers.items() if t.done()]:
+                r_task = readers.pop(name)
+                if not r_task.cancelled() and (exc := r_task.exception()) is not None and not process.has_exited(proc):
+                    self._latch_internal_stop(record, "reader-error", error=f"{name} reader failed: {type(exc).__name__}: {exc}")
+                    return
+            if not record.ready and self._now() >= record.start_deadline and not process.has_exited(proc):
+                self._latch_internal_stop(record, "startup-timeout")
+                return
+            ev = record.changed
+            if exit_task.done() or process.has_exited(proc) or record.stop_reason is not None or self._closing:
+                break
+            if any(t.done() for t in readers.values()):
+                continue
+            if record.ready:
+                await ev.wait()
+            elif (timeout := record.start_deadline - self._now()) > 0:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(timeout):
+                        await ev.wait()
+
+    async def _escalate_until_exit(self, record: _DirectRecord, proc: asyncio.subprocess.Process, exit_task: asyncio.Task[int]) -> None:
+        if record.stop_delivery != "failed" and not self._killed_all:
+            loop = asyncio.get_running_loop()
+            started_wait, started_loop = self._now(), loop.time()
+            while not exit_task.done() and not process.has_exited(proc) and not self._killed_all:
+                remaining = record.stop_grace_s - max(self._now() - started_wait, loop.time() - started_loop)
+                if record.shutdown_deadline is not None:
+                    remaining = min(remaining, record.shutdown_deadline - self._now())
+                if remaining <= 0:
+                    break
+                ev = record.changed
+                if exit_task.done() or process.has_exited(proc) or self._killed_all:
+                    break
+                try:
+                    async with asyncio.timeout(remaining):
+                        await ev.wait()
+                except TimeoutError:
+                    break
+        is_retry = False
+        while not exit_task.done() and not process.has_exited(proc):
+            record.escalation_exhausted = False
+            eff_kill = record.kill_wait_s if record.shutdown_deadline is None else min(
+                record.kill_wait_s, max(0.01, (record.shutdown_deadline - self._now()) * 0.75),
+            )
+            kill_deadline = self._now() + eff_kill
+            record.force_kill_attempted = True
+            killed = await process.kill_tree_bounded(proc, timeout_s=eff_kill)
+            record.force_kill_succeeded = bool(record.force_kill_succeeded or killed)
+            if is_retry and record.force_kill_succeeded and record.stop_delivery == "failed":
+                record.stop_delivery = "sent"
+            if record.force_kill_succeeded and not exit_task.done() and not process.has_exited(proc) and (
+                rem_wait := max(0.0, kill_deadline - self._now())
+            ) > 0:
+                self._notify_record(record)
+                with contextlib.suppress(TimeoutError):
+                    await _wait_until(record, lambda: exit_task.done() or process.has_exited(proc), rem_wait)
+            if exit_task.done() or process.has_exited(proc):
+                break
+            record.escalation_exhausted = True
+            self._notify_record(record)
+            await _wait_until(record, lambda: exit_task.done() or process.has_exited(proc) or not record.escalation_exhausted)
+            is_retry = True
+        record.escalation_exhausted = False
+
+    async def _read_stdout(self, record: _DirectRecord, proc: asyncio.subprocess.Process) -> None:
+        if proc.stdout is None:
+            return
+        async for line in process.lines(proc.stdout, MAX_STDOUT_LINE, strict_eol=True):
+            if line is None:
+                continue
+            if line == READY_LINE:
+                if (self._records_by_row.get(record.row.row_key) is record and record.proc is proc
+                        and not process.has_exited(proc) and record.stop_reason is None
+                        and not self._closing and not record.ready and self._now() < record.start_deadline):
+                    record.ready = True
+                    self._notify_record(record)
+                continue
+            if record.ready and record.proc is proc and (m := _DIAGNOSTIC_RE.match(line)) is not None:
+                outcome: DiagnosticOutcomeKind = m.group(1)  # type: ignore[assignment]
+                corr = int(m.group(2), 16)
+                record.diagnostic_result = DirectXlDiagnosticResult(outcome, corr, f"0x{corr:02X}")
+                self._notify_record(record)
+
+    async def _read_stderr(self, record: _DirectRecord, proc: asyncio.subprocess.Process) -> None:
+        if proc.stderr is None:
+            return
+        async for line in process.lines(proc.stderr, MAX_STDERR_LINE, strict_eol=False):
+            if line is None:
+                continue
+            if line.startswith(MONITOR_UNAVAILABLE_PREFIX) or line == MONITOR_UNAVAILABLE_BARE:
+                if record.monitor_unavailable is None and record.proc is proc:
+                    reason = line[len(MONITOR_UNAVAILABLE_PREFIX) :].strip() if line.startswith(MONITOR_UNAVAILABLE_PREFIX) else ""
+                    record.monitor_unavailable = reason or "monitor unavailable"
+                    self._notify_record(record)
+                continue
+            record.stderr.append(line)
+
+    def _classify_terminal(self, record: _DirectRecord) -> None:
+        if record.terminal_reason in ("never-spawned", "spawn-failed", "reader-error"):
+            return
+        summary, code = record.stderr.summary(), record.exit_code
+        if record.stop_kind == "internal" and record.stop_reason == "startup-timeout":
+            record.terminal_reason, record.error = "startup-timeout", (summary or "timed out waiting for vector-xl-ready")
+            return
+        default_msg = (
+            f"direct diagnostic terminated by signal {-code}"
+            if (code is not None and code < 0)
+            else f"direct diagnostic exited with code {code}"
+        )
+        if not record.force_kill_succeeded:
+            unexpected_signal = (
+                code is not None and code < 0 and (record.use_stdin_eof_stop or process.WINDOWS or code != -signal.SIGTERM)
+            )
+            if not record.ready:
+                if code in (3, 4):
+                    record.terminal_reason = "setup-failed" if code == 3 else "usage-error"
+                    record.error = summary or f"{default_msg} before ready"
+                    return
+                if code is not None and code != 0 and (code > 0 or unexpected_signal or summary is not None):
+                    record.terminal_reason, record.error = "exited-before-ready", (summary or f"{default_msg} before ready")
+                    return
+            elif code is not None and code != 0 and (code > 0 or unexpected_signal or summary is not None):
+                record.terminal_reason = "runtime-fault"
+                record.fault_reason = record.error = summary or default_msg
+                return
+        if record.stop_kind == "external":
+            record.terminal_reason = "force-stopped" if record.force_kill_succeeded is True else "stopped"
+        elif not record.ready:
+            record.terminal_reason, record.error = "exited-before-ready", (summary or f"{default_msg} before ready")
+        elif code == 0:
+            record.terminal_reason = "exited"
+        else:
+            record.terminal_reason = "runtime-fault"
+            record.fault_reason = record.error = summary or default_msg
+
+    def _finalize_and_release(self, record: _DirectRecord) -> None:
+        if record.force_kill_attempted and record.force_kill_succeeded is None:
+            record.force_kill_succeeded = True
+        if record.stop_delivery == "spawn-pending":
+            record.stop_delivery = "already-ending"
+        record.proc, record.escalation_exhausted = None, False
+        self._classify_terminal(record)
+        record.released = True
+        if self._records_by_target.get(record.target_id) is record:
+            self._records_by_target.pop(record.target_id, None)
+        if self._records_by_row.get(record.row.row_key) is record:
+            self._records_by_row.pop(record.row.row_key, None)
+        settled_snap = self._build_snapshot(record)
+        settled_stop = self._snapshot_stop_result(record, action=record.last_stop_action or "observe")
+        _put_bounded(self._settled_by_row, record.row.row_key, settled_snap)
+        _put_bounded(self._settled_by_target, record.target_id, (settled_snap, settled_stop))
+        _pulse(record)
+        _call_safe(self._on_terminal, settled_snap)
+        self._safe_notify_state_changed()
+
+    async def _supervise(self, record: _DirectRecord, argv: list[str]) -> None:
+        proc: asyncio.subprocess.Process | None = None
+        stdout_task = stderr_task = None
+        exit_task: asyncio.Task[int] | None = None
+        try:
+            if record.stop_reason is not None or self._closing:
+                self._retire_never_spawned(record)
+                return
+            record.spawn_started = True
+            try:
+                proc = await self._spawner(argv, self._cwd, record.use_stdin_eof_stop, record.use_stdin_eof_stop)
+            except Exception as exc:
+                if record.stop_reason is not None or self._closing:
+                    self._retire_never_spawned(record)
+                else:
+                    err_msg = (exc.strerror or type(exc).__name__) if isinstance(exc, OSError) else type(exc).__name__
+                    record.terminal_reason, record.error = "spawn-failed", err_msg
+                return
+
+            record.proc = proc
+            if self._killed_all:
+                self._apply_kill_all_to_record(record)
+                self._safe_notify_state_changed()
+            else:
+                if record.stop_reason is not None or self._closing:
+                    if record.stop_reason is None:
+                        record.stop_reason, record.stop_kind = "shutdown", "external"
+                    self._deliver_cooperative_stop(record, proc)
+                _pulse(record)
+                if process.has_exited(proc) and record.stop_reason is None:
+                    self._safe_notify_state_changed()
+
+            stdout_task = asyncio.create_task(self._read_stdout(record, proc))
+            stderr_task = asyncio.create_task(self._read_stderr(record, proc))
+            exit_task = asyncio.create_task(process.wait_exit(proc))
+            for t in (stdout_task, stderr_task, exit_task):
+                t.add_done_callback(lambda _t: _pulse(record))
+
+            if not self._killed_all:
+                await self._watch_active(record, proc, exit_task, stdout_task, stderr_task)
+            if not exit_task.done() and not process.has_exited(proc):
+                if record.stop_reason is None and self._closing:
+                    record.stop_reason, record.stop_kind = ("kill-all" if self._killed_all else "shutdown"), "external"
+                if not self._killed_all:
+                    self._deliver_cooperative_stop(record, proc)
+                await self._escalate_until_exit(record, proc, exit_task)
+
+            record.exit_code, record.escalation_exhausted = await exit_task, False
+            _pulse(record)
+            if not (stdout_task.done() and stderr_task.done()):
+                self._safe_notify_state_changed()
+            if not process.WINDOWS:
+                process.kill_tree(proc)
+            loop = asyncio.get_running_loop()
+            drain_deadline = loop.time() + record.output_grace_s
+            seen_shutdown_deadline: float | None = None
+            while not (stdout_task.done() and stderr_task.done()) and not self._killed_all:
+                ev = record.changed
+                if record.shutdown_deadline is not None:
+                    if self._now() >= record.shutdown_deadline:
+                        break
+                    if record.shutdown_deadline != seen_shutdown_deadline:
+                        seen_shutdown_deadline = record.shutdown_deadline
+                        sh_rem = max(0.0, (seen_shutdown_deadline - self._now()) * 0.5)
+                        drain_deadline = min(drain_deadline, loop.time() + sh_rem)
+                if (stdout_task.done() and stderr_task.done()) or self._killed_all or (remaining := drain_deadline - loop.time()) <= 0:
+                    break
+                try:
+                    async with asyncio.timeout(remaining):
+                        await ev.wait()
+                except TimeoutError:
+                    break
+        finally:
+            if pending := [t for t in (stdout_task, stderr_task, exit_task) if t is not None]:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(*pending, return_exceptions=True)
+            if proc is not None and not process.has_exited(proc):
+                record.force_kill_attempted = True
+                try:
+                    killed = await process.kill_tree_bounded(proc, timeout_s=record.kill_wait_s)
+                    if killed and not process.has_exited(proc):
+                        await process.wait_bounded(proc, record.kill_wait_s)
+                    record.force_kill_succeeded = bool(record.force_kill_succeeded or killed)
+                except BaseException:
+                    try:
+                        killed = process.kill_tree(proc)
+                    except Exception:
+                        killed = False
+                    record.force_kill_succeeded = bool(record.force_kill_succeeded or killed or process.has_exited(proc))
+            if proc is not None and process.has_exited(proc):
+                if record.exit_code is None:
+                    record.exit_code = proc.returncode
+                if not process.WINDOWS:
+                    process.kill_tree(proc)
+                process.close_pipes(proc)
+            if proc is None or process.has_exited(proc):
+                self._finalize_and_release(record)
+            else:
+                record.escalation_exhausted = True
+                self._notify_record(record)

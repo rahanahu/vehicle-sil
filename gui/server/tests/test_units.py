@@ -1009,6 +1009,478 @@ def test_lines_are_split_and_long_lines_skipped() -> None:
     assert asyncio.run(main()) == ["one", None, "two", "\ufffd", "end"]
 
 
+def test_lines_strict_eol_rejects_eof_fragment_and_extra_cr() -> None:
+    async def collect(chunks: list[bytes], *, strict_eol: bool, max_line: int = 50) -> list[str | None]:
+        reader = asyncio.StreamReader()
+        out: list[str | None] = []
+        done = asyncio.Event()
+
+        async def consume() -> None:
+            async for item in process.lines(reader, max_line, strict_eol=strict_eol):
+                out.append(item)
+            done.set()
+
+        task = asyncio.create_task(consume())
+        for chunk in chunks:
+            reader.feed_data(chunk)
+            await asyncio.sleep(0)
+        reader.feed_eof()
+        await done.wait()
+        await task
+        return out
+
+    async def main() -> None:
+        # Default strict_eol=False keeps legacy rstrip("\r") and trailing EOF fragment behavior.
+        assert await collect(
+            [b"vector-xl-ready\r\r\n", b"trailing-without-lf"],
+            strict_eol=False,
+        ) == ["vector-xl-ready", "trailing-without-lf"]
+
+        # strict_eol=True accepts exact LF and single CRLF (even split across chunks),
+        # preserves extra CR so caller rejects it, skips overlong lines without matching suffix,
+        # and discards unterminated trailing bytes at EOF.
+        assert await collect(
+            [
+                b"vector-xl-ready\n",
+                b"vector-xl-",
+                b"ready\r",
+                b"\n",
+                b"vector-xl-ready\r\r\n",
+                b"x" * 60,
+                b"vector-xl-ready\n",
+                b"after\r\n",
+                b"vector-xl-ready",
+            ],
+            strict_eol=True,
+            max_line=50,
+        ) == [
+            "vector-xl-ready",
+            "vector-xl-ready",
+            "vector-xl-ready\r",
+            None,
+            "after",
+        ]
+        assert await collect([b"vector-xl-ready\r"], strict_eol=True) == []
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("force_exit_protocol", [pytest.param(False, id="default"), pytest.param(True, id="exit-protocol")])
+def test_process_has_exited_tracks_exit_event_and_stubs(monkeypatch, force_exit_protocol: bool) -> None:
+    from conftest import scaled
+    from types import SimpleNamespace
+
+    if force_exit_protocol:
+        monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", True)
+
+    async def main() -> None:
+        stub = SimpleNamespace(returncode=None)
+        assert not process.has_exited(stub)  # type: ignore[arg-type]
+        stub.returncode = 0
+        assert process.has_exited(stub)  # type: ignore[arg-type]
+
+        proc = await process.start([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=None)
+        try:
+            assert not process.has_exited(proc)
+            proc.stdin.close()
+            async with asyncio.timeout(scaled(5.0)):
+                assert await process.wait_exit(proc) == 0
+            assert process.has_exited(proc)
+        finally:
+            process.kill_tree(proc)
+            await process.wait_bounded(proc, process.KILL_WAIT_S)
+            process.close_pipes(proc)
+
+    asyncio.run(main())
+
+
+def test_process_start_windows_creationflags_and_no_window(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    captured: list[dict] = []
+
+    async def fake_create_subprocess_exec(*argv, **kwargs):
+        captured.append({"argv": argv, "kwargs": kwargs})
+        return SimpleNamespace(returncode=None, pid=4321)
+
+    monkeypatch.setattr(process, "WINDOWS", True)
+    monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    new_group = getattr(os, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    no_win = 0x08000000
+
+    async def main() -> None:
+        await process.start(["tool.exe"], cwd=None, stdin=True)
+        await process.start(["tool.exe", "--stop-on-stdin-eof"], cwd=None, stdin=True, no_window=True)
+
+    asyncio.run(main())
+    assert captured[0]["kwargs"]["creationflags"] == new_group
+    assert captured[1]["kwargs"]["creationflags"] == (new_group | no_win)
+
+
+def test_process_ask_to_stop_posix_and_windows_delivery_status(monkeypatch) -> None:
+    from conftest import scaled
+    import signal
+    from types import SimpleNamespace
+
+    async def main() -> None:
+        # 1. POSIX path: real SIGTERM delivery -> True, ProcessLookupError -> True,
+        #    PermissionError/OSError while live -> False, while already exited -> True.
+        if sys.platform != "win32":
+            ready = asyncio.Event()
+            proc = await process.start(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                    "sys.stdout.write('armed\\n'); sys.stdout.flush()\n"
+                    "time.sleep(60)\n",
+                ],
+                cwd=None,
+                stdin=False,
+            )
+            try:
+                assert proc.stdout is not None
+                async with asyncio.timeout(scaled(5.0)):
+                    assert await proc.stdout.readline() == b"armed\n"
+                ready.set()
+                assert process.ask_to_stop(proc) is True
+                assert await process.wait_bounded(proc, scaled(5.0))
+                assert proc.returncode == 0
+                # Group already gone -> ProcessLookupError -> True.
+                assert process.ask_to_stop(proc) is True
+            finally:
+                process.kill_tree(proc)
+                await process.wait_bounded(proc, process.KILL_WAIT_S)
+                process.close_pipes(proc)
+
+        for err in (PermissionError("denied"), OSError("einval")):
+            with monkeypatch.context() as m:
+                m.setattr(process, "WINDOWS", False)
+                m.setattr(os, "killpg", lambda _pid, _sig, exc=err: (_ for _ in ()).throw(exc))
+                live_stub = SimpleNamespace(pid=99999, returncode=None)
+                dead_stub = SimpleNamespace(pid=99999, returncode=0)
+                assert process.ask_to_stop(live_stub) is False  # type: ignore[arg-type]
+                assert process.ask_to_stop(dead_stub) is True  # type: ignore[arg-type]
+
+        # 2. Windows path (mocked):
+        #    - already-exited proc returns True without calling os.kill;
+        #    - live proc calls os.kill(pid, CTRL_BREAK_EVENT) and returns True on success or ProcessLookupError,
+        #      and False on PermissionError/OSError while still alive.
+        with monkeypatch.context() as m:
+            m.setattr(process, "WINDOWS", True)
+            kill_calls: list[tuple[int, int]] = []
+            kill_exc: BaseException | None = None
+
+            def fake_kill(pid: int, sig: int) -> None:
+                kill_calls.append((pid, sig))
+                if kill_exc is not None:
+                    raise kill_exc
+
+            m.setattr(os, "kill", fake_kill)
+            exited_stub = SimpleNamespace(pid=101, returncode=0)
+            assert process.ask_to_stop(exited_stub) is True  # type: ignore[arg-type]
+            assert kill_calls == []
+
+            live_win = SimpleNamespace(pid=202, returncode=None)
+            assert process.ask_to_stop(live_win) is True  # type: ignore[arg-type]
+            assert kill_calls == [(202, getattr(signal, "CTRL_BREAK_EVENT", 1))]
+
+            kill_exc = ProcessLookupError()
+            assert process.ask_to_stop(live_win) is True  # type: ignore[arg-type]
+
+            kill_exc = PermissionError("access denied")
+            assert process.ask_to_stop(live_win) is False  # type: ignore[arg-type]
+
+            kill_exc = OSError("invalid handle")
+            assert process.ask_to_stop(live_win) is False  # type: ignore[arg-type]
+
+    asyncio.run(main())
+
+
+def test_process_kill_tree_windows_suppresses_taskkill_and_proc_kill_errors(monkeypatch) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as m:
+        m.setattr(process, "WINDOWS", True)
+        run_calls: list[tuple[list[str], float | None, bool]] = []
+        run_exc: BaseException | None = None
+        run_rc = 1
+
+        def fake_run(cmd, **kwargs):
+            run_calls.append((list(cmd), kwargs.get("timeout"), kwargs.get("check")))
+            if run_exc is not None:
+                raise run_exc
+            return SimpleNamespace(returncode=run_rc)
+
+        m.setattr(subprocess, "run", fake_run)
+
+        # Already-exited process returns True and never invokes taskkill or proc.kill().
+        exited_proc = SimpleNamespace(
+            pid=100,
+            returncode=0,
+            kill=lambda: (_ for _ in ()).throw(AssertionError("unexpected proc.kill on exited child")),
+        )
+        assert process.kill_tree(exited_proc) is True  # type: ignore[arg-type]
+        assert run_calls == []
+
+        # TimeoutExpired and OSError from taskkill are suppressed; fallback proc.kill() runs and returns True.
+        for taskkill_err in (
+            subprocess.TimeoutExpired(cmd=["taskkill"], timeout=process.KILL_WAIT_S),
+            FileNotFoundError("taskkill missing"),
+            PermissionError("taskkill denied"),
+            OSError("taskkill os error"),
+        ):
+            run_exc = taskkill_err
+            kill_count = 0
+
+            def count_kill() -> None:
+                nonlocal kill_count
+                kill_count += 1
+
+            live_proc = SimpleNamespace(pid=202, returncode=None, kill=count_kill)
+            assert process.kill_tree(live_proc) is True  # type: ignore[arg-type]
+            assert kill_count == 1
+            assert run_calls[-1] == (["taskkill", "/T", "/F", "/PID", "202"], process.KILL_WAIT_S, False)
+
+        # taskkill rc == 0 returns True even if fallback proc.kill() raises WinError 5 before returncode updates.
+        run_exc = None
+        run_rc = 0
+        already_killed_win = SimpleNamespace(
+            pid=250,
+            returncode=None,
+            kill=lambda: (_ for _ in ()).throw(PermissionError("WinError 5: Access is denied")),
+        )
+        assert process.kill_tree(already_killed_win) is True  # type: ignore[arg-type]
+
+        # When taskkill fails (rc != 0), ProcessLookupError -> True while PermissionError/OSError on a live child -> False.
+        run_rc = 1
+        vanished_proc = SimpleNamespace(
+            pid=301,
+            returncode=None,
+            kill=lambda: (_ for _ in ()).throw(ProcessLookupError()),
+        )
+        assert process.kill_tree(vanished_proc) is True  # type: ignore[arg-type]
+        for proc_err in (PermissionError("WinError 5: Access is denied"), OSError("invalid handle")):
+            refused_proc = SimpleNamespace(
+                pid=303,
+                returncode=None,
+                kill=lambda exc=proc_err: (_ for _ in ()).throw(exc),
+            )
+            assert process.kill_tree(refused_proc) is False  # type: ignore[arg-type]
+
+    # POSIX path: os.killpg success or ProcessLookupError -> True; PermissionError/OSError -> has_exited(proc).
+    if sys.platform != "win32":
+        with monkeypatch.context() as m:
+            m.setattr(process, "WINDOWS", False)
+            killpg_exc: BaseException | None = None
+
+            def fake_killpg(_pid: int, _sig: int) -> None:
+                if killpg_exc is not None:
+                    raise killpg_exc
+
+            m.setattr(os, "killpg", fake_killpg)
+            live_posix = SimpleNamespace(pid=401, returncode=None)
+            dead_posix = SimpleNamespace(pid=402, returncode=0)
+            assert process.kill_tree(live_posix) is True  # type: ignore[arg-type]
+            killpg_exc = ProcessLookupError()
+            assert process.kill_tree(live_posix) is True  # type: ignore[arg-type]
+            for err in (PermissionError("denied"), OSError("eperm")):
+                killpg_exc = err
+                assert process.kill_tree(live_posix) is False  # type: ignore[arg-type]
+                assert process.kill_tree(dead_posix) is True  # type: ignore[arg-type]
+
+
+def test_process_kill_tree_bounded_posix_and_windows_paths(monkeypatch) -> None:
+    from conftest import alive, scaled, wait_until
+    from types import SimpleNamespace
+
+    async def main() -> None:
+        # 1. POSIX path: real process group killed, ProcessLookupError -> True, PermissionError while live -> False.
+        if sys.platform != "win32":
+            proc = await process.start([sys.executable, "-c", "import time; time.sleep(60)"], cwd=None, stdin=False)
+            pid = proc.pid
+            try:
+                assert await process.kill_tree_bounded(proc, timeout_s=scaled(2.0))
+                assert await process.wait_bounded(proc, scaled(5.0))
+                assert wait_until(lambda: not alive(pid), 5)
+                # Group already gone -> ProcessLookupError -> True.
+                assert await process.kill_tree_bounded(proc, timeout_s=scaled(1.0))
+            finally:
+                process.close_pipes(proc)
+
+            with monkeypatch.context() as m:
+                m.setattr(process, "WINDOWS", False)
+                m.setattr(os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
+                live_stub = SimpleNamespace(pid=99999, returncode=None)
+                dead_stub = SimpleNamespace(pid=99999, returncode=0)
+                assert not await process.kill_tree_bounded(live_stub)  # type: ignore[arg-type]
+                assert await process.kill_tree_bounded(dead_stub)  # type: ignore[arg-type]
+
+        # 2. Windows path (mocked):
+        #    (a) already-exited proc never spawns taskkill;
+        #    (b) hanging taskkill does not block the asyncio event loop, kills taskkill, and returns False if proc stays alive;
+        #    (c) failing taskkill returns False while proc stays alive and True if proc already exited;
+        #    (d) succeeding taskkill returns True.
+        with monkeypatch.context() as m:
+            m.setattr(process, "WINDOWS", True)
+            taskkill_calls: list[tuple] = []
+            mode = "ok"
+            tk_killed = asyncio.Event()
+            hang_gate = asyncio.Event()
+
+            class FakeTaskkillProc:
+                def __init__(self) -> None:
+                    self.returncode: int | None = None
+                    self.transport_closed = False
+                    self._transport = SimpleNamespace(close=self._close_transport)
+
+                def _close_transport(self) -> None:
+                    self.transport_closed = True
+
+                def kill(self) -> None:
+                    self.returncode = -9
+                    tk_killed.set()
+                    hang_gate.set()
+
+                async def wait(self) -> int:
+                    if mode == "hang":
+                        await hang_gate.wait()
+                        if self.returncode is None:
+                            self.returncode = 1
+                        return self.returncode
+                    self.returncode = 0 if mode == "ok" else 1
+                    return self.returncode
+
+            last_tk: list[FakeTaskkillProc] = []
+
+            async def fake_exec(*argv, **kwargs):
+                taskkill_calls.append(argv)
+                tk = FakeTaskkillProc()
+                last_tk.append(tk)
+                return tk
+
+            m.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+            # (a) Already-exited parent PID must never be passed to taskkill.
+            exited_proc = SimpleNamespace(pid=111, returncode=0, kill=lambda: (_ for _ in ()).throw(AssertionError("unexpected kill")))
+            assert await process.kill_tree_bounded(exited_proc, timeout_s=0.05)  # type: ignore[arg-type]
+            assert taskkill_calls == []
+
+            # (b) Hung taskkill times out without stalling concurrent event-loop work;
+            #     returns False when fallback proc.kill() is also refused.
+            mode = "hang"
+            hang_gate.clear()
+            tk_killed.clear()
+            kill_attempts = 0
+
+            def refused_kill() -> None:
+                nonlocal kill_attempts
+                kill_attempts += 1
+                raise PermissionError("access denied")
+
+            stuck_proc = SimpleNamespace(pid=222, returncode=None, kill=refused_kill)
+            ticks = 0
+            keep_ticking = True
+
+            async def ticker() -> None:
+                nonlocal ticks
+                while keep_ticking:
+                    await asyncio.sleep(0.005)
+                    ticks += 1
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                assert not await process.kill_tree_bounded(stuck_proc, timeout_s=0.04)  # type: ignore[arg-type]
+            finally:
+                keep_ticking = False
+                await tick_task
+            assert ticks >= 2, "event loop remained responsive while taskkill hung"
+            assert tk_killed.is_set() and last_tk[-1].transport_closed
+            assert kill_attempts == 1
+            assert taskkill_calls[-1] == ("taskkill", "/T", "/F", "/PID", "222")
+
+            # (c) Non-zero taskkill while fallback proc.kill() is refused -> False;
+            #     fallback proc.kill() succeeding without raising (before returncode updates asynchronously) -> True;
+            #     concurrent exit (ProcessLookupError) -> True.
+            mode = "fail"
+            assert not await process.kill_tree_bounded(stuck_proc, timeout_s=0.1)  # type: ignore[arg-type]
+            fallback_kills = 0
+
+            def ok_fallback_kill() -> None:
+                nonlocal fallback_kills
+                fallback_kills += 1
+
+            fallback_proc = SimpleNamespace(pid=223, returncode=None, kill=ok_fallback_kill)
+            assert await process.kill_tree_bounded(fallback_proc, timeout_s=0.1)  # type: ignore[arg-type]
+            assert fallback_kills == 1
+            vanished_proc = SimpleNamespace(
+                pid=333,
+                returncode=None,
+                kill=lambda: (_ for _ in ()).throw(ProcessLookupError()),
+            )
+            assert await process.kill_tree_bounded(vanished_proc, timeout_s=0.1)  # type: ignore[arg-type]
+
+            # (d) Succeeding taskkill -> True (even when proc.returncode has not updated yet).
+            mode = "ok"
+            assert await process.kill_tree_bounded(stuck_proc, timeout_s=0.1)  # type: ignore[arg-type]
+
+        # (e) Mocked Windows with a real OS child process when taskkill is unavailable (FileNotFoundError):
+        #     real fallback proc.kill() terminates the child and returns True even before returncode updates.
+        if sys.platform != "win32":
+            real_child = await process.start([sys.executable, "-c", "import time; time.sleep(60)"], cwd=None, stdin=False)
+            try:
+                with monkeypatch.context() as m:
+                    m.setattr(process, "WINDOWS", True)
+                    m.setattr(
+                        asyncio,
+                        "create_subprocess_exec",
+                        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("taskkill not found")),
+                    )
+                    assert await process.kill_tree_bounded(real_child, timeout_s=scaled(1.0)) is True
+                assert await process.wait_bounded(real_child, scaled(5.0))
+            finally:
+                process.close_pipes(real_child)
+
+    asyncio.run(main())
+
+
+def test_direct_xl_bounded_stderr_newline_budget_and_surrogate_rejection() -> None:
+    from vehicle_sil_gui.direct_xl import DirectXlOwner, DirectXlRow, DirectXlSelection, MAX_STDERR_BYTES, _BoundedStderr
+    from vehicle_sil_gui.refusal import Refused
+
+    buf = _BoundedStderr(max_bytes=MAX_STDERR_BYTES)
+    for _ in range(5000):
+        buf.append("x")
+    summary_1b = buf.summary()
+    assert summary_1b is not None and len(summary_1b.encode("utf-8")) <= MAX_STDERR_BYTES
+
+    buf_1k = _BoundedStderr(max_bytes=MAX_STDERR_BYTES)
+    for i in range(6):
+        buf_1k.append(f"{i}:" + ("y" * 1022))
+    summary_1k = buf_1k.summary()
+    assert summary_1k is not None and len(summary_1k.encode("utf-8")) <= MAX_STDERR_BYTES
+
+    buf_exact = _BoundedStderr(max_bytes=5)
+    for ch in ("a", "b", "c", "d"):
+        buf_exact.append(ch)
+    assert buf_exact.summary() == "b\nc\nd"
+
+    for bad in ("bad\ud800peer", "bad\udfffpeer"):
+        with pytest.raises(Refused) as exc_row:
+            DirectXlRow(peer=bad, origin="default")
+        assert exc_row.value.status == 400 and exc_row.value.code == "invalid-row"
+        with pytest.raises(Refused) as exc_sel:
+            DirectXlSelection(bad, "virtual", 1, 1, 0, 0, 0, "basis-1")
+        assert exc_sel.value.status == 400 and exc_sel.value.code == "invalid-selection"
+        with pytest.raises(Refused) as exc_inst:
+            DirectXlOwner(instance=bad)
+        assert exc_inst.value.status == 400 and exc_inst.value.code == "invalid-instance"
+
+
 _EXIT_PROTOCOL_MODES = [
     pytest.param(False, id="default"),
     pytest.param(True, id="exit-protocol"),
