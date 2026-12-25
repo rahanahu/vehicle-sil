@@ -354,11 +354,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
             ? std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx_.plan.start_timeout_ms)
             : std::max(deadline,
                        std::chrono::steady_clock::now() + ctx_.plan.control_hello_timeout + std::chrono::milliseconds(1000));
-    if (global_stop_claimed())
-    {
-        std::exception_ptr err;
-        return interrupt_startup(err);
-    }
     if (!control_.offers_control(0))
     {
         std::exception_ptr err;
@@ -383,11 +378,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
     while (true)
     {
         const std::uint64_t peerGen = controller.runtime().peer_generation();
-        if (global_stop_claimed())
-        {
-            std::exception_ptr err;
-            return interrupt_startup(err);
-        }
         if (participants_.poll_child_exit_now(0))
         {
             std::exception_ptr err;
@@ -442,6 +432,11 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
                 }
             }
         }
+        if (global_stop_claimed())
+        {
+            std::exception_ptr err;
+            return interrupt_startup(err);
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now >= commit_deadline)
         {
@@ -480,11 +475,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         ctx_.observers.before_startup_commit();
     }
 
-    if (global_stop_claimed())
-    {
-        std::exception_ptr err;
-        return interrupt_startup(err);
-    }
     if (participants_.poll_child_exit_now(0))
     {
         std::exception_ptr err;
@@ -496,10 +486,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
     if (controller.runtime().state() != orch::ParticipantState::Running)
     {
         std::exception_ptr err;
-        if (global_stop_claimed())
-        {
-            return interrupt_startup(err);
-        }
         static_cast<void>(participants_.gone_process(true, err));
         return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
                             "left the simulation before startup confirmation completed");
@@ -535,22 +521,23 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
                     commit_state = StartupCommitState::ConnectionInvalidated;
                     return;
                 }
-                if (global_stop_claimed())
-                {
-                    commit_state = StartupCommitState::GlobalStop;
-                    return;
-                }
                 if (participants_.poll_child_exit_now(0))
                 {
                     commit_state = StartupCommitState::ChildExited;
                     return;
                 }
+                bool stopped_in_core = false;
                 const PeerStopAcceptResult committed = controller.commit_startup_peer_obligation(
-                    run.name, p.required, global_stop_claimed, /*check_lifecycle_state=*/false);
+                    run.name, p.required,
+                    [&] {
+                        stopped_in_core = global_stop_claimed();
+                        return stopped_in_core;
+                    },
+                    /*check_lifecycle_state=*/false);
                 if (committed.status != PeerStopAcceptStatus::Accepted)
                 {
-                    commit_state = global_stop_claimed() ? StartupCommitState::GlobalStop
-                                                         : StartupCommitState::ObligationRejected;
+                    commit_state =
+                        stopped_in_core ? StartupCommitState::GlobalStop : StartupCommitState::ObligationRejected;
                     return;
                 }
                 run.startup_connection_id = live_h;
@@ -577,11 +564,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
     }
     case StartupCommitState::ConnectionInvalidated:
     {
-        if (global_stop_claimed())
-        {
-            std::exception_ptr err;
-            return interrupt_startup(err);
-        }
         controller.runtime().refresh_peer_statuses();
         std::exception_ptr err;
         if (participants_.poll_child_exit_now(0))
@@ -597,10 +579,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
     case StartupCommitState::ObligationRejected:
     {
         std::exception_ptr err;
-        if (global_stop_claimed())
-        {
-            return interrupt_startup(err);
-        }
         static_cast<void>(participants_.gone_process(true, err));
         return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
                             "left the simulation before startup confirmation completed");

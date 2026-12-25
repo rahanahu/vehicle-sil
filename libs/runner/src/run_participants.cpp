@@ -241,7 +241,7 @@ bool write_initial_inputs_temp_file(const control::wire::Bytes& bytes,
     }
     for (int attempt = 0; attempt < 32; ++attempt)
     {
-        const std::filesystem::path candidate = dir / ("vsil-init-inputs-" + new_initial_inputs_nonce() + ".bin");
+        std::filesystem::path candidate = dir / ("vsil-init-inputs-" + new_initial_inputs_nonce() + ".bin");
 #ifdef _WIN32
         const HANDLE h = ::CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                        FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -256,7 +256,7 @@ bool write_initial_inputs_temp_file(const control::wire::Bytes& bytes,
             return false;
         }
         // Track ownership immediately upon exclusive creation so partial-write + unlink denial never leaks.
-        created_path_out = candidate;
+        created_path_out = std::move(candidate);
         std::size_t offset = 0;
         bool write_ok = true;
         while (offset < bytes.size())
@@ -294,7 +294,7 @@ bool write_initial_inputs_temp_file(const control::wire::Bytes& bytes,
             return false;
         }
         // Track ownership immediately upon exclusive creation so partial-write + unlink denial never leaks.
-        created_path_out = candidate;
+        created_path_out = std::move(candidate);
         std::size_t offset = 0;
         bool write_ok = true;
         while (offset < bytes.size())

@@ -36,10 +36,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -54,6 +57,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -91,12 +95,31 @@ std::string filename_utf8(const fs::path& path)
 void replace_path_atomic(const fs::path& tmp, const fs::path& dst)
 {
 #ifdef _WIN32
-    if (!::MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (::MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING))
     {
-        const DWORD err = ::GetLastError();
-        throw std::runtime_error("MoveFileExW failed for " + process::utf8_from_path(dst) +
-                                 " (Win32 error " + std::to_string(err) + ")");
+        return;
     }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION)
+    {
+        static std::atomic<std::uint64_t> disp_seq{0};
+        fs::path displaced = dst;
+        displaced += ".displaced." + std::to_string(++disp_seq) + ".tmp";
+        if (::MoveFileExW(dst.c_str(), displaced.c_str(), MOVEFILE_REPLACE_EXISTING))
+        {
+            if (::MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                (void)::DeleteFileW(displaced.c_str());
+                return;
+            }
+            const DWORD err2 = ::GetLastError();
+            (void)::MoveFileExW(displaced.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+            throw std::runtime_error("MoveFileExW failed after displacing " + process::utf8_from_path(dst) +
+                                     " (Win32 error " + std::to_string(err2) + ")");
+        }
+    }
+    throw std::runtime_error("MoveFileExW failed for " + process::utf8_from_path(dst) +
+                             " (Win32 error " + std::to_string(err) + ")");
 #else
     fs::rename(tmp, dst);
 #endif
@@ -127,12 +150,53 @@ void write_file_atomic(const fs::path& path, const std::string& content)
 
 fs::path copy_executable(const fs::path& src, const fs::path& dst_dir, const std::string& stem)
 {
+    static std::atomic<std::uint64_t> copy_seq{0};
     fs::create_directories(dst_dir);
     fs::path dst = dst_dir / process::path_from_utf8(stem);
     dst += src.extension();
-    fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
+    fs::path tmp = dst;
+    tmp += ".copy." + std::to_string(++copy_seq) + ".tmp";
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing);
 #ifndef _WIN32
-    fs::permissions(dst, fs::perms::owner_all);
+    fs::permissions(tmp, fs::perms::owner_all);
+#endif
+    replace_path_atomic(tmp, dst);
+#ifdef _WIN32
+    std::error_code dir_ec;
+    const fs::path src_dir = src.parent_path();
+    if (!src_dir.empty())
+    {
+        for (const fs::directory_entry& entry : fs::directory_iterator(src_dir, dir_ec))
+        {
+            if (dir_ec)
+            {
+                break;
+            }
+            std::error_code file_ec;
+            if (!entry.is_regular_file(file_ec) || file_ec)
+            {
+                continue;
+            }
+            std::string ext = process::utf8_from_path(entry.path().extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext != ".dll")
+            {
+                continue;
+            }
+            const fs::path dll_dst = dst_dir / entry.path().filename();
+            if (fs::exists(dll_dst, file_ec) && !file_ec)
+            {
+                continue;
+            }
+            std::error_code link_ec;
+            fs::create_hard_link(entry.path(), dll_dst, link_ec);
+            if (link_ec)
+            {
+                fs::copy_file(entry.path(), dll_dst, fs::copy_options::overwrite_existing);
+            }
+        }
+    }
 #endif
     return dst;
 }
@@ -289,7 +353,8 @@ public:
         return out;
     }
 
-    InvocationRecord wait_for_spawn(std::string_view name, std::size_t min_count = 1) const
+    InvocationRecord wait_for_spawn(std::string_view name, std::size_t min_count = 1,
+                                    const std::atomic<bool>* stop_waiting = nullptr) const
     {
         const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
         while (std::chrono::steady_clock::now() < deadline)
@@ -298,6 +363,10 @@ public:
             if (s.size() >= min_count)
             {
                 return s.back();
+            }
+            if (stop_waiting != nullptr && stop_waiting->load(std::memory_order_acquire))
+            {
+                throw std::runtime_error("run ended before spawn invocation record of '" + std::string(name) + "'");
             }
             std::this_thread::sleep_for(5ms);
         }
@@ -353,17 +422,37 @@ public:
                             return true;
                         }
                     }
-                    return false;
-                }))
+                    return closed_;
+                }) ||
+                closed_)
             {
+                for (std::size_t i = from; i < lines_.size(); ++i)
+                {
+                    const bool match = std::all_of(substrings.begin(), substrings.end(), [&](const std::string& sub) {
+                        return lines_[i].find(sub) != std::string::npos;
+                    });
+                    if (match)
+                    {
+                        return i;
+                    }
+                }
                 std::string dump;
                 for (const std::string& l : lines_)
                 {
                     dump += l + "\n";
                 }
-                throw std::runtime_error("EventCapture timed out waiting for pattern; captured:\n" + dump);
+                throw std::runtime_error("EventCapture stopped/timed out waiting for pattern; captured:\n" + dump);
             }
         }
+    }
+
+    void close() noexcept
+    {
+        {
+            const std::lock_guard lock(mutex_);
+            closed_ = true;
+        }
+        cv_.notify_all();
     }
 
     [[nodiscard]] std::vector<std::string> snapshot() const
@@ -377,6 +466,7 @@ private:
     std::condition_variable cv_;
     std::string partial_;
     std::vector<std::string> lines_;
+    bool closed_ = false;
 };
 
 #ifndef _WIN32
@@ -499,7 +589,7 @@ void wait_pid_exited_or_zombie(long pid, std::chrono::milliseconds timeout = 30s
 #endif
 }
 
-long read_pid_file(const fs::path& path)
+long read_pid_file(const fs::path& path, const std::atomic<bool>* stop_waiting = nullptr)
 {
     const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
     while (std::chrono::steady_clock::now() < deadline)
@@ -509,6 +599,10 @@ long read_pid_file(const fs::path& path)
         if (in >> pid && pid > 0)
         {
             return pid;
+        }
+        if (stop_waiting != nullptr && stop_waiting->load(std::memory_order_acquire))
+        {
+            throw std::runtime_error("run ended before PID file " + process::utf8_from_path(path));
         }
         std::this_thread::sleep_for(5ms);
     }
@@ -737,20 +831,20 @@ private:
     }
     static void set_var(const wchar_t* name, const std::wstring& val) noexcept
     {
-        (void)::SetEnvironmentVariableW(name, val.c_str());
         (void)::_wputenv_s(name, val.c_str());
+        (void)::SetEnvironmentVariableW(name, val.c_str());
     }
     static void restore_var(const wchar_t* name, const std::optional<std::wstring>& saved) noexcept
     {
         if (saved.has_value())
         {
-            (void)::SetEnvironmentVariableW(name, saved->c_str());
             (void)::_wputenv_s(name, saved->c_str());
+            (void)::SetEnvironmentVariableW(name, saved->c_str());
         }
         else
         {
-            (void)::SetEnvironmentVariableW(name, nullptr);
             (void)::_wputenv_s(name, L"");
+            (void)::SetEnvironmentVariableW(name, nullptr);
         }
     }
     std::optional<std::wstring> saved_tmp_;
@@ -791,9 +885,168 @@ private:
 };
 #endif
 
+#ifdef _WIN32
+class ScopedWindowsShareLock
+{
+public:
+    explicit ScopedWindowsShareLock(const fs::path& path)
+      : handle_(::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr))
+    {
+        require(handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr,
+                "CreateFileW share lock failed for " + process::utf8_from_path(path) + " (Win32 error " +
+                    std::to_string(::GetLastError()) + ")");
+    }
+    ScopedWindowsShareLock(const ScopedWindowsShareLock&) = delete;
+    ScopedWindowsShareLock& operator=(const ScopedWindowsShareLock&) = delete;
+    void close() noexcept
+    {
+        if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr)
+        {
+            (void)::CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+    }
+    ~ScopedWindowsShareLock() noexcept
+    {
+        close();
+    }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+#endif
+
+class TestThread
+{
+    struct State
+    {
+        explicit State(std::function<void()> abort_fn) : on_abort(std::move(abort_fn)) {}
+
+        void run_abort() noexcept
+        {
+            if (on_abort && !aborted.exchange(true, std::memory_order_acq_rel))
+            {
+                try
+                {
+                    on_abort();
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+
+        std::function<void()> on_abort{};
+        std::mutex err_mu{};
+        std::exception_ptr error{};
+        std::atomic<bool> aborted{false};
+    };
+
+public:
+    TestThread() = default;
+
+    template <class Fn, std::enable_if_t<!std::is_same_v<std::remove_cvref_t<Fn>, TestThread>, int> = 0>
+    explicit TestThread(Fn&& fn, std::function<void()> on_abort = {})
+      : state_(std::make_shared<State>(std::move(on_abort))),
+        thread_([state = state_, body = std::forward<Fn>(fn)]() mutable {
+            try
+            {
+                body();
+            }
+            catch (...)
+            {
+                {
+                    const std::lock_guard lock(state->err_mu);
+                    state->error = std::current_exception();
+                }
+                state->run_abort();
+            }
+        })
+    {
+    }
+
+    TestThread(const TestThread&) = delete;
+    TestThread& operator=(const TestThread&) = delete;
+
+    TestThread(TestThread&& other) noexcept : state_(std::move(other.state_)), thread_(std::move(other.thread_)) {}
+
+    TestThread& operator=(TestThread&& other) noexcept
+    {
+        if (this != &other)
+        {
+            cleanup();
+            state_ = std::move(other.state_);
+            thread_ = std::move(other.thread_);
+        }
+        return *this;
+    }
+
+    ~TestThread() noexcept
+    {
+        cleanup();
+    }
+
+    void join(std::string_view context_on_error = {})
+    {
+        if (thread_.joinable())
+        {
+            thread_.join();
+        }
+        std::exception_ptr ep;
+        if (state_ != nullptr)
+        {
+            const std::lock_guard lock(state_->err_mu);
+            ep = std::exchange(state_->error, nullptr);
+        }
+        if (ep)
+        {
+            if (context_on_error.empty())
+            {
+                std::rethrow_exception(ep);
+            }
+            try
+            {
+                std::rethrow_exception(ep);
+            }
+            catch (const std::exception& e)
+            {
+                throw std::runtime_error(std::string(e.what()) + "\n" + std::string(context_on_error));
+            }
+        }
+    }
+
+private:
+    void cleanup() noexcept
+    {
+        if (thread_.joinable())
+        {
+            if (state_ != nullptr)
+            {
+                state_->run_abort();
+            }
+            try
+            {
+                thread_.join();
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+
+    std::shared_ptr<State> state_{};
+    std::thread thread_{};
+};
+
 class StubControlEndpoint final : public ControlEndpoint
 {
 public:
+    ~StubControlEndpoint() noexcept override
+    {
+        close();
+    }
+
     runner::ControlServerInfo start(std::shared_ptr<control::Hub> hub) override
     {
         {
@@ -806,14 +1059,27 @@ public:
 
     void end() override
     {
-        const std::lock_guard lock(mu_);
-        ended_ = true;
+        {
+            const std::lock_guard lock(mu_);
+            ended_ = true;
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void close() noexcept
+    {
+        {
+            const std::lock_guard lock(mu_);
+            closed_ = true;
+        }
+        cv_.notify_all();
     }
 
     std::shared_ptr<control::Hub> wait_hub()
     {
         std::unique_lock lock(mu_);
-        require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return hub_ != nullptr; }),
+        require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return hub_ != nullptr || closed_; }) && hub_ != nullptr,
                 "StubControlEndpoint::start was not called");
         return hub_;
     }
@@ -823,6 +1089,7 @@ private:
     std::condition_variable cv_;
     std::shared_ptr<control::Hub> hub_;
     bool ended_ = false;
+    bool closed_ = false;
 };
 
 class ThrowingEventSink final : public RunEventSink
@@ -914,7 +1181,7 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             RunRequest rreq;
             rreq.intent.start_paused = true;
 
-            std::thread driver([&] {
+            TestThread driver([&] {
                 const auto hub = endpoint.wait_hub();
                 const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
                 while (std::chrono::steady_clock::now() < deadline)
@@ -954,7 +1221,8 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             obs.write_line = [](std::string_view) {};
             const detail::IndividualInitialRunResult res =
                 detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-            driver.join();
+            endpoint.close();
+            driver.join(format_run_text(res.report));
             require(res.preparation.ready(), "pre-start hold: preparation not ready");
             require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
                     "pre-start hold: expected clean Stopped(0):\n" + format_run_text(res.report));
@@ -1001,17 +1269,21 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             rreq.intent.start_paused = true;
 
             long pidB = 0;
-            std::thread driver([&] {
+            bool run_ended = false;
+            TestThread driver([&] {
                 {
                     std::unique_lock lock(state_mu);
-                    require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_zero_state.has_value(); }),
+                    require(state_cv.wait_for(lock, scaled_timeout(30s),
+                                              [&] { return settled_zero_state.has_value() || run_ended; }) &&
+                                settled_zero_state.has_value(),
                             "standalone start_paused: on_state did not publish settled 0 ms paused Running without events");
                 }
                 wait_for_paused_running_at_zero(controls);
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
-                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr || run_ended; }) &&
+                                hub != nullptr,
                             "standalone start_paused: before_start hub missing");
                     h = hub;
                 }
@@ -1049,6 +1321,9 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
 
                 stops.request(runner::stop_source::kStopCommand);
                 controls.publish();
+            }, [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
             });
 
             RunLent lent;
@@ -1065,7 +1340,14 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
 
             const detail::IndividualInitialRunResult res =
                 detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-            driver.join();
+            {
+                const std::lock_guard lock(state_mu);
+                const std::lock_guard hlock(hub_mu);
+                run_ended = true;
+            }
+            state_cv.notify_all();
+            hub_cv.notify_all();
+            driver.join(format_run_text(res.report));
 
             const std::string text = format_run_text(res.report);
             require(res.preparation.ready(), "standalone start_paused: preparation not ready");
@@ -1306,10 +1588,13 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
                     rreq.intent.stop_at_ms = 20;
                 }
 
-                std::thread driver([&] {
+                bool run_ended = false;
+                TestThread driver([&] {
                     {
                         std::unique_lock lock(sync_mu);
-                        require(sync_cv.wait_for(lock, scaled_timeout(30s), [&] { return before_commit_entered; }),
+                        require(sync_cv.wait_for(lock, scaled_timeout(30s),
+                                                 [&] { return before_commit_entered || run_ended; }) &&
+                                    before_commit_entered,
                                 "early unpause test: before_startup_commit did not fire");
                     }
                     if (use_step_cmd)
@@ -1333,12 +1618,22 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
                     if (use_step_cmd)
                     {
                         std::unique_lock lock(sync_mu);
-                        require(sync_cv.wait_for(lock, scaled_timeout(30s), [&] { return saw_settled_ten; }),
+                        require(sync_cv.wait_for(lock, scaled_timeout(30s),
+                                                 [&] { return saw_settled_ten || run_ended; }) &&
+                                    saw_settled_ten,
                                 "early step(10ms) without RunLent::events did not publish settled 10 ms pause via on_state");
                         lock.unlock();
                         stops.request(runner::stop_source::kStopCommand);
                         controls.publish();
                     }
+                }, [&] {
+                    {
+                        const std::lock_guard lock(sync_mu);
+                        early_cmd_applied = true;
+                    }
+                    sync_cv.notify_all();
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
                 });
 
                 RunLent lent;
@@ -1355,7 +1650,12 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
                             "early unpause test: driver did not apply command while startup_guard was active");
                 };
                 const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-                driver.join();
+                {
+                    const std::lock_guard lock(sync_mu);
+                    run_ended = true;
+                }
+                sync_cv.notify_all();
+                driver.join(format_run_text(res.report));
 
                 const std::string tag = std::string("early ") + (use_step_cmd ? "step" : "resume") +
                                         " (allow_scenarios=" + (allow_sc ? "true" : "false") + ")";
@@ -1411,10 +1711,12 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             rreq.intent.start_paused = true;
             rreq.intent.stop_at_ms = 20;
 
-            std::thread driver([&] {
+            bool run_ended = false;
+            TestThread driver([&] {
                 {
                     std::unique_lock lock(st_mu);
-                    require(st_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_0; }),
+                    require(st_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_0 || run_ended; }) &&
+                                settled_0,
                             "start-paused without events: settled 0 ms on_state did not fire");
                 }
                 auto step_cmd = runner::Command::make("step");
@@ -1422,11 +1724,15 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
                 require(controls.time().apply(step_cmd, "api").accepted, "step(10ms) after settled 0 ms rejected");
                 {
                     std::unique_lock lock(st_mu);
-                    require(st_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_10; }),
+                    require(st_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_10 || run_ended; }) &&
+                                settled_10,
                             "start-paused without events: settled 10 ms on_state did not fire");
                 }
                 require(controls.time().apply(runner::Command::make("resume"), "api").accepted,
                         "resume after settled 10 ms rejected");
+            }, [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
             });
 
             RunLent lent;
@@ -1434,7 +1740,12 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             runner::RunObservers obs;
             obs.write_line = [](std::string_view) {};
             const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-            driver.join();
+            {
+                const std::lock_guard lock(st_mu);
+                run_ended = true;
+            }
+            st_cv.notify_all();
+            driver.join(format_run_text(res.report));
             require(res.report.result() == RunResult::Passed && res.report.exit_code() == 0,
                     "settled 0ms->10ms->resume without events failed:\n" + format_run_text(res.report));
             const config::RunTiming& timing = res.report.run->timing;
@@ -2154,10 +2465,15 @@ void individual_initial_start_unregistered_bus_revalidation_and_inputs(const fs:
             runner::StopRequests stops;
             runner::RunControls controls(stops, /*start_paused=*/false);
             long spawned_pid = 0;
-            std::thread driver([&] {
-                const InvocationRecord rec = tracker.wait_for_spawn("B", 1);
+            std::atomic<bool> run_ended{false};
+            TestThread driver([&] {
+                const InvocationRecord rec = tracker.wait_for_spawn("B", 1, &run_ended);
                 spawned_pid = rec.pid;
                 replace_executable_same_size_same_mtime(b_exe);
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+                write_file_atomic(gate_file, "go\n");
+            }, [&] {
                 stops.request(runner::stop_source::kStopCommand);
                 controls.publish();
                 write_file_atomic(gate_file, "go\n");
@@ -2174,7 +2490,8 @@ void individual_initial_start_unregistered_bus_revalidation_and_inputs(const fs:
             obs.write_line = [](std::string_view) {};
 
             const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-            driver.join();
+            run_ended.store(true, std::memory_order_release);
+            driver.join(format_run_text(res.report));
             wait_pid_gone(spawned_pid);
             require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 1,
                     "reverse-order post-spawn stop/swap: expected describe=1, spawn=1");
@@ -2234,8 +2551,9 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
         runner::StopRequests stops;
         runner::RunControls controls(stops, /*start_paused=*/false);
         long desc_pid = 0;
-        std::thread killer([&] {
-            desc_pid = read_pid_file(desc_pid_file);
+        std::atomic<bool> desc_ended{false};
+        TestThread killer([&] {
+            desc_pid = read_pid_file(desc_pid_file, &desc_ended);
             stops.request(SIGINT);
             controls.publish();
 #ifdef _WIN32
@@ -2256,7 +2574,8 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
         runner::RunObservers obs;
         obs.interrupt_name = [] { return std::string("SIGINT"); };
         const auto res = detail::run_initial_individual_peer(sreq, {}, obs, lent);
-        killer.join();
+        desc_ended.store(true, std::memory_order_release);
+        killer.join(format_run_text(res.report));
         wait_pid_gone(desc_pid);
         require(res.report.result() == RunResult::Interrupted && res.report.exit_code() == kExitInterrupted &&
                     res.report.errors() == 0 &&
@@ -2359,8 +2678,9 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
         runner::RunControls controls(stops, /*start_paused=*/false, std::move(cobs), false);
 
         long spawned_pid = 0;
-        std::thread driver([&] {
-            const InvocationRecord rec = tracker.wait_for_spawn("B", 1);
+        std::atomic<bool> run_ended{false};
+        TestThread driver([&] {
+            const InvocationRecord rec = tracker.wait_for_spawn("B", 1, &run_ended);
             spawned_pid = rec.pid;
             if (stop_mode == 1)
             {
@@ -2372,6 +2692,10 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 stops.request(as_signal ? SIGINT : runner::stop_source::kStopCommand);
                 controls.publish();
             }
+            write_file_atomic(gate_file, "go\n");
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
             write_file_atomic(gate_file, "go\n");
         });
 
@@ -2389,7 +2713,8 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
         }
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        run_ended.store(true, std::memory_order_release);
+        driver.join(format_run_text(res.report));
         require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(),
                 "stop before connect: stream shutdown failed");
         wait_pid_gone(spawned_pid);
@@ -2636,7 +2961,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
             std::condition_variable hold_cv;
             bool hub_locked = false;
             bool release_hub = false;
-            std::thread hub_holder;
+            TestThread hub_holder;
 
             runner::StopRequests race_stops;
             runner::RunControls::Observers race_cobs;
@@ -2667,15 +2992,23 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 const control::ConnectionId live_h = lv_vec.front().connection_id;
                 const std::string live_inc = lv_vec.front().incarnation;
 
-                hub_holder = std::thread([&, live_h, live_inc] {
-                    const bool held = race_hub->with_live_connection("B", live_h, live_inc, [&] {
-                        std::unique_lock lk(hold_mu);
-                        hub_locked = true;
+                hub_holder = TestThread(
+                    [&, live_h, live_inc] {
+                        const bool held = race_hub->with_live_connection("B", live_h, live_inc, [&] {
+                            std::unique_lock lk(hold_mu);
+                            hub_locked = true;
+                            hold_cv.notify_all();
+                            hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return release_hub; });
+                        });
+                        require(held, "concurrent HubTransport end race: expected with_live_connection true");
+                    },
+                    [&] {
+                        {
+                            const std::lock_guard lk2(hold_mu);
+                            release_hub = true;
+                        }
                         hold_cv.notify_all();
-                        hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return release_hub; });
                     });
-                    require(held, "concurrent HubTransport end race: expected with_live_connection true");
-                });
                 {
                     std::unique_lock lk(hold_mu);
                     require(hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return hub_locked; }),
@@ -2700,10 +3033,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 release_hub = true;
             }
             hold_cv.notify_all();
-            if (hub_holder.joinable())
-            {
-                hub_holder.join();
-            }
+            hub_holder.join(format_run_text(race_res.report));
             wait_pid_gone(race_pid);
 
             require(!race_saw_running.load(std::memory_order_acquire) &&
@@ -2712,6 +3042,224 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                         race_res.report.run->participants.at(0).startup_connection_id == 0,
                     "concurrent HubTransport end race must reject startup commit:\n" +
                         format_run_text(race_res.report));
+        }
+
+        // Already-observed startup failure (real-child control disconnect OR real-child exit 7)
+        // followed by late global Stop arriving before confirm_initial_peer_startup returns ->
+        // MUST preserve RunResult::Failed(1), failed_participant == "B", error finding, and
+        // participant_failed event (never erased into Stopped(0) by the late Stop!).
+        for (const bool child_exit_fault : {false, true})
+        {
+            tracker.clear();
+            const fs::path late_trig = peer_dir / (child_exit_fault ? "late_stop_die.go" : "late_stop_drop.go");
+            const fs::path late_done = peer_dir / "late_stop_drop.done";
+            fs::remove(late_trig);
+            fs::remove(late_done);
+            fs::remove(peer_dir / "B.pid");
+            write_file_atomic(peer_dir / "B.behaviour",
+                              child_exit_fault
+                                  ? ("pid\nrange-variables\nexit-on-file " + filename_utf8(late_trig) + " 7\n")
+                                  : ("pid\nrange-variables\ndrop-control-on-file " + filename_utf8(late_trig) + " " +
+                                     filename_utf8(late_done) + "\n"));
+
+            std::shared_ptr<control::Hub> late_hub;
+            std::mutex hold_mu;
+            std::condition_variable hold_cv;
+            bool hub_locked = false;
+            bool release_hub = false;
+            std::atomic<bool> hook_left{false};
+            TestThread hub_holder;
+            TestThread fault_then_stopper;
+
+            EventCapture late_cap;
+            EventStreamOptions late_eopts;
+            late_eopts.heartbeat = 0ms;
+            EventStream late_stream([&](std::string_view b) { return late_cap.write(b); }, {}, late_eopts);
+            runner::StopRequests late_stops;
+            runner::RunControls::Observers late_cobs;
+            late_cobs.on_command = [&](const runner::Command& c, std::string_view s) { late_stream.command(c, s); };
+            late_cobs.on_phase = [&](runner::Phase p) { late_stream.phase(p); };
+            late_cobs.on_state = [&](const runner::RunState& st) { late_stream.state(st); };
+            runner::RunControls late_controls(late_stops, /*start_paused=*/true, std::move(late_cobs), false);
+
+            detail::IndividualStartRequest late_sreq;
+            late_sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            RunRequest late_rreq;
+            late_rreq.intent.start_paused = true;
+            RunLent late_lent;
+            late_lent.controls = &late_controls;
+            late_lent.events = &late_stream;
+
+            long late_pid = 0;
+            runner::RunObservers late_obs;
+            late_obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { late_hub = h; };
+            late_obs.before_startup_commit = [&] {
+                late_pid = read_pid_file(peer_dir / "B.pid");
+                require(late_hub != nullptr, "fault-then-Stop: missing hub");
+                const auto lv_vec = late_hub->latest_of({"B"});
+                require(!lv_vec.empty() && lv_vec.front().connected && lv_vec.front().connection_id != 0,
+                        "fault-then-Stop: expected live Hub connection");
+                const control::ConnectionId live_h = lv_vec.front().connection_id;
+                const std::string live_inc = lv_vec.front().incarnation;
+
+                if (!child_exit_fault)
+                {
+                    write_file_atomic(late_trig, "go\n");
+                    wait_for_file_exists(late_done);
+                    return;
+                }
+                hub_holder = TestThread(
+                    [&, live_h, live_inc] {
+                        const bool held = late_hub->with_live_connection("B", live_h, live_inc, [&] {
+                            std::unique_lock lk(hold_mu);
+                            hub_locked = true;
+                            hold_cv.notify_all();
+                            hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return release_hub; });
+                        });
+                        require(held, "fault-then-Stop: expected with_live_connection true");
+                    },
+                    [&] {
+                        {
+                            const std::lock_guard lk2(hold_mu);
+                            release_hub = true;
+                        }
+                        hold_cv.notify_all();
+                    });
+                {
+                    std::unique_lock lk(hold_mu);
+                    require(hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return hub_locked; }),
+                            "fault-then-Stop: hub_holder did not lock Hub::mutex_");
+                }
+                fault_then_stopper = TestThread(
+                    [&] {
+                        const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
+                        while (!hook_left.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl)
+                        {
+                            std::this_thread::yield();
+                        }
+                        write_file_atomic(late_trig, "go\n");
+                        wait_pid_exited_or_zombie(late_pid);
+                        {
+                            const std::lock_guard lk2(hold_mu);
+                            release_hub = true;
+                        }
+                        hold_cv.notify_all();
+                    },
+                    [&] {
+                        {
+                            const std::lock_guard lk2(hold_mu);
+                            release_hub = true;
+                        }
+                        hold_cv.notify_all();
+                    });
+                hook_left.store(true, std::memory_order_release);
+            };
+            struct LateStopTapSink final : RunEventSink
+            {
+                RunEventSink& inner;
+                runner::StopRequests& stops;
+                runner::RunControls& controls;
+                bool arm_on_ended = false;
+                LateStopTapSink(RunEventSink& i, runner::StopRequests& st, runner::RunControls& c, bool arm)
+                  : inner(i), stops(st), controls(c), arm_on_ended(arm)
+                {
+                }
+                void phase(runner::Phase p) override { inner.phase(p); }
+                void check(const Checked& c) override { inner.check(c); }
+                void command(const runner::Command& c, std::string_view s) override { inner.command(c, s); }
+                void state(const runner::RunState& s) override { inner.state(s); }
+                void registry(const std::string& u) override { inner.registry(u); }
+                void control_server(const std::string& a, bool t, bool c) override { inner.control_server(a, t, c); }
+                void participant(const std::string& n, runner::ParticipantState s) override { inner.participant(n, s); }
+                void participant_not_started(const std::string& n, const std::string& m) override
+                {
+                    inner.participant_not_started(n, m);
+                }
+                void participant_failed(const std::string& n, std::string_view r, const std::string& m) override
+                {
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                    inner.participant_failed(n, r, m);
+                }
+                void participant_started(const std::string& n, long p, const std::vector<std::string>& c,
+                                         const std::string& l) override
+                {
+                    inner.participant_started(n, p, c, l);
+                }
+                void participant_ended(const std::string& n, const process::ExitStatus& s) override
+                {
+                    if (arm_on_ended)
+                    {
+                        stops.request(runner::stop_source::kStopCommand);
+                        controls.publish();
+                    }
+                    inner.participant_ended(n, s);
+                }
+                void participant_manual(const std::string& n, const std::vector<std::string>& c, const std::string& w,
+                                        const std::string& cl,
+                                        const std::vector<std::pair<std::string, std::string>>& e) override
+                {
+                    inner.participant_manual(n, c, w, cl, e);
+                }
+                void control_link(const std::string& n, std::string_view s, std::optional<std::size_t> v,
+                                  std::optional<int> ver) override
+                {
+                    inner.control_link(n, s, v, ver);
+                }
+                void scenario_step(const scenario::ScenarioStepRun& s) override { inner.scenario_step(s); }
+                void log(const std::string& src, const std::string& line) override { inner.log(src, line); }
+                void can_status(std::string_view s, const std::vector<std::string>& n) override
+                {
+                    inner.can_status(s, n);
+                }
+                void can_batch(const std::vector<std::string>& n,
+                               std::span<const runner::CapturedCanFrame> f) override
+                {
+                    inner.can_batch(n, f);
+                }
+                void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& q,
+                                 const std::vector<std::pair<std::string, std::uint64_t>>& u) override
+                {
+                    inner.can_dropped(q, u);
+                }
+                void outside(const std::string& n, std::uint64_t t, std::uint64_t f) override { inner.outside(n, t, f); }
+                void finding(const std::string& file, const config::Finding& f) override { inner.finding(file, f); }
+                void time(const runner::TimeEvent& t) override { inner.time(t); }
+                std::size_t waiting_events() const override { return inner.waiting_events(); }
+            } tap_sink{late_stream, late_stops, late_controls, child_exit_fault};
+            late_lent.events = &tap_sink;
+
+            const auto late_res = detail::run_initial_individual_peer(late_sreq, late_rreq, late_obs, late_lent);
+            {
+                const std::lock_guard lk(hold_mu);
+                release_hub = true;
+            }
+            hold_cv.notify_all();
+            fault_then_stopper.join(format_run_text(late_res.report));
+            hub_holder.join(format_run_text(late_res.report));
+            require(late_stream.wait_written(scaled_timeout(20s)) && late_stream.shutdown(),
+                    "fault-then-Stop: stream shutdown failed");
+            late_cap.close();
+            wait_pid_gone(late_pid);
+
+            const std::string late_text = format_run_text(late_res.report);
+            require(late_res.report.result() == RunResult::Failed && late_res.report.exit_code() == 1 &&
+                        late_res.report.run.has_value() &&
+                        late_res.report.run->end.failed_participant == "B" &&
+                        late_res.report.run->end.interrupted_by.empty() &&
+                        late_res.report.run->participants.at(0).startup_connection_id == 0,
+                    "fault-then-Stop must preserve Failed(1) and failed_participant=='B':\n" + late_text);
+            require(has_finding_code(late_res.report.findings,
+                                     child_exit_fault ? "ended-before-start" : "participant-failed",
+                                     config::Severity::Error),
+                    "fault-then-Stop missing expected Error finding:\n" + late_text);
+            const auto late_lines = late_cap.snapshot();
+            require(std::any_of(late_lines.begin(), late_lines.end(), [](const std::string& l) {
+                        return l.find("\"event\":\"participant\"") != std::string::npos &&
+                               l.find("\"name\":\"B\"") != std::string::npos &&
+                               l.find("\"state\":\"failed\"") != std::string::npos;
+                    }),
+                    "fault-then-Stop missing participant failed event for B");
         }
 
         // Opposite order: real child AgentTransport final-word teardown AFTER startup commitment
@@ -2734,7 +3282,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
             runner::StopRequests post_stops;
             runner::RunControls post_controls(post_stops, /*start_paused=*/true);
             long post_pid = 0;
-            std::thread driver([&] {
+            TestThread driver([&] {
                 wait_for_paused_running_at_zero(post_controls);
                 std::shared_ptr<control::Hub> h;
                 {
@@ -2763,6 +3311,9 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 sub->close();
                 post_stops.request(runner::stop_source::kStopCommand);
                 post_controls.publish();
+            }, [&] {
+                post_stops.request(runner::stop_source::kStopCommand);
+                post_controls.publish();
             });
 
             detail::IndividualStartRequest post_sreq;
@@ -2782,7 +3333,8 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
             };
 
             const auto post_res = detail::run_initial_individual_peer(post_sreq, post_rreq, post_obs, post_lent);
-            driver.join();
+            post_cv.notify_all();
+            driver.join(format_run_text(post_res.report));
             wait_pid_gone(post_pid);
             require(post_res.report.result() == RunResult::Stopped && post_res.report.exit_code() == 0 &&
                         post_res.report.run.has_value() &&
@@ -2970,7 +3522,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
         rreq.intent.start_paused = true;
         rreq.intent.allow_scenarios = true;
 
-        std::thread driver([&] {
+        TestThread driver([&] {
             const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                                                  "\"paused_at_ns\":0,"});
             // Adjacent check: unknown variant in `only:` must be rejected as unknown variant (not
@@ -3003,13 +3555,17 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
             cap.wait_for({"\"event\":\"state\"", "\"scenario\":false,"}, res_idx + 1);
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         RunLent lent;
         lent.controls = &controls;
         lent.events = &stream;
         const auto res = detail::run_initial_individual_peer(sreq, rreq, {}, lent);
-        driver.join();
+        cap.close();
+        driver.join(format_run_text(res.report));
         require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(),
                 "0-time hold: stream shutdown failed");
         require((res.report.check.variants == std::vector<std::string>{"eu", "jp"}),
@@ -3042,7 +3598,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
         rreq.intent.start_paused = true;
         rreq.intent.allow_scenarios = true;
 
-        std::thread driver([&] {
+        TestThread driver([&] {
             cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
             runner::DynamicScenarioRequest dyn;
             dyn.command_id = 11;
@@ -3054,13 +3610,17 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     "unregistered diagnostic peer B must not be accepted as external dynamic scenario target");
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         RunLent lent;
         lent.controls = &controls;
         lent.events = &stream;
         const auto res = detail::run_initial_individual_peer(sreq, rreq, {}, lent);
-        driver.join();
+        cap.close();
+        driver.join(format_run_text(res.report));
         require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(),
                 "0-time hold unregistered B: stream shutdown failed");
         require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
@@ -3099,7 +3659,7 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         std::condition_variable hub_cv;
 
         long pidB = 0;
-        std::thread driver([&] {
+        TestThread driver([&] {
             wait_for_paused_running_at_zero(controls);
             std::shared_ptr<control::Hub> h;
             {
@@ -3112,6 +3672,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             pidB = read_pid_file(peer_dir / "B.pid");
             // Trigger abnormal exit 7 WITHOUT issuing any Stop command: Run must close automatically!
             write_file_atomic(die_file, "die\n");
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         detail::IndividualStartRequest sreq;
@@ -3134,7 +3697,8 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         };
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        hub_cv.notify_all();
+        driver.join(format_run_text(res.report));
         wait_pid_gone(pidB);
 
         const std::string text = format_run_text(res.report);
@@ -3208,7 +3772,7 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
         long pidB = 0;
         control::ConnectionId committed_conn = 0;
-        std::thread driver([&] {
+        TestThread driver([&] {
             wait_for_paused_running_at_zero(controls);
             std::shared_ptr<control::Hub> h;
             {
@@ -3226,6 +3790,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             require(!h->latest_of({"B"}).empty() && !h->latest_of({"B"}).front().connected,
                     "post-commit control drop: Hub did not observe control disconnect");
             write_file_atomic(peer_dir / "b.die7", "die\n");
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         detail::IndividualStartRequest sreq;
@@ -3247,7 +3814,8 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         };
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        hub_cv.notify_all();
+        driver.join(format_run_text(res.report));
         wait_pid_gone(pidB);
 
         const std::string text = format_run_text(res.report);
@@ -3322,11 +3890,13 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             std::condition_variable hub_cv;
 
             long pidB = 0;
-            std::thread driver([&] {
+            bool run_ended = false;
+            TestThread driver([&] {
                 std::shared_ptr<control::Hub> h;
                 {
                     std::unique_lock lock(hub_mu);
-                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                    require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr || run_ended; }) &&
+                                hub != nullptr,
                             tag + ": hub missing");
                     h = hub;
                 }
@@ -3334,11 +3904,19 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                 const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
                 while (controls.phase() != runner::Phase::Running && std::chrono::steady_clock::now() < deadline)
                 {
+                    const runner::Phase cur = controls.phase();
+                    if (cur == runner::Phase::Stopping || cur == runner::Phase::Ended)
+                    {
+                        break;
+                    }
                     std::this_thread::sleep_for(2ms);
                 }
                 require(controls.phase() == runner::Phase::Running, tag + ": never reached Phase::Running");
                 pidB = read_pid_file(peer_dir / "B.pid");
                 write_file_atomic(trig_file, "exit0\n");
+            }, [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
             });
 
             detail::IndividualStartRequest sreq;
@@ -3359,7 +3937,12 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             };
 
             const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-            driver.join();
+            {
+                const std::lock_guard lock(hub_mu);
+                run_ended = true;
+            }
+            hub_cv.notify_all();
+            driver.join(format_run_text(res.report));
             wait_pid_gone(pidB);
 
             const std::string text = format_run_text(res.report);
@@ -3438,7 +4021,7 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         std::mutex hub_mu;
         std::condition_variable hub_cv;
 
-        std::thread driver([&] {
+        TestThread driver([&] {
             const std::size_t p0 = cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                                                  "\"paused_at_ns\":0,"});
             std::shared_ptr<control::Hub> h;
@@ -3503,6 +4086,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         runner::RunObservers obs;
@@ -3525,7 +4111,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         rep.findings = runner::assess_run(*rep.run);
         runner_ab.publish_findings(true);
         controls.set_phase(runner::Phase::Ended);
-        driver.join();
+        cap.close();
+        hub_cv.notify_all();
+        driver.join(format_run_text(rep));
         require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(), "batch A+B stream shutdown failed");
 
         const auto lines = cap.snapshot();
@@ -3603,9 +4191,10 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         long pidA = 0;
         long pidB = 0;
         long pidC = 0;
-        std::thread driver([&] {
+        std::atomic<bool> run_ended{false};
+        TestThread driver([&] {
             // Deterministically ensure optional B exits before required A joins SIL Kit, even under TSan.
-            const InvocationRecord recB = tracker_abc.wait_for_spawn("B", 1);
+            const InvocationRecord recB = tracker_abc.wait_for_spawn("B", 1, &run_ended);
             pidB = recB.pid;
             wait_pid_exited_or_zombie(pidB);
             write_file_atomic(sub / "a_connect.go", "go\n");
@@ -3632,6 +4221,10 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
             // Trigger C abnormal exit 7 WITHOUT global Stop: Run must close automatically!
             write_file_atomic(sub / "c.die7", "die\n");
+        }, [&] {
+            write_file_atomic(sub / "a_connect.go", "go\n");
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         runner::RunObservers obs;
@@ -3653,7 +4246,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         rep.run = runner_abc.run({});
         rep.findings = runner::assess_run(*rep.run);
         controls.set_phase(runner::Phase::Ended);
-        driver.join();
+        run_ended.store(true, std::memory_order_release);
+        hub_cv.notify_all();
+        driver.join(format_run_text(rep));
         wait_pid_gone(pidB);
         wait_pid_gone(pidC);
 
@@ -3735,7 +4330,7 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                                          /*scenario=*/false, /*allow_scenarios=*/true);
 
             long pidB = 0;
-            std::thread driver([&] {
+            TestThread driver([&] {
                 cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                               "\"paused_at_ns\":0,"});
                 pidB = read_pid_file(peer_dir / "B.pid");
@@ -3749,6 +4344,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                         "unregistered optional B active expect_can resume rejected");
                 // Zero stops.request from driver: Run MUST fail and close automatically when the
                 // active expect_can scenario fails after sole optional B exited 7 at 10 ms!
+            }, [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
             });
 
             detail::IndividualStartRequest sreq;
@@ -3763,7 +4361,8 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             lent.events = &stream;
 
             const auto res = detail::run_initial_individual_peer(sreq, rreq, {}, lent);
-            driver.join();
+            cap.close();
+            driver.join(format_run_text(res.report));
             require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(),
                     "unregistered optional B active expect_can: stream shutdown failed");
             wait_pid_gone(pidB);
@@ -3798,13 +4397,13 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
             std::atomic<bool> accepted{false};
             long pidB = 0;
-            std::thread driver([&] {
+            TestThread driver([&] {
                 cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                               "\"paused_at_ns\":0,"});
                 pidB = read_pid_file(peer_dir / "B.pid");
                 std::promise<void> go;
                 const std::shared_future<void> ready = go.get_future().share();
-                std::thread killer([&] {
+                TestThread killer([&] {
                     ready.wait();
                     write_file_atomic(die_file, "die\n");
                     if ((iter % 2) == 1)
@@ -3812,7 +4411,7 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                         wait_pid_gone(pidB);
                     }
                 });
-                std::thread submitter([&] {
+                TestThread submitter([&] {
                     ready.wait();
                     if ((iter % 3) == 1)
                     {
@@ -3832,6 +4431,9 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                 go.set_value();
                 killer.join();
                 submitter.join();
+            }, [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
             });
 
             detail::IndividualStartRequest sreq;
@@ -3846,7 +4448,8 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             lent.events = &stream;
 
             const auto res = detail::run_initial_individual_peer(sreq, rreq, {}, lent);
-            driver.join();
+            cap.close();
+            driver.join(format_run_text(res.report));
             require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(),
                     "concurrent scenario vs optional exit: stream shutdown failed");
             wait_pid_gone(pidB);
@@ -3894,11 +4497,14 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
         runner::StopRequests stops;
         runner::RunControls controls(stops, /*start_paused=*/true);
-        std::thread driver([&] {
+        TestThread driver([&] {
             wait_for_paused_running_at_zero(controls);
             const long pidA = read_pid_file(dir_a / "A.pid");
             write_file_atomic(dir_a / "a.exit0", "exit0\n");
             wait_pid_gone(pidA);
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         detail::IndividualStartRequest sreq;
@@ -3912,7 +4518,7 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         obs.write_line = [](std::string_view) {};
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        driver.join(format_run_text(res.report));
         require(res.report.result() == RunResult::Failed && res.report.exit_code() == 1,
                 "required peer unexpected exit 0 must fail Run:\n" + format_run_text(res.report));
     }
@@ -3945,12 +4551,15 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
         runner::StopRequests stops;
         runner::RunControls controls(stops, /*start_paused=*/true);
-        std::thread driver([&] {
+        TestThread driver([&] {
             wait_for_paused_running_at_zero(controls);
             const long pidB = read_pid_file(peer_dir / "B.pid");
             holder_pid.store(read_pid_file(peer_dir / "B-stdout-holder.pid"), std::memory_order_release);
             write_file_atomic(peer_dir / "b.die7", "die\n");
             wait_pid_gone(pidB);
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         detail::IndividualStartRequest sreq;
@@ -3964,10 +4573,12 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         obs.write_line = [](std::string_view) {};
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        driver.join(format_run_text(res.report));
         const std::string text = format_run_text(res.report);
+        const std::string json = format_run_json(res.report);
         require(!res.report.ok() && res.report.result() == RunResult::Failed && res.report.exit_code() == 1 &&
-                    res.report.errors() >= 1 && res.report.run->participants.at(0).reap_unconfirmed,
+                    res.report.errors() >= 1 && res.report.run->participants.at(0).reap_unconfirmed &&
+                    json.find("\"reap_unconfirmed\": true") != std::string::npos,
                 "optional B with unconfirmed stdout/tree reaping MUST fail Run (never pass as warning-only):\n" +
                     text);
     }
@@ -4003,7 +4614,7 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
 
         long pidB = 0;
         control::ConnectionId confirmed_conn = 0;
-        std::thread driver([&] {
+        TestThread driver([&] {
             wait_for_paused_running_at_zero(controls);
             std::shared_ptr<control::Hub> h;
             {
@@ -4031,6 +4642,9 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
 
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
+        }, [&] {
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
         });
 
         detail::IndividualStartRequest sreq;
@@ -4054,7 +4668,8 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
         };
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        hub_cv.notify_all();
+        driver.join(format_run_text(res.report));
         stale_conn_id = confirmed_conn;
 
         require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
@@ -4094,7 +4709,7 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
 
         long pidB = 0;
         long grandchild_pid = 0;
-        std::thread driver([&] {
+        TestThread driver([&] {
             wait_for_paused_running_at_zero(controls);
             std::shared_ptr<control::Hub> h;
             {
@@ -4109,6 +4724,9 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
             pidB = read_pid_file(peer_dir / "B.pid");
             grandchild_pid = read_pid_file(peer_dir / "B-grandchild.pid");
 
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+        }, [&] {
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
         });
@@ -4134,7 +4752,8 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
         };
 
         const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-        driver.join();
+        hub_cv.notify_all();
+        driver.join(format_run_text(res.report));
         wait_pid_gone(pidB);
         wait_pid_gone(grandchild_pid);
 
@@ -4227,7 +4846,7 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
 
                 long pidB = 0;
                 fs::path staged_file;
-                std::thread driver([&] {
+                TestThread driver([&] {
                     wait_for_paused_running_at_zero(controls);
                     std::shared_ptr<control::Hub> h;
                     {
@@ -4256,6 +4875,9 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
 
                     stops.request(runner::stop_source::kStopCommand);
                     controls.publish();
+                }, [&] {
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
                 });
 
                 detail::IndividualStartRequest sreq;
@@ -4276,7 +4898,8 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
                 };
 
                 const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-                driver.join();
+                hub_cv.notify_all();
+                driver.join(format_run_text(res.report));
                 require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
                         "chmod retry Run failed:\n" + format_run_text(res.report));
                 require(!fs::exists(staged_file) && count_regular_files_in(chmod_tmp) == 0,
@@ -4294,10 +4917,13 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
                 runner::StopRequests stops;
                 runner::RunControls controls(stops, /*start_paused=*/true);
                 long pidB = 0;
-                std::thread driver([&] {
+                TestThread driver([&] {
                     wait_for_paused_running_at_zero(controls);
                     pidB = read_pid_file(nested_peer_dir / "B.pid");
                     perm_guard.emplace(chmod_tmp, fs::perms::owner_read | fs::perms::owner_exec);
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                }, [&] {
                     stops.request(runner::stop_source::kStopCommand);
                     controls.publish();
                 });
@@ -4313,18 +4939,20 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
                 obs.write_line = [](std::string_view) {};
 
                 const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
-                driver.join();
+                driver.join(format_run_text(res.report));
                 wait_pid_gone(pidB);
                 const std::string text = format_run_text(res.report);
                 const std::string json = format_run_json(res.report);
                 require(!res.report.ok() && res.report.result() == RunResult::Failed &&
                             res.report.exit_code() == 1 && res.report.run.has_value() &&
+                            !res.report.run->participants.at(0).reap_unconfirmed &&
                             res.report.run->participants.at(0).initial_inputs_cleanup_unconfirmed &&
                             has_finding_code(res.report.findings, "participant-failed", config::Severity::Error) &&
                             text.find("could not confirm temporary initial-inputs file removal") != std::string::npos &&
-                            json.find("\"reap_unconfirmed\": true") != std::string::npos,
-                        "permanent 0500 teardown must report Failed(1) with unconfirmed initial-inputs cleanup:\n" +
-                            text);
+                            json.find("\"reap_unconfirmed\"") == std::string::npos &&
+                            json.find("\"result\": \"failed\"") != std::string::npos,
+                        "permanent 0500 teardown must report Failed(1) without JSON reap_unconfirmed when process reaping succeeded:\n" +
+                            text + "\n" + json);
                 if (perm_guard)
                 {
                     perm_guard->restore();
@@ -4350,6 +4978,151 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
                         "recovery Run after permanent 0500 cleanup failed:\n" + format_run_text(next_res.report));
                 fs::remove_all(chmod_tmp);
             }
+        }
+#else
+        {
+            // Windows NTFS share-lock unlink denial (CreateFileW without FILE_SHARE_DELETE):
+            //  (a) transient lock during individual stop -> retry on Run teardown deletes cleanly;
+            //  (b) persistent lock across Run teardown -> Failed(1) with participant-failed Error and
+            //      JSON reap_unconfirmed omitted (process reaping succeeded), followed by clean recovery.
+            const fs::path lock_tmp = rel_root / "share_lock_retry_tmp";
+            fs::create_directories(lock_tmp);
+            const ScopedTempDirEnv lock_env(process::utf8_from_path(lock_tmp));
+
+            rel_tracker.clear();
+            fs::remove(nested_peer_dir / "B.pid");
+            {
+                runner::StopRequests stops;
+                runner::RunControls controls(stops, /*start_paused=*/true);
+                std::shared_ptr<control::Hub> hub;
+                std::mutex hub_mu;
+                std::condition_variable hub_cv;
+                long pidB = 0;
+                fs::path staged_file;
+                TestThread driver([&] {
+                    wait_for_paused_running_at_zero(controls);
+                    std::shared_ptr<control::Hub> h;
+                    {
+                        std::unique_lock lock(hub_mu);
+                        require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                                "share-lock retry: hub missing");
+                        h = hub;
+                    }
+                    const auto lv = wait_for_live_first_sample(*h, "B");
+                    pidB = read_pid_file(nested_peer_dir / "B.pid");
+                    const InvocationRecord rec = rel_tracker.wait_for_spawn("B", 1);
+                    staged_file = process::path_from_utf8(rec.initial_inputs);
+                    require(fs::exists(staged_file), "share-lock retry: staged file missing while paused");
+
+                    ScopedWindowsShareLock lock_guard(staged_file);
+                    const auto stop_out = stop_peer_and_wait(controls, "B", lv.connection_id, lv.incarnation);
+                    require(stop_out.completion == runner::PeerStopCompletion::Stopped && !stop_out.forced &&
+                                !stop_out.reap_unconfirmed,
+                            "share-lock retry: individual stop failed: " + stop_out.detail);
+                    wait_pid_gone(pidB);
+                    lock_guard.close();
+                    require(fs::exists(staged_file),
+                            "share-lock retry: expected open handle without FILE_SHARE_DELETE to block first unlink");
+
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                }, [&] {
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                });
+
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+                sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                RunRequest rreq;
+                rreq.intent.start_paused = true;
+                RunLent lent;
+                lent.controls = &controls;
+                runner::RunObservers obs;
+                obs.write_line = [](std::string_view) {};
+                obs.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                    {
+                        const std::lock_guard lock(hub_mu);
+                        hub = h;
+                    }
+                    hub_cv.notify_all();
+                };
+
+                const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+                hub_cv.notify_all();
+                driver.join(format_run_text(res.report));
+                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
+                        "share-lock retry Run failed:\n" + format_run_text(res.report));
+                require(!fs::exists(staged_file) && count_regular_files_in(lock_tmp) == 0,
+                        "share-lock retry: expected 0 leaked files after closing lock handle before Run teardown");
+            }
+
+            rel_tracker.clear();
+            fs::remove(nested_peer_dir / "B.pid");
+            {
+                std::optional<ScopedWindowsShareLock> persistent_lock;
+                runner::StopRequests stops;
+                runner::RunControls controls(stops, /*start_paused=*/true);
+                long pidB = 0;
+                TestThread driver([&] {
+                    wait_for_paused_running_at_zero(controls);
+                    pidB = read_pid_file(nested_peer_dir / "B.pid");
+                    const InvocationRecord rec = rel_tracker.wait_for_spawn("B", 1);
+                    persistent_lock.emplace(process::path_from_utf8(rec.initial_inputs));
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                }, [&] {
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                });
+
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+                sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                RunRequest rreq;
+                rreq.intent.start_paused = true;
+                RunLent lent;
+                lent.controls = &controls;
+                runner::RunObservers obs;
+                obs.write_line = [](std::string_view) {};
+
+                const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+                driver.join(format_run_text(res.report));
+                wait_pid_gone(pidB);
+                const std::string text = format_run_text(res.report);
+                const std::string json = format_run_json(res.report);
+                require(!res.report.ok() && res.report.result() == RunResult::Failed &&
+                            res.report.exit_code() == 1 && res.report.run.has_value() &&
+                            !res.report.run->participants.at(0).reap_unconfirmed &&
+                            res.report.run->participants.at(0).initial_inputs_cleanup_unconfirmed &&
+                            has_finding_code(res.report.findings, "participant-failed", config::Severity::Error) &&
+                            text.find("could not confirm temporary initial-inputs file removal") != std::string::npos &&
+                            json.find("\"reap_unconfirmed\"") == std::string::npos &&
+                            json.find("\"result\": \"failed\"") != std::string::npos,
+                        "persistent share-lock teardown must report Failed(1) without JSON reap_unconfirmed:\n" +
+                            text + "\n" + json);
+                persistent_lock.reset();
+                for (const auto& entry : fs::directory_iterator(lock_tmp))
+                {
+                    fs::remove_all(entry.path());
+                }
+
+                rel_tracker.clear();
+                fs::remove(nested_peer_dir / "B.pid");
+                detail::IndividualStartRequest next_sreq;
+                next_sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+                next_sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                RunRequest next_rreq;
+                next_rreq.intent.stop_at_ms = 10;
+                runner::RunObservers next_obs;
+                next_obs.write_line = [](std::string_view) {};
+                const auto next_res = detail::run_initial_individual_peer(next_sreq, next_rreq, next_obs);
+                require(next_res.report.ok() && next_res.report.result() == RunResult::Passed &&
+                            next_res.report.exit_code() == 0 && count_regular_files_in(lock_tmp) == 0,
+                        "recovery Run after persistent share-lock cleanup failed:\n" +
+                            format_run_text(next_res.report));
+            }
+            fs::remove_all(lock_tmp);
         }
 #endif
     }
