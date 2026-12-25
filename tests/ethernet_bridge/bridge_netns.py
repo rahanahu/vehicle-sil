@@ -14,10 +14,11 @@ tap     the bridge on a TAP device made before it starts: frames from a packet s
         EtherType is filtered; every frame that comes in counts in ext_from_devices (the other
         end is this computer's stack); what the bridge writes to the device does not come back to it
         (loop_suspected stays 0). A second bridge on the same device is refused (busy).
-        --tap-create: the device is made down (the bridge warns and tells when it is up) and is
-        gone when the bridge stops. The messages for a device that is missing, not a TAP, there
-        already, and (with the capabilities dropped) not allowed to be made. The device removed
-        while the bridge runs: the bridge fails with exit code 1.
+        --tap-create: the device is made down (the bridge warns that it is down and reports link=up
+        once brought up), forwards frames, and is gone when the bridge stops. The messages for a
+        device that is missing, not a TAP, there already, and (with the capabilities dropped) not
+        allowed to be made. The device removed while the bridge runs: the bridge fails with exit
+        code 1.
 packet  the bridge on one end of a veth pair, this script on the other: frames with no VLAN tag,
         one tag and two tags pass both ways with their tags; a frame another socket sends on the
         bridge's own interface reaches the SIL Kit peer, and does not count as from a device
@@ -498,8 +499,10 @@ def tap(world: World) -> None:
     made.wait_for("[eth-bridge] warning: interface 'vsil1' is down: no frame passes until it is up. Bring it up with 'sudo ip "
                   "link set vsil1 up'.")
     sh("ip", "link", "set", "vsil1", "up")
-    made.wait_for("[eth-bridge] interface vsil1: link up")
-    # The first line: unknown, or down where the link's first report came before it; then up.
+    # Raising vsil1 immediately after the startup warning may transition Unknown -> Up (which omits
+    # the health line as the first report of a healthy link) or Down -> Up; wait for the
+    # machine-facing link=up state here. Deterministic Down -> Up health-line recovery is covered by
+    # the packet and pcap scenarios and test_bridge_format.cpp.
     made.wait_until(
         lambda lines: Proc._link_values(lines) in (["up"], ["down", "up"]),
         lambda lines: f"the link lines are {Proc._link_values(lines)}, not ['up'] or ['down', 'up']",
@@ -509,7 +512,7 @@ def tap(world: World) -> None:
     check(made.stop() == 0, "the bridge that made its TAP device stops with exit code 0:\n" + made.text())
     check(subprocess.run(["ip", "link", "show", "vsil1"], capture_output=True).returncode != 0,
           "the TAP device the bridge made is gone when the bridge has stopped")
-    say("tap: --tap-create made the device, warned that it was down, told when it was up, and removed it")
+    say("tap: --tap-create made the device, warned that it was down, reached link=up, forwarded frames, and removed it")
 
     # What is refused, and how the message tells to fix it.
     world.refused("tap", "nope0", [],
