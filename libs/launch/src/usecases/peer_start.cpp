@@ -578,7 +578,9 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         }
         const std::optional<ExecutableIdentity> current_id =
             capture_executable_identity(probe.result.executable, probe.working_directory);
-        if (!current_id || process::shown_path(probe.result.executable) != request.expected_selection->executable_path ||
+        if (!current_id ||
+            !same_launch_executable_path(probe.result.executable,
+                                         process::path_from_utf8(request.expected_selection->executable_path)) ||
             *current_id != request.expected_selection->executable_identity)
         {
             add_error(findings, "selection-stale",
@@ -603,7 +605,10 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     {
         return finish_rejected(std::move(findings));
     }
-    if (request.expected_selection && *described.identity_after != request.expected_selection->executable_identity)
+    if (request.expected_selection &&
+        (!same_launch_executable_path(described.result.executable,
+                                      process::path_from_utf8(request.expected_selection->executable_path)) ||
+         *described.identity_after != request.expected_selection->executable_identity))
     {
         add_error(findings, "selection-stale",
                   "participant '" + target_name +
@@ -653,11 +658,11 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         return finish_rejected(std::move(findings));
     }
 
-    // 8. Validate initial inputs / sampling control link and mapped variable schema (06/07 handoff).
+    // 8. Validate control link and mapped variable schema.
     const config::SeenEcu seen(*eval.effective_participant, *described.result.ecu);
     control::MappedSchema mapped = seen.variables();
-    if (request.sample_every_step &&
-        !validate_control_link(*eval.effective_participant, seen, "--sample-every-step", findings))
+    if (!validate_control_link(*eval.effective_participant, seen,
+                               request.sample_every_step ? "--sample-every-step" : "individual Start", findings))
     {
         return finish_rejected(std::move(findings));
     }
@@ -873,6 +878,16 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         add_error(out.findings, "executable-changed",
                   "participant '" + target_name +
                       "': working directory changed before launch: prepare again",
+                  prepared.effective_participant.command_line, target_name);
+        return fail();
+    }
+    if (!same_launch_executable_path(rechecked.result.executable, prepared.result.executable))
+    {
+        add_error(out.findings, "executable-changed",
+                  "participant '" + target_name + "': executable '" +
+                      process::shown_path(prepared.result.executable) +
+                      "' changed to '" + process::shown_path(rechecked.result.executable) +
+                      "' before launch: prepare and start again",
                   prepared.effective_participant.command_line, target_name);
         return fail();
     }

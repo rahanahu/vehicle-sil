@@ -105,6 +105,7 @@
 // that is not built with ecu_main, whose ECUs always have the built-in variables.
 #include "spawn_sleeper.hpp"
 
+#include "vehicle_sil/control_silkit/agent_transport.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/peer/peer.hpp"
 #include "vehicle_sil/process/paths.hpp"
@@ -124,6 +125,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -549,6 +551,10 @@ public:
             {
                 in >> exit_on_file_ >> exit_on_file_code_;
             }
+            else if (word == "drop-control-on-file")
+            {
+                in >> drop_control_on_file_ >> drop_control_done_file_;
+            }
             else if (word == "exit-on-stop")
             {
                 int code = 0;
@@ -626,6 +632,16 @@ public:
         {
             std::_Exit(*exit_before_start_);
         }
+        if (for_run && !drop_control_on_file_.empty() && peer_ != nullptr)
+        {
+            if (vehicle_sil::control::Agent* agent = peer_->find_agent();
+                agent != nullptr && agent->transports() == 0)
+            {
+                vehicle_sil::control_silkit::AgentTransportOptions transport_opts;
+                transport_opts.step = peer_->runtime().virtual_time_step();
+                own_control_.emplace(*agent, peer_->runtime(), transport_opts);
+            }
+        }
         if (for_run && exit_on_stop_ && peer_ != nullptr)
         {
             peer_->runtime().set_stop_observer([code = *exit_on_stop_] { std::_Exit(code); });
@@ -695,6 +711,23 @@ public:
                     if (wait_for_file(exit_on_file_, &stop_watchers_))
                     {
                         std::_Exit(exit_on_file_code_);
+                    }
+                });
+            }
+            if (!drop_control_on_file_.empty() && own_control_.has_value())
+            {
+                control_drop_watcher_ = std::thread([this] {
+                    if (wait_for_file(drop_control_on_file_, &stop_watchers_))
+                    {
+                        {
+                            const std::lock_guard lock(own_control_mu_);
+                            own_control_.reset();
+                        }
+                        if (!drop_control_done_file_.empty())
+                        {
+                            write_path_atomic(vehicle_sil::process::path_from_utf8(drop_control_done_file_),
+                                              "dropped\n");
+                        }
                     }
                 });
             }
@@ -778,9 +811,17 @@ public:
         {
             exit_watcher_.join();
         }
+        if (control_drop_watcher_.joinable())
+        {
+            control_drop_watcher_.join();
+        }
         if (clean_stop_watcher_.joinable())
         {
             clean_stop_watcher_.join();
+        }
+        {
+            const std::lock_guard lock(own_control_mu_);
+            own_control_.reset();
         }
         if (ran_ && linger_ > 0)
         {
@@ -892,11 +933,16 @@ private:
     std::optional<int> exit_on_stop_;
     std::string exit_on_file_;
     int exit_on_file_code_ = 0;
+    std::string drop_control_on_file_;
+    std::string drop_control_done_file_;
     std::string clean_stop_on_file_;
     bool clean_stop_exit_zero_ = false;
     std::atomic<bool> stop_watchers_{false};
     std::thread exit_watcher_;
+    std::thread control_drop_watcher_;
     std::thread clean_stop_watcher_;
+    std::mutex own_control_mu_;
+    std::optional<vehicle_sil::control_silkit::AgentTransport> own_control_;
     std::string grandchild_;
     std::string detached_stdout_holder_;
     long long exit_at_ = -1;
@@ -1108,6 +1154,25 @@ int main(int argc, char** argv)
                     "\"features\": [\"map-network\"]}\n",
                     name.c_str(), step * 1'000'000);
         return 0;
+    }
+    if (std::ifstream custom_ctrl("test-ecu-describe-control"); custom_ctrl && describe)
+    {
+        std::string transport;
+        int wire_ver = 0;
+        if (custom_ctrl >> transport >> wire_ver)
+        {
+            const std::string control_json =
+                transport == "none"
+                    ? "null"
+                    : ("{\"transport\": \"" + transport + "\", \"wire_version\": " + std::to_string(wire_ver) + "}");
+            const std::string ver_str(vehicle_sil::version());
+            std::printf("{\"vehicle_sil_ecu\": 1, \"vehicle_sil\": \"%s\", \"name\": \"%s\", \"step_ns\": %lld, "
+                        "\"networks\": [], \"variables\": [], \"control\": %s, "
+                        "\"features\": [\"map-network\", \"j1939-node\", \"sample-every-step\", "
+                        "\"describe-availability\", \"autonomous-batch-start\"]}\n",
+                        ver_str.c_str(), name.c_str(), step * 1'000'000, control_json.c_str());
+            return 0;
+        }
     }
     if (std::ifstream("test-ecu-no-control") && !describe)
     {

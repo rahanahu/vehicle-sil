@@ -546,7 +546,8 @@ private:
     [[nodiscard]] PeerStopAcceptResult commit_startup_peer_obligation(
         const std::string& target, bool must_stay_running,
         const std::vector<std::string>& preferred_order,
-        const std::function<bool()>& global_stop_pending = {});
+        const std::function<bool()>& global_stop_pending = {},
+        bool check_lifecycle_state = true);
 
     struct PeerRecord
     {

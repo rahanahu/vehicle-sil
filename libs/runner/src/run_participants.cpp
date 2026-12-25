@@ -226,10 +226,16 @@ std::optional<std::filesystem::path> write_initial_inputs_temp_file(const contro
                                                                     std::string& error_out)
 {
     std::error_code ec;
-    const std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
     if (ec || dir.empty())
     {
         error_out = "cannot locate system temporary directory for initial inputs";
+        return std::nullopt;
+    }
+    dir = without_dots(std::filesystem::absolute(dir, ec));
+    if (ec || dir.empty())
+    {
+        error_out = "cannot resolve temporary directory path for initial inputs";
         return std::nullopt;
     }
     for (int attempt = 0; attempt < 32; ++attempt)
@@ -743,9 +749,13 @@ void RunParticipants::cleanup_initial_input_file(std::size_t i) noexcept
 {
     if (i < initial_input_files_.size() && !initial_input_files_[i].empty())
     {
-        std::error_code ignored;
-        std::filesystem::remove(initial_input_files_[i], ignored);
-        initial_input_files_[i].clear();
+        std::error_code remove_ec;
+        std::filesystem::remove(initial_input_files_[i], remove_ec);
+        std::error_code exists_ec;
+        if (!remove_ec || (!std::filesystem::exists(initial_input_files_[i], exists_ec) && !exists_ec))
+        {
+            initial_input_files_[i].clear();
+        }
     }
 }
 
@@ -873,34 +883,28 @@ bool RunParticipants::start_children_with(
     };
 
     const auto workDir = without_dots(std::filesystem::absolute(base_));
+    const auto note_pre_spawn_interrupt = [this] {
+        ctx_.note_interrupt(outcome_.end);
+        out_.say(outcome_.end.stop_text() + " before the simulation started");
+    };
+    struct CleanupUnclaimedInitialInputs
+    {
+        RunParticipants& owner;
+        bool committed = false;
+        ~CleanupUnclaimedInitialInputs()
+        {
+            if (!committed)
+            {
+                owner.cleanup_all_initial_input_files();
+            }
+        }
+    } unstarted_inputs_guard{*this};
     if (ctx_.plan.individual_initial_start && which == Which::Others)
     {
-        const auto note_pre_spawn_interrupt = [this] {
-            ctx_.note_interrupt(outcome_.end);
-            out_.say(outcome_.end.stop_text() + " before the simulation started");
-        };
         if (ctx_.stop_requested())
         {
             note_pre_spawn_interrupt();
             return false;
-        }
-        if (ctx_.observers.revalidate_initial_peer)
-        {
-            InitialPeerRevalidation reval = ctx_.observers.revalidate_initial_peer();
-            if (ctx_.stop_requested())
-            {
-                note_pre_spawn_interrupt();
-                return false;
-            }
-            if (!reval.ok)
-            {
-                outcome_.start.pre_spawn_findings = std::move(reval.findings);
-                if (outcome_.start.pre_spawn_findings.empty())
-                {
-                    outcome_.start.error = "pre-spawn revalidation rejected individual peer start";
-                }
-                return false;
-            }
         }
         if (!ctx_.plan.initial_inputs.empty() && !outcome_.participants.empty())
         {
@@ -959,18 +963,6 @@ bool RunParticipants::start_children_with(
             }
         }
     }
-    struct CleanupUnclaimedInitialInputs
-    {
-        RunParticipants& owner;
-        bool committed = false;
-        ~CleanupUnclaimedInitialInputs()
-        {
-            if (!committed)
-            {
-                owner.cleanup_all_initial_input_files();
-            }
-        }
-    } unstarted_inputs_guard{*this};
 #ifndef _WIN32
     if (!config::registry_on_network(ctx_.config))
     {
@@ -1069,6 +1061,38 @@ bool RunParticipants::start_children_with(
             }
         }
     } abandon_unclaimed{tasks};
+
+    if (ctx_.plan.individual_initial_start && which == Which::Others)
+    {
+        if (ctx_.stop_requested())
+        {
+            note_pre_spawn_interrupt();
+            return false;
+        }
+        if (ctx_.observers.revalidate_initial_peer)
+        {
+            InitialPeerRevalidation reval = ctx_.observers.revalidate_initial_peer();
+            if (ctx_.stop_requested())
+            {
+                note_pre_spawn_interrupt();
+                return false;
+            }
+            if (!reval.ok)
+            {
+                outcome_.start.pre_spawn_findings = std::move(reval.findings);
+                if (outcome_.start.pre_spawn_findings.empty())
+                {
+                    outcome_.start.error = "pre-spawn revalidation rejected individual peer start";
+                }
+                return false;
+            }
+        }
+        if (ctx_.stop_requested())
+        {
+            note_pre_spawn_interrupt();
+            return false;
+        }
+    }
 
     // Execute child starts (bounded parallel on Windows, main-thread sequential on POSIX).
     const std::vector<StartSlot> slots = run_start_tasks(tasks, spawn, allow_parallel, max_workers_override);

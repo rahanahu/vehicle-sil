@@ -281,6 +281,47 @@ std::string canonical_inputs_path(const std::filesystem::path& path)
     return out;
 }
 
+namespace {
+
+std::filesystem::path normalize_launch_executable_path(const std::filesystem::path& path)
+{
+    if (path.empty())
+    {
+        return {};
+    }
+#ifdef _WIN32
+    return process::normalize_executable_path(path);
+#else
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::absolute(path, ec);
+    if (ec)
+    {
+        resolved = path;
+    }
+    std::filesystem::path out;
+    for (const auto& part : resolved)
+    {
+        if (part != "." && !part.empty())
+        {
+            out /= part;
+        }
+    }
+    return out;
+#endif
+}
+
+} // namespace
+
+bool same_launch_executable_path(const std::filesystem::path& a, const std::filesystem::path& b)
+{
+    if (a.empty() || b.empty())
+    {
+        return a.empty() && b.empty();
+    }
+    return canonical_inputs_path(normalize_launch_executable_path(a)) ==
+           canonical_inputs_path(normalize_launch_executable_path(b));
+}
+
 std::string compute_inputs_sha256(std::string_view file_sha256, const std::vector<PeerFileRecord>& peers)
 {
     if (file_sha256.empty() || peers.empty())
@@ -530,6 +571,18 @@ SingleDescribeOutcome describe_single_participant(const config::ParticipantConfi
                     "' is no longer runnable after --describe: wait for the build to finish and start again",
                 participant.command_line, participant.name, ""});
         }
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    if (rechecked.working_directory != out.working_directory ||
+        !same_launch_executable_path(rechecked.result.executable, out.result.executable))
+    {
+        out.findings.push_back(config::Finding{
+            config::Severity::Error, "executable-changed",
+            "participant '" + participant.name + "': the executable '" +
+                process::shown_path(out.result.executable) +
+                "' changed while running --describe: wait for the build to finish and start again",
+            participant.command_line, participant.name, ""});
         out.result.status = config::ParticipantStatus::Failed;
         return out;
     }

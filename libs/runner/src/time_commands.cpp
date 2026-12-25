@@ -92,9 +92,9 @@ struct TimeCommands::State
     bool scenario = false;
     /// The run accepts dynamic scenarios via run_scenario (fixed).
     bool allow_scenarios = false;
-    /// A dynamic scenario is currently executing (mutable under mutex, mirrored atomically under mutex).
-    bool dynamic_scenario_running = false;
-    std::atomic<bool> dynamic_scenario_running_atomic{false};
+    /// True while a dynamic scenario is executing; written under `mutex` and read under `mutex`
+    /// for authoritative command/detach decisions or via acquire load for lock-free wake polling.
+    std::atomic<bool> dynamic_scenario_running{false};
     /// The scenario passed and handed over to manual control.
     bool handed_over = false;
     std::optional<std::int64_t> handed_over_at_ms{};
@@ -162,13 +162,13 @@ template <typename S> ControlSituation situation_of(const S& s, const TimeState*
                                                          : ControlStage::Attached;
     ControlSituation out{stage,
                          s.paused,
-                         s.scenario || s.dynamic_scenario_running,
+                         s.scenario || s.dynamic_scenario_running.load(std::memory_order_relaxed),
                          s.time_locked,
                          s.time_free,
                          s.handed_over,
                          std::nullopt,
                          s.end,
-                         s.dynamic_scenario_running,
+                         s.dynamic_scenario_running.load(std::memory_order_relaxed),
                          s.time_epoch,
                          has_stop_request(s),
                          false,
@@ -673,8 +673,7 @@ bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, 
     {
         s.on_command(accepted_cmd, source);
     }
-    s.dynamic_scenario_running = true;
-    s.dynamic_scenario_running_atomic.store(true, std::memory_order_release);
+    s.dynamic_scenario_running.store(true, std::memory_order_release);
     tell(s);
     if (on_accepted)
     {
@@ -693,11 +692,10 @@ void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, co
         {
             on_result();
         }
-        if (s.dynamic_scenario_running)
+        if (s.dynamic_scenario_running.load(std::memory_order_relaxed))
         {
             // Ending a dynamic scenario re-enables writes without superseding an accepted time command.
-            s.dynamic_scenario_running = false;
-            s.dynamic_scenario_running_atomic.store(false, std::memory_order_release);
+            s.dynamic_scenario_running.store(false, std::memory_order_release);
             tell(s);
             ended = true;
         }
@@ -710,7 +708,7 @@ void detail::TimeCommandsAccess::end_dynamic_scenario(TimeCommands& commands, co
 
 bool detail::TimeCommandsAccess::dynamic_scenario_running(const TimeCommands& commands) noexcept
 {
-    return commands.state_->dynamic_scenario_running_atomic.load(std::memory_order_acquire);
+    return commands.state_->dynamic_scenario_running.load(std::memory_order_acquire);
 }
 
 std::uint64_t detail::TimeCommandsAccess::gate_wake_seq(const TimeCommands& commands) noexcept
@@ -794,7 +792,7 @@ bool detail::TimeCommandsAccess::try_detach_for_no_virtual_ecus(TimeCommands& co
     TimeCommands::State& s = *commands.state_;
     {
         const std::lock_guard lock(s.mutex);
-        if (s.detached || s.dynamic_scenario_running || has_stop_request(s))
+        if (s.detached || s.dynamic_scenario_running.load(std::memory_order_relaxed) || has_stop_request(s))
         {
             return false;
         }

@@ -1061,14 +1061,15 @@ PeerStopAcceptResult SimulationController::check_individual_stop_commit(
 }
 
 PeerStopAcceptResult SimulationController::commit_startup_peer_obligation(
-    const std::string& participant, bool must_stay_running, const std::function<bool()>& global_stop_pending)
+    const std::string& participant, bool must_stay_running, const std::function<bool()>& global_stop_pending,
+    bool check_lifecycle_state)
 {
     if (!options_.autonomous_participants)
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
     return runtime_->commit_startup_peer_obligation(participant, must_stay_running, options_.required_participants,
-                                                    global_stop_pending);
+                                                    global_stop_pending, check_lifecycle_state);
 }
 
 bool SimulationController::is_peer_required_running(const std::string& participant) const

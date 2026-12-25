@@ -5,6 +5,7 @@
 
 #include "check_rules_internal.hpp"
 #include "config_reader.hpp"
+#include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 
@@ -516,6 +517,28 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
                            "non-positive step is not supported)",
                   base_candidate.line, base_candidate.name);
     }
+    const auto& offer = seen_ecu.control();
+    if (!offer)
+    {
+        add_error(out.findings, "control-link-unsupported",
+                  prefix + "individual Start requires a control link, but the executable does not offer one",
+                  base_candidate.line, base_candidate.name);
+    }
+    else if (offer->transport != "silkit")
+    {
+        add_error(out.findings, "control-link-unsupported",
+                  prefix + "individual Start requires silkit control transport, but the executable offers '" +
+                      offer->transport + "'",
+                  base_candidate.line, base_candidate.name);
+    }
+    else if (offer->wire_version != static_cast<int>(control::wire::kVersion))
+    {
+        add_error(out.findings, "control-link-unsupported",
+                  prefix + "control wire version " + std::to_string(offer->wire_version) +
+                      " does not match launcher version " + std::to_string(control::wire::kVersion) + ": " +
+                      control_version_fix(offer->wire_version),
+                  base_candidate.line, base_candidate.name);
+    }
     if (target.has_initial_inputs)
     {
         if (!seen_ecu.takes(ecu_executable::kFeatureInitialInputs))
@@ -523,15 +546,6 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
             add_error(out.findings, "initial-inputs-unsupported",
                       prefix + "initial inputs were requested, but the executable does not advertise \"" +
                           std::string(ecu_executable::kFeatureInitialInputs) + "\" in its --describe features",
-                      base_candidate.line, base_candidate.name);
-        }
-        const auto& offer = seen_ecu.control();
-        if (!offer || offer->transport != "silkit" ||
-            offer->wire_version != static_cast<int>(control::wire::kVersion))
-        {
-            add_error(out.findings, "initial-inputs-unsupported",
-                      prefix + "initial inputs require a compatible silkit control link in the executable's "
-                               "--describe output",
                       base_candidate.line, base_candidate.name);
         }
     }

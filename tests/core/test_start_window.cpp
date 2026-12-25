@@ -1978,3 +1978,171 @@ TEST_CASE(autonomous_startup_peer_obligation_commit_and_guard_release)
         controller.stop("cleanup");
     }
 }
+
+TEST_CASE(time_gate_startup_guard_early_unpause_and_still_paused_accounting)
+{
+    using detail::TimeGate;
+    const auto w = [](int ms) { return TimeGate::Wall::time_point(std::chrono::milliseconds(ms)); };
+
+    for (const std::optional<double> speed : {std::optional<double>{1.0}, std::optional<double>{}})
+    {
+        // 1. Early unpause (resume, step, run_until) while step 0 is still held by startup guard:
+        //    pause time accumulated before unpause is preserved, unpaused wait behind the startup
+        //    guard is discounted without driving running_for negative or charging lateness, and
+        //    total wall time (running_for + paused_for) remains >= paused_for.
+        for (const int kind : {1, 2, 3})
+        {
+            TimeGate gate(speed, 2ms, /*start_paused=*/true);
+            gate.guard_from(SimTime{}, w(0));
+            CHECK(gate.begin_step(SimTime{}, 10ms, w(0)));
+            CHECK(gate.paused());
+            CHECK(gate.guarded());
+
+            if (kind == 1)
+            {
+                gate.resume(w(80));
+            }
+            else if (kind == 2)
+            {
+                gate.step(10ms, w(80));
+            }
+            else
+            {
+                gate.run_until(SimTime{} + 10ms, w(80));
+            }
+            CHECK(!gate.paused());
+            CHECK(gate.guarded());
+            CHECK(!gate.release_at().has_value());
+
+            gate.release_startup_guard(w(100));
+            CHECK(!gate.guarded());
+            CHECK(!gate.step_guarded());
+            const TimeState at_release = gate.state(w(100));
+            CHECK_EQ(at_release.paused_for, 80ms);
+            CHECK_EQ(at_release.running_for, 0ns);
+            CHECK_EQ(at_release.current_lateness.count(), 0);
+
+            gate.released(w(110));
+            const TimeState mid_release = gate.state(w(110));
+            CHECK(mid_release.running_for >= 0ns);
+            CHECK((mid_release.running_for + mid_release.paused_for) >= mid_release.paused_for);
+
+            static_cast<void>(gate.begin_step(SimTime{} + 10ms, 10ms, w(110)));
+            const TimeState after_step = gate.state(w(110));
+            CHECK_EQ(after_step.paused, kind != 1);
+            CHECK_EQ(after_step.paused_for, 80ms);
+            CHECK_EQ(after_step.running_for, 10ms);
+            CHECK_EQ(after_step.running_for + after_step.paused_for, 90ms);
+            CHECK_EQ(after_step.max_lateness.count(), 0);
+            CHECK_EQ(after_step.max_gate_lateness.count(), 0);
+        }
+
+        // 2. Control order: still start_paused when release_startup_guard runs, resumed afterwards.
+        {
+            TimeGate gate(speed, 2ms, /*start_paused=*/true);
+            gate.guard_from(SimTime{}, w(0));
+            CHECK(gate.begin_step(SimTime{}, 10ms, w(0)));
+            gate.release_startup_guard(w(100));
+            CHECK(gate.paused());
+            CHECK(!gate.guarded());
+            const TimeState at_release = gate.state(w(100));
+            CHECK_EQ(at_release.paused_for, 100ms);
+            CHECK_EQ(at_release.running_for, 0ns);
+
+            gate.resume(w(120));
+            gate.released(w(130));
+            static_cast<void>(gate.begin_step(SimTime{} + 10ms, 10ms, w(130)));
+            const TimeState after_step = gate.state(w(130));
+            CHECK(!after_step.paused);
+            CHECK_EQ(after_step.paused_for, 120ms);
+            CHECK_EQ(after_step.running_for, 10ms);
+            CHECK_EQ(after_step.running_for + after_step.paused_for, 130ms);
+            CHECK_EQ(after_step.max_lateness.count(), 0);
+            CHECK_EQ(after_step.max_gate_lateness.count(), 0);
+        }
+
+        // 3. Early resume followed by re-pause before release_startup_guard: the 20 ms unpaused
+        //    startup-guard wait is still discounted when the gate is paused again at release.
+        {
+            TimeGate gate(speed, 2ms, /*start_paused=*/true);
+            gate.guard_from(SimTime{}, w(0));
+            CHECK(gate.begin_step(SimTime{}, 10ms, w(0)));
+            gate.resume(w(30));
+            gate.pause(w(50));
+            CHECK(gate.paused());
+            gate.release_startup_guard(w(100));
+            CHECK(gate.paused());
+            gate.resume(w(120));
+            gate.released(w(130));
+            static_cast<void>(gate.begin_step(SimTime{} + 10ms, 10ms, w(130)));
+            const TimeState after_step = gate.state(w(130));
+            CHECK_EQ(after_step.paused_for, 100ms);
+            CHECK_EQ(after_step.running_for, 10ms);
+            CHECK_EQ(after_step.running_for + after_step.paused_for, 110ms);
+            CHECK_EQ(after_step.max_lateness.count(), 0);
+        }
+
+        // 4. Non-monotonic wall timestamps (wall < *first_ and wall < paused_since_) do not violate
+        //    std::clamp preconditions or subtract negative pause deltas, and subsequent steps remain clean.
+        {
+            // 4a. Unpaused at release with wall < *first_.
+            TimeGate gate(speed, 2ms, /*start_paused=*/true);
+            gate.guard_from(SimTime{}, w(100));
+            CHECK(gate.begin_step(SimTime{}, 10ms, w(100)));
+            gate.resume(w(120));
+            gate.release_startup_guard(w(50));
+            CHECK(!gate.guarded());
+            const TimeState at_release = gate.state(w(50));
+            CHECK_EQ(at_release.paused_for, 20ms);
+            CHECK_EQ(at_release.running_for, 0ns);
+
+            gate.released(w(60));
+            static_cast<void>(gate.begin_step(SimTime{} + 10ms, 10ms, w(130)));
+            const TimeState after_step = gate.state(w(130));
+            CHECK_EQ(after_step.paused_for, 20ms);
+            CHECK_EQ(after_step.running_for, 10ms);
+        }
+        {
+            // 4b. Still paused at release with wall < *first_ and wall < paused_since_.
+            TimeGate gate(speed, 2ms, /*start_paused=*/true);
+            gate.guard_from(SimTime{}, w(100));
+            CHECK(gate.begin_step(SimTime{}, 10ms, w(100)));
+            gate.release_startup_guard(w(50));
+            CHECK(gate.paused());
+            CHECK(!gate.guarded());
+            const TimeState at_first = gate.state(w(100));
+            CHECK_EQ(at_first.paused_for, 0ns);
+            CHECK_EQ(at_first.running_for, 0ns);
+
+            gate.resume(w(120));
+            gate.released(w(130));
+            static_cast<void>(gate.begin_step(SimTime{} + 10ms, 10ms, w(130)));
+            const TimeState after_step = gate.state(w(130));
+            CHECK_EQ(after_step.paused_for, 20ms);
+            CHECK_EQ(after_step.running_for, 10ms);
+            CHECK_EQ(after_step.max_lateness.count(), 0);
+        }
+        {
+            // 4c. Re-paused with *first_ < wall < paused_since_: no negative pause delta and clean resume.
+            TimeGate gate(speed, 2ms, /*start_paused=*/true);
+            gate.guard_from(SimTime{}, w(0));
+            CHECK(gate.begin_step(SimTime{}, 10ms, w(0)));
+            gate.resume(w(30));
+            gate.pause(w(100));
+            gate.release_startup_guard(w(80));
+            CHECK(gate.paused());
+            CHECK(!gate.guarded());
+            const TimeState at_release = gate.state(w(80));
+            CHECK_EQ(at_release.paused_for, 30ms);
+            CHECK_EQ(at_release.running_for, 0ns);
+
+            gate.resume(w(90));
+            gate.released(w(100));
+            static_cast<void>(gate.begin_step(SimTime{} + 10ms, 10ms, w(100)));
+            const TimeState after_step = gate.state(w(100));
+            CHECK_EQ(after_step.paused_for, 40ms);
+            CHECK_EQ(after_step.running_for, 10ms);
+            CHECK_EQ(after_step.max_lateness.count(), 0);
+        }
+    }
+}

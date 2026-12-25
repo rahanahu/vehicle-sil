@@ -5,6 +5,7 @@
 #include "usecases/peer_start.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/launch/events.hpp"
@@ -38,6 +39,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -640,6 +642,155 @@ bool has_finding_code(const std::vector<config::Finding>& findings, std::string_
     });
 }
 
+std::size_t count_regular_files_in(const fs::path& dir)
+{
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || ec)
+    {
+        return 0;
+    }
+    std::size_t n = 0;
+    for (const fs::directory_entry& entry : fs::directory_iterator(dir, ec))
+    {
+        if (!ec && entry.is_regular_file(ec) && !ec)
+        {
+            ++n;
+        }
+    }
+    return n;
+}
+
+class ScopedCurrentPath
+{
+public:
+    explicit ScopedCurrentPath(const fs::path& target) : saved_(fs::current_path())
+    {
+        fs::current_path(target);
+    }
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+    ~ScopedCurrentPath() noexcept
+    {
+        std::error_code ec;
+        fs::current_path(saved_, ec);
+    }
+
+private:
+    fs::path saved_;
+};
+
+class ScopedTempDirEnv
+{
+public:
+    explicit ScopedTempDirEnv(const std::string& utf8_value)
+    {
+#ifdef _WIN32
+        save_var(L"TMP", saved_tmp_);
+        save_var(L"TEMP", saved_temp_);
+        save_var(L"TMPDIR", saved_tmpdir_);
+        const std::wstring wide = process::path_from_utf8(utf8_value).wstring();
+        set_var(L"TMP", wide);
+        set_var(L"TEMP", wide);
+        set_var(L"TMPDIR", wide);
+#else
+        if (const char* v = std::getenv("TMPDIR"); v != nullptr)
+        {
+            saved_tmpdir_ = std::string(v);
+        }
+        ::setenv("TMPDIR", utf8_value.c_str(), 1);
+#endif
+    }
+    ScopedTempDirEnv(const ScopedTempDirEnv&) = delete;
+    ScopedTempDirEnv& operator=(const ScopedTempDirEnv&) = delete;
+    ~ScopedTempDirEnv() noexcept
+    {
+#ifdef _WIN32
+        restore_var(L"TMP", saved_tmp_);
+        restore_var(L"TEMP", saved_temp_);
+        restore_var(L"TMPDIR", saved_tmpdir_);
+#else
+        if (saved_tmpdir_.has_value())
+        {
+            ::setenv("TMPDIR", saved_tmpdir_->c_str(), 1);
+        }
+        else
+        {
+            ::unsetenv("TMPDIR");
+        }
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    static void save_var(const wchar_t* name, std::optional<std::wstring>& slot)
+    {
+        const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+        if (needed == 0 && ::GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+        {
+            slot.reset();
+            return;
+        }
+        std::wstring buf(needed, L'\0');
+        const DWORD len = ::GetEnvironmentVariableW(name, buf.data(), needed);
+        buf.resize(len);
+        slot = std::move(buf);
+    }
+    static void set_var(const wchar_t* name, const std::wstring& val) noexcept
+    {
+        (void)::SetEnvironmentVariableW(name, val.c_str());
+        (void)::_wputenv_s(name, val.c_str());
+    }
+    static void restore_var(const wchar_t* name, const std::optional<std::wstring>& saved) noexcept
+    {
+        if (saved.has_value())
+        {
+            (void)::SetEnvironmentVariableW(name, saved->c_str());
+            (void)::_wputenv_s(name, saved->c_str());
+        }
+        else
+        {
+            (void)::SetEnvironmentVariableW(name, nullptr);
+            (void)::_wputenv_s(name, L"");
+        }
+    }
+    std::optional<std::wstring> saved_tmp_;
+    std::optional<std::wstring> saved_temp_;
+    std::optional<std::wstring> saved_tmpdir_;
+#else
+    std::optional<std::string> saved_tmpdir_;
+#endif
+};
+
+#ifndef _WIN32
+class ScopedDirPermissions
+{
+public:
+    ScopedDirPermissions(fs::path dir, fs::perms perms) : dir_(std::move(dir))
+    {
+        fs::permissions(dir_, perms);
+    }
+    ScopedDirPermissions(const ScopedDirPermissions&) = delete;
+    ScopedDirPermissions& operator=(const ScopedDirPermissions&) = delete;
+    void restore() noexcept
+    {
+        if (!restored_)
+        {
+            std::error_code ec;
+            fs::permissions(dir_, fs::perms::owner_all, ec);
+            restored_ = true;
+        }
+    }
+    ~ScopedDirPermissions() noexcept
+    {
+        restore();
+    }
+
+private:
+    fs::path dir_;
+    bool restored_ = false;
+};
+#endif
+
 class StubControlEndpoint final : public ControlEndpoint
 {
 public:
@@ -990,6 +1141,306 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             require(spawns.size() == 2 && spawns[1].initial_inputs.empty(),
                     "standalone omitted inputs: --initial-inputs must not be passed when omitted");
             wait_pid_gone(spawns[1].pid);
+        }
+
+        // Real child executable advertising autonomous-batch-start without control offer (--no-control)
+        // or with incompatible wire_version / non-silkit transport: rejected during preparation with
+        // describe == 1, spawn == 0 even when initial_inputs is omitted and allow_scenarios == false,
+        // followed immediately by a succeeding normal start with initial_inputs omitted (u=0, u_writes=0)
+        // and unchanged batch run_file behavior on non-control batch ECUs.
+        {
+            const fs::path nc_dir = sub / "no_control_and_bad_wire";
+            const InvocationTracker nc_tracker(sub / "nc_invocations");
+            const fs::path nc_exe = copy_executable(ecu, nc_dir, "nc_ecu");
+            nc_tracker.enable_in(nc_dir);
+            write_file_atomic(nc_dir / "B.behaviour", "pid\nrange-variables\nstep-variables\n");
+
+            // (a) Real ecu_main --no-control (describes autonomous-batch-start with control: null).
+            write_file_atomic(nc_dir / "peer.yaml",
+                              "vehicle_sil_peer: 1\nname: B\ncommand: [./" + filename_utf8(nc_exe) +
+                                  ", --no-control]\n");
+            {
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nc_dir / "peer.yaml");
+                RunRequest rreq;
+                rreq.intent.allow_scenarios = false;
+                rreq.intent.stop_at_ms = 10;
+                const auto rej = detail::run_initial_individual_peer(sreq, rreq);
+                require(rej.preparation.status == config::detail::IndividualStartStatus::Rejected &&
+                            has_finding_code(rej.preparation.findings, "control-link-unsupported",
+                                             config::Severity::Error) &&
+                            rej.report.result() == RunResult::CheckFailed && rej.report.exit_code() == 1,
+                        "real --no-control ECU must be rejected on individual start:\n" +
+                            format_run_text(rej.report));
+                require(nc_tracker.count("B", "describe") == 1 && nc_tracker.count("B", "spawn") == 0,
+                        "real --no-control ECU expected describe=1, spawn=0");
+            }
+
+            // (b) Real child executable advertising autonomous-batch-start with incompatible control
+            //     wire_version (older & newer) or non-silkit transport, with initial_inputs omitted.
+            write_file_atomic(nc_dir / "peer.yaml",
+                              "vehicle_sil_peer: 1\nname: B\ncommand: [./" + filename_utf8(nc_exe) + "]\n");
+            for (const std::string& spec : {
+                     "silkit " + std::to_string(control::wire::kVersion - 1),
+                     "silkit " + std::to_string(control::wire::kVersion + 1),
+                     "custom " + std::to_string(control::wire::kVersion),
+                 })
+            {
+                nc_tracker.clear();
+                write_file_atomic(nc_dir / "test-ecu-describe-control", spec + "\n");
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nc_dir / "peer.yaml");
+                RunRequest rreq;
+                rreq.intent.allow_scenarios = false;
+                rreq.intent.stop_at_ms = 10;
+                const auto rej = detail::run_initial_individual_peer(sreq, rreq);
+                require(rej.preparation.status == config::detail::IndividualStartStatus::Rejected &&
+                            has_finding_code(rej.preparation.findings, "control-link-unsupported",
+                                             config::Severity::Error) &&
+                            rej.report.result() == RunResult::CheckFailed && rej.report.exit_code() == 1,
+                        "incompatible control (" + spec + ") must be rejected before spawn:\n" +
+                            format_run_text(rej.report));
+                require(nc_tracker.count("B", "describe") == 1 && nc_tracker.count("B", "spawn") == 0,
+                        "incompatible control (" + spec + ") expected describe=1, spawn=0");
+            }
+
+            // (c) Immediate recovery: normal compatible ECU with initial_inputs omitted & allow_scenarios=false
+            //     succeeds with spawn=1, startup_connection_id != 0, and (0 ns, seq 1) u=0, u_writes=0.
+            fs::remove(nc_dir / "test-ecu-describe-control");
+            nc_tracker.clear();
+            {
+                std::shared_ptr<control::Hub> hub;
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nc_dir / "peer.yaml");
+                RunRequest rreq;
+                rreq.intent.allow_scenarios = false;
+                rreq.intent.stop_at_ms = 10;
+                runner::RunObservers obs;
+                obs.write_line = [](std::string_view) {};
+                obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub = h; };
+                const auto ok = detail::run_initial_individual_peer(sreq, rreq, obs);
+                require(ok.preparation.ready() && ok.report.result() == RunResult::Passed &&
+                            ok.report.exit_code() == 0,
+                        "normal recovery after control-link rejection failed:\n" + format_run_text(ok.report));
+                require(nc_tracker.count("B", "describe") == 1 && nc_tracker.count("B", "spawn") == 1,
+                        "normal recovery expected describe=1, spawn=1");
+                const auto& prun = ok.report.run->participants.at(0);
+                require(prun.startup_connection_id != 0 && prun.initial_sample.has_value() &&
+                            to_ns(prun.initial_sample->time) == 0 && prun.initial_sample->sequence == 1 &&
+                            hub != nullptr && sample_int_of(*hub, "B", *prun.initial_sample, "u") == 0 &&
+                            sample_int_of(*hub, "B", *prun.initial_sample, "u_writes") == 0,
+                        "normal recovery with omitted initial_inputs expected u=0, u_writes=0 at (0 ns, seq 1)");
+                wait_pid_gone(nc_tracker.spawns_of("B").at(0).pid);
+            }
+
+            // (d) Batch check_file and run_file on non-control batch ECU (--no-control) remain unchanged!
+            nc_tracker.clear();
+            fs::remove(nc_dir / "B.pid");
+            const fs::path batch_nc_cfg = nc_dir / "batch_no_control.yaml";
+            write_file_atomic(batch_nc_cfg,
+                              "vehicle_sil_simulation: 3\n"
+                              "networks: []\n"
+                              "participants:\n"
+                              "  - name: B\n"
+                              "    required: true\n"
+                              "    command: [./" +
+                                  filename_utf8(nc_exe) + ", --no-control]\n");
+            {
+                RunRequest breq;
+                breq.host.config = process::utf8_from_path(batch_nc_cfg);
+                breq.intent.stop_at_ms = 20;
+                breq.intent.strict = true;
+                const Checked bchk = check_file(breq);
+                require(bchk.passed(), "batch check_file on --no-control ECU failed:\n" + format_text(bchk));
+                nc_tracker.clear();
+                runner::RunObservers bobs;
+                bobs.write_line = [](std::string_view) {};
+                const RunReport brep = run_file(breq, bobs);
+                require(brep.result() == RunResult::Passed && brep.exit_code() == 0,
+                        "batch run_file on --no-control ECU failed:\n" + format_run_text(brep));
+                require(nc_tracker.count("B", "describe") == 1 && nc_tracker.count("B", "spawn") == 1,
+                        "batch run_file on --no-control ECU expected describe=1, spawn=1");
+                wait_pid_gone(nc_tracker.spawns_of("B").at(0).pid);
+            }
+        }
+
+        // Start-paused early resume / step timing non-negativity (running_for >= 0, wall_ms >= paused_ms)
+        // and settled pause notifications without RunLent::events across both allow_scenarios modes.
+        for (const bool allow_sc : {false, true})
+        {
+            for (const bool use_step_cmd : {false, true})
+            {
+                fs::remove(peer_dir / "B.pid");
+                tracker.clear();
+
+                std::mutex sync_mu;
+                std::condition_variable sync_cv;
+                bool before_commit_entered = false;
+                bool early_cmd_applied = false;
+                bool saw_settled_ten = false;
+
+                runner::StopRequests stops;
+                runner::RunControls::Observers control_obs;
+                control_obs.on_state = [&](const runner::RunState& st) {
+                    if (st.phase == runner::Phase::Running && st.paused)
+                    {
+                        const std::lock_guard lock(sync_mu);
+                        if (st.paused_at_ms == std::int64_t{10} && st.paused_at_ns == std::int64_t{10'000'000})
+                        {
+                            saw_settled_ten = true;
+                        }
+                        sync_cv.notify_all();
+                    }
+                };
+                runner::RunControls controls(stops, /*start_paused=*/true, std::move(control_obs),
+                                             /*scenario=*/false, /*allow_scenarios=*/allow_sc);
+
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+                RunRequest rreq;
+                rreq.intent.start_paused = true;
+                rreq.intent.allow_scenarios = allow_sc;
+                rreq.intent.speed = std::optional<double>{}; // unlimited speed maximizes paused_for vs step duration
+                if (!use_step_cmd)
+                {
+                    rreq.intent.stop_at_ms = 20;
+                }
+
+                std::thread driver([&] {
+                    {
+                        std::unique_lock lock(sync_mu);
+                        require(sync_cv.wait_for(lock, scaled_timeout(30s), [&] { return before_commit_entered; }),
+                                "early unpause test: before_startup_commit did not fire");
+                    }
+                    if (use_step_cmd)
+                    {
+                        auto step_cmd = runner::Command::make("step");
+                        step_cmd.ms = 10;
+                        require(controls.time().apply(step_cmd, "api").accepted,
+                                "early step(10ms) during startup guard rejected");
+                    }
+                    else
+                    {
+                        require(controls.time().apply(runner::Command::make("resume"), "api").accepted,
+                                "early resume during startup guard rejected");
+                    }
+                    {
+                        const std::lock_guard lock(sync_mu);
+                        early_cmd_applied = true;
+                    }
+                    sync_cv.notify_all();
+
+                    if (use_step_cmd)
+                    {
+                        std::unique_lock lock(sync_mu);
+                        require(sync_cv.wait_for(lock, scaled_timeout(30s), [&] { return saw_settled_ten; }),
+                                "early step(10ms) without RunLent::events did not publish settled 10 ms pause via on_state");
+                        lock.unlock();
+                        stops.request(runner::stop_source::kStopCommand);
+                        controls.publish();
+                    }
+                });
+
+                RunLent lent;
+                lent.controls = &controls; // lent.events intentionally nullptr
+                runner::RunObservers obs;
+                obs.write_line = [](std::string_view) {};
+                obs.before_startup_commit = [&] {
+                    // TimeCommands is attached and TimeGate is paused at 0 ns under startup_guard;
+                    // let driver issue resume or step(10ms) before release_startup_guard() runs!
+                    std::unique_lock lock(sync_mu);
+                    before_commit_entered = true;
+                    sync_cv.notify_all();
+                    require(sync_cv.wait_for(lock, scaled_timeout(30s), [&] { return early_cmd_applied; }),
+                            "early unpause test: driver did not apply command while startup_guard was active");
+                };
+                const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+                driver.join();
+
+                const std::string tag = std::string("early ") + (use_step_cmd ? "step" : "resume") +
+                                        " (allow_scenarios=" + (allow_sc ? "true" : "false") + ")";
+                require(res.report.run.has_value(), tag + ": missing RunOutcome");
+                if (use_step_cmd)
+                {
+                    require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
+                            tag + ": expected Stopped(0):\n" + format_run_text(res.report));
+                }
+                else
+                {
+                    require(res.report.result() == RunResult::Passed && res.report.exit_code() == 0,
+                            tag + ": expected Passed(0):\n" + format_run_text(res.report));
+                }
+                const config::RunTiming& timing = res.report.run->timing;
+                require(timing.paused_ms >= 0 && timing.wall_ms >= timing.paused_ms,
+                        tag + ": negative running time (wall_ms=" + std::to_string(timing.wall_ms) +
+                            ", paused_ms=" + std::to_string(timing.paused_ms) + ")");
+                wait_pid_gone(tracker.spawns_of("B").at(0).pid);
+            }
+        }
+
+        // Settled 0 ms pause notification via on_state without RunLent::events -> subsequent step(10ms)
+        // -> settled 10 ms pause notification -> resume to stop_at_ms=20 with non-negative timing.
+        {
+            fs::remove(peer_dir / "B.pid");
+            tracker.clear();
+            std::mutex st_mu;
+            std::condition_variable st_cv;
+            bool settled_0 = false;
+            bool settled_10 = false;
+            runner::StopRequests stops;
+            runner::RunControls::Observers control_obs;
+            control_obs.on_state = [&](const runner::RunState& st) {
+                if (st.phase == runner::Phase::Running && st.paused)
+                {
+                    const std::lock_guard lock(st_mu);
+                    if (st.paused_at_ms == std::int64_t{0} && st.paused_at_ns == std::int64_t{0})
+                    {
+                        settled_0 = true;
+                    }
+                    if (st.paused_at_ms == std::int64_t{10} && st.paused_at_ns == std::int64_t{10'000'000})
+                    {
+                        settled_10 = true;
+                    }
+                    st_cv.notify_all();
+                }
+            };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(control_obs), false, false);
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            RunRequest rreq;
+            rreq.intent.start_paused = true;
+            rreq.intent.stop_at_ms = 20;
+
+            std::thread driver([&] {
+                {
+                    std::unique_lock lock(st_mu);
+                    require(st_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_0; }),
+                            "start-paused without events: settled 0 ms on_state did not fire");
+                }
+                auto step_cmd = runner::Command::make("step");
+                step_cmd.ms = 10;
+                require(controls.time().apply(step_cmd, "api").accepted, "step(10ms) after settled 0 ms rejected");
+                {
+                    std::unique_lock lock(st_mu);
+                    require(st_cv.wait_for(lock, scaled_timeout(30s), [&] { return settled_10; }),
+                            "start-paused without events: settled 10 ms on_state did not fire");
+                }
+                require(controls.time().apply(runner::Command::make("resume"), "api").accepted,
+                        "resume after settled 10 ms rejected");
+            });
+
+            RunLent lent;
+            lent.controls = &controls;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+            driver.join();
+            require(res.report.result() == RunResult::Passed && res.report.exit_code() == 0,
+                    "settled 0ms->10ms->resume without events failed:\n" + format_run_text(res.report));
+            const config::RunTiming& timing = res.report.run->timing;
+            require(timing.paused_ms >= 0 && timing.wall_ms >= timing.paused_ms,
+                    "settled 0ms->10ms->resume negative running time");
+            wait_pid_gone(tracker.spawns_of("B").at(0).pid);
         }
     }
 
@@ -1440,6 +1891,274 @@ void individual_initial_start_unregistered_bus_revalidation_and_inputs(const fs:
                     "post-setter-throw recovery: expected CAN tx >= 1");
         }
     }
+
+    // =========================================================================
+    // Post-staging pre-spawn window (initial_inputs u=42): Stop & binary replacement right before
+    // spawn (0 spawns, 0 leftover temp files), reverse order (after spawn acceptance -> owned and
+    // reaped cleanly), and immediate normal start recovery (u=42, u_writes=1)
+    // =========================================================================
+    {
+        const fs::path sub = dir / "post_stage_pre_spawn_and_reverse";
+        const fs::path peer_dir = sub / "ecu_b";
+        const fs::path staged_tmp = sub / "staged_tmp";
+        fs::create_directories(staged_tmp);
+        const InvocationTracker tracker(sub / "invocations");
+        const fs::path b_exe = copy_executable(ecu, peer_dir, "ecu_b");
+        tracker.enable_in(peer_dir);
+        write_file_atomic(peer_dir / "B.behaviour", "pid\nrange-variables\n");
+        write_file_atomic(peer_dir / "peer.yaml",
+                          "vehicle_sil_peer: 1\nname: B\ncommand: [./" + filename_utf8(b_exe) + "]\n");
+
+        const ScopedTempDirEnv tmp_env(process::utf8_from_path(staged_tmp));
+
+        // Modes 0..2: StopRequests, TimeCommands("stop"), and binary replacement injected in
+        // before_revalidate AFTER --initial-inputs temp file is already staged on disk ->
+        // spawn == 0, 0 leftover temp files in staged_tmp!
+        for (const int mode : {0, 1, 2})
+        {
+            tracker.clear();
+            require(count_regular_files_in(staged_tmp) == 0, "staged_tmp not clean before mode " + std::to_string(mode));
+
+            std::size_t staged_files_at_hook = 0;
+            runner::StopRequests stops;
+            runner::RunControls controls(stops, /*start_paused=*/false);
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            RunRequest rreq;
+            rreq.intent.stop_at_ms = 10;
+            RunLent lent;
+            lent.controls = &controls;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            detail::IndividualInitialRunOptions opts;
+            opts.before_revalidate = [&](const detail::PreparedIndividualPeer&) {
+                staged_files_at_hook = count_regular_files_in(staged_tmp);
+                if (mode == 0)
+                {
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                }
+                else if (mode == 1)
+                {
+                    require(controls.time().apply(runner::Command::make("stop"), "api").accepted,
+                            "post-stage TimeCommands stop rejected");
+                }
+                else
+                {
+                    replace_executable_same_size_same_mtime(b_exe);
+                }
+            };
+
+            const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent, {}, opts);
+            require(staged_files_at_hook == 1,
+                    "expected --initial-inputs temp file already staged before pre-spawn revalidation (got " +
+                        std::to_string(staged_files_at_hook) + ")");
+            require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 0,
+                    "post-stage mode " + std::to_string(mode) + ": expected describe=1, spawn=0");
+            require(count_regular_files_in(staged_tmp) == 0,
+                    "post-stage mode " + std::to_string(mode) + ": leaked staged --initial-inputs temp file");
+            if (mode < 2)
+            {
+                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0 &&
+                            res.report.errors() == 0,
+                        "post-stage stop mode " + std::to_string(mode) + " expected Stopped(0):\n" +
+                            format_run_text(res.report));
+            }
+            else
+            {
+                require(res.revalidation.has_value() && !res.revalidation->ok &&
+                            has_finding_code(res.revalidation->findings, "executable-changed",
+                                             config::Severity::Error) &&
+                            res.report.result() == RunResult::Failed && res.report.exit_code() == 1,
+                        "post-stage binary replacement expected executable-changed Failed(1):\n" +
+                            format_run_text(res.report));
+            }
+        }
+
+        // Immediate recovery after pre-spawn rejections: normal start applies u=42, u_writes=1 and cleans up.
+        {
+            tracker.clear();
+            fs::remove(peer_dir / "B.pid");
+            std::shared_ptr<control::Hub> hub;
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            RunRequest rreq;
+            rreq.intent.stop_at_ms = 10;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub = h; };
+
+            const auto ok = detail::run_initial_individual_peer(sreq, rreq, obs);
+            require(ok.report.result() == RunResult::Passed && ok.report.exit_code() == 0,
+                    "post-stage recovery start failed:\n" + format_run_text(ok.report));
+            require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 1,
+                    "post-stage recovery expected describe=1, spawn=1");
+            const auto& snap = *ok.report.run->participants.at(0).initial_sample;
+            require(to_ns(snap.time) == 0 && snap.sequence == 1 && hub != nullptr &&
+                        sample_int_of(*hub, "B", snap, "u") == 42 &&
+                        sample_int_of(*hub, "B", snap, "u_writes") == 1,
+                    "post-stage recovery expected u=42, u_writes=1 at (0 ns, seq 1)");
+            require(count_regular_files_in(staged_tmp) == 0,
+                    "post-stage recovery leaked staged --initial-inputs temp file");
+            wait_pid_gone(tracker.spawns_of("B").at(0).pid);
+        }
+
+#ifndef _WIN32
+        // Bare command on PATH shadowed by peer_dir/<cmd> symlink to the same described binary while
+        // the originally resolved PATH/<cmd> used by StartTask.executable is replaced before
+        // revalidation -> rejected with executable-changed (spawn == 0, replacement never executed),
+        // followed by restoring and succeeding cleanly.
+        {
+            const fs::path shadow_sub = sub / "bare_path_shadow_swap";
+            const fs::path good_bin_dir = shadow_sub / "target_bin";
+            const fs::path path_bin_dir = shadow_sub / "path_bin";
+            const fs::path bare_peer_dir = shadow_sub / "peer_work";
+            const std::string bare_cmd = "vsil_bare_reval_shadow_ecu";
+            const fs::path good_bin = copy_executable(ecu, good_bin_dir, "good_ecu");
+            fs::create_directories(path_bin_dir);
+            fs::create_directories(bare_peer_dir);
+            tracker.enable_in(bare_peer_dir);
+
+            const fs::path path_cmd = path_bin_dir / bare_cmd;
+            fs::create_symlink(good_bin, path_cmd);
+            const fs::path bad_marker = shadow_sub / "replaced_ran.marker";
+            write_file_atomic(bare_peer_dir / "B.behaviour", "pid\nrange-variables\n");
+            write_file_atomic(bare_peer_dir / "peer.yaml",
+                              "vehicle_sil_peer: 1\nname: B\ncommand: [" + bare_cmd + "]\n");
+
+            struct ScopedPosixPath
+            {
+                std::optional<std::string> saved;
+                explicit ScopedPosixPath(const fs::path& prepend_dir)
+                {
+                    if (const char* old = std::getenv("PATH"); old != nullptr)
+                    {
+                        saved = std::string(old);
+                    }
+                    const std::string next = process::utf8_from_path(prepend_dir) +
+                                             (saved && !saved->empty() ? ":" + *saved : std::string{});
+                    ::setenv("PATH", next.c_str(), 1);
+                }
+                ~ScopedPosixPath() noexcept
+                {
+                    if (saved.has_value())
+                    {
+                        ::setenv("PATH", saved->c_str(), 1);
+                    }
+                    else
+                    {
+                        ::unsetenv("PATH");
+                    }
+                }
+            } const path_guard(path_bin_dir);
+
+            tracker.clear();
+            std::size_t staged_at_shadow = 0;
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(bare_peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            RunRequest rreq;
+            rreq.intent.stop_at_ms = 10;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            detail::IndividualInitialRunOptions opts;
+            opts.before_revalidate = [&](const detail::PreparedIndividualPeer&) {
+                staged_at_shadow = count_regular_files_in(staged_tmp);
+                fs::create_symlink(good_bin, bare_peer_dir / bare_cmd);
+                fs::remove(path_cmd);
+                write_file_atomic(path_cmd, "#!/bin/sh\nprintf 'ran\\n' > '" +
+                                                process::utf8_from_path(bad_marker) + "'\nexit 77\n");
+                fs::permissions(path_cmd, fs::perms::owner_all);
+            };
+
+            const auto rejected = detail::run_initial_individual_peer(sreq, rreq, obs, {}, {}, opts);
+            require(staged_at_shadow == 1,
+                    "bare-command shadow: expected staged --initial-inputs file at before_revalidate");
+            require(!fs::exists(bad_marker),
+                    "bare-command shadow: replacement binary at stale StartTask.executable must NOT execute");
+            require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 0,
+                    "bare-command shadow: expected describe=1, spawn=0");
+            require(rejected.revalidation.has_value() && !rejected.revalidation->ok &&
+                        has_finding_code(rejected.revalidation->findings, "executable-changed",
+                                         config::Severity::Error) &&
+                        rejected.report.result() == RunResult::Failed && rejected.report.exit_code() == 1,
+                    "bare-command shadow: expected executable-changed Failed(1):\n" +
+                        format_run_text(rejected.report));
+            require(count_regular_files_in(staged_tmp) == 0,
+                    "bare-command shadow: leaked staged --initial-inputs temp file");
+
+            // Restore original search-path symlink and verify immediate clean recovery.
+            fs::remove(bare_peer_dir / bare_cmd);
+            fs::remove(path_cmd);
+            fs::create_symlink(good_bin, path_cmd);
+            tracker.clear();
+
+            std::shared_ptr<control::Hub> hub;
+            obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub = h; };
+            const auto recovered = detail::run_initial_individual_peer(sreq, rreq, obs);
+            require(!fs::exists(bad_marker) && recovered.report.result() == RunResult::Passed &&
+                        recovered.report.exit_code() == 0,
+                    "bare-command shadow recovery failed:\n" + format_run_text(recovered.report));
+            require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 1,
+                    "bare-command shadow recovery: expected describe=1, spawn=1");
+            const auto& snap = *recovered.report.run->participants.at(0).initial_sample;
+            require(to_ns(snap.time) == 0 && snap.sequence == 1 && hub != nullptr &&
+                        sample_int_of(*hub, "B", snap, "u") == 42 &&
+                        sample_int_of(*hub, "B", snap, "u_writes") == 1,
+                    "bare-command shadow recovery: expected u=42, u_writes=1 at (0 ns, seq 1)");
+            require(count_regular_files_in(staged_tmp) == 0,
+                    "bare-command shadow recovery: leaked staged --initial-inputs temp file");
+            wait_pid_gone(tracker.spawns_of("B").at(0).pid);
+        }
+#endif
+
+        // Reverse order: binary replacement and Stop arriving immediately AFTER spawn acceptance ->
+        // spawned child (spawn == 1) remains owned and is reaped cleanly with 0 leftover temp files.
+        {
+            tracker.clear();
+            fs::remove(peer_dir / "B.pid");
+            const fs::path gate_file = peer_dir / "after_spawn.go";
+            fs::remove(gate_file);
+            write_file_atomic(peer_dir / "B.behaviour",
+                              "wait-file-before-connect " + filename_utf8(gate_file) + "\npid\nrange-variables\n");
+
+            runner::StopRequests stops;
+            runner::RunControls controls(stops, /*start_paused=*/false);
+            long spawned_pid = 0;
+            std::thread driver([&] {
+                const InvocationRecord rec = tracker.wait_for_spawn("B", 1);
+                spawned_pid = rec.pid;
+                replace_executable_same_size_same_mtime(b_exe);
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+                write_file_atomic(gate_file, "go\n");
+            });
+
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            RunRequest rreq;
+            rreq.intent.stop_at_ms = 20;
+            RunLent lent;
+            lent.controls = &controls;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+
+            const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+            driver.join();
+            wait_pid_gone(spawned_pid);
+            require(tracker.count("B", "describe") == 1 && tracker.count("B", "spawn") == 1,
+                    "reverse-order post-spawn stop/swap: expected describe=1, spawn=1");
+            require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0 &&
+                        res.report.run.has_value() && !res.report.run->participants.at(0).reap_unconfirmed,
+                    "reverse-order post-spawn stop/swap must own and reap child cleanly:\n" +
+                        format_run_text(res.report));
+            require(count_regular_files_in(staged_tmp) == 0,
+                    "reverse-order post-spawn stop/swap leaked staged --initial-inputs temp file");
+        }
+    }
 }
 
 void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path& ecu, const fs::path& helper,
@@ -1787,6 +2506,107 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     to_ns(prun.initial_sample->time) == 0 && prun.initial_sample->sequence == 1,
                 "disconnect after first sample: already-emitted 0 ns sample must NOT be reported as 0 (observed=" +
                     std::to_string(prun.observed_samples) + ")");
+    }
+
+    // Real Hub + HubTransport + real SIL Kit control-link disconnect (while child OS process and
+    // SIL Kit participant remain Running!) after (0 ns, seq 1) sample and right before startup
+    // obligation commit -> startup MUST fail (RunResult::Failed, Phase::Running never entered,
+    // startup_connection_id == 0), followed immediately by a succeeding normal Run!
+    {
+        tracker.clear();
+        const fs::path drop_trig = peer_dir / "drop_before_commit.go";
+        const fs::path drop_done = peer_dir / "drop_before_commit.done";
+        fs::remove(drop_trig);
+        fs::remove(drop_done);
+        fs::remove(peer_dir / "B.pid");
+        write_file_atomic(peer_dir / "B.behaviour",
+                          "pid\nrange-variables\ndrop-control-on-file " + filename_utf8(drop_trig) + " " +
+                              filename_utf8(drop_done) + "\n");
+
+        std::atomic<bool> saw_running{false};
+        std::atomic<bool> hook_ran{false};
+        std::shared_ptr<control::Hub> hub;
+        EventCapture cap;
+        EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) {
+            if (p == runner::Phase::Running)
+            {
+                saw_running.store(true, std::memory_order_release);
+            }
+            stream.phase(p);
+        };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        detail::IndividualStartRequest sreq;
+        sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        RunRequest rreq;
+        rreq.intent.start_paused = true;
+        RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+
+        long pidB = 0;
+        runner::RunObservers obs;
+        obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub = h; };
+        obs.before_startup_commit = [&] {
+            hook_ran.store(true, std::memory_order_release);
+            pidB = read_pid_file(peer_dir / "B.pid");
+            write_file_atomic(drop_trig, "drop\n");
+            wait_for_file_exists(drop_done);
+            require(hub != nullptr && !hub->latest_of({"B"}).empty() &&
+                        !hub->latest_of({"B"}).front().connected,
+                    "real Hub control disconnect before commit: expected Hub connection already closed");
+#ifndef _WIN32
+            require(process_alive_posix(pidB),
+                    "real Hub control disconnect before commit: child OS process should still be alive at commit check");
+#endif
+        };
+
+        const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+        require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(),
+                "real Hub control disconnect before commit: stream shutdown failed");
+        wait_pid_gone(pidB);
+
+        const std::string text = format_run_text(res.report);
+        require(hook_ran.load(std::memory_order_acquire),
+                "real Hub control disconnect before commit: hook did not run");
+        require(!saw_running.load(std::memory_order_acquire),
+                "real Hub control disconnect before commit: Phase::Running must never be entered");
+        require(res.report.result() == RunResult::Failed && res.report.exit_code() == 1,
+                "real Hub control disconnect before commit: expected Failed(1):\n" + text);
+        const runner::ParticipantRun& prun = res.report.run->participants.at(0);
+        require(prun.startup_connection_id == 0 && !prun.reap_unconfirmed,
+                "real Hub control disconnect before commit: expected startup_connection_id == 0 and clean reap");
+        require(prun.observed_samples >= 1 && prun.initial_sample.has_value() &&
+                    to_ns(prun.initial_sample->time) == 0 && prun.initial_sample->sequence == 1,
+                "real Hub control disconnect before commit: expected 0 ns seq 1 sample preserved");
+
+        // Immediately following normal Run succeeds cleanly!
+        tracker.clear();
+        fs::remove(peer_dir / "B.pid");
+        write_file_atomic(peer_dir / "B.behaviour", "pid\nrange-variables\n");
+        std::shared_ptr<control::Hub> rec_hub;
+        detail::IndividualStartRequest ok_sreq;
+        ok_sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        ok_sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+        RunRequest ok_rreq;
+        ok_rreq.intent.stop_at_ms = 10;
+        runner::RunObservers ok_obs;
+        ok_obs.write_line = [](std::string_view) {};
+        ok_obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { rec_hub = h; };
+        const auto ok_res = detail::run_initial_individual_peer(ok_sreq, ok_rreq, ok_obs);
+        require(ok_res.report.result() == RunResult::Passed && ok_res.report.exit_code() == 0 &&
+                    ok_res.report.run->participants.at(0).startup_connection_id != 0 &&
+                    rec_hub != nullptr &&
+                    sample_int_of(*rec_hub, "B", *ok_res.report.run->participants.at(0).initial_sample, "u") == 42,
+                "recovery Run after pre-commit control disconnect failed:\n" + format_run_text(ok_res.report));
+        wait_pid_gone(tracker.spawns_of("B").at(0).pid);
     }
 
     // before_start throw leaves startup_connection_id == 0 (Phase::Running never opened), and
@@ -2156,6 +2976,119 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
                     sample_int_of(*hub, "B", *prun.initial_sample, "first_step_ms") == 0 &&
                     sample_int_of(*hub, "B", *prun.initial_sample, "u") == 19,
                 "next fresh Run after solo optional exit 7 did not begin cleanly at 0 ms");
+    }
+
+    // Reverse order of startup commitment vs real Hub + HubTransport control-link disconnect:
+    // optional sole B disconnects its real SIL Kit control link and exits 7 immediately AFTER
+    // startup commitment (Phase::Running opened, startup_connection_id != 0) -> reaps B, records
+    // exit-code warning, closes Run cleanly (0 normally, 1 under --strict), followed by fresh 0 ms Run!
+    for (const bool strict_mode : {false, true})
+    {
+        const fs::path sub = dir / (strict_mode ? "post_commit_ctrl_drop_exit7_strict"
+                                                : "post_commit_ctrl_drop_exit7_normal");
+        const fs::path peer_dir = sub / "diag_b";
+        const fs::path b_exe = copy_executable(ecu, peer_dir, "diag_b");
+        write_file_atomic(peer_dir / "B.behaviour",
+                          "pid\nrange-variables\nstep-variables\n"
+                          "drop-control-on-file b.drop b.dropped\n"
+                          "exit-on-file b.die7 7\n");
+        write_file_atomic(peer_dir / "peer.yaml",
+                          "vehicle_sil_peer: 1\nname: B\ncommand: [./" + filename_utf8(b_exe) + "]\n");
+
+        runner::StopRequests stops;
+        runner::RunControls controls(stops, /*start_paused=*/true);
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+
+        long pidB = 0;
+        control::ConnectionId committed_conn = 0;
+        std::thread driver([&] {
+            wait_for_paused_running_at_zero(controls);
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        "post-commit control drop: hub missing");
+                h = hub;
+            }
+            const auto lv = wait_for_live_first_sample(*h, "B");
+            committed_conn = lv.connection_id;
+            pidB = read_pid_file(peer_dir / "B.pid");
+            // First drop the real SIL Kit control link while Phase::Running is active, then exit 7.
+            write_file_atomic(peer_dir / "b.drop", "drop\n");
+            wait_for_file_exists(peer_dir / "b.dropped");
+            require(!h->latest_of({"B"}).empty() && !h->latest_of({"B"}).front().connected,
+                    "post-commit control drop: Hub did not observe control disconnect");
+            write_file_atomic(peer_dir / "b.die7", "die\n");
+        });
+
+        detail::IndividualStartRequest sreq;
+        sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        sreq.strict = strict_mode;
+        RunRequest rreq;
+        rreq.intent.start_paused = true;
+        rreq.intent.strict = strict_mode;
+        RunLent lent;
+        lent.controls = &controls;
+        runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
+        obs.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+
+        const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+        driver.join();
+        wait_pid_gone(pidB);
+
+        const std::string text = format_run_text(res.report);
+        require(res.report.run.has_value() &&
+                    res.report.run->participants.at(0).startup_connection_id == committed_conn &&
+                    committed_conn != 0 && !res.report.run->participants.at(0).reap_unconfirmed,
+                "post-commit control drop + exit 7: startup_connection_id or reap mismatch:\n" + text);
+        require(res.report.errors() == 0 && res.report.warnings() == 1 &&
+                    has_finding_code(res.report.findings, "exit-code", config::Severity::Warning),
+                "post-commit control drop + exit 7: expected exit-code warning:\n" + text);
+        if (!strict_mode)
+        {
+            require(res.report.ok() && res.report.exit_code() == 0,
+                    "post-commit control drop + exit 7 (normal): expected exit_code == 0:\n" + text);
+        }
+        else
+        {
+            require(!res.report.ok() && res.report.result() == RunResult::Failed && res.report.exit_code() == 1,
+                    "post-commit control drop + exit 7 (--strict): expected Failed(1):\n" + text);
+        }
+    }
+    {
+        const fs::path peer_dir = dir / "post_commit_ctrl_drop_exit7_normal" / "diag_b";
+        fs::remove(peer_dir / "b.drop");
+        fs::remove(peer_dir / "b.dropped");
+        fs::remove(peer_dir / "b.die7");
+        fs::remove(peer_dir / "B.pid");
+        write_file_atomic(peer_dir / "B.behaviour", "pid\nrange-variables\nstep-variables\n");
+        std::shared_ptr<control::Hub> hub;
+        detail::IndividualStartRequest sreq;
+        sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+        sreq.initial_inputs = {control::Write{"u", std::int64_t{23}}};
+        RunRequest rreq;
+        rreq.intent.stop_at_ms = 10;
+        runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
+        obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub = h; };
+        const auto fresh = detail::run_initial_individual_peer(sreq, rreq, obs);
+        require(fresh.report.result() == RunResult::Passed && fresh.report.exit_code() == 0 &&
+                    fresh.report.run->participants.at(0).startup_connection_id != 0 &&
+                    hub != nullptr &&
+                    sample_int_of(*hub, "B", *fresh.report.run->participants.at(0).initial_sample,
+                                  "first_step_ms") == 0 &&
+                    sample_int_of(*hub, "B", *fresh.report.run->participants.at(0).initial_sample, "u") == 23,
+                "fresh 0 ms Run after post-commit control drop + exit 7 failed:\n" +
+                    format_run_text(fresh.report));
     }
 
     // Sole optional B unexpected exit 0 (both voluntary clean SIL Kit Shutdown + exit 0 via
@@ -3012,6 +3945,179 @@ void individual_initial_start_stop_reaping_and_ordinary_stdin(const fs::path& ec
             return l.find("[B] chatter 0.1") != std::string::npos;
         });
         require(saw_chatter_1, "global stop stdout lines not delivered before global stop");
+    }
+
+    // Real-child launch with relative TMPDIR ("staged_rel_tmp") and child in a separate nested
+    // working directory, plus transient 0500 -> 0700 directory permission cleanup retry on POSIX non-root.
+    {
+        const fs::path rel_root = dir / "relative_tmpdir_and_chmod_retry";
+        const fs::path rel_tmp_abs = rel_root / "staged_rel_tmp";
+        const fs::path nested_peer_dir = rel_root / "nested" / "child_peer";
+        fs::create_directories(rel_tmp_abs);
+        const InvocationTracker rel_tracker(rel_root / "invocations");
+        const fs::path nested_exe = copy_executable(ecu, nested_peer_dir, "nested_b");
+        rel_tracker.enable_in(nested_peer_dir);
+        write_file_atomic(nested_peer_dir / "B.behaviour", "pid\nrange-variables\n");
+        write_file_atomic(nested_peer_dir / "peer.yaml",
+                          "vehicle_sil_peer: 1\nname: B\ncommand: [./" + filename_utf8(nested_exe) + "]\n");
+
+        {
+            const ScopedCurrentPath cwd_guard(rel_root);
+            const ScopedTempDirEnv rel_env("staged_rel_tmp");
+
+            std::shared_ptr<control::Hub> hub;
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            RunRequest rreq;
+            rreq.intent.stop_at_ms = 10;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub = h; };
+
+            const auto res = detail::run_initial_individual_peer(sreq, rreq, obs);
+            require(res.report.result() == RunResult::Passed && res.report.exit_code() == 0,
+                    "relative TMPDIR real-child start failed:\n" + format_run_text(res.report));
+
+            const auto spawns = rel_tracker.spawns_of("B");
+            require(spawns.size() == 1 && !spawns[0].initial_inputs.empty(),
+                    "relative TMPDIR: expected 1 child spawn with --initial-inputs");
+            const fs::path passed_inputs_path = process::path_from_utf8(spawns[0].initial_inputs);
+            require(passed_inputs_path.is_absolute(),
+                    "relative TMPDIR: parent must pass an absolute --initial-inputs path to child, got '" +
+                        spawns[0].initial_inputs + "'");
+            require(fs::equivalent(process::path_from_utf8(spawns[0].cwd), nested_peer_dir),
+                    "relative TMPDIR: child cwd mismatch (" + spawns[0].cwd + ")");
+
+            const auto& snap = *res.report.run->participants.at(0).initial_sample;
+            require(to_ns(snap.time) == 0 && snap.sequence == 1 && hub != nullptr &&
+                        sample_int_of(*hub, "B", snap, "u") == 42 &&
+                        sample_int_of(*hub, "B", snap, "u_writes") == 1,
+                    "relative TMPDIR: expected u=42, u_writes=1 at (0 ns, seq 1)");
+            require(!fs::exists(passed_inputs_path) && count_regular_files_in(rel_tmp_abs) == 0,
+                    "relative TMPDIR: expected 0 leftover files in staged_rel_tmp");
+            wait_pid_gone(spawns[0].pid);
+        }
+
+#ifndef _WIN32
+        if (::geteuid() != 0)
+        {
+            // (a) Transient 0500 and 0000 during initial post-individual-stop cleanup, restored to
+            //     0700 before Run teardown -> retry removes the temp file cleanly (0 leaked files)!
+            const fs::path chmod_tmp = rel_root / "chmod_retry_tmp";
+            fs::create_directories(chmod_tmp);
+            fs::permissions(chmod_tmp, fs::perms::owner_all);
+
+            for (const fs::perms blocked_perms :
+                 {fs::perms::owner_read | fs::perms::owner_exec, fs::perms::none})
+            {
+                rel_tracker.clear();
+                fs::remove(nested_peer_dir / "B.pid");
+                const ScopedTempDirEnv chmod_env(process::utf8_from_path(chmod_tmp));
+                runner::StopRequests stops;
+                runner::RunControls controls(stops, /*start_paused=*/true);
+                std::shared_ptr<control::Hub> hub;
+                std::mutex hub_mu;
+                std::condition_variable hub_cv;
+
+                long pidB = 0;
+                fs::path staged_file;
+                std::thread driver([&] {
+                    wait_for_paused_running_at_zero(controls);
+                    std::shared_ptr<control::Hub> h;
+                    {
+                        std::unique_lock lock(hub_mu);
+                        require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                                "chmod retry: hub missing");
+                        h = hub;
+                    }
+                    const auto lv = wait_for_live_first_sample(*h, "B");
+                    pidB = read_pid_file(nested_peer_dir / "B.pid");
+                    const InvocationRecord rec = rel_tracker.wait_for_spawn("B", 1);
+                    staged_file = process::path_from_utf8(rec.initial_inputs);
+                    require(fs::exists(staged_file), "chmod retry: staged --initial-inputs file missing while paused");
+
+                    ScopedDirPermissions ro_guard(chmod_tmp, blocked_perms);
+                    const auto stop_out = stop_peer_and_wait(controls, "B", lv.connection_id, lv.incarnation);
+                    require(stop_out.completion == runner::PeerStopCompletion::Stopped && !stop_out.forced &&
+                                !stop_out.reap_unconfirmed,
+                            "chmod retry: individual stop failed: " + stop_out.detail);
+                    wait_pid_gone(pidB);
+                    // Restore 0700 after the blocked first cleanup attempt and verify the file is still
+                    // present before global Stop triggers final Run teardown retry!
+                    ro_guard.restore();
+                    require(fs::exists(staged_file),
+                            "chmod retry: expected restricted directory permissions to block first unlink attempt");
+
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                });
+
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+                sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                RunRequest rreq;
+                rreq.intent.start_paused = true;
+                RunLent lent;
+                lent.controls = &controls;
+                runner::RunObservers obs;
+                obs.write_line = [](std::string_view) {};
+                obs.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+                    {
+                        const std::lock_guard lock(hub_mu);
+                        hub = h;
+                    }
+                    hub_cv.notify_all();
+                };
+
+                const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+                driver.join();
+                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
+                        "chmod retry Run failed:\n" + format_run_text(res.report));
+                require(!fs::exists(staged_file) && count_regular_files_in(chmod_tmp) == 0,
+                        "chmod retry: expected 0 leaked files after restoring 0700 before Run teardown");
+            }
+
+            // (b) Permanent 0500 across Run teardown too: teardown finishes cleanly without throwing or hanging.
+            rel_tracker.clear();
+            fs::remove(nested_peer_dir / "B.pid");
+            {
+                const ScopedTempDirEnv chmod_env(process::utf8_from_path(chmod_tmp));
+                std::optional<ScopedDirPermissions> perm_guard;
+                runner::StopRequests stops;
+                runner::RunControls controls(stops, /*start_paused=*/true);
+                long pidB = 0;
+                std::thread driver([&] {
+                    wait_for_paused_running_at_zero(controls);
+                    pidB = read_pid_file(nested_peer_dir / "B.pid");
+                    perm_guard.emplace(chmod_tmp, fs::perms::owner_read | fs::perms::owner_exec);
+                    stops.request(runner::stop_source::kStopCommand);
+                    controls.publish();
+                });
+
+                detail::IndividualStartRequest sreq;
+                sreq.unregistered_peer_path = process::utf8_from_path(nested_peer_dir / "peer.yaml");
+                sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+                RunRequest rreq;
+                rreq.intent.start_paused = true;
+                RunLent lent;
+                lent.controls = &controls;
+                runner::RunObservers obs;
+                obs.write_line = [](std::string_view) {};
+
+                const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+                driver.join();
+                wait_pid_gone(pidB);
+                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
+                        "permanent 0500 teardown must finish cleanly without throwing or hanging");
+                if (perm_guard)
+                {
+                    perm_guard->restore();
+                }
+                fs::remove_all(chmod_tmp);
+            }
+        }
+#endif
     }
 
     // Ordinary stdin pipe EOF on non-managed ecu_main / Simulation remains completely unaffected!

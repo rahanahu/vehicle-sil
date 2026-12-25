@@ -304,7 +304,8 @@ public:
     /// or global stop, then sets `participant`'s post-startup `must_stay_running` obligation.
     [[nodiscard]] PeerStopAcceptResult commit_startup_peer_obligation(
         const std::string& participant, bool must_stay_running,
-        const std::function<bool()>& global_stop_pending = {});
+        const std::function<bool()>& global_stop_pending = {},
+        bool check_lifecycle_state = true);
 
     /// Whether `participant` is currently required to stay running by PeerRecord monitoring.
     [[nodiscard]] bool is_peer_required_running(const std::string& participant) const;

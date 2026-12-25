@@ -1927,9 +1927,9 @@ PeerStopAcceptResult ParticipantRuntime::check_individual_stop_commit(
 
 PeerStopAcceptResult ParticipantRuntime::commit_startup_peer_obligation(
     const std::string& target, bool must_stay_running, const std::vector<std::string>& preferred_order,
-    const std::function<bool()>& global_stop_pending)
+    const std::function<bool()>& global_stop_pending, bool check_lifecycle_state)
 {
-    if (lifecycle_->State() != orch::ParticipantState::Running)
+    if (check_lifecycle_state && lifecycle_->State() != orch::ParticipantState::Running)
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }

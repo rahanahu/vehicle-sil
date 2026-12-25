@@ -9,6 +9,7 @@
 #include <silkit/services/pubsub/all.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -70,8 +71,8 @@ struct HubTransport::State
         std::uint64_t session = 0;
         control::ConnectionId connection = 0;
         LinkInfo info;
-        bool open = true;   ///< guarded by Sender::mutex
-        bool ready = false; ///< guarded by Sender::mutex: the agent answered a probe
+        std::atomic<bool> open{true};   ///< written under Sender::mutex
+        std::atomic<bool> ready{false}; ///< written under Sender::mutex: the agent answered a probe
         std::vector<control::ValueType> types; ///< of its variables, in order (fixed)
         // The receive handlers only (one thread): a sample that arrives in parts.
         control::Snapshot partial;
@@ -85,6 +86,10 @@ struct HubTransport::State
 
         bool send(const control::Command& command) override;
         void close() override;
+        [[nodiscard]] bool is_ready() const noexcept override
+        {
+            return open.load(std::memory_order_acquire) && ready.load(std::memory_order_acquire);
+        }
         /// Asks the agent whether it receives this side's commands, unless it has said so.
         /// @returns false if it is ready (no probe was sent).
         bool probe();
@@ -555,7 +560,7 @@ struct HubTransport::State
                 {
                     {
                         const std::lock_guard lock(sender->mutex);
-                        link->ready = true;
+                        link->ready.store(true, std::memory_order_release);
                     }
                     {
                         const std::lock_guard lock(mutex);
@@ -636,7 +641,8 @@ bool HubTransport::State::Link::send(const control::Command& command)
     // nobody, and nothing would ever settle it), nor to a participant that is leaving or has left
     // (if its agent's last word does not arrive, nothing would settle the command before this
     // transport is destroyed).
-    if (!open || sender->closed || !ready || has_finished(sender->runtime->peer_status(info.participant)))
+    if (!open.load(std::memory_order_relaxed) || sender->closed || !ready.load(std::memory_order_relaxed) ||
+        has_finished(sender->runtime->peer_status(info.participant)))
     {
         return false;
     }
@@ -653,13 +659,13 @@ bool HubTransport::State::Link::send(const control::Command& command)
 void HubTransport::State::Link::close()
 {
     const std::lock_guard lock(sender->mutex);
-    open = false;
+    open.store(false, std::memory_order_release);
 }
 
 bool HubTransport::State::Link::probe()
 {
     const std::lock_guard lock(sender->mutex);
-    if (ready || !open || sender->closed)
+    if (ready.load(std::memory_order_relaxed) || !open.load(std::memory_order_relaxed) || sender->closed)
     {
         return false;
     }

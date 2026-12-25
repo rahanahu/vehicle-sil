@@ -47,6 +47,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -61,15 +62,25 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <csignal>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #endif
 
 using namespace std::chrono_literals;
@@ -5646,5 +5657,1159 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
         participants.end_children(true, 0, end_err);
         CHECK(!end_err);
         peerA.stop("cleanup");
+    }
+}
+
+TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_and_atomic_commit)
+{
+    using namespace vehicle_sil::runner::detail;
+    namespace fs = std::filesystem;
+    namespace orch = SilKit::Services::Orchestration;
+
+    const auto make_initial_input = [](const fs::path& base_dir, const fs::path& work_dir, bool required_flag) {
+        IndividualInitialStartInput in;
+        in.file = "sim.yaml";
+        in.participant_base = base_dir;
+        in.working_directory = process::utf8_from_path(work_dir);
+        in.effective_participant.name = "Diag";
+        in.effective_participant.enabled = true;
+        in.effective_participant.required = required_flag;
+        in.effective_participant.describe = true;
+        in.effective_participant.line = 14;
+        in.effective_participant.command = {"bin/diag"};
+        in.result.status = ParticipantStatus::Described;
+        in.result.executable = VEHICLE_SIL_PROCESS_HELPER;
+        in.result.ecu.emplace();
+        in.result.ecu->description.name = "Diag";
+        in.result.ecu->description.step = 10ms;
+        in.result.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion),
+                                                          static_cast<int>(control::wire::kRevision)};
+        in.result.ecu->description.features = {
+            std::string(ecu_executable::kFeatureAutonomousBatchStart),
+            std::string(ecu_executable::kFeatureSampleEveryStep),
+        };
+        in.initial_timing.time_step_ms = 10;
+        return in;
+    };
+
+    const auto count_entries = [](const fs::path& dir) {
+        std::size_t n = 0;
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(dir, ec))
+        {
+            static_cast<void>(entry);
+            ++n;
+        }
+        return n;
+    };
+
+    // 1. Post-staging pre-spawn revalidation & Stop ordering, relative TMPDIR resolution across
+    //    child working_directory change, and resilient temp-file cleanup retry on transient failure.
+    {
+        StartBoundaryDirectory dir;
+        const fs::path staged_rel_dir = dir.path / "staged_rel_tmp";
+        const fs::path child_work_dir = dir.path / "child_cwd";
+        fs::create_directories(staged_rel_dir);
+        fs::create_directories(child_work_dir);
+
+        struct ScopedWorkingDirAndTmpEnv
+        {
+            fs::path old_cwd;
+            fs::path chmod_guard_dir;
+#ifdef _WIN32
+            std::optional<std::wstring> old_tmp;
+            std::optional<std::wstring> old_temp;
+            std::optional<std::wstring> old_tmpdir;
+
+            static void save_var(const wchar_t* name, std::optional<std::wstring>& slot)
+            {
+                const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+                if (needed == 0 && ::GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+                {
+                    slot.reset();
+                    return;
+                }
+                std::wstring buf(needed, L'\0');
+                const DWORD len = ::GetEnvironmentVariableW(name, buf.data(), needed);
+                buf.resize(len);
+                slot = std::move(buf);
+            }
+            static void set_var(const wchar_t* name, const std::wstring& val) noexcept
+            {
+                (void)::SetEnvironmentVariableW(name, val.c_str());
+                (void)::_wputenv_s(name, val.c_str());
+            }
+            static void restore_var(const wchar_t* name, const std::optional<std::wstring>& saved) noexcept
+            {
+                if (saved.has_value())
+                {
+                    (void)::SetEnvironmentVariableW(name, saved->c_str());
+                    (void)::_wputenv_s(name, saved->c_str());
+                }
+                else
+                {
+                    (void)::SetEnvironmentVariableW(name, nullptr);
+                    (void)::_wputenv_s(name, L"");
+                }
+            }
+#else
+            std::optional<std::string> old_tmpdir;
+
+            static std::optional<std::string> get_var(const char* name)
+            {
+                if (const char* v = std::getenv(name))
+                {
+                    return std::string(v);
+                }
+                return std::nullopt;
+            }
+            static void set_var(const char* name, const std::optional<std::string>& value)
+            {
+                if (value)
+                {
+                    ::setenv(name, value->c_str(), 1);
+                }
+                else
+                {
+                    ::unsetenv(name);
+                }
+            }
+#endif
+            ScopedWorkingDirAndTmpEnv(const fs::path& new_cwd, const fs::path& guard_dir, const std::string& rel_tmp) :
+              old_cwd(fs::current_path()), chmod_guard_dir(guard_dir)
+            {
+#ifdef _WIN32
+                save_var(L"TMP", old_tmp);
+                save_var(L"TEMP", old_temp);
+                save_var(L"TMPDIR", old_tmpdir);
+                const std::wstring wide = process::path_from_utf8(rel_tmp).wstring();
+                set_var(L"TMP", wide);
+                set_var(L"TEMP", wide);
+                set_var(L"TMPDIR", wide);
+#else
+                old_tmpdir = get_var("TMPDIR");
+                set_var("TMPDIR", rel_tmp);
+#endif
+                fs::current_path(new_cwd);
+            }
+            ~ScopedWorkingDirAndTmpEnv()
+            {
+                std::error_code ec;
+                fs::permissions(chmod_guard_dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+                fs::current_path(old_cwd, ec);
+#ifdef _WIN32
+                restore_var(L"TMP", old_tmp);
+                restore_var(L"TEMP", old_temp);
+                restore_var(L"TMPDIR", old_tmpdir);
+#else
+                set_var("TMPDIR", old_tmpdir);
+#endif
+            }
+        } env_guard(dir.path, staged_rel_dir, "staged_rel_tmp");
+
+        // 1a. Revalidation runs AFTER initial-inputs file staging: both executable mismatch and
+        //     Stop arriving during/after staging yield 0 spawns and 0 leftover temp files.
+        for (const bool stop_after_stage : {false, true})
+        {
+            IndividualInitialStartInput in = make_initial_input(dir.path, child_work_dir, false);
+            in.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            const RunPlan plan = plan_individual_initial_run(std::move(in), RunChoices{});
+
+            StopRequests stops;
+            RunControls controls(stops);
+            RunObservers observers;
+            std::size_t staged_during_reval = 0;
+            observers.revalidate_initial_peer = [&] {
+                staged_during_reval = count_entries(staged_rel_dir);
+                if (stop_after_stage)
+                {
+                    stops.request(stop_source::kStopCommand);
+                }
+                InitialPeerRevalidation r;
+                r.ok = false;
+                r.findings.push_back(Finding{Severity::Error, "peer-executable-changed",
+                                             "replaced during initial-inputs staging", 14, "sim.yaml", "Diag"});
+                return r;
+            };
+
+            RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+            RunOutcome outcome = planned_outcome(plan);
+            RunOutput output(ctx);
+            RunParticipants participants(ctx, output, outcome, plan.base);
+
+            int spawned = 0;
+            CHECK(!participants.start_children_with(
+                "silkit://127.0.0.1:8500", RunParticipants::Which::Others,
+                [&](std::size_t, const StartTask&) -> long {
+                    ++spawned;
+                    return 2001;
+                },
+                [](std::size_t, std::size_t) {}, false, 1));
+            CHECK_EQ(staged_during_reval, std::size_t{1});
+            CHECK_EQ(spawned, 0);
+            CHECK_EQ(count_entries(staged_rel_dir), std::size_t{0});
+            if (stop_after_stage)
+            {
+                CHECK(outcome.start.pre_spawn_findings.empty());
+                CHECK(end_reason(outcome) == EndReason::Stopped);
+            }
+            else
+            {
+                CHECK_EQ(outcome.start.pre_spawn_findings.size(), std::size_t{1});
+                CHECK(outcome.start.pre_spawn_findings[0].code == "peer-executable-changed");
+            }
+        }
+
+        // 1b. Recovery start immediately after rejected attempt: relative TMPDIR yields an absolute
+        //     --initial-inputs path readable from child_cwd, and transient unlink failure (both 0500
+        //     and 0000 parent dir modes) retains ownership so final RunParticipants teardown removes
+        //     the file once writable again.
+#ifndef _WIN32
+        const std::vector<fs::perms> transient_dir_modes =
+            (::geteuid() != 0)
+                ? std::vector<fs::perms>{fs::perms::owner_read | fs::perms::owner_exec, fs::perms::none}
+                : std::vector<fs::perms>{fs::perms::owner_all};
+#else
+        const std::vector<fs::perms> transient_dir_modes{fs::perms::owner_all};
+#endif
+        for (const fs::perms blocked_mode : transient_dir_modes)
+        {
+            IndividualInitialStartInput in = make_initial_input(dir.path, child_work_dir, false);
+            in.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            const RunPlan plan = plan_individual_initial_run(std::move(in), RunChoices{});
+
+            StopRequests stops;
+            RunControls controls(stops);
+            RunObservers observers;
+            int reval_calls = 0;
+            observers.revalidate_initial_peer = [&] {
+                ++reval_calls;
+                return InitialPeerRevalidation{true, {}};
+            };
+
+            RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+            RunOutcome outcome = planned_outcome(plan);
+            RunOutput output(ctx);
+            fs::path staged_file;
+            {
+                RunParticipants participants(ctx, output, outcome, plan.base);
+                int spawned = 0;
+                CHECK(participants.start_children_with(
+                    "silkit://127.0.0.1:8500", RunParticipants::Which::Others,
+                    [&](std::size_t, const StartTask& task) -> long {
+                        ++spawned;
+                        CHECK(task.working_directory == child_work_dir);
+                        for (std::size_t a = 0; a + 1 < task.arguments.size(); ++a)
+                        {
+                            if (task.arguments[a] == ecu_executable::kInitialInputsArgument)
+                            {
+                                staged_file = process::path_from_utf8(task.arguments[a + 1]);
+                            }
+                        }
+                        CHECK(!staged_file.empty());
+                        CHECK(staged_file.is_absolute());
+                        // Resolving from child_work_dir succeeds because staged_file is absolute.
+                        const fs::path from_child_cwd = task.working_directory / staged_file;
+                        CHECK(fs::exists(from_child_cwd));
+                        return 2002;
+                    },
+                    [](std::size_t, std::size_t) {}, false, 1));
+                CHECK_EQ(reval_calls, 1);
+                CHECK_EQ(spawned, 1);
+                CHECK(fs::exists(staged_file));
+
+#ifndef _WIN32
+                if (::geteuid() != 0)
+                {
+                    fs::permissions(staged_rel_dir, blocked_mode, fs::perm_options::replace);
+                    std::exception_ptr err;
+                    participants.end_children(false, 0, err);
+                    CHECK(!err);
+                    fs::permissions(staged_rel_dir, fs::perms::owner_all, fs::perm_options::replace);
+                    // Unlink was blocked by 0500 / 0000 parent dir; path ownership must remain for destructor retry.
+                    CHECK(fs::exists(staged_file));
+                }
+                else
+                {
+                    std::exception_ptr err;
+                    participants.end_children(false, 0, err);
+                    CHECK(!err);
+                }
+#else
+                (void)blocked_mode;
+                std::exception_ptr err;
+                participants.end_children(false, 0, err);
+                CHECK(!err);
+#endif
+            }
+            CHECK(!fs::exists(staged_file));
+            CHECK_EQ(count_entries(staged_rel_dir), std::size_t{0});
+        }
+    }
+
+    // 2. Runner defense-in-depth: confirm_initial_peer_startup rejects targets without a compatible
+    //    silkit standard control offer (absent control or mismatched wire_version), even when
+    //    initial_inputs are omitted and allow_scenarios is false, followed by a succeeding control peer.
+    for (const int variant : {0, 1, 2})
+    {
+        StartBoundaryDirectory dir;
+        IndividualInitialStartInput in = make_initial_input(dir.path, dir.path, /*required_flag=*/false);
+        if (variant == 0)
+        {
+            in.result.ecu->description.control.reset();
+        }
+        else if (variant == 1)
+        {
+            in.result.ecu->description.control->wire_version = static_cast<int>(control::wire::kVersion) - 1;
+        }
+        RunChoices choices;
+        choices.start_paused = true;
+        choices.allow_scenarios = false;
+        const RunPlan plan = plan_individual_initial_run(std::move(in), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunObservers observers;
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.participants[0].manual = true;
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Diag"}, {});
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 7.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            if (variant == 2)
+            {
+                agent.on_step_begin(now);
+                agent.on_step_end(now);
+            }
+        });
+        std::unique_ptr<control_silkit::AgentTransport> agent_transport;
+        if (variant == 2)
+        {
+            agent_transport = std::make_unique<control_silkit::AgentTransport>(
+                agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 200ms});
+        }
+
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct PeerGuard
+        {
+            RunSamples& samples;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~PeerGuard()
+            {
+                samples.untap();
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{samples, peer, joiner, agent_transport};
+
+        const bool ok = start.wait_for_start(controller, transport);
+        if (variant < 2)
+        {
+            CHECK(!ok);
+            CHECK(controls.phase() != Phase::Running);
+            CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+            CHECK(!outcome.participants[0].initial_sample.has_value());
+            CHECK(controller.is_peer_required_running("Diag"));
+            CHECK(outcome.end.failed_participant == "Diag");
+        }
+        else
+        {
+            CHECK(ok);
+            CHECK(controls.phase() == Phase::Running);
+            CHECK(outcome.participants[0].startup_connection_id != 0);
+            CHECK(outcome.participants[0].initial_sample.has_value());
+            CHECK_EQ(outcome.participants[0].initial_sample->sequence, std::uint64_t{1});
+            CHECK(!controller.is_peer_required_running("Diag"));
+            controller.stop("done");
+        }
+    }
+
+    // 3. Hub::with_live_connection mutual exclusion and both-order Hub connection invalidation vs
+    //    startup obligation commit (including Hub disconnect while SIL Kit PeerStatus is still Running).
+    {
+        // 3a. Direct lock-ordering & mutual exclusion proof on Hub::with_live_connection:
+        //     an in-flight agent_disconnected(H) blocks while with_live_connection holds Hub::mutex_
+        //     and invalidates subsequent with_live_connection calls immediately once released.
+        control::Hub hub;
+        RunSamples samples({"Diag"}, {});
+        samples.tap(hub, 10ms, [] { return SimTime{}; }, false);
+        struct DummyLink : control::AgentLink
+        {
+            std::atomic<bool> ready{true};
+            bool send(const control::Command&) override { return true; }
+            bool is_ready() const noexcept override { return ready.load(std::memory_order_acquire); }
+        };
+        auto link = std::make_shared<DummyLink>();
+        control::PeerHello hello;
+        hello.participant = "Diag";
+        hello.incarnation = "inc-1";
+        control::VariableInfo u_var;
+        u_var.name = "u";
+        u_var.type = control::ValueType::Real;
+        u_var.causality = control::Causality::Output;
+        hello.schema = {u_var};
+        const control::ConnectionId h = hub.agent_connected(hello, link);
+        hub.agent_values(h, control::Snapshot{SimTime{}, 1, {42.0}});
+
+        std::mutex sync_m;
+        std::condition_variable sync_cv;
+        bool inside_commit = false;
+        bool release_commit = false;
+        std::atomic<bool> disconnect_started{false};
+        std::atomic<bool> disconnect_finished{false};
+
+        std::thread commit_thread([&] {
+            const bool ran = hub.with_live_connection("Diag", h, "inc-1", [&] {
+                {
+                    const std::lock_guard lk(sync_m);
+                    inside_commit = true;
+                }
+                sync_cv.notify_all();
+                std::unique_lock lk(sync_m);
+                sync_cv.wait(lk, [&] { return release_commit; });
+                // While Hub::mutex_ is held here, disconnect_thread cannot invalidate H or clear sample.
+                CHECK(!disconnect_finished.load(std::memory_order_acquire));
+                const auto first = samples.current_connection_first_sample(0, "inc-1");
+                CHECK(first != nullptr && first->sequence == 1);
+            });
+            CHECK(ran);
+        });
+
+        {
+            std::unique_lock lk(sync_m);
+            sync_cv.wait(lk, [&] { return inside_commit; });
+        }
+        std::thread disconnect_thread([&] {
+            disconnect_started.store(true, std::memory_order_release);
+            hub.agent_disconnected(h);
+            disconnect_finished.store(true, std::memory_order_release);
+        });
+        CHECK(vehicle_sil::unit::eventually([&] { return disconnect_started.load(std::memory_order_acquire); }, 5s));
+        CHECK(!disconnect_finished.load(std::memory_order_acquire));
+        {
+            const std::lock_guard lk(sync_m);
+            release_commit = true;
+        }
+        sync_cv.notify_all();
+        commit_thread.join();
+        disconnect_thread.join();
+
+        CHECK(disconnect_finished.load(std::memory_order_acquire));
+        CHECK(samples.current_connection_first_sample(0, "inc-1") == nullptr);
+        bool after_disconnect_called = false;
+        CHECK(!hub.with_live_connection("Diag", h, "inc-1", [&] { after_disconnect_called = true; }));
+        CHECK(!after_disconnect_called);
+        samples.untap();
+    }
+
+    // 3b. Both orders on real RunStart + HubTransport + SimulationController:
+    //     - Order A (Hub connection invalidated while SIL Kit PeerStatus is still Running and
+    //       HubTransport LinkInfo is still Connected): startup commit MUST reject (H == 0,
+    //       must_stay_running remains true, Phase::Running never entered).
+    //     - Order B (Hub connection invalidated immediately AFTER startup commit): startup commits
+    //       H != 0, lowers optional obligation to false, enters Phase::Running, and cleanly handles
+    //       the subsequent peer departure.
+    for (const bool disconnect_before_commit : {true, false})
+    {
+        StartBoundaryDirectory dir;
+        RunChoices choices;
+        choices.start_paused = true;
+        const RunPlan plan =
+            plan_individual_initial_run(make_initial_input(dir.path, dir.path, /*required_flag=*/false), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunObservers observers;
+        RunControl* control_ptr = nullptr;
+        if (disconnect_before_commit)
+        {
+            observers.before_startup_commit = [&] {
+                const auto latest = control_ptr->hub().latest_of({"Diag"});
+                CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
+                // Invalidate Hub connection directly while SIL Kit PeerStatus("Diag") stays Running!
+                control_ptr->hub().agent_disconnected(latest.front().connection_id);
+            };
+        }
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.participants[0].manual = true;
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        control_ptr = &control;
+        RunSamples samples({"Diag"}, {});
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 42.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            agent.on_step_end(now);
+        });
+        auto agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 200ms});
+
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct OrderGuard
+        {
+            RunSamples& samples;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~OrderGuard()
+            {
+                samples.untap();
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{samples, peer, joiner, agent_transport};
+
+        const bool ok = start.wait_for_start(controller, transport);
+        if (disconnect_before_commit)
+        {
+            CHECK(!ok);
+            CHECK(controls.phase() != Phase::Running);
+            CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+            CHECK(!outcome.participants[0].initial_sample.has_value());
+            CHECK(controller.is_peer_required_running("Diag"));
+            CHECK(outcome.end.failed_participant == "Diag");
+        }
+        else
+        {
+            CHECK(ok);
+            CHECK(controls.phase() == Phase::Running);
+            const control::ConnectionId committed_h = outcome.participants[0].startup_connection_id;
+            CHECK(committed_h != 0);
+            CHECK(!controller.is_peer_required_running("Diag"));
+
+            // Disconnect immediately after startup commitment: treated as post-startup optional departure.
+            control.hub().agent_disconnected(committed_h);
+            agent_transport.reset();
+            peer.stop("post-commit optional exit");
+            CHECK(controller.runtime().wait_for_peer(
+                "Diag", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Shutdown; },
+                vehicle_sil::test::scaled_timeout(30s)));
+            CHECK(!controller.failed_participant().has_value());
+            controller.stop("done");
+        }
+    }
+
+    // 3b-ii. Exact recheck -> commit_startup_peer_obligation window on real RunStart + HubTransport +
+    //        SimulationController: holding ParticipantRuntime::peers_mutex_ while RunStart enters
+    //        Hub::with_live_connection (acquiring Hub::mutex_ before peers_mutex_) proves that a
+    //        concurrent Hub::agent_disconnected(H) cannot overtake commit_startup_peer_obligation
+    //        and produce a committed startup on an already-disconnected H.
+    {
+#ifdef __linux__
+        const auto linux_thread_is_sleeping = [](long tid) -> bool {
+            if (tid <= 0)
+            {
+                return false;
+            }
+            std::ifstream stat_in("/proc/self/task/" + std::to_string(tid) + "/stat");
+            std::string line;
+            if (!std::getline(stat_in, line))
+            {
+                return false;
+            }
+            const std::size_t rparen = line.rfind(')');
+            return rparen != std::string::npos && rparen + 2 < line.size() && line[rparen + 2] == 'S';
+        };
+#endif
+
+        StartBoundaryDirectory dir;
+        RunChoices choices;
+        choices.start_paused = true;
+        const RunPlan plan =
+            plan_individual_initial_run(make_initial_input(dir.path, dir.path, /*required_flag=*/false), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+
+        std::mutex sync_m;
+        std::condition_variable sync_cv;
+        bool peers_mutex_held = false;
+        bool release_peers_mutex = false;
+        std::atomic<bool> hook_returning{false};
+        std::atomic<bool> disconnect_calling{false};
+        std::atomic<bool> disconnect_finished{false};
+        std::atomic<bool> disconnect_completed_while_peers_held{false};
+        std::atomic<long> runner_tid{0};
+        std::atomic<long> disconnector_tid{0};
+        control::ConnectionId target_h = 0;
+        std::thread peers_holder;
+        std::thread disconnector;
+
+        RunControl* control_ptr = nullptr;
+        SimulationController* controller_ptr = nullptr;
+        RunObservers observers;
+        observers.before_startup_commit = [&] {
+            const auto latest = control_ptr->hub().latest_of({"Diag"});
+            CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
+            target_h = latest.front().connection_id;
+#ifdef __linux__
+            runner_tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_release);
+#endif
+            peers_holder = std::thread([&] {
+                bool held_once = false;
+                static_cast<void>(controller_ptr->runtime().wait_for_peer(
+                    "Diag",
+                    [&](const PeerStatus&) {
+                        if (!held_once)
+                        {
+                            held_once = true;
+                            std::unique_lock lk(sync_m);
+                            peers_mutex_held = true;
+                            sync_cv.notify_all();
+                            const auto max_hold =
+                                std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(2s);
+                            while (!release_peers_mutex && std::chrono::steady_clock::now() < max_hold)
+                            {
+#ifdef __linux__
+                                if (disconnect_calling.load(std::memory_order_acquire) &&
+                                    linux_thread_is_sleeping(disconnector_tid.load(std::memory_order_acquire)))
+                                {
+                                    sync_cv.wait_for(lk, 1ms);
+                                    if (!release_peers_mutex &&
+                                        linux_thread_is_sleeping(disconnector_tid.load(std::memory_order_acquire)))
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                sync_cv.wait_for(lk, 1ms);
+#else
+                                if (disconnect_calling.load(std::memory_order_acquire))
+                                {
+                                    sync_cv.wait_for(lk, 60ms);
+                                    break;
+                                }
+                                sync_cv.wait_for(lk, 2ms);
+#endif
+                            }
+                            if (disconnect_finished.load(std::memory_order_acquire))
+                            {
+                                disconnect_completed_while_peers_held.store(true, std::memory_order_release);
+                            }
+                            peers_mutex_held = false;
+                            release_peers_mutex = true;
+                        }
+                        return true;
+                    },
+                    vehicle_sil::test::scaled_timeout(30s)));
+            });
+
+            {
+                std::unique_lock lk(sync_m);
+                sync_cv.wait(lk, [&] { return peers_mutex_held; });
+            }
+
+            disconnector = std::thread([&] {
+#ifdef __linux__
+                disconnector_tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_release);
+                static_cast<void>(vehicle_sil::unit::eventually(
+                    [&] {
+                        const long rtid = runner_tid.load(std::memory_order_acquire);
+                        if (!hook_returning.load(std::memory_order_acquire) || !linux_thread_is_sleeping(rtid))
+                        {
+                            return false;
+                        }
+                        std::unique_lock lk(sync_m);
+                        sync_cv.wait_for(lk, 2ms, [&] { return release_peers_mutex; });
+                        return linux_thread_is_sleeping(rtid);
+                    },
+                    500ms));
+#else
+                static_cast<void>(vehicle_sil::unit::eventually(
+                    [&] { return hook_returning.load(std::memory_order_acquire); }, 200ms));
+                {
+                    std::unique_lock lk(sync_m);
+                    sync_cv.wait_for(lk, 20ms, [&] { return release_peers_mutex; });
+                }
+#endif
+                disconnect_calling.store(true, std::memory_order_release);
+                sync_cv.notify_all();
+                control_ptr->hub().agent_disconnected(target_h);
+                {
+                    const std::lock_guard lk(sync_m);
+                    disconnect_finished.store(true, std::memory_order_release);
+                    if (peers_mutex_held)
+                    {
+                        disconnect_completed_while_peers_held.store(true, std::memory_order_release);
+                    }
+                    release_peers_mutex = true;
+                }
+                sync_cv.notify_all();
+            });
+
+            hook_returning.store(true, std::memory_order_release);
+        };
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.participants[0].manual = true;
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        control_ptr = &control;
+        RunSamples samples({"Diag"}, {});
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller_ptr = &controller;
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 42.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            agent.on_step_end(now);
+        });
+        auto agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 200ms});
+
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct WindowRaceGuard
+        {
+            std::mutex& sync_m;
+            std::condition_variable& sync_cv;
+            bool& release_peers_mutex;
+            std::thread& peers_holder;
+            std::thread& disconnector;
+            RunSamples& samples;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~WindowRaceGuard()
+            {
+                {
+                    const std::lock_guard lk(sync_m);
+                    release_peers_mutex = true;
+                }
+                sync_cv.notify_all();
+                if (peers_holder.joinable())
+                {
+                    peers_holder.join();
+                }
+                if (disconnector.joinable())
+                {
+                    disconnector.join();
+                }
+                samples.untap();
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{sync_m, sync_cv, release_peers_mutex, peers_holder, disconnector, samples, peer, joiner,
+                agent_transport};
+
+        const bool ok = start.wait_for_start(controller, transport);
+        if (peers_holder.joinable())
+        {
+            peers_holder.join();
+        }
+        if (disconnector.joinable())
+        {
+            disconnector.join();
+        }
+        CHECK(disconnect_finished.load(std::memory_order_acquire));
+        // If agent_disconnected(H) completed while peers_mutex_ was still held (before
+        // commit_startup_peer_obligation could acquire peers_mutex_), startup MUST NOT commit H!
+        CHECK(!(ok && disconnect_completed_while_peers_held.load(std::memory_order_acquire)));
+        if (ok)
+        {
+            CHECK_EQ(outcome.participants[0].startup_connection_id, target_h);
+            CHECK(!controller.is_peer_required_running("Diag"));
+            controller.stop("done");
+        }
+        else
+        {
+            CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+            CHECK(controller.is_peer_required_running("Diag"));
+        }
+    }
+
+    // 3b-iii. Hub live-connection & AgentLink::is_ready() verification inside with_live_connection:
+    //         even when HubTransport::links() still shows confirmed_h Connected/ready and RunSamples
+    //         still holds a (0 ns, seq 1) sample for confirmed_incarnation, invalidating the Hub
+    //         connection (or rotating to an unready AgentLink) rejects startup commitment (H == 0).
+    for (const bool rotate_to_unready_link : {false, true})
+    {
+        struct UnreadyReplacementLink : control::AgentLink
+        {
+            bool send(const control::Command&) override { return false; }
+            bool is_ready() const noexcept override { return false; }
+        };
+
+        StartBoundaryDirectory dir;
+        RunChoices choices;
+        choices.start_paused = true;
+        const RunPlan plan =
+            plan_individual_initial_run(make_initial_input(dir.path, dir.path, /*required_flag=*/false), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        RunControl* control_ptr = nullptr;
+        RunSamples* samples_ptr = nullptr;
+        auto replacement_link = std::make_shared<UnreadyReplacementLink>();
+        RunObservers observers;
+        observers.before_startup_commit = [&] {
+            const auto latest = control_ptr->hub().latest_of({"Diag"});
+            CHECK(!latest.empty() && latest.front().connected && latest.front().connection_id != 0);
+            if (!rotate_to_unready_link)
+            {
+                // Untap RunSamples first so current_connection_first_sample stays non-null (0 ns, seq 1)
+                // while HubTransport::links() also stays Connected/ready on confirmed_h: only
+                // Hub::with_live_connection observes that confirmed_h was disconnected on Hub!
+                samples_ptr->untap();
+                control_ptr->hub().agent_disconnected(latest.front().connection_id);
+            }
+            else
+            {
+                control::PeerHello replacement_hello;
+                replacement_hello.participant = "Diag";
+                replacement_hello.incarnation = latest.front().incarnation;
+                control::VariableInfo sig_var;
+                sig_var.name = "sig";
+                sig_var.type = control::ValueType::Real;
+                sig_var.causality = control::Causality::Output;
+                replacement_hello.schema = {sig_var};
+                const control::ConnectionId h2 =
+                    control_ptr->hub().agent_connected(replacement_hello, replacement_link);
+                CHECK(h2 != latest.front().connection_id);
+                control_ptr->hub().agent_values(h2, control::Snapshot{SimTime{}, 1, {42.0}});
+            }
+        };
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.participants[0].manual = true;
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        control_ptr = &control;
+        RunSamples samples({"Diag"}, {});
+        samples_ptr = &samples;
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 42.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            agent.on_step_end(now);
+        });
+        auto agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 200ms});
+
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct UnreadyGuard
+        {
+            RunSamples& samples;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~UnreadyGuard()
+            {
+                samples.untap();
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{samples, peer, joiner, agent_transport};
+
+        CHECK(!start.wait_for_start(controller, transport));
+        CHECK(controls.phase() != Phase::Running);
+        CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+        CHECK(!outcome.participants[0].initial_sample.has_value());
+        CHECK(controller.is_peer_required_running("Diag"));
+        CHECK(outcome.end.failed_participant == "Diag");
+    }
+
+    // 3c. Child process exit race at startup commit boundary while Hub connection H and SIL Kit
+    //     PeerStatus("Diag") are still Connected/Running: startup commit rejects with H == 0,
+    //     records ExitedBeforeStart, and leaves must_stay_running untouched.
+    {
+        StartBoundaryDirectory dir;
+        const fs::path pid_file = dir.path / "diag_race.pid";
+        IndividualInitialStartInput in = make_initial_input(dir.path, dir.path, /*required_flag=*/false);
+        in.effective_participant.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file",
+                                            process::utf8_from_path(pid_file), "--on-stop", "7", "--sleep-ms",
+                                            "600000"};
+        RunChoices choices;
+        choices.start_paused = true;
+        const RunPlan plan = plan_individual_initial_run(std::move(in), choices);
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false);
+        controls.set_time_lock({});
+        long child_pid = 0;
+        RunObservers observers;
+        observers.before_startup_commit = [&] {
+            CHECK(child_pid > 0);
+#ifdef _WIN32
+            HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(child_pid));
+            CHECK(h != nullptr);
+            CHECK(TerminateProcess(h, 7) != 0);
+            CHECK(WaitForSingleObject(h, static_cast<DWORD>(vehicle_sil::test::scaled_timeout(30s).count())) ==
+                  WAIT_OBJECT_0);
+            CloseHandle(h);
+#else
+            CHECK(::kill(static_cast<pid_t>(child_pid), SIGTERM) == 0);
+            CHECK(vehicle_sil::test::wait_gone(child_pid, 30s));
+#endif
+        };
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Diag"}, {});
+        samples.tap(control.hub(), 10ms, [] { return SimTime{}; }, false);
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants,
+                       fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Diag"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        ctrlOpts.autonomous_participants = true;
+        SimulationController controller(ctrlOpts);
+        controller.guard_from(SimTime{});
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+        child_pid = vehicle_sil::test::read_pid(process::utf8_from_path(pid_file), 20s);
+        CHECK(child_pid > 0);
+
+        ParticipantRuntimeOptions peerOpts;
+        peerOpts.participant_name = "Diag";
+        peerOpts.registry_uri = registry.uri;
+        peerOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        peerOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        peerOpts.wait_for_controller_ready = "SimulationController";
+        ParticipantRuntime peer(peerOpts);
+        control::Agent agent;
+        double sig = 42.0;
+        agent.output("sig", &sig);
+        peer.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            agent.on_step_end(now);
+        });
+        auto agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, peer, control_silkit::AgentTransportOptions{.step = 10ms, .last_word_wait = 200ms});
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        struct ChildRaceGuard
+        {
+            RunSamples& samples;
+            RunParticipants& participants;
+            ParticipantRuntime& peer;
+            std::thread& joiner;
+            std::unique_ptr<control_silkit::AgentTransport>& transport;
+            ~ChildRaceGuard()
+            {
+                samples.untap();
+                std::exception_ptr end_err;
+                participants.end_children(false, 0, end_err);
+                peer.request_stop("done");
+                if (joiner.joinable())
+                {
+                    joiner.join();
+                }
+                transport.reset();
+                peer.stop("done");
+            }
+        } guard{samples, participants, peer, joiner, agent_transport};
+
+        CHECK(!start.wait_for_start(controller, transport));
+        CHECK(controls.phase() != Phase::Running);
+        CHECK_EQ(outcome.participants[0].startup_connection_id, control::ConnectionId{0});
+        CHECK(!outcome.participants[0].initial_sample.has_value());
+        CHECK(outcome.participants[0].ending == Ending::ExitedBeforeStart);
+        CHECK(controller.is_peer_required_running("Diag"));
     }
 }

@@ -84,7 +84,7 @@ bool has_code(const std::vector<Finding>& findings, const std::string& code,
 
 std::string make_can_ecu_json(const std::string& name, std::int64_t step_ms, const std::string& net_name,
                               std::optional<int> j1939_addr = std::nullopt, bool with_map = true,
-                              bool with_initial_inputs = false, bool with_control = false)
+                              bool with_initial_inputs = false, bool with_control = true)
 {
     std::string features = "[";
     bool first_feat = true;
@@ -638,7 +638,9 @@ TEST_CASE(peer_start_x_y_explicit_multiport_wrong_kind_and_reserved_args)
     write_text(multi_dir / "desc.json",
                "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
                    "\",\"name\":\"Multi\",\"step_ns\":10000000,\"features\":[\"map-network\"],"
-                   "\"networks\":["
+                   "\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+                   std::to_string(control::wire::kVersion) +
+                   "},\"networks\":["
                    "{\"name\":\"C0\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]},"
                    "{\"name\":\"C1\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]},"
                    "{\"name\":\"C2\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}"
@@ -1515,6 +1517,176 @@ TEST_CASE(peer_start_vehicle_symlink_base_pinning_selection_replay_and_path_shad
         CHECK(recovered.ready());
         CHECK(fs::equivalent(recovered.prepared->result.executable, work_dir / bare_name));
     }
+
+    // 1d. Search-path symlink shadowing to the same canonical target binary while the originally
+    //     resolved launch path is replaced with an unverified file: both describe_single_participant
+    //     and revalidate_prepared_individual_start must reject with executable-changed (while
+    //     relative and absolute default_base spellings on unchanged paths never false-positive).
+    {
+        const fs::path shadow_root = root / "symlink_shadow_swap";
+        const fs::path good_dir = shadow_root / "good";
+        const fs::path early_path_dir = shadow_root / "early_bin";
+        const fs::path late_path_dir = shadow_root / "late_bin";
+        const fs::path peer_shadow_dir = shadow_root / "peer_work";
+        const std::string sym_cmd = "sil_sym_shadow_ecu";
+        const fs::path good_target = copy_helper(good_dir, "good_ecu_bin");
+        fs::create_directories(early_path_dir);
+        fs::create_directories(late_path_dir);
+        fs::create_directories(peer_shadow_dir);
+
+        const fs::path late_link = late_path_dir / sym_cmd;
+        fs::create_symlink(good_target, late_link);
+        write_text(peer_shadow_dir / "desc.json", make_can_ecu_json("SymShadow", 10, "CAN0"));
+        write_text(peer_shadow_dir / "peer.yaml",
+                   "vehicle_sil_peer: 1\nname: SymShadow\ncommand: [" + sym_cmd + ", --out-file, desc.json]\n");
+
+        const std::string shadow_path = process::utf8_from_path(early_path_dir) + ":" +
+                                        process::utf8_from_path(late_path_dir) +
+                                        (saved_path.empty() ? "" : ":" + saved_path);
+        ::setenv("PATH", shadow_path.c_str(), 1);
+
+        const auto replace_launch_path_with_unverified_script = [](const fs::path& target_path) {
+            fs::remove(target_path);
+            write_text(target_path, "#!/bin/sh\nexit 77\n");
+            fs::permissions(target_path, fs::perms::owner_all);
+        };
+        const auto restore_late_symlink = [&]() {
+            fs::remove(peer_shadow_dir / sym_cmd);
+            fs::remove(early_path_dir / sym_cmd);
+            fs::remove(late_link);
+            fs::create_symlink(good_target, late_link);
+        };
+
+        // Direct describe_single_participant with relative default_base on an unchanged ./local_ecu
+        // succeeds without false-positive executable-changed.
+        {
+            const fs::path local_exe = copy_helper(peer_shadow_dir, "local_rel_ecu");
+            std::error_code rel_ec;
+            const fs::path rel_base = fs::relative(peer_shadow_dir, fs::current_path(rel_ec), rel_ec);
+            const fs::path use_base = (!rel_ec && !rel_base.empty()) ? rel_base : peer_shadow_dir;
+
+            ParticipantConfig local_p;
+            local_p.name = "SymShadow";
+            local_p.command = {"./" + local_exe.filename().string(), "--out-file", "desc.json"};
+            local_p.enabled = true;
+            local_p.valid = true;
+            local_p.describe = true;
+            const SingleDescribeOutcome ok_rel =
+                describe_single_participant(local_p, use_base, describe_by_running(5000ms, use_base));
+            CHECK(ok_rel.result.status == ParticipantStatus::Described);
+            CHECK(!has_code(ok_rel.findings, "executable-changed", Severity::Error));
+
+            // Bare command on PATH shadowed mid-describe by base_dir/<cmd> -> good_target while
+            // late_link is replaced with an unverified script rejects with executable-changed.
+            ParticipantConfig bare_p;
+            bare_p.name = "SymShadow";
+            bare_p.command = {sym_cmd, "--out-file", "desc.json"};
+            bare_p.enabled = true;
+            bare_p.valid = true;
+            bare_p.describe = true;
+            const DescribeSource live_rel = describe_by_running(5000ms, use_base);
+            const SingleDescribeOutcome swapped_mid_desc = describe_single_participant(
+                bare_p, use_base,
+                [&](const ParticipantConfig& p, const fs::path& exe,
+                    const std::vector<std::string>& args) -> std::optional<DescribeRun> {
+                    auto r = live_rel(p, exe, args);
+                    fs::create_symlink(good_target, peer_shadow_dir / sym_cmd);
+                    replace_launch_path_with_unverified_script(late_link);
+                    return r;
+                });
+            CHECK(swapped_mid_desc.result.status == ParticipantStatus::Failed);
+            CHECK(has_code(swapped_mid_desc.findings, "executable-changed", Severity::Error));
+            restore_late_symlink();
+        }
+
+        // Pre-spawn revalidation: unchanged relative and absolute default_base succeed, while
+        // shadowing via either base_dir/<cmd> -> good_target or early_path_dir/<cmd> -> good_target
+        // coupled with replacement of late_link rejects with executable-changed.
+        {
+            IndividualStartRequest req;
+            req.unregistered_peer_path = process::utf8_from_path(peer_shadow_dir / "peer.yaml");
+            const IndividualStartPreparation prep = prepare_individual_start(req);
+            CHECK(prep.ready());
+            CHECK(process::shown_path(prep.prepared->result.executable) == process::shown_path(late_link));
+
+            IndividualRevalidationContext rev_abs;
+            rev_abs.default_base = peer_shadow_dir;
+            CHECK(revalidate_prepared_individual_start(*prep.prepared, rev_abs).ok);
+
+            std::error_code rel_ec;
+            const fs::path rel_peer_dir = fs::relative(peer_shadow_dir, fs::current_path(rel_ec), rel_ec);
+            if (!rel_ec && !rel_peer_dir.empty() && rel_peer_dir.is_relative())
+            {
+                IndividualRevalidationContext rev_rel;
+                rev_rel.default_base = rel_peer_dir;
+                CHECK(revalidate_prepared_individual_start(*prep.prepared, rev_rel).ok);
+            }
+
+            // Shadow 1: higher-precedence base_dir/<cmd> symlink to good_target + replace late_link.
+            fs::create_symlink(good_target, peer_shadow_dir / sym_cmd);
+            replace_launch_path_with_unverified_script(late_link);
+            const IndividualRevalidationResult rej_base =
+                revalidate_prepared_individual_start(*prep.prepared, rev_abs);
+            CHECK(!rej_base.ok);
+            CHECK(has_code(rej_base.findings, "executable-changed", Severity::Error));
+            restore_late_symlink();
+
+            // Shadow 2: earlier PATH entry symlink to good_target + replace late_link.
+            fs::create_symlink(good_target, early_path_dir / sym_cmd);
+            replace_launch_path_with_unverified_script(late_link);
+            const IndividualRevalidationResult rej_path =
+                revalidate_prepared_individual_start(*prep.prepared, rev_abs);
+            CHECK(!rej_path.ok);
+            CHECK(has_code(rej_path.findings, "executable-changed", Severity::Error));
+
+            // Restoring original symlink recovers revalidation and fresh preparation.
+            restore_late_symlink();
+            CHECK(revalidate_prepared_individual_start(*prep.prepared, rev_abs).ok);
+            const IndividualStartPreparation fresh = prepare_individual_start(req);
+            CHECK(fresh.ready());
+            CHECK(revalidate_prepared_individual_start(*fresh.prepared, rev_abs).ok);
+        }
+
+        // SelectionRequired binds the resolved launch path: an earlier PATH entry symlink to the same
+        // good_target plus replacement of late_link must reject the resubmitted expected_selection
+        // with selection-stale before any --describe, even though the file identity is unchanged.
+        {
+            IndividualStartRequest req_sel;
+            req_sel.vehicle_config_path = process::utf8_from_path(dir_a / "sim.yaml");
+            req_sel.unregistered_peer_path = process::utf8_from_path(peer_shadow_dir / "peer.yaml");
+            const IndividualStartPreparation sel = prepare_individual_start(req_sel);
+            CHECK(sel.status == IndividualStartStatus::SelectionRequired);
+            CHECK(sel.selection_prerequisite.has_value());
+            if (sel.selection_prerequisite)
+            {
+                CHECK(process::shown_path(process::path_from_utf8(sel.selection_prerequisite->executable_path)) ==
+                      process::shown_path(late_link));
+            }
+
+            IndividualStartRequest resubmit = req_sel;
+            resubmit.expected_selection = sel.selection_prerequisite;
+            resubmit.explicit_assignments = {{"CAN0", "Bus1"}};
+
+            fs::create_symlink(good_target, early_path_dir / sym_cmd);
+            replace_launch_path_with_unverified_script(late_link);
+            {
+                DescribeSpy spy;
+                IndividualStartOptions opts;
+                opts.describe = spy.wrap(describe_by_running(5000ms, peer_shadow_dir));
+                const IndividualStartPreparation stale = prepare_individual_start(resubmit, opts);
+                CHECK(stale.status == IndividualStartStatus::Rejected);
+                CHECK(has_code(stale.findings, "selection-stale", Severity::Error));
+                CHECK_EQ(spy.calls, std::size_t{0});
+            }
+
+            // Restoring the original launch path accepts the selection, and a fresh prepare succeeds.
+            restore_late_symlink();
+            const IndividualStartPreparation restored = prepare_individual_start(resubmit);
+            CHECK(restored.ready());
+            const IndividualStartPreparation fresh_sel = prepare_individual_start(req_sel);
+            CHECK(fresh_sel.status == IndividualStartStatus::SelectionRequired);
+        }
+    }
 #endif
 }
 
@@ -2088,5 +2260,90 @@ TEST_CASE(peer_start_initial_run_entry_validates_interrupts_usage_and_feature_ga
         CHECK(has_code(res.preparation.findings, "feature-unsupported", Severity::Error));
         CHECK(res.report.result() == RunResult::CheckFailed);
         CHECK_EQ(res.report.exit_code(), 1);
+    }
+
+    // 4. Executable advertising autonomous-batch-start without a compatible silkit control link
+    //    (control omitted/null, non-silkit transport, or incompatible wire_version) is rejected
+    //    before any child spawn (and before SelectionRequired on multi-bus vehicles), even when
+    //    initial_inputs is omitted, sampling is default, and allow_scenarios is false.
+    {
+        const fs::path veh_dir = root / "two_bus_vehicle";
+        const fs::path two_bus_cfg = veh_dir / "two_bus.yaml";
+        write_text(two_bus_cfg,
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - { name: BusA, kind: can }\n"
+                   "  - { name: BusB, kind: can }\n"
+                   "participants:\n"
+                   "  - { peer: ../diag/peer.yaml, enabled: false }\n");
+
+        const auto make_autonomous_desc = [](const std::string& control_field) {
+            return "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+                   "\",\"name\":\"Diag\",\"step_ns\":10000000,"
+                   "\"features\":[\"map-network\",\"sample-every-step\",\"autonomous-batch-start\"],"
+                   "\"networks\":[{\"name\":\"CAN0\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}],"
+                   "\"variables\":[]" +
+                   control_field + "}";
+        };
+
+        const std::vector<std::string> bad_controls = {
+            "",
+            ",\"control\":null",
+            ",\"control\":{\"transport\":\"custom\",\"wire_version\":" +
+                std::to_string(control::wire::kVersion) + "}",
+            ",\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+                std::to_string(control::wire::kVersion - 1) + "}",
+            ",\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+                std::to_string(control::wire::kVersion + 1) + "}",
+        };
+        for (const std::string& ctrl : bad_controls)
+        {
+            write_text(peer_dir / "desc.json", make_autonomous_desc(ctrl));
+
+            // Standalone initial run (initial_inputs empty, default sampling, allow_scenarios=false).
+            DescribeSpy spy;
+            IndividualStartRequest solo_req;
+            solo_req.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            IndividualInitialRunOptions opts;
+            opts.prepare.describe = spy.wrap(describe_by_running(5000ms, peer_dir));
+            const IndividualInitialRunResult solo_res = run_initial_individual_peer(solo_req, {}, {}, {}, {}, opts);
+            CHECK_EQ(spy.calls, std::size_t{1});
+            CHECK(solo_res.preparation.status == IndividualStartStatus::Rejected);
+            CHECK(has_code(solo_res.preparation.findings, "control-link-unsupported", Severity::Error));
+            CHECK(solo_res.report.result() == RunResult::CheckFailed);
+            CHECK_EQ(solo_res.report.exit_code(), 1);
+            CHECK(!solo_res.report.run.has_value());
+
+            // 2-bus vehicle (without explicit bus selection): must reject immediately rather than
+            // returning SelectionRequired for an incompatible executable.
+            IndividualStartRequest two_bus_req;
+            two_bus_req.vehicle_config_path = process::utf8_from_path(two_bus_cfg);
+            two_bus_req.registered_name = "Diag";
+            const IndividualStartPreparation two_bus_prep = prepare_individual_start(two_bus_req);
+            CHECK(two_bus_prep.status == IndividualStartStatus::Rejected);
+            CHECK(has_code(two_bus_prep.findings, "control-link-unsupported", Severity::Error));
+        }
+
+        // Restoring a compatible silkit control offer (even with empty variables and wire_revision 0,
+        // and initial_inputs omitted) succeeds cleanly on standalone preparation and reaches
+        // SelectionRequired -> Ready on the 2-bus vehicle.
+        write_text(peer_dir / "desc.json",
+                   make_autonomous_desc(",\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+                                        std::to_string(control::wire::kVersion) + ",\"wire_revision\":0}"));
+        {
+            IndividualStartRequest solo_ok;
+            solo_ok.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            const IndividualStartPreparation prep_ok = prepare_individual_start(solo_ok);
+            CHECK(prep_ok.ready());
+
+            IndividualStartRequest two_bus_sel;
+            two_bus_sel.vehicle_config_path = process::utf8_from_path(two_bus_cfg);
+            two_bus_sel.registered_name = "Diag";
+            const IndividualStartPreparation prep_sel = prepare_individual_start(two_bus_sel);
+            CHECK(prep_sel.status == IndividualStartStatus::SelectionRequired);
+            two_bus_sel.expected_selection = prep_sel.selection_prerequisite;
+            two_bus_sel.explicit_assignments = {{"CAN0", "BusA"}};
+            CHECK(prepare_individual_start(two_bus_sel).ready());
+        }
     }
 }
