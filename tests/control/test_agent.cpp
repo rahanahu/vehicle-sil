@@ -2211,3 +2211,63 @@ TEST_CASE(agent_initial_inputs_reports_position_and_name_on_std_and_non_std_sett
         CHECK_EQ(calls_2, 0);
     }
 }
+
+TEST_CASE(control_check_write_against_info_matches_agent_check_boundaries)
+{
+    using control::detail::WriteCheckError;
+    using control::detail::check_write_against_info;
+
+    const auto make_info = [](std::string name, ValueType type, Causality causality = Causality::Input,
+                              std::optional<double> min = std::nullopt, std::optional<double> max = std::nullopt,
+                              std::vector<EnumItem> items = {}) {
+        VariableInfo info;
+        info.name = std::move(name);
+        info.type = type;
+        info.causality = causality;
+        info.min = min;
+        info.max = max;
+        info.items = std::move(items);
+        return info;
+    };
+
+    const VariableInfo ro = make_info("ro", ValueType::Real, Causality::Output);
+    const VariableInfo b = make_info("b", ValueType::Bool);
+    const VariableInfo e = make_info("e", ValueType::Enum, Causality::Parameter, std::nullopt, std::nullopt,
+                                     {{"off", 0}, {"on", 1}});
+    const VariableInfo i_big = make_info("i_big", ValueType::Integer, Causality::Input, -9007199254740992.0,
+                                         9007199254740992.0);
+    const VariableInfo i_empty = make_info("i_empty", ValueType::Integer, Causality::Input, 0.2, 0.8);
+    const VariableInfo i_all = make_info("i_all", ValueType::Integer);
+    const VariableInfo r = make_info("r", ValueType::Real, Causality::Input, -10.0, 10.0);
+
+    Value norm;
+    const auto ro_err = check_write_against_info(ro, 1.0, norm);
+    CHECK(ro_err.has_value() && ro_err->kind == WriteCheckError::NotWritable);
+
+    CHECK(!check_write_against_info(b, true, norm).has_value());
+    CHECK(std::get<bool>(norm) == true);
+    CHECK(check_write_against_info(b, std::int64_t{1}, norm)->kind == WriteCheckError::Type);
+
+    // Exact-integer double accepted for Enum and Integer, normalized to int64_t.
+    CHECK(!check_write_against_info(e, 1.0, norm).has_value());
+    CHECK_EQ(std::get<std::int64_t>(norm), std::int64_t{1});
+    CHECK(check_write_against_info(e, 1.5, norm)->kind == WriteCheckError::Type);
+    CHECK(check_write_against_info(e, std::int64_t{2}, norm)->kind == WriteCheckError::Value);
+
+    constexpr std::int64_t kTwoPow53 = 9007199254740992LL;
+    CHECK(!check_write_against_info(i_big, static_cast<double>(kTwoPow53), norm).has_value());
+    CHECK_EQ(std::get<std::int64_t>(norm), kTwoPow53);
+    CHECK(check_write_against_info(i_big, kTwoPow53 + 1, norm)->kind == WriteCheckError::Value);
+
+    CHECK(check_write_against_info(i_empty, 0.0, norm)->kind == WriteCheckError::Value);
+
+    CHECK(!check_write_against_info(i_all, std::numeric_limits<std::int64_t>::lowest(), norm).has_value());
+    CHECK(!check_write_against_info(i_all, std::numeric_limits<std::int64_t>::max(), norm).has_value());
+    CHECK(!check_write_against_info(i_all, -9223372036854775808.0, norm).has_value());
+    CHECK(check_write_against_info(i_all, 9223372036854775808.0, norm)->kind == WriteCheckError::Type);
+
+    CHECK(!check_write_against_info(r, std::int64_t{5}, norm).has_value());
+    CHECK(std::get<double>(norm) == 5.0);
+    CHECK(check_write_against_info(r, std::numeric_limits<double>::quiet_NaN(), norm)->kind == WriteCheckError::Type);
+    CHECK(check_write_against_info(r, 10.5, norm)->kind == WriteCheckError::Value);
+}

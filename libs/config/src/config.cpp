@@ -60,6 +60,23 @@ bool all_ascii(const std::string& text)
     return std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
 }
 
+bool is_valid_map_network_key(std::string_view name) noexcept
+{
+    return !name.empty() && name.front() != '-' && name.find('=') == std::string_view::npos;
+}
+
+bool is_valid_network_name_text(std::string_view text) noexcept
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    const bool hasControl = std::any_of(text.begin(), text.end(), [](char c) {
+        return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
+    });
+    return !hasControl && vehicle_sil::detail::is_utf8(text);
+}
+
 std::string_view launcher_argument(std::string_view argument)
 {
     for (const std::string_view reserved : kLauncherArguments)
@@ -528,6 +545,24 @@ std::optional<PeerConfig> Reader::read_peer()
     return peer;
 }
 
+bool Reader::check_standalone_peer_arguments(const PeerConfig& peer)
+{
+    ParticipantConfig tmp;
+    tmp.name = peer.name;
+    tmp.command = peer.command;
+    tmp.describe = true;
+    tmp.command_line = root_.location.line;
+    for (const detail::YamlMapEntry& entry : root_.mapping_entries)
+    {
+        if (entry.key == "command")
+        {
+            tmp.command_line = entry.key_location.line;
+            break;
+        }
+    }
+    return check_arguments("", tmp.name, tmp);
+}
+
 } // namespace reader
 
 namespace {
@@ -793,7 +828,9 @@ std::optional<Finding> inherited_listen_variable(const SimulationConfig& config,
                    0, "", ""};
 }
 
-PeerRead read_peer_config(std::string_view text)
+namespace {
+
+PeerRead read_peer_config_impl(std::string_view text, bool check_standard_arguments)
 {
     PeerRead out;
     if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
@@ -834,11 +871,15 @@ PeerRead read_peer_config(std::string_view text)
     }
     reader::Reader reader(*contract.root, contract.errors, /*json_mode=*/false, out.findings);
     out.peer = reader.read_peer();
+    if (check_standard_arguments && out.peer && !reader.check_standalone_peer_arguments(*out.peer))
+    {
+        out.peer.reset();
+    }
     return out;
 }
 
-ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides, ConfigInputFormat format,
-                       const PeerFileReader& read_peer)
+ConfigRead read_config_impl(std::string_view text, const EnabledOverrides& overrides, ConfigInputFormat format,
+                            const PeerFileReader& read_peer, bool require_enabled_participant)
 {
     ConfigRead out;
     if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
@@ -894,9 +935,54 @@ ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides,
         }
         reader::note_unchecked_network_names(*out.config, out.findings);
         reader::note_unchecked_j1939_nodes(*out.config, out.findings);
-        check_required(*out.config, out.findings);
+        if (require_enabled_participant)
+        {
+            check_required(*out.config, out.findings);
+        }
     }
     return out;
+}
+
+} // namespace
+
+PeerRead read_peer_config(std::string_view text)
+{
+    return read_peer_config_impl(text, /*check_standard_arguments=*/false);
+}
+
+PeerRead read_standalone_peer_config(std::string_view text)
+{
+    return read_peer_config_impl(text, /*check_standard_arguments=*/true);
+}
+
+ParticipantConfig make_standalone_participant(const PeerConfig& peer, const PeerDocument& document)
+{
+    ParticipantConfig p;
+    p.name = peer.name;
+    p.command = peer.command;
+    p.describe = true;
+    p.required = false;
+    p.enabled = true;
+    p.left_out_by_variant = false;
+    p.manual = false;
+    p.role = ParticipantRole::Ecu;
+    p.peer_file = document.file;
+    p.peer_resolved_path = document.resolved_path;
+    p.base_dir = document.base_dir;
+    p.valid = !p.name.empty() && !p.command.empty();
+    return p;
+}
+
+ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides, ConfigInputFormat format,
+                       const PeerFileReader& read_peer)
+{
+    return read_config_impl(text, overrides, format, read_peer, /*require_enabled_participant=*/true);
+}
+
+ConfigRead read_config_for_individual_start(std::string_view text, const EnabledOverrides& overrides,
+                                            ConfigInputFormat format, const PeerFileReader& read_peer)
+{
+    return read_config_impl(text, overrides, format, read_peer, /*require_enabled_participant=*/false);
 }
 
 std::optional<Finding> executable_finding(const ParticipantConfig& participant, const std::filesystem::path& path,

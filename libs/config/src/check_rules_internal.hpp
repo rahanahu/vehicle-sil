@@ -75,11 +75,27 @@ struct Rules
     /// The networks that --connect connects to a real bus: their bridge (bridge_participant()) is
     /// on them, though it is not a participant of the file.
     std::set<std::string> outside{};
+    /// Optional parallel per-finding structured key (same length as `out`), populated only when the
+    /// caller requests --strict pre-existing warning subtraction; nullptr on all normal paths.
+    std::vector<std::string>* finding_keys = nullptr;
 
     void add(Severity severity, const char* code, std::size_t line, std::string message, const std::string& participant,
-             const std::string& network) const
+             const std::string& network, std::string key = {}) const
     {
+        if (finding_keys != nullptr)
+        {
+            finding_keys->push_back(key.empty() ? message : std::move(key));
+        }
         out.push_back(Finding{severity, code, std::move(message), line, participant, network});
+    }
+
+    void add(Finding finding, std::string key = {}) const
+    {
+        if (finding_keys != nullptr)
+        {
+            finding_keys->push_back(key.empty() ? finding.message : std::move(key));
+        }
+        out.push_back(std::move(finding));
     }
 };
 
@@ -136,5 +152,24 @@ void check_can_network(const Rules& rules, const NetworkConfig& network, const s
 
 /// The network `network` (of a valid kind): who is on it, then the rules of its kind.
 void check_network(const Rules& rules, const NetworkConfig& network);
+
+/// Mode for scoped participant checking (C-plan).
+enum class ParticipantCheckScope
+{
+    All,         ///< bulk check_participants(): check every participant and every network
+    SingleIndex, ///< individual Start: check only `target_index` in participant phase, all networks in network phase
+    None,        ///< baseline warning diff under --strict: skip participant phase, run network phase only
+};
+
+/// Shared core of check_participants() and individual Start scoped evaluation.
+/// When `finding_keys` is non-null, appends one structured comparison key per emitted finding
+/// (used lazily by --strict pre-existing warning subtraction without parsing English messages).
+[[nodiscard]] std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
+                                                             const std::vector<ParticipantResult>& results,
+                                                             std::string_view launcher_version,
+                                                             std::span<const std::string> outside,
+                                                             ParticipantCheckScope scope,
+                                                             std::size_t target_index = 0,
+                                                             std::vector<std::string>* finding_keys = nullptr);
 
 } // namespace vehicle_sil::config::check_rules

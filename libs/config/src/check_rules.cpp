@@ -292,8 +292,13 @@ DescribeOutcome interpret_describe(const ParticipantConfig& participant, const D
     }
 }
 
-std::vector<Finding> check_participants(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
-                                        std::string_view launcher_version, std::span<const std::string> outside)
+namespace check_rules {
+
+std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
+                                               const std::vector<ParticipantResult>& results,
+                                               std::string_view launcher_version, std::span<const std::string> outside,
+                                               ParticipantCheckScope scope, std::size_t target_index,
+                                               std::vector<std::string>* finding_keys)
 {
     std::vector<Finding> out;
     std::map<std::string, const NetworkConfig*> networks;
@@ -313,16 +318,17 @@ std::vector<Finding> check_participants(const SimulationConfig& config, const st
         }
         return false;
     };
-    check_rules::Rules rules{config, results, out};
+    Rules rules{config, results, out};
     rules.launcher_version = std::string(launcher_version);
     rules.outside.insert(outside.begin(), outside.end());
+    rules.finding_keys = finding_keys;
     rules.seen.resize(config.participants.size());
     for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
     {
-        if (check_rules::is_on_any(config.participants[i], results[i]))
+        if (is_on_any(config.participants[i], results[i]))
         {
             rules.seen[i] = SeenEcu(config.participants[i], *results[i].ecu).seen_networks();
-            for (const NetworkName& entry : check_rules::unknown_lines(config.participants[i], rules.seen[i]))
+            for (const NetworkName& entry : unknown_lines(config.participants[i], rules.seen[i]))
             {
                 rules.held.insert(entry.name);
             }
@@ -355,21 +361,38 @@ std::vector<Finding> check_participants(const SimulationConfig& config, const st
         }
     }
 
-    // Each participant against its entry.
-    for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
+    // Each participant against its entry (or only the target index for individual Start).
+    if (scope == ParticipantCheckScope::All)
     {
-        check_rules::check_participant(rules, i, config.participants[i], results[i], networks, networkNames,
-                                       launcher_version);
+        for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
+        {
+            check_participant(rules, i, config.participants[i], results[i], networks, networkNames, launcher_version);
+        }
+    }
+    else if (scope == ParticipantCheckScope::SingleIndex && target_index < config.participants.size() &&
+             target_index < results.size())
+    {
+        check_participant(rules, target_index, config.participants[target_index], results[target_index], networks,
+                          networkNames, launcher_version);
     }
     // Each network: who is on it, the rules of its kind.
     for (const auto& network : config.networks)
     {
         if (network.valid)
         {
-            check_rules::check_network(rules, network);
+            check_network(rules, network);
         }
     }
     return out;
+}
+
+} // namespace check_rules
+
+std::vector<Finding> check_participants(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
+                                        std::string_view launcher_version, std::span<const std::string> outside)
+{
+    return check_rules::check_participants_scoped(config, results, launcher_version, outside,
+                                                  check_rules::ParticipantCheckScope::All);
 }
 
 } // namespace vehicle_sil::config

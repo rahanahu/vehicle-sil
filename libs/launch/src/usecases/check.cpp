@@ -263,6 +263,314 @@ Executables executables_for(const RunHost& host, const std::filesystem::path& di
 
 namespace detail {
 
+std::string canonical_inputs_path(const std::filesystem::path& path)
+{
+    std::string out = process::shown_path(path);
+    if (out.rfind("//?/UNC/", 0) == 0)
+    {
+        out = "//" + out.substr(8);
+    }
+    else if (out.rfind("//?/", 0) == 0)
+    {
+        out.erase(0, 4);
+    }
+    if (out.size() >= 2 && out[1] == ':' && out[0] >= 'a' && out[0] <= 'z')
+    {
+        out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    }
+    return out;
+}
+
+std::string compute_inputs_sha256(std::string_view file_sha256, const std::vector<PeerFileRecord>& peers)
+{
+    if (file_sha256.empty() || peers.empty())
+    {
+        return {};
+    }
+    std::string payload = "vehicle_sil_inputs_v1";
+    payload.push_back('\0');
+    payload.append(file_sha256);
+    payload.push_back('\0');
+    for (const PeerFileRecord& pf : peers)
+    {
+        payload.append(pf.peer);
+        payload.push_back('\0');
+        payload.append(pf.resolved_path);
+        payload.push_back('\0');
+        payload.append(!pf.sha256.empty() ? pf.sha256 : "unreadable");
+        payload.push_back('\0');
+    }
+    return detail::sha256_hex(payload);
+}
+
+void sort_peer_records(std::vector<PeerFileRecord>& records)
+{
+    std::sort(records.begin(), records.end(), [](const PeerFileRecord& a, const PeerFileRecord& b) {
+        if (a.peer != b.peer)
+        {
+            return a.peer < b.peer;
+        }
+        if (a.resolved_path != b.resolved_path)
+        {
+            return a.resolved_path < b.resolved_path;
+        }
+        return a.file < b.file;
+    });
+}
+
+config::PeerFileReader make_cached_peer_reader(const std::filesystem::path& directory,
+                                               std::map<std::string, CachedPeerResult>& cache)
+{
+    config::PeerFileReader raw = peer_files_in_directory(directory);
+    return [raw = std::move(raw), &cache](const std::string& peer_path,
+                                          std::string& problem) -> std::optional<config::PeerDocument> {
+        if (const auto it = cache.find(peer_path); it != cache.end())
+        {
+            problem = it->second.problem;
+            return it->second.doc;
+        }
+        std::optional<config::PeerDocument> doc = raw(peer_path, problem);
+        cache.emplace(peer_path, CachedPeerResult{doc, problem});
+        return doc;
+    };
+}
+
+config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, std::vector<PeerFileRecord>& out)
+{
+    return [base = std::move(base), &out](const std::string& peer_path,
+                                          std::string& problem) -> std::optional<config::PeerDocument> {
+        std::optional<config::PeerDocument> doc = base(peer_path, problem);
+        PeerFileRecord rec;
+        rec.peer = peer_path;
+        if (doc)
+        {
+            rec.file = doc->file;
+            rec.resolved_path = canonical_inputs_path(doc->resolved_path);
+            rec.sha256 = sha256_hex(doc->text);
+        }
+        const auto exists = std::find_if(out.begin(), out.end(), [&](const PeerFileRecord& r) {
+            return r.peer == rec.peer && r.file == rec.file && r.resolved_path == rec.resolved_path;
+        });
+        if (exists == out.end())
+        {
+            out.push_back(std::move(rec));
+        }
+        return doc;
+    };
+}
+
+PreparedSingleDescribe prepare_participant_describe(const config::ParticipantConfig& p,
+                                                    const std::filesystem::path& default_base,
+                                                    const std::string& default_working_directory)
+{
+    PreparedSingleDescribe entry;
+    // Disabled whatever its entry's errors (they are findings).
+    if (!p.enabled)
+    {
+        entry.result.status = config::ParticipantStatus::Disabled;
+        return entry;
+    }
+    if (!p.valid)
+    {
+        return entry;
+    }
+    const std::filesystem::path& participantBase = p.base_dir.empty() ? default_base : p.base_dir;
+    const std::string baseDesc =
+        p.peer.empty() ? "the directory of the configuration file"
+                       : "the directory of the peer definition file '" + p.peer + "'";
+    if (p.manual && !p.describe)
+    {
+        if (!p.command.empty())
+        {
+            // "{{word}}" in the path is the literal "{word}" (a valid entry has no other "{word}").
+            const std::string written = config::expand_placeholders({p.command.front()}, "", "").front();
+            const FoundExecutable found = find_executable(written, participantBase);
+            if (!config::executable_finding(p, found.path, executable_status(found.path)))
+            {
+                entry.result.executable = found.path;
+                if (found.on_path)
+                {
+                    entry.finding = config::Finding{config::Severity::Note, "found-on-path",
+                                                    "participant '" + p.name + "': " + written +
+                                                        " is not in " + baseDesc + "; it runs " +
+                                                        process::shown_path(found.path) + " (found on PATH)",
+                                                    p.command_line, p.name, ""};
+                }
+            }
+        }
+        entry.result.status = config::ParticipantStatus::NotChecked;
+        return entry;
+    }
+    // "{{word}}" in the path is the literal "{word}" (a valid entry has no other "{word}").
+    const std::string written = config::expand_placeholders({p.command.front()}, "", "").front();
+    const FoundExecutable found = find_executable(written, participantBase);
+    const std::filesystem::path& executable = found.path;
+    if (auto bad = config::executable_finding(p, executable, executable_status(executable)))
+    {
+        entry.finding = std::move(*bad);
+        entry.result.status = config::ParticipantStatus::Failed;
+        return entry;
+    }
+    entry.result.executable = executable;
+    if (found.on_path)
+    {
+        entry.finding = config::Finding{config::Severity::Note, "found-on-path",
+                                        "participant '" + p.name + "': " + written +
+                                            " is not in " + baseDesc + "; it runs " +
+                                            process::shown_path(executable) + " (found on PATH)",
+                                        p.command_line, p.name, ""};
+    }
+    if (!p.describe)
+    {
+        entry.result.status = config::ParticipantStatus::NotChecked;
+        return entry;
+    }
+    // "{{word}}" stands for "{word}" here too (an ecu_main command has no placeholders).
+    entry.arguments =
+        config::expand_placeholders(std::vector<std::string>(p.command.begin() + 1, p.command.end()), "", "");
+    entry.arguments.insert(entry.arguments.end(), {"--describe", "--name", p.name});
+    entry.working_directory =
+        p.base_dir.empty() ? default_working_directory : canonical_directory_utf8(p.base_dir);
+    entry.should_describe = true;
+    return entry;
+}
+
+std::string finalize_executable_identity(ExecutableIdentity& identity)
+{
+    if (identity.has_os_identity)
+    {
+        return {};
+    }
+    std::string bytes;
+    const std::filesystem::path resolved = process::path_from_utf8(identity.stamp.path);
+    if (std::string err = read_executable_bytes(resolved, bytes); !err.empty())
+    {
+        return err;
+    }
+    identity.content_sha256 = sha256_hex(bytes);
+    return {};
+}
+
+std::optional<ExecutableIdentity> capture_executable_identity(const std::filesystem::path& executable,
+                                                              const std::string& working_directory,
+                                                              std::string* error_out)
+{
+    std::optional<ExecutableIdentity> id = executable_identity(executable, working_directory);
+    if (!id)
+    {
+        if (error_out != nullptr)
+        {
+            *error_out = "cannot inspect executable identity (" + process::shown_path(executable) + ")";
+        }
+        return std::nullopt;
+    }
+    if (std::string err = finalize_executable_identity(*id); !err.empty())
+    {
+        if (error_out != nullptr)
+        {
+            *error_out = std::move(err);
+        }
+        return std::nullopt;
+    }
+    return id;
+}
+
+SingleDescribeOutcome describe_single_participant(const config::ParticipantConfig& participant,
+                                                  const std::filesystem::path& default_base,
+                                                  const DescribeSource& describe)
+{
+    SingleDescribeOutcome out;
+    const std::string default_working_directory = canonical_directory_utf8(default_base);
+    PreparedSingleDescribe prepared =
+        prepare_participant_describe(participant, default_base, default_working_directory);
+    out.result = std::move(prepared.result);
+    out.working_directory = std::move(prepared.working_directory);
+    if (prepared.finding)
+    {
+        out.findings.push_back(std::move(*prepared.finding));
+    }
+    if (!prepared.should_describe)
+    {
+        return out;
+    }
+    std::string id_error;
+    out.identity_before = capture_executable_identity(out.result.executable, out.working_directory, &id_error);
+    if (!out.identity_before)
+    {
+        out.findings.push_back(config::Finding{
+            config::Severity::Error, "executable-changed",
+            "participant '" + participant.name + "': cannot confirm executable identity before --describe: " +
+                (id_error.empty() ? std::string("file unavailable") : id_error) + "; retry the operation",
+            participant.command_line, participant.name, ""});
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    std::vector<DescribeTask> tasks;
+    tasks.push_back(DescribeTask{0, &participant, out.result.executable, std::move(prepared.arguments)});
+    const std::vector<DescribeSlot> slots =
+        run_describe_tasks(tasks, describe, /*record_stamps=*/false, /*allow_parallel=*/false);
+    // Re-resolve executable and working directory via the same prepare_participant_describe() path
+    // used before --describe and during pre-spawn revalidation (catches PATH shadowing by a newly
+    // built local executable, missing/unrunnable replacements, or directory retargets).
+    const std::string after_default_working_directory = canonical_directory_utf8(default_base);
+    const PreparedSingleDescribe rechecked =
+        prepare_participant_describe(participant, default_base, after_default_working_directory);
+    if (!rechecked.should_describe)
+    {
+        if (rechecked.finding)
+        {
+            out.findings.push_back(*rechecked.finding);
+        }
+        else
+        {
+            out.findings.push_back(config::Finding{
+                config::Severity::Error, "executable-changed",
+                "participant '" + participant.name + "': the executable '" +
+                    process::shown_path(out.result.executable) +
+                    "' is no longer runnable after --describe: wait for the build to finish and start again",
+                participant.command_line, participant.name, ""});
+        }
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    id_error.clear();
+    out.identity_after =
+        capture_executable_identity(rechecked.result.executable, rechecked.working_directory, &id_error);
+    if (!out.identity_after || *out.identity_before != *out.identity_after)
+    {
+        out.findings.push_back(config::Finding{
+            config::Severity::Error, "executable-changed",
+            "participant '" + participant.name + "': the executable '" +
+                process::shown_path(rechecked.result.executable) +
+                "' changed while running --describe" +
+                (id_error.empty() ? std::string{} : " (" + id_error + ")") +
+                ": wait for the build to finish and start again",
+            participant.command_line, participant.name, ""});
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    if (slots.empty() || !slots.front().run)
+    {
+        out.findings.push_back(config::Finding{
+            config::Severity::Error, "describe-failed",
+            "participant '" + participant.name +
+                "': live --describe did not produce a result (saved descriptions cannot be substituted for individual start)",
+            participant.command_line, participant.name, ""});
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    config::DescribeOutcome outcome = config::interpret_describe(participant, *slots.front().run);
+    if (outcome.error)
+    {
+        out.findings.push_back(std::move(*outcome.error));
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    out.result.status = config::ParticipantStatus::Described;
+    out.result.ecu = std::move(outcome.ecu);
+    return out;
+}
+
 std::size_t describe_worker_count(std::size_t task_count, unsigned int hardware_threads) noexcept
 {
     if (task_count <= 1)
@@ -516,110 +824,6 @@ namespace {
     return {};
 }
 
-/// Normalizes a canonical resolved path for `compute_inputs_sha256` so C++ and Python match on POSIX and Windows.
-std::string canonical_inputs_path(const std::filesystem::path& path)
-{
-    std::string out = process::shown_path(path);
-    if (out.rfind("//?/UNC/", 0) == 0)
-    {
-        out = "//" + out.substr(8);
-    }
-    else if (out.rfind("//?/", 0) == 0)
-    {
-        out.erase(0, 4);
-    }
-    if (out.size() >= 2 && out[1] == ':' && out[0] >= 'a' && out[0] <= 'z')
-    {
-        out[0] = static_cast<char>(out[0] - 'a' + 'A');
-    }
-    return out;
-}
-
-/// Computes the combined SHA-256 over the main configuration digest and all referenced peer files.
-std::string compute_inputs_sha256(std::string_view file_sha256, const std::vector<PeerFileRecord>& peers)
-{
-    if (file_sha256.empty() || peers.empty())
-    {
-        return {};
-    }
-    std::string payload = "vehicle_sil_inputs_v1";
-    payload.push_back('\0');
-    payload.append(file_sha256);
-    payload.push_back('\0');
-    for (const PeerFileRecord& pf : peers)
-    {
-        payload.append(pf.peer);
-        payload.push_back('\0');
-        payload.append(pf.resolved_path);
-        payload.push_back('\0');
-        payload.append(!pf.sha256.empty() ? pf.sha256 : "unreadable");
-        payload.push_back('\0');
-    }
-    return detail::sha256_hex(payload);
-}
-
-struct CachedPeerResult
-{
-    std::optional<config::PeerDocument> doc{};
-    std::string problem{};
-};
-
-config::PeerFileReader make_cached_peer_reader(const std::filesystem::path& directory,
-                                               std::map<std::string, CachedPeerResult>& cache)
-{
-    config::PeerFileReader raw = peer_files_in_directory(directory);
-    return [raw = std::move(raw), &cache](const std::string& peer_path,
-                                          std::string& problem) -> std::optional<config::PeerDocument> {
-        if (const auto it = cache.find(peer_path); it != cache.end())
-        {
-            problem = it->second.problem;
-            return it->second.doc;
-        }
-        std::optional<config::PeerDocument> doc = raw(peer_path, problem);
-        cache.emplace(peer_path, CachedPeerResult{doc, problem});
-        return doc;
-    };
-}
-
-config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, std::vector<PeerFileRecord>& out)
-{
-    return [base = std::move(base), &out](const std::string& peer_path,
-                                          std::string& problem) -> std::optional<config::PeerDocument> {
-        std::optional<config::PeerDocument> doc = base(peer_path, problem);
-        PeerFileRecord rec;
-        rec.peer = peer_path;
-        if (doc)
-        {
-            rec.file = doc->file;
-            rec.resolved_path = canonical_inputs_path(doc->resolved_path);
-            rec.sha256 = detail::sha256_hex(doc->text);
-        }
-        const auto exists = std::find_if(out.begin(), out.end(), [&](const PeerFileRecord& r) {
-            return r.peer == rec.peer && r.file == rec.file && r.resolved_path == rec.resolved_path;
-        });
-        if (exists == out.end())
-        {
-            out.push_back(std::move(rec));
-        }
-        return doc;
-    };
-}
-
-void sort_peer_records(std::vector<PeerFileRecord>& records)
-{
-    std::sort(records.begin(), records.end(), [](const PeerFileRecord& a, const PeerFileRecord& b) {
-        if (a.peer != b.peer)
-        {
-            return a.peer < b.peer;
-        }
-        if (a.resolved_path != b.resolved_path)
-        {
-            return a.resolved_path < b.resolved_path;
-        }
-        return a.file < b.file;
-    });
-}
-
 /// check --compare-commands: compares what runs of `text` with what runs of the configuration file
 /// `other` (read as the configuration file is, from the working directory): CheckReport::commands
 /// and its note.
@@ -636,18 +840,19 @@ void compare_commands_with(Checked& report, std::string_view text, config::Confi
     }
     const config::ConfigInputFormat otherFormat = config::config_input_format_for_path(otherPath);
     std::vector<PeerFileRecord> other_peers;
-    std::map<std::string, CachedPeerResult> other_cache;
+    std::map<std::string, detail::CachedPeerResult> other_cache;
     const config::PeerFileReader other_reader =
-        make_recording_peer_reader(make_cached_peer_reader(otherPath.parent_path(), other_cache), other_peers);
+        detail::make_recording_peer_reader(detail::make_cached_peer_reader(otherPath.parent_path(), other_cache), other_peers);
     config::CommandsComparison compared =
         config::compare_commands(text, other_text, other, format, otherFormat, text_peer_reader, other_reader);
     if (compared.result == config::CommandsCompared::NotCompared && other_peers.empty())
     {
         static_cast<void>(config::read_config(other_text, {}, otherFormat, other_reader));
     }
-    sort_peer_records(other_peers);
+    detail::sort_peer_records(other_peers);
     report.compared_peer_files = std::move(other_peers);
-    report.compared_inputs_sha256 = compute_inputs_sha256(detail::sha256_hex(other_text), report.compared_peer_files);
+    report.compared_inputs_sha256 =
+        detail::compute_inputs_sha256(detail::sha256_hex(other_text), report.compared_peer_files);
     report.commands = compared.result;
     if (compared.note)
     {
@@ -875,13 +1080,13 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     report.file_sha256 = detail::sha256_hex(text);
     const config::ConfigInputFormat inputFormat = config::config_input_format_for_path(path);
     std::vector<PeerFileRecord> peer_records;
-    std::map<std::string, CachedPeerResult> peer_cache;
-    const config::PeerFileReader cached_peer_reader = make_cached_peer_reader(path.parent_path(), peer_cache);
-    const config::PeerFileReader recording_peer_reader = make_recording_peer_reader(cached_peer_reader, peer_records);
+    std::map<std::string, detail::CachedPeerResult> peer_cache;
+    const config::PeerFileReader cached_peer_reader = detail::make_cached_peer_reader(path.parent_path(), peer_cache);
+    const config::PeerFileReader recording_peer_reader = detail::make_recording_peer_reader(cached_peer_reader, peer_records);
     config::ConfigRead read = config::read_config(text, overrides, inputFormat, recording_peer_reader);
-    sort_peer_records(peer_records);
+    detail::sort_peer_records(peer_records);
     report.peer_files = std::move(peer_records);
-    report.inputs_sha256 = compute_inputs_sha256(report.file_sha256, report.peer_files);
+    report.inputs_sha256 = detail::compute_inputs_sha256(report.file_sha256, report.peer_files);
     if (read.config)
     {
         for (const config::VariantConfig& variant : read.config->variants)
@@ -1039,76 +1244,17 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     for (std::size_t i = 0; i < report.config->participants.size(); ++i)
     {
         const config::ParticipantConfig& p = report.config->participants[i];
+        detail::PreparedSingleDescribe single =
+            detail::prepare_participant_describe(p, report.participant_base, defaultWorkingDirectory);
         PreparedParticipant& entry = prepared.emplace_back();
-        // Disabled whatever its entry's errors (they are findings).
-        if (!p.enabled)
+        entry.result = std::move(single.result);
+        entry.finding = std::move(single.finding);
+        entry.working_directory = std::move(single.working_directory);
+        if (single.should_describe)
         {
-            entry.result.status = config::ParticipantStatus::Disabled;
-            continue;
+            entry.task_index = tasks.size();
+            tasks.push_back(detail::DescribeTask{i, &p, entry.result.executable, std::move(single.arguments)});
         }
-        if (!p.valid)
-        {
-            continue;
-        }
-        const std::filesystem::path& participantBase = p.base_dir.empty() ? report.participant_base : p.base_dir;
-        const std::string baseDesc =
-            p.peer.empty() ? "the directory of the configuration file"
-                           : "the directory of the peer definition file '" + p.peer + "'";
-        if (p.manual && !p.describe)
-        {
-            if (!p.command.empty())
-            {
-                // "{{word}}" in the path is the literal "{word}" (a valid entry has no other "{word}").
-                const std::string written = config::expand_placeholders({p.command.front()}, "", "").front();
-                const FoundExecutable found = find_executable(written, participantBase);
-                if (!config::executable_finding(p, found.path, executable_status(found.path)))
-                {
-                    entry.result.executable = found.path;
-                    if (found.on_path)
-                    {
-                        entry.finding = config::Finding{config::Severity::Note, "found-on-path",
-                                                        "participant '" + p.name + "': " + written +
-                                                            " is not in " + baseDesc + "; it runs " +
-                                                            process::shown_path(found.path) + " (found on PATH)",
-                                                        p.command_line, p.name, ""};
-                    }
-                }
-            }
-            entry.result.status = config::ParticipantStatus::NotChecked;
-            continue;
-        }
-        // "{{word}}" in the path is the literal "{word}" (a valid entry has no other "{word}").
-        const std::string written = config::expand_placeholders({p.command.front()}, "", "").front();
-        const FoundExecutable found = find_executable(written, participantBase);
-        const std::filesystem::path& executable = found.path;
-        if (auto bad = config::executable_finding(p, executable, executable_status(executable)))
-        {
-            entry.finding = std::move(*bad);
-            entry.result.status = config::ParticipantStatus::Failed;
-            continue;
-        }
-        entry.result.executable = executable;
-        if (found.on_path)
-        {
-            entry.finding = config::Finding{config::Severity::Note, "found-on-path",
-                                            "participant '" + p.name + "': " + written +
-                                                " is not in " + baseDesc + "; it runs " +
-                                                process::shown_path(executable) + " (found on PATH)",
-                                            p.command_line, p.name, ""};
-        }
-        if (!p.describe)
-        {
-            entry.result.status = config::ParticipantStatus::NotChecked;
-            continue;
-        }
-        // "{{word}}" stands for "{word}" here too (an ecu_main command has no placeholders).
-        std::vector<std::string> arguments =
-            config::expand_placeholders(std::vector<std::string>(p.command.begin() + 1, p.command.end()), "", "");
-        arguments.insert(arguments.end(), {"--describe", "--name", p.name});
-        entry.working_directory =
-            p.base_dir.empty() ? defaultWorkingDirectory : canonical_directory_utf8(p.base_dir);
-        entry.task_index = tasks.size();
-        tasks.push_back(detail::DescribeTask{i, &p, executable, std::move(arguments)});
     }
     // Phase B: run live --describe processes with bounded concurrency when more than one
     // participant is described; saved descriptions (--descriptions) stay sequential.

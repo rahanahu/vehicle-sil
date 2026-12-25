@@ -3,6 +3,13 @@
 // What the launcher finds out from the computer (probe.hpp): the file system, the environment and
 // the processes it runs for their output. Nothing here makes a finding: the rules judge what it
 // found.
+#ifdef _WIN32
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
 #include "vehicle_sil/launch/probe.hpp"
 
 #include "vehicle_sil/process/child_process.hpp"
@@ -21,8 +28,17 @@
 #include <utility>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 namespace vehicle_sil::launch {
@@ -383,29 +399,54 @@ config::PeerFileReader peer_files_in_directory(const std::filesystem::path& dire
         const std::filesystem::path full =
             rel.is_relative() ? (directory.empty() ? rel : (directory / rel)) : rel;
         std::error_code ec;
-        if (!std::filesystem::exists(full, ec))
+        // Resolve the target path first so regular-file checks, content bytes, resolved_path, and
+        // base_dir all come from the same resolved file even if a symlink retargets concurrently.
+        const std::filesystem::path abs = std::filesystem::canonical(full, ec);
+        if (ec)
         {
-            problem = "the peer definition file does not exist (looked for " + process::shown_path(full) +
-                      "): check the path (a relative path is from the directory of the configuration file)";
+            std::error_code diag_ec;
+            if (!std::filesystem::exists(full, diag_ec))
+            {
+                problem = "the peer definition file does not exist (looked for " + process::shown_path(full) +
+                          "): check the path (a relative path is from the directory of the configuration file)";
+                return std::nullopt;
+            }
+            if (std::filesystem::is_directory(full, diag_ec))
+            {
+                problem = "this is a directory (" + process::shown_path(full) + "): name the peer definition file in it";
+                return std::nullopt;
+            }
+            if (!std::filesystem::is_regular_file(full, diag_ec))
+            {
+                problem = "this is not a regular file (" + process::shown_path(full) + "): name the peer definition file";
+                return std::nullopt;
+            }
+            problem = "cannot resolve the peer definition file (" + process::shown_path(full) + "): " + ec.message();
             return std::nullopt;
         }
-        if (std::filesystem::is_directory(full, ec))
+        if (std::filesystem::is_directory(abs, ec))
         {
             problem = "this is a directory (" + process::shown_path(full) + "): name the peer definition file in it";
             return std::nullopt;
         }
-        if (!std::filesystem::is_regular_file(full, ec))
+        if (!std::filesystem::is_regular_file(abs, ec))
         {
             problem = "this is not a regular file (" + process::shown_path(full) + "): name the peer definition file";
             return std::nullopt;
         }
-        if (std::filesystem::file_size(full, ec) > kMaxConfigBytes)
+        const std::uintmax_t sz = std::filesystem::file_size(abs, ec);
+        if (ec)
+        {
+            problem = "cannot read the peer definition file (" + process::shown_path(full) + "): " + ec.message();
+            return std::nullopt;
+        }
+        if (sz > kMaxConfigBytes)
         {
             problem = "the peer definition file is larger than " + std::to_string(kMaxConfigBytes >> 20) +
                       " MiB, too large for a peer definition";
             return std::nullopt;
         }
-        std::ifstream in(full, std::ios::binary);
+        std::ifstream in(abs, std::ios::binary);
         if (!in)
         {
             problem = "cannot open the peer definition file (" + process::shown_path(full) +
@@ -420,20 +461,131 @@ config::PeerFileReader peer_files_in_directory(const std::filesystem::path& dire
                       "): check its permissions";
             return std::nullopt;
         }
-        std::filesystem::path abs = std::filesystem::absolute(full, ec);
-        if (ec)
-        {
-            abs = full;
-        }
-        else if (std::filesystem::path real = std::filesystem::weakly_canonical(abs, ec); !ec)
-        {
-            abs = std::move(real);
-        }
         doc.file = process::shown_path(full);
         doc.resolved_path = abs;
         doc.base_dir = abs.parent_path();
         return doc;
     };
+}
+
+std::optional<detail::ExecutableIdentity> detail::executable_identity(const std::filesystem::path& executable,
+                                                                      const std::string& working_directory)
+{
+    std::optional<ExecutableStamp> stamp = executable_stamp(executable);
+    if (!stamp)
+    {
+        return std::nullopt;
+    }
+    const std::filesystem::path resolved = process::path_from_utf8(stamp->path);
+    ExecutableIdentity out;
+    out.stamp = std::move(*stamp);
+    out.working_directory = working_directory;
+#ifdef _WIN32
+    const HANDLE handle = ::CreateFileW(
+        resolved.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE && handle != nullptr)
+    {
+        BY_HANDLE_FILE_INFORMATION info{};
+        FILE_BASIC_INFO basic{};
+        const bool got_info = ::GetFileInformationByHandle(handle, &info) != 0;
+        const bool got_basic =
+            ::GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) != 0;
+        ::CloseHandle(handle);
+        if (got_info && got_basic && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0) && info.dwVolumeSerialNumber != 0 &&
+            basic.ChangeTime.QuadPart != 0)
+        {
+            out.has_os_identity = true;
+            out.volume_or_dev = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
+            out.file_id_high = static_cast<std::uint64_t>(info.nFileIndexHigh);
+            out.file_id_low = static_cast<std::uint64_t>(info.nFileIndexLow);
+            out.stamp.size = (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32) |
+                             static_cast<std::uintmax_t>(info.nFileSizeLow);
+            out.mtime_sec = static_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                static_cast<std::uint64_t>(info.ftLastWriteTime.dwLowDateTime));
+            out.ctime_sec = static_cast<std::int64_t>(basic.ChangeTime.QuadPart);
+        }
+    }
+#else
+    struct stat st{};
+    if (::stat(resolved.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        return std::nullopt;
+    }
+    out.has_os_identity = true;
+    out.volume_or_dev = static_cast<std::uint64_t>(st.st_dev);
+    out.file_id_low = static_cast<std::uint64_t>(st.st_ino);
+    out.stamp.size = static_cast<std::uintmax_t>(st.st_size);
+#if defined(__APPLE__)
+    out.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+    out.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+    out.ctime_sec = static_cast<std::int64_t>(st.st_ctimespec.tv_sec);
+    out.ctime_nsec = static_cast<std::int64_t>(st.st_ctimespec.tv_nsec);
+#else
+    out.mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+    out.mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+    out.ctime_sec = static_cast<std::int64_t>(st.st_ctim.tv_sec);
+    out.ctime_nsec = static_cast<std::int64_t>(st.st_ctim.tv_nsec);
+#endif
+#endif
+    return out;
+}
+
+std::string detail::read_executable_bytes(const std::filesystem::path& executable, std::string& out,
+                                          std::uintmax_t max_bytes)
+{
+    out.clear();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(executable, ec))
+    {
+        return "executable is not a regular file";
+    }
+    const std::uintmax_t size = std::filesystem::file_size(executable, ec);
+    if (ec)
+    {
+        return "cannot determine executable size (" + ec.message() + ")";
+    }
+    if (size > max_bytes)
+    {
+        return "executable exceeds maximum fallback hash size";
+    }
+    std::ifstream in(executable, std::ios::binary);
+    if (!in)
+    {
+        return "cannot open executable for content verification";
+    }
+    const std::uintmax_t reserve_bytes =
+        std::min<std::uintmax_t>(size, std::min<std::uintmax_t>(max_bytes, std::uintmax_t{64} << 20));
+    out.reserve(static_cast<std::size_t>(reserve_bytes));
+    char buf[65536];
+    std::uintmax_t total = 0;
+    while (in)
+    {
+        const std::uintmax_t avail = max_bytes - total;
+        const std::streamsize to_read =
+            avail >= sizeof(buf) ? static_cast<std::streamsize>(sizeof(buf)) : static_cast<std::streamsize>(avail + 1);
+        in.read(buf, to_read);
+        const std::streamsize got = in.gcount();
+        if (got > 0)
+        {
+            if (static_cast<std::uintmax_t>(got) > max_bytes - total)
+            {
+                out.clear();
+                return "executable exceeds maximum fallback hash size";
+            }
+            out.append(buf, static_cast<std::size_t>(got));
+            total += static_cast<std::uintmax_t>(got);
+        }
+    }
+    if (!in.eof())
+    {
+        out.clear();
+        return "cannot read executable for content verification";
+    }
+    return {};
 }
 
 DescribeSource describe_by_running(std::chrono::milliseconds timeout, const std::filesystem::path& directory)

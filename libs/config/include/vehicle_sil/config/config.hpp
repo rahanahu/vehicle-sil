@@ -340,6 +340,17 @@ struct PeerRead
 /// Pure: no file system access.
 [[nodiscard]] PeerRead read_peer_config(std::string_view text);
 
+/// Reads a standalone peer definition (vehicle_sil_peer: 1) as a standard managed ecu_main
+/// executable (describe: true), applying the same command argument and placeholder checks as a
+/// vehicle participant entry (including launcher-reserved arguments such as --initial-inputs).
+/// Pure: no file system access.
+[[nodiscard]] PeerRead read_standalone_peer_config(std::string_view text);
+
+/// Materializes an unregistered ParticipantConfig from a validated standalone PeerConfig and its
+/// loaded PeerDocument. Pure.
+[[nodiscard]] ParticipantConfig make_standalone_participant(const PeerConfig& peer,
+                                                            const PeerDocument& document);
+
 /// The lines of the participant's network_names that rename a network (NetworkName::renames()), in
 /// their order: what run gives the executable, and what the check applies to its description.
 [[nodiscard]] std::vector<NetworkName> renamed_networks(const ParticipantConfig& participant);
@@ -640,6 +651,14 @@ struct ConfigRead
 [[nodiscard]] ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides = {},
                                      ConfigInputFormat format = ConfigInputFormat::Auto,
                                      const PeerFileReader& read_peer = {});
+
+/// Same as read_config(), except omits the bulk-start check_required() rule so a configuration
+/// whose participants are all disabled (standby) can still be prepared for an individual Start.
+/// All syntax, key, peer-reference, variant, override, and argument checks remain active.
+[[nodiscard]] ConfigRead read_config_for_individual_start(std::string_view text,
+                                                          const EnabledOverrides& overrides = {},
+                                                          ConfigInputFormat format = ConfigInputFormat::Auto,
+                                                          const PeerFileReader& read_peer = {});
 
 /// An error if `path` (resolve_executable() in the launcher's launch/probe.hpp), where the file system has `status`, is
 /// not an executable file of `participant`: missing (with a hint for PATH and for arguments in one

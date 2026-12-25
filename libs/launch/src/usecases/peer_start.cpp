@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: MIT
+//
+// Individual peer Start preparation and pre-spawn revalidation (peer_start.hpp).
+#include "usecases/peer_start.hpp"
+
+#include "usecases/sha256.hpp"
+
+#include "vehicle_sil/config/codec_loader.hpp"
+#include "vehicle_sil/config/detail/seen_ecu.hpp"
+#include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
+#include "vehicle_sil/process/paths.hpp"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace vehicle_sil::launch::detail {
+
+namespace {
+
+using config::Finding;
+using config::Severity;
+using config::detail::IndividualStartContext;
+using config::detail::IndividualStartEvaluation;
+using config::detail::IndividualStartStatus;
+using config::detail::IndividualStartTarget;
+
+std::vector<std::string> normalize_names(const std::vector<std::string>& raw)
+{
+    std::vector<std::string> out = raw;
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+void add_error(std::vector<Finding>& findings, std::string code, std::string message, std::size_t line = 0,
+               std::string participant = {}, std::string file = {})
+{
+    Finding f;
+    f.severity = Severity::Error;
+    f.code = std::move(code);
+    f.message = std::move(message);
+    f.line = line;
+    f.participant = std::move(participant);
+    f.file = std::move(file);
+    findings.push_back(std::move(f));
+}
+
+bool has_blocking_finding(const std::vector<Finding>& findings, bool strict)
+{
+    return std::any_of(findings.begin(), findings.end(), [strict](const Finding& f) {
+        return f.severity == Severity::Error || (strict && f.severity == Severity::Warning);
+    });
+}
+
+IndividualStartPreparation finish_rejected(std::vector<Finding> findings)
+{
+    config::sort_findings(findings);
+    IndividualStartPreparation out;
+    out.status = IndividualStartStatus::Rejected;
+    out.findings = std::move(findings);
+    return out;
+}
+
+bool validate_control_link(const config::ParticipantConfig& participant, const config::SeenEcu& seen,
+                           std::string_view reason_label, std::vector<Finding>& findings)
+{
+    if (!seen.control())
+    {
+        add_error(findings, "control-link-unsupported",
+                  "participant '" + participant.name + "': " + std::string(reason_label) +
+                      " requires a control link, but the executable does not offer one",
+                  participant.line, participant.name);
+        return false;
+    }
+    if (seen.control()->transport != "silkit")
+    {
+        add_error(findings, "control-link-unsupported",
+                  "participant '" + participant.name + "': " + std::string(reason_label) +
+                      " requires silkit control transport, but the executable offers '" + seen.control()->transport + "'",
+                  participant.line, participant.name);
+        return false;
+    }
+    if (seen.control()->wire_version != static_cast<int>(control::wire::kVersion))
+    {
+        add_error(findings, "control-link-unsupported",
+                  "participant '" + participant.name + "': control wire version " +
+                      std::to_string(seen.control()->wire_version) + " does not match launcher version " +
+                      std::to_string(control::wire::kVersion),
+                  participant.line, participant.name);
+        return false;
+    }
+    return true;
+}
+
+bool validate_initial_inputs(const config::ParticipantConfig& participant, const config::SeenEcu& seen,
+                             const control::MappedSchema& mapped, const std::vector<control::Write>& writes,
+                             std::vector<Finding>& findings)
+{
+    if (writes.empty())
+    {
+        return true;
+    }
+    if (!seen.has_variables())
+    {
+        add_error(findings, "initial-input-unknown",
+                  "participant '" + participant.name +
+                      "': initial inputs were given, but the executable reports no variables in --describe",
+                  participant.line, participant.name);
+        return false;
+    }
+    bool ok = true;
+    std::set<std::string> seen_names;
+    const auto& seen_schema = mapped.schema();
+    const auto& actual_schema = seen.own_variables();
+    for (const control::Write& w : writes)
+    {
+        if (w.name.empty())
+        {
+            add_error(findings, "initial-input-invalid",
+                      "participant '" + participant.name + "': initial input variable name cannot be empty",
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+        if (!seen_names.insert(w.name).second)
+        {
+            add_error(findings, "initial-input-duplicate",
+                      "participant '" + participant.name + "': duplicate initial input for variable '" + w.name + "'",
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+        if (const std::string* blocked = mapped.not_writable(w.name); blocked != nullptr)
+        {
+            add_error(findings, "initial-input-not-writable",
+                      "participant '" + participant.name + "': initial input '" + w.name + "' cannot be written: " +
+                          *blocked,
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+        const auto it = std::find_if(seen_schema.begin(), seen_schema.end(),
+                                     [&w](const control::VariableInfo& v) { return v.name == w.name; });
+        if (it == seen_schema.end())
+        {
+            add_error(findings, "initial-input-unknown",
+                      "participant '" + participant.name + "': unknown initial input variable '" + w.name + "'",
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+        const std::size_t idx = static_cast<std::size_t>(it - seen_schema.begin());
+        const control::VariableInfo& actual_info = actual_schema[idx];
+        if (actual_info.causality == control::Causality::Output)
+        {
+            add_error(findings, "initial-input-not-writable",
+                      "participant '" + participant.name + "': variable '" + w.name + "' is read-only (output)",
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+        // Validate on a local copy using the exact 06 Hub->Agent pipeline (MappedSchema::to_actual
+        // followed by shared control::detail::check_write_against_info on the executable's actual
+        // VariableInfo), preserving request.initial_inputs unmodified for single-use handoff.
+        control::Write converted = w;
+        if (const std::optional<std::string> err = mapped.to_actual(converted))
+        {
+            add_error(findings, "initial-input-value",
+                      "participant '" + participant.name + "': initial input '" + w.name + "': " + *err,
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+        control::Value normalized;
+        if (const auto err = control::detail::check_write_against_info(actual_info, converted.value, normalized))
+        {
+            const char* code = err->kind == control::detail::WriteCheckError::NotWritable ? "initial-input-not-writable"
+                               : err->kind == control::detail::WriteCheckError::Type      ? "initial-input-type"
+                                                                                          : "initial-input-value";
+            add_error(findings, code,
+                      "participant '" + participant.name + "': initial input: " + mapped.reason_to_seen(err->reason),
+                      participant.line, participant.name);
+            ok = false;
+            continue;
+        }
+    }
+    return ok;
+}
+
+bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expected,
+                                               const std::string& current_manager_id,
+                                               const std::optional<std::string>& current_run_id,
+                                               const std::string& config_base_dir,
+                                               const std::string& file_sha256,
+                                               const std::string& inputs_sha256,
+                                               const std::string& variant,
+                                               const std::vector<std::string>& override_disable,
+                                               const std::vector<std::string>& override_enable,
+                                               const std::vector<std::string>& override_manual,
+                                               const std::string& peer_resolved_path,
+                                               const std::string& peer_sha256,
+                                               const std::string& target_name,
+                                               std::vector<Finding>& findings)
+{
+    if (expected.manager_id != current_manager_id || expected.run_id != current_run_id ||
+        expected.config_base_dir != config_base_dir || expected.config_file_sha256 != file_sha256 ||
+        expected.config_inputs_sha256 != inputs_sha256 || expected.variant != variant ||
+        expected.override_disable != override_disable || expected.override_enable != override_enable ||
+        expected.override_manual != override_manual || expected.peer_resolved_path != peer_resolved_path ||
+        expected.peer_sha256 != peer_sha256 || expected.target_name != target_name)
+    {
+        add_error(findings, "selection-stale",
+                  "the selection prerequisite no longer matches the current manager, Run, configuration/peer version, "
+                  "overrides, or target: discard the previous bus selection and start again",
+                  0, target_name);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+IndividualStartPreparation prepare_individual_start(const IndividualStartRequest& request,
+                                                    const IndividualStartOptions& options)
+{
+    std::vector<Finding> findings;
+    const std::string launcher_ver =
+        options.launcher_version.empty() ? std::string(vehicle_sil::version()) : options.launcher_version;
+
+    // 1. Pre-I/O manager, authorization, Run identity, stop, and target shape checks.
+    if (!request.expected_manager_id.empty() && request.expected_manager_id != request.current_manager_id)
+    {
+        add_error(findings, "manager-changed",
+                  "the expected launcher manager does not match the current manager: refresh and retry");
+        return finish_rejected(std::move(findings));
+    }
+    if (!request.authorized)
+    {
+        add_error(findings, "not-authorized",
+                  "this individual Start request is not authorized to launch the requested target");
+        return finish_rejected(std::move(findings));
+    }
+    if (request.expected_run_id != request.current_run_id)
+    {
+        add_error(findings, "run-changed",
+                  "the active Run changed before this individual Start was processed: confirm the current Run and retry");
+        return finish_rejected(std::move(findings));
+    }
+    if (request.run_stopping)
+    {
+        add_error(findings, "run-stopping",
+                  "the active Run is stopping and cannot start new participants");
+        return finish_rejected(std::move(findings));
+    }
+    const bool has_registered = !request.registered_name.empty();
+    const bool has_unregistered = !request.unregistered_peer_path.empty();
+    if (has_registered == has_unregistered)
+    {
+        add_error(findings, "usage",
+                  "individual Start requires exactly one of a registered participant name or an approved peer definition");
+        return finish_rejected(std::move(findings));
+    }
+
+    const bool has_run = request.current_run_id.has_value();
+
+    // Validate initial Run timing ranges before reading or describing anything.
+    if (!has_run)
+    {
+        config::TimingValues tv;
+        tv.stop_at_ms = request.stop_at_ms;
+        tv.late_tolerance_ms = request.late_tolerance_ms;
+        tv.speed = request.speed;
+        tv.describe_timeout_ms = request.describe_timeout.count();
+        if (std::vector<Finding> bad_timing = config::validate_timing_values(tv); !bad_timing.empty())
+        {
+            return finish_rejected(std::move(bad_timing));
+        }
+    }
+
+    // 2. Load vehicle configuration (initial Start with vehicle YAML) or borrow fixed Run config.
+    std::optional<config::SimulationConfig> loaded_vehicle_config;
+    std::filesystem::path default_base;
+    std::string file_sha256;
+    std::vector<PeerFileRecord> peer_files;
+    std::string inputs_sha256;
+    std::string effective_variant;
+    std::vector<std::string> effective_override_disable;
+    std::vector<std::string> effective_override_enable;
+    std::vector<std::string> effective_override_manual;
+    if (!has_run)
+    {
+        effective_override_disable = normalize_names(request.overrides.disable);
+        effective_override_enable = normalize_names(request.overrides.enable);
+        effective_override_manual = normalize_names(request.overrides.manual);
+    }
+
+    if (has_run)
+    {
+        if (!request.run_participant_base.empty())
+        {
+            const std::string canonical_base = canonical_directory_utf8(request.run_participant_base);
+            default_base =
+                canonical_base.empty() ? request.run_participant_base : process::path_from_utf8(canonical_base);
+        }
+        if (request.run_config != nullptr)
+        {
+            effective_variant = request.run_config->variant;
+        }
+    }
+    else if (!request.vehicle_config_path.empty())
+    {
+        if (std::vector<Finding> conflicts = config::override_conflicts(request.overrides); !conflicts.empty())
+        {
+            return finish_rejected(std::move(conflicts));
+        }
+        // Resolve-first: pin the canonical main vehicle YAML and its base directory once BEFORE
+        // opening the file so YAML bytes, peer references, codecs, executable resolution, and
+        // run_participant_base all come from the same resolved directory even if a parent symlink
+        // retargets concurrently.
+        const std::filesystem::path raw_config_path = process::path_from_utf8(request.vehicle_config_path);
+        std::error_code canonical_ec;
+        const std::filesystem::path resolved_config_path = std::filesystem::canonical(raw_config_path, canonical_ec);
+        const std::filesystem::path& config_path = canonical_ec ? raw_config_path : resolved_config_path;
+        std::string text;
+        if (const std::string problem = read_config_file(config_path, text); !problem.empty())
+        {
+            add_error(findings, "file", problem, 0, "", request.vehicle_config_path);
+            return finish_rejected(std::move(findings));
+        }
+        const std::filesystem::path raw_base =
+            config_path.parent_path().empty() ? std::filesystem::path(".") : config_path.parent_path();
+        const std::string canonical_base = canonical_directory_utf8(raw_base);
+        default_base =
+            canonical_base.empty() ? std::filesystem::absolute(raw_base) : process::path_from_utf8(canonical_base);
+
+        file_sha256 = sha256_hex(text);
+        std::map<std::string, CachedPeerResult> peer_cache;
+        const config::PeerFileReader peer_reader =
+            make_recording_peer_reader(make_cached_peer_reader(default_base, peer_cache), peer_files);
+        const config::ConfigInputFormat input_format = config::config_input_format_for_path(raw_config_path);
+        config::ConfigRead read =
+            config::read_config_for_individual_start(text, request.overrides, input_format, peer_reader);
+        sort_peer_records(peer_files);
+        inputs_sha256 = compute_inputs_sha256(file_sha256, peer_files);
+
+        if (!read.override_errors.empty())
+        {
+            return finish_rejected(std::move(read.override_errors));
+        }
+        for (Finding& f : read.findings)
+        {
+            findings.push_back(std::move(f));
+        }
+        if (!read.config ||
+            std::any_of(findings.begin(), findings.end(),
+                        [](const Finding& f) { return f.severity == Severity::Error; }))
+        {
+            return finish_rejected(std::move(findings));
+        }
+        effective_variant = read.config->variant;
+
+        // Pre-describe expected version verification for vehicle YAML and referenced peer files.
+        if ((request.expected_file_sha256 && *request.expected_file_sha256 != file_sha256) ||
+            (request.expected_inputs_sha256 && *request.expected_inputs_sha256 != inputs_sha256))
+        {
+            add_error(findings, "config-version-mismatch",
+                      "the vehicle configuration or referenced peer definitions changed since they were loaded: "
+                      "reload and confirm before starting",
+                      0, "", request.vehicle_config_path);
+            return finish_rejected(std::move(findings));
+        }
+        loaded_vehicle_config = std::move(read.config);
+    }
+
+    // Pre-describe expected variant verification for both initial Start and existing Run.
+    if (request.expected_variant && *request.expected_variant != effective_variant)
+    {
+        add_error(findings, "config-version-mismatch",
+                  has_run ? "the active Run's variant does not match the expected variant: refresh and confirm before starting"
+                          : "the vehicle configuration variant changed since it was loaded: reload and confirm before starting",
+                  0, "", request.vehicle_config_path);
+        return finish_rejected(std::move(findings));
+    }
+
+    // Validate CAN network codecs on initial vehicle Start before running --describe (using the
+    // pinned canonical default_base resolved before opening the vehicle YAML).
+    if (loaded_vehicle_config)
+    {
+        std::vector<Finding> codec_findings = config::check_network_codecs(
+            *loaded_vehicle_config, request.vehicle_config_path,
+            files_in_directory(default_base, "the codec file", "the configuration file's directory"));
+        const bool codec_blocked = has_blocking_finding(codec_findings, request.strict);
+        for (Finding& f : codec_findings)
+        {
+            findings.push_back(std::move(f));
+        }
+        if (codec_blocked)
+        {
+            return finish_rejected(std::move(findings));
+        }
+    }
+
+    const config::SimulationConfig* vehicle_config =
+        has_run ? request.run_config : (loaded_vehicle_config ? &*loaded_vehicle_config : nullptr);
+    const std::string config_base_dir =
+        (vehicle_config != nullptr && !default_base.empty()) ? canonical_inputs_path(default_base) : std::string{};
+
+    // 3. Load and validate unregistered peer definition (if requested):
+    //    - In an existing Run, if 07's unregistered_history already holds the fixed clean base
+    //      definition for the same origin path, borrow it without re-reading disk (surviving edits
+    //      or deletion of peer.yaml while still rejecting mismatched expected versions and still
+    //      resolving/describing the executable live).
+    //    - Otherwise read via resolve-first peer reader.
+    std::optional<config::ParticipantConfig> unregistered_participant;
+    std::string peer_resolved_path;
+    std::string peer_sha256;
+    if (has_unregistered)
+    {
+        const config::detail::UnregisteredPeerOrigin* fixed_origin = nullptr;
+        if (has_run)
+        {
+            const std::filesystem::path req_peer_path = process::path_from_utf8(request.unregistered_peer_path);
+            for (const config::detail::UnregisteredPeerOrigin& prev : request.unregistered_history)
+            {
+                if (prev.definition && !prev.resolved_path.empty() &&
+                    same_file_path(req_peer_path, process::path_from_utf8(prev.resolved_path)))
+                {
+                    fixed_origin = &prev;
+                    break;
+                }
+            }
+        }
+        if (fixed_origin != nullptr)
+        {
+            peer_resolved_path = fixed_origin->resolved_path;
+            peer_sha256 = fixed_origin->sha256;
+            if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
+                (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
+            {
+                add_error(findings, "peer-version-mismatch",
+                          "the peer definition file changed since it was approved: reload and confirm before starting",
+                          0, fixed_origin->name, request.unregistered_peer_path);
+                return finish_rejected(std::move(findings));
+            }
+            unregistered_participant = *fixed_origin->definition;
+            unregistered_participant->network_names.clear();
+            if (default_base.empty())
+            {
+                default_base = unregistered_participant->base_dir;
+            }
+        }
+        else
+        {
+            const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
+            std::string problem;
+            std::optional<config::PeerDocument> doc = standalone_reader(request.unregistered_peer_path, problem);
+            if (!doc)
+            {
+                add_error(findings, "peer-file",
+                          problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
+                          request.unregistered_peer_path);
+                return finish_rejected(std::move(findings));
+            }
+            peer_resolved_path = canonical_inputs_path(doc->resolved_path);
+            peer_sha256 = sha256_hex(doc->text);
+            if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
+                (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
+            {
+                add_error(findings, "peer-version-mismatch",
+                          "the peer definition file changed since it was approved: reload and confirm before starting",
+                          0, "", doc->file);
+                return finish_rejected(std::move(findings));
+            }
+            config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
+            for (Finding& f : peer_read.findings)
+            {
+                if (f.file.empty())
+                {
+                    f.file = doc->file;
+                }
+                findings.push_back(std::move(f));
+            }
+            if (!peer_read.peer ||
+                std::any_of(findings.begin(), findings.end(),
+                            [](const Finding& f) { return f.severity == Severity::Error; }))
+            {
+                return finish_rejected(std::move(findings));
+            }
+            unregistered_participant = config::make_standalone_participant(*peer_read.peer, *doc);
+            if (default_base.empty())
+            {
+                default_base = doc->base_dir;
+            }
+        }
+    }
+
+    const std::string target_name = has_registered ? request.registered_name : unregistered_participant->name;
+
+    // 4. Pre-describe selection prerequisite check (manager/run/config-base/config/overrides/peer/target).
+    if (request.expected_selection)
+    {
+        if (!check_pre_describe_selection_prerequisite(*request.expected_selection, request.current_manager_id,
+                                                       request.current_run_id, config_base_dir, file_sha256,
+                                                       inputs_sha256, effective_variant, effective_override_disable,
+                                                       effective_override_enable, effective_override_manual,
+                                                       peer_resolved_path, peer_sha256, target_name, findings))
+        {
+            return finish_rejected(std::move(findings));
+        }
+    }
+
+    // 5. Pre-describe pure target eligibility & Run pure-SIL checks.
+    IndividualStartContext cfg_ctx;
+    cfg_ctx.vehicle_config = vehicle_config;
+    cfg_ctx.has_run = has_run;
+    cfg_ctx.occupants = request.occupants;
+    cfg_ctx.unregistered_history = request.unregistered_history;
+    cfg_ctx.outside = request.outside;
+    cfg_ctx.strict = request.strict;
+    cfg_ctx.has_fixed_scenario = request.has_fixed_scenario;
+    cfg_ctx.scenario_running = request.scenario_running;
+    cfg_ctx.has_external_registry = request.has_external_registry;
+    cfg_ctx.has_faults = request.has_faults;
+    cfg_ctx.launcher_version = launcher_ver;
+
+    IndividualStartTarget cfg_target;
+    cfg_target.name = target_name;
+    cfg_target.unregistered = unregistered_participant ? &*unregistered_participant : nullptr;
+    cfg_target.unregistered_resolved_path = peer_resolved_path;
+    cfg_target.explicit_assignments = request.explicit_assignments;
+    cfg_target.has_initial_inputs = !request.initial_inputs.empty();
+    cfg_target.required_features = request.required_features;
+    if (request.sample_every_step &&
+        std::find(cfg_target.required_features.begin(), cfg_target.required_features.end(),
+                  ecu_executable::kFeatureSampleEveryStep) == cfg_target.required_features.end())
+    {
+        cfg_target.required_features.emplace_back(ecu_executable::kFeatureSampleEveryStep);
+    }
+
+    config::detail::TargetEligibility eligibility = config::detail::check_individual_target_eligibility(cfg_ctx, cfg_target);
+    for (Finding& f : eligibility.findings)
+    {
+        findings.push_back(std::move(f));
+    }
+    if (!eligibility.ok())
+    {
+        return finish_rejected(std::move(findings));
+    }
+
+    // Activate ONLY a copy of the resolved candidate for executable resolution and --describe.
+    config::ParticipantConfig active_candidate = *eligibility.candidate;
+    active_candidate.enabled = true;
+
+    // Pre-describe selection prerequisite check on resolved executable, working directory, and identity.
+    if (request.expected_selection)
+    {
+        const std::string default_working_dir = canonical_directory_utf8(default_base);
+        const PreparedSingleDescribe probe =
+            prepare_participant_describe(active_candidate, default_base, default_working_dir);
+        if (!probe.should_describe)
+        {
+            if (probe.finding)
+            {
+                findings.push_back(*probe.finding);
+            }
+            add_error(findings, "selection-stale",
+                      "participant '" + target_name +
+                          "': the target executable is no longer runnable; discard the previous selection and retry",
+                      active_candidate.command_line, target_name);
+            return finish_rejected(std::move(findings));
+        }
+        const std::optional<ExecutableIdentity> current_id =
+            capture_executable_identity(probe.result.executable, probe.working_directory);
+        if (!current_id || process::shown_path(probe.result.executable) != request.expected_selection->executable_path ||
+            *current_id != request.expected_selection->executable_identity)
+        {
+            add_error(findings, "selection-stale",
+                      "participant '" + target_name +
+                          "': the executable or its working directory changed since bus selection was requested; "
+                          "discard the previous selection and confirm again",
+                      active_candidate.command_line, target_name);
+            return finish_rejected(std::move(findings));
+        }
+    }
+
+    // 6. Live --describe of the single target only (never saved descriptions).
+    const DescribeSource describe =
+        options.describe ? options.describe : describe_by_running(request.describe_timeout, default_base);
+    SingleDescribeOutcome described = describe_single_participant(active_candidate, default_base, describe);
+    for (Finding& f : described.findings)
+    {
+        findings.push_back(std::move(f));
+    }
+    if (described.result.status != config::ParticipantStatus::Described || !described.result.ecu ||
+        !described.identity_after)
+    {
+        return finish_rejected(std::move(findings));
+    }
+    if (request.expected_selection && *described.identity_after != request.expected_selection->executable_identity)
+    {
+        add_error(findings, "selection-stale",
+                  "participant '" + target_name +
+                      "': the executable changed during --describe; discard the previous selection and confirm again",
+                  active_candidate.command_line, target_name);
+        return finish_rejected(std::move(findings));
+    }
+
+    // 7. Post-describe pure bus assignment and scoped C-plan validation.
+    IndividualStartEvaluation eval = config::detail::evaluate_individual_start(
+        cfg_ctx, cfg_target, *eligibility.candidate, eligibility.is_registered, described.result);
+    for (Finding& f : eval.findings)
+    {
+        findings.push_back(std::move(f));
+    }
+
+    if (eval.status == IndividualStartStatus::SelectionRequired)
+    {
+        config::sort_findings(findings);
+        SelectionPrerequisite prereq;
+        prereq.manager_id = request.current_manager_id;
+        prereq.run_id = request.current_run_id;
+        prereq.config_base_dir = config_base_dir;
+        prereq.config_file_sha256 = file_sha256;
+        prereq.config_inputs_sha256 = inputs_sha256;
+        prereq.variant = effective_variant;
+        prereq.override_disable = effective_override_disable;
+        prereq.override_enable = effective_override_enable;
+        prereq.override_manual = effective_override_manual;
+        prereq.peer_resolved_path = peer_resolved_path;
+        prereq.peer_sha256 = peer_sha256;
+        prereq.target_name = target_name;
+        prereq.executable_path = process::shown_path(described.result.executable);
+        prereq.executable_identity = *described.identity_after;
+
+        IndividualStartPreparation out;
+        out.status = IndividualStartStatus::SelectionRequired;
+        out.resolved_assignments = std::move(eval.resolved_assignments);
+        out.pending_choices = std::move(eval.pending_choices);
+        out.selection_prerequisite = std::move(prereq);
+        out.findings = std::move(findings);
+        return out;
+    }
+
+    if (eval.status != IndividualStartStatus::Ready || !eval.effective_participant)
+    {
+        return finish_rejected(std::move(findings));
+    }
+
+    // 8. Validate initial inputs / sampling control link and mapped variable schema (06/07 handoff).
+    const config::SeenEcu seen(*eval.effective_participant, *described.result.ecu);
+    control::MappedSchema mapped = seen.variables();
+    if (request.sample_every_step &&
+        !validate_control_link(*eval.effective_participant, seen, "--sample-every-step", findings))
+    {
+        return finish_rejected(std::move(findings));
+    }
+    if (!validate_initial_inputs(*eval.effective_participant, seen, mapped, request.initial_inputs, findings))
+    {
+        return finish_rejected(std::move(findings));
+    }
+
+    // 9. Initial Run (!has_run): compute timing from the single initial peer only while keeping
+    // the full fixed vehicle configuration & bus table intact (never promoting the first peer to
+    // batch required monitoring). Existing Runs (including 0-occupant Runs) never replan timing.
+    std::optional<config::RunTiming> initial_timing;
+    std::optional<config::SimulationConfig> run_fixed_config;
+    if (!has_run)
+    {
+        config::SimulationConfig timing_config;
+        if (vehicle_config != nullptr)
+        {
+            timing_config.time_step_ms = vehicle_config->time_step_ms;
+            timing_config.networks = vehicle_config->networks;
+        }
+        else
+        {
+            timing_config.networks = eval.effective_buses;
+        }
+        timing_config.participants.push_back(*eval.effective_participant);
+
+        config::CheckReport timing_check;
+        timing_check.participants.push_back(described.result);
+
+        config::RunTiming planned = config::detail::plan_time_step(timing_config, timing_check, request.stop_at_ms);
+        planned.speed = config::planned_speed(timing_check.time_lock, request.speed, std::nullopt);
+        planned.late_tolerance_ms = request.late_tolerance_ms;
+
+        if (auto bad_stop = config::detail::stop_not_on_step(request.stop_at_ms, planned.time_step_ms))
+        {
+            findings.push_back(std::move(*bad_stop));
+        }
+        if (auto coarse = config::detail::coarse_time_step(planned))
+        {
+            findings.push_back(std::move(*coarse));
+        }
+        if (has_blocking_finding(findings, request.strict))
+        {
+            return finish_rejected(std::move(findings));
+        }
+        initial_timing = std::move(planned);
+
+        if (vehicle_config != nullptr)
+        {
+            // Keep all participant definitions and their original batch enabled flags untouched.
+            run_fixed_config = *vehicle_config;
+        }
+        else
+        {
+            // Standalone initial Start without vehicle: Run fixes the derived virtual bus table
+            // with an empty registered participant list (unregistered provenance is tracked by 07).
+            config::SimulationConfig standalone_config;
+            standalone_config.networks = eval.effective_buses;
+            run_fixed_config = std::move(standalone_config);
+        }
+    }
+
+    if (has_blocking_finding(findings, request.strict))
+    {
+        return finish_rejected(std::move(findings));
+    }
+
+    // 10. Assemble self-contained PreparedIndividualPeer for 07.
+    PreparedIndividualPeer prepared;
+    prepared.is_registered = eligibility.is_registered;
+    if (!eligibility.is_registered)
+    {
+        config::detail::UnregisteredPeerOrigin origin;
+        origin.name = target_name;
+        origin.resolved_path = std::move(peer_resolved_path);
+        origin.sha256 = std::move(peer_sha256);
+        origin.definition = std::move(*unregistered_participant);
+        prepared.unregistered_origin = std::move(origin);
+    }
+    prepared.effective_participant = std::move(*eval.effective_participant);
+    prepared.result = std::move(described.result);
+    prepared.executable_identity = std::move(*described.identity_after);
+    prepared.resolved_assignments = std::move(eval.resolved_assignments);
+    prepared.effective_buses = std::move(eval.effective_buses);
+    prepared.mapped_variables = std::move(mapped);
+    if (!request.initial_inputs.empty())
+    {
+        InitialInputsHandoff handoff;
+        handoff.target_name = prepared.effective_participant.name;
+        handoff.writes = request.initial_inputs;
+        prepared.initial_inputs = std::move(handoff);
+    }
+    prepared.sample_every_step = request.sample_every_step;
+    prepared.is_initial_run = !has_run;
+    prepared.run_fixed_config = std::move(run_fixed_config);
+    prepared.run_participant_base = default_base;
+    prepared.initial_timing = std::move(initial_timing);
+    prepared.file_sha256 = std::move(file_sha256);
+    prepared.peer_files = std::move(peer_files);
+    prepared.inputs_sha256 = std::move(inputs_sha256);
+    prepared.strict = request.strict;
+    prepared.launcher_version = launcher_ver;
+    prepared.required_features = cfg_target.required_features;
+
+    config::sort_findings(findings);
+    IndividualStartPreparation out;
+    out.status = IndividualStartStatus::Ready;
+    out.resolved_assignments = prepared.resolved_assignments;
+    out.prepared = std::move(prepared);
+    out.findings = std::move(findings);
+    return out;
+}
+
+IndividualRevalidationResult revalidate_prepared_individual_start(const PreparedIndividualPeer& prepared,
+                                                                  const IndividualRevalidationContext& ctx)
+{
+    IndividualRevalidationResult out;
+    const auto fail = [&out]() -> IndividualRevalidationResult {
+        config::sort_findings(out.findings);
+        out.ok = false;
+        return out;
+    };
+
+    const std::string& target_name = prepared.effective_participant.name;
+
+    // 1. Manager, Run identity, and stop state.
+    if (!ctx.expected_manager_id.empty() && ctx.expected_manager_id != ctx.current_manager_id)
+    {
+        add_error(out.findings, "manager-changed",
+                  "the launcher manager changed before spawning '" + target_name + "'", 0, target_name);
+        return fail();
+    }
+    if (ctx.expected_run_id != ctx.current_run_id)
+    {
+        add_error(out.findings, "run-changed",
+                  "the active Run changed before spawning '" + target_name + "'", 0, target_name);
+        return fail();
+    }
+    if (ctx.run_stopping)
+    {
+        add_error(out.findings, "run-stopping",
+                  "the active Run is stopping; cancelled spawning '" + target_name + "'", 0, target_name);
+        return fail();
+    }
+
+    const bool has_run = ctx.current_run_id.has_value();
+
+    // 2. Re-check target eligibility, pure-SIL Run invariants, and latest same-name occupancy.
+    IndividualStartContext cfg_ctx;
+    cfg_ctx.vehicle_config = ctx.vehicle_config;
+    cfg_ctx.has_run = has_run;
+    cfg_ctx.occupants = ctx.occupants;
+    cfg_ctx.unregistered_history = ctx.unregistered_history;
+    cfg_ctx.outside = ctx.outside;
+    cfg_ctx.strict = prepared.strict;
+    cfg_ctx.has_fixed_scenario = ctx.has_fixed_scenario;
+    cfg_ctx.scenario_running = ctx.scenario_running;
+    cfg_ctx.has_external_registry = ctx.has_external_registry;
+    cfg_ctx.has_faults = ctx.has_faults;
+    cfg_ctx.launcher_version = prepared.launcher_version;
+
+    IndividualStartTarget cfg_target;
+    cfg_target.name = target_name;
+    if (!prepared.is_registered)
+    {
+        cfg_target.unregistered = &prepared.effective_participant;
+        if (prepared.unregistered_origin)
+        {
+            cfg_target.unregistered_resolved_path = prepared.unregistered_origin->resolved_path;
+        }
+    }
+    cfg_target.explicit_assignments = prepared.resolved_assignments;
+    cfg_target.has_initial_inputs = prepared.initial_inputs.has_value();
+    cfg_target.required_features = prepared.required_features;
+
+    config::detail::TargetEligibility eligibility = config::detail::check_individual_target_eligibility(cfg_ctx, cfg_target);
+    for (Finding& f : eligibility.findings)
+    {
+        out.findings.push_back(std::move(f));
+    }
+    if (!eligibility.ok())
+    {
+        return fail();
+    }
+
+    // 3. Re-resolve executable, verify runnable status, canonical working directory, and
+    // ExecutableIdentity right before child spawn (catches same-size/same-mtime swaps without
+    // false positives when ctx.default_base is a relative path or symlink alias to the same dir).
+    const std::filesystem::path raw_base =
+        !ctx.default_base.empty() ? ctx.default_base : prepared.run_participant_base;
+    const std::string default_working_dir = canonical_directory_utf8(raw_base);
+    const std::filesystem::path base_dir =
+        default_working_dir.empty() ? raw_base : process::path_from_utf8(default_working_dir);
+    const PreparedSingleDescribe rechecked =
+        prepare_participant_describe(prepared.effective_participant, base_dir, default_working_dir);
+    if (!rechecked.should_describe)
+    {
+        if (rechecked.finding)
+        {
+            out.findings.push_back(*rechecked.finding);
+        }
+        else
+        {
+            add_error(out.findings, "executable-changed",
+                      "participant '" + target_name + "': target executable is no longer runnable before launch",
+                      prepared.effective_participant.command_line, target_name);
+        }
+        return fail();
+    }
+    if (rechecked.working_directory != prepared.executable_identity.working_directory)
+    {
+        add_error(out.findings, "executable-changed",
+                  "participant '" + target_name +
+                      "': working directory changed before launch: prepare again",
+                  prepared.effective_participant.command_line, target_name);
+        return fail();
+    }
+    std::string id_error;
+    const std::optional<ExecutableIdentity> now_id =
+        capture_executable_identity(rechecked.result.executable, rechecked.working_directory, &id_error);
+    if (!now_id || *now_id != prepared.executable_identity)
+    {
+        add_error(out.findings, "executable-changed",
+                  "participant '" + target_name + "': executable '" +
+                      process::shown_path(rechecked.result.executable) +
+                      "' changed before launch" +
+                      (id_error.empty() ? std::string{} : " (" + id_error + ")") + ": prepare and start again",
+                  prepared.effective_participant.command_line, target_name);
+        return fail();
+    }
+
+    // 4. Re-verify bus conflicts against latest occupancy under the FIXED resolved_assignments
+    // (never re-selecting another bus if a conflict or change occurred).
+    const config::ParticipantConfig& base_candidate =
+        prepared.is_registered ? *eligibility.candidate : prepared.effective_participant;
+    IndividualStartEvaluation eval = config::detail::evaluate_individual_start(
+        cfg_ctx, cfg_target, base_candidate, prepared.is_registered, prepared.result);
+    for (Finding& f : eval.findings)
+    {
+        out.findings.push_back(std::move(f));
+    }
+    if (eval.status != IndividualStartStatus::Ready || eval.resolved_assignments != prepared.resolved_assignments)
+    {
+        if (!has_blocking_finding(out.findings, prepared.strict))
+        {
+            add_error(out.findings, "bus-assignment-changed",
+                      "participant '" + target_name +
+                          "': bus assignment is no longer valid against current Run occupancy; confirm and start again",
+                      prepared.effective_participant.line, target_name);
+        }
+        return fail();
+    }
+
+    config::sort_findings(out.findings);
+    out.ok = true;
+    return out;
+}
+
+} // namespace vehicle_sil::launch::detail
