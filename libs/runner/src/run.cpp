@@ -47,7 +47,7 @@
 // - The controller's SIL Kit thread: the hub's tap (what RunSamples keeps).
 // - Each participant's reader thread (process::Process): RunOutput::on_line() (which keeps a bridge's
 //   last line and its counts under RunOutput's mutex, and writes the event "outside" there; the
-//   main thread writes the counts held back while it watches the simulation (outside_due()), and
+//   main thread writes the counts held back while it watches the simulation (poll_output()), and
 //   takes the last ones, with their event, into the result after the end (take_counts()), before
 //   the result's event).
 // - The closing thread (RunnerImpl::close_connection(), at the end of run()): destroys the hub's
@@ -688,30 +688,6 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
             BeforePausedStateGuard(const BeforePausedStateGuard&) = delete;
             BeforePausedStateGuard& operator=(const BeforePausedStateGuard&) = delete;
         } const beforePausedState(ctx_.controls, [this] { watch_.drain_live_can(); });
-        // Strictly internal state cleanup fallback; never invokes user callbacks from an
-        // implicitly-noexcept destructor. Explicit drain below notifies any pending/active
-        // request when exiting right after Phase::Running (before RunWatch::watch() enters).
-        struct PeerStopIntakeCleanupGuard
-        {
-            RunControls& controls;
-            detail::RunParticipants& participants;
-            bool active = true;
-            PeerStopIntakeCleanupGuard(RunControls& c, detail::RunParticipants& p) : controls(c), participants(p) {}
-            ~PeerStopIntakeCleanupGuard()
-            {
-                if (!active)
-                {
-                    return;
-                }
-                static_cast<void>(detail::RunControlsAccess::close_peer_stop_intake(controls));
-                if (participants.hand_over_active_peer_stop())
-                {
-                    detail::RunControlsAccess::finish_peer_stop(controls);
-                }
-            }
-            PeerStopIntakeCleanupGuard(const PeerStopIntakeCleanupGuard&) = delete;
-            PeerStopIntakeCleanupGuard& operator=(const PeerStopIntakeCleanupGuard&) = delete;
-        } peerStopCleanup{ctx_.controls, participants_};
         // The bridges of --connect first, each Running in SIL Kit before an ECU starts: a frame an
         // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
         // take part in the coordinated start (it runs in real time), so it does not hold it up.
@@ -749,48 +725,11 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 connection->controller->abort();
             }
         }
-        // Explicitly finalize any peer-stop intake/active op that was not already drained by
-        // RunWatch::watch() (e.g., an exception right after Phase::Running before watch() began).
-        peerStopCleanup.active = false;
-        auto dropped_peer_stop = detail::RunControlsAccess::close_peer_stop_intake(ctx_.controls);
-        auto handed_peer_stop = participants_.hand_over_active_peer_stop();
-        if (handed_peer_stop)
+        // RunStart publishes Running before watch() enters. Drain a request made in that
+        // window even if startup or watch setup threw. Already consumed requests stay consumed.
+        if (run_exception || !ran)
         {
-            detail::RunControlsAccess::finish_peer_stop(ctx_.controls);
-        }
-        if (dropped_peer_stop)
-        {
-            try
-            {
-                detail::notify_peer_stop_rejected(std::move(*dropped_peer_stop), PeerStopRejection::NotRunning,
-                                                  "the simulation is stopping or has ended");
-            }
-            catch (...)
-            {
-                if (!run_exception)
-                {
-                    run_exception = std::current_exception();
-                }
-            }
-        }
-        if (handed_peer_stop && handed_peer_stop->second)
-        {
-            try
-            {
-                handed_peer_stop->second(handed_peer_stop->first);
-            }
-            catch (...)
-            {
-                if (!run_exception)
-                {
-                    run_exception = std::current_exception();
-                }
-            }
-        }
-        if (run_exception && (ran || connection->controller->runtime().started()) &&
-            !connection->controller->runtime().stop_requested())
-        {
-            connection->controller->abort();
+            watch_.close_peer_stops(run_exception);
         }
     }
     // No time command from here on, also if the simulation did not start: a stop accepted from
@@ -798,10 +737,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // with how it ended (RunWatch); one that did not gets why it did not (the first detach() keeps
     // its clause).
     connection->hub->mark_run_ending();
-    ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_));
+    try_notify(run_exception, [&] { ctx_.commands.detach(ran ? std::string{} : start_failure_clause(outcome_)); });
     if (!ran || run_exception)
     {
-        watch_.finish_live_can();
+        try_notify(run_exception, [&] { watch_.finish_live_can(); });
         // As RunWatch::settle() does: an interrupt from here on comes while the participants end (a stop
         // accepted before the detach counts as one of the run).
         interrupts_at_end_ = ctx_.interrupts();
@@ -810,12 +749,13 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     // participants end. Skip on escaping exception (watch_.settle() did not run).
     if (!run_exception)
     {
-        publish_findings(false);
+        try_notify(run_exception, [&] { publish_findings(false); });
     }
-    ctx_.controls.set_phase(Phase::Stopping);
+    try_notify(run_exception, [&] { ctx_.controls.set_phase(Phase::Stopping); });
     const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms);
-    participants_.end_children(ran || start_.before_start_failed(), interrupts_at_end_, &fault_sim_);
-    participants_.end_manual(*connection->controller, ran || start_.before_start_failed(), interrupts_at_end_);
+    const bool started = ran || start_.before_start_failed();
+    participants_.end_children(started, interrupts_at_end_, run_exception, &fault_sim_);
+    participants_.end_manual(*connection->controller, started, interrupts_at_end_, run_exception);
     // In autonomous batch-start mode, verify that every required managed ECU that naturally exited
     // with code 0 after a started run also reached SIL Kit Shutdown (catches sudden _exit(0) racing
     // with stop_at_ms or Stop). Share the single existing stop_timeout_ms deadline that started
@@ -844,15 +784,15 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 (candidate->status.state ? std::string(orch::to_string(*candidate->status.state))
                                          : std::string("unknown")) +
                 ")";
-            notes_.note_failed(outcome_, candidate->name, "process_ended");
-            out_.say("participant '" + candidate->name + "' " + outcome_.end.failure_reason);
+            try_notify(run_exception, [&] { notes_.note_failed(outcome_, candidate->name, "process_ended"); });
+            try_notify(run_exception, [&] { out_.say("participant '" + candidate->name + "' " + outcome_.end.failure_reason); });
         }
     }
     // Their output is read to the end: the line connect-failed and connect-lost quote.
-    participants_.note_last_lines();
+    try_notify(run_exception, [&] { participants_.note_last_lines(); });
     // Read --fault-report JSON (or build fallback telemetry), emit Events v4 "fault" events while
     // the run window is open, and remove the per-run temporary fault simulator directory.
-    fault_sim_.collect_report(outcome_, ran);
+    try_notify(run_exception, [&] { fault_sim_.collect_report(outcome_, ran); });
     // The agents have said their last word and waited for this side's answer (their processes
     // have ended); what is still open in the hub (of a process that was killed, or whose last
     // word did not arrive within its wait) is settled here. No sample is taken any more: the
@@ -875,7 +815,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         outcome_.scenario.can_log = can_log_;
     }
     // From here on the connection is the closing thread's: nothing of it is named after this.
-    close_connection(std::move(connection));
+    try_notify(run_exception, [&] { close_connection(std::move(connection)); });
     if (run_exception)
     {
         std::rethrow_exception(run_exception);

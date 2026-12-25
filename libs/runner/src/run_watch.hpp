@@ -87,6 +87,9 @@ public:
     /// Watches until the simulation is over (stopping or aborting it if it has to).
     [[nodiscard]] Watched watch(SimulationController& controller);
 
+    /// Drain once on leaving the watch, or on an early exit between opening intake and watching.
+    void close_peer_stops(std::exception_ptr& error);
+
     /// The simulation that `over` watched is over: ends the scenario, notes its timing and
     /// traffic, ends the time commands, and notes in the outcome how it ended. Returns the stop
     /// requests that had come when it had ended (one from then on comes while the participants
@@ -104,6 +107,7 @@ public:
     void finish_live_can();
 
 private:
+    void complete_peer_stop(const RunParticipants::ActiveStopStep& step);
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.
     void note_timing(SimulationController& controller);

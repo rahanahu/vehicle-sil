@@ -19,6 +19,7 @@
 // lock, and the order of the command events stays the order in which the commands took effect.
 #include "time_commands_internal.hpp"
 
+#include "run_context.hpp"
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/runner/detail/run_samples.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
@@ -721,6 +722,9 @@ void TimeCommands::set_on_detach(std::function<void(const ControllerSnapshot& sn
 void TimeCommands::detach(std::string end)
 {
     State& s = *state_;
+    // Even if the last observer fails, release the borrowed controller before the
+    // runner destroys it and wake the callers that were waiting for this detach.
+    std::exception_ptr error;
     {
         const std::lock_guard lock(s.mutex);
         const bool was_detached = s.detached;
@@ -738,7 +742,7 @@ void TimeCommands::detach(std::string end)
             {
                 ControllerSnapshot snap = controller_snapshot_of(*s.controller, /*holding=*/false, /*ended=*/true);
                 snap.time.time_epoch = s.time_epoch;
-                s.on_detach(snap);
+                detail::try_notify(error, [&] { s.on_detach(snap); });
             }
             s.controller->set_gate_observer({});
         }
@@ -747,7 +751,7 @@ void TimeCommands::detach(std::string end)
         s.holding = false;
         if (!was_detached)
         {
-            tell(s);
+            detail::try_notify(error, [&] { tell(s); });
         }
         // The lock never came (the configuration could not be read): the simulation does not
         // start, and the commands that waited are told so.
@@ -755,6 +759,10 @@ void TimeCommands::detach(std::string end)
     }
     s.cv.notify_all();
     s.wait_signal->notify();
+    if (error)
+    {
+        std::rethrow_exception(error);
+    }
 }
 
 TimeCommands::Hold TimeCommands::hold_before_start(const std::function<bool()>& give_up, std::chrono::milliseconds poll,

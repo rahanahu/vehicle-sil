@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/runner/run_controls.hpp"
 
+#include "run_context.hpp"
 #include "time_commands_internal.hpp"
 
 #include <algorithm>
@@ -281,14 +282,7 @@ void detail::notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection 
     std::exception_ptr first_error;
     if (req.on_decision)
     {
-        try
-        {
-            req.on_decision(decision);
-        }
-        catch (...)
-        {
-            first_error = std::current_exception();
-        }
+        try_notify(first_error, [&] { req.on_decision(decision); });
     }
     if (req.on_complete)
     {
@@ -296,17 +290,7 @@ void detail::notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection 
         out.completion = PeerStopCompletion::Rejected;
         out.decision = std::move(decision);
         out.detail = std::move(detail);
-        try
-        {
-            req.on_complete(out);
-        }
-        catch (...)
-        {
-            if (!first_error)
-            {
-                first_error = std::current_exception();
-            }
-        }
+        try_notify(first_error, [&] { req.on_complete(out); });
     }
     if (first_error)
     {

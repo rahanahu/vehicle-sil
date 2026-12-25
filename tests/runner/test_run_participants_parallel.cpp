@@ -1127,7 +1127,9 @@ TEST_CASE(runner_parallel_real_posix_start_children_keeps_children_alive_on_main
     std::this_thread::sleep_for(50ms);
     CHECK_EQ(participants.look_at_children(true), -1);
 
-    participants.end_children(false, 0);
+    std::exception_ptr cleanup_error;
+    participants.end_children(false, 0, cleanup_error);
+    CHECK(!cleanup_error);
 
     const std::vector<RecordedEvent> recorded = events.snapshot();
     verify_logs_follow_started(recorded);

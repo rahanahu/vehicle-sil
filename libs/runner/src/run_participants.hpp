@@ -244,12 +244,10 @@ public:
     [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const;
     /// Whether slot `i` currently owns a managed autonomous standard ECU eligible for individual stop.
     [[nodiscard]] bool can_individually_stop(std::size_t i) const;
-    /// Non-blocking poll of slot `i` right before individual stop acceptance; if newly exited,
-    /// records `run.exit` / `Ending::Exited` without emitting external output yet so the caller
-    /// can record run failure state before calling `emit_child_exit(i)`.
-    [[nodiscard]] std::optional<process::ExitStatus> poll_child_exit_now(std::size_t i);
-    /// Emits the launcher log line and `participant_ended` event for an already-recorded `run.exit`.
-    void emit_child_exit(std::size_t i);
+    /// Only returns true on the first observation. The owner of an active stop polls its own child.
+    /// The watch must judge the recorded exit before reporting it.
+    [[nodiscard]] bool poll_child_exit_now(std::size_t i);
+    void emit_child_exit(const ParticipantRun& run, std::exception_ptr& error);
 
     /// Whether a single individual peer operation is currently in flight (not yet handed over).
     [[nodiscard]] bool has_active_peer_stop() const noexcept
@@ -267,20 +265,20 @@ public:
 
     /// Begins the single in-flight individual cooperative stop for fixed slot `slot`: commits
     /// `active_op_` ownership and closes only its dedicated stdin write-end before external output.
-    /// Precondition: !has_active_peer_stop().
-    void begin_individual_stop(std::size_t slot, PeerStopDecision decision,
-                               std::chrono::steady_clock::time_point deadline,
-                               std::function<void(const PeerStopOutcome&)> on_complete);
+    /// Precondition: no active operation. The decision is borrowed until the next step or handover.
+    const PeerStopDecision& begin_individual_stop(std::size_t slot, PeerStopDecision decision,
+                                                 std::chrono::steady_clock::time_point deadline,
+                                                 std::function<void(const PeerStopOutcome&)> on_complete);
 
     struct ActiveStopStep
     {
-        bool finished = false;
-        bool run_failed = false;
-        std::string failure_participant{};
-        std::string failure_reason{};
+        // A different peer failed at the final check. Keep the active stop for handover.
+        std::string failed_peer{};
+        // A terminal result owns the only completion callback. Neither is retained in active_op_.
+        std::size_t slot = 0;
         std::optional<PeerStopOutcome> completed_outcome{};
         std::function<void(const PeerStopOutcome&)> on_complete{};
-        std::exception_ptr output_error{};
+        std::optional<int> force_error{};
     };
     /// Advances the in-flight individual stop non-blockingly on one RunWatch tick.
     [[nodiscard]] ActiveStopStep step_active_peer_stop(SimulationController& controller, control::Hub& hub,
@@ -318,20 +316,21 @@ public:
     /// stop_timeout_ms, and ends what is left with the processes it started. `interrupts_at_end`:
     /// the stop requests that had come when the simulation had ended (one more cuts the first wait
     /// short).
-    void end_children(bool ran, int interrupts_at_end, RunFaultSimulator* fault_sim = nullptr);
+    /// Keep the first observer error for the caller, including any from the watch.
+    void end_children(bool ran, int interrupts_at_end, std::exception_ptr& error, RunFaultSimulator* fault_sim = nullptr);
 
     /// The participants someone started by hand: the launcher cannot end their processes. If the
     /// simulation did not start, they still wait for it: the controller aborts it, which ends them
     /// (an ecu_main executable). Then waits up to stop_timeout_ms for each that joined to leave
     /// the simulation, so that the registry and the controller stay until they have.
-    void end_manual(SimulationController& controller, bool ran, int interrupts_at_end);
+    void end_manual(SimulationController& controller, bool ran, int interrupts_at_end, std::exception_ptr& error);
 
 private:
     /// A participant someone starts by hand: the lines (or the event) with where and how to start it.
     void show_manual(const config::ParticipantConfig& p, const std::filesystem::path& executable,
                      const std::string& written_executable, const std::vector<std::string>& arguments,
                      const std::filesystem::path& workDir);
-    [[nodiscard]] bool any_running(bool required_only);
+    [[nodiscard]] bool required_running(std::exception_ptr& error);
     /// Waits up to `timeout` until `done()` using bounded 1 -> 2 -> 4 -> 5 ms backoff; stops
     /// waiting once more than `interrupts_allowed` interrupts have come.
     template <class Done>
@@ -339,14 +338,7 @@ private:
 
     struct ActivePeerOp
     {
-        enum class Kind
-        {
-            Stop,
-        };
-        Kind kind = Kind::Stop;
         std::size_t slot = 0;
-        control::ConnectionId connection_id = 0;
-        std::string incarnation{};
         std::chrono::steady_clock::time_point deadline{};
         std::chrono::steady_clock::time_point force_deadline{};
         bool forced_requested = false;

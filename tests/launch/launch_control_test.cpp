@@ -5008,16 +5008,20 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         //       on_decision while controller is still paused), attempt on_decision(Accepted) once,
         //       attempt on_complete(HandedOver) once, release busy, reap children, and propagate
         //       the exact original LogBoom exception.
+        // Also fail the last controller snapshot and B's exit log during handover.
+        // A hangs after its last step, so an explicit
+        // escalation for A proves that normal cleanup continued past B (not just ~Process).
+        for (const bool secondary : {false, true})
         {
             struct LogBoom : std::runtime_error
             {
                 using std::runtime_error::runtime_error;
             };
-            const fs::path sub = dir / "row7_throw_accept_log";
+            const fs::path sub = dir / (secondary ? "throw_during_handover" : "row7_throw_accept_log");
             fs::create_directories(sub);
-            std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
-            std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
-            write_abc_sim_yaml(sub, ecu, {"A", "B"});
+            std::ofstream(sub / "A.behaviour") << "pid variables " << (secondary ? "hang-after-end ignore-stop" : "");
+            std::ofstream(sub / "B.behaviour") << "pid variables " << (secondary ? "exit-on-stop 7" : "");
+            write_abc_sim_yaml(sub, ecu, {"B", "A"});
 
             runner::StopRequests stops;
             std::mutex state_mu;
@@ -5041,6 +5045,15 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::condition_variable hub_cv;
             launch::RunRequest asked = sim_of(sub);
             asked.intent.start_paused = true;
+            int detach_calls = 0;
+            if (secondary)
+            {
+                asked.host.stop_timeout_ms = scaled_timeout(500ms).count();
+                controls.time().set_on_detach([&](const auto&) {
+                    ++detach_calls;
+                    throw LogBoom("secondary detach boom");
+                });
+            }
 
             std::atomic<long> pidA{0};
             std::atomic<long> pidB{0};
@@ -5116,7 +5129,19 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             lent.controls = &controls;
             runner::RunObservers watching;
             std::atomic<bool> threw_once{false};
+            std::atomic<int> cleanup_errors{0};
+            std::atomic<int> escalations{0};
             watching.write_line = [&](std::string_view line) {
+                if (secondary && line.find("B exited with code 7") != std::string_view::npos)
+                {
+                    ++cleanup_errors;
+                    throw LogBoom("secondary exit log boom");
+                }
+                if (line.find("ending A (it did not stop)") != std::string_view::npos ||
+                    line.find("cannot ask A to stop: ending it") != std::string_view::npos)
+                {
+                    ++escalations;
+                }
                 if (line.find("stopping B (individual stop)") != std::string_view::npos &&
                     !threw_once.exchange(true, std::memory_order_acq_rel))
                 {
@@ -5145,7 +5170,13 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 throw;
             }
             driver.join();
-            require(caught, "row7_16c: expected LogBoom to propagate cleanly");
+            if (secondary)
+            {
+                require(detach_calls == 1, "controller must be detached exactly once");
+                require(cleanup_errors == 1, "expected exactly one exception during handover cleanup");
+                require(escalations == 1, "cleanup stopped before A was ended");
+            }
+            require(caught, "row7_16c: expected the original acceptance exception");
             require(decision_calls.load(std::memory_order_acquire) == 1 && decided_accepted.load(std::memory_order_acquire),
                     "row7_16c: expected on_decision(Accepted) exactly once");
             require(b_exited_during_decision.load(std::memory_order_acquire),
@@ -5165,15 +5196,23 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         //       after cooperative Stopped is committed.
         //       MUST still deliver on_complete(Stopped) once (NEVER HandedOver), release busy
         //       before on_complete, reap remaining children, and propagate exact LogBoom.
+        // A failed stop must transfer the same callback once, even if its target cannot be copied.
+        for (const bool failed : {false, true})
         {
+            struct NoCopy
+            {
+                NoCopy() = default;
+                NoCopy(NoCopy&&) = default;
+                NoCopy(const NoCopy&) { throw std::runtime_error("copied a peer stop completion"); }
+            };
             struct LogBoom : std::runtime_error
             {
                 using std::runtime_error::runtime_error;
             };
-            const fs::path sub = dir / "row7_throw_stopped_log";
+            const fs::path sub = dir / (failed ? "failed_stop_callback" : "row7_throw_stopped_log");
             fs::create_directories(sub);
             std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
-            std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
+            std::ofstream(sub / "B.behaviour") << "pid variables " << (failed ? "exit-on-stop 7" : "");
             write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
             runner::StopRequests stops;
@@ -5230,7 +5269,8 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     decision_calls.fetch_add(1, std::memory_order_acq_rel);
                     require(d.accepted, "row7_16d: expected Accepted");
                 };
-                req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                req.on_complete = [&, guard = NoCopy{}](const runner::PeerStopOutcome& o) {
+                    static_cast<void>(guard);
                     complete_calls.fetch_add(1, std::memory_order_acq_rel);
                     got_completion.store(o.completion, std::memory_order_release);
                     // Intake is still open here while watch() hasn't unwound: submitting a probe
@@ -5253,7 +5293,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             runner::RunObservers watching;
             std::atomic<bool> threw_once{false};
             watching.write_line = [&](std::string_view line) {
-                if (line.find("B exited with code 0") != std::string_view::npos &&
+                if (!failed && line.find("B exited with code 0") != std::string_view::npos &&
                     !threw_once.exchange(true, std::memory_order_acq_rel))
                 {
                     throw LogBoom("stopped log boom");
@@ -5269,7 +5309,9 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             bool caught = false;
             try
             {
-                static_cast<void>(launch::run_file(asked, watching, lent));
+                const auto report = launch::run_file(asked, watching, lent);
+                require(failed && report.run && report.run->end.failed_participant == "B" && report.exit_code() == 1,
+                        "B's abnormal exit must fail the run");
             }
             catch (const LogBoom& e)
             {
@@ -5281,14 +5323,15 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 throw;
             }
             driver.join();
-            require(caught, "row7_16d: expected LogBoom to propagate cleanly");
+            require(caught == !failed, "unexpected exception result at individual completion");
             require(decision_calls.load(std::memory_order_acquire) == 1, "row7_16d: expected 1 on_decision");
             require(complete_calls.load(std::memory_order_acquire) == 1 &&
-                        got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::Stopped,
-                    "row7_16d: committed Stopped must NOT be lost or converted to HandedOver");
+                        got_completion.load(std::memory_order_acquire) ==
+                            (failed ? runner::PeerStopCompletion::Failed : runner::PeerStopCompletion::Stopped),
+                    "row7_16d: committed outcome was lost or changed");
             require(probe_not_busy.load(std::memory_order_acquire) &&
                         probe_rejected_not_running.load(std::memory_order_acquire),
-                    "row7_16d: busy must be cleared before on_complete(Stopped)");
+                    "row7_16d: busy must be cleared before on_complete");
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }

@@ -208,6 +208,49 @@ TEST_CASE(run_watch_orders_accepted_stop_against_final_sync_before_shutdown)
     }
 }
 
+TEST_CASE(run_output_transfers_reader_exceptions_to_the_watch_or_final_drain)
+{
+    const CheckReport check = single_member_check(false);
+    const RunPlan plan = plan_run(check, nullptr, ".", RunChoices{});
+    StopRequests stops;
+    RunControls controls(stops, false);
+    RunObservers observers;
+    observers.write_line = [](std::string_view line) { throw std::runtime_error(std::string(line)); };
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunParticipants participants(ctx, output, outcome, plan.base);
+
+    // Process::on_line must return normally, even if more than one line fails.
+    std::async(std::launch::async, [&] {
+        output.on_line(0, "first");
+        output.on_line(0, "second");
+    }).get();
+    bool caught = false;
+    try
+    {
+        output.poll_output(std::chrono::steady_clock::now());
+    }
+    catch (const std::runtime_error& e)
+    {
+        caught = std::string_view(e.what()) == "[Member] first";
+    }
+    CHECK(caught);
+    output.poll_output(std::chrono::steady_clock::now());
+    output.on_line(0, "last");
+    std::exception_ptr error;
+    participants.end_children(false, 0, error);
+    CHECK(error);
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::runtime_error& e)
+    {
+        CHECK(std::string_view(e.what()) == "[Member] last");
+    }
+}
+
 TEST_CASE(run_watch_aborts_when_bridge_bus_off_reaches_outside_lost_after)
 {
     const CheckReport check = single_member_check(/*with_bridge=*/true);
@@ -843,7 +886,9 @@ TEST_CASE(find_unconfirmed_shutdown_exit_prefers_error_and_respects_interrupt_an
     }
 }
 
-TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_early_exit_log_throws)
+namespace {
+
+void check_throwing_exit_log(bool before_scan)
 {
     using vehicle_sil::test::scaled_timeout;
     struct LogBoom : std::runtime_error
@@ -855,11 +900,11 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
 #ifdef _WIN32
         HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
         CHECK(h != nullptr);
-        CHECK(TerminateProcess(h, 9) != 0);
+        CHECK(TerminateProcess(h, 7) != 0);
         CHECK(WaitForSingleObject(h, static_cast<DWORD>(scaled_timeout(30s).count())) == WAIT_OBJECT_0);
         CloseHandle(h);
 #else
-        CHECK(::kill(static_cast<pid_t>(pid), SIGKILL) == 0);
+        CHECK(::kill(static_cast<pid_t>(pid), SIGTERM) == 0);
 #ifdef __linux__
         CHECK(vehicle_sil::unit::eventually(
             [pid] {
@@ -876,11 +921,8 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
 #endif
     };
 
-    // Counterexample B: Pending individual stop for required participant B is taken, then
-    // poll_child_exit_now(B) is the FIRST observer of B's exit and out_.say("B ...") throws!
-    // Must preserve outcome.end.failed_participant == "B", release peer_stop_busy_, invoke
-    // on_decision(PrecedingFault) once and on_complete(Rejected) once (no orphan, no duplicate),
-    // and propagate exact LogBoom.
+    // An exit before the scan and one just before acceptance must have the same effect.
+    // Keep the in-process peer alive to isolate OS exit detection from SIL Kit departure.
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
@@ -889,8 +931,6 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
     options.autonomous_participants = true;
     SimulationController controller(options);
 
-    // Keep in-process SIL Kit peer B Running throughout so FailureCheck::left_participant() does
-    // not preempt poll_child_exit_now().
     auto pB = vehicle_sil::unit::coordinated_options("B", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
     pB.lifecycle_mode = LifecycleMode::Autonomous;
     pB.wait_for_controller_ready = options.participant_name;
@@ -932,8 +972,8 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
         b.name = "B";
         b.required = true;
         b.describe = true;
-        b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--out", "b_ready\n",
-                     "--sleep-ms", "600000", "--uri", "{registry_uri}"};
+        b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--on-stop", "7",
+                     "--out", "b_ready\n", "--sleep-ms", "600000", "--uri", "{registry_uri}"};
         check.config->participants.push_back(b);
         ParticipantResult cb;
         cb.status = ParticipantStatus::NotChecked;
@@ -981,6 +1021,33 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
     attach_controller(controls.time(), controller, 10, std::nullopt);
     RunOutcome outcome = planned_outcome(plan);
 
+    const auto stop_exited_b = [&] {
+        kill_and_wait_os_exit(pidB.load(std::memory_order_acquire));
+        PeerStopRequest req;
+        req.participant = "B";
+        req.connection_id = 42;
+        req.on_decision = [&](const PeerStopDecision& d) {
+            decisions.fetch_add(1, std::memory_order_acq_rel);
+            got_preceding_fault.store(!d.accepted && d.rejection == PeerStopRejection::PrecedingFault,
+                                      std::memory_order_release);
+        };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            completions.fetch_add(1, std::memory_order_acq_rel);
+            got_rejected.store(o.completion == PeerStopCompletion::Rejected, std::memory_order_release);
+            // Intake is still open here: a probe succeeds iff peer_stop_busy_ was cleared!
+            PeerStopRequest probe;
+            probe.participant = "__busy_probe__";
+            probe.connection_id = 1;
+            probe.on_decision = [&](const PeerStopDecision& pd) {
+                probe_rejected_not_running.store(
+                    !pd.accepted && pd.rejection == PeerStopRejection::NotRunning, std::memory_order_release);
+            };
+            const auto intake = controls.request_peer_stop(std::move(probe));
+            probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
+        };
+        CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+    };
+
     RunObservers observers;
     observers.write_line = [&](std::string_view line) {
         if (line.find("[B] b_ready") != std::string_view::npos)
@@ -999,38 +1066,12 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
             }
             ready_cv.notify_all();
         }
-        // look_at_children(false) scans slot 0 (B, still alive) then slot 1 (C, already dead).
-        // When C's exit line is emitted here, B has already passed look_at_children(false): kill
-        // B now and enqueue B's peer stop so poll_child_exit_now(0) is guaranteed to be the first
-        // observer of B's exit!
+        // C follows B in the scan. Its exit log gives us a barrier after B was polled.
         if (watch_armed.load(std::memory_order_acquire) &&
             line.find("[vehicle_sil_launch] C ") != std::string_view::npos &&
             !injected_b_exit.exchange(true, std::memory_order_acq_rel))
         {
-            kill_and_wait_os_exit(pidB.load(std::memory_order_acquire));
-            PeerStopRequest req;
-            req.participant = "B";
-            req.connection_id = 42;
-            req.on_decision = [&](const PeerStopDecision& d) {
-                decisions.fetch_add(1, std::memory_order_acq_rel);
-                got_preceding_fault.store(!d.accepted && d.rejection == PeerStopRejection::PrecedingFault,
-                                          std::memory_order_release);
-            };
-            req.on_complete = [&](const PeerStopOutcome& o) {
-                completions.fetch_add(1, std::memory_order_acq_rel);
-                got_rejected.store(o.completion == PeerStopCompletion::Rejected, std::memory_order_release);
-                // Intake is still open here: a probe succeeds iff peer_stop_busy_ was cleared!
-                PeerStopRequest probe;
-                probe.participant = "__busy_probe__";
-                probe.connection_id = 1;
-                probe.on_decision = [&](const PeerStopDecision& pd) {
-                    probe_rejected_not_running.store(
-                        !pd.accepted && pd.rejection == PeerStopRejection::NotRunning, std::memory_order_release);
-                };
-                const auto intake = controls.request_peer_stop(std::move(probe));
-                probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
-            };
-            CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+            stop_exited_b();
         }
         else if (line.find("[vehicle_sil_launch] B ") != std::string_view::npos &&
                  injected_b_exit.load(std::memory_order_acquire) &&
@@ -1066,9 +1107,12 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
     controls.set_phase(Phase::Running);
     RunControlsAccess::open_peer_stop_intake(controls);
 
-    // Pre-kill optional participant C so tick 1's look_at_children(false) triggers our hook after
-    // checking slot 0 (B).
     kill_and_wait_os_exit(pidC.load(std::memory_order_acquire));
+    if (before_scan)
+    {
+        injected_b_exit = true;
+        stop_exited_b();
+    }
     watch_armed.store(true, std::memory_order_release);
 
     bool caught = false;
@@ -1081,17 +1125,33 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
         caught = std::string_view(e.what()) == "early exit log boom";
     }
     controller.abort();
-    participants.end_children(true, 0);
+    std::exception_ptr cleanup_error;
+    participants.end_children(true, 0, cleanup_error);
+    CHECK(!cleanup_error);
 
     CHECK(caught);
     CHECK(injected_b_exit.load(std::memory_order_acquire));
     CHECK(threw_b_log.load(std::memory_order_acquire));
     CHECK(outcome.end.failed_participant == "B");
     CHECK(outcome.participants[0].exit.has_value());
+    CHECK_EQ(outcome.participants[0].exit->code, 7);
+    CHECK(!outcome.participants[0].exit->signal);
     CHECK_EQ(decisions.load(std::memory_order_acquire), 1);
     CHECK(got_preceding_fault.load(std::memory_order_acquire));
     CHECK_EQ(completions.load(std::memory_order_acquire), 1);
     CHECK(got_rejected.load(std::memory_order_acquire));
     CHECK(probe_not_busy.load(std::memory_order_acquire));
     CHECK(probe_rejected_not_running.load(std::memory_order_acquire));
+}
+
+} // namespace
+
+TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_early_exit_log_throws)
+{
+    check_throwing_exit_log(false);
+}
+
+TEST_CASE(run_watch_records_required_exit_before_reporting_it_during_the_normal_scan)
+{
+    check_throwing_exit_log(true);
 }

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -101,9 +102,11 @@ public:
     /// A line written by a runner-managed infrastructure child (such as vehicle_sil_can_bus_simulator).
     void on_extra_line(const std::string& source, std::string_view line);
 
-    /// serve / serve --once: writes the event "outside" of each bridge whose counts were held back and are
-    /// due at `now` (OutsideNote::due()). The thread that watches the simulation, at each look.
-    void outside_due(std::chrono::steady_clock::time_point now);
+    /// Transfer an observer failure from a process reader to the run thread after draining.
+    void take_reader_error(std::exception_ptr& error);
+
+    /// On each watch poll, propagate reader errors and report bridge counts due at `now`.
+    void poll_output(std::chrono::steady_clock::time_point now);
 
     /// Why the run must stop for a bridge at `now`: its link or bus has been down for
     /// RunLimits::outside_lost_after. The bridge's index and the reason ("link down for 30 s"), or
@@ -164,6 +167,7 @@ private:
 
     const RunContext& ctx_;
     std::mutex mutex_;
+    std::exception_ptr reader_error_; ///< first undelivered reader exception, under mutex_
     std::condition_variable link_lines_cv_; ///< notified when a bridge's link line is recorded under mutex_
     std::vector<std::unique_ptr<std::ofstream>> logs_; ///< per participant; guarded by mutex_ once the participants run
     std::vector<config::detail::LastLine> last_lines_;                 ///< per participant (only a bridge's is used); guarded by mutex_

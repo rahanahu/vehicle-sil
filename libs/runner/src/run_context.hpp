@@ -12,12 +12,31 @@
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 
 namespace vehicle_sil::runner::detail {
+
+/// Observer calls must not prevent another notification or interrupt reaping.
+/// The caller owns the first exception and rethrows it at the end of that work.
+template <class Notify>
+void try_notify(std::exception_ptr& first, Notify&& notify) noexcept
+{
+    try
+    {
+        notify();
+    }
+    catch (...)
+    {
+        if (!first)
+        {
+            first = std::current_exception();
+        }
+    }
+}
 
 /// What a run is given, fixed before it begins: the parts of the run (run_*.hpp) keep a reference.
 /// Three things: the plan (a value: what was settled before the run), the observers (what the run

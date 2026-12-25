@@ -951,25 +951,27 @@ std::vector<OutsideOwn> RunParticipants::own_bridges() const
 int RunParticipants::look_at_children(bool before_start, bool bridges_only)
 {
     int ended = -1;
+    std::exception_ptr error;
     for (std::size_t i = 0; i < children_.size(); ++i)
     {
         ParticipantRun& run = outcome_.participants[i];
-        if (!children_[i] || run.exit || run.ending == Ending::Killed || (bridges_only && !stops_run(run)) ||
-            (active_op_ && active_op_->slot == i))
+        if ((bridges_only && !stops_run(run)) || !poll_child_exit_now(i))
         {
             continue;
         }
-        if (auto status = children_[i]->poll())
+        if (before_start)
         {
-            run.exit = status;
-            run.ending = before_start ? Ending::ExitedBeforeStart : Ending::Exited;
-            out_.say(run.name + " " + exit_text(*status));
-            out_.event([&](RunEvents& e) { e.participant_ended(run.name, *status); });
-            if ((run.required || stops_run(run)) && ended < 0)
-            {
-                ended = static_cast<int>(i);
-            }
+            run.ending = Ending::ExitedBeforeStart;
         }
+        if ((run.required || stops_run(run)) && ended < 0)
+        {
+            ended = static_cast<int>(i);
+        }
+        emit_child_exit(run, error);
+    }
+    if (error)
+    {
+        std::rethrow_exception(error);
     }
     return ended;
 }
@@ -997,39 +999,27 @@ bool RunParticipants::can_individually_stop(std::size_t i) const
            children_[i]->has_open_input();
 }
 
-std::optional<process::ExitStatus> RunParticipants::poll_child_exit_now(std::size_t i)
+bool RunParticipants::poll_child_exit_now(std::size_t i)
 {
-    if (i >= children_.size() || !children_[i])
-    {
-        return std::nullopt;
-    }
     ParticipantRun& run = outcome_.participants[i];
-    if (run.exit)
+    if (!children_[i] || run.exit || run.ending == Ending::Killed || (active_op_ && active_op_->slot == i))
     {
-        return run.exit;
+        return false;
     }
     if (auto status = children_[i]->poll())
     {
         run.exit = status;
         run.ending = Ending::Exited;
-        return status;
+        return true;
     }
-    return std::nullopt;
+    return false;
 }
 
-void RunParticipants::emit_child_exit(std::size_t i)
+void RunParticipants::emit_child_exit(const ParticipantRun& run, std::exception_ptr& error)
 {
-    if (i >= outcome_.participants.size())
-    {
-        return;
-    }
-    const ParticipantRun& run = outcome_.participants[i];
-    if (!run.exit)
-    {
-        return;
-    }
-    out_.say(run.name + " " + exit_text(*run.exit));
-    out_.event([&](RunEvents& e) { e.participant_ended(run.name, *run.exit); });
+    out_.take_reader_error(error);
+    try_notify(error, [&] { out_.say(run.name + " " + exit_text(*run.exit)); });
+    try_notify(error, [&] { out_.event([&](RunEvents& e) { e.participant_ended(run.name, *run.exit); }); });
 }
 
 std::optional<std::chrono::steady_clock::time_point> RunParticipants::active_peer_stop_deadline() const noexcept
@@ -1045,30 +1035,27 @@ std::optional<std::chrono::steady_clock::time_point> RunParticipants::active_pee
     return active_op_->deadline;
 }
 
-void RunParticipants::begin_individual_stop(std::size_t slot, PeerStopDecision decision,
-                                            std::chrono::steady_clock::time_point deadline,
-                                            std::function<void(const PeerStopOutcome&)> on_complete)
+const PeerStopDecision& RunParticipants::begin_individual_stop(
+    std::size_t slot, PeerStopDecision decision, std::chrono::steady_clock::time_point deadline,
+    std::function<void(const PeerStopOutcome&)> on_complete)
 {
     ActivePeerOp op;
-    op.kind = ActivePeerOp::Kind::Stop;
     op.slot = slot;
-    op.connection_id = decision.connection_id;
-    op.incarnation = decision.incarnation;
     op.deadline = deadline;
     op.decision = std::move(decision);
     op.on_complete = std::move(on_complete);
     active_op_ = std::move(op);
     static_cast<void>(children_[slot]->close_input());
+    return active_op_->decision;
 }
 
 RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
     SimulationController& controller, control::Hub& hub, std::chrono::steady_clock::time_point now,
     const std::function<bool()>& global_stop_pending)
 {
-    ActiveStopStep step;
     if (!active_op_ || active_op_->handed_over)
     {
-        return step;
+        return {};
     }
     ActivePeerOp& op = *active_op_;
     const std::size_t i = op.slot;
@@ -1088,49 +1075,71 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         }
         // When incarnation (session) is known, a same-session reconnect under a new connection_id
         // (H) is still the same live process and must NOT be treated as disconnected.
-        if (!op.incarnation.empty())
+        if (!op.decision.incarnation.empty())
         {
-            return v.incarnation != op.incarnation;
+            return v.incarnation != op.decision.incarnation;
         }
-        return v.connection_id != op.connection_id;
+        return v.connection_id != op.decision.connection_id;
     };
     const auto monitor_disconnected = [&] {
         return controller.runtime().is_peer_disconnected_confirmed(run.name);
     };
-    const auto fail_op = [&](std::string reason, bool reap_unconfirmed) {
+    // Move the callback exactly once into the return value, with no external calls between
+    // consuming the active operation and returning its result to the watch.
+    const auto finish = [&](PeerStopCompletion completion, std::string detail, std::optional<int> force_error = {}) {
+        ActiveStopStep result;
+        result.slot = i;
+        PeerStopOutcome& out = result.completed_outcome.emplace();
+        out.completion = completion;
+        out.decision = std::move(op.decision);
+        out.exit = op.observed_exit;
+        out.forced = op.forced_requested;
+        out.reap_unconfirmed = run.reap_unconfirmed;
+        out.detail = std::move(detail);
+        result.force_error = force_error;
+        result.on_complete = std::move(op.on_complete);
+        active_op_.reset();
+        return result;
+    };
+    const auto fail_op = [&](std::string reason, bool reap_unconfirmed, std::optional<int> force_error = {}) {
         if (reap_unconfirmed)
         {
             run.reap_unconfirmed = true;
         }
-        PeerStopOutcome out;
-        out.completion = PeerStopCompletion::Failed;
-        out.decision = std::move(op.decision);
-        out.exit = op.observed_exit;
-        out.forced = op.forced_requested;
-        out.reap_unconfirmed = reap_unconfirmed;
-        out.detail = reason;
-        step.finished = true;
-        step.run_failed = true;
-        step.failure_participant = run.name;
-        step.failure_reason = std::move(reason);
-        step.completed_outcome = std::move(out);
-        step.on_complete = std::move(op.on_complete);
-        active_op_.reset();
-        return step;
+        if (op.observed_exit && !op.forced_requested)
+        {
+            run.exit = op.observed_exit;
+            run.ending = Ending::Exited;
+        }
+        return finish(PeerStopCompletion::Failed, std::move(reason), force_error);
     };
-    const auto fail_exited_op = [&](std::string reason, bool reap_unconfirmed) {
+
+    // Both paths require their own evidence, then race the same global end once.
+    const auto commit_stop = [&]() -> ActiveStopStep {
+        const auto commit = controller.check_individual_stop_commit(global_stop_pending);
+        if (commit.status == PeerStopAcceptStatus::ControllerNotRunning)
+        {
+            return {};
+        }
+        if (commit.status == PeerStopAcceptStatus::OtherRequiredFailed)
+        {
+            return ActiveStopStep{.failed_peer = commit.failed_peer};
+        }
+        static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
+        children_[i].reset();
+        gates_[i].reset();
+        if (op.forced_requested)
+        {
+            run.ending = Ending::Killed;
+            run.exit.reset();
+            run.forced_individual_stop = true;
+            run.reap_unconfirmed = false;
+            return finish(PeerStopCompletion::ForcedStop, "stopped by force after not responding to individual stop");
+        }
         run.exit = op.observed_exit;
-        run.ending = Ending::Exited;
-        ActiveStopStep failed = fail_op(std::move(reason), reap_unconfirmed);
-        try
-        {
-            emit_child_exit(i);
-        }
-        catch (...)
-        {
-            failed.output_error = std::current_exception();
-        }
-        return failed;
+        run.ending = Ending::Stopped;
+        run.stopped_cooperatively = true;
+        return finish(PeerStopCompletion::Stopped, {});
     };
 
     if (!op.forced_requested)
@@ -1149,7 +1158,7 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         }
         if (!op.observed_exit && now < op.deadline)
         {
-            return step;
+            return {};
         }
         if (!op.observed_exit && now >= op.deadline)
         {
@@ -1167,19 +1176,9 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
             }
             else if (forced.outcome == process::ForceStopOutcome::Failed)
             {
-                ActiveStopStep failed =
-                    fail_op("could not be forcefully terminated after not responding to individual stop (os error " +
-                                std::to_string(forced.os_error) + ")",
-                            /*reap_unconfirmed=*/true);
-                try
-                {
-                    out_.say("cannot force-stop " + run.name + " (os error " + std::to_string(forced.os_error) + ")");
-                }
-                catch (...)
-                {
-                    failed.output_error = std::current_exception();
-                }
-                return failed;
+                return fail_op("could not be forcefully terminated after not responding to individual stop (os error " +
+                                   std::to_string(forced.os_error) + ")",
+                               /*reap_unconfirmed=*/true, forced.os_error);
             }
             else
             {
@@ -1234,50 +1233,11 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
             const bool monitor_ok = monitor_disconnected();
             if (forced_exit_confirmed && tree_ok && output_ok && hub_ok && monitor_ok)
             {
-                const PeerStopAcceptResult commit = controller.check_individual_stop_commit(global_stop_pending);
-                if (commit.status == PeerStopAcceptStatus::ControllerNotRunning)
-                {
-                    return step;
-                }
-                if (commit.status == PeerStopAcceptStatus::OtherRequiredFailed)
-                {
-                    step.run_failed = true;
-                    step.failure_participant = commit.failed_peer;
-                    return step;
-                }
-                static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
-                run.ending = Ending::Killed;
-                run.exit.reset();
-                run.forced_individual_stop = true;
-                run.reap_unconfirmed = false;
-                children_[i].reset();
-                gates_[i].reset();
-                PeerStopOutcome out;
-                out.completion = PeerStopCompletion::ForcedStop;
-                out.decision = std::move(op.decision);
-                out.exit = op.observed_exit;
-                out.forced = true;
-                out.reap_unconfirmed = false;
-                out.detail = "stopped by force after not responding to individual stop";
-                step.finished = true;
-                step.run_failed = false;
-                step.completed_outcome = std::move(out);
-                step.on_complete = std::move(op.on_complete);
-                active_op_.reset();
-                try
-                {
-                    out_.say(run.name + " was ended by force (did not respond to individual stop)");
-                    out_.event([&](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
-                }
-                catch (...)
-                {
-                    step.output_error = std::current_exception();
-                }
-                return step;
+                return commit_stop();
             }
             if (now < op.force_deadline)
             {
-                return step;
+                return {};
             }
             // Record bounded reap timeout so ~Process() will not block if unconfirmed.
             static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
@@ -1313,8 +1273,8 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
     }
     if (op.observed_exit->signal.has_value() || op.observed_exit->code != 0)
     {
-        return fail_exited_op("its process " + exit_text(*op.observed_exit) + " during individual stop",
-                              /*reap_unconfirmed=*/false);
+        return fail_op("its process " + exit_text(*op.observed_exit) + " during individual stop",
+                       /*reap_unconfirmed=*/false);
     }
     PeerStatus peer = controller.runtime().peer_status(run.name);
     if (peer.state != orch::ParticipantState::Shutdown && peer.state != orch::ParticipantState::Error)
@@ -1324,20 +1284,20 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
     }
     if (peer.state == orch::ParticipantState::Error)
     {
-        return fail_exited_op("exited with code 0 during individual stop without confirmed SIL Kit Shutdown "
-                              "(last observed state: Error)",
-                              /*reap_unconfirmed=*/false);
+        return fail_op("exited with code 0 during individual stop without confirmed SIL Kit Shutdown "
+                       "(last observed state: Error)",
+                       /*reap_unconfirmed=*/false);
     }
     const process::DescendantsCheck desc = proc.check_descendants();
     if (desc.state == process::DescendantsState::Error)
     {
-        return fail_exited_op("could not confirm process tree reaping after individual stop (os error " +
-                                  std::to_string(desc.os_error) + ")",
-                              /*reap_unconfirmed=*/true);
+        return fail_op("could not confirm process tree reaping after individual stop (os error " +
+                           std::to_string(desc.os_error) + ")",
+                       /*reap_unconfirmed=*/true);
     }
     if (proc.output_failed())
     {
-        return fail_exited_op("output stream reading failed during individual stop", /*reap_unconfirmed=*/true);
+        return fail_op("output stream reading failed during individual stop", /*reap_unconfirmed=*/true);
     }
     if (!hub_connection_gone() || !monitor_disconnected())
     {
@@ -1351,49 +1311,13 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
     const bool monitor_ok = monitor_disconnected();
     if (shutdown_ok && tree_ok && output_ok && hub_ok && monitor_ok)
     {
-        const PeerStopAcceptResult commit = controller.check_individual_stop_commit(global_stop_pending);
-        if (commit.status == PeerStopAcceptStatus::ControllerNotRunning)
-        {
-            return step;
-        }
-        if (commit.status == PeerStopAcceptStatus::OtherRequiredFailed)
-        {
-            step.run_failed = true;
-            step.failure_participant = commit.failed_peer;
-            return step;
-        }
-        static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
-        run.exit = op.observed_exit;
-        run.ending = Ending::Stopped;
-        run.stopped_cooperatively = true;
-        children_[i].reset();
-        gates_[i].reset();
-        PeerStopOutcome out;
-        out.completion = PeerStopCompletion::Stopped;
-        out.decision = std::move(op.decision);
-        out.exit = run.exit;
-        out.forced = false;
-        out.reap_unconfirmed = false;
-        step.finished = true;
-        step.run_failed = false;
-        step.completed_outcome = std::move(out);
-        step.on_complete = std::move(op.on_complete);
-        active_op_.reset();
-        try
-        {
-            emit_child_exit(i);
-        }
-        catch (...)
-        {
-            step.output_error = std::current_exception();
-        }
-        return step;
+        return commit_stop();
     }
     const auto confirm_deadline =
         op.force_deadline != std::chrono::steady_clock::time_point{} ? op.force_deadline : op.deadline;
     if (now < confirm_deadline)
     {
-        return step;
+        return {};
     }
     const bool unconfirmed_reap = !tree_ok || !output_ok;
     std::string reason = "exited with code 0 during individual stop without full confirmation (";
@@ -1419,7 +1343,7 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         reason += "SIL Kit monitor still reports participant connected";
     }
     reason += ")";
-    return fail_exited_op(std::move(reason), unconfirmed_reap);
+    return fail_op(std::move(reason), unconfirmed_reap);
 }
 
 std::optional<std::pair<PeerStopOutcome, std::function<void(const PeerStopOutcome&)>>>
@@ -1464,12 +1388,16 @@ int RunParticipants::gone_process(bool left)
     return ended;
 }
 
-bool RunParticipants::any_running(bool required_only)
+bool RunParticipants::required_running(std::exception_ptr& error)
 {
-    static_cast<void>(look_at_children(false));
+    bool running = false;
     for (std::size_t i = 0; i < children_.size(); ++i)
     {
         const ParticipantRun& run = outcome_.participants[i];
+        if (poll_child_exit_now(i))
+        {
+            emit_child_exit(run, error);
+        }
         if (!children_[i] || run.exit || run.ending == Ending::Killed || run.reap_unconfirmed)
         {
             continue;
@@ -1478,27 +1406,16 @@ bool RunParticipants::any_running(bool required_only)
         {
             if (!active_op_->observed_exit)
             {
-                if (auto status = children_[i]->poll())
-                {
-                    active_op_->observed_exit = *status;
-                }
+                active_op_->observed_exit = children_[i]->poll();
             }
             if (active_op_->observed_exit)
             {
                 continue;
             }
-            if (!required_only || run.required)
-            {
-                return true;
-            }
-            continue;
         }
-        if (!required_only || run.required)
-        {
-            return true;
-        }
+        running = running || run.required;
     }
-    return false;
+    return running;
 }
 
 std::string RunParticipants::ensure_socket_dir()
@@ -1512,8 +1429,12 @@ std::string RunParticipants::ensure_socket_dir()
     return socket_dir_.path();
 }
 
-void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimulator* fault_sim)
+void RunParticipants::end_children(bool ran, int interrupts_at_end, std::exception_ptr& error,
+                                   RunFaultSimulator* fault_sim)
 {
+    // Keep the ordinary escalation, tree checks and output drain even if their observers fail.
+    const auto say = [&](const std::string& line) { try_notify(error, [&] { out_.say(line); }); };
+    const auto event = [&](auto emit) { try_notify(error, [&] { out_.event(emit); }); };
     const std::chrono::milliseconds stopTimeout(ctx_.plan.stop_timeout_ms);
     // An interrupt while the launcher waits for the participants to end by themselves stops
     // the waiting (a first one too: the simulation has ended already); a second interrupt in
@@ -1522,8 +1443,8 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
     bool cutShort = false; // a stop request cut the wait for them to end by themselves short
     if (ran)
     {
-        const Waited waited = wait_until(stopTimeout, interrupts_at_end, [this, fault_sim] {
-            return !any_running(true) && !(fault_sim != nullptr && fault_sim->running());
+        const Waited waited = wait_until(stopTimeout, interrupts_at_end, [this, fault_sim, &error] {
+            return !required_running(error) && !(fault_sim != nullptr && fault_sim->running());
         });
         waitedInFull = waited == Waited::TimedOut;
         cutShort = waited == Waited::Interrupted;
@@ -1531,7 +1452,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
         {
             ctx_.note_interrupt(outcome_.end);
             outcome_.end.interrupted_while_ending = true;
-            out_.say(outcome_.end.stop_text() + ": no more waiting for the participants to end");
+            say(outcome_.end.stop_text() + ": no more waiting for the participants to end");
         }
     }
     const auto is_handed_forced = [this](std::size_t i) {
@@ -1587,8 +1508,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
             {
                 run.exit = *active_op_->observed_exit;
                 run.ending = Ending::Exited;
-                out_.say(run.name + " " + exit_text(*run.exit));
-                out_.event([&run](RunEvents& e) { e.participant_ended(run.name, *run.exit); });
+                emit_child_exit(run, error);
                 continue;
             }
             // Still running after global stopTimeout: fall through to standard global stop
@@ -1604,19 +1524,18 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
         switch (detail::record_stop_request(run, sent, children_[i]->poll()))
         {
         case detail::StopRequest::Sent:
-            out_.say("asking " + run.name + " to stop (" + std::string(stop_request_name()) + ")");
-            out_.event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::StopRequested); });
+            say("asking " + run.name + " to stop (" + std::string(stop_request_name()) + ")");
+            event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::StopRequested); });
             asked.push_back(i);
             break;
         case detail::StopRequest::HadEnded:
-            out_.say(run.name + " " + exit_text(*run.exit));
-            out_.event([&run](RunEvents& e) { e.participant_ended(run.name, *run.exit); });
+            emit_child_exit(run, error);
             break;
         case detail::StopRequest::CannotSend:
-            out_.say("cannot ask " + run.name + " to stop: ending it");
+            say("cannot ask " + run.name + " to stop: ending it");
             children_[i]->kill_tree();
             run.ending = Ending::Killed;
-            out_.event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
+            event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
             break;
         }
     }
@@ -1625,12 +1544,12 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
     {
         if (fault_sim->request_stop())
         {
-            out_.say("asking " + std::string(kFaultSimulatorName) + " to stop (" + std::string(stop_request_name()) + ")");
+            say("asking " + std::string(kFaultSimulatorName) + " to stop (" + std::string(stop_request_name()) + ")");
             askedFaultSim = true;
         }
         else if (fault_sim->running())
         {
-            out_.say("cannot ask " + std::string(kFaultSimulatorName) + " to stop: ending it");
+            say("cannot ask " + std::string(kFaultSimulatorName) + " to stop: ending it");
             fault_sim->kill_tree();
         }
     }
@@ -1654,22 +1573,22 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
         {
             run.exit = status;
             run.ending = Ending::Stopped;
-            out_.event([&run](RunEvents& e) { e.participant_ended(run.name, *run.exit); });
+            event([&run](RunEvents& e) { e.participant_ended(run.name, *run.exit); });
         }
         else
         {
-            out_.say("ending " + run.name + " (it did not stop)");
+            say("ending " + run.name + " (it did not stop)");
             children_[i]->kill_tree();
             run.ending = Ending::Killed;
             run.end_cut_short = cutShort;
-            out_.event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
+            event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
         }
     }
     if (askedFaultSim && fault_sim != nullptr)
     {
         if (!fault_sim->poll_exited())
         {
-            out_.say("ending " + std::string(kFaultSimulatorName) + " (it did not stop)");
+            say("ending " + std::string(kFaultSimulatorName) + " (it did not stop)");
             fault_sim->kill_tree();
         }
         else if (!fault_sim->finished_tree())
@@ -1692,7 +1611,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
             if (children_[i]->check_descendants().state == process::DescendantsState::Running)
             {
                 run.left_processes = true;
-                out_.say(run.name + " left processes running: ending them");
+                say(run.name + " left processes running: ending them");
                 children_[i]->kill_tree();
             }
         }
@@ -1766,8 +1685,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
             {
                 run.ending = Ending::Exited;
                 run.exit = *final_exit;
-                out_.say(run.name + " " + exit_text(*run.exit));
-                out_.event([&run](RunEvents& e) { e.participant_ended(run.name, *run.exit); });
+                emit_child_exit(run, error);
                 if (!tree_ok || !output_ok)
                 {
                     run.reap_unconfirmed = true;
@@ -1781,8 +1699,8 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
                 run.exit.reset();
                 run.forced_individual_stop = true;
                 run.reap_unconfirmed = false;
-                out_.say(run.name + " was ended by force (did not respond to individual stop)");
-                out_.event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
+                say(run.name + " was ended by force (did not respond to individual stop)");
+                event([&run](RunEvents& e) { e.participant(run.name, ParticipantState::Killed); });
             }
             else
             {
@@ -1805,6 +1723,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
     {
         outcome_.fault_simulator_reap_unconfirmed = true;
     }
+    out_.take_reader_error(error);
     socket_dir_.cleanup();
 }
 
@@ -1851,7 +1770,8 @@ void RunParticipants::note_last_lines()
     }
 }
 
-void RunParticipants::end_manual(SimulationController& controller, bool ran, int interrupts_at_end)
+void RunParticipants::end_manual(SimulationController& controller, bool ran, int interrupts_at_end,
+                                 std::exception_ptr& error)
 {
     std::vector<std::size_t> joined;
     for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
@@ -1883,9 +1803,11 @@ void RunParticipants::end_manual(SimulationController& controller, bool ran, int
     {
         if (!gone(i))
         {
-            out_.say(outcome_.participants[i].name + std::string(kManualStaysLine) + " " +
-                std::to_string(ctx_.plan.stop_timeout_ms) +
-                " ms after it ended: the launcher cannot end it, so end it yourself");
+            try_notify(error, [&] {
+                out_.say(outcome_.participants[i].name + std::string(kManualStaysLine) + " " +
+                         std::to_string(ctx_.plan.stop_timeout_ms) +
+                         " ms after it ended: the launcher cannot end it, so end it yourself");
+            });
         }
     }
 }
