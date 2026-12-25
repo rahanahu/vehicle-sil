@@ -163,7 +163,7 @@ enum class PeerStopAcceptStatus
     Accepted,             ///< target was Running, no required peer failed; target's must_stay_running cleared
     ControllerNotRunning, ///< controller is stopping, not Running, or not in autonomous_participants mode
     OtherRequiredFailed,  ///< another monitored required peer already finished (failed_peer names it)
-    TargetAlreadyLeft,    ///< target itself already left/finished (failed_peer names it)
+    TargetAlreadyLeft,    ///< monitored required target already finished (failed_peer names it)
     TargetNotRunning,     ///< target is not currently Running
 };
 

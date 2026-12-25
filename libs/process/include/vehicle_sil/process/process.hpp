@@ -195,7 +195,7 @@ public:
 
     /// Waits up to `timeout` until the output reader thread exits (clean EOF or OS error), or stops
     /// reading early at `timeout`; then joins the reader thread. Returns true iff both streams
-    /// reached clean EOF with all lines delivered and zero OS read/poll errors. Idempotent.
+    /// reached clean EOF with all lines delivered before cancellation and zero OS read/poll errors. Idempotent.
     bool finish_output(std::chrono::milliseconds timeout);
 
     /// The process ID.
@@ -219,6 +219,7 @@ private:
     bool abandon_dtor_wait_ = false;
     mutable std::mutex mutex_;
     std::condition_variable closed_;
+    bool stop_reading_ = false;    ///< guarded by mutex_: finish_output timed out before delivery
     bool reader_done_ = false;      ///< guarded by mutex_: reader thread exited (EOF, error, or wake)
     bool output_eof_clean_ = false; ///< guarded by mutex_: both stdout/stderr reached clean EOF
     std::thread reader_;
@@ -228,7 +229,6 @@ private:
     void* out_ = nullptr;     // HANDLE, the read end of standard output
     void* err_ = nullptr;     // HANDLE, the read end of standard error
     void* in_ = nullptr;      // HANDLE, the write end of standard input (ProcessOptions::input)
-    bool stop_reading_ = false; ///< guarded by mutex_
     unsigned long pid_ = 0;
 #else
     void close_pidfd() noexcept;

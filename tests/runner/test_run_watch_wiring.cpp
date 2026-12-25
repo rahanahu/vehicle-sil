@@ -94,7 +94,8 @@ TEST_CASE(run_watch_orders_accepted_stop_against_final_sync_before_shutdown)
 {
     using vehicle_sil::detail::StartProbePoint;
     using vehicle_sil::test::scaled_timeout;
-    for (const bool stop_first : {true, false})
+    for (const auto& [stop_first, throw_at_detach] :
+         {std::pair{true, false}, std::pair{false, false}, std::pair{true, true}})
     {
         // Hold the controller's I/O thread after F in the natural-first case. RunWatch must
         // see the Stop while Shutdown is still pending, not just after wait returns Shutdown.
@@ -196,6 +197,24 @@ TEST_CASE(run_watch_orders_accepted_stop_against_final_sync_before_shutdown)
         if (stop_first && controller.runtime().stop_requested())
         {
             CHECK(controller.wait_until_finished(scaled_timeout(10s)).has_value());
+        }
+        if (throw_at_detach)
+        {
+            controls.time().set_on_detach([](const auto&) { throw std::runtime_error("last snapshot"); });
+            bool caught = false;
+            try
+            {
+                static_cast<void>(watch.watch(controller));
+            }
+            catch (const std::runtime_error& e)
+            {
+                caught = std::string_view(e.what()) == "last snapshot";
+            }
+            CHECK(caught);
+            CHECK(controller.runtime().stop_requested());
+            CHECK(controller.wait_until_finished(scaled_timeout(10s)) == SilKit::Services::Orchestration::ParticipantState::Shutdown);
+            peer.stop("done");
+            continue;
         }
         const auto watched = watch.watch(controller);
         static_cast<void>(watch.settle(controller, watched));
@@ -888,7 +907,7 @@ TEST_CASE(find_unconfirmed_shutdown_exit_prefers_error_and_respects_interrupt_an
 
 namespace {
 
-void check_throwing_exit_log(bool before_scan)
+void check_throwing_exit_log(bool before_scan, bool earlier_error = false)
 {
     using vehicle_sil::test::scaled_timeout;
     struct LogBoom : std::runtime_error
@@ -994,6 +1013,12 @@ void check_throwing_exit_log(bool before_scan)
         check.participants.push_back(cc);
     }
 
+    // In the normal scan an optional exit can precede the required failure.
+    if (earlier_error)
+    {
+        std::swap(check.config->participants[0], check.config->participants[1]);
+        std::swap(check.participants[0], check.participants[1]);
+    }
     RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{});
     plan.autonomous_batch_start = true;
     plan.timeout = scaled_timeout(30s);
@@ -1066,7 +1091,12 @@ void check_throwing_exit_log(bool before_scan)
             }
             ready_cv.notify_all();
         }
-        // C follows B in the scan. Its exit log gives us a barrier after B was polled.
+        if (earlier_error && watch_armed.load() &&
+            (line.find("[vehicle_sil_launch] C ") != std::string_view::npos || line == "[C] late output"))
+        {
+            throw LogBoom(std::string(line));
+        }
+        // In the last-poll case C follows B. Its exit log is a barrier after the first poll of B.
         if (watch_armed.load(std::memory_order_acquire) &&
             line.find("[vehicle_sil_launch] C ") != std::string_view::npos &&
             !injected_b_exit.exchange(true, std::memory_order_acq_rel))
@@ -1114,6 +1144,10 @@ void check_throwing_exit_log(bool before_scan)
         stop_exited_b();
     }
     watch_armed.store(true, std::memory_order_release);
+    if (earlier_error)
+    {
+        output.on_line(0, "late output");
+    }
 
     bool caught = false;
     try
@@ -1122,7 +1156,7 @@ void check_throwing_exit_log(bool before_scan)
     }
     catch (const LogBoom& e)
     {
-        caught = std::string_view(e.what()) == "early exit log boom";
+        caught = std::string_view(e.what()) == (earlier_error ? "[C] late output" : "early exit log boom");
     }
     controller.abort();
     std::exception_ptr cleanup_error;
@@ -1133,9 +1167,10 @@ void check_throwing_exit_log(bool before_scan)
     CHECK(injected_b_exit.load(std::memory_order_acquire));
     CHECK(threw_b_log.load(std::memory_order_acquire));
     CHECK(outcome.end.failed_participant == "B");
-    CHECK(outcome.participants[0].exit.has_value());
-    CHECK_EQ(outcome.participants[0].exit->code, 7);
-    CHECK(!outcome.participants[0].exit->signal);
+    const auto& exit = outcome.participants[earlier_error ? 1 : 0].exit;
+    CHECK(exit.has_value());
+    CHECK_EQ(exit->code, 7);
+    CHECK(!exit->signal);
     CHECK_EQ(decisions.load(std::memory_order_acquire), 1);
     CHECK(got_preceding_fault.load(std::memory_order_acquire));
     CHECK_EQ(completions.load(std::memory_order_acquire), 1);
@@ -1154,4 +1189,5 @@ TEST_CASE(run_watch_preserves_failed_participant_and_rejects_peer_stop_when_earl
 TEST_CASE(run_watch_records_required_exit_before_reporting_it_during_the_normal_scan)
 {
     check_throwing_exit_log(true);
+    check_throwing_exit_log(true, true);
 }

@@ -1473,26 +1473,8 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
         }
         if (is_handed_forced(i))
         {
-            // Individual stop already sent forced termination; do not send request_stop() or stack
-            // an extra individual deadline. Reap confirmation and final classification happen once
-            // below after confirm_tree_reaped() and finish_output().
-            const process::TreeReapResult reaped = children_[i]->wait_tree_reaped(std::chrono::milliseconds(0));
-            if (reaped.exit && !active_op_->observed_exit)
-            {
-                active_op_->observed_exit = *reaped.exit;
-            }
-            if (reaped.status == process::TreeReapStatus::LeaderStillRunning)
-            {
-                children_[i]->kill_tree();
-            }
-            else if (reaped.status == process::TreeReapStatus::DescendantsRemaining)
-            {
-                static_cast<void>(children_[i]->request_force_stop_descendants());
-            }
-            else if (reaped.status == process::TreeReapStatus::Error)
-            {
-                run.reap_unconfirmed = true;
-            }
+            // The signal was already sent. Retry and confirm in the shared
+            // tree-reap window below, without a blocking kill_tree() per child.
             continue;
         }
         if (active_op_ && active_op_->handed_over && active_op_->slot == i)
@@ -1644,7 +1626,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
                 {
                     if (is_handed_forced(i))
                     {
-                        children_[i]->kill_tree();
+                        static_cast<void>(children_[i]->request_force_stop());
                     }
                     continue;
                 }
@@ -1680,6 +1662,11 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
             const std::optional<process::ExitStatus> final_exit =
                 children_[i] ? children_[i]->poll() : active_op_->observed_exit;
             const bool tree_ok = is_child_reaped(i);
+            if (!tree_ok && children_[i])
+            {
+                // As for an individual timeout, do not start another wait in ~Process.
+                static_cast<void>(children_[i]->wait_tree_reaped(std::chrono::milliseconds(1)));
+            }
             const bool output_ok = output_confirmed[i];
             if (final_exit && !detail::is_os_forced_exit(*final_exit))
             {

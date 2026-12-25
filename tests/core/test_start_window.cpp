@@ -1722,6 +1722,10 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
             scaled_timeout(30s)));
         CHECK(!controller.failed_participant().has_value());
 
+        // B no longer has a running obligation. A second stop after departure
+        // must not promote an inactive target to a required failure.
+        CHECK(controller.accept_individual_stop("B").status == PeerStopAcceptStatus::TargetNotRunning);
+
         // Positive Monitor disconnect confirmation: a query exception MUST leave disconnect
         // unconfirmed (false), and once recovered it returns true for disconnected B.
         {

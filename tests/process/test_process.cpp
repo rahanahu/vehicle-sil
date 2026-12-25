@@ -1110,6 +1110,25 @@ TEST_CASE(process_output_poll_error_never_reports_clean_eof)
         CHECK(p.output_failed());
     }
 
+    // The reader sees both EOFs in the same poll as the timeout wake. The child
+    // has exited, but its output was still pending at the cancellation boundary.
+    {
+        const auto wait_for_cancel = +[](pollfd* fds, nfds_t count, int timeout) noexcept {
+            if (count == 3 && ::poll(&fds[2], 1, 30000) == 1)
+            {
+                return ::poll(fds, count, 0);
+            }
+            return ::poll(fds, count, timeout);
+        };
+        const vehicle_sil::process::detail::ScopedPosixPollHook hook(wait_for_cancel);
+        Process p(kHelper, {"--exit", "0"}, {});
+        CHECK(p.wait_for(scaled_timeout(30s)) == (ExitStatus{0, std::nullopt}));
+        CHECK(!p.finish_output(0ms));
+        CHECK(!p.output_closed());
+        CHECK(p.output_failed());
+        CHECK(!p.finish_output(scaled_timeout(1s)));
+    }
+
     // 3. Control: normal 3-line delivery (2 stdout + 1 stderr) and delayed 3-line delivery both
     //    deliver all 3 lines cleanly with finish_output() == true (idempotent).
     {

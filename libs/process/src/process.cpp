@@ -285,25 +285,9 @@ void Process::read_output()
         }
     }
     const std::lock_guard lock(mutex_);
-    output_eof_clean_ = clean_eof;
+    output_eof_clean_ = clean_eof && !stop_reading_;
     reader_done_ = true;
     closed_.notify_all();
-}
-
-bool Process::finish_output(std::chrono::milliseconds timeout)
-{
-    {
-        std::unique_lock lock(mutex_);
-        static_cast<void>(closed_.wait_for(lock, timeout, [this] { return reader_done_; }));
-        stop_reading_ = true;
-        closed_.notify_all();
-    }
-    if (reader_.joinable())
-    {
-        reader_.join();
-    }
-    const std::lock_guard lock(mutex_);
-    return output_eof_clean_;
 }
 
 std::optional<ExitStatus> Process::poll() { return wait_for(std::chrono::milliseconds(0)); }
@@ -1004,30 +988,9 @@ void Process::read_output()
         }
     }
     const std::lock_guard lock(mutex_);
-    output_eof_clean_ = clean_eof;
+    output_eof_clean_ = clean_eof && !stop_reading_;
     reader_done_ = true;
     closed_.notify_all();
-}
-
-bool Process::finish_output(std::chrono::milliseconds timeout)
-{
-    bool done = false;
-    {
-        std::unique_lock lock(mutex_);
-        done = closed_.wait_for(lock, timeout, [this] { return reader_done_; });
-    }
-    if (reader_.joinable())
-    {
-        if (!done)
-        {
-            const char wake = 1;
-            ssize_t ignored = ::write(wake_write_, &wake, 1);
-            static_cast<void>(ignored);
-        }
-        reader_.join();
-    }
-    const std::lock_guard lock(mutex_);
-    return output_eof_clean_;
 }
 
 std::optional<ExitStatus> Process::poll()
@@ -1257,6 +1220,30 @@ DescendantsCheck Process::check_descendants() noexcept
 }
 
 #endif
+
+bool Process::finish_output(std::chrono::milliseconds timeout)
+{
+    if (reader_.joinable())
+    {
+        std::unique_lock lock(mutex_);
+        if (!closed_.wait_for(lock, timeout, [this] { return reader_done_; }))
+        {
+            // Commit cancellation before waking the reader. EOF can be ready in
+            // the very same poll as the wake, or arrive during the final callback.
+            stop_reading_ = true;
+#ifdef _WIN32
+            closed_.notify_all();
+#else
+            const char wake = 1;
+            ssize_t ignored = ::write(wake_write_, &wake, 1);
+            static_cast<void>(ignored);
+#endif
+        }
+        lock.unlock();
+        reader_.join();
+    }
+    return output_closed();
+}
 
 bool Process::output_closed() const noexcept
 {

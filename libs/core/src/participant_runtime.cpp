@@ -1867,10 +1867,8 @@ PeerStopAcceptResult ParticipantRuntime::accept_individual_stop(
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
     }
-    if (has_finished(target_it->second.status))
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::TargetAlreadyLeft, target};
-    }
+    // A finished target with a running obligation was caught by check_failed.
+    // An optional or already released target can only reject this request.
     if (!is_running(target_it->second.status))
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
