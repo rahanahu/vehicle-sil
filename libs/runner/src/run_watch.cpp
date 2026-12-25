@@ -466,9 +466,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             }
         }
     };
-    watch.failed = [this, &controller, &processFailed, &leftSimulationFailure, &seenGateWake, controller_running,
-                    global_stop_claimed, &scan_children, &note_exit, &observe_left, &record_failed_peer,
-                    &reject_after_departure] {
+    const auto check_failures = [&] {
         if (processFailed)
         {
             if (leftSimulationFailure)
@@ -710,6 +708,15 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         return false;
     };
+    watch.failed = [&] {
+        if (!check_failures())
+        {
+            return false;
+        }
+        // A rejection callback can outlast the final step. Keep the failure in
+        // the outcome, but never abort a controller that already reached Shutdown.
+        return !ctx_.plan.autonomous_batch_start || controller.runtime().state() != orch::ParticipantState::Shutdown;
+    };
     if (ctx_.plan.timeout)
     {
         // From the start, or from the hold before the first step (it counts as standing still).
@@ -796,7 +803,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     };
     target.wait_until_finished = [this, &controller, &wait, &stopping, &initialCheck,
                                   &seenGateWake, &interrupt_pending, controller_running,
-                                  &observe_left](std::chrono::milliseconds timeout) {
+                                  &observe_left, global_stop_claimed](std::chrono::milliseconds timeout) {
         if (stopping)
         {
             return controller.wait_until_finished(timeout);
@@ -815,7 +822,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             // After natural stop wins, neither a pending request nor an expired
             // individual deadline can make progress until control is handed over.
             const bool peer_ops = ctx_.plan.autonomous_batch_start && controller_running();
-            if (const auto op_deadline = participants_.active_peer_stop_deadline(); peer_ops && op_deadline)
+            if (const auto op_deadline = participants_.active_peer_stop_deadline();
+                peer_ops && op_deadline && !global_stop_claimed())
             {
                 const auto now_wall = now_();
                 if (now_wall >= *op_deadline)
@@ -867,7 +875,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         {
             if (outcome_.end.interrupted_by.empty())
             {
-                ctx_.note_interrupt(outcome_.end);
+                try_notify(watch_exception, [&] { ctx_.note_interrupt(outcome_.end); });
             }
             clause = "it was " + outcome_.end.stop_text();
         }

@@ -1450,7 +1450,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
         cutShort = waited == Waited::Interrupted;
         if (waited == Waited::Interrupted && outcome_.end.interrupted_by.empty())
         {
-            ctx_.note_interrupt(outcome_.end);
+            try_notify(error, [&] { ctx_.note_interrupt(outcome_.end); });
             outcome_.end.interrupted_while_ending = true;
             say(outcome_.end.stop_text() + ": no more waiting for the participants to end");
         }

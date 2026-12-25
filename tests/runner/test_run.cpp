@@ -1054,6 +1054,27 @@ TEST_CASE(a_close_that_does_not_end_is_left_at_the_limit_and_may_end_later)
     CHECK(latch->changed.wait_for(lock, vehicle_sil::test::scaled_timeout(30s), [&latch] { return latch->ended; }));
 }
 
+TEST_CASE(a_throwing_close_predicate_does_not_destroy_a_joinable_thread)
+{
+    const auto open = std::make_shared<std::promise<void>>();
+    const auto opened = open->get_future().share();
+    auto done = std::make_shared<std::promise<void>>();
+    bool caught = false;
+    try
+    {
+        static_cast<void>(vehicle_sil::runner::detail::close_within(
+            [opened, done] { opened.wait(); done->set_value(); }, 60s, 2ms,
+            []() -> bool { throw std::runtime_error("close predicate"); }));
+    }
+    catch (const std::runtime_error& e)
+    {
+        caught = std::string_view(e.what()) == "close predicate";
+    }
+    open->set_value();
+    CHECK(caught);
+    CHECK(done->get_future().wait_for(vehicle_sil::test::scaled_timeout(10s)) == std::future_status::ready);
+}
+
 TEST_CASE(a_close_that_does_not_end_is_left_before_the_limit_when_interrupted)
 {
     const auto open = std::make_shared<std::promise<void>>();

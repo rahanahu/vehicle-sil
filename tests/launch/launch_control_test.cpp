@@ -3213,7 +3213,7 @@ void individual_stop_signals_and_cooperative_exit_codes(const fs::path& ecu, con
 /// - P5c: in-flight cooperative individual Stop handed over to natural stop_at
 /// - P4c & P5d: in-flight forced individual Stop (SIGSTOP) handed over to global Stop and zero-hook stop_at
 /// - P9a & P9b: child crash (exit 7) and clean Shutdown+exit 0 in the poll()-to-SIGKILL zombie window
-/// - P10a: clean exit 0 caught right at op.deadline gets bounded async-drain grace
+/// - A clean exit at the deadline still permits a later disconnect check.
 void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::path& helper, const fs::path& dir)
 {
     static_cast<void>(helper);
@@ -3763,14 +3763,15 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
 #endif
 #endif
 
-    // 7. P10a: Clean exit 0 caught right at op.deadline with brief output-sink backpressure gets
-    //    bounded async-drain grace and completes cleanly as Stopped with 0 warnings.
+    // 7. The first exit check is due at the stop deadline. Observe
+    // the actual OS exit before returning from acceptance, then keep the
+    // monitor unconfirmed for the first check. The next poll must still be
+    // allowed to confirm the clean stop.
     {
-        const fs::path sub = dir / "p10a_clean_exit_at_deadline_drain";
+        const fs::path sub = dir / "clean_exit_at_deadline";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
-        std::ofstream(sub / "B.behaviour")
-            << "pid\nvariables\nprint exit_flush_line\nlinger-ms " << scaled_timeout(300ms).count() << "\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\n";
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
         EventCapture cap;
@@ -3794,17 +3795,51 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         runner::RunLimits limits;
         limits.poll = stop_to;
 
+        std::atomic<int> checks{0};
+        const vehicle_sil::detail::MonitorConnectedProbe probe = [&](const std::string& name, bool connected) {
+            // step_active_peer_stop can query once for refresh and once for confirmation.
+            return (name == "B" && ++checks <= 2) || connected;
+        };
+        struct ProbeReset
+        {
+            ~ProbeReset() { vehicle_sil::detail::set_monitor_connected_probe(nullptr); }
+        } const reset;
+        vehicle_sil::detail::set_monitor_connected_probe(&probe);
+
         runner::PeerStopOutcome outB;
         std::thread driver([&] {
             cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
             std::shared_ptr<control::Hub> h;
             {
                 std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "p10a: hub missing");
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "clean exit at deadline: hub missing");
                 h = hub;
             }
             const auto lvB = connected_peer_of(*h, "B");
-            outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            std::promise<runner::PeerStopOutcome> done;
+            auto result = done.get_future();
+            runner::PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = lvB.connection_id;
+            req.incarnation = lvB.incarnation;
+            req.on_decision = [&](const runner::PeerStopDecision& decision) {
+                require(decision.accepted, "clean exit at deadline: B must be accepted");
+#ifdef __linux__
+                const auto pid = static_cast<pid_t>(read_pid_file(sub / "B.pid"));
+                const auto until = std::chrono::steady_clock::now() + scaled_timeout(30s);
+                while (!is_zombie_linux(pid) && std::chrono::steady_clock::now() < until)
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+                require(is_zombie_linux(pid), "clean exit at deadline: B must exit before the first poll");
+#elif defined(_WIN32)
+                wait_pid_gone(read_pid_file(sub / "B.pid"), 30s);
+#endif
+            };
+            req.on_complete = [&](const runner::PeerStopOutcome& o) { done.set_value(o); };
+            static_cast<void>(controls.request_peer_stop(std::move(req)));
+            require(result.wait_for(scaled_timeout(60s)) == std::future_status::ready, "clean exit at deadline: missing completion");
+            outB = result.get();
             stops.request(runner::stop_source::kStopCommand);
             controls.publish();
         });
@@ -3813,12 +3848,6 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         lent.controls = &controls;
         lent.events = &stream;
         runner::RunObservers watching;
-        watching.write_line = [](std::string_view line) {
-            if (line.find("exit_flush_line") != std::string_view::npos)
-            {
-                std::this_thread::sleep_for(120ms);
-            }
-        };
         watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
             {
                 const std::lock_guard lock(hub_mu);
@@ -3829,10 +3858,11 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
         driver.join();
         const std::string text = launch::format_run_text(report);
+        require(checks > 2, "clean exit at deadline: expected a later confirmation poll");
         require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
-                "p10a: clean exit at deadline must drain cleanly as Stopped, got " + outB.detail);
+                "clean exit at deadline: clean exit at deadline must drain cleanly as Stopped, got " + outB.detail);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0 && report.warnings() == 0,
-                "p10a: expected Stopped (0 warnings):\n" + text);
+                "clean exit at deadline: expected Stopped (0 warnings):\n" + text);
     }
 
 #ifndef _WIN32
