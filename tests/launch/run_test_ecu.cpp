@@ -580,6 +580,10 @@ public:
             {
                 in >> exit_before_start_file_ >> exit_before_start_file_code_;
             }
+            else if (word == "stall-in-comm-ready")
+            {
+                stall_in_comm_ready_ = true;
+            }
             else if (word == "drop-control-on-file")
             {
                 in >> drop_control_on_file_ >> drop_control_done_file_;
@@ -684,6 +688,12 @@ public:
         if (for_run && exit_on_stop_ && peer_ != nullptr)
         {
             peer_->runtime().set_stop_observer([code = *exit_on_stop_] { std::_Exit(code); });
+        }
+        if (for_run && stall_in_comm_ready_ && peer_ != nullptr)
+        {
+            // Keep this participant in CommunicationInitialized even after the controller releases
+            // ReadyToRun so post-hold start_timeout_ms can be tested cross-platform.
+            peer_->runtime().set_communication_ready_handler_async([] {});
         }
         if (parallel_vars_ && log_writes_)
         {
@@ -978,6 +988,7 @@ private:
     int exit_on_file_code_ = 0;
     std::string exit_before_start_file_;
     int exit_before_start_file_code_ = 0;
+    bool stall_in_comm_ready_ = false;
     std::string u_setter_marker_;
     std::string drop_control_on_file_;
     std::string drop_control_done_file_;

@@ -908,7 +908,14 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
             out << text;
             out.flush();
         }
+#ifdef _WIN32
+        if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING))
+        {
+            throw std::runtime_error("MoveFileExW failed for " + process::utf8_from_path(p));
+        }
+#else
         fs::rename(tmp, p);
+#endif
     };
 
     const auto wait_pid_gone = [](long pid) {
@@ -1038,30 +1045,17 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                     // Subscribe before releasing to capture the exact live (t=0, seq=1) sample stream.
                     auto sub_stream = kept_hub->subscribe();
 
-                    // Pre-submit duplicate initial-input guard: submit initial u=42 once per
-                    // generation before Agent::submit, refusing a second initial submission while
-                    // keeping post-start ordinary writes repeatable.
-                    bool initial_submitted = false;
-                    const auto submit_initial_once = [&](std::int64_t val) -> bool {
-                        if (initial_submitted)
-                        {
-                            return false;
-                        }
-                        initial_submitted = true;
-                        control::OperationRequest req;
-                        req.writes.push_back({"A", "u", control::Value{val}});
-                        req.writes.push_back({"B", "u", control::Value{val}});
-                        const std::uint64_t seq = kept_hub->write(std::move(req));
-                        const auto queued = kept_hub->wait_queued(seq, scaled_timeout(20s));
-                        require(queued.has_value() && queued->targets.size() == 2, tag + ": initial write not queued");
-                        for (const auto& t : queued->targets)
-                        {
-                            require(t.status == control::TargetStatus::Queued, tag + ": initial write target not queued");
-                        }
-                        return true;
-                    };
-                    require(submit_initial_once(42), tag + ": first initial submission must succeed");
-                    require(!submit_initial_once(42), tag + ": duplicate initial submission must be guarded before submit");
+                    // Stage initial u=42 for both ECUs while holding before step 0.
+                    control::OperationRequest req;
+                    req.writes.push_back({"A", "u", control::Value{std::int64_t{42}}});
+                    req.writes.push_back({"B", "u", control::Value{std::int64_t{42}}});
+                    const std::uint64_t seq = kept_hub->write(std::move(req));
+                    const auto queued = kept_hub->wait_queued(seq, scaled_timeout(20s));
+                    require(queued.has_value() && queued->targets.size() == 2, tag + ": initial write not queued");
+                    for (const auto& t : queued->targets)
+                    {
+                        require(t.status == control::TargetStatus::Queued, tag + ": initial write target not queued");
+                    }
                     // Queued in Agent::commands_, setter still NOT called while holding!
                     require(!fs::exists(sub / "A.u_setter", ec) && !fs::exists(sub / "B.u_setter", ec),
                             tag + ": setter ran before release");
@@ -1445,36 +1439,46 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         long pid_a = 0;
+        std::string driver_error;
 
         std::thread driver([&] {
-            static_cast<void>(endpoint.wait_hub());
-            require(sink.wait_holding(), "race round: never entered holding");
-            pid_a = sink.wait_pid("A");
+            try
+            {
+                static_cast<void>(endpoint.wait_hub());
+                require(sink.wait_holding(), "race round: never entered holding");
+                pid_a = sink.wait_pid("A");
 
-            std::thread t_rel([&] {
-                if ((round % 2) == 0)
-                {
-                    static_cast<void>(controls.time().apply(resume_command(), "control_server"));
-                }
-                else
-                {
-                    auto step_cmd = vehicle_sil::runner::Command::make("step");
-                    step_cmd.ms = 10;
-                    static_cast<void>(controls.time().apply(step_cmd, "control_server"));
-                }
-            });
-            std::thread t_stop([&] {
-                if ((round % 3) == 1)
-                {
-                    std::this_thread::yield();
-                }
-                auto stop_cmd = vehicle_sil::runner::Command::make("stop");
-                static_cast<void>(controls.time().apply(stop_cmd, "control_server", [&] {
-                    stops.request(vehicle_sil::runner::stop_source::kStopCommand);
-                }));
-            });
-            t_rel.join();
-            t_stop.join();
+                std::thread t_rel([&] {
+                    if ((round % 2) == 0)
+                    {
+                        static_cast<void>(controls.time().apply(resume_command(), "control_server"));
+                    }
+                    else
+                    {
+                        auto step_cmd = vehicle_sil::runner::Command::make("step");
+                        step_cmd.ms = 10;
+                        static_cast<void>(controls.time().apply(step_cmd, "control_server"));
+                    }
+                });
+                std::thread t_stop([&] {
+                    if ((round % 3) == 1)
+                    {
+                        std::this_thread::yield();
+                    }
+                    auto stop_cmd = vehicle_sil::runner::Command::make("stop");
+                    static_cast<void>(controls.time().apply(stop_cmd, "control_server", [&] {
+                        stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                    }));
+                });
+                t_rel.join();
+                t_stop.join();
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+                stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                controls.publish();
+            }
         });
 
         launch::RunLent lent;
@@ -1486,6 +1490,7 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         const launch::RunReport report = launch::run_file(asked, obs, lent);
         endpoint.end();
         driver.join();
+        require(driver_error.empty(), "Stop-vs-Release race driver failed: " + driver_error);
         wait_pid_gone(pid_a);
 
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
@@ -1612,6 +1617,95 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                     normal_rep.run.has_value() &&
                     normal_rep.run->end.simulation == vehicle_sil::runner::SimulationEnd::ReachedStopAt,
                 "normal unpaused start failed:\n" + launch::format_run_text(normal_rep));
+    }
+
+    // 6. Post-release start_timeout_ms in autonomous batch-start mode (describe enabled on both ECUs):
+    //    when B stalls in CommunicationInitialized after hold release, startup must fail at
+    //    start_timeout_ms and Phase::Running must never open.
+    {
+        const fs::path sub = dir / "post_release_start_timeout_autonomous";
+        fs::create_directories(sub);
+        write_atomic_file(sub / "A.behaviour", "step-ms 5\npid\n");
+        write_atomic_file(sub / "B.behaviour", "step-ms 10\npid\nstall-in-comm-ready\n");
+        write_atomic_file(sub / "sim.yaml",
+                          "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+                          "  - name: A\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n"
+                          "  - name: B\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n");
+
+        HoldEndpoint endpoint;
+        PidAndStateSink sink;
+        vehicle_sil::runner::StopRequests stops;
+        vehicle_sil::runner::RunControls::Observers cobs;
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) { sink.phase(p); };
+        cobs.on_state = [&](const vehicle_sil::runner::RunState& st) { sink.state(st); };
+        cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view src) { sink.command(c, src); };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+        controls.set_control_server(true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.stop_at_ms = 50;
+        asked.host.start_timeout_ms = 1000;
+        asked.host.stop_timeout_ms = 1000;
+
+        std::string driver_error;
+        long pid_a = 0;
+        long pid_b = 0;
+        std::thread driver([&] {
+            try
+            {
+                static_cast<void>(endpoint.wait_hub());
+                require(sink.wait_holding(), "post-release timeout: never entered holding");
+                pid_a = sink.wait_pid("A");
+                pid_b = sink.wait_pid("B");
+                require(controls.time().apply(resume_command(), "control_server").accepted,
+                        "post-release timeout: Resume refused");
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+                stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                controls.publish();
+            }
+        });
+        struct JoinDriver
+        {
+            HoldEndpoint& ep;
+            std::thread& t;
+            ~JoinDriver()
+            {
+                ep.end();
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } join_driver{endpoint, driver};
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &sink;
+        lent.control_endpoint = &endpoint;
+        vehicle_sil::runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, obs, lent);
+        endpoint.end();
+        driver.join();
+        require(driver_error.empty(), "post-release timeout driver failed: " + driver_error);
+        wait_pid_gone(pid_a);
+        wait_pid_gone(pid_b);
+
+        require(!sink.saw_running.load(std::memory_order_acquire),
+                "post-release timeout: Phase::Running must never open when B stalls past start_timeout_ms");
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                "post-release timeout: expected Failed(1):\n" + launch::format_run_text(report));
+        require(report.run.has_value() &&
+                    report.run->end.simulation == vehicle_sil::runner::SimulationEnd::NotStarted &&
+                    report.run->start.error.find("start_timeout_ms") != std::string::npos &&
+                    report.run->start.error.find("after the run stopped standing still") != std::string::npos &&
+                    report.run->start.error.find("B (") != std::string::npos,
+                "post-release timeout: expected start_timeout_ms naming B after hold:\n" +
+                    launch::format_run_text(report));
     }
 }
 

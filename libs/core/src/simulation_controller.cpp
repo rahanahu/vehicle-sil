@@ -103,13 +103,18 @@ struct SimulationController::Window
     std::function<void(const StartWindow&)> function;
     std::mutex mutex;
     std::condition_variable cv;
+    /// Serializes start()'s give_up predicate across the caller thread and run_window() in
+    /// autonomous_participants mode, and linearizes abort-vs-release with `mutex`.
+    /// Lock order: give_up_mutex -> mutex (cancel_window()/end_window()/StartWindow::cancelled()
+    /// lock only `mutex` and never acquire `give_up_mutex`).
+    std::mutex give_up_mutex;
     bool open = false;      ///< the participants wait before their first step (SIL Kit thread)
     bool cancelled = false; ///< start() gave up, or the controller goes: the function is not called (any more)
     bool released = false;  ///< run_window() committed to complete_communication_ready()
     bool running = false;   ///< the function runs
     bool quit = false;      ///< the controller goes: the thread ends even if the window never opened
-    /// Non-owning pointer to start()'s give_up predicate; valid only while start() is active and
-    /// w.running is true (cancel_window() waits for !w.running before start() unwinds).
+    /// Non-owning pointer to start()'s unsynchronized give_up predicate; valid only while start()
+    /// is active and w.running is true (cancel_window() waits for !w.running before start() unwinds).
     const std::function<std::string()>* start_give_up = nullptr;
     std::string error;      ///< what the function threw
     /// run_window(); started by start(). It lives until the window has opened and been completed,
@@ -736,33 +741,43 @@ void SimulationController::run_window(std::chrono::steady_clock::time_point dead
     {
         error = "unknown exception";
     }
-    bool gave_up = false;
-    if (options_.autonomous_participants && give_up_fn && *give_up_fn)
-    {
-        try
-        {
-            gave_up = !(*give_up_fn)().empty();
-        }
-        catch (...)
-        {
-            gave_up = true;
-        }
-    }
-    const bool any_required_left =
-        options_.autonomous_participants &&
-        std::any_of(options_.required_participants.begin(), options_.required_participants.end(),
-                    [this](const std::string& name) { return has_finished(runtime_->peer_status(name)); });
     bool abort_start = false;
+    if (options_.autonomous_participants)
     {
+        // Hold give_up_mutex -> mutex across the give_up check and commit decision so start()'s
+        // give_up predicate is never called concurrently from two threads and abort vs release
+        // is strictly linearized against start_give_up().
+        const std::lock_guard give_up_lock(w.give_up_mutex);
+        bool gave_up = false;
+        if (give_up_fn && *give_up_fn)
+        {
+            try
+            {
+                gave_up = !(*give_up_fn)().empty();
+            }
+            catch (...)
+            {
+                gave_up = true;
+            }
+        }
+        const bool any_required_left =
+            std::any_of(options_.required_participants.begin(), options_.required_participants.end(),
+                        [this](const std::string& name) { return has_finished(runtime_->peer_status(name)); });
         const std::lock_guard lock(w.mutex);
         w.error = std::move(error);
         w.running = false;
-        abort_start = options_.autonomous_participants &&
-                      (w.cancelled || gave_up || runtime_->stop_requested() || any_required_left);
+        abort_start = w.cancelled || gave_up || runtime_->stop_requested() || any_required_left;
         if (!abort_start)
         {
             w.released = true;
         }
+    }
+    else
+    {
+        const std::lock_guard lock(w.mutex);
+        w.error = std::move(error);
+        w.running = false;
+        w.released = true;
     }
     w.cv.notify_all();
     if (abort_start)
@@ -916,18 +931,11 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
     }
     system_controller_->SetWorkflowConfiguration(orch::WorkflowConfiguration{workflow});
 
+    std::function<std::string()> eval_give_up = give_up;
     std::function<std::string()> start_give_up = give_up;
     if (options_.autonomous_participants)
     {
-        start_give_up = [this, give_up, first_left_before_start]() -> std::string {
-            if (window_)
-            {
-                const std::lock_guard lock(window_->mutex);
-                if (window_->released)
-                {
-                    return {};
-                }
-            }
+        eval_give_up = [give_up, first_left_before_start]() -> std::string {
             if (give_up)
             {
                 if (std::string why = give_up(); !why.empty())
@@ -937,11 +945,39 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
             }
             return first_left_before_start();
         };
+        start_give_up = [this, &eval_give_up]() -> std::string {
+            if (!window_)
+            {
+                return eval_give_up();
+            }
+            const std::lock_guard give_up_lock(window_->give_up_mutex);
+            {
+                const std::lock_guard lock(window_->mutex);
+                if (window_->released)
+                {
+                    return {};
+                }
+            }
+            std::string why = eval_give_up();
+            if (!why.empty())
+            {
+                {
+                    const std::lock_guard lock(window_->mutex);
+                    if (window_->released)
+                    {
+                        return {};
+                    }
+                    window_->cancelled = true;
+                }
+                window_->cv.notify_all();
+            }
+            return why;
+        };
     }
     if (window_)
     {
         const std::lock_guard lock(window_->mutex);
-        window_->start_give_up = &start_give_up;
+        window_->start_give_up = &eval_give_up;
         if (!window_->thread.joinable())
         {
             window_->thread = std::thread([this, deadline] { run_window(deadline); });
@@ -988,8 +1024,10 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
             {
                 if (std::string why = give_up(); !why.empty())
                 {
-                    // Commit point (complete_communication_ready / Running) has already passed;
-                    // do not throw "not started" after releasing participants to step 0.
+                    if (options_.autonomous_participants)
+                    {
+                        throw std::runtime_error("SimulationController: the start was given up: " + why);
+                    }
                     stopWaiting = true;
                     break;
                 }

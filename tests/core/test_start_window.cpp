@@ -2402,3 +2402,278 @@ TEST_CASE(autonomous_batch_start_stop_vs_release_race_never_double_completes)
         controller.stop("done");
     }
 }
+
+TEST_CASE(autonomous_batch_start_linearizes_abort_vs_release_under_coordinated_race)
+{
+    // Directly coordinate caller-thread give_up() against window-thread exit across microsecond
+    // offsets: either abort wins (start() throws, steps_a == 0 && steps_b == 0, controller never
+    // enters Running) OR release wins (start() succeeds, steps_a >= 1 && steps_b >= 1). Never both.
+    const std::array<int, 4> delays_us{0, 20, 50, 100};
+    for (int round = 0; round < 16; ++round)
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        std::atomic<bool> window_entered{false};
+        std::atomic<bool> arm_race{false};
+        std::atomic<bool> stop_flag{false};
+        const int delay_us = delays_us[static_cast<std::size_t>(round) % delays_us.size()];
+
+        controller.set_start_window([&](const StartWindow& window) {
+            window_entered.store(true, std::memory_order_release);
+            CHECK(eventually([&] { return arm_race.load(std::memory_order_acquire) || window.cancelled(); }, 30s));
+            if (delay_us > 0)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+            }
+        });
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        std::atomic<int> steps_a{0};
+        std::atomic<int> steps_b{0};
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+        b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+
+        struct JoinOnExit
+        {
+            std::thread* t = nullptr;
+            ~JoinOnExit()
+            {
+                if (t && t->joinable())
+                {
+                    t->join();
+                }
+            }
+        };
+
+        std::atomic<bool> cancel_peers{false};
+        std::thread ta([&] {
+            try
+            {
+                a.start(scaled_timeout(30s), [&] {
+                    return cancel_peers.load(std::memory_order_acquire) ? std::string("stop") : std::string{};
+                });
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        JoinOnExit join_a{&ta};
+        std::thread tb([&] {
+            try
+            {
+                b.start(scaled_timeout(30s), [&] {
+                    return cancel_peers.load(std::memory_order_acquire) ? std::string("stop") : std::string{};
+                });
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        JoinOnExit join_b{&tb};
+
+        std::thread trigger([&] {
+            CHECK(eventually([&] { return window_entered.load(std::memory_order_acquire); }, 30s));
+            arm_race.store(true, std::memory_order_release);
+            if ((round / 4) % 2 == 1 && delay_us > 0)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+            }
+            stop_flag.store(true, std::memory_order_release);
+            controller.runtime().wake_waiters();
+        });
+        JoinOnExit join_trigger{&trigger};
+
+        bool started = false;
+        try
+        {
+            controller.start(scaled_timeout(30s), [&] {
+                return stop_flag.load(std::memory_order_acquire) ? std::string("operator stop") : std::string{};
+            });
+            started = true;
+        }
+        catch (const std::exception&)
+        {
+            started = false;
+        }
+        trigger.join();
+
+        if (!started)
+        {
+            // Give SIL Kit a brief moment to prove no stray step 0 was released.
+            std::this_thread::sleep_for(20ms);
+            CHECK(controller.runtime().state() != orch::ParticipantState::Running);
+            CHECK_EQ(steps_a.load(), 0);
+            CHECK_EQ(steps_b.load(), 0);
+            cancel_peers.store(true, std::memory_order_release);
+            a.wake_waiters();
+            b.wake_waiters();
+        }
+        else
+        {
+            CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+            CHECK(eventually([&] { return steps_a.load() >= 1 && steps_b.load() >= 1; }, 30s));
+        }
+
+        ta.join();
+        tb.join();
+        a.stop("done");
+        b.stop("done");
+        controller.stop("done");
+    }
+}
+
+TEST_CASE(autonomous_batch_start_post_release_give_up_fails_hung_peer)
+{
+    // After the start window releases with timeout == kNoStartLimit (as Runner uses), a required
+    // autonomous peer stuck in CommunicationInitialized must still fail via give_up() instead of
+    // returning normally from SimulationController::start().
+    const InProcessRegistry registry;
+    SimulationControllerOptions c;
+    c.registry_uri = registry.uri;
+    c.required_participants = {"A", "B"};
+    c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+    c.autonomous_participants = true;
+    SimulationController controller(c);
+
+    std::atomic<bool> released{false};
+    std::atomic<bool> timeout_fired{false};
+    controller.set_start_window([&](const StartWindow&) {
+        released.store(true, std::memory_order_release);
+    });
+
+    ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+    ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+    a.set_step_handler([](SimTime, SimDuration) {});
+    b.set_step_handler([](SimTime, SimDuration) {});
+    // Keep B in CommunicationInitialized even after the controller releases ReadyToRun.
+    b.set_communication_ready_handler_async([] {});
+
+    struct JoinOnExit
+    {
+        std::thread* t = nullptr;
+        ~JoinOnExit()
+        {
+            if (t && t->joinable())
+            {
+                t->join();
+            }
+        }
+    };
+
+    std::atomic<bool> cancel_peers{false};
+    std::thread ta([&] {
+        try
+        {
+            a.start(scaled_timeout(30s), [&] {
+                return cancel_peers.load(std::memory_order_acquire) ? std::string("stop") : std::string{};
+            });
+        }
+        catch (const std::exception&)
+        {
+        }
+    });
+    JoinOnExit join_a{&ta};
+    std::thread tb([&] {
+        try
+        {
+            b.start(scaled_timeout(30s), [&] {
+                return cancel_peers.load(std::memory_order_acquire) ? std::string("stop") : std::string{};
+            });
+        }
+        catch (const std::exception&)
+        {
+        }
+    });
+    JoinOnExit join_b{&tb};
+
+    std::thread timer([&] {
+        CHECK(eventually([&] { return released.load(std::memory_order_acquire); }, 30s));
+        std::this_thread::sleep_for(250ms);
+        timeout_fired.store(true, std::memory_order_release);
+        controller.runtime().wake_waiters();
+    });
+    JoinOnExit join_timer{&timer};
+
+    bool threw = false;
+    std::string err;
+    try
+    {
+        controller.start(kNoStartLimit, [&] {
+            return timeout_fired.load(std::memory_order_acquire) ? std::string("post-hold start_timeout_ms")
+                                                                 : std::string{};
+        });
+    }
+    catch (const std::exception& e)
+    {
+        threw = true;
+        err = e.what();
+    }
+    timer.join();
+    CHECK(threw);
+    CHECK(err.find("post-hold start_timeout_ms") != std::string::npos);
+    CHECK(b.state() == orch::ParticipantState::CommunicationInitialized);
+
+    cancel_peers.store(true, std::memory_order_release);
+    a.wake_waiters();
+    b.wake_waiters();
+    ta.join();
+    tb.join();
+    a.stop("done");
+    b.stop("done");
+    controller.stop("done");
+}
+
+TEST_CASE(autonomous_batch_start_serializes_stateful_give_up_under_tsan)
+{
+    // A caller-supplied give_up callable with unsynchronized mutable state must never be invoked
+    // concurrently by SimulationController::start() and run_window() (verified under TSan).
+    for (int round = 0; round < 6; ++round)
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        std::atomic<bool> window_open{false};
+        std::atomic<bool> release_window{false};
+        controller.set_start_window([&](const StartWindow& window) {
+            window_open.store(true, std::memory_order_release);
+            CHECK(eventually([&] { return release_window.load(std::memory_order_acquire) || window.cancelled(); }, 30s));
+        });
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        a.set_step_handler([](SimTime, SimDuration) {});
+        std::thread ta([&] { a.start(scaled_timeout(30s)); });
+        std::thread releaser([&] {
+            CHECK(eventually([&] { return window_open.load(std::memory_order_acquire); }, 30s));
+            std::this_thread::sleep_for(15ms);
+            release_window.store(true, std::memory_order_release);
+        });
+
+        // Plain unsynchronized state mutated on every give_up invocation.
+        std::size_t calls = 0;
+        std::string last_note;
+        controller.start(scaled_timeout(30s), [&]() -> std::string {
+            ++calls;
+            last_note = "call-" + std::to_string(calls);
+            return {};
+        });
+        releaser.join();
+        ta.join();
+        CHECK(calls > 0);
+        CHECK(!last_note.empty());
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        a.stop("done");
+        controller.stop("done");
+    }
+}

@@ -65,6 +65,8 @@ struct StartShared
     std::atomic<std::int64_t> hold_ms{-1}; ///< how long the hold before the first step lasted (-1: none)
     /// --timeout-ms ended the hold.
     std::atomic<bool> hold_timed_out{false};
+    /// A release command (or pre-window release) let the pre-first-step hold proceed.
+    std::atomic<bool> hold_released{false};
 
     /// manual_wait_began_ns as a time; empty for -1.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> manual_wait_began() const

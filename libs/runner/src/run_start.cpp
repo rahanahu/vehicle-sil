@@ -147,8 +147,7 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
                 "with a control server)");
         };
         const auto give_up = [&] {
-            if (!gone_before_start(ctx_, controller).empty() || cancelled() ||
-                (ctx_.plan.autonomous_batch_start && ctx_.stop_requested()))
+            if (!gone_before_start(ctx_, controller).empty() || cancelled())
             {
                 return true;
             }
@@ -161,7 +160,12 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
             }
             return false;
         };
-        if (ctx_.commands.hold_before_start(give_up, std::chrono::milliseconds(20), on_hold) != TimeCommands::Hold::None)
+        const TimeCommands::Hold hold = ctx_.commands.hold_before_start(give_up, std::chrono::milliseconds(20), on_hold);
+        if (hold != TimeCommands::Hold::GaveUp)
+        {
+            shared_.hold_released.store(true, std::memory_order_release);
+        }
+        if (hold != TimeCommands::Hold::None)
         {
             shared_.hold_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
             // From here on, the participants have start_timeout_ms to get to their first step
@@ -224,10 +228,15 @@ std::string RunStart::start_given_up(SimulationController& controller)
     {
         return gone;
     }
-    // With a participant started by hand, or while holding before the first step in autonomous
-    // batch-start mode, a stop request ends the start without running step 0.
-    if ((config::waits_for_manual(ctx_.config) || (ctx_.holds() && ctx_.plan.autonomous_batch_start)) &&
-        ctx_.stop_requested())
+    // With a participant started by hand, or while still holding before release in autonomous
+    // batch-start mode, a stop request ends the start without running step 0. Once release has
+    // occurred (or the controller already reached Running), let post-commit stop proceed through
+    // the normal running/shutdown path while keeping start_timeout_ms and peer departure active.
+    const bool holding_stop_active =
+        ctx_.holds() && ctx_.plan.autonomous_batch_start &&
+        !shared_.hold_released.load(std::memory_order_acquire) &&
+        controller.runtime().state() != orch::ParticipantState::Running;
+    if ((config::waits_for_manual(ctx_.config) || holding_stop_active) && ctx_.stop_requested())
     {
         return ctx_.stop_text();
     }
@@ -990,14 +999,19 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         }
         if (!peer_left.empty())
         {
-            outcome_.start.error = one_line(e.what());
+            const std::string what = one_line(e.what());
+            const std::string stop = ctx_.stop_requested() ? ctx_.stop_text() : std::string{};
+            outcome_.start.error = (!stop.empty() && what.find(stop) != std::string::npos) ? peer_left : what;
             out_.say("the simulation did not start: " + outcome_.start.error);
             return false;
         }
-        // A stop request ends the start of a run waiting for manual participants or holding before
-        // the first step in autonomous batch-start mode without executing step 0.
-        if ((config::waits_for_manual(ctx_.config) || (ctx_.holds() && ctx_.plan.autonomous_batch_start)) &&
-            ctx_.stop_requested())
+        // A stop request ends the start of a run waiting for manual participants or still holding
+        // before release in autonomous batch-start mode without executing step 0.
+        const bool holding_stop_active =
+            ctx_.holds() && ctx_.plan.autonomous_batch_start &&
+            !shared_.hold_released.load(std::memory_order_acquire) &&
+            controller.runtime().state() != orch::ParticipantState::Running;
+        if ((config::waits_for_manual(ctx_.config) || holding_stop_active) && ctx_.stop_requested())
         {
             interrupted_before_start();
             return false;
