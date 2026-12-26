@@ -4,15 +4,18 @@ import { MockGuiServer } from './support/mock-gui-server';
 import { widget } from './support/variables-page';
 
 type Writes = Record<string, Record<string, boolean | number>>;
+type Targets = Record<string, { incarnation: string; connection_id: number }>;
 interface WireWrite {
   run_id: string;
   instance: string;
   writes: Writes;
+  targets: Targets;
 }
 
 const initialTarget = { run_id: '1', instance: 'inst-a' };
 const nextRun = { run_id: '2', instance: 'inst-a' };
 const nextInstance = { run_id: '1', instance: 'inst-b' };
+const engineTargets: Targets = { Engine: { incarnation: 'inc-Engine', connection_id: 1 } };
 
 const bool = 'engine.enable';
 const range = 'engine.throttle';
@@ -94,7 +97,7 @@ for (const dense of [false, true]) {
       await expect.poll(() => writes.length).toBeGreaterThan(0);
       await settle(page);
       expect(stale, 'request bodies from the old interaction').toEqual([]);
-      expect(writes).toEqual([{ ...target, writes: expected }]);
+      expect(writes).toEqual([{ ...target, writes: expected, targets: engineTargets }]);
     }
 
     for (const input of ['mouse', 'space'] as const) {
@@ -259,7 +262,14 @@ for (const dense of [false, true]) {
       await page.mouse.up();
       await expect
         .poll(() => writes)
-        .toEqual([{ run_id: '1', instance: 'inst-a', writes: { Engine: { [range]: 100 } } }]);
+        .toEqual([
+          {
+            run_id: '1',
+            instance: 'inst-a',
+            writes: { Engine: { [range]: 100 } },
+            targets: engineTargets,
+          },
+        ]);
     });
 
     if (!dense) {
