@@ -1167,17 +1167,276 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
         write_file_atomic(peer_dir / "peer.yaml",
                           "vehicle_sil_peer: 1\nname: B\ncommand: [./" + filename_utf8(b_exe) + "]\n");
 
-        // Pre-start hold (--start-paused with a control endpoint): does NOT execute step 0 until released.
+        // Pre-start hold (--start-paused with a control endpoint):
+        //   (a) Separate Resume (to stop_at_ms=50), Step(10ms), and run_until(0) releases from hold:
+        //       verify live OS PID from participant_started while holding, 0 steps/0 samples before
+        //       release, exact (t=0, seq=1) initial sample (not just latest_of after progression)
+        //       with u=42 and u_writes=1, and repeatable ordinary post-start writes.
+        for (const int release_mode : {0, 1, 2}) // 0=Resume, 1=Step(10ms), 2=run_until(0)
         {
+            const std::string mode_label =
+                release_mode == 0 ? "pre-start hold Resume"
+                                  : (release_mode == 1 ? "pre-start hold Step" : "pre-start hold run_until(0)");
+            fs::remove(peer_dir / "B.pid");
+            tracker.clear();
+
             StubControlEndpoint endpoint;
+            std::mutex pid_mu;
+            std::condition_variable pid_cv;
+            long started_pid_b = 0;
+            bool holding_notified = false;
+            struct PidCaptureSink final : RunEventSink
+            {
+                std::mutex& mu;
+                std::condition_variable& cv;
+                long& pid_slot;
+                bool& holding_slot;
+                std::atomic<bool> saw_running{false};
+                PidCaptureSink(std::mutex& m, std::condition_variable& c, long& p, bool& h)
+                  : mu(m), cv(c), pid_slot(p), holding_slot(h)
+                {
+                }
+                void phase(runner::Phase p) override
+                {
+                    if (p == runner::Phase::Running)
+                    {
+                        {
+                            const std::lock_guard lock(mu);
+                            saw_running.store(true, std::memory_order_release);
+                        }
+                        cv.notify_all();
+                    }
+                }
+                void check(const Checked&) override {}
+                void command(const runner::Command&, std::string_view) override {}
+                void state(const runner::RunState& st) override
+                {
+                    if (st.holding)
+                    {
+                        {
+                            const std::lock_guard lock(mu);
+                            holding_slot = true;
+                        }
+                        cv.notify_all();
+                    }
+                }
+                void registry(const std::string&) override {}
+                void control_server(const std::string&, bool, bool) override {}
+                void participant(const std::string&, runner::ParticipantState) override {}
+                void participant_not_started(const std::string&, const std::string&) override {}
+                void participant_failed(const std::string&, std::string_view, const std::string&) override {}
+                void participant_started(const std::string& name, long pid, const std::vector<std::string>&,
+                                         const std::string&) override
+                {
+                    if (name == "B")
+                    {
+                        {
+                            const std::lock_guard lock(mu);
+                            pid_slot = pid;
+                        }
+                        cv.notify_all();
+                    }
+                }
+                void participant_ended(const std::string&, const process::ExitStatus&) override {}
+                void participant_manual(const std::string&, const std::vector<std::string>&, const std::string&,
+                                        const std::string&, const std::vector<std::pair<std::string, std::string>>&) override {}
+                void control_link(const std::string&, std::string_view, std::optional<std::size_t>, std::optional<int>) override {}
+                void scenario_step(const scenario::ScenarioStepRun&) override {}
+                void log(const std::string&, const std::string&) override {}
+                void can_status(std::string_view, const std::vector<std::string>&) override {}
+                void can_batch(const std::vector<std::string>&, std::span<const runner::CapturedCanFrame>) override {}
+                void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>&,
+                                 const std::vector<std::pair<std::string, std::uint64_t>>&) override {}
+                void outside(const std::string&, std::uint64_t, std::uint64_t) override {}
+                void finding(const std::string&, const config::Finding&) override {}
+                void time(const runner::TimeEvent&) override {}
+                [[nodiscard]] std::size_t waiting_events() const override { return 0; }
+            } pid_sink{pid_mu, pid_cv, started_pid_b, holding_notified};
+
             runner::StopRequests stops;
-            runner::RunControls controls(stops, /*start_paused=*/true);
+            runner::RunControls::Observers cobs;
+            cobs.on_phase = [&](runner::Phase p) { pid_sink.phase(p); };
+            cobs.on_state = [&](const runner::RunState& st) { pid_sink.state(st); };
+            cobs.on_command = [&](const runner::Command& c, std::string_view src) { pid_sink.command(c, src); };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
             controls.set_control_server(true);
 
             detail::IndividualStartRequest sreq;
             sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
             sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
 
+            RunRequest rreq;
+            rreq.intent.start_paused = true;
+            if (release_mode == 0)
+            {
+                rreq.intent.stop_at_ms = 50;
+            }
+
+            std::shared_ptr<control::Hub> kept_hub;
+            const auto stop_run = [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            };
+            TestThread driver([&] {
+                kept_hub = endpoint.wait_hub();
+                {
+                    std::unique_lock lock(pid_mu);
+                    require(pid_cv.wait_for(lock, scaled_timeout(30s),
+                                            [&] { return holding_notified && started_pid_b > 0; }),
+                            mode_label + ": timed out waiting for holding and participant_started PID");
+                }
+                require(controls.state().holding, mode_label + ": expected RunState::holding == true");
+#ifndef _WIN32
+                require(process_alive_posix(started_pid_b),
+                        mode_label + ": target OS process must be alive while holding");
+#endif
+                // While held before step 0, B must NOT have executed step 0 or emitted any live sample.
+                std::error_code ec;
+                require(!fs::exists(peer_dir / "B.pid", ec), mode_label + ": B.pid written before hold release");
+                const auto pre_latest = kept_hub->latest_of({"B"});
+                require(pre_latest.empty() || pre_latest.front().snapshot == nullptr,
+                        mode_label + ": live sample emitted before hold release");
+
+                if (release_mode == 0)
+                {
+                    require(controls.time().apply(runner::Command::make("resume"), "api").accepted,
+                            mode_label + ": resume accepted");
+                }
+                else if (release_mode == 1)
+                {
+                    auto step_cmd = runner::Command::make("step");
+                    step_cmd.ms = 10;
+                    require(controls.time().apply(step_cmd, "api").accepted, mode_label + ": step(10ms) accepted");
+                    require(controls.time().wait_paused(scaled_timeout(30s)) == std::optional<SimTime>(SimTime{} + 10ms),
+                            mode_label + ": did not pause at 10ms");
+                    // Ordinary post-start writes remain repeatable.
+                    control::OperationRequest ord;
+                    ord.writes.push_back({"B", "u", control::Value{std::int64_t{43}}});
+                    const std::uint64_t wseq = kept_hub->write(std::move(ord));
+                    const auto wq = kept_hub->wait_queued(wseq, scaled_timeout(20s));
+                    require(wq.has_value() && !wq->targets.empty() &&
+                                wq->targets[0].status == control::TargetStatus::Queued,
+                            mode_label + ": post-start write not queued");
+                    require(controls.time().apply(step_cmd, "api").accepted, mode_label + ": second step accepted");
+                    const SimTime target_t = SimTime{} + 20ms;
+                    require(controls.time().wait_paused(scaled_timeout(30s)) == std::optional<SimTime>(target_t),
+                            mode_label + ": did not pause at 20ms");
+                    // Wait for the agent's control snapshot at 20ms to reach the Hub.
+                    control::SubscriptionOptions sopt;
+                    sopt.peers = {"B"};
+                    sopt.events = false;
+                    sopt.operations = false;
+                    auto sub_b = kept_hub->subscribe(sopt);
+                    std::shared_ptr<const control::Snapshot> latest = kept_hub->latest("B");
+                    const auto snap_dl = std::chrono::steady_clock::now() + scaled_timeout(20s);
+                    while ((latest == nullptr || latest->time < target_t) &&
+                           std::chrono::steady_clock::now() < snap_dl)
+                    {
+                        static_cast<void>(sub_b->poll(0, 100ms));
+                        latest = kept_hub->latest("B");
+                    }
+                    sub_b->close();
+                    require(latest != nullptr && latest->time >= target_t &&
+                                sample_int_of(*kept_hub, "B", *latest, "u") == 43 &&
+                                sample_int_of(*kept_hub, "B", *latest, "u_writes") == 2,
+                            mode_label + ": post-start ordinary write expected u=43, u_writes=2 at 20ms (got time_ns=" +
+                                (latest ? std::to_string(to_ns(latest->time)) : std::string("null")) +
+                                ", u=" + (latest ? std::to_string(sample_int_of(*kept_hub, "B", *latest, "u")) : std::string("?")) +
+                                ", u_writes=" + (latest ? std::to_string(sample_int_of(*kept_hub, "B", *latest, "u_writes")) : std::string("?")) + ")");
+                    stop_run();
+                }
+                else
+                {
+                    auto until0 = runner::Command::make("run_until");
+                    until0.at_ms = 0;
+                    require(controls.time().apply(until0, "api").accepted, mode_label + ": run_until(0) accepted");
+                    require(controls.time().wait_paused(scaled_timeout(30s)) == std::optional<SimTime>(SimTime{}),
+                            mode_label + ": did not pause at 0ms");
+                    const auto lv = wait_for_live_first_sample(*kept_hub, "B");
+                    require(to_ns(lv.snapshot->time) == 0 && lv.snapshot->sequence == 1,
+                            mode_label + ": expected exact (0 ns, seq 1) sample");
+                    require(sample_int_of(*kept_hub, "B", *lv.snapshot, "u") == 42 &&
+                                sample_int_of(*kept_hub, "B", *lv.snapshot, "u_writes") == 1 &&
+                                sample_int_of(*kept_hub, "B", *lv.snapshot, "step_count") == 1,
+                            mode_label + ": expected u=42, u_writes=1, step_count=1 at t=0");
+                    {
+                        std::unique_lock lock(pid_mu);
+                        require(pid_cv.wait_for(lock, scaled_timeout(30s),
+                                                [&] { return pid_sink.saw_running.load(std::memory_order_acquire); }),
+                                mode_label + ": timed out waiting for Phase::Running startup commit");
+                    }
+                    stop_run();
+                }
+            }, stop_run);
+
+            RunLent lent;
+            lent.controls = &controls;
+            lent.events = &pid_sink;
+            lent.control_endpoint = &endpoint;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            const detail::IndividualInitialRunResult res =
+                detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+            endpoint.close();
+            driver.join(format_run_text(res.report));
+            wait_pid_gone(started_pid_b);
+
+            require(res.preparation.ready(), mode_label + ": preparation not ready");
+            if (release_mode == 0)
+            {
+                require(res.report.result() == RunResult::Passed && res.report.exit_code() == 0,
+                        mode_label + ": expected clean Passed(0):\n" + format_run_text(res.report));
+                require(kept_hub != nullptr && kept_hub->latest("B") != nullptr &&
+                            kept_hub->latest("B")->sequence > 1,
+                        mode_label + ": Resume should advance past seq 1");
+            }
+            else
+            {
+                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
+                        mode_label + ": expected clean Stopped(0):\n" + format_run_text(res.report));
+            }
+            require(res.report.run.has_value() && res.report.run->participants.size() == 1,
+                    mode_label + ": missing ParticipantRun");
+            const runner::ParticipantRun& prun = res.report.run->participants[0];
+            require(prun.startup_connection_id != 0 && prun.initial_sample.has_value() &&
+                        to_ns(prun.initial_sample->time) == 0 && prun.initial_sample->sequence == 1,
+                    mode_label + ": ParticipantRun::initial_sample must be exact (0 ns, seq 1)");
+            require(sample_int_of(*kept_hub, "B", *prun.initial_sample, "u") == 42 &&
+                        sample_int_of(*kept_hub, "B", *prun.initial_sample, "u_writes") == 1 &&
+                        sample_int_of(*kept_hub, "B", *prun.initial_sample, "first_step_ms") == 0 &&
+                        sample_int_of(*kept_hub, "B", *prun.initial_sample, "step_count") == 1,
+                    mode_label + ": exact (0 ns, seq 1) sample must have u=42, u_writes=1, first_step_ms=0, step_count=1");
+            const auto spawns = tracker.spawns_of("B");
+            require(spawns.size() == 1 && !spawns[0].initial_inputs.empty() &&
+                        !fs::exists(process::path_from_utf8(spawns[0].initial_inputs)),
+                    mode_label + ": --initial-inputs passed once and cleaned up");
+        }
+
+        //   (b) Global Stop while holding on individual initial start (operator stop -> Stopped(0)
+        //       and SIGINT -> Interrupted(130)): 0 steps, 0 samples, Phase::Running never entered,
+        //       startup_connection_id == 0, child PID reaped, --initial-inputs temp file removed.
+        for (const bool as_signal : {false, true})
+        {
+            const std::string mode_label = as_signal ? "pre-start hold SIGINT" : "pre-start hold operator Stop";
+            fs::remove(peer_dir / "B.pid");
+            tracker.clear();
+
+            StubControlEndpoint endpoint;
+            std::atomic<bool> saw_running{false};
+            runner::StopRequests stops;
+            runner::RunControls::Observers cobs;
+            cobs.on_phase = [&](runner::Phase p) {
+                if (p == runner::Phase::Running)
+                {
+                    saw_running.store(true, std::memory_order_release);
+                }
+            };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+            controls.set_control_server(true);
+
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
             RunRequest rreq;
             rreq.intent.start_paused = true;
 
@@ -1188,32 +1447,140 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             TestThread driver([&] {
                 const auto hub = endpoint.wait_hub();
                 const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+                while (std::chrono::steady_clock::now() < deadline && !controls.state().holding)
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+                require(controls.state().holding, mode_label + ": expected holding == true");
+                std::error_code ec;
+                require(!fs::exists(peer_dir / "B.pid", ec), mode_label + ": B.pid exists before stop");
+                if (as_signal)
+                {
+                    stops.request(SIGINT);
+                    controls.publish();
+                }
+                else
+                {
+                    require(controls.time().apply(runner::Command::make("stop"), "control_server", [&] {
+                        stops.request(runner::stop_source::kStopCommand);
+                    }).accepted, mode_label + ": stop command refused");
+                }
+            }, stop_run);
+
+            RunLent lent;
+            lent.controls = &controls;
+            lent.control_endpoint = &endpoint;
+            runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            if (as_signal)
+            {
+                obs.interrupt_name = [] { return std::string("SIGINT"); };
+            }
+            const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+            endpoint.close();
+            driver.join(format_run_text(res.report));
+
+            const auto spawns = tracker.spawns_of("B");
+            require(spawns.size() == 1, mode_label + ": expected 1 spawn");
+            wait_pid_gone(spawns[0].pid);
+            require(!fs::exists(process::path_from_utf8(spawns[0].initial_inputs)),
+                    mode_label + ": --initial-inputs temp file not cleaned up");
+            require(!saw_running.load(std::memory_order_acquire),
+                    mode_label + ": Phase::Running must never open");
+            std::error_code ec;
+            require(!fs::exists(peer_dir / "B.pid", ec), mode_label + ": step 0 ran despite Stop while holding");
+            require(res.report.run.has_value() &&
+                        res.report.run->end.simulation == runner::SimulationEnd::NotStarted &&
+                        res.report.run->participants.at(0).startup_connection_id == 0 &&
+                        res.report.run->participants.at(0).observed_samples == 0,
+                    mode_label + ": expected NotStarted, conn_id=0, observed_samples=0:\n" +
+                        format_run_text(res.report));
+            if (as_signal)
+            {
+                require(res.report.result() == RunResult::Interrupted &&
+                            res.report.exit_code() == kExitInterrupted,
+                        mode_label + ": expected Interrupted(130):\n" + format_run_text(res.report));
+            }
+            else
+            {
+                require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
+                        mode_label + ": expected Stopped(0):\n" + format_run_text(res.report));
+            }
+        }
+
+        //   (c) Invalid initial input with start_paused + control endpoint: rejected before spawn.
+        {
+            tracker.clear();
+            StubControlEndpoint endpoint;
+            runner::StopRequests stops;
+            runner::RunControls controls(stops, /*start_paused=*/true);
+            controls.set_control_server(true);
+            detail::IndividualStartRequest bad_sreq;
+            bad_sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            bad_sreq.initial_inputs = {control::Write{"cap", std::int64_t{999}}}; // out of [0, 100]
+            RunRequest rreq;
+            rreq.intent.start_paused = true;
+            RunLent lent;
+            lent.controls = &controls;
+            lent.control_endpoint = &endpoint;
+            const auto bad_res = detail::run_initial_individual_peer(bad_sreq, rreq, {}, lent);
+            endpoint.close();
+            require(bad_res.preparation.status == config::detail::IndividualStartStatus::Rejected &&
+                        bad_res.report.result() == RunResult::CheckFailed &&
+                        tracker.count("B", "spawn") == 0,
+                    "invalid initial input under pre-start hold must reject with 0 spawns:\n" +
+                        format_run_text(bad_res.report));
+        }
+
+        //   (d) Child exit during pre-start hold followed by Stop: preserves Failed(1) + ended-before-start.
+        {
+            const fs::path hold_die = peer_dir / "hold_die.go";
+            fs::remove(hold_die);
+            fs::remove(peer_dir / "B.pid");
+            tracker.clear();
+            write_file_atomic(peer_dir / "B.behaviour",
+                              "pid\nrange-variables\nstep-variables\nexit-on-file-before-start hold_die.go 7\n");
+            StubControlEndpoint endpoint;
+            std::atomic<bool> saw_running{false};
+            runner::StopRequests stops;
+            runner::RunControls::Observers cobs;
+            cobs.on_phase = [&](runner::Phase p) {
+                if (p == runner::Phase::Running)
+                {
+                    saw_running.store(true, std::memory_order_release);
+                }
+            };
+            runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+            controls.set_control_server(true);
+
+            detail::IndividualStartRequest sreq;
+            sreq.unregistered_peer_path = process::utf8_from_path(peer_dir / "peer.yaml");
+            sreq.initial_inputs = {control::Write{"u", std::int64_t{42}}};
+            RunRequest rreq;
+            rreq.intent.start_paused = true;
+
+            const auto stop_run = [&] {
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            };
+            TestThread driver([&] {
+                const auto hub = endpoint.wait_hub();
+                const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+                while (std::chrono::steady_clock::now() < deadline && !controls.state().holding)
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+                require(controls.state().holding, "hold exit+Stop: expected holding == true");
+                write_file_atomic(hold_die, "die\n");
                 while (std::chrono::steady_clock::now() < deadline)
                 {
-                    const runner::RunState st = controls.state();
-                    if (st.holding)
+                    const auto lv = hub->latest_of({"B"});
+                    if (lv.empty() || !lv.front().connected)
                     {
                         break;
                     }
                     std::this_thread::sleep_for(5ms);
                 }
-                require(controls.state().holding, "pre-start hold: expected RunState::holding == true");
-                // While held before step 0, B must NOT have executed step 0 or emitted any live sample.
-                std::error_code ec;
-                require(!fs::exists(peer_dir / "B.pid", ec), "pre-start hold: B.pid written before hold release");
-                const auto pre_latest = hub->latest_of({"B"});
-                require(pre_latest.empty() || pre_latest.front().snapshot == nullptr,
-                        "pre-start hold: live sample emitted before hold release");
-
-                // Release the pre-start hold via a 0-step pause/step command -> step(10ms) to 10 ms and pause.
-                auto step_cmd = runner::Command::make("step");
-                step_cmd.ms = 10;
-                require(controls.time().apply(step_cmd, "api").accepted, "pre-start hold: step(10ms) accepted");
-                const auto lv = wait_for_live_first_sample(*hub, "B");
-                require(lv.snapshot != nullptr && lv.snapshot->sequence >= 1, "pre-start hold: sample missing after release");
-                require(sample_int_of(*hub, "B", *lv.snapshot, "u") == 42, "pre-start hold: u != 42");
-                require(sample_int_of(*hub, "B", *lv.snapshot, "u_writes") == 1, "pre-start hold: u_writes != 1");
-
                 stop_run();
             }, stop_run);
 
@@ -1222,13 +1589,23 @@ void individual_initial_start_standalone_and_registered_standby(const fs::path& 
             lent.control_endpoint = &endpoint;
             runner::RunObservers obs;
             obs.write_line = [](std::string_view) {};
-            const detail::IndividualInitialRunResult res =
-                detail::run_initial_individual_peer(sreq, rreq, obs, lent);
+            const auto res = detail::run_initial_individual_peer(sreq, rreq, obs, lent);
             endpoint.close();
             driver.join(format_run_text(res.report));
-            require(res.preparation.ready(), "pre-start hold: preparation not ready");
-            require(res.report.result() == RunResult::Stopped && res.report.exit_code() == 0,
-                    "pre-start hold: expected clean Stopped(0):\n" + format_run_text(res.report));
+            const auto spawns = tracker.spawns_of("B");
+            require(spawns.size() == 1, "hold exit+Stop: expected 1 spawn");
+            wait_pid_gone(spawns[0].pid);
+            require(!saw_running.load(std::memory_order_acquire),
+                    "hold exit+Stop: Phase::Running must never open");
+            require(res.report.result() == RunResult::Failed && res.report.exit_code() == 1 &&
+                        res.report.run.has_value() && res.report.run->end.failed_participant == "B" &&
+                        res.report.run->end.interrupted_by.empty() &&
+                        res.report.run->participants.at(0).observed_samples == 0 &&
+                        has_finding_code(res.report.findings, "ended-before-start", config::Severity::Error),
+                    "hold exit+Stop must preserve Failed(1) and ended-before-start:\n" +
+                        format_run_text(res.report));
+            write_file_atomic(peer_dir / "B.behaviour", "pid\nrange-variables\nstep-variables\n");
+            fs::remove(hold_die);
             fs::remove(peer_dir / "B.pid");
             tracker.clear();
         }
