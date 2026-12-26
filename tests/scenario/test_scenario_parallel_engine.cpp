@@ -1144,6 +1144,10 @@ TEST_CASE(scenario_parallel_strict_write_verification_evidence_table)
         Undercount,
         Overcount,
         MutatedRequestValue,
+        ZeroSequence,
+        WrongSequence,
+        OmittedRequestMetadata,
+        WrongRequestTimestamp,
         LostTicket,
         ContradictoryLateFlag,
     };
@@ -1227,6 +1231,19 @@ TEST_CASE(scenario_parallel_strict_write_verification_evidence_table)
             break;
         case Anomaly::MutatedRequestValue:
             op.request.writes[1].value = control::Value{std::int64_t{999}}; // Plan C §5 negative control!
+            break;
+        case Anomaly::ZeroSequence:
+            op.seq = 0U;
+            break;
+        case Anomaly::WrongSequence:
+            op.seq = 13U;
+            break;
+        case Anomaly::OmittedRequestMetadata:
+            op.request.writes.clear();
+            op.request.at.reset();
+            break;
+        case Anomaly::WrongRequestTimestamp:
+            op.request.at = at(10ms);
             break;
         case Anomaly::LostTicket:
             port.results.erase(1);
@@ -1323,12 +1340,61 @@ TEST_CASE(scenario_parallel_strict_write_verification_evidence_table)
         check_applied(run, rec, std::nullopt, std::nullopt, std::nullopt);
     }
     {
+        const auto [run, rec] = run_case(Anomaly::ZeroSequence);
+        check_applied(run, rec, std::nullopt, std::nullopt, std::nullopt);
+        CHECK(run.steps[0].message.find("sequence 0") != std::string::npos);
+    }
+    {
+        const auto [run, rec] = run_case(Anomaly::WrongSequence);
+        check_applied(run, rec, std::nullopt, std::nullopt, std::nullopt);
+        CHECK(run.steps[0].message.find("sequence 13") != std::string::npos);
+    }
+    {
+        const auto [run, rec] = run_case(Anomaly::OmittedRequestMetadata);
+        check_applied(run, rec, std::nullopt, std::nullopt, std::nullopt);
+        CHECK(run.steps[0].message.find("request metadata is missing") != std::string::npos);
+    }
+    {
+        const auto [run, rec] = run_case(Anomaly::WrongRequestTimestamp);
+        check_applied(run, rec, std::nullopt, std::nullopt, std::nullopt);
+        CHECK(run.steps[0].message.find("request timestamp") != std::string::npos);
+    }
+    {
         const auto [run, rec] = run_case(Anomaly::LostTicket);
         check_applied(run, rec, std::nullopt, std::nullopt, std::nullopt);
     }
     {
         const auto [run, rec] = run_case(Anomaly::ContradictoryLateFlag);
         check_applied(run, rec, true, true, true);
+    }
+
+    // Reversed target arrival order ([Aux, Body]) still matches by destination and passes.
+    {
+        ScenarioBuilder b;
+        const std::size_t p_body = b.add_participant("Body", 20ms);
+        const std::size_t p_aux = b.add_participant("Aux", 20ms);
+        const std::size_t v_x = b.add_var(p_body, "x", control::ValueType::Integer);
+        const std::size_t v_y = b.add_var(p_body, "y", control::ValueType::Integer);
+        const std::size_t v_z = b.add_var(p_aux, "z", control::ValueType::Integer);
+
+        b.add_parallel_group(
+            10, 20,
+            {{{{20, ScenarioBuilder::make_set(11, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}},
+                                                   ScenarioWrite{v_y, control::Value{std::int64_t{2}}},
+                                                   ScenarioWrite{v_z, control::Value{std::int64_t{3}}}})}}}});
+
+        SpyPort port;
+        port.peer_steps["Body"] = 20ms;
+        port.peer_steps["Aux"] = 20ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+        port.apply_due(at(20ms));
+        std::reverse(port.results[1].targets.begin(), port.results[1].targets.end());
+        CHECK(!eng.tick(at(20ms)));
+        CHECK(eng.tick(at(30ms)));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
     }
 
     // Immediate bad Applied (wrong applied_at visible at write()/settle()) stops sending remaining writes in same window!
@@ -1464,26 +1530,46 @@ TEST_CASE(scenario_parallel_immediate_busy_group2_not_run_and_superseded)
 
 TEST_CASE(scenario_parallel_legacy_sequential_regression)
 {
-    // Legacy sequential step still accepts Applied without applied_at and keeps parallel_groups empty!
+    // Sequential set uses the same strict write verification (applied_at required) while keeping
+    // parallel_groups empty and non-parallel step metadata clean.
     ScenarioBuilder b;
     const std::size_t p_a = b.add_participant("A", 10ms);
     const std::size_t v1 = b.add_var(p_a, "x", control::ValueType::Integer);
     b.s.steps.push_back(ScenarioBuilder::make_set(1, {ScenarioWrite{v1, control::Value{std::int64_t{42}}}}));
 
-    SpyPort port;
-    port.peer_steps["A"] = 10ms;
-    ScenarioEngine eng(b.s, 10ms, port);
-    eng.begin(b.connected_peers());
-    port.results[1].targets[0].status = control::TargetStatus::Applied;
-    port.results[1].targets[0].applied_at.reset(); // optional on legacy sequential!
-    port.results[1].targets[0].applied_writes = 1U;
-    CHECK(!eng.tick(at(0ms)));
-    CHECK(eng.tick(at(10ms)));
-    const ScenarioRun run = eng.run();
-    CHECK(run.status == ScenarioStatus::Passed);
-    CHECK(run.parallel_groups.empty());
-    CHECK(!run.steps[0].parallel.active());
-    CHECK(run.steps[0].issued);
+    {
+        SpyPort port;
+        port.peer_steps["A"] = 10ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        port.results[1].targets[0].status = control::TargetStatus::Applied;
+        port.results[1].targets[0].applied_at = at(0ms);
+        port.results[1].targets[0].applied_writes = 1U;
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(eng.tick(at(10ms)));
+        const ScenarioRun run = eng.run();
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.parallel_groups.empty());
+        CHECK(!run.steps[0].parallel.active());
+        CHECK(run.steps[0].issued);
+    }
+
+    // Missing applied_at on a sequential set is now rejected by the shared strict verification.
+    {
+        SpyPort port;
+        port.peer_steps["A"] = 10ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        port.results[1].targets[0].status = control::TargetStatus::Applied;
+        port.results[1].targets[0].applied_at.reset();
+        port.results[1].targets[0].applied_writes = 1U;
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(eng.tick(at(10ms)));
+        const ScenarioRun run = eng.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("without an applied_at timestamp") != std::string::npos);
+        CHECK(run.parallel_groups.empty());
+    }
 
     // Legacy sequential superseded() after Rejected (without record_after_fail) keeps existing Incomplete behavior.
     SpyPort port2;
@@ -2356,5 +2442,739 @@ TEST_CASE(scenario_parallel_deferred_skipped_order_judge_failure_and_stop_bounda
         CHECK(!run.parallel_groups[1].origin.has_value());
         CHECK(!run.steps[2].start.has_value());
         CHECK(std::none_of(evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 3U; }));
+    }
+}
+
+TEST_CASE(scenario_set_strict_write_verification_evidence_table)
+{
+    const auto make_two_peer_scenario = []() {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 1ms);
+        const std::size_t p_b = b.add_participant("B", 1ms);
+        const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Integer);
+        const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Integer);
+        b.s.steps.push_back(ScenarioBuilder::make_set(
+            10, {ScenarioWrite{v_a, control::Value{std::int64_t{2}}},
+                 ScenarioWrite{v_b, control::Value{std::int64_t{3}}}},
+            10));
+        return std::tuple{std::move(b), v_a, v_b};
+    };
+
+    const auto run_to_judge = [&](const Scenario& s, const std::vector<EnginePeer>& peers, SpyPort& port,
+                                  const std::function<void(control::OperationResult&)>& mutate_before_judge,
+                                  TimelineRecord* rec = nullptr) {
+        ScenarioEngine eng(s, 1ms, port, {}, rec);
+        eng.begin(peers);
+        for (int ms = 0; ms <= 10; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+            if (ms == 10)
+            {
+                port.apply_due(at(10ms));
+                if (mutate_before_judge)
+                {
+                    mutate_before_judge(port.results.at(1));
+                }
+            }
+        }
+        CHECK(eng.tick(at(11ms)));
+        return eng.run();
+    };
+
+    // 1. Happy paths: A & B both valid, arrival order inverted ([B, A]), and same-value re-set + next step.
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, {});
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[0].at == std::optional<SimTime>(at(10ms)));
+        CHECK_EQ(port.sent.size(), 1U);
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            std::reverse(op.targets.begin(), op.targets.end());
+            CHECK(op.targets[0].peer == "B");
+            CHECK(op.targets[1].peer == "A");
+        });
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK_EQ(port.sent.size(), 1U);
+    }
+    // Same-value re-set: passes when second op also has full valid targets, fails if B is dropped on re-set.
+    for (const bool drop_b_on_reset : {false, true})
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        b.s.steps.push_back(ScenarioBuilder::make_set(
+            20, {ScenarioWrite{v_a, control::Value{std::int64_t{2}}},
+                 ScenarioWrite{v_b, control::Value{std::int64_t{3}}}},
+            10));
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 21 && !eng.over(); ++ms)
+        {
+            port.apply_due(at(std::chrono::milliseconds(ms)));
+            if (drop_b_on_reset && ms == 21 && port.results.count(2))
+            {
+                port.results[2].targets.pop_back();
+            }
+            eng.tick(at(std::chrono::milliseconds(ms)));
+        }
+        CHECK(eng.over());
+        CHECK_EQ(port.sent.size(), 2U);
+        if (!drop_b_on_reset)
+        {
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().steps[0].status == StepStatus::Passed);
+            CHECK(eng.run().steps[1].status == StepStatus::Passed);
+        }
+        else
+        {
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].status == StepStatus::Passed);
+            CHECK(eng.run().steps[1].status == StepStatus::Failed);
+            CHECK(eng.run().steps[1].message.find("'B'") != std::string::npos);
+            CHECK(eng.run().steps[1].message.find("missing target result") != std::string::npos);
+        }
+    }
+
+    // 2. Structural anomalies: B missing, A duplicated, 0 target results, unexpected peer.
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        TimelineRecord rec(b.s);
+        const ScenarioRun run = run_to_judge(
+            b.s, b.connected_peers(), port, [](control::OperationResult& op) { op.targets.pop_back(); }, &rec);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("missing target result") != std::string::npos);
+        CHECK(run.steps[0].message.find("'B'") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK_EQ(run.steps[0].failure->writes.size(), 2U);
+        CHECK(run.steps[0].failure->writes[0].applied == std::optional<bool>(true));
+        CHECK(!run.steps[0].failure->writes[1].applied.has_value());
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.targets.back() = op.targets.front(); // [A, A]
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("duplicate target results") != std::string::npos);
+        CHECK(run.steps[0].message.find("'A'") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(!run.steps[0].failure->writes[0].applied.has_value());
+        CHECK(!run.steps[0].failure->writes[1].applied.has_value());
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run =
+            run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) { op.targets.clear(); });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("no target results") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(!run.steps[0].failure->writes[0].applied.has_value());
+        CHECK(!run.steps[0].failure->writes[1].applied.has_value());
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.targets.push_back(control::TargetResult{"Ghost", control::TargetStatus::Applied, at(10ms), false, "", 1U});
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("'Ghost'") != std::string::npos);
+    }
+
+    // 3. Mismatch anomalies: applied count shortfall (and missing count), wrong timestamp (and missing),
+    //    wrong sequence number, sequence 0 sentinel, and omitted request metadata.
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.targets[1].applied_writes = 0U; // shortfall: 0 vs expected 1
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("'B'") != std::string::npos);
+        CHECK(run.steps[0].message.find("applied_writes = 0 (expected 1)") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(run.steps[0].failure->writes[0].applied == std::optional<bool>(true));
+        CHECK(!run.steps[0].failure->writes[1].applied.has_value());
+    }
+    // Multi-write peer count shortfall (1 vs expected 2) and missing applied_writes.
+    for (const bool omit_count : {false, true})
+    {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 1ms);
+        const std::size_t p_b = b.add_participant("B", 1ms);
+        const std::size_t v_a1 = b.add_var(p_a, "x", control::ValueType::Integer);
+        const std::size_t v_a2 = b.add_var(p_a, "y", control::ValueType::Integer);
+        const std::size_t v_b1 = b.add_var(p_b, "z", control::ValueType::Integer);
+        b.s.steps.push_back(ScenarioBuilder::make_set(
+            10, {ScenarioWrite{v_a1, control::Value{std::int64_t{1}}},
+                 ScenarioWrite{v_a2, control::Value{std::int64_t{2}}},
+                 ScenarioWrite{v_b1, control::Value{std::int64_t{3}}}},
+            10));
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [&](control::OperationResult& op) {
+            if (omit_count)
+            {
+                op.targets[0].applied_writes.reset();
+            }
+            else
+            {
+                op.targets[0].applied_writes = 1U; // expected 2
+            }
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("'A'") != std::string::npos);
+        CHECK(run.steps[0].message.find(omit_count ? "applied_writes = missing (expected 2)"
+                                                   : "applied_writes = 1 (expected 2)") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(!run.steps[0].failure->writes[0].applied.has_value());
+        CHECK(!run.steps[0].failure->writes[1].applied.has_value());
+        CHECK(run.steps[0].failure->writes[2].applied == std::optional<bool>(true));
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.targets[1].applied_at = at(9ms); // expected 10ms
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("'B'") != std::string::npos);
+        CHECK(run.steps[0].message.find("at 9 ms, expected 10 ms") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(run.steps[0].failure->writes[0].applied == std::optional<bool>(true));
+        CHECK(run.steps[0].failure->writes[1].applied == std::optional<bool>(true));
+        CHECK(run.steps[0].failure->writes[1].expected_apply_at == std::optional<SimTime>(at(10ms)));
+        CHECK(run.steps[0].failure->writes[1].actual_apply_at == std::optional<SimTime>(at(9ms)));
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.seq += 12U;
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("sequence 13") != std::string::npos);
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.seq = 0U; // sentinel 0 must never pass
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("sequence 0") != std::string::npos);
+    }
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.request.writes.clear();
+            op.request.at.reset();
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("request metadata is missing") != std::string::npos);
+    }
+
+    // 4. Explicit rejection (B Rejected while A Applied) vs unarrived (B Queued) vs receipt Busy/Invalid.
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.targets[1].status = control::TargetStatus::Rejected;
+            op.targets[1].applied_at.reset();
+            op.targets[1].applied_writes = 0U;
+            op.targets[1].failed_write = 0U;
+            op.targets[1].reason = "refused";
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("'B'") != std::string::npos);
+        CHECK(run.steps[0].message.find("the ECU rejected it (refused)") != std::string::npos);
+        CHECK(run.steps[0].message.find("no result came") == std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(run.steps[0].failure->writes[0].applied == std::optional<bool>(true));  // A preserved!
+        CHECK(run.steps[0].failure->writes[1].applied == std::optional<bool>(false)); // B rejected!
+        CHECK(run.steps[0].failure->writes[1].reason == "refused");
+        CHECK_EQ(port.sent.size(), 1U); // no auto-retry
+    }
+    // Unarrived at deadline: distinct message from rejection, A preserved, B unknown (nullopt).
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        const ScenarioRun run = run_to_judge(b.s, b.connected_peers(), port, [](control::OperationResult& op) {
+            op.targets[1].status = control::TargetStatus::Queued;
+            op.targets[1].applied_at.reset();
+            op.targets[1].applied_writes.reset();
+        });
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].message.find("'B'") != std::string::npos);
+        CHECK(run.steps[0].message.find("it was queued, but no result came") != std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(run.steps[0].failure->writes[0].applied == std::optional<bool>(true));
+        CHECK(!run.steps[0].failure->writes[1].applied.has_value());
+        CHECK_EQ(port.sent.size(), 1U);
+    }
+    // Receipt-time Busy and Invalid on B: fail immediately on receipt without auto-retry, stopping later steps.
+    for (const control::TargetStatus receipt_status : {control::TargetStatus::Busy, control::TargetStatus::Invalid})
+    {
+        auto [b, v_a, v_b] = make_two_peer_scenario();
+        b.s.steps.push_back(ScenarioBuilder::make_set(20, {ScenarioWrite{v_a, control::Value{std::int64_t{9}}}}, 0));
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        port.on_write = [&](std::uint64_t ticket, const std::vector<control::PeerWrite>&, SimTime,
+                            control::OperationResult& op) {
+            if (ticket == 1)
+            {
+                op.targets[0].status = control::TargetStatus::Applied;
+                op.targets[0].applied_at = at(10ms);
+                op.targets[0].applied_writes = 1U;
+                op.targets[1].status = receipt_status;
+                op.targets[1].applied_writes = 0U;
+                op.targets[1].reason = receipt_status == control::TargetStatus::Busy ? "queue full" : "bad value";
+            }
+        };
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            const bool done = eng.tick(at(std::chrono::milliseconds(ms)));
+            if (ms < 9)
+            {
+                CHECK(!done);
+            }
+            else
+            {
+                CHECK(done); // fails immediately at tick(9ms) receipt, before judge(11ms)!
+            }
+        }
+        const ScenarioRun run = eng.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK_EQ(port.sent.size(), 1U); // no auto-retry and step 2 was never sent!
+        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK(run.steps[1].status == StepStatus::NotRun);
+        CHECK(run.steps[0].message.find("was not taken by participant 'B'") != std::string::npos);
+        CHECK(run.steps[0].message.find(receipt_status == control::TargetStatus::Busy ? "queue full" : "bad value") !=
+              std::string::npos);
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(run.steps[0].failure->writes[0].applied == std::optional<bool>(true));  // A preserved!
+        CHECK(run.steps[0].failure->writes[1].applied == std::optional<bool>(false)); // B refused!
+    }
+}
+
+TEST_CASE(scenario_set_terminal_and_late_within_deadline)
+{
+    const auto make_end_scenario = [](std::optional<std::int64_t> end_ms) {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 1ms);
+        const std::size_t p_b = b.add_participant("B", 1ms);
+        const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Integer);
+        const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Integer);
+        b.s.end_ms = end_ms;
+        b.s.steps.push_back(ScenarioBuilder::make_set(
+            10, {ScenarioWrite{v_a, control::Value{std::int64_t{2}}},
+                 ScenarioWrite{v_b, control::Value{std::int64_t{3}}}},
+            10));
+        return b;
+    };
+
+    // 1. Non-terminal late-within-deadline: A & B stay Sent/Queued at receipt (tick 9) and at tick 10;
+    //    B arrives after A before deadline tick 11 (reversed targets [B, A]) -> passes at tick 11.
+    {
+        ScenarioBuilder b = make_end_scenario(std::nullopt);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        // Only A has applied at tick(10ms); B is still Queued — must NOT fail prematurely.
+        port.results[1].targets[0].status = control::TargetStatus::Applied;
+        port.results[1].targets[0].applied_at = at(10ms);
+        port.results[1].targets[0].applied_writes = 1U;
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(!eng.over());
+        // B arrives within valid deadline before judge(11ms), with inverted target order.
+        port.apply_due(at(10ms));
+        std::reverse(port.results[1].targets.begin(), port.results[1].targets.end());
+        CHECK(eng.tick(at(11ms)));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(10ms)));
+    }
+
+    // 2. Terminal end_ms=10 ready: both A & B Applied at wait_done(10ms) -> passes at tick 10.
+    {
+        ScenarioBuilder b = make_end_scenario(10);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        port.apply_due(at(10ms));
+        CHECK(eng.tick(at(10ms)));
+        CHECK_EQ(port.wait_done_calls, 1U);
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+    }
+
+    // 3. Terminal end_ms=10 deferred (late within valid deadline): A Applied, B still Queued at wait_done(10ms)
+    //    -> neither passes nor fails at tick 10; B completes before tick 11 -> passes at tick 11.
+    {
+        ScenarioBuilder b = make_end_scenario(10);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        port.results[1].targets[0].status = control::TargetStatus::Applied;
+        port.results[1].targets[0].applied_at = at(10ms);
+        port.results[1].targets[0].applied_writes = 1U;
+        CHECK(!eng.tick(at(10ms)));
+        CHECK_EQ(port.wait_done_calls, 1U);
+        CHECK(!eng.over());
+        port.apply_due(at(10ms));
+        CHECK(eng.tick(at(11ms)));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+    }
+
+    // 4. Terminal end_ms=10 unarrived at deadline: B remains Queued at wait_done(10ms) and judge(11ms) -> Failed.
+    {
+        ScenarioBuilder b = make_end_scenario(10);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        port.results[1].targets[0].status = control::TargetStatus::Applied;
+        port.results[1].targets[0].applied_at = at(10ms);
+        port.results[1].targets[0].applied_writes = 1U;
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(eng.tick(at(11ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].message.find("'B'") != std::string::npos);
+        CHECK(eng.run().steps[0].message.find("no result came") != std::string::npos);
+    }
+
+    // 5. Terminal end_ms=10 cut short while B is still unarrived -> Incomplete (never Passed).
+    {
+        ScenarioBuilder b = make_end_scenario(10);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(!eng.over());
+        eng.cut_short();
+        CHECK(eng.run().status == ScenarioStatus::Incomplete);
+    }
+
+    // 6. Terminal end_ms=10 missing target (B dropped at wait_done) -> Failed immediately at tick 10.
+    {
+        ScenarioBuilder b = make_end_scenario(10);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        port.apply_due(at(10ms));
+        port.results[1].targets.pop_back(); // drop B
+        CHECK(eng.tick(at(10ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].message.find("missing target result") != std::string::npos);
+        CHECK(eng.run().steps[0].message.find("'B'") != std::string::npos);
+    }
+
+    // 7. Terminal end_ms=10 with A still Queued and B already Rejected -> fails at tick 10 blaming B (not A).
+    {
+        ScenarioBuilder b = make_end_scenario(10);
+        SpyPort port;
+        port.peer_steps["A"] = 1ms;
+        port.peer_steps["B"] = 1ms;
+        ScenarioEngine eng(b.s, 1ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 9; ++ms)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        port.results[1].targets[1].status = control::TargetStatus::Rejected;
+        port.results[1].targets[1].applied_writes = 0U;
+        port.results[1].targets[1].failed_write = 0U;
+        port.results[1].targets[1].reason = "refused";
+        CHECK(eng.tick(at(10ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].message.find("was not applied by participant 'B'") != std::string::npos);
+        CHECK(eng.run().steps[0].message.find("refused") != std::string::npos);
+    }
+}
+
+TEST_CASE(scenario_wave_and_dither_strict_write_verification)
+{
+    enum class Fault
+    {
+        None,
+        DropTarget,
+        ShortCount,
+        WrongTime,
+        ZeroSeq,
+        OmitRequest,
+    };
+
+    // 1. Wave / ramp motion path uses the same strict write verification.
+    for (const Fault fault :
+         {Fault::None, Fault::DropTarget, Fault::ShortCount, Fault::WrongTime, Fault::ZeroSeq, Fault::OmitRequest})
+    {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 10ms);
+        const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Real);
+        ScenarioStep step;
+        step.line = 10;
+        step.kind = StepKind::Ramp;
+        step.at_ms = 0;
+        ScenarioMotion m;
+        m.variable = v_a;
+        m.shape = std::make_shared<LinearRamp>(10.0, 20);
+        m.length_ms = 20;
+        m.base = 0.0;
+        step.motions.push_back(std::move(m));
+        b.s.steps.push_back(std::move(step));
+
+        SpyPort port;
+        port.peer_steps["A"] = 10ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 40 && !eng.over(); ms += 10)
+        {
+            port.apply_due(at(std::chrono::milliseconds(ms)));
+            if (ms == 10 && port.results.count(1))
+            {
+                auto& op = port.results[1];
+                if (fault == Fault::DropTarget)
+                {
+                    op.targets.clear();
+                }
+                else if (fault == Fault::ShortCount)
+                {
+                    op.targets[0].applied_writes = 0U;
+                }
+                else if (fault == Fault::WrongTime)
+                {
+                    op.targets[0].applied_at = at(5ms);
+                }
+                else if (fault == Fault::ZeroSeq)
+                {
+                    op.seq = 0U;
+                }
+                else if (fault == Fault::OmitRequest)
+                {
+                    op.request.writes.clear();
+                    op.request.at.reset();
+                }
+            }
+            eng.tick(at(std::chrono::milliseconds(ms)));
+        }
+        CHECK(eng.over());
+        if (fault == Fault::None)
+        {
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+        }
+        else
+        {
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].code == "scenario-write");
+        }
+    }
+
+    // 2. Multi-target dither step (write.dither) uses the same strict verification.
+    for (const Fault fault :
+         {Fault::None, Fault::DropTarget, Fault::ShortCount, Fault::WrongTime, Fault::ZeroSeq, Fault::OmitRequest})
+    {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 10ms);
+        const std::size_t p_b = b.add_participant("B", 10ms);
+        const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Real);
+        const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Real);
+        b.s.steps.push_back(ScenarioBuilder::make_set(
+            10, {ScenarioWrite{v_a, control::Value{10.0}}, ScenarioWrite{v_b, control::Value{20.0}}}, 0));
+        ScenarioStep dither;
+        dither.line = 20;
+        dither.kind = StepKind::Dither;
+        dither.at_ms = 10;
+        dither.overlays.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 20});
+        dither.overlays.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 20});
+        b.s.steps.push_back(std::move(dither));
+
+        SpyPort port;
+        port.peer_steps["A"] = 10ms;
+        port.peer_steps["B"] = 10ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 30 && !eng.over(); ms += 10)
+        {
+            port.apply_due(at(std::chrono::milliseconds(ms)));
+            if (ms == 20 && port.results.count(2))
+            {
+                auto& op = port.results[2]; // ticket 2 is the dither step at 10ms
+                if (fault == Fault::None)
+                {
+                    std::reverse(op.targets.begin(), op.targets.end());
+                }
+                else if (fault == Fault::DropTarget)
+                {
+                    op.targets.pop_back();
+                }
+                else if (fault == Fault::ShortCount)
+                {
+                    op.targets[1].applied_writes = 0U;
+                }
+                else if (fault == Fault::WrongTime)
+                {
+                    op.targets[1].applied_at = at(15ms);
+                }
+                else if (fault == Fault::ZeroSeq)
+                {
+                    op.seq = 0U;
+                }
+                else if (fault == Fault::OmitRequest)
+                {
+                    op.request.writes.clear();
+                    op.request.at.reset();
+                }
+            }
+            eng.tick(at(std::chrono::milliseconds(ms)));
+        }
+        CHECK(eng.over());
+        if (fault == Fault::None)
+        {
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().steps[1].status == StepStatus::Passed);
+        }
+        else
+        {
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[1].status == StepStatus::Failed);
+            CHECK(eng.run().steps[1].code == "scenario-write");
+        }
+    }
+
+    // 3. Background dither grid writes (write.grid) before end_ms also enforce strict verification.
+    for (const Fault fault :
+         {Fault::None, Fault::DropTarget, Fault::ShortCount, Fault::WrongTime, Fault::ZeroSeq, Fault::OmitRequest})
+    {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 10ms);
+        const std::size_t p_b = b.add_participant("B", 10ms);
+        const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Real);
+        const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Real);
+        b.s.end_ms = 30;
+        b.s.inputs.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 5});
+        b.s.inputs.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 5});
+        b.s.steps.push_back(ScenarioBuilder::make_set(
+            10, {ScenarioWrite{v_a, control::Value{10.0}}, ScenarioWrite{v_b, control::Value{20.0}}}, 0));
+
+        SpyPort port;
+        port.peer_steps["A"] = 10ms;
+        port.peer_steps["B"] = 10ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        for (int ms = 0; ms <= 40 && !eng.over(); ms += 10)
+        {
+            port.apply_due(at(std::chrono::milliseconds(ms)));
+            if (ms == 20 && port.results.count(2))
+            {
+                auto& op = port.results[2]; // ticket 2 is the background dither grid write at 10ms
+                if (fault == Fault::DropTarget)
+                {
+                    op.targets.pop_back();
+                }
+                else if (fault == Fault::ShortCount)
+                {
+                    op.targets[1].applied_writes = 0U;
+                }
+                else if (fault == Fault::WrongTime)
+                {
+                    op.targets[1].applied_at = at(15ms);
+                }
+                else if (fault == Fault::ZeroSeq)
+                {
+                    op.seq = 0U;
+                }
+                else if (fault == Fault::OmitRequest)
+                {
+                    op.request.writes.clear();
+                    op.request.at.reset();
+                }
+            }
+            eng.tick(at(std::chrono::milliseconds(ms)));
+        }
+        CHECK(eng.over());
+        if (fault == Fault::None)
+        {
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+        }
+        else
+        {
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().code == "scenario-write");
+        }
     }
 }
