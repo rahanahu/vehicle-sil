@@ -3059,8 +3059,8 @@ TEST_CASE(scenario_wave_and_dither_strict_write_verification)
         dither.line = 20;
         dither.kind = StepKind::Dither;
         dither.at_ms = 10;
-        dither.overlays.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 20});
-        dither.overlays.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 20});
+        dither.overlays.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 20, ""});
+        dither.overlays.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 20, ""});
         b.s.steps.push_back(std::move(dither));
 
         SpyPort port;
@@ -3126,8 +3126,8 @@ TEST_CASE(scenario_wave_and_dither_strict_write_verification)
         const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Real);
         const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Real);
         b.s.end_ms = 30;
-        b.s.inputs.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 5});
-        b.s.inputs.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 5});
+        b.s.inputs.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 5, ""});
+        b.s.inputs.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 5, ""});
         b.s.steps.push_back(ScenarioBuilder::make_set(
             10, {ScenarioWrite{v_a, control::Value{10.0}}, ScenarioWrite{v_b, control::Value{20.0}}}, 0));
 
@@ -3198,8 +3198,8 @@ TEST_CASE(scenario_wave_and_dither_strict_write_verification)
                 const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Real);
                 const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Real);
                 b.s.end_ms = 30;
-                b.s.inputs.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 5});
-                b.s.inputs.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 5});
+                b.s.inputs.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 5, ""});
+                b.s.inputs.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 5, ""});
                 b.s.steps.push_back(ScenarioBuilder::make_set(
                     10, {ScenarioWrite{v_a, control::Value{10.0}}, ScenarioWrite{v_b, control::Value{20.0}}}, 0));
                 if (!post_steps)
@@ -3345,11 +3345,17 @@ TEST_CASE(scenario_mixed_target_failure_order_invariance_and_superseded)
         const std::size_t p_b = b.add_participant("B", 10ms);
         const std::size_t v_x = b.add_var(p_a, "x", control::ValueType::Integer);
         const std::size_t v_y = b.add_var(p_b, "y", control::ValueType::Integer);
-        std::vector<ScenarioWrite> writes =
-            a_first ? std::vector<ScenarioWrite>{ScenarioWrite{v_x, control::Value{std::int64_t{1}}},
-                                                 ScenarioWrite{v_y, control::Value{std::int64_t{2}}}}
-                    : std::vector<ScenarioWrite>{ScenarioWrite{v_y, control::Value{std::int64_t{2}}},
-                                                 ScenarioWrite{v_x, control::Value{std::int64_t{1}}}};
+        std::vector<ScenarioWrite> writes;
+        if (a_first)
+        {
+            writes.push_back(ScenarioWrite{v_x, control::Value{std::int64_t{1}}});
+            writes.push_back(ScenarioWrite{v_y, control::Value{std::int64_t{2}}});
+        }
+        else
+        {
+            writes.push_back(ScenarioWrite{v_y, control::Value{std::int64_t{2}}});
+            writes.push_back(ScenarioWrite{v_x, control::Value{std::int64_t{1}}});
+        }
         b.add_parallel_group(10, 10, {{{{10, ScenarioBuilder::make_set(11, std::move(writes))}}}});
 
         DirectHubPort port(hub);
