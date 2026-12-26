@@ -3177,4 +3177,294 @@ TEST_CASE(scenario_wave_and_dither_strict_write_verification)
             CHECK(eng.run().code == "scenario-write");
         }
     }
+
+    // 4. Grid dither double-faults: verified failure evidence must never be overwritten by legacy
+    //    failed_write() (neither on undecided-step nor on post-steps kNoStep grid failures).
+    {
+        enum class GridDoubleFault
+        {
+            CorruptAppliedB,
+            DuplicateB,
+            MissingB,
+        };
+        for (const bool post_steps : {false, true})
+        {
+            for (const GridDoubleFault kind :
+                 {GridDoubleFault::CorruptAppliedB, GridDoubleFault::DuplicateB, GridDoubleFault::MissingB})
+            {
+                ScenarioBuilder b;
+                const std::size_t p_a = b.add_participant("A", 10ms);
+                const std::size_t p_b = b.add_participant("B", 10ms);
+                const std::size_t v_a = b.add_var(p_a, "level", control::ValueType::Real);
+                const std::size_t v_b = b.add_var(p_b, "level", control::ValueType::Real);
+                b.s.end_ms = 30;
+                b.s.inputs.push_back(ScenarioOverlay{v_a, std::make_shared<ConstDither>(1.0), "", 5});
+                b.s.inputs.push_back(ScenarioOverlay{v_b, std::make_shared<ConstDither>(2.0), "", 5});
+                b.s.steps.push_back(ScenarioBuilder::make_set(
+                    10, {ScenarioWrite{v_a, control::Value{10.0}}, ScenarioWrite{v_b, control::Value{20.0}}}, 0));
+                if (!post_steps)
+                {
+                    b.s.steps.push_back(ScenarioBuilder::make_set(
+                        20, {ScenarioWrite{v_a, control::Value{15.0}}}, 20)); // undecided at 20ms
+                }
+
+                SpyPort port;
+                port.peer_steps["A"] = 10ms;
+                port.peer_steps["B"] = 10ms;
+                TimelineRecord rec(b.s);
+                ScenarioEngine eng(b.s, 10ms, port, {}, &rec);
+                eng.begin(b.connected_peers());
+                for (int ms = 0; ms <= 40 && !eng.over(); ms += 10)
+                {
+                    port.apply_due(at(std::chrono::milliseconds(ms)));
+                    if (ms == 20 && port.results.count(2))
+                    {
+                        auto& op = port.results[2]; // grid write at 10ms targeting [A, B]
+                        op.targets[0].status = control::TargetStatus::Rejected;
+                        op.targets[0].applied_at.reset();
+                        op.targets[0].applied_writes = 0U;
+                        op.targets[0].failed_write = 0U;
+                        op.targets[0].reason = "A rejected";
+                        if (kind == GridDoubleFault::CorruptAppliedB)
+                        {
+                            op.targets[1].status = control::TargetStatus::Applied;
+                            op.targets[1].applied_at.reset();
+                            op.targets[1].applied_writes = 0U;
+                        }
+                        else if (kind == GridDoubleFault::DuplicateB)
+                        {
+                            control::TargetResult b_rej{"B", control::TargetStatus::Rejected, std::nullopt, false,
+                                                        "B rejected", 0U, 0U};
+                            control::TargetResult b_app{"B", control::TargetStatus::Applied, at(10ms), false, "", 1U};
+                            op.targets.pop_back();
+                            op.targets.push_back(b_rej);
+                            op.targets.push_back(b_app);
+                        }
+                        else
+                        {
+                            op.targets.pop_back(); // missing B
+                        }
+                    }
+                    eng.tick(at(std::chrono::milliseconds(ms)));
+                }
+                CHECK(eng.over());
+                const ScenarioRun& run = eng.run();
+                CHECK(run.status == ScenarioStatus::Failed);
+                // B's written point in TimelineRecord must be marked refused (not falsely applied).
+                const auto& series_b = rec.series()[v_b];
+                CHECK(!series_b.written.empty());
+                CHECK(series_b.written.back().refused);
+                if (!post_steps)
+                {
+                    CHECK(run.steps[1].status == StepStatus::Failed);
+                    CHECK(run.steps[1].failure.has_value());
+                    CHECK_EQ(run.steps[1].failure->writes.size(), 2U);
+                    CHECK(run.steps[1].failure->writes[0].applied == std::optional<bool>(false));
+                    CHECK(!run.steps[1].failure->writes[1].applied.has_value());
+                    CHECK(!run.steps[1].failure->writes[1].reason.empty());
+                    CHECK(rec.failures()[1].has_value());
+                    CHECK(!rec.failures()[1]->writes[1].applied.has_value());
+                    CHECK(!rec.failures()[1]->writes[1].reason.empty());
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(scenario_mixed_target_failure_order_invariance_and_superseded)
+{
+    // 1. Real control::Hub + control::Agent order-invariance:
+    //    Parallel set targeting A and B where A disconnects after queuing while B's setter throws
+    //    must preserve independent Rejected failure across superseded() regardless of {A, B} vs {B, A}.
+    struct InProcessLink final : control::AgentLink
+    {
+        control::Hub& hub;
+        control::Agent& agent;
+        control::ConnectionId conn = 0;
+
+        InProcessLink(control::Hub& h, control::Agent& a) : hub(h), agent(a) {}
+
+        bool send(const control::Command& cmd) override
+        {
+            const control::SubmitResult ack = agent.submit(cmd);
+            hub.agent_submitted(conn, cmd.seq, ack);
+            return true;
+        }
+    };
+
+    struct DirectHubPort final : ScenarioPort
+    {
+        control::Hub& hub;
+        explicit DirectHubPort(control::Hub& h) : hub(h) {}
+        std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at_t) override
+        {
+            control::OperationRequest req;
+            req.writes = std::move(writes);
+            req.at = at_t;
+            req.late = control::LatePolicy::Reject;
+            return hub.write(std::move(req));
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override { return hub.operation(ticket); }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override
+        {
+            return hub.operation(ticket);
+        }
+    };
+
+    const auto run_real_hub = [](bool a_first, bool b_rejects) {
+        control::Hub hub;
+        control::Agent agent_a({.sample_period = 10ms});
+        control::Agent agent_b({.sample_period = 10ms});
+        std::int64_t ax = 0;
+        std::int64_t by = 0;
+        agent_a.input("x", &ax);
+        agent_b.input(
+            "y", [&]() { return by; },
+            [&](std::int64_t v) {
+                if (b_rejects)
+                {
+                    throw std::runtime_error("B setter rejected");
+                }
+                by = v;
+            });
+        agent_a.complete_schema();
+        agent_b.complete_schema();
+
+        auto link_a = std::make_shared<InProcessLink>(hub, agent_a);
+        auto link_b = std::make_shared<InProcessLink>(hub, agent_b);
+        link_a->conn = hub.agent_connected(control::PeerHello{"A", "inc-a", agent_a.schema(), 16, std::nullopt, true,
+                                                              10ms, 10ms},
+                                           link_a);
+        link_b->conn = hub.agent_connected(control::PeerHello{"B", "inc-b", agent_b.schema(), 16, std::nullopt, true,
+                                                              10ms, 10ms},
+                                           link_b);
+
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 10ms);
+        const std::size_t p_b = b.add_participant("B", 10ms);
+        const std::size_t v_x = b.add_var(p_a, "x", control::ValueType::Integer);
+        const std::size_t v_y = b.add_var(p_b, "y", control::ValueType::Integer);
+        std::vector<ScenarioWrite> writes =
+            a_first ? std::vector<ScenarioWrite>{ScenarioWrite{v_x, control::Value{std::int64_t{1}}},
+                                                 ScenarioWrite{v_y, control::Value{std::int64_t{2}}}}
+                    : std::vector<ScenarioWrite>{ScenarioWrite{v_y, control::Value{std::int64_t{2}}},
+                                                 ScenarioWrite{v_x, control::Value{std::int64_t{1}}}};
+        b.add_parallel_group(10, 10, {{{{10, ScenarioBuilder::make_set(11, std::move(writes))}}}});
+
+        DirectHubPort port(hub);
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin({EnginePeer{true, agent_a.schema()}, EnginePeer{true, agent_b.schema()}});
+        CHECK(!eng.tick(at(0ms))); // submits write for 10ms and queues it on both agents
+
+        // ECU A disconnects after queuing; ECU B steps at 10ms and reports its result to Hub.
+        hub.agent_disconnected(link_a->conn);
+        agent_b.on_pre_step(at(10ms));
+        agent_b.on_step_begin(at(10ms));
+        agent_b.on_step_end(at(10ms));
+        std::vector<control::CommandResult> drained;
+        agent_b.drain_results(drained);
+        for (const control::CommandResult& cr : drained)
+        {
+            hub.agent_result(link_b->conn, cr);
+        }
+
+        CHECK(!eng.tick(at(10ms)));
+        CHECK(eng.tick(at(20ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        eng.superseded();
+        agent_a.finish();
+        agent_b.finish();
+        return eng.run();
+    };
+
+    // Both target orders keep Failed after superseded() and report B's independent rejection.
+    for (const bool a_first : {true, false})
+    {
+        const ScenarioRun run = run_real_hub(a_first, /*b_rejects=*/true);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK(run.steps[0].message.find("'B'") != std::string::npos);
+        CHECK(run.steps[0].message.find("B setter rejected") != std::string::npos);
+    }
+    // Control: A disconnects while B applies cleanly -> no independent failure -> superseded() yields Incomplete.
+    {
+        const ScenarioRun run = run_real_hub(/*a_first=*/true, /*b_rejects=*/false);
+        CHECK(run.status == ScenarioStatus::Incomplete);
+    }
+
+    // 2. Synthetic mixed failures: non-independent A (Disconnected/Queued/Cancelled) before
+    //    independent B (Rejected, missing, or corrupt Applied) must never lose independent_failure.
+    enum class MixedCase
+    {
+        DisconnectedAndRejected,
+        DisconnectedAndMissingB,
+        DisconnectedAndShortB,
+        QueuedAndRejected,
+        CancelledAndRejected,
+    };
+    for (const MixedCase mc :
+         {MixedCase::DisconnectedAndRejected, MixedCase::DisconnectedAndMissingB, MixedCase::DisconnectedAndShortB,
+          MixedCase::QueuedAndRejected, MixedCase::CancelledAndRejected})
+    {
+        ScenarioBuilder b;
+        const std::size_t p_a = b.add_participant("A", 10ms);
+        const std::size_t p_b = b.add_participant("B", 10ms);
+        const std::size_t v_x = b.add_var(p_a, "x", control::ValueType::Integer);
+        const std::size_t v_y = b.add_var(p_b, "y", control::ValueType::Integer);
+        b.add_parallel_group(
+            10, 10,
+            {{{{10, ScenarioBuilder::make_set(11, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}},
+                                                   ScenarioWrite{v_y, control::Value{std::int64_t{2}}}})}}}});
+
+        SpyPort port;
+        port.peer_steps["A"] = 10ms;
+        port.peer_steps["B"] = 10ms;
+        ScenarioEngine eng(b.s, 10ms, port);
+        eng.begin(b.connected_peers());
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+
+        auto& op = port.results.at(1);
+        op.targets[0].applied_at.reset();
+        op.targets[0].applied_writes.reset();
+        if (mc == MixedCase::QueuedAndRejected)
+        {
+            op.targets[0].status = control::TargetStatus::Queued;
+        }
+        else if (mc == MixedCase::CancelledAndRejected)
+        {
+            op.targets[0].status = control::TargetStatus::Cancelled;
+            op.targets[0].applied_writes = 0U;
+        }
+        else
+        {
+            op.targets[0].status = control::TargetStatus::Disconnected;
+        }
+
+        if (mc == MixedCase::DisconnectedAndMissingB)
+        {
+            op.targets.pop_back();
+        }
+        else if (mc == MixedCase::DisconnectedAndShortB)
+        {
+            op.targets[1].status = control::TargetStatus::Applied;
+            op.targets[1].applied_at = at(10ms);
+            op.targets[1].applied_writes = 0U;
+        }
+        else
+        {
+            op.targets[1].status = control::TargetStatus::Rejected;
+            op.targets[1].applied_at.reset();
+            op.targets[1].applied_writes = 0U;
+            op.targets[1].failed_write = 0U;
+            op.targets[1].reason = "B refused";
+        }
+
+        CHECK(eng.tick(at(20ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].message.find("'B'") != std::string::npos);
+        eng.superseded();
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+    }
 }
