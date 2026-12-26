@@ -38,7 +38,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -113,19 +113,23 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
                "initial"),
     "StartCatalog": ("rows",),
     "PeerValues": ("peer", "incarnation", "snapshot", "settled", "connected", "virtual_time", "availability"),
+    "GetValuesReply": ("has_values", "incarnation", "snapshot", "connection_id"),
     "GetSnapshotRequest": ("peers", "settle_timeout_ms"),
     "GetSnapshotReply": ("time", "values", "consistent", "settled"),
     "TimeState": ("now_ns", "paused", "running", "ended", "holding", "time_epoch"),
-    "WriteRequest": ("writes", "at_ns", "late"),
+    "WriteTarget": ("peer", "incarnation", "connection_id"),
+    "WriteRequest": ("writes", "at_ns", "late", "targets"),
+    "WriteReply": ("seq", "accepted_at_ns", "operation"),
     "WaitOperationRequest": ("seq", "until", "timeout_ms"),
     "Operation": ("seq", "done", "targets"),
 }
 
-# Wire-schema invariants pinned for initial-control-v1 (field number, protobuf FieldDescriptor.TYPE_*, repeated).
+# Wire-schema invariants pinned for Control API v1 (field number, protobuf FieldDescriptor.TYPE_*, repeated).
 _PB_TYPE_UINT64 = 4
 _PB_TYPE_BOOL = 8
 _PB_TYPE_STRING = 9
 _PB_TYPE_MESSAGE = 11
+_PB_TYPE_SINT64 = 18
 _PB_LABEL_REPEATED = 3
 
 log = logging.getLogger("vehicle_sil_gui")
@@ -512,6 +516,28 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
         return actual_msg_type
 
     _check_field(messages.get("PeerInfo"), "PeerInfo", "connection_id", number=11, field_type=_PB_TYPE_UINT64)
+    _check_field(messages.get("GetValuesReply"), "GetValuesReply", "connection_id", number=4, field_type=_PB_TYPE_UINT64)
+    _check_field(messages.get("WriteTarget"), "WriteTarget", "peer", number=1, field_type=_PB_TYPE_STRING)
+    _check_field(messages.get("WriteTarget"), "WriteTarget", "incarnation", number=2, field_type=_PB_TYPE_STRING)
+    _check_field(messages.get("WriteTarget"), "WriteTarget", "connection_id", number=3, field_type=_PB_TYPE_UINT64)
+    _check_field(
+        messages.get("WriteRequest"),
+        "WriteRequest",
+        "targets",
+        number=4,
+        field_type=_PB_TYPE_MESSAGE,
+        repeated=True,
+        message_name="WriteTarget",
+    )
+    _check_field(messages.get("WriteReply"), "WriteReply", "accepted_at_ns", number=2, field_type=_PB_TYPE_SINT64)
+    _check_field(
+        messages.get("WriteReply"),
+        "WriteReply",
+        "operation",
+        number=3,
+        field_type=_PB_TYPE_MESSAGE,
+        message_name="Operation",
+    )
     _check_field(messages.get("WatchRequest"), "WatchRequest", "start_catalog", number=10, field_type=_PB_TYPE_BOOL)
     _check_field(
         messages.get("Update"),
@@ -799,19 +825,43 @@ class GrpcSource:
         reply = await self._unary(self._stub.WaitOperation, request, remaining, missing=None)
         return None if reply is None else self._operation(reply)
 
-    async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
-                    timeout_s: float) -> int:
+    async def write(
+        self,
+        writes: list[tuple[str, str, object]],
+        at_ns: int | None,
+        late: str,
+        timeout_s: float,
+        *,
+        targets: Mapping[str, tuple[str, int]],
+    ) -> int:
         if getattr(self, "_closed", False):
             raise SourceError("unavailable", "the connection to the control server is closed")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
-        request = build_write_request(writes, self._pb, at_ns=at_ns, late=late, allow_gui_late=True)
+        request = build_write_request(
+            writes,
+            self._pb,
+            at_ns=at_ns,
+            late=late,
+            allow_gui_late=True,
+            targets=targets,
+        )
         remaining = deadline - loop.time()
         if remaining <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
-        return (await self._unary(self._stub.Write, request, remaining)).seq
+        reply = await self._unary(self._stub.Write, request, remaining)
+        seq = int(reply.seq)
+        sink = self._sink
+        if (
+            not self._closed
+            and sink is not None
+            and reply.HasField("operation")
+            and int(reply.operation.seq) == seq
+        ):
+            sink.on_operations([self._operation(reply.operation)])
+        return seq
 
     async def can_summary(self, *, timeout_s: float = 5.0) -> dict[str, Any] | None:
         """Read live CAN ring-buffer retention and network summary, or None if unsupported by the server/stubs."""

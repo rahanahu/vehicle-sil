@@ -130,7 +130,9 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
         assert await source.read_operation(99, 2) is None
 
         seq = await source.write([("Engine", "engine.demand", 12.5), ("Engine", "engine.mode", "on"),
-                                  ("Body", "body.demand", 3.0)], 100 * MS, "reject", 2)
+                                  ("Body", "body.demand", 3.0)], 100 * MS, "reject", 2,
+                                 targets={"Engine": ("1", server.peer_connection_ids["Engine"]),
+                                          "Body": ("1", server.peer_connection_ids["Body"])})
         assert seq == 1
         sent_writes = {w.name: w for w in server.write_requests[-1].writes}
         assert sent_writes["engine.mode"].HasField("item") and not sent_writes["engine.mode"].HasField("value")
@@ -151,7 +153,8 @@ def test_the_state_the_values_a_write_and_its_result(fake) -> None:
         assert done.done and [(t.status, t.applied_at_ns) for t in done.targets] == [("applied", 100 * MS)] * 2
         assert await source.read_operation(1, 2) == done
         # If the Hub rejects an enum item name (e.g. after an ECU restart/renumbering), the reason surfaces clearly.
-        bad_seq = await source.write([("Engine", "engine.mode", "sideways")], None, "reject", 2)
+        bad_seq = await source.write([("Engine", "engine.mode", "sideways")], None, "reject", 2,
+                                     targets={"Engine": ("1", server.peer_connection_ids["Engine"])})
         bad_op = await source.wait_queued(bad_seq, 2)
         assert bad_op is not None and bad_op.done
         assert bad_op.targets[0].status == "invalid"
@@ -246,7 +249,8 @@ def test_a_wrong_token_is_refused_for_good_and_never_shown(fake) -> None:
         _, reason, fatal = await sink.until("lost")
         assert fatal and "refused this GUI server (UNAUTHENTICATED" in reason and TOKEN not in reason
         with pytest.raises(SourceError) as e:
-            await source.write([("Engine", "engine.demand", 1.0)], None, "reject", 2)
+            await source.write([("Engine", "engine.demand", 1.0)], None, "reject", 2,
+                               targets={"Engine": ("1", 1)})
         assert e.value.kind == "refused" and TOKEN not in str(e.value)
         assert source._thread_done is not None and source._thread is not None
         await asyncio.wait_for(source._thread_done.wait(), timeout=scaled(2.0))
@@ -265,7 +269,8 @@ def test_a_credential_that_may_only_read_cannot_write(fake) -> None:
         source.start(sink)
         await sink.until("synced")
         with pytest.raises(SourceError) as e:
-            await source.write([("Engine", "engine.demand", 1.0)], None, "reject", 2)
+            await source.write([("Engine", "engine.demand", 1.0)], None, "reject", 2,
+                               targets={"Engine": ("1", 1)})
         assert e.value.kind == "refused" and "PERMISSION_DENIED" in str(e.value) and TOKEN not in str(e.value)
         await source.close()
     asyncio.run(main())
@@ -1111,6 +1116,7 @@ def test_grpc_source_write_uses_shared_ordered_builder_and_single_deadline(
                 0,
                 "apply",
                 1.5,
+                targets={"Engine": ("e1", 1), "Body": ("b1", 2)},
             )
             assert seq1 == 1
             _, req1, t1 = dispatched[-1]
@@ -1130,7 +1136,7 @@ def test_grpc_source_write_uses_shared_ordered_builder_and_single_deadline(
                 "on",
             )
 
-            seq2 = await source.write([("Engine", "x", 30)], None, "reject", 2.0)
+            seq2 = await source.write([("Engine", "x", 30)], None, "reject", 2.0, targets={"Engine": ("e1", 1)})
             assert seq2 == 2
             _, req2, t2 = dispatched[-1]
             assert t2 == pytest.approx(2.0)
@@ -1138,7 +1144,7 @@ def test_grpc_source_write_uses_shared_ordered_builder_and_single_deadline(
             assert req2.late == pb.LATE_POLICY_REJECT
 
             with pytest.raises(ValueError, match="late"):
-                await source.write([("Engine", "x", 1)], None, "bogus", 1.0)
+                await source.write([("Engine", "x", 1)], None, "bogus", 1.0, targets={"Engine": ("e1", 1)})
 
             # 2. wait_queued passes exact remaining timeout (NO +0.5s padding) and exact ceil ms.
             op_info = await source.wait_queued(1, 0.25)
@@ -1152,7 +1158,7 @@ def test_grpc_source_write_uses_shared_ordered_builder_and_single_deadline(
             before = len(dispatched)
             for bad_timeout in (0.0, -0.5, float("nan"), float("inf")):
                 with pytest.raises(SourceError) as e_write:
-                    await source.write([("Engine", "x", 1)], None, "reject", bad_timeout)
+                    await source.write([("Engine", "x", 1)], None, "reject", bad_timeout, targets={"Engine": ("e1", 1)})
                 assert e_write.value.kind == "timeout"
                 with pytest.raises(SourceError) as e_wait:
                     await source.wait_queued(1, bad_timeout)
@@ -1179,7 +1185,7 @@ def test_grpc_source_write_uses_shared_ordered_builder_and_single_deadline(
             monkeypatch.setattr(control, "build_write_request", slow_builder)
             before_slow = len(dispatched)
             with pytest.raises(SourceError) as e_slow:
-                await source.write([("Engine", "x", 1)], None, "reject", 1.0)
+                await source.write([("Engine", "x", 1)], None, "reject", 1.0, targets={"Engine": ("e1", 1)})
             assert e_slow.value.kind == "timeout"
             assert len(dispatched) == before_slow
         finally:
@@ -1222,6 +1228,7 @@ def test_x6_recording_apply_order_across_paths_and_notification_orderings(
         v.source = src
         v.check_write = lambda body: (  # type: ignore[method-assign]
             [("Engine", "x", body["writes"]["Engine"]["x"])],
+            {"Engine": ("e1", 1)},
             body["at_ms"] * MS,
             "reject",
         )
@@ -1296,7 +1303,9 @@ def test_x6_recording_apply_order_across_paths_and_notification_orderings(
                     confirmed_window=None,
                     is_caller_gone=lambda: False,
                 )
-                await host.step_coord._run_stage_write(run, step, [("Engine", "x", 20)], 1 * MS, "reject", 3000)
+                await host.step_coord._run_stage_write(
+                    run, step, [("Engine", "x", 20)], {"Engine": ("e1", 1)}, 1 * MS, "reject", 3000
+                )
                 seq2 = step.operation_seq
             assert seq2 == 2
 
@@ -1360,6 +1369,7 @@ def test_a5_expired_deadline_after_write_skips_wait_preserves_seq_and_recovers(
         v.source = src
         v.check_write = lambda body: (  # type: ignore[method-assign]
             [("Engine", "x", body["writes"]["Engine"]["x"])],
+            {"Engine": ("e1", 1)},
             body["at_ms"] * MS,
             "reject",
         )
@@ -1435,7 +1445,9 @@ def test_a5_expired_deadline_after_write_skips_wait_preserves_seq_and_recovers(
                     is_caller_gone=lambda: False,
                 )
                 with pytest.raises(Refused) as exc:
-                    await host.step_coord._run_stage_write(run, step, [("Engine", "x", 10)], 9 * MS, "reject", 3000)
+                    await host.step_coord._run_stage_write(
+                        run, step, [("Engine", "x", 10)], {"Engine": ("e1", 1)}, 9 * MS, "reject", 3000
+                    )
                 assert (exc.value.status, exc.value.code) == (504, "write-timeout")
                 assert exc.value.detail is not None
                 assert exc.value.detail["mutated"] is True

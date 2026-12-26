@@ -544,13 +544,22 @@ class StepCoordinator:
         run, start_epoch, from_ns, initial_hold = self._validate_stage1(run_id, req)
         from_ms = from_ns // NS_PER_MS
         parsed_writes: list[tuple[str, str, object]] = []
+        parsed_targets: dict[str, tuple[str, int]] = {}
         at_ns: int | None = None
         late: str = req.late
         if req.writes:
             self._validate_write_allowed(run, run.session.launcher_state)
+            raw_targets = (
+                {
+                    peer: {"incarnation": target.incarnation, "connection_id": target.connection_id}
+                    for peer, target in req.targets.items()
+                }
+                if req.targets is not None
+                else None
+            )
             try:
-                parsed_writes, at_ns, late = run.variables.check_write(
-                    {"writes": req.writes, "at_ms": req.at_ms, "late": req.late}
+                parsed_writes, parsed_targets, at_ns, late = run.variables.check_write(
+                    {"writes": req.writes, "targets": raw_targets, "at_ms": req.at_ms, "late": req.late}
                 )
             except Rejected as exc:
                 _fail(exc.status, exc.code, str(exc),
@@ -587,7 +596,7 @@ class StepCoordinator:
         owner_task = asyncio.create_task(
             self._execute_step(
                 run, step, req,
-                parsed_writes=parsed_writes, at_ns=at_ns, late=late,
+                parsed_writes=parsed_writes, parsed_targets=parsed_targets, at_ns=at_ns, late=late,
                 parsed_reads=parsed_reads, from_ms=from_ms, from_ns=from_ns, initial_hold=initial_hold,
             ),
             name=f"step-coordinator:{run.session.id}",
@@ -611,6 +620,7 @@ class StepCoordinator:
         req: StepAndReadRequest,
         *,
         parsed_writes: list[tuple[str, str, object]],
+        parsed_targets: dict[str, tuple[str, int]],
         at_ns: int | None,
         late: str,
         parsed_reads: dict[str, tuple[str, str]],
@@ -638,7 +648,7 @@ class StepCoordinator:
 
             wrote_any = bool(parsed_writes)
             if wrote_any:
-                await self._run_stage_write(run, step, parsed_writes, at_ns, late, req.timeout_ms)
+                await self._run_stage_write(run, step, parsed_writes, parsed_targets, at_ns, late, req.timeout_ms)
                 self._check_pre_step_interrupt(run, step, phase="write")
             else:
                 self._check_pre_step_interrupt(run, step, phase="validate")
@@ -761,6 +771,7 @@ class StepCoordinator:
         run: Run,
         step: _ActiveStep,
         parsed_writes: list[tuple[str, str, object]],
+        parsed_targets: dict[str, tuple[str, int]],
         at_ns: int | None,
         late: str,
         timeout_ms: int,
@@ -806,7 +817,9 @@ class StepCoordinator:
                     parsed_writes,
                     at_ns,
                     late,
+                    targets=parsed_targets,
                     on_wrote=_on_wrote,
+                    on_unknown_write=run.recording.record_unknown_write,
                     before_dispatch=_before_dispatch,
                     timeout_s=timeout_ms / 1000.0,
                     deadline=step.deadline,

@@ -147,6 +147,7 @@ class FakeControl:
         self.peer_step_ns: dict[str, int] = {}  # optional per-peer step_ns override (default 0)
         self.peer_sample_period_ns: dict[str, int] = {}  # optional per-peer sample_period_ns override (default 0)
         self.peer_connection_ids: dict[str, int] = {name: i + 1 for i, name in enumerate(peers)}
+        self.peer_incarnations: dict[str, str] = {name: "1" for name in peers}
         self.peer_connected: dict[str, bool] = {name: True for name in peers}
         self._next_connection_id = len(peers) + 1
         self._peer_versions: dict[str, int] = {name: 0 for name in peers}
@@ -187,8 +188,10 @@ class FakeControl:
         self.seq = 0
         self.stopped = False
         self.refuse_writes: str | None = None  # every write is refused with this (a scenario runs)
+        self.write_error: tuple[object, str] | None = None  # (StatusCode, details) raised before seq on Write
         self.hold_sent: set[str] = set()  # peers whose writes stay SENT until release_sent()
         self.wait_queued_error: tuple[object, str] | None = None  # (StatusCode, details) raised on WaitOperation
+        self.delivered_targets: list[tuple[int, str, str, int]] = []  # (seq, peer, incarnation, connection_id)
         self.calls: list[str] = []
         self.server = None
         self.address = ""
@@ -222,8 +225,12 @@ class FakeControl:
                         context.abort(grpc.StatusCode.NOT_FOUND, f"no peer {request.peer}")
                     if sample is None:
                         return outer.pb.GetValuesReply(has_values=False)
-                    return outer.pb.GetValuesReply(has_values=True, incarnation="1",
-                                                   snapshot=outer._snapshot(request.peer, sample))
+                    return outer.pb.GetValuesReply(
+                        has_values=True,
+                        incarnation=outer.peer_incarnations.get(request.peer, "1"),
+                        snapshot=outer._snapshot(request.peer, sample),
+                        connection_id=outer.peer_connection_ids.get(request.peer, 0),
+                    )
 
             def GetTime(self, request, context):
                 outer._enter("GetTime", context)
@@ -278,11 +285,12 @@ class FakeControl:
                             )
                             kwargs: dict = {
                                 "peer": name,
-                                "incarnation": "1",
+                                "incarnation": outer.peer_incarnations.get(name, "1"),
                                 "connected": connected,
                                 "virtual_time": vt,
                                 "settled": p_settled,
                                 "availability": av,
+                                "connection_id": outer.peer_connection_ids.get(name, 0),
                             }
                             if sample is not None:
                                 kwargs["snapshot"] = outer._snapshot(name, sample)
@@ -301,7 +309,8 @@ class FakeControl:
 
             def Write(self, request, context):
                 outer._enter("Write", context, writes=True)
-                return outer.pb.WriteReply(seq=outer._write(request, context))
+                seq, accepted_at_ns, op_proto = outer._write(request, context)
+                return outer.pb.WriteReply(seq=seq, accepted_at_ns=accepted_at_ns, operation=op_proto)
 
             def GetOperation(self, request, context):
                 outer._enter("GetOperation", context)
@@ -451,6 +460,21 @@ class FakeControl:
             self.changed.notify_all()
             return conn_id
 
+    def restart_peer(self, name: str, *, incarnation: str | None = None, connected: bool = True) -> tuple[str, int]:
+        """Simulates a same-name ECU restart (new incarnation + new connection_id) and wakes Watch."""
+        with self.changed:
+            self.version += 1
+            conn_id = self._next_connection_id
+            self._next_connection_id += 1
+            new_inc = incarnation or f"{self.peer_incarnations.get(name, '1')}-r{conn_id}"
+            self.peer_incarnations[name] = new_inc
+            self.peer_connection_ids[name] = conn_id
+            self.peer_connected[name] = connected
+            self.samples.pop(name, None)
+            self._peer_versions[name] = self.version
+            self.changed.notify_all()
+            return new_inc, conn_id
+
     def stop(self) -> None:
         with self.changed:
             self.stopped = True
@@ -491,7 +515,7 @@ class FakeControl:
             schema.append(info)
         return pb.PeerInfo(
             participant=name,
-            incarnation="1",
+            incarnation=self.peer_incarnations.get(name, "1"),
             connected=self.peer_connected.get(name, True) and not self.time["ended"],
             schema=schema,
             has_agent=True,
@@ -514,7 +538,7 @@ class FakeControl:
         return getattr(self.pb, "AVAILABILITY_" + state.upper())
 
     def _states(self, name: str):
-        return self.pb.PeerAvailability(peer=name, incarnation="1",
+        return self.pb.PeerAvailability(peer=name, incarnation=self.peer_incarnations.get(name, "1"),
                                         states=[self._availability(s) for s in self.states[name][0]])
 
     def _snapshot(self, name: str, sample: tuple):
@@ -548,15 +572,28 @@ class FakeControl:
                 if t.get(optional) is not None:
                     setattr(target, optional, t[optional])
             targets.append(target)
-        return pb.Operation(seq=op["seq"], targets=targets, done=op["done"])
+        kwargs = {"seq": op["seq"], "targets": targets, "done": op["done"]}
+        if op.get("request") is not None:
+            kwargs["request"] = op["request"]
+        return pb.Operation(**kwargs)
 
-    def _write(self, request, context) -> int:
+    def _write(self, request, context) -> tuple[int, int, object]:
         grpc = self.grpc
         if not request.writes:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a write needs at least one value")
         if self.refuse_writes:  # as the real one: the reason as the trailing metadata vehicle-sil-reason
             context.set_trailing_metadata((("vehicle-sil-reason", "scenario-running"),))
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, self.refuse_writes)
+        if self.write_error is not None:
+            code, details = self.write_error
+            context.abort(code, details)
+        expected_targets: dict[str, tuple[str, int]] = {}
+        for t in request.targets:
+            if not t.peer:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "write target peer must not be empty")
+            if t.peer in expected_targets:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"duplicate write target for peer {t.peer!r}")
+            expected_targets[t.peer] = (t.incarnation, int(t.connection_id))
         with self.changed:
             self.write_requests.append(request)
             self.seq += 1
@@ -582,10 +619,26 @@ class FakeControl:
                 variables = {v["name"]: v for v in self.peers.get(peer, [])}
                 problem, failed = None, None
                 resolved_writes: list[tuple[str, object]] = []
+                expected = expected_targets.get(peer)
                 if peer not in self.peers:
                     problem = f"no peer {peer}"
                 elif self.time["ended"]:
                     problem = "the simulation has ended"
+                elif not self.peer_connected.get(peer, True):
+                    problem = f"peer '{peer}' is disconnected"
+                elif expected is None:
+                    problem = f"missing expected target for peer '{peer}'"
+                elif expected[1] == 0 or not expected[0]:
+                    problem = f"invalid target binding for peer '{peer}'"
+                elif (
+                    expected[1] != self.peer_connection_ids.get(peer, 0)
+                    or expected[0] != self.peer_incarnations.get(peer, "1")
+                ):
+                    problem = (
+                        f"target mismatch for peer '{peer}': expected "
+                        f"({expected[0]!r}, {expected[1]}), live "
+                        f"({self.peer_incarnations.get(peer, '1')!r}, {self.peer_connection_ids.get(peer, 0)})"
+                    )
                 for i, (name, val, is_item) in enumerate(writes):
                     v = variables.get(name)
                     if problem is None and v is None:
@@ -616,21 +669,41 @@ class FakeControl:
                                     "failed_write": failed})
                 elif peer in self.hold_sent:
                     targets.append({"peer": peer, "status": "SENT"})
+                    self.delivered_targets.append((
+                        self.seq,
+                        peer,
+                        self.peer_incarnations.get(peer, "1"),
+                        self.peer_connection_ids.get(peer, 0),
+                    ))
                     queued = True
                 else:
                     targets.append({"peer": peer, "status": "QUEUED"})
+                    self.delivered_targets.append((
+                        self.seq,
+                        peer,
+                        self.peer_incarnations.get(peer, "1"),
+                        self.peer_connection_ids.get(peer, 0),
+                    ))
                     queued = True
             at_ms = request.at_ns // NS_PER_MS if request.HasField("at_ns") else None
             # Late: a step at or after its time ran before the write came. The ECU finds that out when it takes
             # the write, at its next step: until then the write is queued, as any other.
             late = at_ms is not None and self.last_step_ms is not None and self.last_step_ms >= at_ms
-            op = {"seq": self.seq, "targets": targets, "done": not queued, "version": self.version}
+            op = {
+                "seq": self.seq,
+                "request": request,
+                "targets": targets,
+                "done": not queued,
+                "version": self.version,
+            }
             self.operations[self.seq] = op
             if queued:
                 self.queued.append({"seq": self.seq, "writes": by_peer, "at_ms": None if late else at_ms,
                                     "late": late, "apply_late": request.late == self.pb.LATE_POLICY_APPLY_NEXT})
+            op_proto = self._operation(op)
+            accepted_at_ns = int(self.time["now_ns"])
             self.changed.notify_all()
-            return self.seq
+            return self.seq, accepted_at_ns, op_proto
 
     def _wait_operation(self, request, context):
         grpc, pb = self.grpc, self.pb
@@ -666,7 +739,7 @@ class FakeControl:
             if request.availability:
                 first += [pb.Update(availability=self._states(name)) for name in self.states]
             if request.values:
-                first += [pb.Update(values=pb.PeerValues(peer=name, incarnation="1",
+                first += [pb.Update(values=pb.PeerValues(peer=name, incarnation=self.peer_incarnations.get(name, "1"),
                                                          snapshot=self._snapshot(name, s)))
                           for name, s in self.samples.items()]
             if request.time:
@@ -698,7 +771,8 @@ class FakeControl:
                             updates.append(pb.Update(operation=self._operation(op)))
                     for name, s in self.samples.items():
                         if request.values and s[3] > seen:
-                            updates.append(pb.Update(values=pb.PeerValues(peer=name, incarnation="1",
+                            updates.append(pb.Update(values=pb.PeerValues(peer=name,
+                                                                          incarnation=self.peer_incarnations.get(name, "1"),
                                                                           snapshot=self._snapshot(name, s))))
                     for name, (_, version) in self.states.items():
                         if request.availability and version > seen:

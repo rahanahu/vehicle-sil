@@ -1243,7 +1243,7 @@ def test_write_partial_receipt_real_gui_server_http_to_client(tmp_path: Path, bu
             )))
             sink.on_synced()
 
-        async def write(self, writes, at_ns, late, timeout):
+        async def write(self, writes, at_ns, late, timeout, *, targets=None):
             self._seq += 1
             return self._seq
 

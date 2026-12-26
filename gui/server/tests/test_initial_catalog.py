@@ -89,13 +89,14 @@ def _make_peer(
 
 
 def _assert_no_internal_leaks(summary: dict) -> None:
-    """Validates Protocol v7 schema and ensures connection_id and full roster are never exposed."""
+    """Validates schema and ensures internal start-catalog/agent fields are never exposed."""
     C.VariablesSummary.model_validate(summary)
     assert "connection_id" not in summary
     assert "start_catalog" not in summary
     assert "expected_peers" not in summary
     for peer in summary["peers"]:
-        assert "connection_id" not in peer
+        assert isinstance(peer["connection_id"], int) and peer["connection_id"] >= 0
+        assert isinstance(peer["incarnation"], str)
         assert "has_agent" not in peer
         assert type(peer["step0_eligible"]) is bool
 
@@ -139,12 +140,29 @@ def test_check_stubs_validates_initial_control_v1_wire_descriptors(control_env: 
                 name=msg_name,
                 fields_by_name={f: SimpleNamespace() for f in fields},
             )
+        write_target_desc = SimpleNamespace(
+            name="WriteTarget",
+            fields_by_name={
+                "peer": make_field(1, control._PB_TYPE_STRING),
+                "incarnation": make_field(2, control._PB_TYPE_STRING),
+                "connection_id": make_field(3, control._PB_TYPE_UINT64),
+            },
+        )
+        messages["WriteTarget"] = write_target_desc
         messages["PeerInfo"].fields_by_name["connection_id"] = make_field(11, control._PB_TYPE_UINT64)
         messages["WatchRequest"].fields_by_name["start_catalog"] = make_field(10, control._PB_TYPE_BOOL)
         messages["Update"].fields_by_name["initial"] = make_field(
             11, control._PB_TYPE_MESSAGE, oneof="kind", msg_type=start_catalog_desc,
         )
         messages["StartCatalog"] = start_catalog_desc
+        messages["WriteRequest"].fields_by_name["targets"] = make_field(
+            4, control._PB_TYPE_MESSAGE, repeated=True, msg_type=write_target_desc,
+        )
+        messages["WriteReply"].fields_by_name["accepted_at_ns"] = make_field(2, control._PB_TYPE_SINT64)
+        messages["WriteReply"].fields_by_name["operation"] = make_field(
+            3, control._PB_TYPE_MESSAGE, msg_type=messages["Operation"],
+        )
+        messages["GetValuesReply"].fields_by_name["connection_id"] = make_field(4, control._PB_TYPE_UINT64)
         service = SimpleNamespace(methods=[SimpleNamespace(name=m) for m in control.REQUIRED_RPCS])
         pb = SimpleNamespace(
             DESCRIPTOR=SimpleNamespace(

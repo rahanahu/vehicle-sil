@@ -36,7 +36,7 @@ import asyncio
 import contextlib
 import logging
 import math
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
@@ -2053,8 +2053,11 @@ class Variables:
 
     # ------------------------------------------------------------ writes
 
-    def check_write(self, body: dict) -> tuple[list[tuple[str, str, object]], int | None, str]:
-        """The body of POST api/write as what the source is given: (the writes, at in ns or None, late).
+    def check_write(
+        self,
+        body: dict,
+    ) -> tuple[list[tuple[str, str, object]], dict[str, tuple[str, int]], int | None, str]:
+        """The body of POST api/write as what the source is given: (writes, targets, at in ns or None, late).
         Rejected with what is wrong and what to send."""
         return validate_write_payload(
             body,
@@ -2063,10 +2066,13 @@ class Variables:
             reason=self.reason,
             source_present=self.source is not None,
             peers=self.peers,
+            seen_peers=set(self._seen) | set(self._max_conn_seen),
         )
 
     async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
-                    *, on_wrote: Callable[[int], None] | None = None,
+                    *, targets: Mapping[str, tuple[str, int]],
+                    on_wrote: Callable[[int], None] | None = None,
+                    on_unknown_write: Callable[[], None] | None = None,
                     before_dispatch: Callable[[], None] | None = None,
                     timeout_s: float | None = None,
                     deadline: float | None = None) -> int:
@@ -2138,15 +2144,19 @@ class Variables:
                             break
                         self._written_inputs.add(key)
                 try:
-                    seq = await source.write(writes, at_ns, late, remaining)
+                    seq = await source.write(writes, at_ns, late, remaining, targets=targets)
                 except SourceError as e:
                     if e.kind == "timeout":
+                        if on_unknown_write is not None:
+                            on_unknown_write()
                         raise Rejected(504, "write-timeout",
                                        f"the control server did not answer the write in {budget:g} s: it may or may "
                                        "not have been taken (it is not sent again)") from None
                     if e.kind == "refused":
                         raise Rejected(400, "write-refused",
                                        f"the control server refused the write: {self._clean(str(e))}") from None
+                    if on_unknown_write is not None:
+                        on_unknown_write()
                     raise Rejected(502, "write-failed", f"the write did not reach the control server: "
                                                         f"{self._clean(str(e))}") from None
                 self._operation_writes[seq] = list(writes)
