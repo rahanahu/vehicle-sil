@@ -23,6 +23,7 @@ from .can_log import _NS_PER_MS, _decode_j1939_id, _format_can_id_hex
 
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
+UINT64_MAX: int = (1 << 64) - 1
 
 STUBS_VARIABLE: str = "VEHICLE_SIL_CONTROL_STUBS"
 RUN_KEY: str = "vehicle-sil-run"
@@ -296,6 +297,89 @@ def flatten_write_updates(
     return tuple(entries)
 
 
+def normalize_write_targets(
+    targets: Mapping[str, Any],
+    *,
+    expected_peers: Sequence[str] | None = None,
+) -> tuple[tuple[str, str, int], ...]:
+    """Validate and normalize per-peer write target bindings into ordered `(peer, incarnation, connection_id)` tuples.
+
+    Each target value may be a `(incarnation, connection_id)` 2-tuple, a mapping with
+    `incarnation` and `connection_id` keys, or an object with `.incarnation` and `.connection_id`
+    attributes (such as `Peer` or `PeerSnapshot`). Requires non-empty `incarnation` and positive
+    64-bit `connection_id`. When `expected_peers` is provided, requires exact peer key equality and
+    orders output to match `expected_peers`.
+    """
+    if not isinstance(targets, Mapping):
+        raise TypeError(
+            f"targets must be a mapping of {{peer: target}}, got {type(targets).__name__}"
+        )
+    if not targets:
+        raise ValueError("targets must not be empty")
+    parsed: dict[str, tuple[str, int]] = {}
+    for peer, spec in targets.items():
+        if not isinstance(peer, str):
+            raise TypeError(f"target peer name must be str, got {type(peer).__name__}")
+        exact_peer = peer if type(peer) is str else str.__str__(peer)
+        if not exact_peer:
+            raise ValueError("target peer name must not be empty")
+        if exact_peer in parsed:
+            raise ValueError(f"duplicate target peer {exact_peer!r}")
+        if isinstance(spec, Mapping):
+            if "incarnation" not in spec or "connection_id" not in spec:
+                raise ValueError(
+                    f"target for peer {exact_peer!r} mapping must contain 'incarnation' and 'connection_id'"
+                )
+            raw_inc = spec["incarnation"]
+            raw_conn = spec["connection_id"]
+        elif (
+            not isinstance(spec, (str, bytes, bytearray, memoryview))
+            and isinstance(spec, Sequence)
+            and len(spec) == 2
+        ):
+            raw_inc, raw_conn = spec[0], spec[1]
+        elif hasattr(spec, "incarnation") and hasattr(spec, "connection_id"):
+            raw_inc = getattr(spec, "incarnation")
+            raw_conn = getattr(spec, "connection_id")
+        else:
+            raise TypeError(
+                f"target for peer {exact_peer!r} must be (incarnation, connection_id), a mapping, "
+                f"or an object with incarnation and connection_id, got {type(spec).__name__}"
+            )
+        if not isinstance(raw_inc, str):
+            raise TypeError(
+                f"target incarnation for peer {exact_peer!r} must be str, got {type(raw_inc).__name__}"
+            )
+        exact_inc = raw_inc if type(raw_inc) is str else str.__str__(raw_inc)
+        if not exact_inc:
+            raise ValueError(f"target incarnation for peer {exact_peer!r} must not be empty")
+        if isinstance(raw_conn, bool) or not isinstance(raw_conn, int):
+            raise TypeError(
+                f"target connection_id for peer {exact_peer!r} must be int, got {type(raw_conn).__name__}"
+            )
+        exact_conn = raw_conn if type(raw_conn) is int else int.__int__(raw_conn)
+        if exact_conn < 1 or exact_conn > UINT64_MAX:
+            raise ValueError(
+                f"target connection_id for peer {exact_peer!r} must be between 1 and {UINT64_MAX}, got {exact_conn}"
+            )
+        parsed[exact_peer] = (exact_inc, exact_conn)
+    if expected_peers is not None:
+        ordered_expected = list(dict.fromkeys(expected_peers))
+        expected_set = set(ordered_expected)
+        actual_set = set(parsed)
+        missing = [p for p in ordered_expected if p not in actual_set]
+        extra = [p for p in parsed if p not in expected_set]
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append(f"missing target(s) for {missing!r}")
+            if extra:
+                parts.append(f"unexpected target(s) for {extra!r}")
+            raise ValueError("write targets must match written peers: " + "; ".join(parts))
+        return tuple((p, parsed[p][0], parsed[p][1]) for p in ordered_expected)
+    return tuple((p, inc, conn) for p, (inc, conn) in parsed.items())
+
+
 def build_write_request(
     entries: Sequence[tuple[str, str, Any]],
     pb: Any,
@@ -303,11 +387,14 @@ def build_write_request(
     at_ns: int | None = None,
     late: str = "reject",
     allow_gui_late: bool = True,
+    targets: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build a `pb.WriteRequest` from an ordered sequence of `(peer, name, value)` tuples.
 
     Preserves exact entry order and duplicate `(peer, name)` entries without collapsing through a
     dict. Sets `request.at_ns` only when `at_ns is not None` (distinguishing `0` from `None`).
+    When `targets` is provided, populates `request.targets` with validated per-peer
+    `(peer, incarnation, connection_id)` bindings matching the written peers.
     """
     if isinstance(entries, (str, bytes, bytearray, memoryview)) or not isinstance(entries, Sequence):
         raise TypeError(
@@ -341,11 +428,20 @@ def build_write_request(
             raise ValueError(f"write entry {idx} variable name must not be empty")
         validated.append((exact_peer, exact_name, validate_write_value(value)))
 
+    normalized_targets: tuple[tuple[str, str, int], ...] = ()
+    if targets is not None:
+        normalized_targets = normalize_write_targets(
+            targets,
+            expected_peers=[peer for peer, _, _ in validated],
+        )
+
     request = pb.WriteRequest(late=pb_late)
     if exact_at_ns is not None:
         request.at_ns = exact_at_ns
     for peer, name, value in validated:
         add_proto_peer_write(request, peer, name, value, pb)
+    for peer, incarnation, connection_id in normalized_targets:
+        request.targets.add(peer=peer, incarnation=incarnation, connection_id=connection_id)
     return request
 
 

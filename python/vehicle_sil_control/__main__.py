@@ -1836,16 +1836,40 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     from ._stubs import pb as stubs_pb
 
                     pb = stubs_pb
-                sent_request = build_write_request(
-                    parsed_entries,
-                    pb,
-                    at_ns=parsed_at.ns if parsed_at is not None else None,
-                    late=late,
-                    allow_gui_late=False,
-                )
-                peer_counts = peer_write_counts_from_request(sent_request)
-                target_peers = list(peer_counts)
+                target_peers = list(dict.fromkeys(peer for peer, _, _ in parsed_entries))
                 try:
+                    if hasattr(c, "_resolve_write_targets"):
+                        try:
+                            c._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
+                            c._check_release(
+                                timeout=client_mod._remaining_from_deadline(deadline, label="write"),
+                                check_run=True,
+                            )
+                            resolved_targets, _ = c._resolve_write_targets(
+                                target_peers,
+                                explicit_targets=None,
+                                deadline=deadline,
+                                check_connected=True,
+                            )
+                        except ControlError as err:
+                            raise WriteError(
+                                client_mod._control_error_message(err),
+                                stage="preflight",
+                                outcome="not-sent",
+                                code=err.code,
+                                reason=err.reason,
+                            ) from err
+                    else:
+                        resolved_targets = None
+                    sent_request = build_write_request(
+                        parsed_entries,
+                        pb,
+                        at_ns=parsed_at.ns if parsed_at is not None else None,
+                        late=late,
+                        allow_gui_late=False,
+                        targets=resolved_targets,
+                    )
+                    peer_counts = peer_write_counts_from_request(sent_request)
                     seq = c._submit_write_request(sent_request, deadline=deadline, check_peers=target_peers)
                     op = (
                         None

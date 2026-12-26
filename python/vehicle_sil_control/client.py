@@ -54,6 +54,7 @@ from .grpc_helpers import (
     enum_name as _enum_name,
     flatten_write_updates as _flatten_write_updates,
     from_proto_value as _value,
+    normalize_write_targets as _normalize_write_targets,
     proto_target_fields,
     resolve_late_policy as _resolve_late_policy_proto,
     to_proto_value,
@@ -64,6 +65,7 @@ from .sim_time import SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
+WriteTargetSpec = Union["Peer", "PeerSnapshot", Tuple[str, int], Mapping[str, Any]]
 WriteStage = Literal["preflight", "submit", "queued", "advance", "stop", "done"]
 WriteOutcome = Literal["not-sent", "refused", "reported", "unknown"]
 _DEFAULT_WAIT_TIMEOUT_S: float = 30.0
@@ -1129,10 +1131,15 @@ class _LowLevel:
         at: Optional[SimTime] = None,
         late: Literal["reject", "apply_next"] = "reject",
         timeout: Optional[float] = None,
+        targets: Optional[Mapping[str, WriteTargetSpec]] = None,
     ) -> int:
         """Submit a batch write `{peer: {variable: value}}` and return its Hub `seq` (does NOT wait for ECU receipt).
 
         `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
+        `targets` optionally supplies explicit per-peer target bindings (`Peer`, `PeerSnapshot`,
+        `(incarnation, connection_id)`, or `{"incarnation", "connection_id"}`) captured when the
+        operation was created; when omitted, uses the peer's bound generation/connection on this
+        `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
         Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
         (`stage="preflight"` or `"submit"`) if submission fails.
         """
@@ -1142,15 +1149,50 @@ class _LowLevel:
         entries = _flatten_write_updates(data)
         at_t = require_sim_time(at, name="at", allow_none=True)
         _resolve_late_policy_proto(late, pb, allow_gui_alias=False)
+        target_peers = list(dict.fromkeys(peer for peer, _, _ in entries))
+        explicit_targets: Optional[Dict[str, Tuple[str, int]]] = None
+        if targets is not None:
+            explicit_targets = {
+                p: (inc, conn)
+                for p, inc, conn in _normalize_write_targets(targets, expected_peers=target_peers)
+            }
+        check_peers = None if explicit_targets is not None else target_peers
+        try:
+            self._c._prepare_rpc(
+                deadline=deadline,
+                label="write",
+                check_peers=check_peers,
+                check_connected=(explicit_targets is None),
+            )
+            self._c._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            resolved_targets, _ = self._c._resolve_write_targets(
+                target_peers,
+                explicit_targets=explicit_targets,
+                deadline=deadline,
+                check_connected=(explicit_targets is None),
+            )
+        except ControlError as err:
+            raise WriteError(
+                _control_error_message(err),
+                stage="preflight",
+                outcome="not-sent",
+                code=err.code,
+                reason=err.reason,
+            ) from err
         request = _build_write_request(
             entries,
             pb,
             at_ns=at_t.ns if at_t is not None else None,
             late=late,
             allow_gui_late=False,
+            targets=resolved_targets,
         )
-        target_peers = list(dict.fromkeys(peer for peer, _, _ in entries))
-        return self._c._submit_write_request(request, deadline=deadline, check_peers=target_peers)
+        return self._c._submit_write_request(
+            request,
+            deadline=deadline,
+            check_peers=check_peers,
+            check_connected=(explicit_targets is None),
+        )
 
     def wait(
         self,
@@ -2389,6 +2431,24 @@ class Control:
                     f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control"
                 ),
             )
+        obs_conn_id = int(getattr(reply, "connection_id", 0))
+        if obs_conn_id > bound.connection_id:
+            raise self._invalidate_peer_if_bound(
+                peer,
+                bound,
+                reason="connection-changed",
+                message=(
+                    f"peer {peer!r} connection_id changed from {bound.connection_id} to "
+                    f"{obs_conn_id} within the same run; start a new run instead of reusing this Control"
+                ),
+            )
+        if 0 < obs_conn_id < bound.connection_id:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"stale GetValues reply for peer {peer!r}: observed connection_id={obs_conn_id} "
+                f"< bound connection_id={bound.connection_id}",
+                reason="stale-connection",
+            )
         if not reply.HasField("snapshot"):
             raise ControlError(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -3011,10 +3071,16 @@ class Control:
         *,
         deadline: Optional[float],
         check_peers: Optional[Sequence[str]] = None,
+        check_connected: bool = True,
     ) -> int:
         """Verify connection/run and submit one pre-built `pb.WriteRequest`, returning positive `seq`."""
         try:
-            self._prepare_rpc(deadline=deadline, label="write", check_peers=check_peers, check_connected=True)
+            self._prepare_rpc(
+                deadline=deadline,
+                label="write",
+                check_peers=check_peers,
+                check_connected=check_connected,
+            )
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
         except ControlError as err:
             raise WriteError(
@@ -3032,7 +3098,7 @@ class Control:
                 deadline=deadline,
                 label="write",
                 check_peers=check_peers,
-                check_connected=True,
+                check_connected=check_connected,
             )
         except _PreSendControlError as pre:
             raise WriteError(
@@ -3156,36 +3222,70 @@ class Control:
             ) from err
         return op
 
-    def _resolve_write_peer_steps(
+    def _resolve_write_targets(
         self,
         target_peers: Sequence[str],
         *,
-        deadline: float,
-    ) -> Dict[str, Optional[SimTime]]:
-        """Reuse A4 bound peer definitions (0 ListPeers on prepared Control; resolve once if unbound)."""
-        with self._defs_lock:
-            self._ensure_open()
+        explicit_targets: Optional[Mapping[str, Tuple[str, int]]],
+        deadline: Optional[float],
+        check_connected: bool = True,
+    ) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, Optional[SimTime]]]:
+        """Resolve per-peer write target bindings `(incarnation, connection_id)` and known peer step sizes.
+
+        When `explicit_targets` is supplied, uses those exact caller-captured bindings without
+        consulting or mutating `_bound_peers`. Otherwise reuses bound peer definitions (0 ListPeers
+        on a prepared Control; resolves unbound peers once via ListPeers, never silently rebinding
+        an already-bound peer to a newer generation/connection).
+        """
+        if explicit_targets is not None:
+            with self._acquire_defs_lock(deadline, label="write"):
+                peer_steps: Dict[str, Optional[SimTime]] = {}
+                for name in target_peers:
+                    inc, conn = explicit_targets[name]
+                    entry = self._bound_peers.get(name)
+                    if (
+                        isinstance(entry, _BoundPeerDefinition)
+                        and entry.incarnation == inc
+                        and entry.connection_id == conn
+                        and entry.peer.virtual_time
+                    ):
+                        peer_steps[name] = entry.peer.step
+                    else:
+                        peer_steps[name] = None
+                return dict(explicit_targets), peer_steps
+
+        with self._acquire_defs_lock(deadline, label="write"):
             self._check_not_invalidated_locked(target_peers)
-            self._check_write_targets_connected_locked(target_peers)
+            if check_connected:
+                self._check_write_targets_connected_locked(target_peers)
             missing = [
                 name
                 for name in target_peers
                 if name not in self._bound_peers and name not in self._checked_no_agent
             ]
         if missing:
-            self._resolve_and_bind_peers(missing, deadline=deadline, label="write")
-        with self._defs_lock:
-            self._ensure_open()
+            self._resolve_and_bind_peers(
+                missing,
+                deadline=deadline,
+                label="write",
+            )
+        with self._acquire_defs_lock(deadline, label="write"):
             self._check_not_invalidated_locked(target_peers)
-            self._check_write_targets_connected_locked(target_peers)
-            peer_steps: Dict[str, Optional[SimTime]] = {}
+            if check_connected:
+                self._check_write_targets_connected_locked(target_peers)
+            resolved_targets: Dict[str, Tuple[str, int]] = {}
+            peer_steps = {}
             for name in target_peers:
                 entry = self._bound_peers.get(name)
-                if isinstance(entry, _BoundPeerDefinition) and entry.peer.virtual_time:
-                    peer_steps[name] = entry.peer.step
-                else:
-                    peer_steps[name] = None
-            return peer_steps
+                if not isinstance(entry, _BoundPeerDefinition):
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"target peer {name!r} has no bound agent connection in this run",
+                        reason="peer-unbound",
+                    )
+                resolved_targets[name] = (entry.incarnation, entry.connection_id)
+                peer_steps[name] = entry.peer.step if entry.peer.virtual_time else None
+            return resolved_targets, peer_steps
 
     def write(
         self,
@@ -3194,6 +3294,7 @@ class Control:
         step: Optional[SimTime] = None,
         until: Optional[SimTime] = None,
         timeout: Optional[float] = None,
+        targets: Optional[Mapping[str, WriteTargetSpec]] = None,
     ) -> Operation:
         """Write variables and verify that every target applied them (and stopped as requested).
 
@@ -3228,17 +3329,38 @@ class Control:
         peer_write_counts: Dict[str, int] = {}
         for peer, _, _ in entries:
             peer_write_counts[peer] = peer_write_counts.get(peer, 0) + 1
+        explicit_targets: Optional[Dict[str, Tuple[str, int]]] = None
+        if targets is not None:
+            explicit_targets = {
+                p: (inc, conn)
+                for p, inc, conn in _normalize_write_targets(targets, expected_peers=target_peers)
+            }
+        check_peers = None if explicit_targets is not None else target_peers
 
-        # Stage 0/1: Preflight (single Ping if needed, A4 peer defs if unbound, GetTime, plan).
+        # Stage 0/1: Preflight (single Ping if needed, peer target bindings, GetTime, plan).
         try:
-            self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
+            self._prepare_rpc(
+                deadline=deadline,
+                label="write",
+                check_peers=check_peers,
+                check_connected=(explicit_targets is None),
+            )
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
-            peer_steps: Mapping[str, Optional[SimTime]]
-            if step_t is not None or until_t is not None:
-                peer_steps = self._resolve_write_peer_steps(target_peers, deadline=deadline)
-            else:
-                peer_steps = {}
-            rem = self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
+            resolved_targets, bound_peer_steps = self._resolve_write_targets(
+                target_peers,
+                explicit_targets=explicit_targets,
+                deadline=deadline,
+                check_connected=(explicit_targets is None),
+            )
+            peer_steps: Mapping[str, Optional[SimTime]] = (
+                bound_peer_steps if (step_t is not None or until_t is not None) else {}
+            )
+            rem = self._prepare_rpc(
+                deadline=deadline,
+                label="write",
+                check_peers=check_peers,
+                check_connected=(explicit_targets is None),
+            )
             start_time = _time(self._invoke(self._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
             if step_t is not None:
                 plan = _plan_step(start_time, step_t, composite=True, peer_steps=peer_steps)
@@ -3269,10 +3391,16 @@ class Control:
             at_ns=plan.write_at_ns,
             late=plan.write_late,
             allow_gui_late=False,
+            targets=resolved_targets,
         )
 
         # Stage 2: Submit batch Write once.
-        seq = self._submit_write_request(write_req, deadline=deadline, check_peers=target_peers)
+        seq = self._submit_write_request(
+            write_req,
+            deadline=deadline,
+            check_peers=check_peers,
+            check_connected=(explicit_targets is None),
+        )
         last_op: Optional[Operation] = None
         prev_applied: Dict[str, Target] = {}
 
@@ -3284,7 +3412,7 @@ class Control:
                 peer_write_counts=peer_write_counts,
                 stage="queued",
                 deadline=deadline,
-                check_peers=target_peers,
+                check_peers=check_peers,
                 last_op=last_op,
                 applied_window=plan.applied_window,
             )
@@ -3300,7 +3428,7 @@ class Control:
                         pb.StepRequest(duration_ns=step_t.ns),
                         deadline=deadline,
                         label="write(advance)",
-                        check_peers=target_peers,
+                        check_peers=check_peers,
                     )
                 else:
                     assert until_t is not None
@@ -3309,7 +3437,7 @@ class Control:
                         pb.RunUntilRequest(at_ns=until_t.ns),
                         deadline=deadline,
                         label="write(advance)",
-                        check_peers=target_peers,
+                        check_peers=check_peers,
                     )
             except _PreSendControlError as pre:
                 raise WriteError(
@@ -3334,7 +3462,7 @@ class Control:
                 ) from err
             accepted_time = _time(raw_adv)
             try:
-                self._prepare_rpc(deadline=deadline, label="write(advance)", check_peers=target_peers)
+                self._prepare_rpc(deadline=deadline, label="write(advance)", check_peers=check_peers)
             except ControlError as err:
                 raise WriteError(
                     _control_error_message(err),
@@ -3348,7 +3476,7 @@ class Control:
 
             # Stage 5: WaitPaused and verify the exact real stop before waiting for done.
             try:
-                rem = self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=target_peers)
+                rem = self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=check_peers)
                 assert rem is not None
                 wait_ms = _deadline_wait_ms(rem, label="write(stop)")
                 raw_stop = self._invoke(
@@ -3378,7 +3506,7 @@ class Control:
                     reason="stop-unverified",
                 )
             try:
-                self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=target_peers)
+                self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=check_peers)
             except ControlError as err:
                 raise WriteError(
                     _control_error_message(err),
@@ -3397,7 +3525,7 @@ class Control:
             peer_write_counts=peer_write_counts,
             stage="done",
             deadline=deadline,
-            check_peers=target_peers,
+            check_peers=check_peers,
             last_op=last_op,
             prev_applied=prev_applied if prev_applied else None,
             applied_window=plan.applied_window,

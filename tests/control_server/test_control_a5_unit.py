@@ -496,12 +496,20 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             srv.clear_calls()
             op = c.write(updates={"Engine": {"v0": 42}})
             self.assertTrue(op.ok)
-            # Steady-state 3 RPCs: GetTime, Write(at=None, apply_next), WaitOperation(done).
-            self.assertEqual(srv.rpc_names(), ["GetTime", "Write", "WaitOperation"])
-            write_req = srv.calls[1][1]
+            # First write on an unprepared Control binds peer targets once via ListPeers, then GetTime/Write/WaitOperation.
+            self.assertEqual(srv.rpc_names(), ["ListPeers", "GetTime", "Write", "WaitOperation"])
+            write_req = srv.calls[2][1]
             self.assertFalse(write_req.HasField("at_ns"))
             self.assertEqual(write_req.late, pb.LATE_POLICY_APPLY_NEXT)
-            self.assertEqual(srv.calls[2][1][1], pb.WAIT_FOR_DONE)
+            self.assertEqual(len(write_req.targets), 1)
+            self.assertEqual((write_req.targets[0].peer, write_req.targets[0].connection_id), ("Engine", 1))
+            self.assertEqual(srv.calls[3][1][1], pb.WAIT_FOR_DONE)
+
+            # Steady-state second write on bound peer issues exact 3 RPCs (0 ListPeers).
+            srv.clear_calls()
+            op2 = c.write(updates={"Engine": {"v0": 43}})
+            self.assertTrue(op2.ok)
+            self.assertEqual(srv.rpc_names(), ["GetTime", "Write", "WaitOperation"])
 
             # Paused, initial hold, ended, unavailable, contradictory hold -> Write 0 (preflight/not-sent).
             bad_states = [
@@ -866,13 +874,13 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             self.assertEqual(ping_count[0], 1)
             self.assertEqual(c.run, "run-A")
 
-            # Low-level mutations carry both auth and pinned vehicle-sil-run.
+            # Low-level mutations carry both auth and pinned vehicle-sil-run, binding target once via ListPeers.
             srv.clear_calls()
             seq = c.low.submit_write({"Engine": {"v0": 7}})
             self.assertEqual(seq, 1)
-            self.assertEqual(srv.rpc_names(), ["Write"])
-            self.assertEqual(srv.calls[0][2].get("vehicle-sil-run"), "run-A")
-            self.assertEqual(srv.calls[0][2].get("authorization"), "Bearer secret-tok")
+            self.assertEqual(srv.rpc_names(), ["ListPeers", "Write"])
+            self.assertEqual(srv.calls[1][2].get("vehicle-sil-run"), "run-A")
+            self.assertEqual(srv.calls[1][2].get("authorization"), "Bearer secret-tok")
 
             # Server swaps run-A -> run-B: old Control keeps sending run-A, gets run-changed, 0 side effects on run-B!
             srv.run_id = "run-B"
@@ -2342,7 +2350,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 slow_no_to = _ClockAdvancingMapping({"Engine": {"v0": 3}}, clock, on_iter=100.0)
                 seq_no_to = c_no_to.low.submit_write(slow_no_to)
                 self.assertGreater(seq_no_to, 0)
-                self.assertEqual(srv.rpc_names(), ["Ping", "Write"])
+                self.assertEqual(srv.rpc_names(), ["Ping", "ListPeers", "Write"])
 
     def test_write_error_wraps_control_error_without_duplicate_status_prefix(self) -> None:
         srv = self._start(peers=[("Engine", True, ms(10).ns)])
@@ -2435,6 +2443,155 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 self.assertEqual((pre_err.stage, pre_err.outcome, pre_err.seq, pre_err.operation, pre_err.failed), ("preflight", "not-sent", None, None, []))
                 self.assertIsInstance(pre_err.__cause__, ControlError)
                 self.assertEqual(srv_pre.rpc_names(), ["Ping"])
+
+    def test_write_target_binding_restart_reconnect_and_zero_fallback(self) -> None:
+        """Explicit write targets enforce (incarnation, connection_id) across restart, reconnect,
+        target-less raw RPCs, and unknown pre-seq responses without auto-resending."""
+        srv = self._start(peers=[("Engine", True, ms(10).ns), ("Dash", True, ms(5).ns)])
+        live: Dict[str, Tuple[str, int]] = {
+            "Engine": ("inc-eng-1", 1),
+            "Dash": ("inc-dash-1", 2),
+        }
+        deliveries: List[Tuple[int, str, str, int]] = []
+        ops_by_seq: Dict[int, Any] = {}
+        write_attempts = 0
+        fail_write_with: List[Optional[Tuple[Any, str]]] = [None]
+
+        def _list_peers(_req: Any, _ctx: Any, _s: _A5MockServer) -> Any:
+            return pb.ListPeersReply(
+                peers=[
+                    pb.PeerInfo(
+                        participant=name,
+                        incarnation=inc,
+                        connected=True,
+                        has_agent=True,
+                        virtual_time=True,
+                        step_ns=ms(10).ns if name == "Engine" else ms(5).ns,
+                        connection_id=cid,
+                    )
+                    for name, (inc, cid) in live.items()
+                ]
+            )
+
+        def _write(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+            nonlocal write_attempts
+            write_attempts += 1
+            if fail_write_with[0] is not None:
+                code, msg = fail_write_with[0]
+                ctx.abort(code, msg)
+            seq = s.next_seq
+            s.next_seq += 1
+            s.sent_requests[seq] = req
+            expected = {t.peer: (t.incarnation, int(t.connection_id)) for t in req.targets}
+            peers_ordered = list(dict.fromkeys(w.peer for w in req.writes))
+            t_results = []
+            for p in peers_ordered:
+                cur = live.get(p)
+                exp = expected.get(p)
+                if cur is None or exp is None or exp[0] == "" or exp[1] == 0 or exp != cur:
+                    t_results.append(
+                        pb.TargetResult(
+                            peer=p,
+                            status=pb.TARGET_STATUS_INVALID,
+                            reason=f"target mismatch for {p}",
+                            applied_writes=0,
+                        )
+                    )
+                else:
+                    deliveries.append((seq, p, cur[0], cur[1]))
+                    t_results.append(
+                        pb.TargetResult(
+                            peer=p,
+                            status=pb.TARGET_STATUS_APPLIED,
+                            applied_at_ns=s.time_box["now_ns"],
+                            applied_writes=sum(1 for w in req.writes if w.peer == p),
+                        )
+                    )
+            op = pb.Operation(seq=seq, request=req, targets=t_results, done=True)
+            ops_by_seq[seq] = op
+            return pb.WriteReply(seq=seq, accepted_at_ns=s.time_box["now_ns"], operation=op)
+
+        def _wait_op(req: Any, _ctx: Any, _s: _A5MockServer) -> Any:
+            return ops_by_seq[req.seq]
+
+        srv.on_list_peers = _list_peers
+        srv.on_write = _write
+        srv.on_wait_operation = _wait_op
+
+        with Control(srv.address, run=srv.run_id, timeout=5.0) as c:
+            peers_before = {p.participant: p for p in c.peers()}
+            captured_before = {
+                name: (peers_before[name].incarnation, peers_before[name].connection_id)
+                for name in ("Engine", "Dash")
+            }
+
+            # 1. Restart Dash (new incarnation + new connection_id): stale batch {Engine, old_Dash}
+            #    delivers to Engine only; old_Dash settles invalid with applied_writes=0 and 0 delivery.
+            live["Dash"] = ("inc-dash-2", 3)
+            seq_partial = c.low.submit_write(
+                {"Engine": {"v0": 1}, "Dash": {"v0": 2}},
+                targets=captured_before,
+            )
+            op_partial = c.low.wait(seq_partial)
+            by_peer = {t.peer: t for t in op_partial.targets}
+            self.assertEqual(by_peer["Engine"].status, "applied")
+            self.assertEqual(by_peer["Dash"].status, "invalid")
+            self.assertEqual(by_peer["Dash"].applied_writes, 0)
+            self.assertEqual(deliveries, [(seq_partial, "Engine", "inc-eng-1", 1)])
+
+            # New target for restarted Dash succeeds.
+            seq_new_dash = c.low.submit_write(
+                {"Dash": {"v0": 3}},
+                targets={"Dash": ("inc-dash-2", 3)},
+            )
+            op_new_dash = c.low.wait(seq_new_dash)
+            self.assertEqual(op_new_dash.targets[0].status, "applied")
+            self.assertEqual(deliveries[-1], (seq_new_dash, "Dash", "inc-dash-2", 3))
+
+            # 2. Same-process reconnect of Dash (same incarnation, higher connection_id):
+            #    old connection_id=3 is rejected; new connection_id=4 succeeds.
+            live["Dash"] = ("inc-dash-2", 4)
+            seq_stale_conn = c.low.submit_write(
+                {"Dash": {"v0": 4}},
+                targets={"Dash": ("inc-dash-2", 3)},
+            )
+            op_stale_conn = c.low.wait(seq_stale_conn)
+            self.assertEqual(op_stale_conn.targets[0].status, "invalid")
+            self.assertEqual(op_stale_conn.targets[0].applied_writes, 0)
+            self.assertFalse(any(d[3] == 4 for d in deliveries))
+
+            seq_reconn = c.low.submit_write(
+                {"Dash": {"v0": 5}},
+                targets={"Dash": ("inc-dash-2", 4)},
+            )
+            op_reconn = c.low.wait(seq_reconn)
+            self.assertEqual(op_reconn.targets[0].status, "applied")
+            self.assertEqual(deliveries[-1], (seq_reconn, "Dash", "inc-dash-2", 4))
+
+            # 3. Raw target-less WriteRequest has zero fallback by peer name.
+            raw_reply = c._stub.Write(
+                pb.WriteRequest(writes=[pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(i=99))]),
+                metadata=(("vehicle-sil-run", srv.run_id),),
+                timeout=5.0,
+            )
+            self.assertEqual(raw_reply.operation.targets[0].status, pb.TARGET_STATUS_INVALID)
+            self.assertEqual(raw_reply.operation.targets[0].applied_writes, 0)
+            self.assertFalse(any(d[0] == raw_reply.seq for d in deliveries))
+
+            # 4. Unknown response (DEADLINE_EXCEEDED / UNAVAILABLE) never auto-resends.
+            for status_code, detail in (
+                (grpc.StatusCode.DEADLINE_EXCEEDED, "write deadline exceeded"),
+                (grpc.StatusCode.UNAVAILABLE, "transport dropped"),
+            ):
+                fail_write_with[0] = (status_code, detail)
+                before_attempts = write_attempts
+                with self.assertRaises(WriteError) as err_ctx:
+                    c.low.submit_write({"Engine": {"v0": 10}}, targets={"Engine": ("inc-eng-1", 1)})
+                self.assertEqual(err_ctx.exception.stage, "submit")
+                self.assertEqual(err_ctx.exception.outcome, "unknown")
+                self.assertIsNone(err_ctx.exception.seq)
+                self.assertEqual(write_attempts - before_attempts, 1)
+            fail_write_with[0] = None
 
 
 class StaticTypingAndPublicExportTest(unittest.TestCase):
