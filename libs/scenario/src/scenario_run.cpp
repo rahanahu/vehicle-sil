@@ -343,7 +343,10 @@ std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int
     return min_origin_ms + add;
 }
 
-bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept
+namespace {
+
+bool scenario_fits_within_max_time_impl(const Scenario& scenario, SimTime origin,
+                                        detail::FirstStepLookup first_steps) noexcept
 {
     const std::int64_t origin_ns = to_ns(origin);
     if (origin_ns < 0 || origin_ns > parallel_conflict::kMaxNanos)
@@ -405,7 +408,8 @@ bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noe
                 const auto rel_ns = parallel_conflict::checked_mul(grp.after_ms, detail::kNanosPerMilli);
                 group_start_ns = rel_ns ? parallel_conflict::checked_add(cur_ns, *rel_ns) : std::nullopt;
             }
-            if (!group_start_ns || !detail::parallel_group_fits_within_max_time(scenario, grp, *group_start_ns))
+            if (!group_start_ns ||
+                !detail::parallel_group_fits_within_max_time(scenario, grp, *group_start_ns, std::nullopt, first_steps))
             {
                 return false;
             }
@@ -426,7 +430,8 @@ bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noe
             const auto rel_ns = parallel_conflict::checked_mul(step.after_ms, detail::kNanosPerMilli);
             step_start_ns = rel_ns ? parallel_conflict::checked_add(cur_ns, *rel_ns) : std::nullopt;
         }
-        if (!step_start_ns || !detail::step_fits_within_max_time(scenario, step, *step_start_ns))
+        if (!step_start_ns ||
+            !detail::step_fits_within_max_time(scenario, step, *step_start_ns, std::nullopt, first_steps))
         {
             return false;
         }
@@ -440,6 +445,19 @@ bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noe
         ++i;
     }
     return true;
+}
+
+} // namespace
+
+bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept
+{
+    return scenario_fits_within_max_time_impl(scenario, origin, detail::FirstStepLookup{});
+}
+
+bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin,
+                                   const std::vector<EnginePeer>& peers) noexcept
+{
+    return scenario_fits_within_max_time_impl(scenario, origin, detail::FirstStepLookup{&peers, nullptr});
 }
 
 ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, ScenarioPort& port, OnStep on_step,
@@ -458,6 +476,7 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
         throw std::invalid_argument("ScenarioEngine: the tick must be > 0");
     }
     run_ = scenario_not_run(scenario);
+    peer_first_step_.assign(scenario.participants.size(), SimTime{});
     variables_.resize(scenario.variables.size());
     participants_read_ = participants_read(scenario);
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
@@ -542,6 +561,37 @@ SimDuration ScenarioEngine::step_of(std::size_t variable) const
     return step > SimDuration::zero() ? step : tick_;
 }
 
+std::optional<std::int64_t> ScenarioEngine::variable_first_step_ns(std::size_t variable) const noexcept
+{
+    const std::size_t participant = scenario_.variables[variable].participant;
+    if (participant >= peer_first_step_.size() || !peer_first_step_[participant].has_value())
+    {
+        return std::nullopt;
+    }
+    const std::int64_t ns = to_ns(*peer_first_step_[participant]);
+    return ns >= 0 ? std::optional<std::int64_t>(ns) : std::nullopt;
+}
+
+bool ScenarioEngine::applies_before_stop(SimTime at, std::size_t variable) const noexcept
+{
+    if (!stop_at_)
+    {
+        return true;
+    }
+    const auto first_step_ns = variable_first_step_ns(variable);
+    if (!first_step_ns)
+    {
+        return false;
+    }
+    return detail::applies_before_stop(at, step_of(variable), SimTime{SimDuration{*first_step_ns}}, stop_at_);
+}
+
+bool ScenarioEngine::is_on_variable_step(SimTime t, std::size_t variable) const noexcept
+{
+    const auto first_step_ns = variable_first_step_ns(variable);
+    return first_step_ns.has_value() && detail::is_on_step_grid_ns(to_ns(t), *first_step_ns, step_of(variable).count());
+}
+
 SimTime ScenarioEngine::variable_applied_step(SimTime at, std::size_t variable) const
 {
     const SimDuration step = scenario_.participants[scenario_.variables[variable].participant].step;
@@ -549,17 +599,40 @@ SimTime ScenarioEngine::variable_applied_step(SimTime at, std::size_t variable) 
     {
         return at;
     }
-    const std::int64_t rem = to_ns(at) % step.count();
-    return at + SimDuration(rem == 0 ? 0 : step.count() - rem);
+    const auto first_step_ns = variable_first_step_ns(variable);
+    if (!first_step_ns)
+    {
+        return at;
+    }
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    const auto applied = parallel_conflict::checked_step_at_or_after(to_ns(at), *first_step_ns, step.count(), kMax);
+    return applied ? SimTime{SimDuration{*applied}} : SimTime{SimDuration{kMax}};
 }
 
 SimTime ScenarioEngine::next_tick_after(SimTime t) const
 {
-    return SimTime{} + (to_ns(t) / tick_.count() + 1) * tick_;
+    const std::int64_t t_ns = to_ns(t);
+    const std::int64_t tick_ns = tick_.count();
+    const std::int64_t rem = t_ns % tick_ns;
+    const std::int64_t add = rem < 0 ? -rem : (tick_ns - rem);
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    if (t_ns > kMax - add)
+    {
+        return SimTime{SimDuration{kMax}};
+    }
+    return SimTime{SimDuration{t_ns + add}};
 }
 
 void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
 {
+    peer_first_step_.assign(scenario_.participants.size(), std::nullopt);
+    for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+    {
+        if (p < peers.size())
+        {
+            peer_first_step_[p] = peers[p].first_step;
+        }
+    }
     for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
     {
         const ScenarioVariable& v = scenario_.variables[i];

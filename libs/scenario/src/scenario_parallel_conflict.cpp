@@ -70,14 +70,24 @@ std::optional<std::int64_t> checked_mul(std::int64_t a, std::int64_t b, std::int
     return a * b;
 }
 
-std::optional<std::int64_t> checked_reflect(std::int64_t t, std::int64_t period, std::int64_t cap) noexcept
+std::optional<std::int64_t> checked_step_at_or_after(std::int64_t t, std::int64_t first_step, std::int64_t period,
+                                                     std::int64_t cap) noexcept
 {
-    if (t < 0 || period <= 0 || cap < 0)
+    if (t < 0 || first_step < 0 || period <= 0 || cap < 0)
     {
         return std::nullopt;
     }
-    const std::int64_t rem = t % period;
+    if (t <= first_step)
+    {
+        return first_step <= cap ? std::optional<std::int64_t>(first_step) : std::nullopt;
+    }
+    const std::int64_t rem = (t - first_step) % period;
     return checked_add(t, rem == 0 ? 0 : period - rem, cap);
+}
+
+std::optional<std::int64_t> checked_reflect(std::int64_t t, std::int64_t period, std::int64_t cap) noexcept
+{
+    return checked_step_at_or_after(t, 0, period, cap);
 }
 
 std::int64_t phase_slack(std::int64_t g, std::int64_t o, std::int64_t b) noexcept

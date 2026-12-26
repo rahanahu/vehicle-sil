@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -15,7 +16,6 @@
 
 namespace vehicle_sil::scenario {
 
-using detail::applies_before_stop;
 using detail::at_ms;
 using detail::kNanosPerMilli;
 
@@ -114,7 +114,10 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end)
                 {
                     break;
                 }
-                if (!detail::parallel_group_fits_within_max_time(scenario_, grp, *group_start_ns, tick_))
+                if (!detail::parallel_group_fits_within_max_time(
+                        scenario_, grp, *group_start_ns, tick_,
+                        detail::FirstStepLookup{nullptr, &peer_first_step_},
+                        /*require_observed_first_step=*/false, stop_at_))
                 {
                     fail_group_overflow();
                     return;
@@ -178,8 +181,26 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end)
         }
         const std::size_t index = next_;
         const ScenarioStep& step = scenario_.steps[index];
-        const SimTime time =
-            step.at_ms ? (origin_ + std::chrono::milliseconds(*step.at_ms)) : *base_ + std::chrono::milliseconds(step.after_ms);
+        std::optional<std::int64_t> step_start_ns;
+        if (step.at_ms)
+        {
+            const auto rel_ns = parallel_conflict::checked_mul(*step.at_ms, kNanosPerMilli);
+            step_start_ns = rel_ns ? parallel_conflict::checked_add(to_ns(origin_), *rel_ns) : std::nullopt;
+        }
+        else
+        {
+            const auto rel_ns = parallel_conflict::checked_mul(step.after_ms, kNanosPerMilli);
+            step_start_ns = rel_ns ? parallel_conflict::checked_add(to_ns(*base_), *rel_ns) : std::nullopt;
+        }
+        if (!step_start_ns)
+        {
+            independent_failure_established_ = true;
+            fail(index, now_, "scenario-time-overflow",
+                 "step at line " + std::to_string(step.line) + " exceeds maximum virtual time (" +
+                     std::to_string(config::kMaxMillis) + " ms)");
+            return;
+        }
+        const SimTime time = SimTime{SimDuration{*step_start_ns}};
         if (stop_at_ && time >= *stop_at_)
         {
             // Later relative steps depend on this step; they must not use the previous base.
@@ -215,26 +236,25 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
 {
     const ScenarioStep& step = scenario_.steps[index];
     std::vector<std::pair<std::size_t, bool>> used; // the variable, and whether the step writes it
+    const auto consider_write = [&](std::size_t var) {
+        // Check unobserved or negative first_step before stop_at_ filtering so an unobserved
+        // late-joining participant is never silently skipped or treated as 0-origin.
+        if (!variable_first_step_ns(var) || applies_before_stop(time, var))
+        {
+            used.emplace_back(var, true);
+        }
+    };
     for (const auto& w : step.writes)
     {
-        if (applies_before_stop(time, step_of(w.variable), stop_at_))
-        {
-            used.emplace_back(w.variable, true);
-        }
+        consider_write(w.variable);
     }
     for (const auto& r : step.motions)
     {
-        if (applies_before_stop(time, step_of(r.variable), stop_at_))
-        {
-            used.emplace_back(r.variable, true);
-        }
+        consider_write(r.variable);
     }
     for (const auto& o : step.overlays)
     {
-        if (applies_before_stop(time, step_of(o.variable), stop_at_))
-        {
-            used.emplace_back(o.variable, true);
-        }
+        consider_write(o.variable);
     }
     for (const auto& c : step.conditions)
     {
@@ -249,7 +269,24 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
     }
     for (const auto& [v, writes] : used)
     {
-        if (!variables_[v].problem.empty())
+        std::string problem = variables_[v].problem;
+        bool first_step_problem = false;
+        if (problem.empty() && writes && !variable_first_step_ns(v))
+        {
+            first_step_problem = true;
+            const std::size_t p = scenario_.variables[v].participant;
+            const std::string& participant = scenario_.participants[p].name;
+            if (p < peer_first_step_.size() && peer_first_step_[p].has_value() && *peer_first_step_[p] < SimTime{})
+            {
+                problem = "participant '" + participant + "' has an invalid negative first step time (" +
+                          detail::ms_text(*peer_first_step_[p]) + " ms)";
+            }
+            else
+            {
+                problem = "participant '" + participant + "' has no observed first step time yet";
+            }
+        }
+        if (!problem.empty())
         {
             TimelineFailure failure;
             if (writes)
@@ -259,7 +296,7 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
                 // Nothing was sent: the one write the step could not make.
                 failure.writes.push_back(TimelineFailedWrite{
                     v, time, set == step.writes.end() ? std::nullopt : std::optional<control::Value>(set->value),
-                    std::nullopt, false, variables_[v].problem});
+                    std::nullopt, false, problem});
                 failure.write = 0;
             }
             else
@@ -326,12 +363,12 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
                     }
                 }
             }
-            if (!variables_[v].peer_disconnected_at_bind)
+            if (first_step_problem || !variables_[v].peer_disconnected_at_bind)
             {
                 independent_failure_established_ = true;
             }
             fail(index, time, writes ? "scenario-write" : "scenario-failed",
-                 scenario_.variables[v].text + " cannot be " + (writes ? "written" : "read") + ": " + variables_[v].problem,
+                 scenario_.variables[v].text + " cannot be " + (writes ? "written" : "read") + ": " + problem,
                  std::move(failure));
             return true;
         }
@@ -383,6 +420,61 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
     if (unusable(index, time))
     {
         return;
+    }
+    {
+        // Guard active writes, overlays, and motions against exceeding config::kMaxMillis after
+        // reflecting onto each ECU's actual step grid (keeping wait_until/hold_for_ms checked only
+        // against int64_t overflow so an early-resolving wait near kMaxMillis still runs).
+        const std::int64_t abs_start_ns = to_ns(time);
+        const auto fits_target_at = [&](std::size_t var, std::int64_t req_ns) noexcept -> bool {
+            const auto first_ns = variable_first_step_ns(var);
+            if (!first_ns)
+            {
+                return true;
+            }
+            const SimDuration period = step_of(var);
+            if (stop_at_ && !detail::applies_before_stop(SimTime{SimDuration{req_ns}}, period,
+                                                         SimTime{SimDuration{*first_ns}}, stop_at_))
+            {
+                return true;
+            }
+            return parallel_conflict::checked_step_at_or_after(req_ns, *first_ns, period.count()).has_value();
+        };
+        bool overflows = false;
+        for (const ScenarioWrite& w : step.writes)
+        {
+            if (!fits_target_at(w.variable, abs_start_ns))
+            {
+                overflows = true;
+                break;
+            }
+        }
+        for (const ScenarioOverlay& ov : step.overlays)
+        {
+            if (!overflows && !fits_target_at(ov.variable, abs_start_ns))
+            {
+                overflows = true;
+                break;
+            }
+        }
+        for (const ScenarioMotion& m : step.motions)
+        {
+            const auto len_ns = parallel_conflict::checked_mul(m.length_ms, kNanosPerMilli);
+            const auto end_ns = len_ns ? parallel_conflict::checked_add(abs_start_ns, *len_ns) : std::nullopt;
+            if (!end_ns || !fits_target_at(m.variable, abs_start_ns) || !fits_target_at(m.variable, *end_ns))
+            {
+                overflows = true;
+                break;
+            }
+        }
+        if (overflows)
+        {
+            independent_failure_established_ = true;
+            fail(index, now_, "scenario-time-overflow",
+                 "step at line " + std::to_string(step.line) + " exceeds maximum virtual time (" +
+                     std::to_string(config::kMaxMillis) + " ms)");
+            return;
+        }
     }
     switch (step.kind)
     {
@@ -477,10 +569,14 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
             const std::int64_t over_steps = over / period_ns + (over % period_ns == 0 ? 0 : 1);
             open_writes_[index] += static_cast<std::size_t>(over_steps) + 1;
             // The ECU's first step at or after the end applies the end value (overflow-safe).
-            const std::int64_t end = to_ns(time) + over;
-            const std::int64_t end_rem = end % period_ns;
-            const std::int64_t reflected = end + (end_rem == 0 ? 0 : period_ns - end_rem);
-            lastApplied = std::max(lastApplied, SimTime{} + SimDuration(reflected));
+            constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+            const auto end_ns = parallel_conflict::checked_add(to_ns(time), over, kMax);
+            const auto first_step_ns = variable_first_step_ns(r.variable);
+            const auto reflected =
+                (end_ns && first_step_ns)
+                    ? parallel_conflict::checked_step_at_or_after(*end_ns, *first_step_ns, period_ns, kMax)
+                    : std::nullopt;
+            lastApplied = std::max(lastApplied, reflected ? SimTime{SimDuration{*reflected}} : SimTime{SimDuration{kMax}});
             const std::size_t motion_index = motions_.size();
             motions_.push_back(std::move(motion));
             lines_->placed.emplace_back();

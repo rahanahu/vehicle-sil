@@ -26,6 +26,12 @@ inline constexpr std::int64_t kMaxNanos = config::kMaxMillis * 1'000'000LL;
 [[nodiscard]] std::optional<std::int64_t> checked_mul(std::int64_t a, std::int64_t b,
                                                       std::int64_t cap = kMaxNanos) noexcept;
 
+/// Smallest `first_step + n * period` (`n >= 0`) greater than or equal to `t`, checked against `cap`
+/// (`t >= 0`, `first_step >= 0`, `period > 0`, `cap >= 0`). Returns `first_step` when `t <= first_step`.
+[[nodiscard]] std::optional<std::int64_t> checked_step_at_or_after(std::int64_t t, std::int64_t first_step,
+                                                                   std::int64_t period,
+                                                                   std::int64_t cap = kMaxNanos) noexcept;
+
 /// Smallest multiple of `period` >= `t` (no `t + period - 1` overflow), checked against `cap`.
 [[nodiscard]] std::optional<std::int64_t> checked_reflect(std::int64_t t, std::int64_t period,
                                                           std::int64_t cap = kMaxNanos) noexcept;
