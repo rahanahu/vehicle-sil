@@ -218,6 +218,10 @@ std::map<std::string, Call> calls()
         w->set_peer("Engine");
         w->set_name("level");
         w->mutable_value()->set_d(1.0);
+        auto* t = r.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(1);
     });
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation, [](v1::WaitOperationRequest& r) { r.set_timeout_ms(100); });
@@ -738,4 +742,403 @@ TEST_CASE(control_server_run_id_resolution_fails_when_generator_fails_or_returns
     CHECK(is_valid_run_id(id1));
     CHECK(is_valid_run_id(id2));
     CHECK(id1 != id2);
+}
+
+namespace {
+
+/// Minimal in-process Agent + AgentLink pair wired directly to a Hub for real gRPC RPC tests.
+struct DirectRpcPeer
+{
+    std::string participant;
+    std::string incarnation;
+    control::Hub& hub;
+    control::Agent agent;
+    double level = 0.0;
+    bool lamp = false;
+    control::ConnectionId connection = 0;
+
+    struct Link final : control::AgentLink
+    {
+        std::mutex mutex;
+        std::vector<control::Command> sent;
+        bool send(const control::Command& cmd) override
+        {
+            const std::lock_guard lock(mutex);
+            sent.push_back(cmd);
+            return true;
+        }
+    };
+    std::shared_ptr<Link> link = std::make_shared<Link>();
+
+    DirectRpcPeer(std::string name, std::string inc, control::Hub& h) :
+      participant(std::move(name)), incarnation(std::move(inc)), hub(h)
+    {
+        agent.input("level", &level, {.min = 0.0, .max = 100.0});
+        agent.input("lamp", &lamp);
+        agent.complete_schema();
+    }
+
+    control::ConnectionId connect()
+    {
+        link = std::make_shared<Link>();
+        connection = hub.agent_connected(control::PeerHello{participant, incarnation, agent.schema(), 64}, link);
+        return connection;
+    }
+
+    void pump_and_step(SimTime t)
+    {
+        std::vector<control::Command> cmds;
+        {
+            const std::lock_guard lock(link->mutex);
+            cmds.swap(link->sent);
+        }
+        for (const auto& cmd : cmds)
+        {
+            const auto sr = agent.submit(cmd);
+            hub.agent_submitted(connection, cmd.seq, sr);
+        }
+        agent.on_pre_step(t);
+        agent.on_step_begin(t);
+        agent.on_step_end(t);
+        std::vector<control::CommandResult> results;
+        agent.drain_results(results);
+        for (const auto& r : results)
+        {
+            hub.agent_result(connection, r);
+        }
+        hub.agent_values(connection, agent.latest());
+    }
+
+    std::size_t received_count() const
+    {
+        const std::lock_guard lock(link->mutex);
+        return link->sent.size();
+    }
+};
+
+v1::TargetResult find_target_result(const v1::Operation& op, std::string_view peer)
+{
+    for (const auto& t : op.targets())
+    {
+        if (t.peer() == peer)
+        {
+            return t;
+        }
+    }
+    throw unit::Failure("missing target result for peer " + std::string(peer));
+}
+
+} // namespace
+
+TEST_CASE(control_server_write_bound_rejects_stale_peer_after_restart_and_continues_sibling)
+{
+    control::Hub hub;
+    CountingTime time;
+    DirectRpcPeer peer_a("A", "a1", hub);
+    DirectRpcPeer old_b("B", "b1", hub);
+    peer_a.level = 1.0;
+    old_b.level = 10.0;
+    const auto conn_a = peer_a.connect();
+    const auto old_conn_b = old_b.connect();
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    o.run = "run-bound-1";
+    o.run_required = true;
+    control_grpc::ControlServer server(std::move(o));
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    // Caller prepares write for A and old B from ListPeers before B restarts.
+    v1::WriteRequest prepared;
+    {
+        auto* wa = prepared.add_writes();
+        wa->set_peer("A");
+        wa->set_name("level");
+        wa->mutable_value()->set_d(40.0);
+        auto* wb = prepared.add_writes();
+        wb->set_peer("B");
+        wb->set_name("level");
+        wb->mutable_value()->set_d(75.0);
+        auto* ta = prepared.add_targets();
+        ta->set_peer("A");
+        ta->set_incarnation("a1");
+        ta->set_connection_id(conn_a);
+        auto* tb = prepared.add_targets();
+        tb->set_peer("B");
+        tb->set_incarnation("b1");
+        tb->set_connection_id(old_conn_b);
+    }
+
+    // B restarts under the same participant name before the RPC is sent.
+    DirectRpcPeer new_b("B", "b2", hub);
+    new_b.level = 12.5;
+    const auto new_conn_b = new_b.connect();
+    CHECK(new_conn_b != 0 && new_conn_b != old_conn_b);
+
+    v1::WriteReply reply;
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.run = "run-bound-1"});
+        CHECK(stub->Write(&ctx, prepared, &reply).ok());
+    }
+    CHECK(reply.seq() != 0);
+    CHECK(reply.has_accepted_at_ns());
+    CHECK_EQ(reply.accepted_at_ns(), std::chrono::duration_cast<std::chrono::nanoseconds>(30ms).count());
+    CHECK(reply.has_operation());
+    CHECK_EQ(reply.operation().seq(), reply.seq());
+    CHECK_EQ(reply.operation().request().targets_size(), 2);
+
+    // Immediate WriteReply.operation distinguishes A (Sent, not Applied) from old B (Invalid, 0 applied).
+    {
+        const auto& ta = find_target_result(reply.operation(), "A");
+        CHECK(ta.status() == v1::TARGET_STATUS_SENT);
+        CHECK(!ta.has_applied_writes());
+        const auto& tb = find_target_result(reply.operation(), "B");
+        CHECK(tb.status() == v1::TARGET_STATUS_INVALID);
+        CHECK(tb.has_applied_writes() && tb.applied_writes() == 0);
+        CHECK(!tb.has_failed_write());
+    }
+    CHECK_EQ(new_b.received_count(), std::size_t{0});
+    CHECK_EQ(old_b.received_count(), std::size_t{0});
+
+    // Step both A and new B: A applies 40, new B stays 12.5 with 0 deliveries.
+    peer_a.pump_and_step(SimTime{} + 10ms);
+    new_b.pump_and_step(SimTime{} + 10ms);
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.run = "run-bound-1"});
+        v1::GetOperationRequest req;
+        req.set_seq(reply.seq());
+        v1::Operation op;
+        CHECK(stub->GetOperation(&ctx, req, &op).ok());
+        CHECK(op.done());
+        CHECK(find_target_result(op, "A").status() == v1::TARGET_STATUS_APPLIED);
+        CHECK(find_target_result(op, "B").status() == v1::TARGET_STATUS_INVALID);
+        CHECK(find_target_result(op, "B").applied_writes() == 0);
+    }
+    CHECK_EQ(peer_a.level, 40.0);
+    CHECK_EQ(new_b.level, 12.5);
+
+    // Next valid write prepared for new B succeeds and GetValues exposes connection_id.
+    v1::WriteRequest fresh;
+    auto* wf = fresh.add_writes();
+    wf->set_peer("B");
+    wf->set_name("level");
+    wf->mutable_value()->set_d(55.0);
+    auto* tf = fresh.add_targets();
+    tf->set_peer("B");
+    tf->set_incarnation("b2");
+    tf->set_connection_id(new_conn_b);
+    v1::WriteReply fresh_reply;
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.run = "run-bound-1"});
+        CHECK(stub->Write(&ctx, fresh, &fresh_reply).ok());
+    }
+    new_b.pump_and_step(SimTime{} + 20ms);
+    CHECK_EQ(new_b.level, 55.0);
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.run = "run-bound-1"});
+        v1::GetValuesRequest gv_req;
+        gv_req.set_peer("B");
+        v1::GetValuesReply gv_rep;
+        CHECK(stub->GetValues(&ctx, gv_req, &gv_rep).ok());
+        CHECK(gv_rep.has_values());
+        CHECK(gv_rep.incarnation() == "b2");
+        CHECK_EQ(gv_rep.connection_id(), new_conn_b);
+    }
+}
+
+TEST_CASE(control_server_write_bound_same_process_reconnect_and_zero_fallback)
+{
+    control::Hub hub;
+    DirectRpcPeer peer_b("B", "b1", hub);
+    peer_b.level = 7.0;
+    const auto old_conn = peer_b.connect();
+    // Same incarnation reconnects -> new connection_id, same incarnation "b1".
+    const auto new_conn = peer_b.connect();
+    CHECK(new_conn != 0 && new_conn != old_conn);
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.monitor_period = 0ms;
+    control_grpc::ControlServer server(std::move(o));
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    const auto send_and_expect_invalid = [&](const std::function<void(v1::WriteRequest&)>& fill_targets) {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("B");
+        w->set_name("level");
+        w->mutable_value()->set_d(25.0);
+        fill_targets(req);
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->Write(&ctx, req, &rep).ok());
+        CHECK(!rep.has_accepted_at_ns()); // server has no TimeControl
+        CHECK(rep.has_operation());
+        CHECK(rep.operation().done());
+        const auto& tb = find_target_result(rep.operation(), "B");
+        CHECK(tb.status() == v1::TARGET_STATUS_INVALID);
+        CHECK(tb.has_applied_writes() && tb.applied_writes() == 0);
+        CHECK(!tb.has_failed_write());
+        CHECK_EQ(peer_b.received_count(), std::size_t{0});
+        CHECK_EQ(peer_b.level, 7.0);
+    };
+
+    // Stale connection_id, target-less request, missing peer key, connection_id == 0,
+    // empty incarnation, and wrong incarnation must all be rejected with zero fallback.
+    send_and_expect_invalid([&](v1::WriteRequest& r) {
+        auto* t = r.add_targets();
+        t->set_peer("B");
+        t->set_incarnation("b1");
+        t->set_connection_id(old_conn);
+    });
+    send_and_expect_invalid([](v1::WriteRequest&) {});
+    send_and_expect_invalid([&](v1::WriteRequest& r) {
+        auto* t = r.add_targets();
+        t->set_peer("Other");
+        t->set_incarnation("b1");
+        t->set_connection_id(new_conn);
+    });
+    send_and_expect_invalid([](v1::WriteRequest& r) {
+        auto* t = r.add_targets();
+        t->set_peer("B");
+        t->set_incarnation("b1");
+        t->set_connection_id(0);
+    });
+    send_and_expect_invalid([&](v1::WriteRequest& r) {
+        auto* t = r.add_targets();
+        t->set_peer("B");
+        t->set_incarnation("");
+        t->set_connection_id(new_conn);
+    });
+    send_and_expect_invalid([&](v1::WriteRequest& r) {
+        auto* t = r.add_targets();
+        t->set_peer("B");
+        t->set_incarnation("b-wrong");
+        t->set_connection_id(new_conn);
+    });
+
+    // Empty or duplicate target peer names return INVALID_ARGUMENT.
+    {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("B");
+        w->set_name("level");
+        w->mutable_value()->set_d(25.0);
+        auto* t = req.add_targets();
+        t->set_peer("");
+        t->set_incarnation("b1");
+        t->set_connection_id(new_conn);
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->Write(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("B");
+        w->set_name("level");
+        w->mutable_value()->set_d(25.0);
+        for (int i = 0; i < 2; ++i)
+        {
+            auto* t = req.add_targets();
+            t->set_peer("B");
+            t->set_incarnation("b1");
+            t->set_connection_id(new_conn);
+        }
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->Write(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+
+    // Valid new connection succeeds.
+    {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("B");
+        w->set_name("level");
+        w->mutable_value()->set_d(25.0);
+        auto* t = req.add_targets();
+        t->set_peer("B");
+        t->set_incarnation("b1");
+        t->set_connection_id(new_conn);
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->Write(&ctx, req, &rep).ok());
+        CHECK(find_target_result(rep.operation(), "B").status() == v1::TARGET_STATUS_SENT);
+    }
+    peer_b.pump_and_step(SimTime{} + 10ms);
+    CHECK_EQ(peer_b.level, 25.0);
+}
+
+TEST_CASE(control_server_write_acceptance_order_and_trailing_invalid_isolation)
+{
+    control::Hub hub;
+    DirectRpcPeer peer("Engine", "e1", hub);
+    const auto conn = peer.connect();
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.monitor_period = 0ms;
+    control_grpc::ControlServer server(std::move(o));
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    const auto write_val = [&](double val, control::ConnectionId cid) {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("Engine");
+        w->set_name("level");
+        w->mutable_value()->set_d(val);
+        auto* t = req.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(cid);
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->Write(&ctx, req, &rep).ok());
+        return rep;
+    };
+
+    // 40 then 50, followed by an out-of-range invalid write (999) and a stale-connection invalid write:
+    // common acceptance order makes 50 win, and trailing invalid ops get higher seqs without polluting value.
+    const auto r1 = write_val(40.0, conn);
+    const auto r2 = write_val(50.0, conn);
+    const auto r3_oor = write_val(999.0, conn);     // rejected by Agent::submit() as Invalid
+    const auto r4_stale = write_val(77.0, conn + 9); // rejected by Hub::write_bound() as Invalid
+    CHECK(r1.seq() < r2.seq() && r2.seq() < r3_oor.seq() && r3_oor.seq() < r4_stale.seq());
+    CHECK(find_target_result(r4_stale.operation(), "Engine").status() == v1::TARGET_STATUS_INVALID);
+
+    peer.pump_and_step(SimTime{} + 10ms);
+    CHECK_EQ(peer.level, 50.0);
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        v1::GetOperationRequest req;
+        req.set_seq(r3_oor.seq());
+        v1::Operation op;
+        CHECK(stub->GetOperation(&ctx, req, &op).ok());
+        CHECK(op.done());
+        CHECK(find_target_result(op, "Engine").status() == v1::TARGET_STATUS_INVALID);
+        CHECK(find_target_result(op, "Engine").applied_writes() == 0);
+    }
+
+    // Reverse order: 50 then 40 at the same apply opportunity -> 40 wins.
+    const auto rev1 = write_val(50.0, conn);
+    const auto rev2 = write_val(40.0, conn);
+    CHECK(rev1.seq() < rev2.seq());
+    peer.pump_and_step(SimTime{} + 20ms);
+    CHECK_EQ(peer.level, 40.0);
 }

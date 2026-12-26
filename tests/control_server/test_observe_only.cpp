@@ -198,6 +198,10 @@ std::map<std::string, Call> calls()
         w->set_peer("Engine");
         w->set_name("level");
         w->mutable_value()->set_d(1.0);
+        auto* t = r.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(1);
     });
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation);
@@ -513,7 +517,7 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
     const auto table = calls();
 
-    // While refuse == true: Write and ForgetPeer fail with FAILED_PRECONDITION + reason; time operations pass.
+    // While refuse == true: Write and ForgetPeer fail with FAILED_PRECONDITION + reason; time operations and Stop pass.
     for (const char* method : {"Write", "ForgetPeer"})
     {
         const Answer a = table.at(method)(*channel, nullptr);
@@ -521,6 +525,8 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
         CHECK(a.reason == "scenario-running");
     }
     CHECK(table.at("Pause")(*channel, nullptr).status.ok());
+    CHECK(table.at("Stop")(*channel, nullptr).status.ok());
+    CHECK_EQ(time.stops.load(), 1);
     CHECK_EQ(link->sent.load(), 0);
     CHECK_EQ(hub.peers().size(), std::size_t{2});
 

@@ -29,6 +29,8 @@ namespace {
 constexpr std::size_t kMaxPendingSnapshots = 64;
 /// Waits are cut into slices this long to see cancellation and shutdown.
 constexpr auto kWaitSlice = std::chrono::milliseconds(200);
+/// Maximum byte length of WriteTarget.peer and WriteTarget.incarnation.
+constexpr std::size_t kMaxWriteTargetStringBytes = 256;
 
 // ---- the client service ------------------------------------------------------------------------
 
@@ -336,6 +338,7 @@ public:
                     {
                         reply->set_has_values(true);
                         reply->set_incarnation(latest.front().incarnation);
+                        reply->set_connection_id(latest.front().connection_id);
                         detail::to_proto(*latest.front().snapshot, *reply->mutable_snapshot());
                     }
                     return grpc::Status::OK;
@@ -354,6 +357,27 @@ public:
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                                     "at most " + std::to_string(options_.max_writes_per_request) + " writes in one request");
             }
+            if (static_cast<std::size_t>(request->targets_size()) > options_.max_writes_per_request)
+            {
+                audit(call, "write " + std::to_string(request->targets_size()) + " targets", "refused (too many targets)");
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                    "at most " + std::to_string(options_.max_writes_per_request) + " write targets in one request");
+            }
+            for (const auto& t : request->targets())
+            {
+                if (t.peer().size() > kMaxWriteTargetStringBytes)
+                {
+                    audit(call, "write", "refused (target peer name too long)");
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                        "write target peer exceeds " + std::to_string(kMaxWriteTargetStringBytes) + " bytes");
+                }
+                if (t.incarnation().size() > kMaxWriteTargetStringBytes)
+                {
+                    audit(call, "write", "refused (target incarnation too long)");
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                        "write target incarnation exceeds " + std::to_string(kMaxWriteTargetStringBytes) + " bytes");
+                }
+            }
             OperationRequest r;
             std::string parse_error;
             if (!from_proto(*request, r, &parse_error))
@@ -362,6 +386,11 @@ public:
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, parse_error);
             }
             r.client = call.who.name + "@" + peer_of(*context);
+            std::map<std::string, PeerTarget> expected_targets;
+            for (const auto& t : r.targets)
+            {
+                expected_targets.emplace(t.peer, PeerTarget{t.connection_id, t.incarnation});
+            }
             std::string what = "write";
             constexpr std::size_t kNamed = 16; // the audit line names the first ones
             for (std::size_t i = 0; i < r.writes.size() && i < kNamed; ++i)
@@ -376,10 +405,35 @@ public:
             {
                 what += " (+" + std::to_string(r.writes.size() - kNamed) + " more)";
             }
+            // Read current virtual time outside Hub's lock (TimeControl and Hub locks stay disjoint).
+            std::optional<std::int64_t> accepted_at_ns;
+            if (options_.time != nullptr)
+            {
+                try
+                {
+                    const TimeView tv = options_.time->state();
+                    if (tv.available)
+                    {
+                        accepted_at_ns = detail::ns_of(tv.now);
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    // Best-effort acceptance timestamp: never fail an otherwise valid write.
+                }
+            }
             try
             {
-                const auto seq = hub_.write(std::move(r));
+                const auto seq = hub_.write_bound(std::move(r), expected_targets);
                 reply->set_seq(seq);
+                if (accepted_at_ns)
+                {
+                    reply->set_accepted_at_ns(*accepted_at_ns);
+                }
+                if (const auto op = hub_.operation(seq))
+                {
+                    detail::to_proto(*op, *reply->mutable_operation());
+                }
                 audit(call, what, "seq " + std::to_string(seq));
             }
             catch (const std::exception& e)

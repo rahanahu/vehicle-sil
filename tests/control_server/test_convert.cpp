@@ -103,11 +103,14 @@ TEST_CASE(control_server_write_request_round_trips)
                       {"Vcu", "vcu.empty", std::nullopt, std::string("")}};
     request.at = SimTime{} + std::chrono::milliseconds(105);
     request.late = LatePolicy::ApplyNext;
+    request.targets = {WriteTarget{"Engine", "e1", 11}, WriteTarget{"Body", "b2", 22}, WriteTarget{"Vcu", "v3", 33}};
     v1::WriteRequest wire;
     to_proto(request, wire);
     CHECK(wire.writes(0).has_value() && !wire.writes(0).has_item());
     CHECK(!wire.writes(2).has_value() && wire.writes(2).has_item() && wire.writes(2).item() == "D");
     CHECK(!wire.writes(3).has_value() && wire.writes(3).has_item() && wire.writes(3).item().empty());
+    CHECK_EQ(wire.targets_size(), 3);
+    CHECK(wire.targets(0).peer() == "Engine" && wire.targets(0).incarnation() == "e1" && wire.targets(0).connection_id() == 11);
     OperationRequest back;
     CHECK(from_proto(wire, back));
     CHECK(back.writes.size() == 4 && back.writes[1].peer == "Body" && back.writes[1].name == "cabin.lamp");
@@ -116,6 +119,29 @@ TEST_CASE(control_server_write_request_round_trips)
     CHECK(!back.writes[2].value && back.writes[2].item == std::optional<std::string>("D"));
     CHECK(!back.writes[3].value && back.writes[3].item == std::optional<std::string>(""));
     CHECK(back.at == request.at && back.late == LatePolicy::ApplyNext);
+    CHECK(back.targets == request.targets);
+
+    // Empty target peer name rejected.
+    {
+        v1::WriteRequest bad = wire;
+        bad.mutable_targets(0)->set_peer("");
+        OperationRequest refused;
+        std::string err;
+        CHECK(!from_proto(bad, refused, &err));
+        CHECK(err.find("must not be empty") != std::string::npos);
+    }
+    // Duplicate target peer name rejected.
+    {
+        v1::WriteRequest bad = wire;
+        auto* dup = bad.add_targets();
+        dup->set_peer("Engine");
+        dup->set_incarnation("e2");
+        dup->set_connection_id(99);
+        OperationRequest refused;
+        std::string err;
+        CHECK(!from_proto(bad, refused, &err));
+        CHECK(err.find("duplicate write target") != std::string::npos);
+    }
 
     // Neither value nor item set.
     {

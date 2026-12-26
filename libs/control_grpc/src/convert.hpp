@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string_view>
 
 namespace vehicle_sil::control_grpc::detail {
@@ -215,10 +216,17 @@ inline void to_proto(const OperationRequest& in, v1::WriteRequest& out)
         out.set_at_ns(ns_of(*in.at));
     }
     out.set_late(in.late == LatePolicy::ApplyNext ? v1::LATE_POLICY_APPLY_NEXT : v1::LATE_POLICY_REJECT);
+    for (const auto& t : in.targets)
+    {
+        auto* pt = out.add_targets();
+        pt->set_peer(t.peer);
+        pt->set_incarnation(t.incarnation);
+        pt->set_connection_id(t.connection_id);
+    }
 }
 
 /// A client's Write (without the client's name). @returns false if a write sets both value and
-/// item, sets neither, or has an empty value.
+/// item, sets neither, has an empty value, or if targets has an empty or duplicate peer name.
 inline bool from_proto(const v1::WriteRequest& in, OperationRequest& out, std::string* error = nullptr)
 {
     for (const auto& w : in.writes())
@@ -262,6 +270,27 @@ inline bool from_proto(const v1::WriteRequest& in, OperationRequest& out, std::s
         out.at = time_of(in.at_ns());
     }
     out.late = late_of(in.late());
+    std::set<std::string_view> seen_targets;
+    for (const auto& t : in.targets())
+    {
+        if (t.peer().empty())
+        {
+            if (error != nullptr)
+            {
+                *error = "write target peer must not be empty";
+            }
+            return false;
+        }
+        if (!seen_targets.insert(t.peer()).second)
+        {
+            if (error != nullptr)
+            {
+                *error = "duplicate write target for peer '" + t.peer() + "'";
+            }
+            return false;
+        }
+        out.targets.push_back(WriteTarget{t.peer(), t.incarnation(), t.connection_id()});
+    }
     return true;
 }
 

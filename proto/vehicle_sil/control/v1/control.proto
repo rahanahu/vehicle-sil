@@ -170,6 +170,9 @@ message GetValuesReply {
   bool has_values = 1;
   string incarnation = 2;
   Snapshot snapshot = 3;
+  // Hub's non-zero ConnectionId of the agent connection whose values are returned (0 when no
+  // live values are present).
+  uint64 connection_id = 4;
 }
 
 message PeerWrite {
@@ -182,12 +185,25 @@ message PeerWrite {
   optional string item = 4;
 }
 
+// Target identity captured when an operation is created, validated atomically by the server
+// against the peer's live Hub connection and incarnation before sending.
+message WriteTarget {
+  string peer = 1;
+  string incarnation = 2;
+  uint64 connection_id = 3;
+}
+
 // Not resent by the client: a Write whose reply was lost may have been taken (sending it again
 // makes a second operation). After pausing at now_ns, write with at_ns > now_ns.
 message WriteRequest {
   repeated PeerWrite writes = 1; // at most the server's max_writes_per_request (4096 by default)
   optional sint64 at_ns = 2;
   LatePolicy late = 3;
+  // Expected target identity per peer named in writes (at most one entry per peer; duplicate or
+  // empty peer names are rejected with INVALID_ARGUMENT). Missing, zero, empty-incarnation, or
+  // mismatched targets settle that peer as TARGET_STATUS_INVALID with applied_writes = 0 and no
+  // delivery to any link, while valid sibling peers proceed normally.
+  repeated WriteTarget targets = 4;
 }
 
 enum TargetStatus {
@@ -247,6 +263,11 @@ message Operation {
 
 message WriteReply {
   uint64 seq = 1;
+  // Simulation virtual time at admission when the server coordinates time (absent otherwise).
+  optional sint64 accepted_at_ns = 2;
+  // Immediate operation snapshot right after intake (distinguishes Sent/Queued from immediate
+  // intake rejections such as Invalid or Busy per target; never marks Sent/Queued as Applied).
+  Operation operation = 3;
 }
 
 message GetOperationRequest {

@@ -277,6 +277,40 @@ bool check_expected_connection(const std::string& peer, ConnectionId current,
     return true;
 }
 
+bool check_expected_target(const std::string& peer, const std::string& current_incarnation, ConnectionId current,
+                           const std::map<std::string, PeerTarget>& expected, std::string& why)
+{
+    const auto it = expected.find(peer);
+    if (it == expected.end())
+    {
+        why = "peer '" + peer + "' has no expected target";
+        return false;
+    }
+    if (it->second.connection_id == 0)
+    {
+        why = "peer '" + peer + "' has invalid expected connection 0";
+        return false;
+    }
+    if (it->second.incarnation.empty())
+    {
+        why = "peer '" + peer + "' has empty expected incarnation";
+        return false;
+    }
+    if (it->second.incarnation != current_incarnation)
+    {
+        why = "peer '" + peer + "' incarnation changed (expected '" + it->second.incarnation
+              + "', current '" + current_incarnation + "')";
+        return false;
+    }
+    if (it->second.connection_id != current)
+    {
+        why = "peer '" + peer + "' connection changed (expected " + std::to_string(it->second.connection_id)
+              + ", current " + std::to_string(current) + ")";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 Hub::Hub(HubOptions options) : options_(options), next_seq_(options.first_seq.value_or(default_first_seq()))
@@ -491,6 +525,25 @@ void Hub::drop_outbox(PeerEntry& entry, const std::string& reason)
     }
 }
 
+void Hub::drop_mismatched_bound_outbox(PeerEntry& entry, ConnectionId live_connection, const std::string& reason)
+{
+    std::deque<std::uint64_t> kept;
+    for (const auto seq : std::exchange(entry.outbox, {}))
+    {
+        if (auto* t = find_target(entry.info.participant, entry.info.incarnation, seq);
+            t != nullptr && t->result.status == TargetStatus::Sent && t->bound_connection != 0
+            && t->bound_connection != live_connection)
+        {
+            t->result.status = TargetStatus::Invalid;
+            t->result.reason = reason;
+            target_changed(operations_.at(seq));
+            continue;
+        }
+        kept.push_back(seq);
+    }
+    entry.outbox = std::move(kept);
+}
+
 ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> link)
 {
     if (hello.participant.empty() || !link || hello.max_pending == 0)
@@ -546,6 +599,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     }
     else if (!inserted)
     {
+        drop_mismatched_bound_outbox(entry, id, "the peer reconnected before the bound command was sent");
         entry.has_live_sample = false;
         entry.has_live_availability = false;
         entry.last_availability_time.reset();
@@ -1335,15 +1389,22 @@ bool Hub::forget_peer(const std::string& peer)
 
 std::uint64_t Hub::write(OperationRequest request)
 {
-    return write_impl(std::move(request), nullptr);
+    return write_impl(std::move(request), nullptr, nullptr);
 }
 
 std::uint64_t Hub::write_bound(OperationRequest request, const std::map<std::string, ConnectionId>& expected)
 {
-    return write_impl(std::move(request), &expected);
+    return write_impl(std::move(request), &expected, nullptr);
 }
 
-std::uint64_t Hub::write_impl(OperationRequest request, const std::map<std::string, ConnectionId>* expected)
+std::uint64_t Hub::write_bound(OperationRequest request, const std::map<std::string, PeerTarget>& expected)
+{
+    return write_impl(std::move(request), nullptr, &expected);
+}
+
+std::uint64_t Hub::write_impl(OperationRequest request,
+                              const std::map<std::string, ConnectionId>* expected_connections,
+                              const std::map<std::string, PeerTarget>* expected_targets)
 {
     if (request.writes.empty())
     {
@@ -1446,13 +1507,24 @@ std::uint64_t Hub::write_impl(OperationRequest request, const std::map<std::stri
         {
             why = "peer '" + t.result.peer + "' is disconnected";
         }
-        else if (expected != nullptr && !check_expected_connection(t.result.peer, entry->second.connection, *expected, why))
+        else if (expected_connections != nullptr
+                 && !check_expected_connection(t.result.peer, entry->second.connection, *expected_connections, why))
+        {
+            // Target settles as Invalid with applied_writes = 0 and failed_write empty.
+        }
+        else if (expected_targets != nullptr
+                 && !check_expected_target(t.result.peer, entry->second.info.incarnation, entry->second.connection,
+                                           *expected_targets, why))
         {
             // Target settles as Invalid with applied_writes = 0 and failed_write empty.
         }
         else
         {
             t.incarnation = entry->second.info.incarnation;
+            if (expected_connections != nullptr || expected_targets != nullptr)
+            {
+                t.bound_connection = entry->second.connection;
+            }
             const auto& schema = entry->second.info.schema;
             for (std::size_t wi = 0; wi < t.command.writes.size(); ++wi)
             {
@@ -1566,6 +1638,14 @@ void Hub::flush(const std::string& participant, std::unique_lock<std::mutex>& lo
         auto* t = find_target(participant, entry.info.incarnation, seq);
         if (t == nullptr || t->result.status != TargetStatus::Sent || t->handed_to != 0)
         {
+            continue;
+        }
+        if (t->bound_connection != 0 && t->bound_connection != entry.connection)
+        {
+            t->result.status = TargetStatus::Invalid;
+            t->result.reason = "peer '" + participant + "' connection changed before the command was sent";
+            target_changed(operations_.at(seq));
+            forget_finished();
             continue;
         }
         const Command command = t->command;
