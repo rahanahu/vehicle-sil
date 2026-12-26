@@ -618,6 +618,18 @@ export function fakeFront(): FakeFront {
           peer = ref.peer;
           name = ref.name;
         }
+        const curVars = variablesState.get();
+        if (!curVars.peers.some((p) => p.name === peer)) {
+          const mockPeer: VariablePeer = {
+            name: peer,
+            connected: true,
+            step0_eligible: true,
+            incarnation: `inc-${peer}`,
+            connection_id: 1,
+            variables: [],
+          };
+          variablesState.set({ ...curVars, peers: [...curVars.peers, mockPeer] });
+        }
         let nextSeq = 0;
         let fakeTransitionSeq = 0;
         const fakeTransitions: ElementWriteTransition[] = [];

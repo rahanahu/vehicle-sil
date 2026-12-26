@@ -91,10 +91,10 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 | `POST api/connections` `{file, network}` | `{file, network, exit_code, connections}`: そのネットワークを、このコンピューターでどこにつなげるか（下の「ネットワークを外につなぐ」） | `connections.json` |
 | `POST api/stop-session` `{run_id, instance, force}` | 対象の `{instance, run_id}`、または 409 `session-changed` | `stop*.json` |
 | `POST api/time` `{command, ms?, at_ms?, value?, id?, if_time_epoch?, wait?, wait_timeout_ms?, run_id, instance}` | `{run_id, command}`（`wait: true` のときはランチャーの採否結果 `decision` を含む `{run_id, command, decision}`） | `time.json` |
-| `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation, all_queued, operation_record?}`（最終結果は WebSocket の `operation`） | `write.json` |
+| `POST api/write` `{run_id, instance, writes, targets, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation, all_queued, operation_record?}`（最終結果は WebSocket の `operation`） | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
 | `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代・スキーマ遷移は `409 snapshot-inconsistent`、Control Server RPC または Availability 射影の失敗は `502 snapshot-failed` / `504 snapshot-timeout`、正しい形式の未知 `?peer=` 参照は `status: "missing"`・空の `values`/`availability` で全未知時は gRPC 0 回、空文字・不正形式は `400 invalid-field`）または直近終了 1 Run の凍結最終スナップショット（gRPC 0 回、完全な最終読取りを取得できなかった場合は `409 snapshot-unavailable`）の権威変数スナップショット | — |
-| `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`at_ms: null` は `at_ms` の省略と同じ扱い。`read` はエイリアスに対し `"<peer>.<variable>"` 文字列と `{peer, name}` オブジェクトの両形式を受理しドット付き peer 名を分割せず保持。正しい形式の未知参照は `status: "missing"` で全未知時は `GetSnapshot` RPC 0 回、不正構文は `400 invalid-field`、`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
+| `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, targets?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`writes` 指定時は `writes` と一致するキーの `targets` が必須、未指定時は省略。`at_ms: null` は `at_ms` の省略と同じ扱い。`read` はエイリアスに対し `"<peer>.<variable>"` 文字列と `{peer, name}` オブジェクトの両形式を受理しドット付き peer 名を分割せず保持。正しい形式の未知参照は `status: "missing"` で全未知時は `GetSnapshot` RPC 0 回、不正構文は `400 invalid-field`、`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -558,8 +558,10 @@ GUI サーバーは、gRPC、一致する生成スタブ、`features` に `contr
 | `state` | 変数の機能の状態（下の表）。値は増えることがある |
 | `reason` | `connecting`、`failed` の理由（人向けの英語の文。なければ `null`） |
 | `initial` | ランチャーの `StartCatalog` に基づく起動時初期カタログの確定状態: `{"state": "pending"}`、`{"state": "ready"}`、または `{"state": "failed", "code", "peer", "reason"}`（厳格に復号し、欠落や不正形式はプロトコル異常） |
-| `peers` | `[{"name", "connected", "step0_eligible", "variables": [...]}]`。Control Server が知っている participant（変数のないものも） |
+| `peers` | `[{"name", "connected", "step0_eligible", "incarnation", "connection_id", "variables": [...]}]`。Control Server が知っている participant（変数のないものも） |
 | `peers[].step0_eligible` | 必須の真偽値。Step-0 初期パラメーターの対象となる有効な必須制御対象 ECU だけ `true`（optional・制御非対応・対象外は `false`） |
+| `peers[].incarnation` | Control Server が公開する起動世代文字列（接続中は非空） |
+| `peers[].connection_id` | Control Server の単調増加接続識別子（接続中は `>= 1` の整数） |
 | `peers[].variables[]` | `{"name", "type", "role", "writable", "builtin", "unit", "min", "max", "step", "description", "enum", "availability"}` |
 | `peers_omitted`、`variables_omitted` | 上限を超えたので入れていない participant と変数の数 |
 | `operations` | 操作（下の `operation` から `type`、`stream_seq`、`run_id` を除いたもの。サーバーが初めて見た順） |
@@ -678,17 +680,19 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 
 ### 書き込み（`api/write`、`operation`）
 
-`POST api/write` `{"run_id": <run id>, "instance": <server instance>, "writes": {"<peer>": {"<name>": <value>}}, "at_ms": <integer>, "late": "reject" | "apply"}` → `{"run_id", "operation", "all_queued", "operation_record"?}`
+`POST api/write` `{"run_id": <run id>, "instance": <server instance>, "writes": {"<peer>": {"<name>": <value>}}, "targets": {"<peer>": {"incarnation": <string>, "connection_id": <integer>}}, "at_ms": <integer>, "late": "reject" | "apply"}` → `{"run_id", "operation", "all_queued", "operation_record"?}`
 
 | フィールド | 内容 |
 |---|---|
 | `run_id`（必須） | 書き込みを向ける実行の id（要約の `id`） |
 | `instance`（必須） | `api/app`・`hello`・`api/run` のサーバー `instance`。一致しなければ 409 `session-changed` |
 | `writes` | 変数の型に合わせた値。1 回のリクエストは `limits.writes_per_request`（256）個まで |
+| `targets`（必須） | 操作作成時に取得した participant ごとの対象識別子 `{incarnation, connection_id}`（`writes` と完全に一致するキー、非空 `incarnation`、整数 `connection_id >= 1`。名前だけのフォールバックなし） |
 | `at_ms` | 反映する仮想時間（0 から `limits.write_at_ms_max`）。省くか `null` のときは次のステップ |
 | `late` | 届いたときにその時刻のステップがもう実行されていたときの扱い: `reject`（既定）か `apply` |
 
 - **`run_id` と `instance`**: 両方必須です（欠落・空文字列・非文字列は 400 `invalid-field`）。`instance` が現在のサーバーの `instance` と違うとき、または `run_id` が動いている実行の id と違えば、409 `session-changed` で拒否し、何も書きません。ある実行やサーバープロセスを見ながら送った書き込みが、切り替わり後に誤って書かれないようにするためです。拒否されたら、いまの実行の変数を見てから書き直します。
+- **`targets`**: すべての `POST api/write`（および `writes` を含む `POST api/runs/<run_id>/step-and-read`。`writes` 省略時は省略）で `writes` と一致するキーの指定が必須です。クライアントは操作作成時に `variables.peers[]` から `{incarnation, connection_id}` を固定し、送信直前に新しい世代へ差し替えません。サーバーは名前だけのフォールバックを行わずに Control Server へ転送し、複数 participant のうち片方が再起動・再接続して不一致になっても、有効な participant は継続し、古い対象だけ `invalid`（`applied_writes: 0`、新しい世代へは送信 0 件）で確定します。
 - **`writes` の値**: `bool` は `true` / `false`、`integer` は符号付き 64 ビット整数（`-2^63` から `2^63 - 1`）です。浮動小数点表記（例: `1.0`、`1e20`）は `±2^53`（`±9007199254740992`）以内の厳密な整数値に限り受理され、それ以外は 400 `invalid-field` で拒否されるため、**整数表記を使ってください**。`real` は有限の数、`enum` は項目の値（数）か項目の名前（文字列）です。`min` と `max` があれば、その範囲（両端を含む）にします。
 - サーバーは、変数の一覧と照合して、合わないものを 400 で拒否します（`invalid-field`、`unknown-variable`、`not-writable`）。1 つでも合わなければ、全部を送りません。
 - **`at_ms`**: その時刻以後に始まる最初のステップで反映されます。`POST api/write` と `POST api/runs/<run_id>/step-and-read` のどちらでも、`at_ms: null` は `at_ms` の省略と同じ（次のステップで反映）として扱います（`step-and-read` では `at_ms: null` は `writes` 非空の要件を発動しません）。一方、`late` は省略専用（明示的な `null` は 400 `invalid-field`）で、`POST api/time` の `run_until` の `at_ms` は必須かつ非 `null` です。
@@ -926,7 +930,7 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 
 GUI サーバーは、実行ごとに、自分を通した書き込み（`api/write`）のうち、反映されたもの（participant ごとの `operation` の `applied` と `applied_at_ms`）を覚えます。接続しているどの画面からの書き込みも、`api/write` を使うツールからの書き込みも対象です。`GET api/recording` は、それをシナリオの YAML にして返します（いまの実行か、終わった直後の実行。次の実行を始めるまで）。**サーバーはファイルを書きません**。画面がブラウザの保存として渡し、置き場所はブラウザで決めます。例は `recording.json` です。
 
-`{"recording": {"run_id", "file", "state", "available", "reason", "writes", "omitted", "steps", "end_ms", "yaml"}}`
+`{"recording": {"run_id", "file", "state", "available", "reason", "writes", "omitted", "unrecorded_unknown"?, "steps", "end_ms", "yaml"}}`
 
 | フィールド | 内容 |
 |---|---|
@@ -935,6 +939,7 @@ GUI サーバーは、実行ごとに、自分を通した書き込み（`api/wr
 | `writes` | YAML に入れた値の数 |
 | `steps` | 手順（`set`）の数 |
 | `omitted` | 入れなかった値の数 |
+| `unrecorded_unknown` | 省略可の非負整数（0 のときは省略）: このサーバーを通した書き込みのうち、操作番号を受け取る前に結果不明で終わった件数 |
 | `end_ms` | 実行終了後に `result.timing.sim_ms` から確定した終了仮想時刻（ms。`simulation != "not_started"` かつ最後の手順以降で有効な場合）。実行中、異常終了、`simulation == "not_started"`、または利用不可のときは `null` |
 | `yaml` | シナリオの YAML（なければ `null`） |
 

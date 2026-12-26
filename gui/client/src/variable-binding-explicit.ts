@@ -10,8 +10,10 @@ import {
   VariableRef,
   WriteError,
   WriteOptions,
+  WriteTargetRef,
   guardedWriteOptions,
 } from './variables-types';
+import { capturePeerTargets, copyWriteTargets, validateWriteTargetsMap } from './variables-wire';
 import { settleItemPhase } from './write-outcome';
 import {
   BinderEnqueueOptions,
@@ -140,6 +142,35 @@ export class ExplicitAdmissionCoordinator {
         valuesByKey.set(key, value);
       }
     }
+    // Capture or validate per-peer target bindings ONCE at operation-creation time (never rebind before POST).
+    const peerNames = Object.keys(grouped);
+    let capturedTargets: Record<string, WriteTargetRef>;
+    if (options.writeOptions?.targets !== undefined) {
+      const validated = validateWriteTargetsMap(options.writeOptions.targets, peerNames);
+      if ('error' in validated) {
+        return Promise.reject(
+          new ActionError(
+            validated.error.code ?? 'invalid-argument',
+            validated.error.message,
+            'refused',
+          ),
+        );
+      }
+      capturedTargets = validated.targets;
+    } else {
+      const captured = capturePeerTargets(this.host.sources.variables.state.get().peers, peerNames);
+      if ('missingPeer' in captured) {
+        return Promise.reject(
+          new ActionError(
+            'missing-target',
+            `cannot write to peer '${captured.missingPeer}': missing target identity (incarnation/connection_id)`,
+            'refused',
+          ),
+        );
+      }
+      capturedTargets = captured.targets;
+    }
+
     // Lexicographical sort guarantees deadlock-free multi-key atomic reservation.
     const keys = [...refsByKey.keys()].sort();
     const ownerId = this.host.nextEntrySeq();
@@ -151,6 +182,7 @@ export class ExplicitAdmissionCoordinator {
         refsByKey,
         valuesByKey,
         grouped,
+        targets: capturedTargets,
         wirePeerKeys,
         session,
         runEpoch,
@@ -536,6 +568,7 @@ export class ExplicitAdmissionCoordinator {
     const lowOpts: WriteOptions = guardedWriteOptions(
       {
         ...(admission.writeOptions ?? {}),
+        targets: copyWriteTargets(admission.targets),
         ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
       },
       admission.checkGate,

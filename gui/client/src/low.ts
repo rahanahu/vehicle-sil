@@ -107,6 +107,7 @@ export type {
   WatchValues,
   WriteAppliedWaitOptions,
   WriteOptions,
+  WriteTargetRef,
   WriteWaitOptions,
 } from './variables';
 

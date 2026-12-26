@@ -96,6 +96,7 @@ describe('EcuVariables', () => {
       run_id: '1',
       instance: '0123456789abcdef',
       writes: { Engine: { 'engine.speed': 900 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     request.flush(refused?.response ?? null, { status: 400, statusText: 'Bad Request' });
     const error = await write;

@@ -22,7 +22,14 @@ import { refOf, writeFailure } from './front-variable';
 import { sameRunTarget, type RunTarget } from './session';
 import { Writable, rethrowLater, type Readable } from './values';
 import type { WriteValue } from './variable-state';
-import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, type VariableRef } from './variables';
+import {
+  WATCH_PERIOD_MS_MAX,
+  WATCH_PERIOD_MS_MIN,
+  type VariableRef,
+  type WriteTargetRef,
+  capturePeerTarget,
+  copyWriteTargetRef,
+} from './variables';
 
 const DEFAULT_SOURCE = 'default';
 
@@ -472,7 +479,14 @@ export function createMomentary(
   };
 
   let activeTarget: RunTarget | null = null;
+  let activePeerTarget: WriteTargetRef | null = null;
   let lastObservedTarget: RunTarget | null = readTarget();
+
+  const readCurrentPeerTarget = (): WriteTargetRef | null => {
+    const peers =
+      typeof low.variables?.state?.get === 'function' ? low.variables.state.get().peers : [];
+    return capturePeerTarget(peers, named.peer);
+  };
 
   const availabilityOf = (
     status: FrontStatus,
@@ -559,11 +573,19 @@ export function createMomentary(
     }
   };
 
-  const enqueueThroughBinder = (value: WriteValue, targetCopy: RunTarget): Promise<unknown> => {
+  const enqueueThroughBinder = (
+    value: WriteValue,
+    targetCopy: RunTarget,
+    peerTarget: WriteTargetRef | null,
+  ): Promise<unknown> => {
     const binder = clientVariableBinder(low);
     const grouped: Record<string, Record<string, WriteValue>> = {
       [named.peer]: { [named.name]: value },
     };
+    const writeOptions =
+      peerTarget !== null
+        ? { targets: { [named.peer]: copyWriteTargetRef(peerTarget) } }
+        : undefined;
     const checkLinkGate = (): ActionError | null => {
       const s = front.status.get();
       if (s.link === 'rejected' || s.link === 'incompatible') {
@@ -577,6 +599,7 @@ export function createMomentary(
     if (binder) {
       return binder.enqueueExplicit(grouped, {
         pinnedTarget: targetCopy,
+        ...(writeOptions ? { writeOptions } : {}),
         checkGate: checkLinkGate,
         toActionError: writeFailure,
         silentView: true,
@@ -584,17 +607,25 @@ export function createMomentary(
     }
     const gate = checkLinkGate();
     if (gate) return Promise.reject(gate);
-    return targetCopy.instance
-      ? low.variables.enqueue(grouped, { instance: targetCopy.instance })
+    const lowOpts = {
+      ...(targetCopy.instance ? { instance: targetCopy.instance } : {}),
+      ...(writeOptions ?? {}),
+    };
+    return Object.keys(lowOpts).length > 0
+      ? low.variables.enqueue(grouped, lowOpts)
       : low.variables.enqueue(grouped);
   };
 
-  const sendOff = (pinned: RunTarget | null = activeTarget): void => {
+  const sendOff = (
+    pinned: RunTarget | null = activeTarget,
+    pinnedPeerTarget: WriteTargetRef | null = activePeerTarget,
+  ): void => {
     pendingOff = false;
     const current = readTarget();
     if (!pinned || !sameRunTarget(pinned, current)) {
       heldOnConfirmed = false;
       activeTarget = null;
+      activePeerTarget = null;
       releaseUnconfirmed = false;
       publish();
       return;
@@ -605,6 +636,7 @@ export function createMomentary(
     if (!canSendOffNow(status, view)) {
       heldOnConfirmed = false;
       activeTarget = null;
+      activePeerTarget = null;
       if (!isRunTerminalOrAbsent(status.run)) {
         releaseUnconfirmed = true;
       }
@@ -623,7 +655,7 @@ export function createMomentary(
 
     let requestPromise: Promise<unknown>;
     try {
-      requestPromise = enqueueThroughBinder(opts.off, targetCopy);
+      requestPromise = enqueueThroughBinder(opts.off, targetCopy, pinnedPeerTarget);
     } catch (syncError) {
       requestPromise = Promise.reject(syncError);
     }
@@ -635,6 +667,7 @@ export function createMomentary(
         heldOnConfirmed = false;
         unknownOnActive = false;
         activeTarget = null;
+        activePeerTarget = null;
         releaseUnconfirmed = false;
         if (!closed) {
           problem = null;
@@ -649,6 +682,7 @@ export function createMomentary(
           heldOnConfirmed = false;
           unknownOnActive = false;
           activeTarget = null;
+          activePeerTarget = null;
           releaseUnconfirmed = false;
           publish();
           return;
@@ -658,6 +692,7 @@ export function createMomentary(
         heldOnConfirmed = false;
         unknownOnActive = false;
         activeTarget = null;
+        activePeerTarget = null;
         if (!isRunTerminalOrAbsent(front.status.get().run)) {
           releaseUnconfirmed = true;
         }
@@ -693,13 +728,15 @@ export function createMomentary(
     operationSeq += 1;
     const opSeq = operationSeq;
     const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
+    const peerTarget = readCurrentPeerTarget();
+    activePeerTarget = peerTarget;
     const hadUnknownOn = unknownOnActive;
     inFlightTarget = 'on';
     problem = null;
 
     let requestPromise: Promise<unknown>;
     try {
-      requestPromise = enqueueThroughBinder(opts.on, targetCopy);
+      requestPromise = enqueueThroughBinder(opts.on, targetCopy, peerTarget);
     } catch (syncError) {
       requestPromise = Promise.reject(syncError);
     }
@@ -713,6 +750,7 @@ export function createMomentary(
           pendingOff = false;
           heldOnConfirmed = false;
           activeTarget = null;
+          activePeerTarget = null;
           releaseUnconfirmed = false;
           publish();
           return;
@@ -724,7 +762,7 @@ export function createMomentary(
           problem = null;
         }
         if (pendingOff) {
-          sendOff(targetCopy);
+          sendOff(targetCopy, peerTarget);
           return;
         }
         publish();
@@ -738,6 +776,7 @@ export function createMomentary(
           heldOnConfirmed = false;
           unknownOnActive = false;
           activeTarget = null;
+          activePeerTarget = null;
           releaseUnconfirmed = false;
           publish();
           return;
@@ -750,6 +789,7 @@ export function createMomentary(
         heldOnConfirmed = false;
         if (sources.size === 0) {
           activeTarget = null;
+          activePeerTarget = null;
           unknownOnActive = false;
         }
         // Never auto-send a compensating OFF after an uncertain ON; mark release unconfirmed instead.
@@ -884,11 +924,13 @@ export function createMomentary(
       !binder?.isCompoundStepActive() &&
       (varsSession === null || varsSession === pinned.run_id);
 
+    const pinnedPeerTarget = activePeerTarget;
     runGeneration += 1;
     operationSeq += 1;
     inFlightTarget = null;
     heldOnConfirmed = false;
     activeTarget = null;
+    activePeerTarget = null;
 
     if (canKeepalive && hadActiveOn && !hadUnknownOn) {
       const keepaliveGen = runGeneration;
@@ -896,9 +938,13 @@ export function createMomentary(
       // U2: keepalive fetch is best-effort and never treated as a delivery guarantee until accepted.
       releaseUnconfirmed = true;
       try {
-        const keepaliveOpts = pinned.instance
-          ? { instance: pinned.instance, keepalive: true }
-          : { keepalive: true };
+        const keepaliveOpts = {
+          ...(pinned.instance ? { instance: pinned.instance } : {}),
+          ...(pinnedPeerTarget !== null
+            ? { targets: { [named.peer]: copyWriteTargetRef(pinnedPeerTarget) } }
+            : {}),
+          keepalive: true,
+        };
         void low.variables
           .enqueue({ [named.peer]: { [named.name]: opts.off } }, keepaliveOpts)
           .then(

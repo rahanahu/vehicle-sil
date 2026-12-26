@@ -78,6 +78,8 @@ function varsMsg(
                 name: 'Engine',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-Engine',
+                connection_id: 1,
                 variables: [
                   {
                     name: 'engine.throttle',
@@ -127,6 +129,8 @@ function varsMsg(
                 name: 'Dashboard',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-Dashboard',
+                connection_id: 1,
                 variables: [
                   {
                     name: 'dashboard.engine_speed',
@@ -144,9 +148,10 @@ function varsMsg(
                   },
                 ],
               },
-              ...extraPeers.map((p) =>
-                'step0_eligible' in p ? p : { step0_eligible: true, ...p },
-              ),
+              ...extraPeers.map((p) => {
+                const n = typeof p['name'] === 'string' ? p['name'] : 'peer';
+                return { step0_eligible: true, incarnation: `inc-${n}`, connection_id: 1, ...p };
+              }),
             ]
           : [],
       operations: [],
@@ -921,6 +926,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
         instance: 'inst-1',
         step_ms: 10,
         writes: { Engine: { 'engine.throttle': 50 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
         read: {
           rpm: 'Engine.engine.speed',
           dottedRpm: { peer: 'Engine.engine', name: 'speed' },
@@ -2676,6 +2682,163 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       });
       reqNewInst.flush(makeStepResponse({ instance: 'inst-2', run_id: 'run-same-id' }));
       await expect(newInstP).resolves.toMatchObject({ status: 'ok' });
+    });
+
+    it('pins targets on stepAndRead with writes, omits targets without writes, refuses missing targets before compound lock, and does not rebind during subscriber reentrancy', async () => {
+      const rig = await open();
+      const missingTargetVars = {
+        type: 'variables' as const,
+        run_id: 'run-tb',
+        variables: {
+          state: 'ready' as const,
+          reason: null,
+          initial: { state: 'ready' as const },
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              step0_eligible: true,
+              variables: [
+                {
+                  name: 'engine.throttle',
+                  type: 'real' as const,
+                  role: 'input' as const,
+                  writable: true,
+                  builtin: false,
+                  unit: '%',
+                  min: 0,
+                  max: 100,
+                  step: 1,
+                  description: '',
+                  enum: null,
+                  availability: 'active' as const,
+                },
+              ],
+            },
+          ],
+          operations: [],
+          operations_from_seq: 1,
+          peers_omitted: 0,
+          variables_omitted: 0,
+        },
+      };
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-1',
+          session: summary(
+            {
+              launcher_state: pausedAt(1, 0, 1),
+            },
+            'run-tb',
+          ),
+          allowed: serverAllowed(1, startOk, ok),
+        }),
+        missingTargetVars,
+        { type: 'synced', run_id: 'run-tb', last_seq: 0 },
+      );
+      const run = rig.front.run.current()!;
+
+      // 1) Missing target identity -> refused 0-HTTP when writes present; compound lock not stuck.
+      await expect(
+        run.stepAndRead({ stepMs: 10, writes: { 'Engine.engine.throttle': 25 } }),
+      ).rejects.toMatchObject({ code: 'missing-target', outcome: 'refused' });
+      rig.http.verify();
+
+      // 2) Without writes, stepAndRead succeeds and OMITS targets on wire.
+      const noWriteP = run.stepAndRead({ stepMs: 10 });
+      const noWriteReq = rig.http.expectOne(buildStepAndReadPath('run-tb'));
+      expect('targets' in (noWriteReq.request.body as Record<string, unknown>)).toBe(false);
+      expect('writes' in (noWriteReq.request.body as Record<string, unknown>)).toBe(false);
+      noWriteReq.flush(makeStepResponse({ instance: 'inst-1', run_id: 'run-tb' }));
+      await expect(noWriteP).resolves.toMatchObject({ status: 'ok' });
+
+      // 3) Explicit targets without writes -> refused invalid-argument (0 HTTP).
+      await expect(
+        run.stepAndRead({
+          stepMs: 10,
+          targets: { Engine: { incarnation: 'inc-E1', connection_id: 1 } },
+        }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      rig.http.verify();
+
+      // 4) Valid target identity published: sends exact captured targets with writes, even if peer restarts during compound lock notification.
+      await rig.deliver(
+        varsMsg('run-tb', 'ready', [
+          {
+            name: 'Aux',
+            connected: true,
+            step0_eligible: true,
+            incarnation: 'inc-Aux-1',
+            connection_id: 4,
+            variables: [
+              {
+                name: 'aux.setpoint',
+                type: 'real',
+                role: 'input',
+                writable: true,
+                builtin: false,
+                unit: '',
+                min: null,
+                max: null,
+                step: null,
+                description: '',
+                enum: null,
+                availability: 'active',
+              },
+            ],
+          },
+        ]),
+      );
+      const withWriteP = run.stepAndRead({
+        stepMs: 10,
+        writes: { 'Engine.engine.throttle': 35, 'Aux.aux.setpoint': 9 },
+      });
+      const withWriteReq = rig.http.expectOne(buildStepAndReadPath('run-tb'));
+      expect(withWriteReq.request.body).toEqual({
+        instance: 'inst-1',
+        step_ms: 10,
+        writes: { Engine: { 'engine.throttle': 35 }, Aux: { 'aux.setpoint': 9 } },
+        targets: {
+          Engine: { incarnation: 'inc-Engine', connection_id: 1 },
+          Aux: { incarnation: 'inc-Aux-1', connection_id: 4 },
+        },
+        timeout_ms: 10_000,
+      });
+      withWriteReq.flush(
+        makeStepResponse({
+          instance: 'inst-1',
+          run_id: 'run-tb',
+          writes: {
+            Engine: {
+              'engine.throttle': {
+                status: 'applied',
+                peer: 'Engine',
+                name: 'engine.throttle',
+                value: 35,
+                seq: 1,
+                applied_at_ms: 10,
+                late: false,
+                reason: null,
+                peer_state: 'applied',
+              },
+            },
+            Aux: {
+              'aux.setpoint': {
+                status: 'applied',
+                peer: 'Aux',
+                name: 'aux.setpoint',
+                value: 9,
+                seq: 1,
+                applied_at_ms: 10,
+                late: false,
+                reason: null,
+                peer_state: 'applied',
+              },
+            },
+          },
+        }),
+      );
+      await expect(withWriteP).resolves.toMatchObject({ status: 'ok', all_writes_applied: true });
     });
   });
 

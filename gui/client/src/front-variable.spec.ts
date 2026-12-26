@@ -52,6 +52,8 @@ describe('the front door: a variable', () => {
                 name: 'Engine',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-Engine',
+                connection_id: 1,
                 variables: [
                   {
                     name: 'engine.offset',
@@ -143,6 +145,8 @@ describe('the front door: a variable', () => {
                   name: 'Gearbox',
                   connected: true,
                   step0_eligible: true,
+                  incarnation: 'inc-Gearbox',
+                  connection_id: 1,
                   variables: [
                     {
                       name: 'gear.mode',
@@ -233,7 +237,29 @@ describe('the front door: a variable', () => {
       await rig.deliver(
         helloMsg({
           version: '0.7.0',
-          session: summary(),
+          session: {
+            ...summary(),
+            variables: {
+              state: 'ready',
+              reason: null,
+              initial: { state: 'ready' },
+              peers: [
+                {
+                  name: 'Engine',
+                  connected: true,
+                  step0_eligible: true,
+                  incarnation: 'inc-Engine',
+                  connection_id: 1,
+                  variables: [],
+                },
+              ],
+              peers_omitted: 0,
+              variables_omitted: 0,
+              operations: [],
+              operations_from_seq: 0,
+              operations_open_omitted: 0,
+            },
+          },
           allowed: serverAllowed(3, alreadyRunning),
         }),
         { type: 'synced', run_id: '1', last_seq: null },
@@ -295,6 +321,8 @@ describe('the front door: a variable', () => {
               name: 'Engine',
               connected: true,
               step0_eligible: true,
+              incarnation: 'inc-Engine',
+              connection_id: 1,
               variables: [
                 {
                   name: 'engine.offset',
@@ -326,6 +354,7 @@ describe('the front door: a variable', () => {
         run_id: '1',
         instance: 'x',
         writes: { Engine: { 'engine.offset': 0 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       sent.flush({ run_id: '1', operation: 7 });
       await rig.deliver({
@@ -623,6 +652,8 @@ describe('the front door: a variable', () => {
                 name: 'Engine',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-Engine',
+                connection_id: 1,
                 variables: [
                   {
                     name: 'engine.offset',
@@ -658,6 +689,7 @@ describe('the front door: a variable', () => {
         run_id: '2',
         instance: 'x',
         writes: { Engine: { 'engine.offset': 76 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       onlineStaleReq.flush(
         {
@@ -697,6 +729,8 @@ describe('the front door: a variable', () => {
               name: 'Engine',
               connected: true,
               step0_eligible: true,
+              incarnation: 'inc-Engine',
+              connection_id: 1,
               variables: [
                 {
                   name: 'engine.offset',
@@ -808,6 +842,7 @@ describe('the front door: a variable', () => {
             'engine.offset': 90,
           },
         },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       batchReq.flush({ run_id: '1', operation: 32 });
       const batchQueued = await batchQPromise;
@@ -994,6 +1029,8 @@ describe('the front door: a variable', () => {
                   name: 'Engine',
                   connected: true,
                   step0_eligible: true,
+                  incarnation: 'inc-Engine',
+                  connection_id: 1,
                   variables: [
                     {
                       name: 'engine.offset',
@@ -1517,6 +1554,7 @@ describe('the front door: a variable', () => {
           run_id: 'x-2',
           instance: 'x',
           writes: { Engine: { rpm: 600 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
         });
         req.flush({ run_id: 'x-2', operation: 1 });
 
@@ -1556,6 +1594,7 @@ describe('the front door: a variable', () => {
           run_id: 'x-1',
           instance: 'x',
           writes: { Engine: { rpm: 510 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
         });
         req.flush({ run_id: 'x-1', operation: 1 });
         await expect(p).resolves.toMatchObject({ run_id: 'x-1', seq: 1 });
@@ -1652,6 +1691,7 @@ describe('the front door: a variable', () => {
           run_id: 'x-1',
           instance: 'x',
           writes: { Engine: { rpm: 540 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
         });
         req.flush({ run_id: 'x-1', operation: 1 });
         await expect(p).resolves.toMatchObject({ run_id: 'x-1', seq: 1 });
@@ -1889,6 +1929,7 @@ describe('the front door: a variable', () => {
           run_id: 'x-2',
           instance: 'x',
           writes: { Engine: { rpm: 600 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
         });
         req.flush({ run_id: 'x-2', operation: 7 });
         if (kind === 'variable.write' || kind === 'writeVariables') {
@@ -2043,6 +2084,7 @@ describe('the front door: a variable', () => {
         run_id: 'x-1',
         instance: 'x',
         writes: { Engine: { rpm: 555 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       req.flush({ run_id: 'x-1', operation: 1 });
       await expect(p).resolves.toMatchObject({ run_id: 'x-1', seq: 1 });
@@ -3792,6 +3834,250 @@ describe('the front door: a variable', () => {
         outcome: 'unknown',
       });
       ctx.front.close();
+    });
+
+    it('pins peer targets at creation time without rebind on restart, handles partial multi-peer rejection, refuses missing targets, and never auto-resends on 504/502/disconnect', async () => {
+      const rig = await harness.open();
+      const twoPeerVars = (
+        engineTarget: { incarnation?: string; connection_id?: number },
+        brakeTarget: { incarnation?: string; connection_id?: number },
+      ) => ({
+        state: 'ready',
+        reason: null,
+        initial: { state: 'ready' },
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            ...engineTarget,
+            variables: [makeVarDef('engine.offset', { min: 0, max: 100 })],
+          },
+          {
+            name: 'Brake',
+            connected: true,
+            step0_eligible: true,
+            ...brakeTarget,
+            variables: [makeVarDef('brake.on', { type: 'bool' })],
+          },
+        ],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+        operations_open_omitted: 0,
+      });
+
+      // 1) Missing target identity -> refused BEFORE transport across enqueue, write, enqueueVariables, writeLatest.
+      await rig.deliver(
+        helloMsg({
+          session: {
+            ...summary({ launcher_state: stateEvent(1) }),
+            variables: twoPeerVars({}, { incarnation: 'inc-B1', connection_id: 1 }),
+          },
+          allowed: serverAllowed(1, alreadyRunning, ok),
+        }),
+        { type: 'synced', run_id: '1', last_seq: null },
+      );
+      const engineVar = rig.front.variable('Engine.engine.offset');
+      const brakeVar = rig.front.variable('Brake.brake.on');
+      await expect(engineVar.enqueue(10)).rejects.toMatchObject({
+        code: 'missing-target',
+        outcome: 'refused',
+      });
+      await expect(engineVar.write(10)).rejects.toMatchObject({
+        code: 'missing-target',
+        outcome: 'refused',
+      });
+      await expect(
+        rig.front.enqueueVariables({ 'Engine.engine.offset': 10, 'Brake.brake.on': true }),
+      ).rejects.toMatchObject({
+        code: 'missing-target',
+        outcome: 'refused',
+      });
+      engineVar.writeLatest(10);
+      rig.http.expectNone('api/write');
+
+      // 2) Publish valid target identities for Engine (inc-E1, 1) and Brake (inc-B1, 1).
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: twoPeerVars(
+          { incarnation: 'inc-E1', connection_id: 1 },
+          { incarnation: 'inc-B1', connection_id: 1 },
+        ),
+      });
+
+      // Queue write #1 (in-flight), then create write #2 while Brake is STILL (inc-B1, 1).
+      const blockerP = engineVar.enqueue(1);
+      const blockerReq = rig.http.expectOne('api/write');
+      const batchP = rig.front.enqueueVariables({
+        'Engine.engine.offset': 40,
+        'Brake.brake.on': true,
+      });
+      rig.http.verify();
+
+      // Before blocker finishes, Brake restarts to (inc-B2, 2)!
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: twoPeerVars(
+          { incarnation: 'inc-E1', connection_id: 1 },
+          { incarnation: 'inc-B2', connection_id: 2 },
+        ),
+      });
+
+      // Blocker settles HTTP -> batchP dispatches with Brake's ORIGINAL (inc-B1, 1), NOT (inc-B2, 2)!
+      blockerReq.flush({ run_id: '1', operation: 1, all_queued: true });
+      await blockerP;
+      const batchReq = rig.http.expectOne('api/write');
+      expect(batchReq.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'engine.offset': 40 }, Brake: { 'brake.on': true } },
+        targets: {
+          Engine: { incarnation: 'inc-E1', connection_id: 1 },
+          Brake: { incarnation: 'inc-B1', connection_id: 1 },
+        },
+      });
+
+      // 3) Partial multi-peer rejection: Engine queued -> applied, stale Brake invalid (applied_writes: 0).
+      batchReq.flush({
+        run_id: '1',
+        operation: 2,
+        all_queued: false,
+        operation_record: {
+          seq: 2,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            Brake: {
+              state: 'invalid',
+              applied_at_ms: null,
+              late: false,
+              reason: 'target connection changed',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        },
+      });
+      const queuedBatch = await batchP;
+      const appliedWait = queuedBatch.applied().catch((e: unknown) => e);
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 2,
+        state: 'mixed',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 20,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+          Brake: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'target connection changed',
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      });
+      expect(await appliedWait).toMatchObject({
+        code: 'mixed',
+        operation: {
+          seq: 2,
+          peers: {
+            Engine: { state: 'applied', applied_writes: 1 },
+            Brake: { state: 'invalid', applied_writes: 0 },
+          },
+        },
+      });
+      expect(engineVar.get()).toMatchObject({
+        write_phase: 'applied',
+        write_status: { kind: 'applied', seq: 2, at_ms: 20 },
+        problem: null,
+      });
+      expect(brakeVar.get()).toMatchObject({
+        write_phase: 'not-applied',
+        write_status: { kind: 'failed', code: 'invalid', seq: 2, phase: 'not-applied' },
+        problem: { code: 'invalid', message: 'target connection changed' },
+      });
+      rig.http.verify(); // Zero auto-resend!
+
+      // 4) Next valid write to Brake after restart captures (inc-B2, 2) and succeeds.
+      const freshBrakeP = brakeVar.write(false);
+      const freshBrakeReq = rig.http.expectOne('api/write');
+      expect(freshBrakeReq.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { 'brake.on': false } },
+        targets: { Brake: { incarnation: 'inc-B2', connection_id: 2 } },
+      });
+      freshBrakeReq.flush({ run_id: '1', operation: 3, all_queued: true });
+      await rig.deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 3,
+        state: 'applied',
+        done: true,
+        peers: {
+          Brake: {
+            state: 'applied',
+            applied_at_ms: 30,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await expect(freshBrakeP).resolves.toMatchObject({ seq: 3, applied_at_ms: 30 });
+      expect(brakeVar.get()).toMatchObject({ write_phase: 'applied', problem: null });
+
+      // 5) Unknown HTTP responses (504, 502) and WS disconnect settle outcome: 'unknown' with 0 auto-resend.
+      const p504 = engineVar.write(51).catch((e: unknown) => e);
+      rig.http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-timeout', message: 'timed out waiting for ECU' } },
+          { status: 504, statusText: 'Gateway Timeout' },
+        );
+      expect(await p504).toMatchObject({ code: 'write-timeout', outcome: 'unknown' });
+      expect(engineVar.get().write_phase).toBe('unknown');
+      rig.http.verify();
+
+      const p502 = engineVar.write(52).catch((e: unknown) => e);
+      rig.http
+        .expectOne('api/write')
+        .flush(
+          { error: { code: 'write-failed', message: 'control link lost' } },
+          { status: 502, statusText: 'Bad Gateway' },
+        );
+      expect(await p502).toMatchObject({ code: 'write-failed', outcome: 'unknown' });
+      expect(engineVar.get().write_phase).toBe('unknown');
+      rig.http.verify();
+
+      const pDisconnect = engineVar.write(53).catch((e: unknown) => e);
+      rig.http.expectOne('api/write');
+      rig.socket.fail();
+      expect(await pDisconnect).toMatchObject({ code: 'disconnected', outcome: 'unknown' });
+      expect(engineVar.get().write_phase).toBe('unknown');
+      rig.http.verify();
     });
   });
 });

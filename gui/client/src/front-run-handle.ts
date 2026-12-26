@@ -104,6 +104,7 @@ import {
   GET_LAST_OPERATION,
   type OperationView,
   type VariableRef,
+  capturePeerTargets,
   isAbortSignalLike,
 } from './variables';
 
@@ -3092,15 +3093,31 @@ export class RunHandleRegistry {
 
       // Full pre-write validation: step0_eligible FIRST, then unknown-variable, role/writable, type/enum/range.
       // If ANY item is invalid, issue ZERO POST api/write requests!
+      const step0Peers = this.deps.low.variables.state.get().peers;
       const validatedBatch = validateStagedBatchForRun(
         parsedParams,
-        this.deps.low.variables.state.get().peers,
+        step0Peers,
         stageSession,
         makeLifecycleDetail(ackTarget, 'stage'),
       );
       if ('error' in validatedBatch) {
         markMissingParams();
         throw this.deps.actions.record(validatedBatch.error);
+      }
+
+      // Pin per-peer targets from the exact Step-0 catalog snapshot before enqueueing.
+      const capturedTargets = capturePeerTargets(step0Peers, Object.keys(validatedBatch.grouped));
+      if ('missingPeer' in capturedTargets) {
+        markMissingParams();
+        throw this.deps.actions.record(
+          new ActionError(
+            'missing-target',
+            `cannot write Step-0 parameter for peer '${capturedTargets.missingPeer}': missing target identity (incarnation/connection_id)`,
+            'refused',
+            [],
+            makeLifecycleDetail(ackTarget, 'stage'),
+          ),
+        );
       }
 
       const remCallerWrite = this.remainingMs(cfg.deadline);
@@ -3132,6 +3149,7 @@ export class RunHandleRegistry {
           validatedBatch.grouped,
           step0WriteGate,
           {
+            targets: capturedTargets.targets,
             ...(signal !== undefined ? { signal } : {}),
             ...(writeTimeoutMs !== undefined ? { timeoutMs: writeTimeoutMs } : {}),
           },

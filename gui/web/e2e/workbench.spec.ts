@@ -968,6 +968,8 @@ test.describe('workbench replay UI (forever.yaml)', () => {
               name: 'Engine',
               connected: true,
               step0_eligible: true,
+              incarnation: 'inc-Engine',
+              connection_id: 1,
               variables: [
                 {
                   name: 'engine.demand',
