@@ -2428,9 +2428,16 @@ TEST_CASE(failing_tail_handles_early_termination_and_p_fail_past_tail_end)
             {
                 control::OperationResult r;
                 r.seq = next++;
+                r.request.writes = writes;
+                r.request.at = at;
                 for (const auto& pw : writes)
                 {
-                    r.targets.push_back(control::TargetResult{pw.peer, control::TargetStatus::Applied, at, false, ""});
+                    auto it = std::find_if(r.targets.begin(), r.targets.end(),
+                                           [&](const auto& t) { return t.peer == pw.peer; });
+                    if (it == r.targets.end())
+                        r.targets.push_back(control::TargetResult{pw.peer, control::TargetStatus::Applied, at, false, "", 1U});
+                    else
+                        ++(*it->applied_writes);
                 }
                 results.push_back(r);
                 return r.seq;

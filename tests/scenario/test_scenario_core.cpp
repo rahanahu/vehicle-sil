@@ -804,7 +804,8 @@ TEST_CASE(scenario_end_ms_validation_and_runtime_settlement)
     // can_settle_at waits until P >= applied_step (30 ms) so it never deadlocks.
     {
         const Scenario s = read("vehicle_sil_scenario: 2\nend_ms: 20\nsteps:\n"
-                                "  - at_ms: 20\n    set: { Body.level: 33 }\n");
+                                "  - at_ms: 20\n    set: { Body.level: 33 }\n",
+                                catalog(15ms));
         World world;
         world.tick = 10ms;
         world.ecus[0].step = 15ms;
@@ -2026,6 +2027,8 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
             const std::uint64_t ticket = next_ticket++;
             control::OperationResult op;
             op.seq = ticket;
+            op.request.writes = writes;
+            op.request.at = at;
             control::Command cmd;
             cmd.seq = ticket;
             cmd.at = at;
@@ -2351,6 +2354,8 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
             const std::uint64_t ticket = next_ticket++;
             control::OperationResult op;
             op.seq = ticket;
+            op.request.writes = writes;
+            op.request.at = at;
             std::map<std::string, std::vector<control::Write>> by_peer;
             for (const auto& pw : writes)
             {
@@ -3077,6 +3082,8 @@ TEST_CASE(scenario_int32_precheck_flow_lag_and_inherited_dither)
             const std::uint64_t ticket = next_ticket++;
             control::OperationResult op;
             op.seq = ticket;
+            op.request.writes = writes;
+            op.request.at = at;
             std::map<std::string, std::vector<control::Write>> by_peer;
             for (const auto& pw : writes)
             {

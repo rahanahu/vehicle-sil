@@ -54,6 +54,8 @@ public:
         const std::uint64_t ticket = ++next_ticket_;
         control::OperationResult op;
         op.seq = ticket;
+        op.request.writes = out;
+        op.request.at = at;
         for (const auto& w : out)
         {
             if (std::none_of(op.targets.begin(), op.targets.end(),
@@ -103,9 +105,12 @@ public:
         }
         for (auto& t : it->second.targets)
         {
+            const auto cnt = static_cast<std::uint32_t>(std::count_if(
+                it->second.request.writes.begin(), it->second.request.writes.end(),
+                [&](const control::PeerWrite& w) { return w.peer == t.peer; }));
             t.status = control::TargetStatus::Applied;
             t.applied_at = applied_at;
-            t.applied_writes = 1U;
+            t.applied_writes = cnt;
         }
     }
 
