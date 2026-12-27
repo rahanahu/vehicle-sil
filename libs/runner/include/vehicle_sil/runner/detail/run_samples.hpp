@@ -154,14 +154,6 @@ public:
     [[nodiscard]] std::shared_ptr<const control::Snapshot> current_connection_first_sample(
         std::size_t index, std::string_view incarnation) const;
 
-    /// Authoritative first-step sample (`sequence == 1`) observed for `incarnation` of participant
-    /// `index`, or nullptr if unobserved (before its first step, if `sequence == 1` was not
-    /// observed, after `Hub::forget_peer()`, or if `incarnation` does not match the current
-    /// generation — never substituted with 0). Preserved across disconnect and same-incarnation
-    /// reconnect; cleared on any generation reset.
-    [[nodiscard]] std::shared_ptr<const control::Snapshot> generation_first_sample(
-        std::size_t index, std::string_view incarnation) const;
-
     /// Total live sample count and first observed live sample for participant `index` across the
     /// run (preserved even if the participant disconnects before startup confirmation completes).
     [[nodiscard]] ObservedSampleSummary observed_samples(std::size_t index) const;
@@ -186,15 +178,6 @@ private:
         SimTime last_step_time{};
         /// First live sample accepted on the current active connection (cleared on disconnect/reconnect).
         std::shared_ptr<const control::Snapshot> current_first_sample{};
-        /// Authoritative current generation identity published by Hub (updated on new-incarnation
-        /// connect, cleared on forget_peer, and synchronized on values/availability if tap()
-        /// attached after connect). Tracked separately from `incarnation` / `incarnations` so
-        /// `TrafficLatest` sample-based restart accounting remains unchanged.
-        std::string generation_incarnation{};
-        /// Authoritative first-step sample (`sequence == 1`) observed for `generation_incarnation`
-        /// (preserved across disconnect and same-incarnation reconnect; cleared on generation
-        /// switch or forget_peer).
-        std::shared_ptr<const control::Snapshot> generation_first_sample{};
         /// First live sample ever observed for this participant in this run (never erased on disconnect).
         std::shared_ptr<const control::Snapshot> first_observed_sample{};
         /// Total live samples observed for this participant in this run (never erased on disconnect).

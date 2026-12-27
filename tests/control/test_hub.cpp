@@ -2611,61 +2611,6 @@ TEST_CASE(control_hub_reconnect_tap_same_incarnation_replacement)
     CHECK((reconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
 }
 
-TEST_CASE(control_hub_generation_tap_tracks_new_incarnation_and_forget_peer)
-{
-    Hub hub;
-    std::vector<std::string> events;
-    hub.set_disconnect_tap([&](const std::string& participant, const std::string& incarnation) {
-        events.push_back("disc:" + participant + "/" + incarnation);
-    });
-    hub.set_reconnect_tap([&](const std::string& participant, const std::string& incarnation) {
-        events.push_back("reconn:" + participant + "/" + incarnation);
-    });
-    hub.set_generation_tap([&](const std::string& participant, const std::string& incarnation) {
-        events.push_back("gen:" + participant + "/" + incarnation);
-    });
-
-    // Initial connection starts a new generation.
-    FakePeer engine("Engine", "e1", hub, 256, true);
-    engine.connect();
-    CHECK((events == std::vector<std::string>{"gen:Engine/e1"}));
-
-    // Same-incarnation direct replacement and explicit disconnect+reconnect preserve the generation.
-    engine.connect();
-    CHECK((events == std::vector<std::string>{"gen:Engine/e1", "reconn:Engine/e1"}));
-    hub.agent_disconnected(engine.connection);
-    engine.connect();
-    CHECK((events == std::vector<std::string>{"gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1"}));
-
-    // Direct new-incarnation replacement fires disconnect_tap for the old incarnation, then generation_tap for the new.
-    FakePeer engine_v2("Engine", "e2", hub, 256, true);
-    engine_v2.connect();
-    CHECK((events == std::vector<std::string>{
-               "gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1",
-               "disc:Engine/e1", "gen:Engine/e2"}));
-
-    // Explicit disconnect followed by forget_peer clears the generation (empty incarnation);
-    // reconnecting afterwards with any incarnation (including a reused one) starts a new generation.
-    hub.agent_disconnected(engine_v2.connection);
-    CHECK(hub.forget_peer("Engine"));
-    CHECK((events == std::vector<std::string>{
-               "gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1",
-               "disc:Engine/e1", "gen:Engine/e2", "disc:Engine/e2", "gen:Engine/"}));
-
-    engine_v2.connect();
-    CHECK((events == std::vector<std::string>{
-               "gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1",
-               "disc:Engine/e1", "gen:Engine/e2", "disc:Engine/e2", "gen:Engine/", "gen:Engine/e2"}));
-
-    // Clearing the tap stops notifications.
-    hub.set_generation_tap({});
-    hub.set_reconnect_tap({});
-    hub.set_disconnect_tap({});
-    FakePeer engine_v3("Engine", "e3", hub, 256, true);
-    engine_v3.connect();
-    CHECK_EQ(events.size(), std::size_t{9});
-}
-
 TEST_CASE(control_hub_none_after_tracks_live_availability_time_for_virtual_time_peers)
 {
     struct NoopLink final : AgentLink
@@ -4038,11 +3983,155 @@ TEST_CASE(control_hub_generation_first_step_reconnect_restart_and_unobserved)
         PeerHello h4{"LatePeer", "inc4", gen3->schema(), 4};
         static_cast<void>(hub.agent_connected(h4, std::make_shared<NoopLink>()));
         CHECK(!peer_first_step("LatePeer").has_value());
+        CHECK(!hub.latest_of({"LatePeer"}).front().first_step.has_value());
         static_cast<void>(hub.agent_connected(h3, std::make_shared<NoopLink>()));
         CHECK(!peer_first_step("LatePeer").has_value());
+        CHECK(!hub.latest_of({"LatePeer"}).front().first_step.has_value());
     }
 
-    // 4. mark_run_ending() latches first_step for include_ended reads and clears it on fault end.
+    // 4. No-sample incarnation switch, ABA incarnation reuse (direct replacement and explicit disconnect),
+    //    and Hub::forget_peer() + same-incarnation re-registration all reset first_step cleanly.
+    {
+        auto schema_agent = make_agent(20ms);
+        PeerHello h1{"CyclePeer", "inc1", schema_agent->schema(), 4};
+        h1.virtual_time = true;
+        h1.step = 20ms;
+        h1.sample_period = 20ms;
+        PeerHello h2 = h1;
+        h2.incarnation = "inc2";
+
+        const auto check_unobserved = [&](Hub& h, const std::string& name) {
+            bool found_peer = false;
+            for (const auto& p : h.peers())
+            {
+                if (p.participant == name)
+                {
+                    found_peer = true;
+                    CHECK(!p.first_step.has_value());
+                }
+            }
+            CHECK(found_peer);
+            CHECK(!h.latest_of({name}).front().first_step.has_value());
+            const auto all_live = h.latest_of({});
+            const auto it = std::find_if(all_live.begin(), all_live.end(),
+                                         [&](const LatestValues& v) { return v.participant == name; });
+            CHECK(it != all_live.end());
+            CHECK(!it->first_step.has_value());
+        };
+        const auto check_observed = [&](Hub& h, const std::string& name, SimTime expected) {
+            bool found_peer = false;
+            for (const auto& p : h.peers())
+            {
+                if (p.participant == name)
+                {
+                    found_peer = true;
+                    CHECK(p.first_step == std::optional<SimTime>{expected});
+                }
+            }
+            CHECK(found_peer);
+            CHECK(h.latest_of({name}).front().first_step == std::optional<SimTime>{expected});
+            const auto all_live = h.latest_of({});
+            const auto it = std::find_if(all_live.begin(), all_live.end(),
+                                         [&](const LatestValues& v) { return v.participant == name; });
+            CHECK(it != all_live.end());
+            CHECK(it->first_step == std::optional<SimTime>{expected});
+        };
+
+        // 4a. No-sample incarnation switch: inc1(seq=1 @ 55ms) -> inc2(no sample) -> unobserved.
+        {
+            Hub h;
+            const auto c1 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            h.agent_values(c1, Snapshot{at(55ms), 1, {Value{1.0}}});
+            check_observed(h, "CyclePeer", at(55ms));
+
+            static_cast<void>(h.agent_connected(h2, std::make_shared<NoopLink>()));
+            check_unobserved(h, "CyclePeer");
+        }
+
+        // 4b. ABA direct replacement: inc1(55ms) -> inc2(no sample) -> inc1:
+        //     unobserved before sample, stays unobserved on seq=2 @ 75ms, latches 900ms on seq=1 @ 900ms.
+        {
+            Hub h;
+            const auto c1 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            h.agent_values(c1, Snapshot{at(55ms), 1, {Value{1.0}}});
+            check_observed(h, "CyclePeer", at(55ms));
+
+            static_cast<void>(h.agent_connected(h2, std::make_shared<NoopLink>()));
+            check_unobserved(h, "CyclePeer");
+
+            const auto c3 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_values(c3, Snapshot{at(75ms), 2, {Value{2.0}}});
+            check_unobserved(h, "CyclePeer");
+
+            static_cast<void>(h.agent_connected(h2, std::make_shared<NoopLink>()));
+            check_unobserved(h, "CyclePeer");
+
+            const auto c4 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_values(c4, Snapshot{at(900ms), 1, {Value{3.0}}});
+            check_observed(h, "CyclePeer", at(900ms));
+        }
+
+        // 4c. ABA via explicit disconnects: inc1(55ms) -> disc -> inc2(no sample) -> disc -> inc1:
+        //     unobserved before sample, stays unobserved on seq=2 @ 75ms, latches 900ms on seq=1 @ 900ms.
+        {
+            Hub h;
+            const auto c1 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            h.agent_values(c1, Snapshot{at(55ms), 1, {Value{1.0}}});
+            h.agent_disconnected(c1);
+            check_observed(h, "CyclePeer", at(55ms));
+
+            const auto c2 = h.agent_connected(h2, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_disconnected(c2);
+            check_unobserved(h, "CyclePeer");
+
+            const auto c3 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_values(c3, Snapshot{at(75ms), 2, {Value{2.0}}});
+            check_unobserved(h, "CyclePeer");
+            h.agent_disconnected(c3);
+
+            const auto c4 = h.agent_connected(h2, std::make_shared<NoopLink>());
+            h.agent_disconnected(c4);
+
+            const auto c5 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_values(c5, Snapshot{at(900ms), 1, {Value{3.0}}});
+            check_observed(h, "CyclePeer", at(900ms));
+        }
+
+        // 4d. Hub::forget_peer() + re-registration with same incarnation inc1:
+        //     unobserved before sample, stays unobserved on seq=2 @ 75ms, latches 900ms on seq=1 @ 900ms.
+        {
+            Hub h;
+            const auto c1 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            h.agent_values(c1, Snapshot{at(55ms), 1, {Value{1.0}}});
+            check_observed(h, "CyclePeer", at(55ms));
+            CHECK(!h.forget_peer("CyclePeer")); // still connected: rejected, preserves first_step
+            check_observed(h, "CyclePeer", at(55ms));
+
+            h.agent_disconnected(c1);
+            CHECK(h.forget_peer("CyclePeer"));
+            CHECK(h.peers().empty());
+            CHECK(!h.latest_of({"CyclePeer"}).front().first_step.has_value());
+
+            const auto c2 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_values(c2, Snapshot{at(75ms), 2, {Value{2.0}}});
+            check_unobserved(h, "CyclePeer");
+
+            h.agent_disconnected(c2);
+            CHECK(h.forget_peer("CyclePeer"));
+            const auto c3 = h.agent_connected(h1, std::make_shared<NoopLink>());
+            check_unobserved(h, "CyclePeer");
+            h.agent_values(c3, Snapshot{at(900ms), 1, {Value{3.0}}});
+            check_observed(h, "CyclePeer", at(900ms));
+        }
+    }
+
+    // 5. mark_run_ending() latches first_step for include_ended reads and clears it on fault end.
     {
         Hub end_hub;
         auto a1 = make_agent(10ms);
@@ -4128,10 +4217,12 @@ TEST_CASE(control_hub_wait_settled_uses_observed_first_step_and_preserves_unobse
         CHECK(hub.wait_settled({"Late"}, at(50ms), 0ms));
         CHECK(hub.wait_settled({"Late"}, at(60ms), 0ms));
         CHECK(all_settled_at(hub.latest_of({"Late"}), at(60ms)));
+        CHECK(all_settled_at(hub.latest_of({}), at(60ms)));
 
         // 75ms IS on 55 + 20k: unsettled until real Agent publishes seq == 2 at 75ms.
         CHECK(!hub.wait_settled({"Late"}, at(75ms), 0ms));
         CHECK(!all_settled_at(hub.latest_of({"Late"}), at(75ms)));
+        CHECK(!all_settled_at(hub.latest_of({}), at(75ms)));
         agent.on_step_begin(at(75ms));
         agent.on_step_end(at(75ms));
         const Snapshot s2 = agent.latest();
@@ -4141,7 +4232,9 @@ TEST_CASE(control_hub_wait_settled_uses_observed_first_step_and_preserves_unobse
         });
         CHECK(hub.wait_settled({"Late"}, at(75ms), scaled_timeout(2000ms)));
         pub.join();
+        CHECK(hub.wait_settled({"Late"}, at(75ms), 0ms));
         CHECK(all_settled_at(hub.latest_of({"Late"}), at(75ms)));
+        CHECK(all_settled_at(hub.latest_of({}), at(75ms)));
 
         // Same-generation reconnect preserves first_step == 55ms while clearing has_live_sample:
         // 80ms (off 55 + 20k) settles immediately; 95ms (on 55 + 20k) waits for live sample on c2.

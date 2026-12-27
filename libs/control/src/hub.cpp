@@ -681,10 +681,6 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.has_live_availability = false;
     entry.last_availability_time.reset();
     entry.availability_since.assign(entry.info.schema.size(), std::nullopt);
-    if (new_incarnation && generation_tap_)
-    {
-        generation_tap_(entry.info.participant, entry.info.incarnation);
-    }
     announce_peer(entry);
     if (new_incarnation || entry.availability.size() != entry.info.schema.size())
     {
@@ -1116,12 +1112,6 @@ void Hub::set_reconnect_tap(ReconnectTap tap)
     reconnect_tap_ = std::move(tap);
 }
 
-void Hub::set_generation_tap(GenerationTap tap)
-{
-    const std::lock_guard lock(mutex_);
-    generation_tap_ = std::move(tap);
-}
-
 void Hub::agent_events(ConnectionId id, const std::vector<Event>& events, std::uint64_t agent_dropped)
 {
     const std::lock_guard lock(mutex_);
@@ -1420,10 +1410,6 @@ bool Hub::forget_peer(const std::string& peer)
         return false;
     }
     settle_open(peer, it->second.info.incarnation, TargetStatus::Unknown, TargetStatus::Unknown, "the peer was forgotten");
-    if (generation_tap_)
-    {
-        generation_tap_(peer, std::string{});
-    }
     for_subscribers(peer, [&](Subscription& s) { s.put_peer(it->second.info, true); });
     peers_.erase(it);
     values_changed_.notify_all();
