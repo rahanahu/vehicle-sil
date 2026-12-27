@@ -36,8 +36,11 @@ target_include_directories(vehicle_sil_can_silkit_tests PRIVATE ${CMAKE_CURRENT_
 if(TARGET vehicle_sil_can_bus_simulator)
   vehicle_sil_add_harness_tests(vehicle_sil_can_netsim_tests
     PREFIX can_netsim LABELS unit can TIMEOUT 120 BATCHABLE
+    NO_BATCH_SOURCES
+      test_can_netsim_departure.cpp
     SOURCES
       test_can_netsim.cpp
+      test_can_netsim_departure.cpp
       test_can_netsim_faults.cpp
     LINK vehicle_sil::can_netsim vehicle_sil::can_silkit vehicle_sil::process)
   target_include_directories(vehicle_sil_can_netsim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

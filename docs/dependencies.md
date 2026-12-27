@@ -235,6 +235,7 @@ The consumer's SIL Kit does not have the patches of "Patches to SIL Kit" applied
 | 0009 | `sil-kit-system-controller` (used by `launch_can_monitor.coordinated_sync`) | Under AddressSanitizer, `sil-kit-system-controller` can abort at shutdown with `stack-use-after-scope` when a coordinated peer disconnects after `WaitForFinalState()` returns. |
 | 0010 | Participants with virtual time synchronization (the launcher's controller and the ECUs of a run) | A participant that starts its lifecycle while a synchronized participant leaves reads and writes SIL Kit's time sync policy without a common lock (a data race; ThreadSanitizer reports it). |
 | 0011 | Participants with virtual time synchronization that join a running simulation (and existing participants that may hold an announced-but-unexecuted step when another joins) | An autonomous participant joining while an existing peer holds its first positive step (at `timePoint == duration`, e.g. 5 ms) ignores that peer and either starts at 0 ms (sending past-stamped frames) or jumps to another peer's later proposal (e.g. 10 ms). A latecomer discovering an announced-but-unexecuted peer also receives no resend of that peer's initial proposal. |
+| 0012 | The participant that hosts a network simulator (`vehicle_sil_can_bus_simulator` or any custom `INetworkSimulator` host), and participants sending targeted messages across concurrent peer departures | Removing a simulated controller while another thread sends through `SimulatedNetworkRouter` can cause a use-after-free on the target endpoint. On `VAsioTransmitter`, a targeted send to a peer that just disconnected throws `SilKitError` instead of dropping cleanly. Dynamic departure during active network simulation therefore requires patched SIL Kit on the simulator host. |
 
 The registry that `vehicle_sil_launch run` starts, and the executables built with vehicle-sil, have all patches applied.
 
@@ -363,7 +364,7 @@ The userContext of a CAN `SendFrame` is carried as a pointer value (64 bits). It
 
 ### Network Simulator
 
-Network Simulator API (experimental): when a participant appears that takes over the simulation of a network, the CAN controllers of that network switch to detailed simulation and send transmit requests, baud rate changes and mode changes to that participant. The controller state (`Started` and others) changes only with the state change that the simulator returns. `ControllerDescriptor` is a serial number in order of discovery and is not deterministic. Patch 0008 exposes read-only `(participantName, controllerName, networkName)` metadata for a `ControllerDescriptor` via `GetControllerMetadata` without changing the VAsio wire protocol, so the simulator interoperates with unmodified `libSilKit` standard participants.
+Network Simulator API (experimental): when a participant appears that takes over the simulation of a network, the CAN controllers of that network switch to detailed simulation and send transmit requests, baud rate changes and mode changes to that participant. The controller state (`Started` and others) changes only with the state change that the simulator returns. `ControllerDescriptor` is a serial number in order of discovery and is not deterministic. Patch 0008 exposes read-only `(participantName, controllerName, networkName)` metadata for a `ControllerDescriptor` via `GetControllerMetadata` without changing the VAsio wire protocol, so the simulator interoperates with unmodified `libSilKit` standard participants. Patch 0012 keeps target endpoints alive until queued I/O sends complete and distinguishes disconnected receivers from never-registered targets, also without changing the VAsio wire protocol.
 
 `SetBaudRate()` and `Start()` called before the controller discovers the simulator are handled by trivial simulation and are not sent to the simulator again after the discovery. A simulator that is already discovered is notified on the same thread when the controller is created. The ports of vehicle-sil call both in the CommunicationReady handler, so the settings of coordinated participants reach the simulator whatever the start order. The settings of autonomous participants (those that join midway, and bridges) and of other programs that call them right after creating the controller do not necessarily arrive. The simple CAN Network Simulator therefore uses `--default-bitrate` if no bit rate arrives, and treats a controller that never reported a mode as started (it stops transmission only for controllers that reported a mode other than `Started`). After the simulation starts, every transmission goes through the simulator. Ethernet works the same way: an `Activate()` before the discovery sets only the local state to LinkUp, and a second `Activate()` does nothing.
 
@@ -523,7 +524,7 @@ Nothing tells the joining participant that the other one is gone.
 
 ## Patches to SIL Kit
 
-The patches in `patches/sil-kit/` were created with `git format-patch` on upstream tag `v5.0.8` (0001–0010) and `v5.0.9` (0011), apply cleanly in order to `v5.0.9` (the pinned commit), and follow the upstream style (clang-format). 0001 includes an upstream integration test, 0006, 0007, 0008 and 0010 include upstream unit tests, and 0011 includes both upstream unit and integration tests.
+The patches in `patches/sil-kit/` were created with `git format-patch` on upstream tag `v5.0.8` (0001–0010) and `v5.0.9` (0011–0012), apply cleanly in order to `v5.0.9` (the pinned commit), and follow the upstream style (clang-format). 0001 includes an upstream integration test, 0006, 0007, 0008, 0010 and 0012 include upstream unit tests, and 0011 includes both upstream unit and integration tests.
 
 | Patch | What it fixes |
 |---|---|
@@ -538,8 +539,9 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on upstre
 | [0009](#0009-destroy-the-participant-before-silkitcontroller-in-sil-kit-system-controller) | Destroys the participant before `SilKitController` in `sil-kit-system-controller` |
 | [0010](#0010-read-the-time-sync-policy-under-its-mutex-when-a-participant-leaves) | Reads the time sync policy under its mutex when a participant leaves |
 | [0011](#0011-resolve-hop-on-before-announcing-the-first-simulation-step) | Resolves hop-on before announcing the first simulation step and resends announced-but-unexecuted steps |
+| [0012](#0012-keep-target-endpoints-alive-during-queued-send-and-distinguish-removed-receivers) | Keeps NetSim target endpoints alive across queued I/O sends and distinguishes removed receivers from invalid targets |
 
-**Reported upstream**: None of them yet. The code that 0001–0011 address remains present on upstream `main` (checked at the v5.0.9 update).
+**Reported upstream**: None of them yet. The code that 0001–0012 address remains present on upstream `main` (checked at the v5.0.9 update).
 
 ### 0001: The LIN master does not count dynamic-response nodes
 
@@ -656,6 +658,24 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on upstre
 **Upstream reproduction test**: `ITest_HopOnBoundary.first_step_matches_an_executing_peer_at_one_period`, `ITest_HopOnBoundary.later_proposal_cannot_override_an_earlier_open_step`, and the `Test_TimeSyncService` unit tests (`hop_on_picks_minimum_non_negative_peer_at_one_period_boundary`, `hop_on_before_first_step_executes_resends_announced_step_on_peer_discovery`, `coordinated_participant_aborts_before_announcing_on_one_period_hop_on`, `peer_discovery_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy`, `wall_clock_coupled_hop_on_executes_first_step`) in the patch.
 
 **Verification**: Verified with the upstream integration tests (`ITest_HopOnBoundary.*` fails 10 of 10 runs on 0001–0010 with `0 ms` and `10 ms`, passes 10 of 10 with 0011; `ITest_HopOnHopOff.*` passes), upstream unit tests (`Test_TimeSyncService.*` and `Test_LifecycleService.*`, including under Clang ThreadSanitizer), and the vehicle-sil `core.hop_on_boundary_*` regression tests (including Release and Clang ThreadSanitizer).
+
+**Reported upstream**: Not yet.
+
+### 0012: Keep target endpoints alive during queued send and distinguish removed receivers
+
+**Description**: Fixes a use-after-free and targeted-send error handling gap on concurrent peer departure without changing public APIs, the C ABI, or the VAsio wire protocol:
+
+- In `SimulatedNetworkRouter`, target controllers are stored as `std::shared_ptr<TargetController>` protected by a mutex held across lookup and `_participant->SendMsg(...)`. On removal, the retiring `shared_ptr` is moved out under the lock and released via `_participant->ExecuteDeferred(...)` so it remains alive until every previously queued I/O send finishes. Destroying `SimulatedNetworkRouter` does not schedule deferred work.
+- In `VAsioTransmitter`, each transmitter tracks removed remote receiver names in a per-transmitter set (I/O-thread-only, matching `_remoteReceivers`). `RemoveRemoteReceiver()` matches by exact peer pointer identity so a disconnecting peer (or a refused duplicate-name peer) cannot evict a live same-name peer, and inserts the participant name into the removed set only when no remaining entry for that name exists on that transmitter. `AddRemoteReceiver()` clears the name so same-name reconnects become active again.
+- In `VAsioTransmitter::SendMessageToTarget()`, sends to a removed receiver skip message history and drop at `Debug` log level (safe when the logger is null), while sends to a never-registered or invalid target still skip message history and throw `SilKitError` across all message types.
+
+**Why vehicle-sil needs it**: When a CAN participant disconnects while a network simulator's worker thread (such as an asynchronous step handler calling `IEventProducer::Produce()`) sends frames to that controller, upstream SIL Kit can free the target endpoint before the queued I/O send reads it, and can throw `SilKitError` for the disconnected receiver. Keeping the endpoint alive until queued delivery completes and tolerating only receivers previously registered and removed on that transmitter allows dynamic departure and same-name rejoin without hiding unrelated invalid targets.
+
+**Unpatched external simulator limitation**: This fix operates on the sender and simulator host. Unpatched SIL Kit builds or external unpatched network simulator binaries still exhibit the original use-after-free and throw behavior on concurrent departure.
+
+**Upstream reproduction test**: `Test_VAsioTransmitter` (active target, never-registered target for history and non-history messages, removed target with and without logger, same-name and overlapping reconnect, and cross-transmitter isolation) and `Test_SimulatedNetworkRouter` (queued send lifetime across removal, post-removal valid operations, and concurrent send/add/remove with destructor skipping deferred release) in the patch.
+
+**Verification**: Verified against the upstream unit tests and the vehicle-sil `can_netsim.netsim_async_produce_survives_concurrent_departures_and_same_name_rejoin` and `can_netsim.can_bus_simulator_survives_mid_run_autonomous_departure` regression tests.
 
 **Reported upstream**: Not yet.
 

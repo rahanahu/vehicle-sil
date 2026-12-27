@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rahanahu <rahanahu@gmail.com>
+Date: Mon, 28 Dec 2026 03:34:25 +0900
+Subject: [PATCH] netsim, vasio: keep target endpoints alive across disconnect
+ and track removed receivers
+
+SimulatedNetworkRouter stored TargetController endpoints in an
+unguarded map of unique_ptr and erased them immediately in
+RemoveSimulatedController() on the IO thread while event producers on
+other threads could concurrently call SendMsg(). Because
+VAsioConnection::SendMsg() posts SendMsgToTargetImpl() onto the IO
+context with a raw `const IServiceEndpoint*` pointer, erasing the
+TargetController destroyed the endpoint before already-posted sends ran
+on the IO thread, causing a heap use-after-free and data race on
+_targetControllers.
+
+In addition, when a remote peer disconnected while a targeted message
+was already queued for it, VAsioConnection::OnPeerShutdown() removed
+the peer from every link before the queued SendMsgToTargetImpl() ran.
+VAsioTransmitter::SendMessageToTarget() saved message history before
+checking _remoteReceivers and threw SilKitError, escaping to the IO
+worker loop.
+
+Fix both halves without hiding unrelated invalid targets:
+- Guard SimulatedNetworkRouter::_targetControllers with a mutex held
+  across _participant->SendMsg() so posted sends happen-before any
+  subsequent removal, store TargetController as std::shared_ptr, and
+  retire removed entries via _participant->ExecuteDeferred() so the
+  endpoint stays alive past already-queued IO sends (leaving
+  ~SimulatedNetworkRouter() free of ExecuteDeferred() calls because
+  Participant destroys its connection first).
+- Track removed participant names per VAsioTransmitter<MsgT> in
+  _removedRemoteReceivers:
+  - RemoveRemoteReceiver(peer) matches by peer pointer identity
+    (preventing a disconnecting old or refused same-name peer from
+    evicting a live peer) and records the participant name only when an
+    entry was actually removed from this transmitter and no active
+    receiver with that name remains.
+  - AddRemoteReceiver() clears the name from _removedRemoteReceivers so
+    same-name reconnections transition cleanly back to active.
+  - SendMessageToTarget() checks _remoteReceivers before calling
+    _hist.Save(): active targets save history and send, previously
+    removed targets drop with a Debug log without writing history, and
+    never-registered targets still throw SilKitError without mutating
+    history.
+---
+ .../core/vasio/Test_VAsioTransmitter.cpp      | 200 ++++++++++++
+ SilKit/source/core/vasio/VAsioTransmitter.hpp |  51 +++-
+ .../source/experimental/netsim/CMakeLists.txt |   5 +
+ .../netsim/SimulatedNetworkRouter.cpp         |  24 +-
+ .../netsim/SimulatedNetworkRouter.hpp         |  33 +-
+ .../netsim/Test_SimulatedNetworkRouter.cpp    | 288 ++++++++++++++++++
+ 6 files changed, 574 insertions(+), 27 deletions(-)
+ create mode 100644 SilKit/source/experimental/netsim/Test_SimulatedNetworkRouter.cpp
+
+diff --git a/SilKit/source/core/vasio/Test_VAsioTransmitter.cpp b/SilKit/source/core/vasio/Test_VAsioTransmitter.cpp
+index ea5c195..4c52604 100644
+--- a/SilKit/source/core/vasio/Test_VAsioTransmitter.cpp
++++ b/SilKit/source/core/vasio/Test_VAsioTransmitter.cpp
+@@ -7,8 +7,10 @@
+ #include <memory>
+ #include <vector>
+ 
++#include "core/requests/RequestReplyDatatypes.hpp"
+ #include "core/vasio/mock/MockVAsioPeer.hpp"
+ #include "services/logging/MockLogger.hpp"
++#include "wire/can/WireCanMessages.hpp"
+ #include "wire/pubsub/WireDataMessages.hpp"
+ 
+ #include "gtest/gtest.h"
+@@ -191,4 +193,202 @@ TEST(Test_VAsioTransmitter, does_not_serialize_without_remote_receivers)
+     EXPECT_NO_THROW(transmitter.ReceiveMsg(&from, event));
+ }
+ 
++struct ConfiguredMockPeer
++{
++    VAsioPeerInfo info;
++    ServiceDescriptor descriptor;
++    NiceMock<MockVAsioPeer> mock;
++
++    ConfiguredMockPeer(std::string participantName, ParticipantId participantId)
++    {
++        info.participantName = std::move(participantName);
++        info.participantId = participantId;
++        descriptor.SetParticipantNameAndComputeId(info.participantName);
++        ON_CALL(mock, GetInfo()).WillByDefault(testing::ReturnRef(info));
++        ON_CALL(mock, GetServiceDescriptor()).WillByDefault(testing::ReturnRef(descriptor));
++    }
++};
++
++TEST(Test_VAsioTransmitter, targeted_send_to_active_receiver_delivers_and_saves_history)
++{
++    NiceMock<SilKit::Services::Logging::MockLogger> logger;
++    VAsioTransmitter<WireDataMessageEvent> transmitter{&logger};
++
++    ConfiguredMockPeer activePeer{"ActivePeer", 1};
++
++    EndpointId observedRemoteIndex{0};
++    EXPECT_CALL(activePeer.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_)))
++        .Times(1)
++        .WillOnce([&observedRemoteIndex](SerializedMessage msg) { observedRemoteIndex = msg.GetRemoteIndex(); });
++
++    transmitter.AddRemoteReceiver(&activePeer.mock, EndpointId{11});
++
++    MockServiceEndpoint from;
++    WireDataMessageEvent event{std::chrono::nanoseconds{42}, std::vector<uint8_t>{0xAA, 0xBB}};
++    transmitter.SendMessageToTarget(&from, "ActivePeer", event);
++    EXPECT_EQ(observedRemoteIndex, EndpointId{11});
++
++    // History (HistSize == 1) was saved on the active targeted send and is replayed to a joining peer.
++    ConfiguredMockPeer latePeer{"LatePeer", 2};
++
++    EndpointId replayedRemoteIndex{0};
++    EXPECT_CALL(latePeer.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_)))
++        .Times(1)
++        .WillOnce([&replayedRemoteIndex](SerializedMessage msg) { replayedRemoteIndex = msg.GetRemoteIndex(); });
++
++    transmitter.AddRemoteReceiver(&latePeer.mock, EndpointId{22});
++    EXPECT_EQ(replayedRemoteIndex, EndpointId{22});
++}
++
++TEST(Test_VAsioTransmitter, targeted_send_to_never_registered_receiver_throws_and_does_not_save_history)
++{
++    NiceMock<SilKit::Services::Logging::MockLogger> logger;
++    MockServiceEndpoint from;
++
++    // HistSize == 1 message type
++    {
++        VAsioTransmitter<WireDataMessageEvent> transmitter{&logger};
++        WireDataMessageEvent event{std::chrono::nanoseconds{10}, std::vector<uint8_t>{1, 2}};
++        EXPECT_THROW(transmitter.SendMessageToTarget(&from, "NeverConnected", event), SilKit::SilKitError);
++
++        ConfiguredMockPeer latePeer{"LatePeer", 1};
++        EXPECT_CALL(latePeer.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_))).Times(0);
++        transmitter.AddRemoteReceiver(&latePeer.mock, EndpointId{5});
++    }
++
++    // HistSize == 0 message types (CAN and RequestReply)
++    {
++        VAsioTransmitter<SilKit::Services::Can::WireCanFrameEvent> canTransmitter{&logger};
++        SilKit::Services::Can::WireCanFrameEvent canEvent{};
++        canEvent.timestamp = std::chrono::nanoseconds{10};
++        canEvent.frame.canId = 0x123;
++        canEvent.direction = SilKit::Services::TransmitDirection::RX;
++        EXPECT_THROW(canTransmitter.SendMessageToTarget(&from, "NeverConnected", canEvent), SilKit::SilKitError);
++
++        VAsioTransmitter<SilKit::Core::RequestReply::RequestReplyCallReturn> replyTransmitter{&logger};
++        SilKit::Core::RequestReply::RequestReplyCallReturn reply{};
++        reply.functionType = SilKit::Core::RequestReply::FunctionType::ParticipantReplies;
++        reply.callReturnStatus = SilKit::Core::RequestReply::CallReturnStatus::Success;
++        EXPECT_THROW(replyTransmitter.SendMessageToTarget(&from, "NeverConnected", reply), SilKit::SilKitError);
++    }
++}
++
++TEST(Test_VAsioTransmitter, targeted_send_to_removed_receiver_drops_without_throwing_or_saving_history)
++{
++    NiceMock<SilKit::Services::Logging::MockLogger> logger;
++    VAsioTransmitter<WireDataMessageEvent> transmitter{&logger};
++
++    ConfiguredMockPeer peer{"DepartingPeer", 1};
++    EXPECT_CALL(peer.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_))).Times(0);
++
++    transmitter.AddRemoteReceiver(&peer.mock, EndpointId{7});
++    transmitter.RemoveRemoteReceiver(nullptr);
++    transmitter.RemoveRemoteReceiver(&peer.mock);
++    ASSERT_EQ(transmitter.GetNumberOfRemoteReceivers(), 0u);
++
++    EXPECT_CALL(logger, ProcessLoggerMessage(SilKit::Services::Logging::ALoggerMessageWith(
++                            SilKit::Services::Logging::Level::Debug, "DepartingPeer")))
++        .Times(1);
++
++    MockServiceEndpoint from;
++    WireDataMessageEvent event{std::chrono::nanoseconds{15}, std::vector<uint8_t>{0x11}};
++    EXPECT_NO_THROW(transmitter.SendMessageToTarget(&from, "DepartingPeer", event));
++
++    // Dropped send must not save history for future peers.
++    ConfiguredMockPeer latePeer{"LatePeer", 2};
++    EXPECT_CALL(latePeer.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_))).Times(0);
++    transmitter.AddRemoteReceiver(&latePeer.mock, EndpointId{8});
++
++    // Dropping a targeted message to a removed peer must also be safe when _logger is null.
++    VAsioTransmitter<SilKit::Services::Can::WireCanFrameEvent> nullLoggerTransmitter{nullptr};
++    nullLoggerTransmitter.AddRemoteReceiver(&peer.mock, EndpointId{9});
++    nullLoggerTransmitter.RemoveRemoteReceiver(&peer.mock);
++    SilKit::Services::Can::WireCanFrameEvent canEvent{};
++    canEvent.timestamp = std::chrono::nanoseconds{20};
++    canEvent.frame.canId = 0x200;
++    canEvent.direction = SilKit::Services::TransmitDirection::RX;
++    EXPECT_NO_THROW(nullLoggerTransmitter.SendMessageToTarget(&from, "DepartingPeer", canEvent));
++}
++
++TEST(Test_VAsioTransmitter, targeted_send_after_same_name_reconnect_and_overlapping_reconnect)
++{
++    NiceMock<SilKit::Services::Logging::MockLogger> logger;
++    MockServiceEndpoint from;
++    SilKit::Services::Can::WireCanFrameEvent canEvent{};
++    canEvent.timestamp = std::chrono::nanoseconds{30};
++    canEvent.frame.canId = 0x300;
++    canEvent.direction = SilKit::Services::TransmitDirection::RX;
++
++    // Sequential same-name reconnect: Removed -> Active delivers to the reconnected peer.
++    {
++        VAsioTransmitter<SilKit::Services::Can::WireCanFrameEvent> transmitter{&logger};
++        ConfiguredMockPeer peer1{"ECU_A", 10};
++        ConfiguredMockPeer peer2{"ECU_A", 10};
++
++        EXPECT_CALL(peer1.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_))).Times(0);
++        EndpointId observedRemoteIndex{0};
++        EXPECT_CALL(peer2.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_)))
++            .Times(1)
++            .WillOnce([&observedRemoteIndex](SerializedMessage msg) { observedRemoteIndex = msg.GetRemoteIndex(); });
++
++        transmitter.AddRemoteReceiver(&peer1.mock, EndpointId{10});
++        transmitter.RemoveRemoteReceiver(&peer1.mock);
++        EXPECT_NO_THROW(transmitter.SendMessageToTarget(&from, "ECU_A", canEvent));
++
++        transmitter.AddRemoteReceiver(&peer2.mock, EndpointId{20});
++        EXPECT_NO_THROW(transmitter.SendMessageToTarget(&from, "ECU_A", canEvent));
++        EXPECT_EQ(observedRemoteIndex, EndpointId{20});
++    }
++
++    // Overlapping same-name reconnect: removing the old peer must not evict the new peer.
++    {
++        VAsioTransmitter<SilKit::Services::Can::WireCanFrameEvent> transmitter{&logger};
++        ConfiguredMockPeer peer1{"ECU_B", 20};
++        ConfiguredMockPeer peer2{"ECU_B", 20};
++
++        EXPECT_CALL(peer1.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_))).Times(0);
++        EndpointId observedRemoteIndex{0};
++        EXPECT_CALL(peer2.mock, SendSilKitMsg(testing::Matcher<SerializedMessage>(testing::_)))
++            .Times(1)
++            .WillOnce([&observedRemoteIndex](SerializedMessage msg) { observedRemoteIndex = msg.GetRemoteIndex(); });
++
++        transmitter.AddRemoteReceiver(&peer1.mock, EndpointId{10});
++        transmitter.AddRemoteReceiver(&peer2.mock, EndpointId{20});
++        transmitter.RemoveRemoteReceiver(&peer1.mock);
++        ASSERT_EQ(transmitter.GetNumberOfRemoteReceivers(), 1u);
++
++        EXPECT_NO_THROW(transmitter.SendMessageToTarget(&from, "ECU_B", canEvent));
++        EXPECT_EQ(observedRemoteIndex, EndpointId{20});
++
++        // Once the remaining peer leaves, ECU_B transitions to Removed and drops cleanly.
++        transmitter.RemoveRemoteReceiver(&peer2.mock);
++        ASSERT_EQ(transmitter.GetNumberOfRemoteReceivers(), 0u);
++        EXPECT_NO_THROW(transmitter.SendMessageToTarget(&from, "ECU_B", canEvent));
++    }
++}
++
++TEST(Test_VAsioTransmitter, removed_receiver_state_is_isolated_per_transmitter)
++{
++    NiceMock<SilKit::Services::Logging::MockLogger> logger;
++    VAsioTransmitter<SilKit::Services::Can::WireCanFrameEvent> transmitterA{&logger};
++    VAsioTransmitter<SilKit::Services::Can::WireCanFrameEvent> transmitterB{&logger};
++
++    ConfiguredMockPeer peer{"ECU_A", 1};
++
++    transmitterA.AddRemoteReceiver(&peer.mock, EndpointId{1});
++
++    // Simulate RemovePeerFromLinks iterating across all transmitters on peer shutdown.
++    transmitterA.RemoveRemoteReceiver(&peer.mock);
++    transmitterB.RemoveRemoteReceiver(&peer.mock);
++
++    MockServiceEndpoint from;
++    SilKit::Services::Can::WireCanFrameEvent canEvent{};
++    canEvent.timestamp = std::chrono::nanoseconds{40};
++    canEvent.frame.canId = 0x400;
++    canEvent.direction = SilKit::Services::TransmitDirection::RX;
++
++    EXPECT_NO_THROW(transmitterA.SendMessageToTarget(&from, "ECU_A", canEvent));
++    EXPECT_THROW(transmitterB.SendMessageToTarget(&from, "ECU_A", canEvent), SilKit::SilKitError);
++}
++
+ } // namespace
+diff --git a/SilKit/source/core/vasio/VAsioTransmitter.hpp b/SilKit/source/core/vasio/VAsioTransmitter.hpp
+index b27e698..fbd2042 100644
+--- a/SilKit/source/core/vasio/VAsioTransmitter.hpp
++++ b/SilKit/source/core/vasio/VAsioTransmitter.hpp
+@@ -4,7 +4,9 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <sstream>
++#include <unordered_set>
+ 
+ #include "core/vasio/IVAsioPeer.hpp"
+ #include <type_traits>
+@@ -106,21 +108,38 @@ public:
+             return;
+ 
+ 
+-        _serviceDescriptor.SetParticipantNameAndComputeId(peer->GetInfo().participantName);
++        const auto& participantName = peer->GetInfo().participantName;
++        _removedRemoteReceivers.erase(participantName);
++        _serviceDescriptor.SetParticipantNameAndComputeId(participantName);
+         _remoteReceivers.push_back(remoteReceiver);
+         _hist.NotifyPeer(_logger, peer, remoteIdx);
+     }
+ 
+     void RemoveRemoteReceiver(IVAsioPeer* peer)
+     {
+-        auto it = std::find_if(_remoteReceivers.begin(), _remoteReceivers.end(), [peer](auto&& remoteReceiver) {
+-            auto localPeerInfo = remoteReceiver.peer->GetInfo();
+-            auto peerToRemove = peer->GetInfo();
+-            return localPeerInfo.participantId == peerToRemove.participantId;
+-        });
+-        if (it != _remoteReceivers.end())
++        if (peer == nullptr)
++        {
++            return;
++        }
++
++        auto firstRemoved =
++            std::remove_if(_remoteReceivers.begin(), _remoteReceivers.end(),
++                           [peer](const RemoteReceiver& remoteReceiver) { return remoteReceiver.peer == peer; });
++        if (firstRemoved == _remoteReceivers.end())
++        {
++            return;
++        }
++
++        const auto removedName = peer->GetInfo().participantName;
++        _remoteReceivers.erase(firstRemoved, _remoteReceivers.end());
++
++        const bool stillActive = std::any_of(
++            _remoteReceivers.begin(), _remoteReceivers.end(), [&removedName](const RemoteReceiver& receiver) {
++                return receiver.peer->GetInfo().participantName == removedName;
++            });
++        if (!stillActive)
+         {
+-            _remoteReceivers.erase(it);
++            _removedRemoteReceivers.insert(removedName);
+         }
+     }
+ 
+@@ -141,18 +160,29 @@ public:
+ 
+     void SendMessageToTarget(const IServiceEndpoint* from, const std::string& targetParticipantName, const MsgT& msg)
+     {
+-        _hist.Save(from, msg);
+         auto&& receiverIter =
+-            std::find_if(_remoteReceivers.begin(), _remoteReceivers.end(), [targetParticipantName](auto&& receiver) {
++            std::find_if(_remoteReceivers.begin(), _remoteReceivers.end(), [&targetParticipantName](auto&& receiver) {
+             return receiver.peer->GetInfo().participantName == targetParticipantName;
+         });
+         if (receiverIter == _remoteReceivers.end())
+         {
++            if (_removedRemoteReceivers.count(targetParticipantName) > 0)
++            {
++                if (_logger)
++                {
++                    _logger->MakeMessage(Services::Logging::Level::Debug, TopicOf(*this))
++                        .SetMessage("Dropping targeted {} message to '{}': participant is no longer a remote receiver",
++                                    SilKitMsgTraits<MsgT>::TypeName(), targetParticipantName)
++                        .Dispatch();
++                }
++                return;
++            }
+             std::stringstream ss;
+             ss << "Error: Attempt to send targeted message to participant '" << targetParticipantName
+                << "', which is not a valid remote receiver.";
+             throw SilKitError{ss.str()};
+         }
++        _hist.Save(from, msg);
+         auto buffer = SerializedMessage(msg, to_endpointAddress(from->GetServiceDescriptor()), receiverIter->remoteIdx);
+         receiverIter->peer->SendSilKitMsg(std::move(buffer));
+     }
+@@ -206,6 +236,7 @@ private:
+     // ----------------------------------------
+     // private members
+     std::vector<RemoteReceiver> _remoteReceivers;
++    std::unordered_set<std::string> _removedRemoteReceivers;
+     ServiceDescriptor _serviceDescriptor;
+ };
+ 
+diff --git a/SilKit/source/experimental/netsim/CMakeLists.txt b/SilKit/source/experimental/netsim/CMakeLists.txt
+index a09cb43..115d3ef 100644
+--- a/SilKit/source/experimental/netsim/CMakeLists.txt
++++ b/SilKit/source/experimental/netsim/CMakeLists.txt
+@@ -24,3 +24,8 @@ add_library(O_SilKit_Experimental_NetworkSimulatorInternals OBJECT
+ target_link_libraries(O_SilKit_Experimental_NetworkSimulatorInternals
+     PRIVATE I_SilKit
+ )
++
++add_silkit_test_to_executable(SilKitUnitTests
++    SOURCES Test_SimulatedNetworkRouter.cpp
++    LIBS S_SilKitImpl I_SilKit
++)
+diff --git a/SilKit/source/experimental/netsim/SimulatedNetworkRouter.cpp b/SilKit/source/experimental/netsim/SimulatedNetworkRouter.cpp
+index 2f1d5a7..7e55519 100644
+--- a/SilKit/source/experimental/netsim/SimulatedNetworkRouter.cpp
++++ b/SilKit/source/experimental/netsim/SimulatedNetworkRouter.cpp
+@@ -62,7 +62,7 @@ void SimulatedNetworkRouter::AddSimulatedController(const std::string& fromParti
+     _simulatedControllers[fromParticipantName].insert({serviceId, userSimulatedController});
+ 
+     // Copy serviceDescriptor and overwrite with serviceId of receiving controller
+-    auto targetController = std::make_unique<TargetController>();
++    auto targetController = std::make_shared<TargetController>();
+     targetController->participantName = fromParticipantName;
+     auto fromCopy = Core::ServiceDescriptor(this->GetServiceDescriptor());
+     fromCopy.SetServiceId(serviceId);
+@@ -71,18 +71,30 @@ void SimulatedNetworkRouter::AddSimulatedController(const std::string& fromParti
+     fromCopy.SetSupplementalDataItem(SilKit::Core::Discovery::controllerType, controllerTypeName);
+ 
+     targetController->SetServiceDescriptor(std::move(fromCopy));
+-    _targetControllers.insert({controllerDescriptor, std::move(targetController)});
++    {
++        std::lock_guard<std::mutex> lock{_targetControllersMx};
++        _targetControllers.insert({controllerDescriptor, std::move(targetController)});
++    }
+ }
+ 
+ void SimulatedNetworkRouter::RemoveSimulatedController(const std::string& fromParticipantName,
+                                                        Core::EndpointId serviceId,
+                                                        ControllerDescriptor controllerDescriptor)
+ {
+-    // Remove from targetController map
+-    auto it_targetControllerByControllerDescriptor = _targetControllers.find(controllerDescriptor);
+-    if (it_targetControllerByControllerDescriptor != _targetControllers.end())
++    // Remove from targetController map while keeping the endpoint alive past any already-posted sends.
++    std::shared_ptr<TargetController> retiring;
++    {
++        std::lock_guard<std::mutex> lock{_targetControllersMx};
++        auto it_targetControllerByControllerDescriptor = _targetControllers.find(controllerDescriptor);
++        if (it_targetControllerByControllerDescriptor != _targetControllers.end())
++        {
++            retiring = std::move(it_targetControllerByControllerDescriptor->second);
++            _targetControllers.erase(it_targetControllerByControllerDescriptor);
++        }
++    }
++    if (retiring)
+     {
+-        _targetControllers.erase(controllerDescriptor);
++        _participant->ExecuteDeferred([retiring = std::move(retiring)] {});
+     }
+ 
+     // Remove from lookup by participantName + serviceId
+diff --git a/SilKit/source/experimental/netsim/SimulatedNetworkRouter.hpp b/SilKit/source/experimental/netsim/SimulatedNetworkRouter.hpp
+index cb347fa..1f33224 100644
+--- a/SilKit/source/experimental/netsim/SimulatedNetworkRouter.hpp
++++ b/SilKit/source/experimental/netsim/SimulatedNetworkRouter.hpp
+@@ -4,6 +4,8 @@
+ 
+ #pragma once
+ 
++#include <memory>
++#include <mutex>
+ #include <unordered_map>
+ #include <set>
+ 
+@@ -73,20 +75,28 @@ public:
+     template <typename SilKitMessageT>
+     void SendMsg(SilKitMessageT&& msg, const SilKit::Util::Span<const ControllerDescriptor>& receivers)
+     {
+-        for (const auto& receiver : receivers)
++        size_t missingReceivers = 0;
+         {
+-            auto targetController = _targetControllers.find(receiver);
+-            if (targetController != _targetControllers.end())
++            std::lock_guard<std::mutex> lock{_targetControllersMx};
++            for (const auto& receiver : receivers)
+             {
+-                _participant->SendMsg(targetController->second.get(), targetController->second->participantName, msg);
+-            }
+-            else
+-            {
+-                _participant->GetLoggerInternal()->MakeMessage(SilKit::Services::Logging::Level::Warn, TopicOf(*this))
+-                    .SetMessage("EventProvider has no receiving controller on network '{}'", _networkName)
+-                    .Dispatch();
++                auto targetController = _targetControllers.find(receiver);
++                if (targetController != _targetControllers.end())
++                {
++                    _participant->SendMsg(targetController->second.get(), targetController->second->participantName, msg);
++                }
++                else
++                {
++                    ++missingReceivers;
++                }
+             }
+         }
++        for (size_t i = 0; i < missingReceivers; ++i)
++        {
++            _participant->GetLoggerInternal()->MakeMessage(SilKit::Services::Logging::Level::Warn, TopicOf(*this))
++                .SetMessage("EventProvider has no receiving controller on network '{}'", _networkName)
++                .Dispatch();
++        }
+     }
+ 
+     // IServiceEndpoint
+@@ -131,7 +141,8 @@ private:
+             return _serviceDescriptor;
+         }
+     };
+-    std::unordered_map<ControllerDescriptor, std::unique_ptr<TargetController>> _targetControllers;
++    mutable std::mutex _targetControllersMx;
++    std::unordered_map<ControllerDescriptor, std::shared_ptr<TargetController>> _targetControllers;
+ 
+     Core::ServiceDescriptor _serviceDescriptor{};
+ 
+diff --git a/SilKit/source/experimental/netsim/Test_SimulatedNetworkRouter.cpp b/SilKit/source/experimental/netsim/Test_SimulatedNetworkRouter.cpp
+new file mode 100644
+index 0000000..d500c3c
+--- /dev/null
++++ b/SilKit/source/experimental/netsim/Test_SimulatedNetworkRouter.cpp
+@@ -0,0 +1,288 @@
++// SPDX-FileCopyrightText: 2026 Vector Informatik GmbH
++//
++// SPDX-License-Identifier: MIT
++
++#include "experimental/netsim/SimulatedNetworkRouter.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "core/mock/participant/MockParticipant.hpp"
++#include "services/logging/MockLogger.hpp"
++
++#include "gtest/gtest.h"
++#include "gmock/gmock.h"
++
++namespace {
++
++using namespace SilKit::Core;
++using namespace SilKit::Experimental::NetworkSimulation;
++using namespace SilKit::Services::Logging;
++using SilKit::Services::Can::WireCanFrameEvent;
++
++class NoopSimulatedCanController final : public SilKit::Experimental::NetworkSimulation::Can::ISimulatedCanController
++{
++public:
++    void OnSetBaudrate(const SilKit::Experimental::NetworkSimulation::Can::CanConfigureBaudrate&) override {}
++    void OnFrameRequest(const SilKit::Experimental::NetworkSimulation::Can::CanFrameRequest&) override {}
++    void OnSetControllerMode(const SilKit::Experimental::NetworkSimulation::Can::CanControllerMode&) override {}
++};
++
++struct DeliveredCanMessage
++{
++    size_t stepIndex{0};
++    std::string targetParticipantName;
++    EndpointId serviceId{0};
++    std::string serviceName;
++    std::string networkName;
++    ServiceType serviceType{ServiceType::Undefined};
++    uint32_t canId{0};
++};
++
++class QueuedIoParticipant final : public SilKit::Core::Tests::DummyParticipant
++{
++public:
++    using SilKit::Core::Tests::DummyParticipant::SendMsg;
++
++    void SendMsg(const IServiceEndpoint* from, const std::string& targetParticipantName,
++                 const WireCanFrameEvent& msg) override
++    {
++        const uint32_t canId = msg.frame.canId;
++        std::lock_guard<std::mutex> lock{_queueMx};
++        _ioQueue.emplace_back([this, from, targetParticipantName, canId]() {
++            const auto& descriptor = from->GetServiceDescriptor();
++            DeliveredCanMessage delivered{};
++            delivered.stepIndex = _executedSteps++;
++            delivered.targetParticipantName = targetParticipantName;
++            delivered.serviceId = descriptor.GetServiceId();
++            delivered.serviceName = descriptor.GetServiceName();
++            delivered.networkName = descriptor.GetNetworkName();
++            delivered.serviceType = descriptor.GetServiceType();
++            delivered.canId = canId;
++            _delivered.push_back(std::move(delivered));
++        });
++    }
++
++    void ExecuteDeferred(std::function<void()> callback) override
++    {
++        ++_deferredEnqueuedCount;
++        std::lock_guard<std::mutex> lock{_queueMx};
++        _ioQueue.emplace_back([this, cb = std::move(callback)]() mutable {
++            _deferredRunSteps.push_back(_executedSteps++);
++            cb();
++        });
++    }
++
++    size_t PendingCount() const
++    {
++        std::lock_guard<std::mutex> lock{_queueMx};
++        return _ioQueue.size();
++    }
++
++    size_t DeferredEnqueuedCount() const
++    {
++        return _deferredEnqueuedCount.load();
++    }
++
++    void DrainIoQueue()
++    {
++        while (true)
++        {
++            std::function<void()> task;
++            {
++                std::lock_guard<std::mutex> lock{_queueMx};
++                if (_ioQueue.empty())
++                {
++                    return;
++                }
++                task = std::move(_ioQueue.front());
++                _ioQueue.pop_front();
++            }
++            task();
++        }
++    }
++
++    const std::vector<DeliveredCanMessage>& Delivered() const
++    {
++        return _delivered;
++    }
++
++    const std::vector<size_t>& DeferredRunSteps() const
++    {
++        return _deferredRunSteps;
++    }
++
++    void ClearRecorded()
++    {
++        _delivered.clear();
++        _deferredRunSteps.clear();
++    }
++
++private:
++    mutable std::mutex _queueMx;
++    std::deque<std::function<void()>> _ioQueue;
++    std::atomic<size_t> _deferredEnqueuedCount{0};
++    size_t _executedSteps{0};
++    std::vector<DeliveredCanMessage> _delivered;
++    std::vector<size_t> _deferredRunSteps;
++};
++
++auto MakeRouterDescriptor(const std::string& networkName) -> ServiceDescriptor
++{
++    ServiceDescriptor descriptor{};
++    descriptor.SetParticipantNameAndComputeId("NetSimParticipant");
++    descriptor.SetNetworkName(networkName);
++    descriptor.SetNetworkType(SilKit::Config::NetworkType::CAN);
++    descriptor.SetServiceName(networkName);
++    descriptor.SetServiceType(ServiceType::Link);
++    return descriptor;
++}
++
++auto MakeCanEvent(uint32_t canId) -> WireCanFrameEvent
++{
++    WireCanFrameEvent event{};
++    event.timestamp = std::chrono::nanoseconds{100};
++    event.frame.canId = canId;
++    event.direction = SilKit::Services::TransmitDirection::RX;
++    return event;
++}
++
++TEST(Test_SimulatedNetworkRouter, queued_send_outlives_removal_until_deferred_release_runs)
++{
++    QueuedIoParticipant participant;
++    SimulatedNetworkRouter router{&participant, "CAN1", SimulatedNetworkType::CAN};
++    router.SetServiceDescriptor(MakeRouterDescriptor("CAN1"));
++
++    NoopSimulatedCanController ctrlA;
++    constexpr ControllerDescriptor descA = 1;
++    router.AddSimulatedController("ECU_A", "CAN_A", "CanController", EndpointId{101}, descA, &ctrlA);
++
++    const std::vector<ControllerDescriptor> receivers{descA};
++    router.SendMsg(MakeCanEvent(0x101), SilKit::Util::Span<const ControllerDescriptor>{receivers});
++    ASSERT_EQ(participant.PendingCount(), 1u);
++
++    // Removing the controller must defer destroying TargetController behind already-queued sends.
++    router.RemoveSimulatedController("ECU_A", EndpointId{101}, descA);
++    ASSERT_EQ(participant.DeferredEnqueuedCount(), 1u);
++    ASSERT_EQ(participant.PendingCount(), 2u);
++
++    participant.DrainIoQueue();
++
++    ASSERT_EQ(participant.Delivered().size(), 1u);
++    const auto& msg = participant.Delivered().front();
++    EXPECT_EQ(msg.targetParticipantName, "ECU_A");
++    EXPECT_EQ(msg.serviceId, EndpointId{101});
++    EXPECT_EQ(msg.serviceName, "CAN_A");
++    EXPECT_EQ(msg.networkName, "CAN1");
++    EXPECT_EQ(msg.serviceType, ServiceType::SimulatedController);
++    EXPECT_EQ(msg.canId, 0x101u);
++
++    ASSERT_EQ(participant.DeferredRunSteps().size(), 1u);
++    EXPECT_LT(msg.stepIndex, participant.DeferredRunSteps().front());
++}
++
++TEST(Test_SimulatedNetworkRouter, post_removal_next_valid_operations_work)
++{
++    QueuedIoParticipant participant;
++    SimulatedNetworkRouter router{&participant, "CAN1", SimulatedNetworkType::CAN};
++    router.SetServiceDescriptor(MakeRouterDescriptor("CAN1"));
++
++    NoopSimulatedCanController ctrlA;
++    NoopSimulatedCanController ctrlB;
++    constexpr ControllerDescriptor descA = 1;
++    constexpr ControllerDescriptor descB = 2;
++    router.AddSimulatedController("ECU_A", "CAN_A", "CanController", EndpointId{101}, descA, &ctrlA);
++    router.AddSimulatedController("ECU_B", "CAN_B", "CanController", EndpointId{102}, descB, &ctrlB);
++
++    router.RemoveSimulatedController("ECU_A", EndpointId{101}, descA);
++    EXPECT_EQ(participant.DeferredEnqueuedCount(), 1u);
++
++    // Unknown and duplicate removals are safe no-ops and do not enqueue extra deferred releases.
++    router.RemoveSimulatedController("Unknown", EndpointId{999}, ControllerDescriptor{999});
++    router.RemoveSimulatedController("ECU_A", EndpointId{101}, descA);
++    EXPECT_EQ(participant.DeferredEnqueuedCount(), 1u);
++
++    EXPECT_CALL(participant.logger, ProcessLoggerMessage(ALoggerMessageWith(Level::Warn, "CAN1"))).Times(1);
++
++    const std::vector<ControllerDescriptor> both{descA, descB};
++    router.SendMsg(MakeCanEvent(0x202), SilKit::Util::Span<const ControllerDescriptor>{both});
++    participant.DrainIoQueue();
++
++    ASSERT_EQ(participant.Delivered().size(), 1u);
++    EXPECT_EQ(participant.Delivered().front().targetParticipantName, "ECU_B");
++    EXPECT_EQ(participant.Delivered().front().serviceId, EndpointId{102});
++    EXPECT_EQ(participant.Delivered().front().canId, 0x202u);
++
++    // Re-registering ECU_A with a new descriptor works cleanly after removal.
++    participant.ClearRecorded();
++    constexpr ControllerDescriptor descA2 = 3;
++    router.AddSimulatedController("ECU_A", "CAN_A", "CanController", EndpointId{103}, descA2, &ctrlA);
++    const std::vector<ControllerDescriptor> rejoined{descA2};
++    router.SendMsg(MakeCanEvent(0x303), SilKit::Util::Span<const ControllerDescriptor>{rejoined});
++    participant.DrainIoQueue();
++
++    ASSERT_EQ(participant.Delivered().size(), 1u);
++    EXPECT_EQ(participant.Delivered().front().targetParticipantName, "ECU_A");
++    EXPECT_EQ(participant.Delivered().front().serviceId, EndpointId{103});
++    EXPECT_EQ(participant.Delivered().front().canId, 0x303u);
++}
++
++TEST(Test_SimulatedNetworkRouter, concurrent_send_and_add_remove_is_thread_safe_and_dtor_skips_deferred)
++{
++    QueuedIoParticipant participant;
++    size_t deferredBeforeDestroy = 0;
++    {
++        SimulatedNetworkRouter router{&participant, "CAN1", SimulatedNetworkType::CAN};
++        router.SetServiceDescriptor(MakeRouterDescriptor("CAN1"));
++
++        NoopSimulatedCanController ctrlStatic;
++        NoopSimulatedCanController ctrlChurn;
++        constexpr ControllerDescriptor staticDesc = 1;
++        router.AddSimulatedController("ECU_Static", "CAN_S", "CanController", EndpointId{1}, staticDesc, &ctrlStatic);
++
++        std::thread sender([&]() {
++            for (uint32_t i = 0; i < 400; ++i)
++            {
++                const std::vector<ControllerDescriptor> targets{
++                    staticDesc,
++                    static_cast<ControllerDescriptor>(2 + (i % 8)),
++                };
++                router.SendMsg(MakeCanEvent(0x400u + i), SilKit::Util::Span<const ControllerDescriptor>{targets});
++            }
++        });
++
++        for (uint32_t round = 0; round < 32; ++round)
++        {
++            const auto desc = static_cast<ControllerDescriptor>(2 + (round % 8));
++            const auto serviceId = static_cast<EndpointId>(100 + round);
++            router.AddSimulatedController("ECU_Churn", "CAN_C", "CanController", serviceId, desc, &ctrlChurn);
++            router.RemoveSimulatedController("ECU_Churn", serviceId, desc);
++            participant.DrainIoQueue();
++        }
++
++        sender.join();
++        participant.DrainIoQueue();
++
++        EXPECT_GE(participant.Delivered().size(), 400u);
++        for (const auto& msg : participant.Delivered())
++        {
++            EXPECT_FALSE(msg.targetParticipantName.empty());
++            EXPECT_EQ(msg.networkName, "CAN1");
++            EXPECT_EQ(msg.serviceType, ServiceType::SimulatedController);
++        }
++
++        deferredBeforeDestroy = participant.DeferredEnqueuedCount();
++    }
++
++    // ~SimulatedNetworkRouter() must not call ExecuteDeferred() because Participant destroys
++    // its connection before destroying NetworkSimulatorInternal.
++    EXPECT_EQ(participant.DeferredEnqueuedCount(), deferredBeforeDestroy);
++}
++
++} // namespace
