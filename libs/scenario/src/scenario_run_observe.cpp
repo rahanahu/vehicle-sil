@@ -76,68 +76,6 @@ std::optional<control::Value> finite_value(const std::optional<control::Value>& 
 
 } // namespace
 
-bool ScenarioEngine::should_skip_final_boundary_close(const Watch& watch, SimTime p) const noexcept
-{
-    if (scenario_.samples != ScenarioSamples::EveryStep || watch.participants.empty())
-    {
-        return false;
-    }
-    const std::int64_t p_ns = to_ns(p);
-    bool any_scheduled_at_p = false;
-    for (const WatchParticipantState& wp : watch.participants)
-    {
-        if (sampling_[wp.participant].disconnected_at.has_value())
-        {
-            continue;
-        }
-        const auto first_ns = observed_first_step_ns(wp.participant);
-        if (!first_ns)
-        {
-            return false; // unobserved first_step should still report scenario-first-step-unobserved
-        }
-        if (wp.seq_gap_in_window)
-        {
-            return false; // prior sequence gap strictly < p must still report scenario-missing-sample
-        }
-        const std::int64_t period_ns = scenario_.participants[wp.participant].step.count();
-        if (period_ns <= 0)
-        {
-            continue;
-        }
-        if (detail::is_on_step_grid_ns(p_ns, *first_ns, period_ns))
-        {
-            any_scheduled_at_p = true;
-        }
-        if (!watch.beside)
-        {
-            const auto expected_at_from = detail::step_at_or_before_ns(to_ns(watch.from), *first_ns, period_ns);
-            if (expected_at_from && !wp.has_sample_at_from)
-            {
-                return false;
-            }
-            if (p_ns > 0)
-            {
-                const std::uint64_t expected_before_p =
-                    detail::expected_steps_in_half_open_range(to_ns(watch.from), p_ns - 1, *first_ns, period_ns);
-                if (wp.grid_samples_in_window < expected_before_p)
-                {
-                    return false;
-                }
-            }
-        }
-        else if (p_ns > 0)
-        {
-            const std::uint64_t expected_before_p =
-                detail::expected_steps_in_closed_range(to_ns(watch.from), p_ns - 1, *first_ns, period_ns);
-            if (wp.grid_samples_in_window < expected_before_p)
-            {
-                return false;
-            }
-        }
-    }
-    return any_scheduled_at_p;
-}
-
 void ScenarioEngine::open_watch(Watch& watch)
 {
     watch.opened = true;
@@ -344,7 +282,10 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
     const ScenarioStep& step = scenario_.steps[watch.step];
     const std::size_t index = watch.step;
     const bool every_step = (scenario_.samples == ScenarioSamples::EveryStep);
-    const std::int64_t hi_ns = (final_boundary && to_ns(t) > 0) ? (to_ns(t) - 1) : to_ns(t);
+    const std::int64_t t_ns = to_ns(t);
+    const bool has_strict_before = (!final_boundary || t_ns > std::numeric_limits<std::int64_t>::min());
+    const std::int64_t hi_ns =
+        (final_boundary && t_ns > std::numeric_limits<std::int64_t>::min()) ? (t_ns - 1) : t_ns;
     const auto format_seq_gap = [&](const WatchParticipantState& wp, const std::string& peerName) {
         return "missing every_step sample(s) for participant '" + peerName + "' during " + ms_text(watch.from) +
                " ms to " + ms_text(t) + " ms: sample sequence jumped from " + std::to_string(wp.seq_gap_from) +
@@ -392,7 +333,9 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
                 if (period_ns > 0)
                 {
                     const std::uint64_t expected =
-                        detail::expected_steps_in_closed_range(to_ns(watch.from), hi_ns, *first_ns, period_ns);
+                        has_strict_before
+                            ? detail::expected_steps_in_closed_range(to_ns(watch.from), hi_ns, *first_ns, period_ns)
+                            : std::uint64_t{0};
                     if (expected == 0)
                     {
                         continue; // No ECU step scheduled in [from, until]: preserve unseenVars -> Failed.
@@ -611,7 +554,9 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
                     return false;
                 }
                 const std::uint64_t expected =
-                    detail::expected_steps_in_half_open_range(to_ns(watch.from), hi_ns, *first_ns, period_ns);
+                    (has_strict_before && hi_ns > to_ns(watch.from))
+                        ? detail::expected_steps_in_half_open_range(to_ns(watch.from), hi_ns, *first_ns, period_ns)
+                        : std::uint64_t{0};
                 if (wp.grid_samples_in_window < expected)
                 {
                     incomplete_observation(index, t, "scenario-missing-sample",
@@ -637,8 +582,9 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
             return;
         }
         TimelineFailure failure = unmet_values(step);
-        const bool independent =
-            !is_disconnect_only_failure(step, failure, std::nullopt, every_step ? std::optional<SimTime>(t) : std::nullopt);
+        const std::optional<SimTime> auth_at =
+            (every_step && has_strict_before) ? std::optional<SimTime>(SimTime{SimDuration{hi_ns}}) : std::nullopt;
+        const bool independent = !is_disconnect_only_failure(step, failure, std::nullopt, auth_at);
         if (step.kind == StepKind::WaitUntil)
         {
             fail(index, t, "scenario-timeout",
@@ -752,7 +698,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         for (const Watch& w : watches_)
         {
             const std::optional<SimTime> at = !w.opened ? std::optional<SimTime>(w.from) : w.until;
-            if (at && (*at < p || (final_boundary && w.opened && *at == p && !should_skip_final_boundary_close(w, p))))
+            if (at && (*at < p || (final_boundary && w.opened && *at == p)))
             {
                 consider(*at);
             }
@@ -1039,11 +985,13 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                     evaluate(watches_[i], t);
                     issue(now_ + tick_);
                 }
-                else if (watches_[i].opened && watches_[i].until == t &&
-                         (!final_boundary || t < p || !should_skip_final_boundary_close(watches_[i], p)))
+                else if (watches_[i].opened && watches_[i].until == t)
                 {
                     close(watches_[i], t, final_boundary && t == p);
-                    issue(now_ + tick_);
+                    if (!final_boundary || t < p)
+                    {
+                        issue(now_ + tick_);
+                    }
                 }
             }
         }

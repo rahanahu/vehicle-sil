@@ -1202,12 +1202,50 @@ TEST_CASE(scenario_every_step_stopped_at_boundary_and_superseded_incomplete_cons
                              "    expect: { Body.level: 5 }\n"
                              "    hold_for_ms: 20\n");
 
-    // 1. Clean stopped_at(20ms) right on watch.until == 20ms (all steps < 20ms arrived) -> plain Incomplete (code == "").
+    // 1. hold_for_ms with until == P on stopped_at(P) decides at P using strictly < P samples:
+    //    when all < P steps arrived, last-step hold_for_ms passes at P; identical whether exact t == P
+    //    sample is omitted or delivered (even anomalous), with AND without stop_at_ configured.
+    for (const bool with_stop_at : {true, false})
     {
+        for (const bool deliver_at_p : {false, true})
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port, {}, nullptr,
+                               with_stop_at ? std::optional<SimTime>(at(20ms)) : std::nullopt);
+            eng.begin(connected_peers(sc));
+            const std::size_t body = participant_index(sc, "Body");
+
+            eng.sample(body, make_snap(at(0ms), 1, 5));
+            eng.sample(body, make_snap(at(10ms), 2, 5));
+            if (deliver_at_p)
+            {
+                // Exact t == P sample must never be consumed by stopped_at(P) even when anomalous.
+                eng.sample(body, make_snap(at(20ms), 3, 999));
+            }
+
+            CHECK(!eng.tick(at(0ms)));
+            CHECK(!eng.tick(at(10ms)));
+            eng.stopped_at(at(20ms));
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().code.empty());
+            CHECK(eng.run().steps[0].status == StepStatus::Passed);
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(20ms)));
+            CHECK(eng.run().steps[0].code.empty());
+        }
+    }
+
+    // 1b. hold_for_ms (until == P) followed by a set step at P: step 0 passes at P, next set stays NotRun
+    //     with 0 writes, and overall run is Incomplete (code == "").
+    {
+        const Scenario sc_next = read(kHead +
+                                      "  - at_ms: 0\n"
+                                      "    expect: { Body.level: 5 }\n"
+                                      "    hold_for_ms: 20\n"
+                                      "  - set: { Body.level: 13 }\n");
         ImmediateAppliedPort port;
-        ScenarioEngine eng(sc, 10ms, port, {}, nullptr, at(20ms));
-        eng.begin(connected_peers(sc));
-        const std::size_t body = participant_index(sc, "Body");
+        ScenarioEngine eng(sc_next, 10ms, port, {}, nullptr, at(20ms));
+        eng.begin(connected_peers(sc_next));
+        const std::size_t body = participant_index(sc_next, "Body");
 
         eng.sample(body, make_snap(at(0ms), 1, 5));
         eng.sample(body, make_snap(at(10ms), 2, 5));
@@ -1217,12 +1255,51 @@ TEST_CASE(scenario_every_step_stopped_at_boundary_and_superseded_incomplete_cons
         eng.stopped_at(at(20ms));
         CHECK(eng.run().status == ScenarioStatus::Incomplete);
         CHECK(eng.run().code.empty());
-        CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
-        CHECK(eng.run().steps[0].code.empty());
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(20ms)));
+        CHECK(eng.run().steps[1].status == StepStatus::NotRun);
+        CHECK(port.next == 0);
     }
 
-    // 2. Earlier dropped 10ms + stopped_at(20ms) still catches scenario-missing-sample!
+    // 1c. wait_until and within_ms (until == P) with all < P steps present and unmet fail at P
+    //     (scenario-timeout / scenario-failed), invariant to exact t == P matching sample (with/without stop_at_).
+    for (const bool is_wait : {true, false})
     {
+        const Scenario sc_wait = read(
+            kHead + (is_wait ? "  - at_ms: 0\n    wait_until: { Body.level: 42 }\n    timeout_ms: 20\n"
+                             : "  - at_ms: 0\n    expect: { Body.level: 42 }\n    within_ms: 20\n"));
+        for (const bool with_stop_at : {true, false})
+        {
+            for (const bool deliver_at_p : {false, true})
+            {
+                ImmediateAppliedPort port;
+                ScenarioEngine eng(sc_wait, 10ms, port, {}, nullptr,
+                                   with_stop_at ? std::optional<SimTime>(at(20ms)) : std::nullopt);
+                eng.begin(connected_peers(sc_wait));
+                const std::size_t body = participant_index(sc_wait, "Body");
+
+                eng.sample(body, make_snap(at(0ms), 1, 5));
+                eng.sample(body, make_snap(at(10ms), 2, 5));
+                if (deliver_at_p)
+                {
+                    // Exact t == P matching sample must never be consumed by stopped_at(P).
+                    eng.sample(body, make_snap(at(20ms), 3, 42));
+                }
+
+                CHECK(!eng.tick(at(0ms)));
+                CHECK(!eng.tick(at(10ms)));
+                eng.stopped_at(at(20ms));
+                CHECK(eng.run().status == ScenarioStatus::Failed);
+                CHECK(eng.run().steps[0].status == StepStatus::Failed);
+                CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(20ms)));
+                CHECK(eng.run().steps[0].code == (is_wait ? "scenario-timeout" : "scenario-failed"));
+            }
+        }
+    }
+
+    // 2. Missing < P step, seq_gap < P, or unobserved first_step at stopped_at(P) yields Incomplete with diagnostic.
+    {
+        // 2a. Missing 10ms step before stopped_at(20ms) -> scenario-missing-sample.
         ImmediateAppliedPort port;
         ScenarioEngine eng(sc, 10ms, port, {}, nullptr, at(20ms));
         eng.begin(connected_peers(sc));
@@ -1238,6 +1315,312 @@ TEST_CASE(scenario_every_step_stopped_at_boundary_and_superseded_incomplete_cons
         CHECK(eng.run().code == "scenario-missing-sample");
         CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
         CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+    }
+    {
+        // 2b. Sequence gap strictly < P before stopped_at(20ms) -> scenario-missing-sample.
+        ImmediateAppliedPort port;
+        ScenarioEngine eng(sc, 10ms, port, {}, nullptr, at(20ms));
+        eng.begin(connected_peers(sc));
+        const std::size_t body = participant_index(sc, "Body");
+
+        eng.sample(body, make_snap(at(0ms), 1, 5));
+        eng.sample(body, make_snap(at(10ms), 3, 5)); // sequence jumped 1 -> 3
+
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+        eng.stopped_at(at(20ms));
+        CHECK(eng.run().status == ScenarioStatus::Incomplete);
+        CHECK(eng.run().code == "scenario-missing-sample");
+        CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+    }
+    {
+        // 2c. Unobserved first_step reaching close() at stopped_at(20ms) -> scenario-first-step-unobserved.
+        const Scenario sc_wait = read(kHead +
+                                      "  - at_ms: 0\n"
+                                      "    wait_until: { Body.level: 42 }\n"
+                                      "    timeout_ms: 20\n");
+        ImmediateAppliedPort port;
+        ScenarioEngine eng(sc_wait, 10ms, port, {}, nullptr, at(20ms));
+        std::vector<EnginePeer> peers = connected_peers(sc_wait);
+        const std::size_t body = participant_index(sc_wait, "Body");
+        peers[body].first_step = std::nullopt;
+        eng.begin(peers);
+
+        eng.sample(body, make_snap(at(10ms), 2, 5)); // seq != 1 -> first_step stays unobserved
+
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+        eng.stopped_at(at(20ms));
+        CHECK(eng.run().status == ScenarioStatus::Incomplete);
+        CHECK(eng.run().code == "scenario-first-step-unobserved");
+        CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        CHECK(eng.run().steps[0].code == "scenario-first-step-unobserved");
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(20ms)));
+    }
+
+    // 2d. stopped_at(P) strictly before watch.until (P < *watch.until) yields plain Incomplete (code == "").
+    {
+        const Scenario sc_long = read(kHead +
+                                      "  - at_ms: 0\n"
+                                      "    expect: { Body.level: 5 }\n"
+                                      "    hold_for_ms: 30\n");
+        ImmediateAppliedPort port;
+        ScenarioEngine eng(sc_long, 10ms, port, {}, nullptr, at(20ms));
+        eng.begin(connected_peers(sc_long));
+        const std::size_t body = participant_index(sc_long, "Body");
+
+        eng.sample(body, make_snap(at(0ms), 1, 5));
+        eng.sample(body, make_snap(at(10ms), 2, 5));
+
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+        eng.stopped_at(at(20ms));
+        CHECK(eng.run().status == ScenarioStatus::Incomplete);
+        CHECK(eng.run().code.empty());
+        CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        CHECK(eng.run().steps[0].code.empty());
+    }
+
+    // 2e. Point expect at from == P on stopped_at(P) was NOT already open before P, so it must NOT open or run
+    //     (both standalone and chained after hold_for_ms, with and without stop_at_ / exact t == P sample).
+    for (const bool with_stop_at : {true, false})
+    {
+        for (const bool deliver_at_p : {false, true})
+        {
+            const Scenario sc_pt = read(kHead +
+                                        "  - at_ms: 20\n"
+                                        "    expect: { Body.level: 99 }\n");
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_pt, 10ms, port, {}, nullptr,
+                               with_stop_at ? std::optional<SimTime>(at(20ms)) : std::nullopt);
+            eng.begin(connected_peers(sc_pt));
+            const std::size_t body = participant_index(sc_pt, "Body");
+
+            eng.sample(body, make_snap(at(0ms), 1, 5));
+            eng.sample(body, make_snap(at(10ms), 2, 5));
+            if (deliver_at_p)
+            {
+                eng.sample(body, make_snap(at(20ms), 3, 99));
+            }
+
+            CHECK(!eng.tick(at(0ms)));
+            CHECK(!eng.tick(at(10ms)));
+            eng.stopped_at(at(20ms));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code.empty());
+            CHECK(eng.run().steps[0].status == StepStatus::NotRun);
+            CHECK(eng.run().steps[0].code.empty());
+        }
+        {
+            const Scenario sc_chain = read(kHead +
+                                           "  - at_ms: 0\n"
+                                           "    expect: { Body.level: 5 }\n"
+                                           "    hold_for_ms: 20\n"
+                                           "  - after_ms: 0\n"
+                                           "    expect: { Body.level: 99 }\n");
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_chain, 10ms, port, {}, nullptr,
+                               with_stop_at ? std::optional<SimTime>(at(20ms)) : std::nullopt);
+            eng.begin(connected_peers(sc_chain));
+            const std::size_t body = participant_index(sc_chain, "Body");
+
+            eng.sample(body, make_snap(at(0ms), 1, 5));
+            eng.sample(body, make_snap(at(10ms), 2, 5));
+            eng.sample(body, make_snap(at(20ms), 3, 5));
+
+            CHECK(!eng.tick(at(0ms)));
+            CHECK(!eng.tick(at(10ms)));
+            eng.stopped_at(at(20ms));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code.empty());
+            CHECK(eng.run().steps[0].status == StepStatus::Passed);
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(20ms)));
+            CHECK(eng.run().steps[1].status == StepStatus::NotRun);
+            CHECK(eng.run().steps[1].code.empty());
+        }
+    }
+
+    // 2f. Adjacent beside watch (ramp + expect) at stopped_at(P) with until == P (0-origin and offset 805ms):
+    //     all < P steps in [from, P) present (N_exp >= 1) closes the watch cleanly without missing-sample/failure
+    //     (step stays plain Unfinished because the final write at P cannot apply before stop); missing < P step
+    //     reports scenario-missing-sample; N_exp == 0 preserves unseen-var Failed; P < until stays plain Incomplete.
+    {
+        const Scenario sc_beside = read(kHead +
+                                        "  - at_ms: 0\n"
+                                        "    ramp: { Body.level: { from: 0, to: 20, over_ms: 20 } }\n"
+                                        "    expect: { Door.lamp: false }\n");
+        // 0-origin: all < 20ms steps (0ms, 10ms) present, invariant to exact t == 20ms anomalous sample.
+        for (const bool with_stop_at : {true, false})
+        {
+            for (const bool deliver_at_p : {false, true})
+            {
+                ImmediateAppliedPort port;
+                ScenarioEngine eng(sc_beside, 10ms, port, {}, nullptr,
+                                   with_stop_at ? std::optional<SimTime>(at(20ms)) : std::nullopt);
+                eng.begin(connected_peers(sc_beside));
+                const std::size_t door = participant_index(sc_beside, "Door");
+
+                eng.sample(door, make_snap(at(0ms), 1, 0, false));
+                eng.sample(door, make_snap(at(10ms), 2, 0, false));
+                if (deliver_at_p)
+                {
+                    eng.sample(door, make_snap(at(20ms), 3, 0, true)); // anomalous at P, must not be consumed
+                }
+
+                CHECK(!eng.tick(at(0ms)));
+                CHECK(!eng.tick(at(10ms)));
+                eng.stopped_at(at(20ms));
+                CHECK(eng.run().status == ScenarioStatus::Incomplete);
+                CHECK(eng.run().code.empty());
+                CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+                CHECK(eng.run().steps[0].code.empty());
+            }
+        }
+        // 0-origin: missing 10ms step before stopped_at(20ms) -> scenario-missing-sample.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_beside, 10ms, port, {}, nullptr, at(20ms));
+            eng.begin(connected_peers(sc_beside));
+            const std::size_t door = participant_index(sc_beside, "Door");
+
+            eng.sample(door, make_snap(at(0ms), 1, 0, false));
+            // 10ms dropped!
+
+            CHECK(!eng.tick(at(0ms)));
+            CHECK(!eng.tick(at(10ms)));
+            eng.stopped_at(at(20ms));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+        // 0-origin: P < until (stopped_at(10ms) with until == 20ms) -> plain Incomplete (code == "").
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_beside, 10ms, port, {}, nullptr, at(10ms));
+            eng.begin(connected_peers(sc_beside));
+            const std::size_t door = participant_index(sc_beside, "Door");
+
+            eng.sample(door, make_snap(at(0ms), 1, 0, false));
+
+            CHECK(!eng.tick(at(0ms)));
+            eng.stopped_at(at(10ms));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code.empty());
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code.empty());
+        }
+        // 0-origin: N_exp == 0 in [10ms, 30ms) for 30ms Door -> unseen-var Failed at 30ms.
+        {
+            const Scenario sc_unseen = read(kHead +
+                                                "  - at_ms: 10\n"
+                                                "    ramp: { Body.level: { from: 0, to: 20, over_ms: 20 } }\n"
+                                                "    expect: { Door.lamp: false }\n",
+                                            catalog(10ms, 30ms));
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_unseen, 10ms, port, {}, nullptr, at(30ms));
+            eng.begin(connected_peers(sc_unseen));
+            const std::size_t door = participant_index(sc_unseen, "Door");
+
+            eng.sample(door, make_snap(at(0ms), 1, 0, false));
+
+            CHECK(!eng.tick(at(0ms)));
+            CHECK(!eng.tick(at(10ms)));
+            CHECK(!eng.tick(at(20ms)));
+            eng.stopped_at(at(30ms));
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].status == StepStatus::Failed);
+            CHECK(eng.run().steps[0].code == "scenario-failed");
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(30ms)));
+        }
+    }
+    // Offset first_step = 805ms (100ms Door, 5ms Body) beside watch at stopped_at(P) with until == P.
+    {
+        ScenarioCatalog cat;
+        cat.push_back(CatalogParticipant{"Body", "", 5ms, model_variables()});
+        cat.push_back(CatalogParticipant{"Door", "", 100ms, model_variables()});
+
+        // [800ms, 1005ms): Door steps strictly < 1005ms are {805ms, 905ms} (N_exp == 2).
+        const Scenario sc_off = read(kHead +
+                                         "  - at_ms: 800\n"
+                                         "    ramp: { Body.level: { from: 0, to: 10, over_ms: 205 } }\n"
+                                         "    expect: { Door.lamp: false }\n",
+                                     cat);
+        for (const bool deliver_at_p : {false, true})
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_off, 5ms, port);
+            std::vector<EnginePeer> peers = connected_peers(sc_off);
+            const std::size_t door = participant_index(sc_off, "Door");
+            peers[door].first_step = at(805ms);
+            eng.begin(peers);
+
+            eng.sample(door, make_snap(at(805ms), 1, 0, false));
+            eng.sample(door, make_snap(at(905ms), 2, 0, false));
+            if (deliver_at_p)
+            {
+                eng.sample(door, make_snap(at(1005ms), 3, 0, true)); // anomalous at P, must not be consumed
+            }
+
+            for (std::int64_t ms = 0; ms < 1005; ms += 5)
+            {
+                CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+            }
+            eng.stopped_at(at(1005ms));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code.empty());
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code.empty());
+        }
+        // Offset 805ms: missing 905ms step -> scenario-missing-sample.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_off, 5ms, port, {}, nullptr, at(1005ms));
+            std::vector<EnginePeer> peers = connected_peers(sc_off);
+            const std::size_t door = participant_index(sc_off, "Door");
+            peers[door].first_step = at(805ms);
+            eng.begin(peers);
+
+            eng.sample(door, make_snap(at(805ms), 1, 0, false));
+            // 905ms dropped!
+
+            for (std::int64_t ms = 0; ms < 1005; ms += 5)
+            {
+                CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+            }
+            eng.stopped_at(at(1005ms));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+        // Offset 805ms: [810ms, 905ms) has N_exp == 0 -> unseen-var Failed at 905ms.
+        {
+            const Scenario sc_off_unseen = read(kHead +
+                                                    "  - at_ms: 810\n"
+                                                    "    ramp: { Body.level: { from: 0, to: 10, over_ms: 95 } }\n"
+                                                    "    expect: { Door.lamp: false }\n",
+                                                cat);
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_off_unseen, 5ms, port, {}, nullptr, at(905ms));
+            std::vector<EnginePeer> peers = connected_peers(sc_off_unseen);
+            const std::size_t door = participant_index(sc_off_unseen, "Door");
+            peers[door].first_step = at(805ms);
+            eng.begin(peers);
+
+            eng.sample(door, make_snap(at(805ms), 1, 0, false));
+
+            for (std::int64_t ms = 0; ms < 905; ms += 5)
+            {
+                CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+            }
+            eng.stopped_at(at(905ms));
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].status == StepStatus::Failed);
+            CHECK(eng.run().steps[0].code == "scenario-failed");
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(905ms)));
+        }
     }
 
     // 3. superseded() after incomplete_observation() clears both run_ and Unfinished step diagnostics consistently.

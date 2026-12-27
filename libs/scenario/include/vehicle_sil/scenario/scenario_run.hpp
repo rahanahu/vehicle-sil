@@ -700,7 +700,6 @@ private:
     [[nodiscard]] bool is_disconnect_only_failure(const ScenarioStep& step, const TimelineFailure& failure,
                                                   std::optional<SimTime> since,
                                                   std::optional<SimTime> authoritative_at = std::nullopt) const noexcept;
-    [[nodiscard]] bool should_skip_final_boundary_close(const Watch& watch, SimTime p) const noexcept;
     void populate_watch_participants(Watch& watch, const ScenarioStep& step) const;
     void open_watch(Watch& watch);
     /// True if a write to `variable` at `at` applies before `stop_at_` (or no `stop_at_` is set).
