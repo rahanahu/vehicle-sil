@@ -582,12 +582,19 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
                 }
                 else
                 {
-                    const bool new_ready_link = link && link->state == control_silkit::LinkState::Connected &&
-                                                link->ready && link->connection_id != 0 &&
-                                                link->connection_id != op.prior_connection_id &&
-                                                !link->incarnation.empty() &&
-                                                link->incarnation != op.prior_incarnation;
-                    if (is_running(peer) && new_ready_link)
+                    const bool new_connected_link = link && link->state == control_silkit::LinkState::Connected &&
+                                                    link->connection_id != 0 &&
+                                                    link->connection_id != op.prior_connection_id &&
+                                                    !link->incarnation.empty() &&
+                                                    link->incarnation != op.prior_incarnation;
+                    if (new_connected_link && !link->ready && now < op.deadline)
+                    {
+                        // Re-probe unready links on the watch poll cadence so a paused or
+                        // zero-ECU-paused late join recovers if the initial on_hello() probe was
+                        // dropped before SIL Kit finished matching the command topic.
+                        static_cast<void>(transport.probe(run.name));
+                    }
+                    if (is_running(peer) && new_connected_link && link->ready)
                     {
                         bool child_exited = false;
                         control::ConnectionId committed_h = 0;

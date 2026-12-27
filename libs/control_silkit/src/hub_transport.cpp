@@ -885,6 +885,26 @@ std::optional<LinkInfo> HubTransport::link(std::string_view participant) const
     return it->second;
 }
 
+bool HubTransport::probe(std::string_view participant)
+{
+    std::shared_ptr<State::Link> active;
+    {
+        const std::lock_guard lock(state_->mutex);
+        const auto curr_it = state_->current.find(participant);
+        if (curr_it == state_->current.end())
+        {
+            return false;
+        }
+        const auto sess_it = state_->sessions.find(curr_it->second);
+        if (sess_it == state_->sessions.end() || sess_it->second == nullptr || sess_it->second->info.ready)
+        {
+            return false;
+        }
+        active = sess_it->second;
+    }
+    return active->probe();
+}
+
 bool HubTransport::with_ready_link(
     std::string_view participant, control::ConnectionId expected_connection,
     const std::function<void(control::ConnectionId, std::string_view)>& fn) const

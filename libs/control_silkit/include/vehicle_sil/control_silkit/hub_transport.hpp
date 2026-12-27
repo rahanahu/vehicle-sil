@@ -179,6 +179,10 @@ public:
     [[nodiscard]] std::vector<LinkInfo> links() const;
     /// Latest LinkInfo for `participant` if a hello from that name was seen, else nullopt.
     [[nodiscard]] std::optional<LinkInfo> link(std::string_view participant) const;
+    /// Sends a non-blocking readiness probe to `participant` if it currently has a connected,
+    /// not-yet-ready link. Returns true iff a probe was published; returns false when absent,
+    /// ended, already ready, or closed. Safe from any non-handler thread.
+    [[nodiscard]] bool probe(std::string_view participant);
     /// Invokes `fn(connection_id, incarnation)` while holding the transport's handler lock
     /// (serializing receive handlers, final-word `end()`, lifecycle-Error `end()`, same-name
     /// hello replacement, and transport close) if and only if the transport is open and

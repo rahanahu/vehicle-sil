@@ -34,6 +34,7 @@
 
 #include <silkit/SilKit.hpp>
 #include <silkit/config/IParticipantConfiguration.hpp>
+#include <silkit/services/orchestration/string_utils.hpp>
 #include <silkit/services/pubsub/IDataPublisher.hpp>
 
 #include <algorithm>
@@ -46,6 +47,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -425,7 +427,7 @@ struct WatchHarness
     {
     }
 
-    void start_initial_children_and_controller(std::vector<InProcessEcu*> ecus)
+    void start_initial_children_and_controller(std::vector<InProcessEcu*> ecus, std::string_view label = {})
     {
         CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
         for (InProcessEcu* e : ecus)
@@ -437,17 +439,74 @@ struct WatchHarness
         {
             e->join_start();
         }
+        std::vector<std::string> names;
+        names.reserve(ecus.size());
+        for (InProcessEcu* e : ecus)
+        {
+            names.push_back(e->runtime->name());
+        }
+        const control_silkit::HelloReport hellos = transport->wait_for_hellos(
+            names, std::chrono::steady_clock::now() + scaled_timeout(30s));
+
+        const auto link_state_text = [](control_silkit::LinkState state) -> const char* {
+            switch (state)
+            {
+            case control_silkit::LinkState::Connected:
+                return "Connected";
+            case control_silkit::LinkState::VersionMismatch:
+                return "VersionMismatch";
+            case control_silkit::LinkState::Ended:
+                return "Ended";
+            }
+            return "Unknown";
+        };
+        const auto fail_with_diag = [&](const InProcessEcu& ecu, const std::string& reason) {
+            const std::string name = ecu.runtime->name();
+            const auto link = transport->link(name);
+            const PeerStatus peer = controller->runtime().peer_status(name);
+            const std::string step_err = ecu.runtime->step_error();
+            const auto ctrl_now_ns = controller->runtime().now().time_since_epoch().count();
+            std::ostringstream os;
+            os << "start_initial_children_and_controller";
+            if (!label.empty())
+            {
+                os << " [" << label << "]";
+            }
+            os << " failed for '" << name << "': " << reason
+               << "; runtime_state=" << SilKit::Services::Orchestration::to_string(ecu.runtime->state())
+               << ", step_error='" << step_err << "'"
+               << ", steps=" << ecu.steps.load(std::memory_order_relaxed)
+               << ", peer_status="
+               << (peer.state ? SilKit::Services::Orchestration::to_string(*peer.state) : std::string("none"))
+               << ", controller_now_ns=" << ctrl_now_ns;
+            if (link)
+            {
+                os << ", link={state=" << link_state_text(link->state) << ", ready=" << (link->ready ? "true" : "false")
+                   << ", conn=" << link->connection_id << ", inc='" << link->incarnation << "'}";
+            }
+            else
+            {
+                os << ", link=none";
+            }
+            os << ", hellos={connected=" << hellos.connected.size() << ", missing=" << hellos.missing.size()
+               << ", ended=" << hellos.ended.size() << ", mismatched=" << hellos.mismatched.size() << "}";
+            throw vehicle_sil::unit::Failure(os.str());
+        };
+
         for (InProcessEcu* e : ecus)
         {
             const std::string name = e->runtime->name();
-            CHECK(eventually([&] {
-                const auto link = transport->link(name);
-                return link && link->state == control_silkit::LinkState::Connected && link->ready;
-            }, 30s));
+            if (!e->runtime->step_error().empty())
+            {
+                fail_with_diag(*e, "participant reported non-empty step_error");
+            }
+            const auto link = transport->link(name);
+            if (!link || link->state != control_silkit::LinkState::Connected || !link->ready)
+            {
+                fail_with_diag(*e, "control link did not become Connected && ready");
+            }
             const auto slot = participants.find_participant_index(name);
             CHECK(slot.has_value());
-            const auto link = transport->link(name);
-            CHECK(link.has_value());
             participants.record_startup_incarnation(*slot, link->incarnation);
             outcome.participants[*slot].startup_connection_id = link->connection_id;
             outcome.participants[*slot].control = ControlLink::Connected;
@@ -1591,12 +1650,14 @@ TEST_CASE(run_late_join_sole_optional_exit_during_unconfirmed_start)
                                    .required = false,
                                });
 
-        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+        WatchHarness h(check, dir.path, /*start_paused=*/true, std::nullopt,
                        static_cast<int>(scaled_timeout(15s).count()),
                        static_cast<int>(scaled_timeout(15s).count()));
         auto base_ecu = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
         auto opt_ecu = std::make_unique<InProcessEcu>("Opt", h.registry.uri, /*wait_for_controller=*/true);
-        h.start_initial_children_and_controller({base_ecu.get(), opt_ecu.get()});
+        h.start_initial_children_and_controller({base_ecu.get(), opt_ecu.get()}, "sole_opt_fail");
+        CHECK(h.controller->wait_until_paused(scaled_timeout(15s)) == std::optional<SimTime>(SimTime{}));
+        h.controller->resume();
         const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
         const std::string base_inc = std::string(h.participants.active_incarnation(0));
         const long opt_pid = vehicle_sil::test::read_pid(process::utf8_from_path(opt_pid_file), 20s);
@@ -1661,12 +1722,14 @@ TEST_CASE(run_late_join_sole_optional_exit_during_unconfirmed_start)
                                    .required = false,
                                });
 
-        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+        WatchHarness h(check, dir.path, /*start_paused=*/true, std::nullopt,
                        static_cast<int>(scaled_timeout(15s).count()),
                        static_cast<int>(scaled_timeout(15s).count()));
         auto base_ecu = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
         auto opt_ecu = std::make_unique<InProcessEcu>("Opt", h.registry.uri, /*wait_for_controller=*/true);
-        h.start_initial_children_and_controller({base_ecu.get(), opt_ecu.get()});
+        h.start_initial_children_and_controller({base_ecu.get(), opt_ecu.get()}, "sole_opt_commit");
+        CHECK(h.controller->wait_until_paused(scaled_timeout(15s)) == std::optional<SimTime>(SimTime{}));
+        h.controller->resume();
         const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
         const std::string base_inc = std::string(h.participants.active_incarnation(0));
         const long opt_pid = vehicle_sil::test::read_pid(process::utf8_from_path(opt_pid_file), 20s);
