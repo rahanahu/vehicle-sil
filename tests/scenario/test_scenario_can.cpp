@@ -1699,3 +1699,360 @@ steps:
         CHECK(engine.run().status == ScenarioStatus::Passed);
     }
 }
+
+TEST_CASE(scenario_can_fractional_10_8ms_raw_and_j1939_single_and_tp_evidence_and_timeline)
+{
+    auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
+    ScenarioCatalog cat;
+    control::VariableInfo lvl;
+    lvl.name = "level";
+    lvl.type = control::ValueType::Integer;
+    lvl.causality = control::Causality::Input;
+    cat.push_back(CatalogParticipant{"Body", "", 500us, {lvl}});
+
+    const auto make_snap = [](SimTime t, std::int64_t val, std::uint64_t seq) {
+        control::Snapshot snap;
+        snap.time = t;
+        snap.sequence = seq;
+        snap.values = {control::Value{val}};
+        return std::make_shared<const control::Snapshot>(std::move(snap));
+    };
+
+    // 1. Raw CAN at 10.8 ms, J1939 single-frame at 10.8 ms, and J1939 multi-frame TP
+    // (started_at = 10.2 ms, last DT at = 10.5 ms, ack_at = observable_at = 10.8 ms)
+    // verified across tick = 0.5 ms, 1 ms, and 10 ms against 10 ms / 10.5 ms / 11 ms samples.
+    for (const SimDuration tick : {SimDuration{500us}, SimDuration{1ms}, SimDuration{10ms}})
+    {
+        // (a) Raw CAN at 10.8 ms (passing + timeline ordering vs 10 ms, 10.5 ms, 11 ms samples).
+        {
+            const std::string yaml = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: bus.yaml
+steps:
+  - at_ms: 0
+    within_ms: 20
+    expect_can:
+      network: CAN1
+      raw: { message: RawStd11 }
+      match: first
+      expect:
+        Counter: 7
+)";
+            const Scenario s = *read_scenario(yaml, cat, ctx).scenario;
+            TimelineRecord record(s);
+            NullPort port;
+            ScenarioEngine engine(s, tick, port, {}, &record);
+            EnginePeer peer;
+            peer.connected = true;
+            peer.schema = {lvl};
+            engine.begin({peer});
+
+            engine.sample(0, make_snap(SimTime{} + 10ms, 10, 1));
+            engine.sample(0, make_snap(SimTime{} + 10500us, 15, 2));
+            engine.sample(0, make_snap(SimTime{} + 11ms, 20, 3));
+
+            CanObservation obs;
+            obs.network = "CAN1";
+            obs.kind = can_codec::MatchKind::Raw;
+            obs.started_at = obs.at = obs.observable_at = SimTime{} + 10800us;
+            obs.seq = 42;
+            obs.can_id = 0x123;
+            obs.extended = false;
+            obs.payload = {7, 0, 0, 0, 0, 0, 0, 0};
+            engine.can_observation(obs);
+
+            bool over = false;
+            for (SimTime p{}; p <= SimTime{} + 30ms && !over; p += tick)
+            {
+                over = engine.tick(p);
+            }
+            CHECK(over);
+            CHECK(engine.run().status == ScenarioStatus::Passed);
+            CHECK(engine.run().steps[0].at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(engine.run().steps[0].can_evidence.has_value());
+            const CanEvidence& ev = *engine.run().steps[0].can_evidence;
+            CHECK(ev.at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(!ev.started_at.has_value());
+            CHECK(ev.observable_at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(!ev.ack_at.has_value());
+            CHECK(ev.seq == std::optional<std::uint64_t>(42));
+            CHECK(record.recorded_to() == std::optional<SimTime>(SimTime{} + 10800us));
+        }
+
+        // (b) J1939 single-frame at 10.8 ms (mismatch verifies ms_text == "10.8" and exact CanEvidence).
+        {
+            const std::string yaml = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: bus.yaml
+steps:
+  - at_ms: 0
+    within_ms: 20
+    expect_can:
+      network: CAN1
+      j1939: { message: SpeedResp }
+      match: first
+      expect:
+        Speed: 3469
+)";
+            const Scenario s = *read_scenario(yaml, cat, ctx).scenario;
+            NullPort port;
+            ScenarioEngine engine(s, tick, port);
+            engine.begin({});
+            engine.can_observation(make_speed_obs("CAN1", SimTime{} + 10800us, 1200));
+
+            bool over = false;
+            for (SimTime p{}; p <= SimTime{} + 30ms && !over; p += tick)
+            {
+                over = engine.tick(p);
+            }
+            CHECK(over);
+            CHECK(engine.run().status == ScenarioStatus::Failed);
+            CHECK(engine.run().steps[0].at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(engine.run().steps[0].message.find("at 10.8 ms") != std::string::npos);
+            CHECK(engine.run().steps[0].can_evidence.has_value());
+            CHECK(engine.run().steps[0].can_evidence->at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(engine.run().steps[0].can_evidence->observable_at == std::optional<SimTime>(SimTime{} + 10800us));
+        }
+
+        // (c) J1939 multi-frame TP: started_at = 10.2 ms, last DT at = 10.5 ms, ack_at = observable_at = 10.8 ms.
+        {
+            const std::string yaml = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: bus.yaml
+steps:
+  - at_ms: 10
+    expect:
+      Body.level: 10
+  - at_ms: 10
+    within_ms: 20
+    expect_can:
+      network: CAN1
+      j1939: { message: LongBamMsg }
+      match: first
+      expect:
+        HighWord: 200
+)";
+            const Scenario s = *read_scenario(yaml, cat, ctx).scenario;
+            TimelineRecord record(s);
+            NullPort port;
+            ScenarioEngine engine(s, tick, port, {}, &record);
+            EnginePeer peer;
+            peer.connected = true;
+            peer.schema = {lvl};
+            engine.begin({peer});
+
+            engine.sample(0, make_snap(SimTime{} + 10ms, 10, 1));
+            engine.sample(0, make_snap(SimTime{} + 10500us, 15, 2));
+            engine.sample(0, make_snap(SimTime{} + 11ms, 20, 3));
+
+            CanObservation tp;
+            tp.network = "CAN1";
+            tp.kind = can_codec::MatchKind::J1939;
+            tp.started_at = SimTime{} + 10200us;
+            tp.at = SimTime{} + 10500us;
+            tp.ack_at = SimTime{} + 10800us;
+            tp.observable_at = SimTime{} + 10800us;
+            tp.seq = 100;
+            tp.last_seq = 104;
+            tp.pgn = 0xFF20;
+            tp.sa = 0x11;
+            tp.da = 0x22;
+            tp.payload.assign(20, 0);
+            // HighWord at start_bit 96 (bytes 12..13), scale 0.5 -> raw 400 (0x0190) = 200 kPa.
+            tp.payload[12] = 0x90;
+            tp.payload[13] = 0x01;
+            tp.transfer_status = can_codec::TransferStatus::Complete;
+            engine.can_observation(tp);
+
+            bool over = false;
+            for (SimTime p{}; p <= SimTime{} + 30ms && !over; p += tick)
+            {
+                over = engine.tick(p);
+            }
+            CHECK(over);
+            CHECK(engine.run().status == ScenarioStatus::Passed);
+            CHECK(engine.run().steps[1].at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(engine.run().steps[1].can_evidence.has_value());
+            const CanEvidence& ev = *engine.run().steps[1].can_evidence;
+            CHECK(ev.started_at == std::optional<SimTime>(SimTime{} + 10200us));
+            CHECK(ev.at == std::optional<SimTime>(SimTime{} + 10500us));
+            CHECK(ev.ack_at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(ev.observable_at == std::optional<SimTime>(SimTime{} + 10800us));
+            CHECK(ev.seq == std::optional<std::uint64_t>(100));
+            CHECK(ev.last_seq == std::optional<std::uint64_t>(104));
+            CHECK(record.recorded_to() == std::optional<SimTime>(SimTime{} + 10800us));
+            // Body variable series must preserve 10 ms and 10.5 ms samples in order, excluding 11 ms (> 10.8 ms).
+            CHECK(record.series()[0].sampled);
+            const auto& sampled = record.series()[0].samples;
+            CHECK_EQ(sampled.size(), std::size_t{2});
+            CHECK(sampled[0].first == SimTime{} + 10ms);
+            CHECK(sampled[1].first == SimTime{} + 10500us);
+            CHECK(record.series()[0].last_sample == std::optional<SimTime>(SimTime{} + 10500us));
+        }
+    }
+}
+
+TEST_CASE(scenario_can_fractional_10_8ms_match_first_ng_suppresses_11ms_and_12ms_writes)
+{
+    auto ctx = can_context({{"bus.yaml", kTestCodecYaml}});
+    ScenarioCatalog cat;
+    control::VariableInfo lvl;
+    lvl.name = "level";
+    lvl.type = control::ValueType::Integer;
+    lvl.causality = control::Causality::Input;
+    cat.push_back(CatalogParticipant{"Body", "", 1ms, {lvl}});
+
+    struct CountingPort final : public ScenarioPort
+    {
+        std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at) override
+        {
+            const std::uint64_t ticket = ++next_ticket;
+            control::OperationResult op;
+            op.seq = ticket;
+            op.request.writes = writes;
+            op.request.at = at;
+            op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, at, false, "",
+                                                       static_cast<std::uint32_t>(writes.size())});
+            results[ticket] = std::move(op);
+            written_times.push_back(at);
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            const auto it = results.find(ticket);
+            return it == results.end() ? std::nullopt : std::optional<control::OperationResult>(it->second);
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+        std::uint64_t next_ticket = 0;
+        std::map<std::uint64_t, control::OperationResult> results;
+        std::vector<SimTime> written_times;
+    };
+
+    const auto make_raw = [](SimTime at, std::uint8_t counter) {
+        CanObservation obs;
+        obs.network = "CAN1";
+        obs.kind = can_codec::MatchKind::Raw;
+        obs.started_at = obs.at = obs.observable_at = at;
+        obs.can_id = 0x123;
+        obs.extended = false;
+        obs.payload = {counter, 0, 0, 0, 0, 0, 0, 0};
+        return obs;
+    };
+
+    const auto run_case = [&](SimDuration tick, std::uint8_t counter) {
+        const std::string yaml = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: bus.yaml
+inputs:
+  Body.level:
+    dither: { triangle: { amplitude: 2, period_ms: 4 } }
+steps:
+  - at_ms: 0
+    set:
+      Body.level: 10
+  - at_ms: 0
+    within_ms: 20
+    expect_can:
+      network: CAN1
+      raw: { message: RawStd11 }
+      match: first
+      expect:
+        Counter: 7
+  - after_ms: 0
+    set:
+      Body.level: 80
+)";
+        const ScenarioRead parsed = read_scenario(yaml, cat, ctx);
+        CHECK(parsed.scenario.has_value());
+        const Scenario& s = *parsed.scenario;
+        CountingPort port;
+        ScenarioEngine engine(s, tick, port);
+        EnginePeer peer;
+        peer.connected = true;
+        peer.schema = {lvl};
+        engine.begin({peer});
+
+        bool delivered = false;
+        for (SimTime p{}; p <= SimTime{} + 25ms; p += tick)
+        {
+            if (!delivered && SimTime{} + 10800us < p)
+            {
+                engine.can_observation(make_raw(SimTime{} + 10800us, counter));
+                delivered = true;
+            }
+            auto req = engine.tick_begin(p);
+            if (!req)
+            {
+                if (engine.over())
+                {
+                    break;
+                }
+            }
+            else
+            {
+                if (req->can && !delivered && SimTime{} + 10800us <= p)
+                {
+                    engine.can_observation(make_raw(SimTime{} + 10800us, counter));
+                    delivered = true;
+                }
+                ScenarioEngine::SettleRequest next;
+                if (engine.tick_after_settle(p, &next))
+                {
+                    break;
+                }
+                CHECK(!next.needed());
+            }
+        }
+        return std::make_pair(engine.run(), port.written_times);
+    };
+
+    const auto has_write_at = [](const std::vector<SimTime>& times, SimTime target) {
+        return std::find(times.begin(), times.end(), target) != times.end();
+    };
+
+    // Case 1: tick = 0.2 ms -> 10.8 ms match:first NG suppresses 11 ms write (dither & step 2); passing control applies 11 ms write.
+    {
+        const auto [ng_run, ng_writes] = run_case(200us, 9);
+        CHECK(ng_run.status == ScenarioStatus::Failed);
+        CHECK(ng_run.steps[1].status == StepStatus::Failed);
+        CHECK(ng_run.steps[1].at == std::optional<SimTime>(SimTime{} + 10800us));
+        CHECK(ng_run.steps[1].message.find("at 10.8 ms") != std::string::npos);
+        CHECK(ng_run.steps[2].status == StepStatus::NotRun);
+        CHECK(!ng_run.steps[2].issued);
+        CHECK(!has_write_at(ng_writes, SimTime{} + 11ms));
+
+        const auto [ok_run, ok_writes] = run_case(200us, 7);
+        CHECK(ok_run.status == ScenarioStatus::Passed);
+        CHECK(ok_run.steps[1].status == StepStatus::Passed);
+        CHECK(ok_run.steps[1].at == std::optional<SimTime>(SimTime{} + 10800us));
+        CHECK(ok_run.steps[2].status == StepStatus::Passed);
+        CHECK(ok_run.steps[2].at == std::optional<SimTime>(SimTime{} + 11ms));
+        CHECK(has_write_at(ok_writes, SimTime{} + 11ms));
+    }
+
+    // Case 2: tick = 1 ms -> 10.8 ms match:first NG suppresses 12 ms write; passing control applies 12 ms write.
+    {
+        const auto [ng_run, ng_writes] = run_case(1ms, 9);
+        CHECK(ng_run.status == ScenarioStatus::Failed);
+        CHECK(ng_run.steps[1].status == StepStatus::Failed);
+        CHECK(ng_run.steps[1].at == std::optional<SimTime>(SimTime{} + 10800us));
+        CHECK(ng_run.steps[2].status == StepStatus::NotRun);
+        CHECK(!ng_run.steps[2].issued);
+        CHECK(!has_write_at(ng_writes, SimTime{} + 12ms));
+
+        const auto [ok_run, ok_writes] = run_case(1ms, 7);
+        CHECK(ok_run.status == ScenarioStatus::Passed);
+        CHECK(ok_run.steps[2].status == StepStatus::Passed);
+        CHECK(ok_run.steps[2].at == std::optional<SimTime>(SimTime{} + 12ms));
+        CHECK(has_write_at(ok_writes, SimTime{} + 12ms));
+    }
+}

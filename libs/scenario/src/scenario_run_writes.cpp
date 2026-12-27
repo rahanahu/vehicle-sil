@@ -1690,12 +1690,14 @@ void ScenarioEngine::settle_at(SimTime p)
     }
 }
 
-void ScenarioEngine::judge(SimTime p)
+void ScenarioEngine::judge(SimTime p, bool inclusive)
 {
     while (phase_ == Phase::Running && !sent_.empty())
     {
         // In the order sent; the judge times of one participant's writes follow that order.
-        const auto it = std::find_if(sent_.begin(), sent_.end(), [p](const Write& w) { return w.judge <= p; });
+        const auto it = std::find_if(sent_.begin(), sent_.end(), [this, p, inclusive](const Write& w) {
+            return w.judge <= p || (inclusive && !w.writes.empty() && applied_step(w) <= p);
+        });
         if (it == sent_.end())
         {
             return;
