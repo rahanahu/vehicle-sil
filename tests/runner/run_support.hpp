@@ -1,52 +1,29 @@
 // SPDX-License-Identifier: MIT
 //
-// The participants and runs that the tests of the run's judgement (assess_run()) build: what the
-// run saw, made up. Shared by the run's own tests (tests/runner) and by the tests of the report
-// of the launcher's library (tests/launch), which read the same runs through the outputs.
+// Shared pure fixtures and helpers for runner unit tests in tests/runner/: synthetic run outcomes
+// for assess_run(), temporary directories, file text reading, and a no-op RunEvents base.
 
 #pragma once
 
 #include "launch_test_util.hpp"
 
-#include "vehicle_sil/runner/detail/run_detail.hpp"
-
-#include "vehicle_sil/config/detail/check_words.hpp"
-#include "vehicle_sil/runner/detail/run_close.hpp"
-#include "run_connection.hpp"
-#include "run_notes.hpp"
-#include "vehicle_sil/runner/detail/run_samples.hpp"
-#include "vehicle_sil/runner/detail/run_start_limit.hpp"
-#include "silkit_test_util.hpp"
-
-#include "vehicle_sil/control/hub.hpp"
-#include "vehicle_sil/control_silkit/hub_transport.hpp"
-#include "vehicle_sil/core/participant_runtime.hpp"
-#include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
+#include "vehicle_sil/runner/run_outcome.hpp"
 
-#include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <future>
-#include <initializer_list>
 #include <iterator>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <system_error>
+#include <utility>
 #include <vector>
-
-#ifndef _WIN32
-#include <csignal>
-#endif
 
 namespace vehicle_sil::runner::test::run_support {
 
