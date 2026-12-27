@@ -170,6 +170,8 @@ public:
         const std::uint64_t ticket = ++tickets_;
         control::OperationResult op;
         op.seq = ticket;
+        op.request.writes = writes;
+        op.request.at = time;
         std::map<std::string, std::uint32_t> positions; // by peer: of the next write in its command
         for (const auto& w : writes)
         {
