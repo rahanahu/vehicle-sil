@@ -74,7 +74,7 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 
 | Name | Location |
 |---|---|
-| `ControlServer`, `CanQuerySource` (`GetCanSummary`, `QueryCanFrames`, `GetCanBuckets`, `GetCanLatest`) | `control_grpc/server.hpp`, `src/control_service.cpp`, `src/auth.cpp` |
+| `ControlServer`, `PeerControl` (`StartPeer`, `StopPeer`), `CanQuerySource` (`GetCanSummary`, `QueryCanFrames`, `GetCanBuckets`, `GetCanLatest`) | `control_grpc/server.hpp`, `src/control_service.cpp`, `src/auth.cpp` |
 | Python SDK package (`dependencies = []`, `python -S` safe) | `python/pyproject.toml` |
 | Type-safe simulation time (`SimTime`, `ms`, `s`, `ns`, stdlib-only) | `python/vehicle_sil_control/sim_time.py` |
 | Config/scenario check wrapper over `vehicle_sil_launch check --json` (`check_config`, `CheckResult`, stdlib-only) | `python/vehicle_sil_control/check.py` |
@@ -219,8 +219,8 @@ The Python stubs are generated in the test build (`python -m vehicle_sil_control
 
 Where to change:
 
-- `libs/launch/src/endpoints/control_server.cpp`: reads and checks what the request names for `--control` (`RunHost::control` in `launch/request.hpp`; the usage errors), and the server, made from the checked `ServerOptions` (including `LaunchCanQuerySource` bridging `ControlEndpoint::set_can_log()` to `scenario::CanRingLog`). `tools/launch/main.cpp` only copies the arguments into the request; in a build without the Control Server it refuses `--control`, and the library has `src/endpoints/control_server_none.cpp` instead
-- `launch::ControlEndpoint` (`launch/run.hpp`); `run_file()` in `libs/launch/src/usecases/run_file.cpp` makes the Server before the check (`make_control_server_of_run()` in `src/endpoints/run_control_server.hpp`), starts it between `Runner::prepare()` and `Runner::run()`, and ends it when it returns; the caller destroys it after the result (`RunReport::ended_control_server`). `RunLent::control_endpoint` lends a server of the caller's own instead (the tests')
+- `libs/launch/src/endpoints/control_server.cpp`: reads and checks what the request names for `--control` (`RunHost::control` in `launch/request.hpp`; the usage errors), and the server, made from the checked `ServerOptions` (including `LaunchCanQuerySource` bridging `ControlEndpoint::set_can_log()` to `scenario::CanRingLog`, and `LaunchPeerControl` translating `control_grpc::PeerControl` onto `launch::PeerControlOps`). `tools/launch/main.cpp` only copies the arguments into the request; in a build without the Control Server it refuses `--control`, and the library has `src/endpoints/control_server_none.cpp` instead
+- `launch::ControlEndpoint` and `launch::PeerControlOps` (`launch/run.hpp`); `execute_planned_run()` in `libs/launch/src/usecases/run_file.cpp` installs `make_launch_peer_control_ops()` (`libs/launch/src/usecases/peer_start.cpp`, backed by `PeerControlState` and `runner::detail::ActiveOccupantsTable`) via `set_peer_control()` before `start()` and detaches it before Runner/RunControls teardown; `run_file()` makes the Server before the check (`make_control_server_of_run()` in `src/endpoints/run_control_server.hpp`), starts it between `Runner::prepare()` and `Runner::run()`, and ends it when it returns; the caller destroys it after the result (`RunReport::ended_control_server`). `RunLent::control_endpoint` lends a server of the caller's own instead (the tests')
 - `hold_before_start()`, `inspect()` and `wait_paused()` of `TimeCommands`
 - `ServerOptions::external_hub`
 - `python/pyproject.toml`, `python/vehicle_sil_control/protocol.py` and `python/vehicle_sil_control/grpc_helpers.py` (shared with `gui/server`)
@@ -243,7 +243,7 @@ Rules:
 
 Tests:
 
-- `control_server.launcher`, `control_server.serve_unit`, `control_server.serve_client`, `control_server.example_write_before_start`, `control_server.example_pause_and_step`, `control_server.example_serve_runs`
+- `control_server.control_server_peer_control_*`, `launch_late_join.real_grpc_*`, `control_server.launcher`, `control_server.serve_unit`, `control_server.serve_client`, `control_server.example_write_before_start`, `control_server.example_pause_and_step`, `control_server.example_serve_runs`
 - `^launch\.` (`TimeCommands`)
 - `launch_run.time_usage` (argument errors)
 

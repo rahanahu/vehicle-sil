@@ -1214,6 +1214,18 @@ bool is_invalid_argument_finding_code(std::string_view code) noexcept
     return code == "usage" || code.rfind("initial-input-", 0) == 0;
 }
 
+/// Normalizes preparation/revalidation finding codes for registered peer-control RPCs so active
+/// duplicate-start rejections consistently report "already-active" across pre-describe,
+/// revalidation, and runner intake paths.
+std::string normalize_peer_control_reason(std::string code)
+{
+    if (code == "name-conflict")
+    {
+        return "already-active";
+    }
+    return code;
+}
+
 PeerControlStartOutcome map_start_outcome(const runner::PeerStartOutcome& out, bool strict)
 {
     PeerControlStartOutcome res;
@@ -1264,7 +1276,7 @@ PeerControlStartOutcome map_start_outcome(const runner::PeerStartOutcome& out, b
     case runner::PeerStartRejection::RevalidationFailed:
         return PeerControlStartOutcome{
             PeerControlStatus::Refused,
-            first_finding_code(out.decision.findings, strict, "revalidation-failed"),
+            normalize_peer_control_reason(first_finding_code(out.decision.findings, strict, "revalidation-failed")),
             first_finding_message(out.decision.findings, strict, detail),
             {},
             0,
@@ -1466,7 +1478,7 @@ public:
             {
                 return PeerControlStartOutcome{PeerControlStatus::InvalidArgument, {}, msg, {}, 0, {}};
             }
-            return refused(code, msg);
+            return refused(normalize_peer_control_reason(code), msg);
         }
 
         auto op = std::make_shared<PendingPeerOp<runner::PeerStartOutcome>>();

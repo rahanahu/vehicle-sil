@@ -131,15 +131,15 @@ In a scenario run (`--scenario`) or while a dynamic scenario (`run_scenario` on 
 | Call | During scenario replay | After `after_scenario: "pause"` handover or dynamic `scenario_result` |
 |---|---|---|
 | Read and wait calls, `Stop` | Work as usual. | Work as usual. |
-| Write calls (`Write`, `ForgetPeer`) | Rejected with `FAILED_PRECONDITION` (`vehicle-sil-reason`: `scenario-running`). | Unlocked on the same Run (`handed_over: true` after handover; `scenario: false` after `scenario_result`), and work as in a run without a scenario. |
+| Write calls (`Write`, `WriteBound`, `ForgetPeer`, `StartPeer`, `StopPeer`) | Rejected with `FAILED_PRECONDITION` (`vehicle-sil-reason`: `scenario-running`). | Unlocked on the same Run (`handed_over: true` after handover; `scenario: false` after `scenario_result`), and work as in a run without a scenario. |
 | Calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) | Work as in a run without a scenario (launcher feature `scenario-time`). They do not change the result of the scenario. | Work as usual (`Step`, `RunUntil`, `Resume` advance from the paused handover step, or free-run continues after `scenario_result`). |
 
 `vehicle-sil-reason` in the trailing metadata (value `scenario-running`) identifies the rejection of a write before handover. For the table of calls and the guarantees, see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control).
 
 Handover rules:
 
-- When `"after_scenario": "pause"` is requested and the scenario passes without a concurrent stop or abort, the launcher atomically pauses the simulation at the scenario's end controller step (`over_at_ms`), keeps the same Run (`PingReply.run` / `RunHandle`) and ECU state, emits `state` with `handed_over: true` and `scenario_over_at_ms`, and unlocks `Write` and `ForgetPeer` while the run stays open. Even at `speed: "max"`, time remains paused at that step until `Step`, `RunUntil`, or `Resume`.
-- When `"after_scenario": "stop"` (the default) is used, or when the scenario fails (`scenario-failed`, `scenario-timeout`, `scenario-write`, `scenario-not-observed`), ends `incomplete` (`stop_at_ms`, `Stop`, `stop`, interrupt, `--timeout-ms`, participant failure), or races with a stop request, handover does **not** occur: `handed_over` remains `false`, `Write` and `ForgetPeer` stay refused with `scenario-running`, and the run ends.
+- When `"after_scenario": "pause"` is requested and the scenario passes without a concurrent stop or abort, the launcher atomically pauses the simulation at the scenario's end controller step (`over_at_ms`), keeps the same Run (`PingReply.run` / `RunHandle`) and ECU state, emits `state` with `handed_over: true` and `scenario_over_at_ms`, and unlocks `Write`, `WriteBound`, `ForgetPeer`, `StartPeer`, and `StopPeer` while the run stays open. Even at `speed: "max"`, time remains paused at that step until `Step`, `RunUntil`, or `Resume`.
+- When `"after_scenario": "stop"` (the default) is used, or when the scenario fails (`scenario-failed`, `scenario-timeout`, `scenario-write`, `scenario-not-observed`), ends `incomplete` (`stop_at_ms`, `Stop`, `stop`, interrupt, `--timeout-ms`, participant failure), or races with a stop request, handover does **not** occur: `handed_over` remains `false`, `Write`, `WriteBound`, `ForgetPeer`, `StartPeer`, and `StopPeer` stay refused with `scenario-running`, and the run ends.
 
 The scenario writes as the client `scenario`: its operations have `client` `scenario` (`Operation.client` in `Watch`, `GetOperation` and `WaitOperation`). This name is fixed. A watch that does not need the scenario's own operations (there can be one in every step) names it in `WatchRequest.operation_clients_excluded`: the operations of the clients in that list are not sent at all, and `Update.dropped` does not count them. An empty list sends every operation. The initial updates of a watch have no operations. A name matches `Operation.client` exactly: a gRPC client's `client` is `<name>@<the address of its connection>` and changes with each connection, so only a fixed name is useful in the list, and `scenario` is the only fixed name now. The GUI server's watch leaves out `scenario`. The Python client's `Control.watch()` has no argument for the list, so a Python watch receives the scenario's operations too.
 
@@ -296,8 +296,8 @@ The roles that calls require (for each call, see [List of calls](#list-of-calls)
 | Role | Allows |
 |---|---|
 | `viewer` | Reading only. |
-| `operator` | Controlling time and writing. |
-| `admin` | `Stop`. Only `admin` can call `Stop`. |
+| `operator` | Controlling time, writing, and starting or stopping individual peers (`StartPeer`, `StopPeer`). |
+| `admin` | Global `Stop`, and stopping the last live virtual ECU via `StopPeer` when doing so would end a time-locked run (`operator` is refused with `PERMISSION_DENIED` and trailing metadata `vehicle-sil-reason: admin-required`). |
 
 With `--control-audit-log <file>`, the launcher appends who changed what to the file, one line per call, beginning with `[run <ID>] ` (see [The run a call is for](#the-run-a-call-is-for)). If the file can no longer be written, the run goes on and those lines are lost.
 
@@ -524,7 +524,7 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 
 | gRPC | What it does | Python | CLI | Role |
 |---|---|---|---|---|
-| `Ping` | Returns the server version (`server_version`), the vehicle-sil release the server was built from (`vehicle_sil`) and the non-empty ID of its run (`run`). | `ping()` (returns `server_version`), `current_run()` (returns `run`) | None | `viewer` |
+| `Ping` | Returns the server version (`server_version`), the vehicle-sil release the server was built from (`vehicle_sil`), the non-empty ID of its run (`run`), and capability tokens (`features`, including `"bound-write-v1"` and, when individual peer control is active, `"peer-control-v1"`). | `ping()` (returns `server_version`), `current_run()` (returns `run`) | None | `viewer` |
 | `ListPeers` | Reads the list of peers and their variables. | `peers()`, `peer()` | `peers`, `show` | `viewer` |
 | `GetValues` | Reads the latest values of one peer. | `values()` | `show` | `viewer` |
 | `GetSnapshot` | Reads the time and values together. | `snapshot()` | `snapshot` | `viewer` |
@@ -541,6 +541,8 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 | `GetCanJ1939MessageDetail` | Reads the full reconstructed J1939 payload (1–1785 bytes when `complete`) and chronological constituent raw frames for canonical 1-based `first_seq` (with `evicted` / `partial_frames_evicted` reporting). | `get_can_j1939_message_detail()` | `j1939 --detail` (`timeline j1939 --detail` offline) | `viewer` |
 | `Write` | Writes variables. | `write()` (normal verified write), `low.submit_write()` (submit only) | `set` | `operator` |
 | `ForgetPeer` | Removes a disconnected peer. | `forget_peer()` | `forget` | `operator` |
+| `StartPeer` | Starts a defined standby or previously stopped peer mid-run with optional one-shot `initial_inputs` (advertised by `PingReply.features` containing `"peer-control-v1"`). | None | None | `operator` |
+| `StopPeer` | Stops one active peer bound by `WriteTarget` (`peer`, `connection_id`, optional `incarnation`) and returns once stopped (`forced` reports forced termination). | None | None | `operator` (`admin` if stopping the last live virtual ECU would end a time-locked run) |
 | `Pause` | Pauses immediately or schedules a pause at `at` (does not resume if already paused after start). | `sim.pause()` (immediate + real stop), `low.pause(at=...)` (acceptance / reservation) | `pause` (`--at-ms`, `--wait`) | `operator` |
 | `Resume` | Resumes (and clears any planned `pause_target`). | `sim.resume()` | `resume` | `operator` |
 | `Step` | Advances by the given time and stops (only while actually paused or in the initial hold, with no future `pause_target > now`). | `sim.step()` (advances + verifies real stop) | `step` | `operator` |
