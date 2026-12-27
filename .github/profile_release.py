@@ -47,14 +47,8 @@ def split(root: Path, lean: bool) -> list[str]:
     # Ranges are half-open, line numbers of da082fb0. Preserve every test body.
     groups = {
         "test_run_assessment.cpp": [(845, 1341), (1455, 1610), (1648, 2371), (2965, 2989)],
-        "test_run_timeline.cpp": [(356, 845), (2989, 3531)],
-        "test_run_catalog.cpp": [(3531, 4187)],
-        "test_run_initial_staging.cpp": [(4187, 4994)],
-        "test_run_optional_exit.cpp": [(4994, 5664)],
     }
     preamble = section(1, 97)
-    directory = section(97, 117) + "} // namespace\n\n"
-    assert directory.startswith("namespace {") and directory.count("StartBoundaryDirectory") == 3
     lean_preamble = "".join(
         lines[i - 1] for i in [1, 6, 7, 9, 11, 13, 14, 15, 17, 27, 28]
     ) + "\n#include <stdexcept>\n#include <utility>\n" + section(43, 65) + section(87, 97)
@@ -88,57 +82,18 @@ def split(root: Path, lean: bool) -> list[str]:
             moved.update(range(a, b))
             body += part
         intro = lean_preamble if lean and name == "test_run_assessment.cpp" else preamble
-        if "StartBoundaryDirectory" in body:
-            intro += directory
+        assert "StartBoundaryDirectory" not in body
         result[name] = intro + body.rstrip() + "\n"
     result[src.name] = "".join(line for i, line in enumerate(lines, 1) if i not in moved)
     def cases(s):
         return Counter(re.findall(r"^TEST_CASE\([^\n]+", s, re.M))
     assert cases(original) and cases(original) == cases("".join(result.values()))
-    assert all(cases(s) for s in result.values())
+    assert sum(cases(result[src.name]).values()) == 27
+    assert sum(cases(result["test_run_assessment.cpp"]).values()) == 40
     assert all(not (src.parent / name).exists() for name in groups)
     for name, content in result.items():
         (src.parent / name).write_text(content, encoding="utf-8")
     return list(groups)
-
-
-def extract(root: Path) -> list[str]:
-    folder = root / "tests" / "runner"
-    source = (folder / "run_support.hpp").read_text(encoding="utf-8")
-    ns = "namespace vehicle_sil::runner::test::run_support"
-    prefix, funcs = source.split("inline ParticipantRun participant(", 1)
-    funcs = "inline ParticipantRun participant(" + funcs.split("} // " + ns)[0]
-    matches = list(re.finditer(r"^inline ([^\n]+)\n(\{\n.*?^\})", funcs, re.M | re.S))
-    if len(matches) != 6 or funcs.count("inline ") != len(matches):
-        raise ValueError("Unexpected run_support.hpp test factories")
-    license_line = "// SPDX-License-Identifier: MIT\n\n"
-    end = "\n} // " + ns + "\n"
-    decls = license_line + '#pragma once\n\n#include "vehicle_sil/runner/run_outcome.hpp"\n#include <cstddef>\n\n'
-    decls += ns + " {\n\n"
-    impl = license_line + '#include "runner_factories.hpp"\n#include <utility>\n\n'
-    impl += ns + " {\n\nusing vehicle_sil::process::ExitStatus;\n\n"
-    for match in matches:
-        decls += match[1] + ";\n"
-        impl += match[1].replace("bool required = true", "bool required") + "\n" + match[2] + "\n\n"
-    # Preserve all transitive test includes, but keep them out of the new translation unit.
-    wrapper = prefix.rstrip() + "\n" + end + '\n#include "runner_factories.hpp"\n'
-    generated = {"runner_factories.hpp": decls + end,
-                 "runner_factories.cpp": impl.rstrip() + "\n" + end,
-                 "runner_run_support.hpp": wrapper}
-    old = '#include "run_support.hpp"'
-    new = '#include "runner_run_support.hpp"'
-    edits = {}
-    for path in folder.glob("*.cpp"):
-        text = path.read_text(encoding="utf-8")
-        if old in text:
-            edits[path] = text.replace(old, new)
-    if not edits and not (folder / "runner_factories.cpp").exists():
-        raise ValueError("No runner test includes run_support.hpp")
-    for name, text in generated.items():
-        (folder / name).write_text(text, encoding="utf-8")
-    for path, text in edits.items():
-        path.write_text(text, encoding="utf-8")
-    return ["runner_factories.cpp"]
 
 
 ROOT = Path.cwd()
@@ -174,7 +129,7 @@ def objects():
     return entries
 
 
-def measured(names, label):
+def measured(names, label, cache):
     before = objects()
     # Invalidate only generated target objects. Production prerequisites are warm.
     for name in names:
@@ -182,15 +137,18 @@ def measured(names, label):
         if not file.is_relative_to((BUILD / PREFIX).resolve()) or file.suffix not in (".o", ".obj", ".gch"):
             raise ValueError(name)
         file.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory() as cache:
-        start = time.monotonic()
-        run("ninja", "-j", JOBS, TARGET, cwd=BUILD, env=dict(os.environ, CCACHE_DIR=cache))
-        wall = round(time.monotonic() - start, 3)
+    env = dict(os.environ, CCACHE_DIR=cache)
+    run("ccache", "-z", env=env)
+    start = time.monotonic()
+    run("ninja", "-j", JOBS, TARGET, cwd=BUILD, env=env)
+    wall = round(time.monotonic() - start, 3)
+    stats = run("ccache", "-s", "-v", env=env)
+
     changed = {k[len(PREFIX):]: b - a for k, (a, b, t) in objects().items() if before.get(k) != (a, b, t)}
     if not changed or any(k[len(PREFIX):] not in changed for k in names):
         raise RuntimeError((label, names, changed))
     print(label, wall, changed)
-    return dict(seconds=wall, ms=changed)
+    return dict(seconds=wall, ms=changed, stats=stats[:900])
 
 
 def impact(active):
@@ -216,19 +174,16 @@ def size():
 
 def trial(kind, baseline, original_size):
     extra = []
-    if kind in "CDEF":
+    if kind in "CHIK":
         lean(ROOT)
-    if kind in "BDEF":
-        extra = split(ROOT, kind in "DEF")
-    helpers = extract(ROOT) if kind in "EF" else []
+    if kind in "GHI":
+        extra = split(ROOT, kind in "HI")
     cm = TEST / "CMakeLists.txt"
     s = cm.read_text(encoding="utf-8")
     if extra:
         for marker in ("  SOURCES\n", "  NO_TSAN_BATCH_SOURCES\n"):
             s = s.replace(marker, marker + "".join("    " + p + "\n" for p in extra), 1)
-    if helpers:
-        s += "\ntarget_sources(" + TARGET + " PRIVATE " + " ".join(helpers) + ")\n"
-    if kind == "F":
+    if kind in "IJK":
         s += """
 target_precompile_headers(vehicle_sil_runner_tests PRIVATE
   <algorithm> <atomic> <chrono> <condition_variable> <filesystem> <fstream>
@@ -241,30 +196,52 @@ target_precompile_headers(vehicle_sil_runner_tests PRIVATE
     assert names == sorted(sum(baseline.values(), []))
     edit = "test_run_assessment.cpp" if extra else "test_run.cpp"
     moved = current[edit][0] if extra else None
-    print("LAYOUT", kind, extra, helpers, edit, moved)
+    print("LAYOUT", kind, extra, edit, moved)
     run("cmake", "--preset", PRESET)
     # Warm dependencies and identify active outputs even after a layout change.
     run("ninja", "-j", JOBS, "vehicle_sil_runner", cwd=BUILD)
     targets = run("ninja", "-t", "targets", "all", cwd=BUILD).replace("\\", "/")
     active = {line.split(": ")[0] for line in targets.splitlines()
               if line.startswith(PREFIX) and line.split(": ")[0].endswith((".o", ".obj", ".gch"))}
-    assert len(active) >= 11 + len(extra) + len(helpers)
+    assert len(active) >= 11 + len(extra)
     result = dict(kind=kind, preset=PRESET, jobs=JOBS, line_delta=size()-original_size,
                   cases=len(names), digest=hashlib.sha256("\n".join(names).encode()).hexdigest(),
-                  edit=edit, moved=moved, split=extra, helper=helpers)
-    result["full"] = measured(active, "full")
+                  edit=edit, moved=moved, split=extra)
+    assert sum(x.endswith(".gch") for x in active) == int(kind in "IJK")
+    with tempfile.TemporaryDirectory() as cache:
+        result["full"] = measured(active, "full", cache)
+        # Same sources and compiler cache, but regenerate all target outputs including the PCH.
+        result["warm"] = measured(active, "warm", cache)
     affected = impact(active)
-    result["header"] = measured(affected, "header")
+    with tempfile.TemporaryDirectory() as cache:
+        result["header"] = measured(affected, "header", cache)
     for key, source in [("single", edit), ("remaining", "test_run.cpp")]:
         item = {x for x in active if Path(x).stem == source}
         assert len(item) == 1, item
-        result[key] = measured(item, key) if key == "single" or source != edit else result["single"]
+        with tempfile.TemporaryDirectory() as cache:
+            result[key] = measured(item, key, cache) if key == "single" or source != edit else result["single"]
     start = time.monotonic()
     output = run("ctest", "--test-dir", str(BUILD / "tests/runner"), "-R", r"^launch\.",
                  "-j", JOBS, "--no-tests=error", "--output-on-failure")
     result["test_s"] = round(time.monotonic()-start, 3)
     print(output[-600:])
+    for phase in ("full", "warm", "header", "single", "remaining"):
+        info = result[phase]
+        if "stats" in info:
+            print("CACHE_RESULT", json.dumps([kind, phase, info.pop("stats")]))
     print("LAYOUT_RESULT", json.dumps(result))
+    if kind in "IJK":
+        # Probe GCC after CTest, outside all timings. Only rebuild this one source.
+        try:
+            with cm.open("a", encoding="utf-8") as out:
+                out.write('\nset_property(SOURCE test_run_plan.cpp APPEND PROPERTY COMPILE_OPTIONS -H)\n')
+            run("cmake", "--preset", PRESET)
+            probe = next(x for x in active if Path(x).stem == "test_run_plan.cpp")
+            with tempfile.TemporaryDirectory() as cache:
+                trace = run("ninja", probe, cwd=BUILD, env=dict(os.environ, CCACHE_DIR=cache))
+            print("GCC_PCH", kind, [x[:250] for x in trace.splitlines() if ".gch" in x][:3])
+        except Exception as exc:
+            print("GCC_PCH", kind, str(exc)[:200])
 
 
 def main():
@@ -276,7 +253,7 @@ def main():
     existing = set(TEST.iterdir())
     baseline, original_size = cases(), size()
     failed = []
-    for kind in "ABCDEF":
+    for kind in "AJGHICK":
         try:
             print("LAYOUT_BEGIN", kind)
             trial(kind, baseline, original_size)
@@ -296,4 +273,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory() as scratch:
+        os.environ["CCACHE_DIR"] = scratch
+        main()
