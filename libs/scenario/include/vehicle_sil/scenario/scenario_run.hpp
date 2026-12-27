@@ -272,6 +272,26 @@ struct ScenarioRun
 
 struct EnginePeer;
 
+/// Computes the dynamic scenario start origin `t >= min_origin` for `scenario` given controller
+/// `step` and each participant's observed `first_step` in `peers` (in `Scenario::participants`
+/// order).
+///
+/// Active participants are those referenced by non-skipped steps or top-level `inputs` that have a
+/// positive declared step period.
+/// - When every active participant has a valid non-negative `first_step` (`<= config::kMaxMillis`)
+///   and the congruences `t == min_origin (mod step)` and `t == first_step_i (mod step_i)` admit a
+///   common step whose combined period fits within `config::kMaxMillis`, returns the smallest such
+///   step `t >= max(min_origin, max_i first_step_i)` (preserving exact 0-origin LCM alignment when
+///   all active peers start at 0), or empty if that aligned step exceeds `config::kMaxMillis`.
+/// - When no common step exists (e.g. non-coincident phases), any active participant has an
+///   unobserved or out-of-range `first_step`, or the combined alignment period exceeds
+///   `config::kMaxMillis`, returns `min_origin` immediately so dynamic start never hangs or waits
+///   on an impossible grid.
+/// - Returns empty if `step <= 0`, `min_origin < 0`, or `min_origin > config::kMaxMillis`.
+[[nodiscard]] std::optional<SimTime> scenario_aligned_origin(const Scenario& scenario, SimDuration step,
+                                                             SimTime min_origin,
+                                                             const std::vector<EnginePeer>& peers);
+
 /// True when anchoring `scenario` at `origin` keeps every nominal time (end_ms, steps, parallel
 /// groups) AND every active write/motion's reflected ECU apply time within `config::kMaxMillis`.
 /// Shared by static/dynamic preparation, dynamic post-alignment origin checks, and post-wait checks.
