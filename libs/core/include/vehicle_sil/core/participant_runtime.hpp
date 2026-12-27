@@ -425,6 +425,18 @@ public:
     /// throwing and returns false, AND the tracked `PeerStatus` is not Running. Any null monitor
     /// or query exception returns false (unconfirmed).
     [[nodiscard]] bool is_peer_disconnected_confirmed(const std::string& participant_name) const noexcept;
+    /// Clears stale terminal peer status for `participant_name` before spawning a new generation
+    /// with the same name. Strict precondition: caller MUST invoke ONLY after OS child reaping and
+    /// `is_peer_disconnected_confirmed(participant_name)` have succeeded, and strictly BEFORE
+    /// spawning the next generation (never from inside `is_peer_disconnected_confirmed()`).
+    /// Snapshots `PeerRecord` under `peers_mutex_`, queries SIL Kit disconnect confirmation
+    /// outside `peers_mutex_`, and re-validates under `peers_mutex_` before clearing. Refuses
+    /// empty, self, non-terminal/active, monitor-connected, concurrently updated, or
+    /// still-required (`must_stay_running`) peers without touching any other peer's state or
+    /// obligations; resets only `participant_name`'s cached `PeerStatus` and `enter_time`, bumps
+    /// `peer_generation_`, and notifies `peers_cv_` when non-empty state was cleared. Returns true
+    /// if cleared, already empty, or absent.
+    [[nodiscard]] bool clear_disconnected_peer_status(const std::string& participant_name);
     /// The names of the participants peer_status() knows a state of (this one's too), in order.
     [[nodiscard]] std::vector<std::string> peer_names() const;
 
@@ -558,6 +570,18 @@ private:
         const std::vector<std::string>& preferred_order,
         const std::function<bool()>& global_stop_pending = {},
         bool check_lifecycle_state = true);
+    /// Controller-only: verifies `lifecycle_->State() == Running` outside any caller lock, then
+    /// invokes `with_gate(commit)` so a caller holding external locks (such as `HubTransport`'s
+    /// handler lock and `Hub::mutex_`) can serialize target readiness and liveness checks around
+    /// the atomic `(control_mutex_, peers_mutex_)` obligation commit without invoking SIL Kit APIs
+    /// under those locks. Returns `ControllerNotRunning` before invoking `with_gate` if the
+    /// lifecycle is not Running, and `std::nullopt` if `with_gate` is empty or does not invoke
+    /// `commit`. Additional invocations of `commit` inside `with_gate` are no-ops.
+    [[nodiscard]] std::optional<PeerStopAcceptResult> commit_startup_peer_obligation_guarded(
+        const std::string& target, bool must_stay_running,
+        const std::vector<std::string>& preferred_order,
+        const std::function<void(const std::function<void()>& commit)>& with_gate,
+        const std::function<bool()>& global_stop_pending = {});
 
     struct PeerRecord
     {

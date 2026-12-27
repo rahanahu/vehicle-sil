@@ -317,6 +317,19 @@ public:
         const std::function<bool()>& global_stop_pending = {},
         bool check_lifecycle_state = true);
 
+    /// In autonomous_participants mode, verifies controller lifecycle state outside any caller
+    /// lock and invokes `with_gate(commit)` so callers holding external locks (such as
+    /// `HubTransport`'s handler lock and `Hub::mutex_`) can bind target readiness and liveness
+    /// checks atomically with the `(control_mutex_, peers_mutex_)` startup obligation commit
+    /// without calling SIL Kit APIs under those locks. Returns `ControllerNotRunning` before
+    /// invoking `with_gate` if not in autonomous_participants mode or the controller lifecycle is
+    /// not Running, and `std::nullopt` if `with_gate` is empty or does not invoke `commit`.
+    /// Additional invocations of `commit` inside `with_gate` are no-ops.
+    [[nodiscard]] std::optional<PeerStopAcceptResult> commit_startup_peer_obligation_guarded(
+        const std::string& participant, bool must_stay_running,
+        const std::function<void(const std::function<void()>& commit)>& with_gate,
+        const std::function<bool()>& global_stop_pending = {});
+
     /// Whether `participant` is currently required to stay running by PeerRecord monitoring.
     [[nodiscard]] bool is_peer_required_running(const std::string& participant) const;
 
