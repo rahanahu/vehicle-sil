@@ -1108,4 +1108,3 @@ TEST_CASE(run_json_and_result_event_emit_timeline_content_only_on_clean_write)
                       fake_sha + "\"}}") != std::string::npos);
     }
 }
-
