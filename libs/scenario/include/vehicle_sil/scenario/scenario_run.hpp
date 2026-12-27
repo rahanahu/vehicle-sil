@@ -555,10 +555,16 @@ public:
     /// Phase 2 of targeted-settle tick at controller step `p`, called after `tick_begin(p)` (or a
     /// previous `tick_after_settle(p, &next_settle)`) returned a `SettleRequest` and the caller
     /// settled those peers/tickets and drained `<= p` samples and CAN observations.
+    /// When `settled_participants` is non-null, only the participant indices present in
+    /// `*settled_participants` are marked settled at `p`; any requested participant omitted from
+    /// `*settled_participants` (e.g. a peer without a step-completion barrier at `p`) is recorded
+    /// as unsettleable for tick `p` so its observations stay strictly `< p`. When null, every
+    /// participant in the request is marked settled.
     /// When `next_settle` is non-null and passing a check at `p` opens another unsettled check at
     /// `<= p` before a write in `(p, p + tick]`, populates `*next_settle` and returns `false`
     /// without calling `submit()`. Returns `true` once the scenario is over.
-    bool tick_after_settle(SimTime p, SettleRequest* next_settle = nullptr);
+    bool tick_after_settle(SimTime p, SettleRequest* next_settle = nullptr,
+                           const std::vector<std::size_t>* settled_participants = nullptr);
     void stopped_at(SimTime p);
     void cut_short();
     /// The simulation ended because a participant failed: a scenario that failed (possibly of
@@ -833,6 +839,7 @@ private:
     bool allow_can_settle_at_p_ = true;
     bool settled_can_at_p_ = false;
     std::vector<bool> settled_participants_at_p_;
+    std::vector<bool> unsettleable_participants_at_p_;
     SettleRequest last_settle_req_{};
     std::vector<bool> participants_read_; ///< participants whose samples scenario conditions or motions read
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions

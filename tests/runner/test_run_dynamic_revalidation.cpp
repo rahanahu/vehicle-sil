@@ -217,6 +217,20 @@ struct ReconnectingWirePeer
                                        step_pub->Publish({msg.data(), msg.size()});
                                    });
     }
+
+    void publish_sample(std::uint64_t session, SimTime time, std::int64_t value, std::uint64_t seq)
+    {
+        control::Snapshot snap;
+        snap.time = time;
+        snap.sequence = seq;
+        snap.values = {control::Value{value}};
+        control::wire::Bytes scratch;
+        control::wire::encode_step(session, time, /*final=*/false, {}, {}, &snap, nullptr,
+                                   control::wire::kMaxMessageBytes, scratch,
+                                   [this](const control::wire::Bytes& msg) {
+                                       step_pub->Publish({msg.data(), msg.size()});
+                                   });
+    }
 };
 
 ScenarioCheck make_dynamic_check(std::string file, std::string participant_name, SimDuration ecu_step,
@@ -2953,4 +2967,402 @@ TEST_CASE(runner_scenario_variable_settle_preserves_can_ring_log_arbitration_ord
             CHECK(ids_at_10ms.empty());
         }
     }
+}
+
+TEST_CASE(runner_scenario_as_sent_availability_between_sample_periods_passes_deterministically)
+{
+    // Real SIL Kit samples: as_sent with step = 1ms, sample_period = 10ms, and pure availability
+    // transition Inactive -> Active at t = 5ms (between value sample periods) gating an 6ms write.
+    // Because Hub::wait_settled has no step-5ms completion barrier when !schedules_sample_at(5ms),
+    // RunScenario must keep Body strictly < 5ms at p = 5ms and observe AvailabilitySnapshot(5ms)
+    // deterministically at p = 6ms (regardless of ECU step delay).
+    for (const auto step_delay : {0ms, 40ms})
+    {
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig body_cfg;
+        body_cfg.name = "Body";
+        body_cfg.manual = true;
+        body_cfg.describe = true;
+        check.config->participants.push_back(body_cfg);
+        ParticipantResult body_res;
+        body_res.status = ParticipantStatus::Described;
+        body_res.ecu.emplace();
+        body_res.ecu->description.step = 1ms;
+        body_res.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion)};
+        control::VariableInfo level_var;
+        level_var.name = "level";
+        level_var.type = control::ValueType::Integer;
+        level_var.causality = control::Causality::Input;
+        level_var.availability = control::Availability::Inactive;
+        level_var.reports_availability = true;
+        body_res.ecu->description.variables.push_back(level_var);
+        check.participants.push_back(body_res);
+
+        Scenario sc;
+        sc.samples = ScenarioSamples::AsSent;
+        sc.participants.push_back(ScenarioParticipant{"Body", 1ms});
+        ScenarioVariable lvl;
+        lvl.participant = 0;
+        lvl.name = "level";
+        lvl.source = "level";
+        lvl.type = control::ValueType::Integer;
+        lvl.text = "Body.level";
+        sc.variables.push_back(lvl);
+
+        ScenarioStep s0;
+        s0.kind = StepKind::Expect;
+        s0.line = 3;
+        s0.at_ms = 5;
+        s0.text = "expect Body.level availability active";
+        ScenarioCondition cond;
+        cond.variable = 0;
+        cond.text = "Body.level availability active";
+        cond.line = 3;
+        cond.availability = control::Availability::Active;
+        s0.conditions.push_back(cond);
+        sc.steps.push_back(s0);
+
+        ScenarioStep s1;
+        s1.kind = StepKind::Set;
+        s1.line = 4;
+        s1.after_ms = 1;
+        s1.text = "set Body.level = 80";
+        s1.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{80}}, "Body.level = 80", 4});
+        sc.steps.push_back(s1);
+
+        ScenarioCheck sc_check;
+        sc_check.file = "as_sent_avail.yaml";
+        sc_check.scenario = std::move(sc);
+        sc_check.steps = sc_check.scenario->steps.size();
+
+        RunChoices choices;
+        RunPlan plan = plan_run(check, &sc_check, ".", choices);
+        plan.timing.time_step_ms = 1;
+
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/true);
+        controls.set_time_lock({});
+        controls.set_phase(Phase::Running);
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, plan.scenario(), controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Body"}, TrafficPlan{});
+        RunCanRecorder can_recorder;
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        scenario.prepare(1ms);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Body"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 1ms, .speed = std::nullopt};
+        SimulationController controller(ctrlOpts);
+        samples.tap(control.hub(), 1ms, [&] { return controller.time_state().now; });
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        attach_controller(controls.time(), controller, 1, std::nullopt);
+        controller.guard_from(SimTime{});
+        controller.set_start_window([&](const StartWindow&) {
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    for (const auto& link : transport.links())
+                    {
+                        if (link.participant == "Body" && link.state == control_silkit::LinkState::Connected &&
+                            link.ready)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                vehicle_sil::test::scaled_timeout(10s)));
+            scenario.begin(transport, [] { return false; });
+        });
+
+        ParticipantRuntime body_rt(
+            vehicle_sil::unit::coordinated_options("Body", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+        std::atomic<std::int64_t> level{0};
+        control::AgentOptions a_opts;
+        a_opts.sample_period = 10ms;
+        control::Agent agent(a_opts);
+        control::VariableOptions v_opts;
+        v_opts.availability = control::Availability::Inactive;
+        agent.input(
+            "level", [&level]() -> std::int64_t { return level.load(); }, [&](std::int64_t v) { level.store(v); },
+            v_opts);
+        control_silkit::AgentTransportOptions a_topts;
+        a_topts.step = 1ms;
+        control_silkit::AgentTransport a_transport(agent, body_rt, a_topts);
+        std::mutex delay_mutex;
+        std::condition_variable delay_cv;
+        bool stopping = false;
+        body_rt.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            if (now == SimTime{} + 5ms)
+            {
+                if (step_delay > 0ms)
+                {
+                    std::unique_lock lock(delay_mutex);
+                    delay_cv.wait_for(lock, step_delay, [&] { return stopping; });
+                }
+                agent.set_availability("level", control::Availability::Active);
+            }
+            agent.on_step_end(now);
+        });
+
+        vehicle_sil::unit::start_together(controller, {&body_rt}, vehicle_sil::test::scaled_timeout(30s));
+        scenario.start(controller, outcome);
+
+        std::uint64_t gen = 0;
+        CHECK(vehicle_sil::unit::eventually(
+            [&] {
+                if (scenario.over())
+                {
+                    return true;
+                }
+                (void)scenario.wait_for_completion(gen, 50ms);
+                return scenario.over();
+            },
+            vehicle_sil::test::scaled_timeout(20s)));
+
+        {
+            const std::lock_guard lock(delay_mutex);
+            stopping = true;
+        }
+        delay_cv.notify_all();
+        controls.time().detach();
+        controller.stop("done");
+        static_cast<void>(controller.wait_until_finished(vehicle_sil::test::scaled_timeout(20s)));
+        body_rt.stop("done");
+
+        WatchResult watched;
+        watched.end = WatchEnd::Ended;
+        watched.state = SilKit::Services::Orchestration::ParticipantState::Shutdown;
+        scenario.finish(controller, watched, /*for_scenario=*/true, outcome);
+        samples.untap();
+
+        CHECK(outcome.scenario.result.has_value());
+        CHECK(outcome.scenario.result->status == ScenarioStatus::Passed);
+        CHECK(outcome.scenario.result->steps[0].status == StepStatus::Passed);
+        CHECK(outcome.scenario.result->steps[1].status == StepStatus::Passed);
+        CHECK_EQ(level.load(), std::int64_t{80});
+    }
+}
+
+TEST_CASE(runner_scenario_as_sent_late_join_unknown_first_step_at_p_passes_deterministically)
+{
+    // Real SIL Kit dynamic scenario (samples: as_sent, origin = 1ms) with an Autonomous late-joining
+    // peer Body (FirstStepOrigin::Unknown, first_step == nullopt until its first step executes at
+    // t = 11ms with a 40ms step body). Under AsSent, RunScenario must NOT evaluate Body@11ms
+    // prematurely at p = 11ms; at p = 12ms SIL Kit guarantees Body finished step 11ms and the
+    // scenario passes deterministically, applying EcuA.level = 80.
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    for (const auto& [name, step] : std::vector<std::pair<std::string, SimDuration>>{{"EcuA", 1ms}, {"Body", 10ms}})
+    {
+        ParticipantConfig cfg;
+        cfg.name = name;
+        cfg.manual = true;
+        cfg.describe = true;
+        check.config->participants.push_back(cfg);
+        ParticipantResult res;
+        res.status = ParticipantStatus::Described;
+        res.ecu.emplace();
+        res.ecu->description.step = step;
+        res.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion)};
+        check.participants.push_back(res);
+    }
+
+    RunChoices choices;
+    choices.allow_scenarios = true;
+    choices.start_paused = false;
+    RunPlan plan = plan_run(check, nullptr, ".", choices);
+    plan.timing.time_step_ms = 1;
+    plan.allow_scenarios = true;
+
+    RunObservers observers;
+    observers.prepare_dynamic_scenario = [](const DynamicScenarioRequest& req, std::int64_t,
+                                            std::optional<std::int64_t>) -> PreparedDynamicScenario {
+        Scenario sc;
+        sc.samples = ScenarioSamples::AsSent;
+        sc.participants.push_back(ScenarioParticipant{"Body", 10ms});
+        sc.participants.push_back(ScenarioParticipant{"EcuA", 1ms});
+
+        ScenarioVariable bv;
+        bv.participant = 0;
+        bv.name = "level";
+        bv.source = "level";
+        bv.type = control::ValueType::Integer;
+        bv.text = "Body.level";
+        sc.variables.push_back(bv);
+
+        ScenarioVariable av;
+        av.participant = 1;
+        av.name = "level";
+        av.source = "level";
+        av.type = control::ValueType::Integer;
+        av.text = "EcuA.level";
+        sc.variables.push_back(av);
+
+        ScenarioStep s0;
+        s0.kind = StepKind::Expect;
+        s0.line = 3;
+        s0.at_ms = 10;
+        s0.text = "expect Body.level == 1";
+        ScenarioCondition cond;
+        cond.variable = 0;
+        cond.text = "Body.level == 1";
+        cond.line = 3;
+        cond.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{1}}, 0.0, std::nullopt});
+        s0.conditions.push_back(cond);
+        sc.steps.push_back(s0);
+
+        ScenarioStep s1;
+        s1.kind = StepKind::Set;
+        s1.line = 4;
+        s1.after_ms = 1;
+        s1.text = "set EcuA.level = 80";
+        s1.writes.push_back(ScenarioWrite{1, control::Value{std::int64_t{80}}, "EcuA.level = 80", 4});
+        sc.steps.push_back(s1);
+
+        PreparedDynamicScenario out;
+        out.findings_file = req.scenario.empty() ? "<inline>" : req.scenario;
+        ScenarioCheck chk;
+        chk.file = "dyn_as_sent_late_join.yaml";
+        chk.steps = sc.steps.size();
+        chk.scenario = std::move(sc);
+        out.check = std::move(chk);
+        return out;
+    };
+
+    RecordedDynamicEvents events;
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/false,
+                         /*allow_scenarios=*/true);
+    controls.set_time_lock({});
+    RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    control.hub().retain_incarnation_history("Body");
+    CHECK(control.hub().expect_late_join("Body"));
+
+    RunSamples samples({"EcuA", "Body"}, {}, /*keep_history=*/true);
+    RunCanRecorder can_recorder;
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    scenario.prepare(1ms);
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = registry.uri;
+    ctrlOpts.required_participants = {"EcuA"};
+    ctrlOpts.time_control = TimeControlOptions{.step = 1ms, .start_paused = true};
+    SimulationController controller(ctrlOpts);
+    samples.tap(control.hub(), 1ms, [&] { return controller.time_state().now; });
+    control_silkit::HubTransport transport(control.hub(), controller.runtime());
+    attach_controller(controls.time(), controller, 1, std::nullopt);
+
+    ParticipantRuntime ecu_a(
+        vehicle_sil::unit::coordinated_options("EcuA", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+    std::atomic<std::int64_t> a_level{0};
+    control::AgentOptions a_opts;
+    a_opts.sample_period = 0ms;
+    control::Agent a_agent(a_opts);
+    a_agent.input(
+        "level", [&a_level]() -> std::int64_t { return a_level.load(); }, [&](std::int64_t v) { a_level.store(v); });
+    control_silkit::AgentTransportOptions a_topts;
+    a_topts.step = 1ms;
+    control_silkit::AgentTransport a_transport(a_agent, ecu_a, a_topts);
+
+    ReconnectingWirePeer body_wire("BodyWire", registry.uri);
+    std::mutex delay_mutex;
+    std::condition_variable delay_cv;
+    bool stopping = false;
+    ecu_a.set_step_handler([&](SimTime now, SimDuration) {
+        a_agent.on_step_begin(now);
+        if (now == SimTime{} + 11ms)
+        {
+            // Hold SIL Kit step 11ms so controller runs RunScenario::run_engine_tick(11ms) while
+            // Body is still FirstStepOrigin::Unknown (no sample yet), then publish Body's seq=1
+            // sample at 11ms before letting virtual time advance to 12ms.
+            {
+                std::unique_lock lock(delay_mutex);
+                delay_cv.wait_for(lock, 40ms, [&] { return stopping; });
+            }
+            body_wire.publish_sample(/*session=*/9001, now, /*value=*/1, /*seq=*/1);
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    const auto cur = control.hub().latest_of({"Body"});
+                    return !cur.empty() && cur[0].snapshot != nullptr && cur[0].snapshot->time == now;
+                },
+                vehicle_sil::test::scaled_timeout(5s)));
+        }
+        a_agent.on_step_end(now);
+    });
+
+    vehicle_sil::unit::start_together(controller, {&ecu_a}, vehicle_sil::test::scaled_timeout(30s));
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& link : transport.links())
+            {
+                if (link.participant == "EcuA" && link.state == control_silkit::LinkState::Connected && link.ready)
+                {
+                    return true;
+                }
+            }
+            return false;
+        },
+        vehicle_sil::test::scaled_timeout(15s)));
+    scenario.start_dynamic(controller, transport);
+    CHECK(wait_settled_pause(controller, SimTime{}));
+
+    body_wire.reconnect(/*session=*/9001, /*step=*/10ms, /*sample_period=*/10ms, "level");
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& link : transport.links())
+            {
+                if (link.participant == "Body" && link.state == control_silkit::LinkState::Connected && link.ready)
+                {
+                    return true;
+                }
+            }
+            return false;
+        },
+        vehicle_sil::test::scaled_timeout(15s)));
+    const auto latest = control.hub().latest_of({"Body"});
+    CHECK_EQ(latest.size(), std::size_t{1});
+    CHECK(!latest[0].first_step.has_value());
+    CHECK(latest[0].first_step_origin == control::FirstStepOrigin::Unknown);
+
+    // Submit dynamic scenario at paused 0ms -> origin = 1ms; expect Body.level == 1 at 11ms, set EcuA = 80 at 12ms.
+    DynamicScenarioRequest req;
+    req.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req, "api").accepted);
+    controller.step(15ms);
+    const auto res = events.wait_result(1, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res.has_value());
+    CHECK(res->status == ScenarioStatus::Passed);
+    CHECK(res->steps[0].status == StepStatus::Passed);
+    CHECK(res->steps[1].status == StepStatus::Passed);
+    CHECK_EQ(a_level.load(), std::int64_t{80});
+
+    CHECK(wait_settled_pause(controller, SimTime{} + 15ms));
+    {
+        const std::lock_guard lock(delay_mutex);
+        stopping = true;
+    }
+    delay_cv.notify_all();
+    controls.time().detach();
+    controller.stop("done");
+    static_cast<void>(controller.wait_until_finished(vehicle_sil::test::scaled_timeout(20s)));
+    ecu_a.stop("done");
+    WatchResult watched;
+    watched.end = WatchEnd::Ended;
+    scenario.finish(controller, watched, /*for_scenario=*/false, outcome);
+    samples.untap();
 }

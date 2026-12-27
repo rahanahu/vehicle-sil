@@ -1917,7 +1917,10 @@ TEST_CASE(scenario_can_fractional_10_8ms_match_first_ng_suppresses_11ms_and_12ms
             op.seq = ticket;
             op.request.writes = writes;
             op.request.at = at;
-            op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, at, false, "",
+            const std::int64_t at_ns = to_ns(at);
+            const std::int64_t step_ns = SimDuration{1ms}.count();
+            const SimTime applied_at{SimDuration{at_ns <= 0 ? 0 : ((at_ns + step_ns - 1) / step_ns) * step_ns}};
+            op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, applied_at, false, "",
                                                        static_cast<std::uint32_t>(writes.size())});
             results[ticket] = std::move(op);
             written_times.push_back(at);
@@ -2034,8 +2037,9 @@ steps:
         CHECK(ok_run.status == ScenarioStatus::Passed);
         CHECK(ok_run.steps[1].status == StepStatus::Passed);
         CHECK(ok_run.steps[1].at == std::optional<SimTime>(SimTime{} + 10800us));
+        CHECK(ok_run.steps[1].end == std::optional<SimTime>(SimTime{} + 11200us));
         CHECK(ok_run.steps[2].status == StepStatus::Passed);
-        CHECK(ok_run.steps[2].at == std::optional<SimTime>(SimTime{} + 11ms));
+        CHECK(ok_run.steps[2].at == std::optional<SimTime>(SimTime{} + 12ms));
         CHECK(has_write_at(ok_writes, SimTime{} + 11ms));
     }
 

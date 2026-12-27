@@ -151,9 +151,12 @@ private:
     void note_step(const scenario::ScenarioStepRun& step);
     void note_dynamic_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step);
     /// Targeted virtual-time settle for `req` while `SimulationController` holds guard step `p`.
+    /// Appends to `settled_participants_out` only those requested participants for which `Hub`
+    /// guarantees step `p` cannot still emit an unobserved event.
     /// Returns false if the run was asked to stop or a participant failed during settling.
     [[nodiscard]] bool settle_for_tick(SimulationController& controller, const scenario::Scenario& sc, SimTime p,
-                                       const scenario::ScenarioEngine::SettleRequest& req);
+                                       const scenario::ScenarioEngine::SettleRequest& req,
+                                       std::vector<std::size_t>& settled_participants_out);
     /// Runs one controller step `p` through `ScenarioEngine`'s two-phase targeted-settle API.
     [[nodiscard]] TickOutcome run_engine_tick(SimulationController& controller, const scenario::Scenario& sc, SimTime p);
     /// Gives the engine the samples and peer disconnects (and the record any ECU events strictly

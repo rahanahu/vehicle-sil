@@ -1706,22 +1706,21 @@ TEST_CASE(scenario_lookahead_every_step_missing_sample_and_restart_gap_suppress_
         {
             CHECK(!over_at_10);
             CHECK(wrote_11ms);
-            engine.sample(0, make_snap(at(11ms), 80, 12));
-            if (const auto req11 = engine.tick_begin(at(11ms)); req11.has_value())
+            for (std::int64_t ms = 11; ms <= 15 && !engine.over(); ++ms)
             {
-                (void)engine.tick_after_settle(at(11ms));
-            }
-            if (!engine.over())
-            {
-                if (const auto req12 = engine.tick_begin(at(12ms)); req12.has_value())
+                const auto t = SimTime{} + std::chrono::milliseconds(ms);
+                engine.sample(0, make_snap(t, 80, static_cast<std::uint64_t>(ms + 1)));
+                if (const auto req = engine.tick_begin(t); req.has_value())
                 {
-                    (void)engine.tick_after_settle(at(12ms));
+                    (void)engine.tick_after_settle(t);
                 }
             }
             CHECK(engine.over());
             CHECK(engine.run().status == ScenarioStatus::Passed);
             CHECK(engine.run().steps[1].status == StepStatus::Passed);
+            CHECK(engine.run().steps[1].end == std::optional<SimTime>(at(12ms)));
             CHECK(engine.run().steps[2].status == StepStatus::Passed);
+            CHECK(engine.run().steps[2].at == std::optional<SimTime>(at(13ms)));
         }
         else if (mode == Mode::ObservedAnomaly)
         {
@@ -1743,4 +1742,150 @@ TEST_CASE(scenario_lookahead_every_step_missing_sample_and_restart_gap_suppress_
             CHECK(!wrote_11ms);
         }
     }
+}
+
+TEST_CASE(scenario_lookahead_wait_step_end_ms_invariant_with_or_without_unrelated_dither)
+{
+    // Wait-step end_ms must follow docs/scenario.md ("P + time step, where P is the first
+    // controller step strictly after t") invariantly whether or not an unrelated Door dither
+    // triggers settling at p == t.
+    const auto run_variant = [](bool with_door_dither) {
+        std::string yaml = "vehicle_sil_scenario: 2\n";
+        if (with_door_dither)
+        {
+            yaml += "inputs:\n  Door.level:\n    dither: { triangle: { amplitude: 2, period_ms: 8 } }\n";
+        }
+        yaml +=
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set:\n"
+            "      Door.level: 10\n"
+            "  - at_ms: 0\n"
+            "    within_ms: 10\n"
+            "    expect:\n"
+            "      Body.level: 1\n"
+            "  - after_ms: 0\n"
+            "    set:\n"
+            "      Body.level: 80\n";
+        const Scenario s = read(yaml, catalog(1ms, 1ms));
+        World world;
+        world.tick = 1ms;
+        world.ecus[0].step = 1ms;
+        world.ecus[0].sample_period = 1ms;
+        world.ecus[0].own_level = std::make_pair(at(10ms), std::int64_t{1});
+        world.ecus[1].step = 1ms;
+        world.ecus[1].sample_period = 1ms;
+        world.policy = [](std::size_t, SimTime) { return 2; };
+        world.settle_before_write = true;
+        return world.run(s, 30ms);
+    };
+
+    const ScenarioRun without_dither = run_variant(false);
+    const ScenarioRun with_dither = run_variant(true);
+
+    CHECK(without_dither.status == ScenarioStatus::Passed);
+    CHECK(with_dither.status == ScenarioStatus::Passed);
+    CHECK(without_dither.steps[1].at == std::optional<SimTime>(at(10ms)));
+    CHECK(with_dither.steps[1].at == std::optional<SimTime>(at(10ms)));
+    CHECK(without_dither.steps[1].end == std::optional<SimTime>(at(12ms)));
+    CHECK(with_dither.steps[1].end == std::optional<SimTime>(at(12ms)));
+    CHECK(without_dither.steps[2].at == std::optional<SimTime>(at(12ms)));
+    CHECK(with_dither.steps[2].at == std::optional<SimTime>(at(12ms)));
+}
+
+TEST_CASE(scenario_tick_after_settle_omitted_participant_stays_strictly_before_p)
+{
+    // When a caller passes a non-null settled_participants list to tick_after_settle() that omits
+    // a requested participant (no step-p completion barrier at p), the engine must keep that
+    // participant's observation strictly < p and must not re-request it on the same tick.
+    const ScenarioCatalog cat{CatalogParticipant{"Body", "", 1ms, model_variables()}};
+    const Scenario s = read(
+        "vehicle_sil_scenario: 2\n"
+        "samples: as_sent\n"
+        "steps:\n"
+        "  - at_ms: 5\n"
+        "    expect:\n"
+        "      Body.level: 1\n"
+        "  - after_ms: 1\n"
+        "    set:\n"
+        "      Body.level: 80\n",
+        cat);
+
+    struct CountingPort final : ScenarioPort
+    {
+        std::uint64_t next_ticket = 1;
+        std::map<std::uint64_t, std::pair<SimTime, std::vector<control::PeerWrite>>> saved{};
+        std::uint64_t write(std::vector<control::PeerWrite> writes_in, SimTime at_time) override
+        {
+            const std::uint64_t ticket = next_ticket++;
+            saved[ticket] = {at_time, std::move(writes_in)};
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            control::OperationResult op;
+            op.seq = ticket;
+            if (const auto it = saved.find(ticket); it != saved.end())
+            {
+                op.request.at = it->second.first;
+                op.request.writes = it->second.second;
+                op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, it->second.first,
+                                                           false, "",
+                                                           static_cast<std::uint32_t>(it->second.second.size())});
+            }
+            return op;
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+    } port;
+
+    ScenarioEngine engine(s, 1ms, port);
+    EnginePeer peer;
+    peer.connected = true;
+    peer.schema = model_variables();
+    peer.first_step = at(0ms);
+    engine.begin({peer});
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+
+    engine.sample(0, make_snap(at(0ms), 0, 1));
+    for (std::int64_t ms = 0; ms < 5; ++ms)
+    {
+        CHECK(!engine.tick_begin(SimTime{} + std::chrono::milliseconds(ms)).has_value());
+    }
+
+    const auto req5 = engine.tick_begin(at(5ms));
+    CHECK(req5.has_value());
+    CHECK_EQ(req5->participants.size(), std::size_t{1});
+    CHECK_EQ(req5->participants[0], std::size_t{0});
+
+    // Report Body as unsettleable at 5ms (empty settled_participants vector).
+    const std::vector<std::size_t> none_settled{};
+    ScenarioEngine::SettleRequest next_req;
+    CHECK(!engine.tick_after_settle(at(5ms), &next_req, &none_settled));
+    CHECK(!next_req.needed());
+    CHECK(!engine.over()); // Must NOT fail prematurely against stale Body.level == 0!
+
+    // Body's 5ms sample arrives before p = 6ms -> observed cleanly at p = 6ms!
+    engine.sample(0, make_snap(at(5ms), 1, 2));
+    for (std::int64_t ms = 6; ms <= 8 && !engine.over(); ++ms)
+    {
+        const auto t = SimTime{} + std::chrono::milliseconds(ms);
+        if (const auto req = engine.tick_begin(t); req.has_value())
+        {
+            (void)engine.tick_after_settle(t);
+        }
+    }
+    CHECK(engine.over());
+    CHECK(engine.run().status == ScenarioStatus::Passed);
+    CHECK(engine.run().steps[0].status == StepStatus::Passed);
+    CHECK(engine.run().steps[1].status == StepStatus::Passed);
 }

@@ -268,11 +268,12 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
                     }
                 }
             }
-            // Known now, at the controller's step now_: the next step's writes can take effect from
-            // the step after it.
+            // Wait steps end at P + tick, where P is the first controller step strictly after the
+            // deciding sample timestamp t (invariant to whether settling occurred at p == t).
             const std::size_t index = watch.step;
             watch.step = run_.steps.size();
-            base_ = now_ + tick_;
+            const SimTime first_tick_after_t = (t < now_) ? now_ : (now_ + tick_);
+            base_ = first_tick_after_t + tick_;
             pass(index, t, *base_);
         }
         return;

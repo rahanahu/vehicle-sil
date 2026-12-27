@@ -1060,6 +1060,10 @@ ScenarioEngine::SettleRequest ScenarioEngine::collect_settle_request(SimTime p) 
         {
             return;
         }
+        if (participant < unsettleable_participants_at_p_.size() && unsettleable_participants_at_p_[participant])
+        {
+            return;
+        }
         if (std::find(req.participants.begin(), req.participants.end(), participant) == req.participants.end())
         {
             req.participants.push_back(participant);
@@ -1184,6 +1188,7 @@ bool ScenarioEngine::tick(SimTime p)
     allow_can_settle_at_p_ = true;
     settled_can_at_p_ = false;
     settled_participants_at_p_.clear();
+    unsettleable_participants_at_p_.clear();
     last_settle_req_ = {};
     if (!begun_ || (stop_at_ && p >= *stop_at_))
     {
@@ -1265,6 +1270,7 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     allow_can_settle_at_p_ = allow_can_settle;
     settled_can_at_p_ = false;
     settled_participants_at_p_.assign(scenario_.participants.size(), false);
+    unsettleable_participants_at_p_.assign(scenario_.participants.size(), false);
     last_settle_req_ = {};
     if (!begun_ || (stop_at_ && p >= *stop_at_))
     {
@@ -1346,7 +1352,8 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     return std::nullopt;
 }
 
-bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle)
+bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle,
+                                       const std::vector<std::size_t>* settled_participants)
 {
     if (next_settle != nullptr)
     {
@@ -1370,19 +1377,36 @@ bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle)
         return phase_ == Phase::Over;
     }
     pending_settle_ = false;
-    settled_at_now_ = true;
     if (settled_participants_at_p_.size() != scenario_.participants.size())
     {
         settled_participants_at_p_.assign(scenario_.participants.size(), false);
     }
+    if (unsettleable_participants_at_p_.size() != scenario_.participants.size())
+    {
+        unsettleable_participants_at_p_.assign(scenario_.participants.size(), false);
+    }
+    bool any_settled = last_settle_req_.can || !last_settle_req_.write_tickets.empty();
     for (const std::size_t idx : last_settle_req_.participants)
     {
-        if (idx < settled_participants_at_p_.size())
+        if (idx >= settled_participants_at_p_.size())
+        {
+            continue;
+        }
+        const bool was_settled =
+            settled_participants == nullptr ||
+            std::find(settled_participants->begin(), settled_participants->end(), idx) != settled_participants->end();
+        if (was_settled)
         {
             settled_participants_at_p_[idx] = true;
+            any_settled = true;
+        }
+        else
+        {
+            unsettleable_participants_at_p_[idx] = true;
         }
     }
     settled_can_at_p_ = settled_can_at_p_ || last_settle_req_.can;
+    settled_at_now_ = settled_at_now_ || any_settled;
     last_settle_req_ = {};
 
     if (phase_ == Phase::Running)
@@ -1475,6 +1499,7 @@ void ScenarioEngine::stopped_at(SimTime p)
     allow_can_settle_at_p_ = true;
     settled_can_at_p_ = false;
     settled_participants_at_p_.assign(scenario_.participants.size(), false);
+    unsettleable_participants_at_p_.assign(scenario_.participants.size(), false);
     last_settle_req_ = {};
     if (phase_ == Phase::Over || !begun_)
     {
