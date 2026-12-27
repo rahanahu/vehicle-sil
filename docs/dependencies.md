@@ -673,7 +673,7 @@ The patches in `patches/sil-kit/` were created with `git format-patch` on upstre
 
 **Unpatched external simulator limitation**: This fix operates on the sender and simulator host. Unpatched SIL Kit builds or external unpatched network simulator binaries still exhibit the original use-after-free and throw behavior on concurrent departure.
 
-**Upstream reproduction test**: `Test_VAsioTransmitter` (active target, never-registered target for history and non-history messages, removed target with and without logger, same-name and overlapping reconnect, and cross-transmitter isolation) and the `SimulatedNetworkRouter` unit test in the patch.
+**Upstream reproduction test**: `Test_VAsioTransmitter` (active target, never-registered target for history and non-history messages, removed target with and without logger, same-name and overlapping reconnect, and cross-transmitter isolation) and `Test_SimulatedNetworkRouter` (queued send lifetime across removal, post-removal valid operations, and concurrent send/add/remove with destructor skipping deferred release) in the patch.
 
 **Verification**: Verified against the upstream unit tests and the vehicle-sil `can_netsim.netsim_async_produce_survives_concurrent_departures_and_same_name_rejoin` and `can_netsim.can_bus_simulator_survives_mid_run_autonomous_departure` regression tests.
 

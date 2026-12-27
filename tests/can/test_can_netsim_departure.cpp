@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -33,7 +34,14 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -96,16 +104,41 @@ std::string json_escape(std::string_view input)
     return out;
 }
 
+std::uint64_t current_pid() noexcept
+{
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(_getpid());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+template <typename Fn>
+class ScopeExit
+{
+public:
+    explicit ScopeExit(Fn fn) : fn_(std::move(fn)) {}
+    ~ScopeExit() noexcept { fn_(); }
+
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+private:
+    Fn fn_;
+};
+
 class TempLogDir
 {
 public:
     TempLogDir()
     {
         static std::atomic<std::uint64_t> counter{0};
+        const auto pid = current_pid();
         const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
         const auto id = counter.fetch_add(1, std::memory_order_relaxed);
         path_ = std::filesystem::temp_directory_path() /
-                ("vehicle_sil_netsim_departure_" + std::to_string(nonce) + "_" + std::to_string(id));
+                ("vehicle_sil_netsim_departure_" + std::to_string(pid) + "_" + std::to_string(nonce) + "_" +
+                 std::to_string(id));
         std::error_code ec;
         std::filesystem::create_directories(path_, ec);
         CHECK(!ec);
@@ -142,6 +175,7 @@ std::string logging_config_text(std::string_view registry_uri, const std::filesy
 std::vector<std::string> collect_error_log_lines(const std::filesystem::path& dir, std::string_view log_prefix)
 {
     std::vector<std::string> errors;
+    std::size_t matched_files = 0;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
     {
@@ -154,6 +188,7 @@ std::vector<std::string> collect_error_log_lines(const std::filesystem::path& di
         {
             continue;
         }
+        ++matched_files;
         std::ifstream in(entry.path());
         std::string line;
         while (std::getline(in, line))
@@ -168,6 +203,7 @@ std::vector<std::string> collect_error_log_lines(const std::filesystem::path& di
             }
         }
     }
+    CHECK(matched_files > 0);
     return errors;
 }
 
@@ -430,6 +466,20 @@ TEST_CASE(netsim_async_produce_survives_concurrent_departures_and_same_name_rejo
         }
     });
 
+    auto cleanup_host = [&] {
+        {
+            const std::lock_guard lock(step_mutex);
+            stop_worker = true;
+        }
+        step_cv.notify_one();
+        if (step_worker.joinable())
+        {
+            step_worker.join();
+        }
+        sim_participant.reset();
+    };
+    const ScopeExit host_guard([&] { cleanup_host(); });
+
     sim_ts->SetSimulationStepHandlerAsync(
         [&](std::chrono::nanoseconds now, std::chrono::nanoseconds) {
             {
@@ -443,28 +493,48 @@ TEST_CASE(netsim_async_produce_survives_concurrent_departures_and_same_name_rejo
 
     auto sim_done = sim_life->StartLifecycle();
 
-    auto stop_host = [&] {
-        sim_life->Stop("done");
-        CHECK(sim_done.wait_for(scaled_timeout(30s)) == std::future_status::ready);
-        CHECK(sim_done.get() == orch::ParticipantState::Shutdown);
+    auto stop_host = [&](bool verify_shutdown) {
+        std::optional<std::future_status> wait_status;
+        std::optional<orch::ParticipantState> final_state;
+        std::exception_ptr get_error;
+
+        if (sim_participant)
         {
-            const std::lock_guard lock(step_mutex);
-            stop_worker = true;
+            const ScopeExit finish_cleanup([&] { cleanup_host(); });
+            sim_life->Stop("done");
+            wait_status = sim_done.wait_for(scaled_timeout(30s));
+            if (*wait_status == std::future_status::ready)
+            {
+                try
+                {
+                    final_state = sim_done.get();
+                }
+                catch (...)
+                {
+                    get_error = std::current_exception();
+                }
+            }
         }
-        step_cv.notify_one();
-        if (step_worker.joinable())
+        else
         {
-            step_worker.join();
+            cleanup_host();
         }
-        sim_participant.reset();
+
+        if (verify_shutdown)
+        {
+            CHECK(wait_status == std::future_status::ready);
+            if (get_error)
+            {
+                std::rethrow_exception(get_error);
+            }
+            CHECK(final_state == orch::ParticipantState::Shutdown);
+        }
     };
 
     try
     {
         AutonomousCanPeer anchor("AnchorECU", registry.uri, 2ms, kStressCanId);
         CHECK(eventually([&] { return anchor.rx_count() > 0; }, scaled_timeout(20s)));
-
-        const std::uint64_t anchor_before = anchor.rx_count();
 
         // Repeatedly join and depart transient autonomous CAN participants while the async worker produces frames.
         for (int i = 0; i < 6; ++i)
@@ -475,7 +545,8 @@ TEST_CASE(netsim_async_produce_survives_concurrent_departures_and_same_name_rejo
         }
 
         // Next valid operation: surviving anchor continues receiving frames after departures.
-        CHECK(eventually([&] { return anchor.rx_count() > anchor_before; }, scaled_timeout(20s)));
+        const std::uint64_t anchor_after_departures = anchor.rx_count();
+        CHECK(eventually([&] { return anchor.rx_count() > anchor_after_departures; }, scaled_timeout(20s)));
 
         // Same-name rejoin after clean departure succeeds and receives frames.
         {
@@ -493,11 +564,11 @@ TEST_CASE(netsim_async_produce_survives_concurrent_departures_and_same_name_rejo
     }
     catch (...)
     {
-        stop_host();
+        stop_host(false);
         throw;
     }
 
-    stop_host();
+    stop_host(true);
 
     const auto errors = collect_error_log_lines(log_dir.path(), "netsim_host");
     if (!errors.empty())

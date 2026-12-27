@@ -673,7 +673,7 @@ required でない coordinated の participant が、この順になります。
 
 **未修正の外部シミュレーターの制限**: この修正は送信側およびシミュレーターホスト上で動作します。未修正の SIL Kit ビルドや未修正の外部ネットワークシミュレーターのバイナリでは、並行離脱時に元の解放後使用や例外送出が引き続き起こり得ます。
 
-**上流の再現テスト**: パッチ内の `Test_VAsioTransmitter`（有効な宛先、履歴あり・なしメッセージでの未登録宛先、ロガーあり・なしの切断済み宛先、同名再接続および重複再接続、送信器間の分離）と `SimulatedNetworkRouter` 単体テスト。
+**上流の再現テスト**: パッチ内の `Test_VAsioTransmitter`（有効な宛先、履歴あり・なしメッセージでの未登録宛先、ロガーあり・なしの切断済み宛先、同名再接続および重複再接続、送信器間の分離）と `Test_SimulatedNetworkRouter`（削除をまたぐキュー済み送信の生存期間、削除後の有効な操作、デストラクターで遅延解放をスキップする並行送信・追加・削除）。
 
 **検証**: 上流の単体テストおよび vehicle-sil の `can_netsim.netsim_async_produce_survives_concurrent_departures_and_same_name_rejoin` と `can_netsim.can_bus_simulator_survives_mid_run_autonomous_departure` 回帰テストで確認します。
 
