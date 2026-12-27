@@ -1297,3 +1297,126 @@ TEST_CASE(run_recorder_post_run_ending_aba_blocks_sample_misattribution)
     CHECK(s.last_sample == std::optional<SimTime>{at(10ms)});
     CHECK(s.samples.at(0).value == control::Value{std::int64_t{100}});
 }
+
+// Regression (R2-B1): Pre-begin rec_pre_begin_items cap overflow (>= 64) still preserves
+// Disconnected/Reconnected lifecycle transitions, reconnects count, gaps, and RunRecorder's
+// live connected state for post-mark_run_ending() fault reconciliation.
+TEST_CASE(run_recorder_pre_begin_overflow_preserves_disconnect_reconnect_and_crash_reconciliation)
+{
+    const control::Value v42{std::int64_t{42}};
+
+    // Subcase 1 (R2-B1d-1): 64 pre-begin samples + disconnect + reconnect -> begin() -> 42@700ms -> clean end.
+    {
+        RecorderFixture fix("A", {make_recorded_int("A", "x")});
+        control::Hub& hub = fix.control.hub();
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        for (int k = 0; k < 64; ++k)
+        {
+            emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10}, {v42});
+        }
+        hub.agent_disconnected(c1);
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+
+        fix.recorder.begin(*fix.transport);
+        emit_sample(hub, c2, 65, 700ms, {v42});
+        fix.recorder.drain();
+
+        hub.mark_run_ending();
+        hub.agent_disconnected(c2);
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+        CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+        CHECK(rec->peer_generations()[0].first_step == std::optional<SimTime>{at(0ms)});
+        CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+        const auto& s = rec->series()[0];
+        CHECK_EQ(s.sample_count, std::uint64_t{65});
+        const auto pts = emitted_points(s);
+        CHECK_EQ(pts.size(), std::size_t{2});
+        CHECK(pts[0].first == at(0ms) && pts[0].second == v42);
+        CHECK(pts[1].first == at(700ms) && pts[1].second == v42);
+        CHECK_EQ(s.gaps.size(), std::size_t{1});
+        CHECK(s.gaps[0].after == at(630ms));
+        CHECK(s.gaps[0].before == std::optional<SimTime>{at(700ms)});
+        CHECK(s.gaps[0].kind == "disconnected");
+        CHECK_EQ(s.gaps[0].from_generation, std::uint64_t{1});
+        CHECK(s.gaps[0].to_generation == std::optional<std::uint64_t>{1});
+    }
+
+    // Subcase 2 (R2-B1d-2): 63 pre-begin samples + disconnect (#64) + reconnect (#65 overflow)
+    // -> begin() -> 42@700ms -> mark_run_ending() -> agent_ended(clean=false) -> finish().
+    {
+        RecorderFixture fix("A", {make_recorded_int("A", "x")});
+        control::Hub& hub = fix.control.hub();
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        for (int k = 0; k < 63; ++k)
+        {
+            emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10}, {v42});
+        }
+        hub.agent_disconnected(c1);
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+
+        fix.recorder.begin(*fix.transport);
+        emit_sample(hub, c2, 64, 700ms, {v42});
+        fix.recorder.drain();
+
+        hub.mark_run_ending();
+        hub.agent_ended(c2, "crash after run_ending", /*clean=*/false);
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+        CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+        const auto& s = rec->series()[0];
+        CHECK_EQ(s.sample_count, std::uint64_t{64});
+        const auto pts = emitted_points(s);
+        CHECK_EQ(pts.size(), std::size_t{2});
+        CHECK(pts[0].first == at(0ms) && pts[0].second == v42);
+        CHECK(pts[1].first == at(700ms) && pts[1].second == v42);
+        CHECK_EQ(s.gaps.size(), std::size_t{2});
+        CHECK(s.gaps[0].after == at(620ms) && s.gaps[0].before == std::optional<SimTime>{at(700ms)} &&
+              s.gaps[0].kind == "disconnected" && s.gaps[0].from_generation == 1 &&
+              s.gaps[0].to_generation == std::optional<std::uint64_t>{1});
+        CHECK(s.gaps[1].after == at(700ms) && !s.gaps[1].before.has_value() &&
+              s.gaps[1].kind == "disconnected" && s.gaps[1].from_generation == 1 &&
+              !s.gaps[1].to_generation.has_value());
+    }
+
+    // Subcase 3 (adjacent): 64 pre-begin samples + disconnect + reconnect + disconnect -> begin() -> finish().
+    {
+        RecorderFixture fix("A", {make_recorded_int("A", "x")});
+        control::Hub& hub = fix.control.hub();
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        for (int k = 0; k < 64; ++k)
+        {
+            emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10}, {v42});
+        }
+        hub.agent_disconnected(c1);
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        hub.agent_disconnected(c2);
+
+        fix.recorder.begin(*fix.transport);
+        fix.recorder.drain();
+        hub.mark_run_ending();
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+        CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+        const auto& s = rec->series()[0];
+        CHECK_EQ(s.gaps.size(), std::size_t{1});
+        CHECK(s.gaps[0].after == at(630ms) && !s.gaps[0].before.has_value() &&
+              s.gaps[0].kind == "disconnected" && s.gaps[0].from_generation == 1 &&
+              !s.gaps[0].to_generation.has_value());
+    }
+}

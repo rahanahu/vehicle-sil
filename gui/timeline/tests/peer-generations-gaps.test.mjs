@@ -938,11 +938,18 @@ test('dynamic watch bands and expectedAt break cleanly across rhs series[].gaps 
   assert.equal(activeBandSlice(band, 50), null);
   const exp50 = expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo));
   assert.deepEqual(exp50, { text: 'expected eq Engine.target', status: 'neutral' });
-  // Before gap (20 ms) and after gap (80 ms): real slices work normally.
+  // Before gap (20 ms), exact after_ms endpoint (30 ms), and after gap (80 ms): real slices work normally.
   assert.deepEqual(expectedAt(actualVar, 20, valueAt(actualVar.sampled, 20, m.recordedTo)), {
     text: 'expected eq 42 (OK)',
     status: 'ok',
   });
+  assert.equal(activeBandSlice(band, 30)?.lo, 42);
+  assert.deepEqual(expectedAt(actualVar, 30, valueAt(actualVar.sampled, 30, m.recordedTo)), {
+    text: 'expected eq 42 (OK)',
+    status: 'ok',
+  });
+  assert.equal(activeBandSlice(band, 30.0001), null);
+  assert.equal(activeBandSlice(band, 79.9999), null);
   assert.deepEqual(expectedAt(actualVar, 80, valueAt(actualVar.sampled, 80, m.recordedTo)), {
     text: 'expected eq 99 (NG, -57)',
     status: 'bad',
@@ -988,7 +995,7 @@ test('dynamic watch bands and expectedAt break cleanly across rhs series[].gaps 
     ).timeline,
   ).byName.get('Engine.speed');
   assert.deepEqual(rhsSampleSegments(trailingTarget, 0, 100, 'always'), [
-    { from: 0, to: 30, value: 42, atEnd: false },
+    { from: 0, to: 30, value: 42, atEnd: false, closedEnd: true },
   ]);
   assert.deepEqual(rhsSampleSegments(trailingTarget, 50, 50, 'at'), []);
   assert.deepEqual(rhsSampleSegments(trailingTarget, 30, 30, 'at'), [
@@ -1028,6 +1035,385 @@ test('dynamic watch bands and expectedAt break cleanly across rhs series[].gaps 
     { from: 0, to: 30, value: 42, atEnd: false },
     { from: 30, to: 100, value: 99, atEnd: true },
   ]);
+});
+
+test('dynamic watch bands preserve exact interior after_ms endpoints (RLE, explicit sample, during, single-sample trailing, multi-gap, zero-width without sample) and render SVG cleanly', async () => {
+  const makeGapWatchDoc = ({
+    mode = 'always',
+    fromMs = 0,
+    toMs = 100,
+    actualPoints,
+    targetPoints,
+    gaps,
+    peerGenerations,
+  }) => {
+    const doc = makeV4Timeline({
+      scenario: {
+        file: 'scenarios/tracking.yaml',
+        name: 'dynamic gap endpoints',
+        status: 'passed',
+        over_at_ms: 100,
+        end_ms: 100,
+      },
+      variables: [
+        makeVariable('Engine.actual', { unit: 'rpm', min: 0, max: 6000, recorded: true }),
+        makeVariable('Engine.target', { unit: 'rpm', min: 0, max: 6000, recorded: true }),
+      ],
+      steps: [
+        makeStep({
+          index: 1,
+          kind: 'expect',
+          status: 'passed',
+          start_ms: fromMs,
+          at_ms: toMs,
+          end_ms: toMs,
+          watch: {
+            mode,
+            from_ms: fromMs,
+            to_ms: toMs,
+            conditions: [
+              {
+                variable: 'Engine.actual',
+                compare: [{ op: 'eq', value: null, variable: 'Engine.target', tolerance: null }],
+              },
+            ],
+          },
+          failure: null,
+        }),
+      ],
+      series: [
+        makeSeries('Engine.actual', 'sampled', actualPoints, { last_ms: 100 }),
+        makeSeries('Engine.target', 'sampled', targetPoints, { last_ms: 100, gaps }),
+      ],
+      ...(peerGenerations ? { peer_generations: peerGenerations } : {}),
+    });
+    delete doc.steps[0].failed;
+    return doc;
+  };
+
+  const loadWatch = (spec) => {
+    const doc = makeGapWatchDoc(spec);
+    const parsed = readTimeline(doc);
+    assert.equal(parsed.error, undefined, parsed.error);
+    const m = buildModel(parsed.timeline);
+    const actualVar = m.byName.get('Engine.actual');
+    const targetVar = m.byName.get('Engine.target');
+    return { doc, m, actualVar, targetVar, band: actualVar.bands[0] };
+  };
+
+  // 1a. Closed RLE gap: [[0, 42], [80, 99]], gap 30..80, always 0..100
+  {
+    const { m, actualVar, band } = loadWatch({
+      actualPoints: [
+        [0, 42],
+        [80, 99],
+      ],
+      targetPoints: [
+        [0, 42],
+        [80, 99],
+      ],
+      gaps: [
+        {
+          after_ms: 30,
+          before_ms: 80,
+          kind: 'generation_changed',
+          from_generation: 1,
+          to_generation: 2,
+        },
+      ],
+    });
+    assert.deepEqual(
+      band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+      [
+        [0, 30, 42, 42],
+        [80, 100, 99, 99],
+      ],
+    );
+    assert.equal(activeBandSlice(band, 30)?.lo, 42);
+    assert.deepEqual(expectedAt(actualVar, 30, valueAt(actualVar.sampled, 30, m.recordedTo)), {
+      text: 'expected eq 42 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 50), null);
+    assert.deepEqual(expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo)), {
+      text: 'expected eq Engine.target',
+      status: 'neutral',
+    });
+    assert.equal(activeBandSlice(band, 80)?.lo, 99);
+    assert.deepEqual(expectedAt(actualVar, 80, valueAt(actualVar.sampled, 80, m.recordedTo)), {
+      text: 'expected eq 99 (OK)',
+      status: 'ok',
+    });
+  }
+
+  // 1b. Explicit changed sample at interior after_ms: [[0, 42], [30, 55], [80, 99]], gap 30..80, always 0..100
+  {
+    const { doc, m, actualVar, band } = loadWatch({
+      actualPoints: [
+        [0, 42],
+        [30, 55],
+        [80, 99],
+      ],
+      targetPoints: [
+        [0, 42],
+        [30, 55],
+        [80, 99],
+      ],
+      gaps: [
+        {
+          after_ms: 30,
+          before_ms: 80,
+          kind: 'generation_changed',
+          from_generation: 1,
+          to_generation: 2,
+        },
+      ],
+    });
+    assert.deepEqual(
+      band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+      [
+        [0, 30, 42, 42],
+        [30, 30, 55, 55],
+        [80, 100, 99, 99],
+      ],
+    );
+    assert.equal(activeBandSlice(band, 29)?.lo, 42);
+    assert.deepEqual(expectedAt(actualVar, 29, valueAt(actualVar.sampled, 29, m.recordedTo)), {
+      text: 'expected eq 42 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 30)?.lo, 55);
+    assert.deepEqual(expectedAt(actualVar, 30, valueAt(actualVar.sampled, 30, m.recordedTo)), {
+      text: 'expected eq 55 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 50), null);
+    assert.deepEqual(expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo)), {
+      text: 'expected eq Engine.target',
+      status: 'neutral',
+    });
+    assert.equal(activeBandSlice(band, 80)?.lo, 99);
+
+    // SVG watch-band rendering handles interior point slice [30, 30] cleanly without throwing or NaN geometry.
+    await withMockDom(async ({ Element }) => {
+      const el = await mount(Element, doc);
+      await flush();
+      const sliceGroups = findNodes(
+        el._shadow.getElementById('chart'),
+        (n) => n.tagName === 'g' && (n.attrs.class || '').includes('band-slice'),
+      );
+      assert.equal(sliceGroups.length, 3);
+      const rects = findNodes(
+        el._shadow.getElementById('chart'),
+        (n) => n.tagName === 'rect' && (n.attrs.class || '').includes('allowed'),
+      );
+      assert.equal(rects.length, 3);
+      for (const r of rects) {
+        assert.ok(Number.isFinite(Number(r.attrs.x)), `finite x: ${r.attrs.x}`);
+        assert.ok(Number(r.attrs.width) > 0, `positive width: ${r.attrs.width}`);
+      }
+    });
+  }
+
+  // 1c. Explicit sample at after_ms with during 30..100
+  {
+    const { m, actualVar, band } = loadWatch({
+      mode: 'during',
+      fromMs: 30,
+      toMs: 100,
+      actualPoints: [
+        [0, 42],
+        [30, 55],
+        [80, 99],
+      ],
+      targetPoints: [
+        [0, 42],
+        [30, 55],
+        [80, 99],
+      ],
+      gaps: [
+        {
+          after_ms: 30,
+          before_ms: 80,
+          kind: 'generation_changed',
+          from_generation: 1,
+          to_generation: 2,
+        },
+      ],
+    });
+    assert.deepEqual(
+      band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+      [
+        [30, 30, 55, 55],
+        [80, 100, 99, 99],
+      ],
+    );
+    assert.equal(activeBandSlice(band, 30)?.lo, 55);
+    assert.deepEqual(expectedAt(actualVar, 30, valueAt(actualVar.sampled, 30, m.recordedTo)), {
+      text: 'expected eq 55 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 50), null);
+    assert.equal(activeBandSlice(band, 80)?.lo, 99);
+  }
+
+  // 2. Single-sample trailing gap: [[30, 55]], gap 30..null, always 0..100
+  {
+    const { m, actualVar, targetVar, band } = loadWatch({
+      actualPoints: [[30, 55]],
+      targetPoints: [[30, 55]],
+      gaps: [
+        {
+          after_ms: 30,
+          before_ms: null,
+          kind: 'disconnected',
+          from_generation: 1,
+          to_generation: null,
+        },
+      ],
+      peerGenerations: [
+        {
+          participant: 'Engine',
+          generation: 1,
+          first_step_ms: 0,
+          first_step_origin: 'zero',
+          reconnects: 0,
+        },
+      ],
+    });
+    assert.deepEqual(rhsSampleSegments(targetVar, 0, 100, 'always'), [
+      { from: 30, to: 30, value: 55, atEnd: false, closedEnd: true },
+    ]);
+    assert.deepEqual(
+      band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+      [[30, 30, 55, 55]],
+    );
+    assert.equal(activeBandSlice(band, 29), null);
+    assert.equal(activeBandSlice(band, 30)?.lo, 55);
+    assert.deepEqual(expectedAt(actualVar, 30, valueAt(actualVar.sampled, 30, m.recordedTo)), {
+      text: 'expected eq 55 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 31), null);
+    assert.equal(activeBandSlice(band, 50), null);
+    assert.deepEqual(expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo)), {
+      text: 'expected eq Engine.target',
+      status: 'neutral',
+    });
+  }
+
+  // 3. Multi-gap (10..20 RLE & 50..70 explicit sample at 50)
+  {
+    const { m, actualVar, band } = loadWatch({
+      actualPoints: [
+        [0, 10],
+        [20, 20],
+        [50, 50],
+        [70, 70],
+      ],
+      targetPoints: [
+        [0, 10],
+        [20, 20],
+        [50, 50],
+        [70, 70],
+      ],
+      gaps: [
+        {
+          after_ms: 10,
+          before_ms: 20,
+          kind: 'generation_changed',
+          from_generation: 1,
+          to_generation: 2,
+        },
+        {
+          after_ms: 50,
+          before_ms: 70,
+          kind: 'generation_changed',
+          from_generation: 2,
+          to_generation: 3,
+        },
+      ],
+      peerGenerations: [
+        {
+          participant: 'Engine',
+          generation: 1,
+          first_step_ms: 0,
+          first_step_origin: 'zero',
+          reconnects: 0,
+        },
+        {
+          participant: 'Engine',
+          generation: 2,
+          first_step_ms: 20,
+          first_step_origin: 'unknown',
+          reconnects: 0,
+        },
+        {
+          participant: 'Engine',
+          generation: 3,
+          first_step_ms: 70,
+          first_step_origin: 'unknown',
+          reconnects: 0,
+        },
+      ],
+    });
+    assert.deepEqual(
+      band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+      [
+        [0, 10, 10, 10],
+        [20, 50, 20, 20],
+        [50, 50, 50, 50],
+        [70, 100, 70, 70],
+      ],
+    );
+    assert.equal(activeBandSlice(band, 10)?.lo, 10);
+    assert.deepEqual(expectedAt(actualVar, 10, valueAt(actualVar.sampled, 10, m.recordedTo)), {
+      text: 'expected eq 10 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 15), null);
+    assert.equal(activeBandSlice(band, 20)?.lo, 20);
+    assert.equal(activeBandSlice(band, 49)?.lo, 20);
+    assert.equal(activeBandSlice(band, 50)?.lo, 50);
+    assert.deepEqual(expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo)), {
+      text: 'expected eq 50 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 60), null);
+    assert.equal(activeBandSlice(band, 70)?.lo, 70);
+  }
+
+  // 4. Zero-width gap 50..50 without a sample at 50: 49 and 50 resolve to 42, 51 is unobserved
+  {
+    const { m, actualVar, band } = loadWatch({
+      actualPoints: [[0, 42]],
+      targetPoints: [[0, 42]],
+      gaps: [
+        {
+          after_ms: 50,
+          before_ms: 50,
+          kind: 'generation_changed',
+          from_generation: 1,
+          to_generation: 2,
+        },
+      ],
+    });
+    assert.deepEqual(
+      band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+      [[0, 50, 42, 42]],
+    );
+    assert.equal(activeBandSlice(band, 49)?.lo, 42);
+    assert.equal(activeBandSlice(band, 50)?.lo, 42);
+    assert.deepEqual(expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo)), {
+      text: 'expected eq 42 (OK)',
+      status: 'ok',
+    });
+    assert.equal(activeBandSlice(band, 51), null);
+    assert.deepEqual(expectedAt(actualVar, 51, valueAt(actualVar.sampled, 51, m.recordedTo)), {
+      text: 'expected eq Engine.target',
+      status: 'neutral',
+    });
+  }
 });
 
 test('strict TypeScript consumer type-checks v4 fields from vehicle-sil-timeline.d.ts', () => {

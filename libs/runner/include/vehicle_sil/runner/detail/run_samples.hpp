@@ -223,6 +223,8 @@ private:
         std::string rec_disconnected_before_seed{};
         std::uint64_t rec_reconnects_before_seed = 0;
         std::deque<RecorderItem> rec_pre_begin_items{};
+        std::uint64_t rec_pre_begin_overflow_reconnects = 0;
+        bool rec_pre_begin_overflow_disconnected = false;
     };
 
     static constexpr std::size_t kMaxPreBeginItems = 64;

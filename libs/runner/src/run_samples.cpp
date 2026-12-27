@@ -204,6 +204,10 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             {
                 kept.rec_pre_begin_items.push_back(std::move(item));
             }
+            else
+            {
+                kept.rec_pre_begin_overflow_disconnected = true;
+            }
         }
         else if (kept.rec_generation == 0)
         {
@@ -250,6 +254,10 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             {
                 kept.rec_pre_begin_items.push_back(std::move(item));
             }
+            else
+            {
+                ++kept.rec_pre_begin_overflow_reconnects;
+            }
         }
         else if (kept.rec_generation == 0)
         {
@@ -288,6 +296,8 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
                 kept.rec_disconnected_before_seed.clear();
                 kept.rec_reconnects_before_seed = 0;
                 kept.rec_pre_begin_items.clear();
+                kept.rec_pre_begin_overflow_reconnects = 0;
+                kept.rec_pre_begin_overflow_disconnected = false;
                 if (recording_generations_)
                 {
                     recorder_items_.push_back(RecorderItem{
@@ -363,21 +373,35 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
                 kept.rec_schema = ev.schema;
                 kept.rec_disconnected_before_seed.clear();
                 const std::uint64_t pre_reconnects = std::exchange(kept.rec_reconnects_before_seed, 0);
-                for (std::uint64_t r = 0; r < pre_reconnects && kept.rec_pre_begin_items.size() < kMaxPreBeginItems; ++r)
+                for (std::uint64_t r = 0; r < pre_reconnects; ++r)
                 {
-                    kept.rec_pre_begin_items.push_back(RecorderItem{
-                        RecorderItemKind::Reconnected,
-                        i,
-                        ev.generation,
-                    });
+                    if (kept.rec_pre_begin_items.size() < kMaxPreBeginItems)
+                    {
+                        kept.rec_pre_begin_items.push_back(RecorderItem{
+                            RecorderItemKind::Reconnected,
+                            i,
+                            ev.generation,
+                        });
+                    }
+                    else
+                    {
+                        ++kept.rec_pre_begin_overflow_reconnects;
+                    }
                 }
-                if (disconnected_before && kept.rec_pre_begin_items.size() < kMaxPreBeginItems)
+                if (disconnected_before)
                 {
-                    kept.rec_pre_begin_items.push_back(RecorderItem{
-                        RecorderItemKind::Disconnected,
-                        i,
-                        ev.generation,
-                    });
+                    if (kept.rec_pre_begin_items.size() < kMaxPreBeginItems)
+                    {
+                        kept.rec_pre_begin_items.push_back(RecorderItem{
+                            RecorderItemKind::Disconnected,
+                            i,
+                            ev.generation,
+                        });
+                    }
+                    else
+                    {
+                        kept.rec_pre_begin_overflow_disconnected = true;
+                    }
                 }
             }
             else if (kept.rec_generation == ev.generation)
@@ -551,6 +575,26 @@ void RunSamples::recording_generations_begins()
             recorder_items_.push_back(std::move(item));
         }
         kept.rec_pre_begin_items.clear();
+        if (kept.rec_pre_begin_overflow_disconnected && !ended_disconnected)
+        {
+            recorder_items_.push_back(RecorderItem{
+                RecorderItemKind::Disconnected,
+                i,
+                kept.rec_generation,
+            });
+            ended_disconnected = true;
+        }
+        for (std::uint64_t r = 0; r < kept.rec_pre_begin_overflow_reconnects; ++r)
+        {
+            recorder_items_.push_back(RecorderItem{
+                RecorderItemKind::Reconnected,
+                i,
+                kept.rec_generation,
+            });
+            ended_disconnected = false;
+        }
+        kept.rec_pre_begin_overflow_disconnected = false;
+        kept.rec_pre_begin_overflow_reconnects = 0;
         if (!kept.rec_connected && !ended_disconnected)
         {
             recorder_items_.push_back(RecorderItem{
