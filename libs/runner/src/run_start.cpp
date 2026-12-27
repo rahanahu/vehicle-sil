@@ -256,13 +256,18 @@ std::string RunStart::start_given_up(SimulationController& controller)
     // batch-start mode, a stop request ends the start without running step 0. Once release has
     // occurred (or the controller already reached Running), let post-commit stop proceed through
     // the normal running/shutdown path while keeping start_timeout_ms and peer departure active.
-    const bool holding_stop_active =
-        ctx_.holds() && ctx_.plan.autonomous_batch_start &&
-        !shared_.hold_released.load(std::memory_order_acquire) &&
-        controller.runtime().state() != orch::ParticipantState::Running;
-    if ((config::waits_for_manual(ctx_.config) || holding_stop_active) && ctx_.stop_requested())
+    // Check stop_requested() before loading hold_released so any Stop requested causally at or
+    // after hold release / hold timeout (e.g. from ~EndHold() -> on_state) observes hold_released.
+    if (ctx_.stop_requested())
     {
-        return ctx_.stop_text();
+        const bool holding_stop_active =
+            ctx_.holds() && ctx_.plan.autonomous_batch_start &&
+            !shared_.hold_released.load(std::memory_order_acquire) &&
+            controller.runtime().state() != orch::ParticipantState::Running;
+        if (config::waits_for_manual(ctx_.config) || holding_stop_active)
+        {
+            return ctx_.stop_text();
+        }
     }
     if (const auto from = shared_.manual_wait_began(); from && ctx_.plan.timeout && std::chrono::steady_clock::now() >= *from + *ctx_.plan.timeout)
     {

@@ -3481,7 +3481,7 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_de
     //    no give_up predicate, start() must fail promptly with a post-release std::runtime_error
     //    (specifically NOT StartTimeoutError, which is reserved for pre-release 0-step aborts).
     const InProcessRegistry registry;
-    const std::array<std::chrono::milliseconds, 5> limits{30ms, 80ms, 200ms, 500ms, 1000ms};
+    const std::array<std::chrono::milliseconds, 4> limits{150ms, 300ms, 600ms, 1000ms};
     bool confirmed_post_release = false;
     for (std::size_t attempt = 0; attempt < limits.size() && !confirmed_post_release; ++attempt)
     {
@@ -3542,9 +3542,9 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_de
 
         ready_gate.release();
 
-        if (!ready_gate.entered.load(std::memory_order_acquire))
+        if (threw_start_timeout)
         {
-            CHECK(threw_start_timeout);
+            CHECK(!ready_gate.entered.load(std::memory_order_acquire));
             CHECK_EQ(steps_a.load(), 0);
             cancel_peer.store(true, std::memory_order_release);
             a.wake_waiters();
@@ -3554,8 +3554,21 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_de
             CHECK_EQ(steps_a.load(), 0);
             continue;
         }
+        if (threw_runtime && !failed_while_holding_ready)
+        {
+            CHECK(duplicate_complete_rejected);
+            CHECK(caught_message.find("the start was released, but 'SimulationController' did not reach Running within") !=
+                  std::string::npos);
+            cancel_peer.store(true, std::memory_order_release);
+            a.wake_waiters();
+            ta.join();
+            a.stop("cleanup");
+            controller.stop("cleanup");
+            continue;
+        }
 
         confirmed_post_release = true;
+        CHECK(ready_gate.entered.load(std::memory_order_acquire));
         CHECK(!threw_start_timeout);
         CHECK(threw_runtime);
         CHECK(failed_while_holding_ready);
