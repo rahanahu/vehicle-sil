@@ -128,6 +128,11 @@ message PingReply {
   // from an older or non-conforming server as invalid rather than proceeding unbound. Ping is never
   // refused for it. It is no credential: whoever may Ping can read it.
   string run = 4;
+  // Capability tokens advertised by this server (e.g. "bound-write-v1" when WriteBound and
+  // target-bound Write enforcement are active). Clients that require target-bound writes check
+  // for "bound-write-v1" and/or call WriteBound so older 0.14.0/v1 servers fail loudly instead of
+  // silently dropping WriteRequest.targets.
+  repeated string features = 5;
 }
 
 message PeerInfo {
@@ -263,7 +268,10 @@ message Operation {
 
 message WriteReply {
   uint64 seq = 1;
-  // Simulation virtual time at admission when the server coordinates time (absent otherwise).
+  // Runner virtual time observed in the same serialized admission step as seq allocation when
+  // the server coordinates time (absent otherwise). Monotonic non-decreasing with seq across
+  // concurrent gRPC writes; best-effort observation, NOT a strict manual-write application
+  // deadline.
   optional sint64 accepted_at_ns = 2;
   // Immediate operation snapshot right after intake (distinguishes Sent/Queued from immediate
   // intake rejections such as Invalid or Busy per target; never marks Sent/Queued as Applied).
@@ -773,16 +781,20 @@ message GetCanJ1939MessageDetailReply {
 
 // Clients (GUI, CLI, Python) talk to the control server through this service.
 //
-// A server may refuse the calls that change the simulation (Write, ForgetPeer, Pause, Resume,
-// RunUntil, Step, SetSpeed), or Write and ForgetPeer alone, with FAILED_PRECONDITION, whatever the
-// caller's role; it says why in the trailing metadata "vehicle-sil-reason". vehicle_sil_launch
-// refuses Write and ForgetPeer while it plays a scenario ("scenario-running"), and serves the time
-// operations. The other calls, Stop among them, are always served.
+// A server may refuse the calls that change the simulation (Write, WriteBound, ForgetPeer, Pause,
+// Resume, RunUntil, Step, SetSpeed), or Write, WriteBound and ForgetPeer alone, with
+// FAILED_PRECONDITION, whatever the caller's role; it says why in the trailing metadata
+// "vehicle-sil-reason". vehicle_sil_launch refuses Write, WriteBound and ForgetPeer while it plays
+// a scenario ("scenario-running"), and serves the time operations. The other calls, Stop among
+// them, are always served.
 service ControlService {
   rpc Ping(PingRequest) returns (PingReply);
   rpc ListPeers(ListPeersRequest) returns (ListPeersReply);
   rpc GetValues(GetValuesRequest) returns (GetValuesReply);
   rpc Write(WriteRequest) returns (WriteReply);
+  // Target-bound write RPC using the same WriteRequest/WriteReply messages as Write; fails with
+  // UNIMPLEMENTED on older servers that do not enforce WriteRequest.targets.
+  rpc WriteBound(WriteRequest) returns (WriteReply);
   rpc GetOperation(GetOperationRequest) returns (Operation);
   rpc WaitOperation(WaitOperationRequest) returns (Operation);
   rpc Watch(WatchRequest) returns (stream Update);

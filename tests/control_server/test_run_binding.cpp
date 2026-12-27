@@ -15,8 +15,10 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
@@ -25,6 +27,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -214,6 +217,16 @@ std::map<std::string, Call> calls()
     m["ListPeers"] = unary<v1::ListPeersRequest, v1::ListPeersReply>(&S::ListPeers);
     m["GetValues"] = unary<v1::GetValuesRequest, v1::GetValuesReply>(&S::GetValues, [](v1::GetValuesRequest& r) { r.set_peer("Engine"); });
     m["Write"] = unary<v1::WriteRequest, v1::WriteReply>(&S::Write, [](v1::WriteRequest& r) {
+        auto* w = r.add_writes();
+        w->set_peer("Engine");
+        w->set_name("level");
+        w->mutable_value()->set_d(1.0);
+        auto* t = r.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(1);
+    });
+    m["WriteBound"] = unary<v1::WriteRequest, v1::WriteReply>(&S::WriteBound, [](v1::WriteRequest& r) {
         auto* w = r.add_writes();
         w->set_peer("Engine");
         w->set_name("level");
@@ -587,7 +600,7 @@ TEST_CASE(control_server_run_an_earlier_runs_client_at_the_same_address_is_refus
         },
         10s, 50ms));
     CHECK(refused_for_run(stop, control_grpc::kRunChanged));
-    for (const char* method : {"Write", "Pause", "Step", "GetOperation", "Watch"})
+    for (const char* method : {"Write", "WriteBound", "Pause", "Step", "GetOperation", "Watch"})
     {
         CHECK(refused_for_run(table.at(method)(channel, Caller{.run = "4f2a-1"}), control_grpc::kRunChanged));
     }
@@ -627,7 +640,7 @@ TEST_CASE(control_server_auto_run_id_recreation_at_same_address_refuses_earlier_
             },
             10s, 50ms));
         CHECK(refused_for_run(stop, control_grpc::kRunChanged));
-        for (const char* method : {"Write", "Pause", "Step", "GetOperation", "Watch"})
+        for (const char* method : {"Write", "WriteBound", "Pause", "Step", "GetOperation", "Watch"})
         {
             CHECK(refused_for_run(table.at(method)(channel, Caller{.run = run_a.c_str()}), control_grpc::kRunChanged));
         }
@@ -1141,4 +1154,633 @@ TEST_CASE(control_server_write_acceptance_order_and_trailing_invalid_isolation)
     CHECK(rev1.seq() < rev2.seq());
     peer.pump_and_step(SimTime{} + 20ms);
     CHECK_EQ(peer.level, 40.0);
+}
+
+TEST_CASE(control_server_write_bound_rpc_features_partial_refusal_auth_limits_and_run_binding)
+{
+    constexpr const char* kOperator = "operator-token-0123456789";
+    control::Hub hub;
+    CountingTime time;
+    DirectRpcPeer peer_a("A", "a1", hub);
+    DirectRpcPeer old_b("B", "b1", hub);
+    peer_a.level = 2.0;
+    old_b.level = 10.0;
+    const auto conn_a = peer_a.connect();
+    const auto old_conn_b = old_b.connect();
+
+    std::atomic<bool> refuse_writes{false};
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    o.run = "run-wb-1";
+    o.run_required = true;
+    o.max_writes_per_request = 2;
+    o.security.credentials = {
+        Credential{"alice", kViewer, Role::Viewer},
+        Credential{"bob", kOperator, Role::Operator},
+        Credential{"carol", kAdmin, Role::Admin},
+    };
+    o.write_refusal = [&refuse_writes]() -> std::optional<control_grpc::WriteRefusal> {
+        if (!refuse_writes.load(std::memory_order_acquire))
+        {
+            return std::nullopt;
+        }
+        return control_grpc::WriteRefusal{"scenario-running", "scenario active"};
+    };
+    control_grpc::ControlServer server(std::move(o));
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    // PingReply.features advertises "bound-write-v1".
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kViewer});
+        v1::PingRequest req;
+        req.set_text("hello");
+        v1::PingReply rep;
+        CHECK(stub->Ping(&ctx, req, &rep).ok());
+        CHECK(rep.run() == "run-wb-1");
+        CHECK(std::find(rep.features().begin(), rep.features().end(), "bound-write-v1") != rep.features().end());
+    }
+
+    const auto make_req = [](const std::vector<std::tuple<std::string, std::string, double>>& writes,
+                             const std::vector<std::tuple<std::string, std::string, control::ConnectionId>>& targets) {
+        v1::WriteRequest req;
+        for (const auto& [peer, name, val] : writes)
+        {
+            auto* w = req.add_writes();
+            w->set_peer(peer);
+            w->set_name(name);
+            w->mutable_value()->set_d(val);
+        }
+        for (const auto& [peer, inc, cid] : targets)
+        {
+            auto* t = req.add_targets();
+            t->set_peer(peer);
+            t->set_incarnation(inc);
+            t->set_connection_id(cid);
+        }
+        return req;
+    };
+
+    // Auth and run-binding enforcement on WriteBound.
+    {
+        const auto req = make_req({{"A", "level", 5.0}}, {{"A", "a1", conn_a}});
+        v1::WriteReply rep;
+        {
+            grpc::ClientContext ctx;
+            prepare(ctx, Caller{.token = kViewer, .run = "run-wb-1"});
+            CHECK(stub->WriteBound(&ctx, req, &rep).error_code() == grpc::StatusCode::PERMISSION_DENIED);
+        }
+        {
+            grpc::ClientContext ctx;
+            prepare(ctx, Caller{.token = kOperator, .run = "wrong-run"});
+            CHECK(stub->WriteBound(&ctx, req, &rep).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+            CHECK(reason_of(ctx) == std::string(control_grpc::kRunChanged));
+        }
+        {
+            grpc::ClientContext ctx;
+            prepare(ctx, Caller{.token = kOperator, .run = nullptr});
+            CHECK(stub->WriteBound(&ctx, req, &rep).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+            CHECK(reason_of(ctx) == std::string(control_grpc::kRunRequired));
+        }
+    }
+
+    // Request limits on WriteBound: > max_writes_per_request and > 256-byte target strings.
+    {
+        const auto too_many = make_req({{"A", "level", 1.0}, {"A", "level", 2.0}, {"A", "level", 3.0}},
+                                       {{"A", "a1", conn_a}});
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kOperator, .run = "run-wb-1"});
+        CHECK(stub->WriteBound(&ctx, too_many, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        const auto long_inc = make_req({{"A", "level", 1.0}}, {{"A", std::string(257, 'x'), conn_a}});
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kOperator, .run = "run-wb-1"});
+        CHECK(stub->WriteBound(&ctx, long_inc, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+
+    // B restarts: stale target alone returns Invalid with 0 sends.
+    DirectRpcPeer new_b("B", "b2", hub);
+    new_b.level = 15.0;
+    const auto new_conn_b = new_b.connect();
+    {
+        const auto stale = make_req({{"B", "level", 80.0}}, {{"B", "b1", old_conn_b}});
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kOperator, .run = "run-wb-1"});
+        CHECK(stub->WriteBound(&ctx, stale, &rep).ok());
+        CHECK(rep.has_operation());
+        const auto tb = find_target_result(rep.operation(), "B");
+        CHECK(tb.status() == v1::TARGET_STATUS_INVALID);
+        CHECK(tb.has_applied_writes() && tb.applied_writes() == 0);
+        CHECK(!tb.has_failed_write());
+        CHECK_EQ(new_b.received_count(), std::size_t{0});
+        CHECK_EQ(old_b.received_count(), std::size_t{0});
+    }
+
+    // Partial {A, old_B}: A applies, old B settles as Invalid with 0 sends.
+    {
+        const auto partial = make_req({{"A", "level", 44.0}, {"B", "level", 99.0}},
+                                      {{"A", "a1", conn_a}, {"B", "b1", old_conn_b}});
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kOperator, .run = "run-wb-1"});
+        CHECK(stub->WriteBound(&ctx, partial, &rep).ok());
+        CHECK(find_target_result(rep.operation(), "A").status() == v1::TARGET_STATUS_SENT);
+        CHECK(find_target_result(rep.operation(), "B").status() == v1::TARGET_STATUS_INVALID);
+        CHECK_EQ(new_b.received_count(), std::size_t{0});
+        peer_a.pump_and_step(SimTime{} + 10ms);
+        new_b.pump_and_step(SimTime{} + 10ms);
+        CHECK_EQ(peer_a.level, 44.0);
+        CHECK_EQ(new_b.level, 15.0);
+    }
+
+    // Valid target on new B applies via WriteBound.
+    {
+        const auto valid = make_req({{"B", "level", 66.0}}, {{"B", "b2", new_conn_b}});
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kOperator, .run = "run-wb-1"});
+        CHECK(stub->WriteBound(&ctx, valid, &rep).ok());
+        CHECK(find_target_result(rep.operation(), "B").status() == v1::TARGET_STATUS_SENT);
+        new_b.pump_and_step(SimTime{} + 20ms);
+        CHECK_EQ(new_b.level, 66.0);
+    }
+
+    // write_refusal blocks WriteBound while Stop succeeds.
+    refuse_writes.store(true, std::memory_order_release);
+    {
+        const auto req = make_req({{"A", "level", 12.0}}, {{"A", "a1", conn_a}});
+        v1::WriteReply rep;
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kOperator, .run = "run-wb-1"});
+        CHECK(stub->WriteBound(&ctx, req, &rep).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+        CHECK(reason_of(ctx) == std::string("scenario-running"));
+    }
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{.token = kAdmin, .run = "run-wb-1"});
+        v1::TimeState ts;
+        CHECK(stub->Stop(&ctx, v1::StopRequest{}, &ts).ok());
+        CHECK_EQ(time.stops.load(), 1);
+    }
+}
+
+TEST_CASE(control_server_write_admission_serializes_accepted_at_ns_with_seq)
+{
+    // Race test: Thread A pauses inside TimeControl::state() returning t=10ms while virtual time
+    // advances to t=20ms and Thread B submits concurrently. Serialization around admission ensures
+    // seq_A < seq_B AND accepted_at_ns_A <= accepted_at_ns_B (zero inversion).
+    class GatedTime final : public control_grpc::TimeControl
+    {
+    public:
+        mutable std::mutex mutex;
+        mutable std::condition_variable cv;
+        bool armed = false;
+        mutable int armed_calls = 0;
+        mutable bool first_entered = false;
+        bool release_first = false;
+        SimTime current = SimTime{} + 10ms;
+
+        [[nodiscard]] control_grpc::TimeView state() const override
+        {
+            SimTime observed;
+            {
+                std::unique_lock lk(mutex);
+                observed = current;
+                if (armed)
+                {
+                    const int call_no = ++armed_calls;
+                    if (call_no == 1)
+                    {
+                        first_entered = true;
+                        cv.notify_all();
+                        cv.wait(lk, [&] { return release_first; });
+                    }
+                }
+            }
+            control_grpc::TimeView v;
+            v.available = true;
+            v.running = true;
+            v.now = observed;
+            return v;
+        }
+        void pause(std::optional<SimTime>) override {}
+        void resume() override {}
+        void run_until(SimTime) override {}
+        void step(SimDuration) override {}
+        void set_speed(std::optional<double>) override {}
+        std::optional<SimTime> wait_paused(std::chrono::milliseconds) override { return current; }
+        void stop(const std::string&) override {}
+        [[nodiscard]] std::vector<std::pair<std::string, std::string>> participants() const override { return {}; }
+        [[nodiscard]] std::optional<LeftParticipant> left_participant() const override { return std::nullopt; }
+    };
+
+    control::Hub hub;
+    GatedTime time;
+    DirectRpcPeer peer("Engine", "e1", hub);
+    const auto conn = peer.connect();
+
+    // Observe when Thread B passes guarded()'s write_refusal check while Thread A holds
+    // write_admit_mutex_ inside TimeControl::state(), avoiding any wall-clock sleeps.
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool b_entered_rpc = false;
+    bool thread_a_in_state = false;
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    o.write_refusal = [&]() -> std::optional<control_grpc::WriteRefusal> {
+        const std::lock_guard lk(gate_mu);
+        if (thread_a_in_state && !b_entered_rpc)
+        {
+            b_entered_rpc = true;
+            gate_cv.notify_all();
+        }
+        return std::nullopt;
+    };
+    control_grpc::ControlServer server(std::move(o));
+    {
+        const std::lock_guard lk(time.mutex);
+        time.armed = true;
+    }
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    const auto make_write = [&](double val) {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("Engine");
+        w->set_name("level");
+        w->mutable_value()->set_d(val);
+        auto* t = req.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(conn);
+        return req;
+    };
+
+    v1::WriteReply reply_a;
+    grpc::Status status_a;
+    std::thread thread_a([&] {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        status_a = stub->WriteBound(&ctx, make_write(10.0), &reply_a);
+    });
+
+    {
+        std::unique_lock lk(time.mutex);
+        CHECK(time.cv.wait_for(lk, unit::scaled_timeout(5s), [&] { return time.first_entered; }));
+        // Advance virtual time to 20ms while Thread A is paused holding t=10ms.
+        time.current = SimTime{} + 20ms;
+    }
+    {
+        const std::lock_guard lk(gate_mu);
+        thread_a_in_state = true;
+    }
+
+    v1::WriteReply reply_b;
+    grpc::Status status_b;
+    std::thread thread_b([&] {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        status_b = stub->WriteBound(&ctx, make_write(20.0), &reply_b);
+    });
+
+    // Wait deterministically until Thread B has entered the server handler (about to wait on
+    // write_admit_mutex_), verify TimeControl::state() has still only been entered by Thread A,
+    // then release Thread A.
+    {
+        std::unique_lock lk(gate_mu);
+        CHECK(gate_cv.wait_for(lk, unit::scaled_timeout(5s), [&] { return b_entered_rpc; }));
+    }
+    {
+        const std::lock_guard lk(time.mutex);
+        CHECK_EQ(time.armed_calls, 1);
+        time.release_first = true;
+    }
+    time.cv.notify_all();
+
+    thread_a.join();
+    thread_b.join();
+
+    CHECK(status_a.ok());
+    CHECK(status_b.ok());
+    CHECK(reply_a.has_accepted_at_ns());
+    CHECK(reply_b.has_accepted_at_ns());
+    CHECK(reply_a.seq() < reply_b.seq());
+    CHECK_EQ(reply_a.accepted_at_ns(), std::chrono::duration_cast<std::chrono::nanoseconds>(10ms).count());
+    CHECK_EQ(reply_b.accepted_at_ns(), std::chrono::duration_cast<std::chrono::nanoseconds>(20ms).count());
+    CHECK(reply_a.accepted_at_ns() <= reply_b.accepted_at_ns());
+}
+
+TEST_CASE(control_server_write_admission_rechecks_write_refusal_under_admit_lock)
+{
+    // If a scenario starts while Thread B is waiting on write_admit_mutex_ (having already passed
+    // guarded()'s initial write_refusal check), the re-check inside write_admit_mutex_ refuses
+    // Thread B with exact metadata/audit and zero sends.
+    class PauseFirstTime final : public control_grpc::TimeControl
+    {
+    public:
+        mutable std::mutex mutex;
+        mutable std::condition_variable cv;
+        bool armed = false;
+        mutable bool entered = false;
+        bool release = false;
+
+        [[nodiscard]] control_grpc::TimeView state() const override
+        {
+            std::unique_lock lk(mutex);
+            if (armed && !entered)
+            {
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+            }
+            control_grpc::TimeView v;
+            v.available = true;
+            v.running = true;
+            v.now = SimTime{} + 10ms;
+            return v;
+        }
+        void pause(std::optional<SimTime>) override {}
+        void resume() override {}
+        void run_until(SimTime) override {}
+        void step(SimDuration) override {}
+        void set_speed(std::optional<double>) override {}
+        std::optional<SimTime> wait_paused(std::chrono::milliseconds) override { return SimTime{} + 10ms; }
+        void stop(const std::string&) override {}
+        [[nodiscard]] std::vector<std::pair<std::string, std::string>> participants() const override { return {}; }
+        [[nodiscard]] std::optional<LeftParticipant> left_participant() const override { return std::nullopt; }
+    };
+
+    control::Hub hub;
+    PauseFirstTime time;
+    DirectRpcPeer peer("Engine", "e1", hub);
+    const auto conn = peer.connect();
+
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool a_in_state = false;
+    bool b_passed_guarded = false;
+    bool refuse_now = false;
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    o.write_refusal = [&]() -> std::optional<control_grpc::WriteRefusal> {
+        const std::lock_guard lk(gate_mu);
+        if (refuse_now)
+        {
+            return control_grpc::WriteRefusal{"scenario-running", "scenario started"};
+        }
+        if (a_in_state && !b_passed_guarded)
+        {
+            b_passed_guarded = true;
+            refuse_now = true; // flip immediately after Thread B passes guarded()'s check
+            gate_cv.notify_all();
+        }
+        return std::nullopt;
+    };
+    control_grpc::ControlServer server(std::move(o));
+    {
+        const std::lock_guard lk(time.mutex);
+        time.armed = true;
+    }
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    const auto make_write = [&](double val) {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer("Engine");
+        w->set_name("level");
+        w->mutable_value()->set_d(val);
+        auto* t = req.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(conn);
+        return req;
+    };
+
+    v1::WriteReply reply_a;
+    grpc::Status status_a;
+    std::thread thread_a([&] {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        status_a = stub->WriteBound(&ctx, make_write(10.0), &reply_a);
+    });
+    {
+        std::unique_lock lk(time.mutex);
+        CHECK(time.cv.wait_for(lk, unit::scaled_timeout(5s), [&] { return time.entered; }));
+    }
+    {
+        const std::lock_guard lk(gate_mu);
+        a_in_state = true;
+    }
+
+    v1::WriteReply reply_b;
+    grpc::Status status_b;
+    std::string reason_b;
+    std::thread thread_b([&] {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        status_b = stub->WriteBound(&ctx, make_write(20.0), &reply_b);
+        reason_b = reason_of(ctx);
+    });
+    {
+        std::unique_lock lk(gate_mu);
+        CHECK(gate_cv.wait_for(lk, unit::scaled_timeout(5s), [&] { return b_passed_guarded; }));
+    }
+    {
+        const std::lock_guard lk(time.mutex);
+        time.release = true;
+    }
+    time.cv.notify_all();
+    thread_a.join();
+    thread_b.join();
+
+    CHECK(status_a.ok());
+    CHECK(status_b.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(reason_b == "scenario-running");
+    CHECK_EQ(peer.received_count(), std::size_t{1});
+}
+
+TEST_CASE(control_server_write_flush_does_not_block_concurrent_admission)
+{
+    // Non-blocking send test: Thread A blocks inside BlockingLink::send() during flush_admitted()
+    // -> Thread B's WriteBound is admitted immediately without waiting for A's send().
+    struct BlockingLink final : control::AgentLink
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        std::vector<control::Command> sent;
+        bool send(const control::Command& cmd) override
+        {
+            std::unique_lock lk(m);
+            sent.push_back(cmd);
+            if (!entered)
+            {
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+            }
+            return true;
+        }
+    };
+
+    control::Hub hub;
+    CountingTime time;
+    control::VariableInfo level;
+    level.name = "level";
+    level.type = control::ValueType::Real;
+    level.causality = control::Causality::Input;
+
+    auto blocking_link = std::make_shared<BlockingLink>();
+    auto fast_link = std::make_shared<CountingLink>();
+    const auto conn_a = hub.agent_connected(control::PeerHello{"Slow", "s1", {level}, 16}, blocking_link);
+    const auto conn_b = hub.agent_connected(control::PeerHello{"Fast", "f1", {level}, 16}, fast_link);
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    control_grpc::ControlServer server(std::move(o));
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    const auto make_write = [](const std::string& peer, const std::string& inc, control::ConnectionId cid, double val) {
+        v1::WriteRequest req;
+        auto* w = req.add_writes();
+        w->set_peer(peer);
+        w->set_name("level");
+        w->mutable_value()->set_d(val);
+        auto* t = req.add_targets();
+        t->set_peer(peer);
+        t->set_incarnation(inc);
+        t->set_connection_id(cid);
+        return req;
+    };
+
+    v1::WriteReply reply_a;
+    grpc::Status status_a;
+    std::thread thread_a([&] {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        status_a = stub->WriteBound(&ctx, make_write("Slow", "s1", conn_a, 11.0), &reply_a);
+    });
+
+    {
+        std::unique_lock lk(blocking_link->m);
+        CHECK(blocking_link->cv.wait_for(lk, unit::scaled_timeout(5s), [&] { return blocking_link->entered; }));
+    }
+
+    // While Thread A is blocked inside BlockingLink::send(), Thread B's WriteBound to Fast
+    // (and even a second WriteBound queued for Slow) must admit and return immediately!
+    v1::WriteReply reply_fast;
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->WriteBound(&ctx, make_write("Fast", "f1", conn_b, 22.0), &reply_fast).ok());
+    }
+    CHECK_EQ(fast_link->sent.load(), 1);
+
+    v1::WriteReply reply_slow2;
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx, Caller{});
+        CHECK(stub->WriteBound(&ctx, make_write("Slow", "s1", conn_a, 33.0), &reply_slow2).ok());
+    }
+    CHECK(reply_fast.seq() < reply_slow2.seq());
+
+    // Now release Thread A's BlockingLink::send(); Thread A drains Slow's outbox too.
+    {
+        const std::lock_guard lk(blocking_link->m);
+        blocking_link->release = true;
+    }
+    blocking_link->cv.notify_all();
+    thread_a.join();
+
+    CHECK(status_a.ok());
+    CHECK(reply_a.seq() < reply_fast.seq());
+    {
+        const std::lock_guard lk(blocking_link->m);
+        CHECK_EQ(blocking_link->sent.size(), std::size_t{2});
+    }
+}
+
+TEST_CASE(control_server_write_admission_keeps_time_and_hub_locks_disjoint)
+{
+    // Disjoint lock test: TimeControl::state() calling hub.peers() succeeds without deadlock.
+    class HubQueryingTime final : public control_grpc::TimeControl
+    {
+    public:
+        explicit HubQueryingTime(const control::Hub& hub) : hub_(hub) {}
+        mutable std::atomic<std::size_t> observed_peers{0};
+
+        [[nodiscard]] control_grpc::TimeView state() const override
+        {
+            observed_peers.store(hub_.peers().size(), std::memory_order_release);
+            control_grpc::TimeView v;
+            v.available = true;
+            v.running = true;
+            v.now = SimTime{} + 15ms;
+            return v;
+        }
+        void pause(std::optional<SimTime>) override {}
+        void resume() override {}
+        void run_until(SimTime) override {}
+        void step(SimDuration) override {}
+        void set_speed(std::optional<double>) override {}
+        std::optional<SimTime> wait_paused(std::chrono::milliseconds) override { return SimTime{} + 15ms; }
+        void stop(const std::string&) override {}
+        [[nodiscard]] std::vector<std::pair<std::string, std::string>> participants() const override { return {}; }
+        [[nodiscard]] std::optional<LeftParticipant> left_participant() const override { return std::nullopt; }
+
+    private:
+        const control::Hub& hub_;
+    };
+
+    control::Hub hub;
+    HubQueryingTime time(hub);
+    DirectRpcPeer peer("Engine", "e1", hub);
+    const auto conn = peer.connect();
+
+    control_grpc::ServerOptions o;
+    o.external_hub = &hub;
+    o.time = &time;
+    o.monitor_period = 0ms;
+    control_grpc::ControlServer server(std::move(o));
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(channel);
+
+    v1::WriteRequest req;
+    auto* w = req.add_writes();
+    w->set_peer("Engine");
+    w->set_name("level");
+    w->mutable_value()->set_d(42.0);
+    auto* t = req.add_targets();
+    t->set_peer("Engine");
+    t->set_incarnation("e1");
+    t->set_connection_id(conn);
+
+    v1::WriteReply rep;
+    grpc::ClientContext ctx;
+    prepare(ctx, Caller{});
+    CHECK(stub->WriteBound(&ctx, req, &rep).ok());
+    CHECK(rep.has_accepted_at_ns());
+    CHECK_EQ(rep.accepted_at_ns(), std::chrono::duration_cast<std::chrono::nanoseconds>(15ms).count());
+    CHECK_EQ(time.observed_peers.load(std::memory_order_acquire), std::size_t{1});
+    peer.pump_and_step(SimTime{} + 20ms);
+    CHECK_EQ(peer.level, 42.0);
 }

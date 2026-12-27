@@ -1389,20 +1389,44 @@ bool Hub::forget_peer(const std::string& peer)
 
 std::uint64_t Hub::write(OperationRequest request)
 {
-    return write_impl(std::move(request), nullptr, nullptr);
+    const auto admitted = admit_impl(std::move(request), nullptr, nullptr);
+    flush_admitted(admitted);
+    return admitted.seq;
 }
 
 std::uint64_t Hub::write_bound(OperationRequest request, const std::map<std::string, ConnectionId>& expected)
 {
-    return write_impl(std::move(request), &expected, nullptr);
+    const auto admitted = admit_impl(std::move(request), &expected, nullptr);
+    flush_admitted(admitted);
+    return admitted.seq;
 }
 
-std::uint64_t Hub::write_bound(OperationRequest request, const std::map<std::string, PeerTarget>& expected)
+std::uint64_t Hub::write_bound_targets(OperationRequest request, const std::map<std::string, PeerTarget>& expected)
 {
-    return write_impl(std::move(request), nullptr, &expected);
+    const auto admitted = admit_impl(std::move(request), nullptr, &expected);
+    flush_admitted(admitted);
+    return admitted.seq;
 }
 
-std::uint64_t Hub::write_impl(OperationRequest request,
+AdmittedWrite Hub::admit_bound_targets(OperationRequest request, const std::map<std::string, PeerTarget>& expected)
+{
+    return admit_impl(std::move(request), nullptr, &expected);
+}
+
+void Hub::flush_admitted(const AdmittedWrite& admitted)
+{
+    if (admitted.to_flush.empty())
+    {
+        return;
+    }
+    std::unique_lock lock(mutex_);
+    for (const auto& peer : admitted.to_flush)
+    {
+        flush(peer, lock);
+    }
+}
+
+AdmittedWrite Hub::admit_impl(OperationRequest request,
                               const std::map<std::string, ConnectionId>* expected_connections,
                               const std::map<std::string, PeerTarget>* expected_targets)
 {
@@ -1615,12 +1639,9 @@ std::uint64_t Hub::write_impl(OperationRequest request,
         throw;
     }
     target_changed(it->second);
+    OperationResult snapshot = view(it->second);
     forget_finished();
-    for (const auto& peer : to_flush)
-    {
-        flush(peer, lock);
-    }
-    return seq;
+    return AdmittedWrite{seq, std::move(to_flush), std::move(snapshot)};
 }
 
 void Hub::flush(const std::string& participant, std::unique_lock<std::mutex>& lock)

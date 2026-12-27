@@ -246,14 +246,7 @@ public:
             {
                 if (const auto refusal = options_.write_refusal())
                 {
-                    audit(call, std::string(rule->what), "refused (" + refusal->reason + ")");
-                    if (!refusal->reason.empty() &&
-                        refusal->reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
-                    {
-                        context->AddTrailingMetadata(kRefusalReasonKey, refusal->reason);
-                    }
-                    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
-                                        "cannot " + std::string(rule->what) + ": " + refusal->message);
+                    return refuse_write(call, *refusal);
                 }
             }
             return body(call);
@@ -281,6 +274,18 @@ public:
         }
     }
 
+    grpc::Status refuse_write(const Call& call, const WriteRefusal& refusal)
+    {
+        audit(call, std::string(call.rule->what), "refused (" + refusal.reason + ")");
+        if (!refusal.reason.empty() &&
+            refusal.reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+        {
+            call.context->AddTrailingMetadata(kRefusalReasonKey, refusal.reason);
+        }
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "cannot " + std::string(call.rule->what) + ": " + refusal.message);
+    }
+
     grpc::Status Ping(grpc::ServerContext* context, const v1::PingRequest* request, v1::PingReply* reply) override
     {
         return guarded(context, "Ping", [&](const Call&) -> grpc::Status {
@@ -288,6 +293,7 @@ public:
             reply->set_server_version("vehicle-sil control v1");
             reply->set_vehicle_sil(vehicle_sil::version());
             reply->set_run(options_.run);
+            reply->add_features("bound-write-v1");
             return grpc::Status::OK;
         });
     }
@@ -348,9 +354,10 @@ public:
         });
     }
 
-    grpc::Status Write(grpc::ServerContext* context, const v1::WriteRequest* request, v1::WriteReply* reply) override
+    grpc::Status handle_write(grpc::ServerContext* context, std::string_view method, const v1::WriteRequest* request,
+                              v1::WriteReply* reply)
     {
-        return guarded(context, "Write", [&](const Call& call) -> grpc::Status {
+        return guarded(context, method, [&](const Call& call) -> grpc::Status {
             if (static_cast<std::size_t>(request->writes_size()) > options_.max_writes_per_request)
             {
                 audit(call, "write " + std::to_string(request->writes_size()) + " values", "refused (too many)");
@@ -405,44 +412,79 @@ public:
             {
                 what += " (+" + std::to_string(r.writes.size() - kNamed) + " more)";
             }
-            // Read current virtual time outside Hub's lock (TimeControl and Hub locks stay disjoint).
+
+            // Serialize admission across concurrent gRPC writes so accepted_at_ns is monotonic
+            // non-decreasing with seq. Lock hierarchy: write_admit_mutex_ ->
+            // (TimeControl::state() acquires/releases TimeCommands::mutex) ->
+            // (Hub::admit_bound_targets() acquires/releases Hub::mutex_). TimeCommands::mutex and
+            // Hub::mutex_ stay strictly disjoint, and flush_admitted() / AgentLink::send() runs
+            // strictly outside write_admit_mutex_.
             std::optional<std::int64_t> accepted_at_ns;
-            if (options_.time != nullptr)
+            AdmittedWrite admitted;
             {
-                try
+                std::unique_lock admit_lock(write_admit_mutex_);
+                if (options_.write_refusal)
                 {
-                    const TimeView tv = options_.time->state();
-                    if (tv.available)
+                    if (const auto refusal = options_.write_refusal())
                     {
-                        accepted_at_ns = detail::ns_of(tv.now);
+                        admit_lock.unlock();
+                        return refuse_write(call, *refusal);
                     }
                 }
-                catch (const std::exception&)
+                if (options_.time != nullptr)
                 {
-                    // Best-effort acceptance timestamp: never fail an otherwise valid write.
+                    try
+                    {
+                        const TimeView tv = options_.time->state();
+                        if (tv.available)
+                        {
+                            accepted_at_ns = detail::ns_of(tv.now);
+                        }
+                    }
+                    catch (const std::exception&)
+                    {
+                        // Best-effort acceptance timestamp: never fail an otherwise valid write.
+                    }
+                }
+                try
+                {
+                    admitted = hub_.admit_bound_targets(std::move(r), expected_targets);
+                }
+                catch (const std::exception& e)
+                {
+                    admit_lock.unlock();
+                    audit(call, what, e.what());
+                    return error_status(e);
                 }
             }
-            try
+
+            hub_.flush_admitted(admitted);
+            reply->set_seq(admitted.seq);
+            if (accepted_at_ns)
             {
-                const auto seq = hub_.write_bound(std::move(r), expected_targets);
-                reply->set_seq(seq);
-                if (accepted_at_ns)
-                {
-                    reply->set_accepted_at_ns(*accepted_at_ns);
-                }
-                if (const auto op = hub_.operation(seq))
-                {
-                    detail::to_proto(*op, *reply->mutable_operation());
-                }
-                audit(call, what, "seq " + std::to_string(seq));
+                reply->set_accepted_at_ns(*accepted_at_ns);
             }
-            catch (const std::exception& e)
+            if (const auto op = hub_.operation(admitted.seq))
             {
-                audit(call, what, e.what());
-                return error_status(e);
+                detail::to_proto(*op, *reply->mutable_operation());
             }
+            else if (admitted.snapshot)
+            {
+                detail::to_proto(*admitted.snapshot, *reply->mutable_operation());
+            }
+            audit(call, what, "seq " + std::to_string(admitted.seq));
             return grpc::Status::OK;
         });
+    }
+
+    grpc::Status Write(grpc::ServerContext* context, const v1::WriteRequest* request, v1::WriteReply* reply) override
+    {
+        return handle_write(context, "Write", request, reply);
+    }
+
+    grpc::Status WriteBound(grpc::ServerContext* context, const v1::WriteRequest* request, v1::WriteReply* reply) override
+    {
+        return handle_write(context, "WriteBound", request, reply);
     }
 
     grpc::Status GetOperation(grpc::ServerContext* context, const v1::GetOperationRequest* request, v1::Operation* reply) override
@@ -1375,6 +1417,7 @@ private:
     const std::atomic<bool>& stopping_;
     const Authorizer& auth_;
     const AuditLog& audit_;
+    std::mutex write_admit_mutex_;
     std::atomic<std::size_t> waiting_{0};
     std::mutex watches_mutex_;
     std::condition_variable watches_cv_;

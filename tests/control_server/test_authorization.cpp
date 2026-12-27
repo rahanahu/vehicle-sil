@@ -92,6 +92,7 @@ const std::map<std::string, Expected>& expected()
         {"/vehicle_sil.control.v1.ControlService/ListPeers", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/GetValues", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/Write", {Role::Operator, true}},
+        {"/vehicle_sil.control.v1.ControlService/WriteBound", {Role::Operator, true}},
         {"/vehicle_sil.control.v1.ControlService/GetOperation", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/WaitOperation", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/Watch", {Role::Viewer, false}},
@@ -201,6 +202,7 @@ std::map<std::string, Call> calls()
     m[p + "ListPeers"] = unary<v1::ListPeersRequest, v1::ListPeersReply>(&S::ListPeers);
     m[p + "GetValues"] = unary<v1::GetValuesRequest, v1::GetValuesReply>(&S::GetValues);
     m[p + "Write"] = unary<v1::WriteRequest, v1::WriteReply>(&S::Write);
+    m[p + "WriteBound"] = unary<v1::WriteRequest, v1::WriteReply>(&S::WriteBound);
     m[p + "GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m[p + "WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation);
     m[p + "ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer);

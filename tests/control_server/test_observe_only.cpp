@@ -203,6 +203,16 @@ std::map<std::string, Call> calls()
         t->set_incarnation("e1");
         t->set_connection_id(1);
     });
+    m["WriteBound"] = unary<v1::WriteRequest, v1::WriteReply>(&S::WriteBound, [](v1::WriteRequest& r) {
+        auto* w = r.add_writes();
+        w->set_peer("Engine");
+        w->set_name("level");
+        w->mutable_value()->set_d(1.0);
+        auto* t = r.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(1);
+    });
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation);
     m["ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer, [](v1::ForgetPeerRequest& r) { r.set_peer("Gone"); });
@@ -247,7 +257,8 @@ std::map<std::string, Call> calls()
 /// not one of them (a simulation can always be ended), and neither is any call that reads or waits.
 const std::vector<std::string>& changing()
 {
-    static const std::vector<std::string> names = {"Write", "ForgetPeer", "Pause", "Resume", "RunUntil", "Step", "SetSpeed"};
+    static const std::vector<std::string> names = {
+        "Write", "WriteBound", "ForgetPeer", "Pause", "Resume", "RunUntil", "Step", "SetSpeed"};
     return names;
 }
 
@@ -260,7 +271,7 @@ bool changes(const std::string& method)
 /// alone (ObserveOnly::Refuses::Writes) refuses exactly these, and takes the time operations.
 bool writes(const std::string& method)
 {
-    return method == "Write" || method == "ForgetPeer";
+    return method == "Write" || method == "WriteBound" || method == "ForgetPeer";
 }
 
 } // namespace
@@ -354,7 +365,7 @@ TEST_CASE(control_server_that_does_not_only_observe_takes_the_same_calls)
         }
         CHECK(a.reason.empty());
     }
-    CHECK_EQ(server.link->sent.load(), 1);
+    CHECK_EQ(server.link->sent.load(), 2);
     CHECK_EQ(server.time.changes.load(), 5);
     CHECK_EQ(server.time.stops.load(), 1);
     CHECK_EQ(server.hub.peers().size(), std::size_t{1}); // "Gone" was forgotten
@@ -400,7 +411,7 @@ TEST_CASE(control_server_that_refuses_writes_alone_takes_the_time_operations)
     {
         refused += line.find("refused (scenario-running)") != std::string::npos ? 1 : 0;
     }
-    CHECK_EQ(refused, std::size_t{2});
+    CHECK_EQ(refused, std::size_t{3});
 }
 
 TEST_CASE(control_server_that_refuses_writes_alone_refuses_them_whatever_the_role)
@@ -409,9 +420,12 @@ TEST_CASE(control_server_that_refuses_writes_alone_refuses_them_whatever_the_rol
     const auto table = calls();
     for (const char* token : {kOperator, kAdmin})
     {
-        const Answer write = table.at("Write")(*server.channel, token);
-        CHECK(write.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
-        CHECK(write.reason == "scenario-running");
+        for (const char* method : {"Write", "WriteBound"})
+        {
+            const Answer write = table.at(method)(*server.channel, token);
+            CHECK(write.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+            CHECK(write.reason == "scenario-running");
+        }
         CHECK(table.at("Pause")(*server.channel, token).status.ok());
     }
     // The time operations still need their role: a viewer moves nothing.
@@ -432,7 +446,7 @@ TEST_CASE(control_server_that_only_observes_refuses_whatever_the_role_after_the_
     // Who may: refused for the scenario, the admin too.
     for (const char* token : {kOperator, kAdmin})
     {
-        for (const char* method : {"Write", "Pause", "Step"})
+        for (const char* method : {"Write", "WriteBound", "Pause", "Step"})
         {
             const Answer a = table.at(method)(*server.channel, token);
             CHECK(a.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
@@ -517,8 +531,8 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
     const auto table = calls();
 
-    // While refuse == true: Write and ForgetPeer fail with FAILED_PRECONDITION + reason; time operations and Stop pass.
-    for (const char* method : {"Write", "ForgetPeer"})
+    // While refuse == true: Write, WriteBound and ForgetPeer fail with FAILED_PRECONDITION + reason; time operations and Stop pass.
+    for (const char* method : {"Write", "WriteBound", "ForgetPeer"})
     {
         const Answer a = table.at(method)(*channel, nullptr);
         CHECK(a.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
@@ -530,10 +544,11 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     CHECK_EQ(link->sent.load(), 0);
     CHECK_EQ(hub.peers().size(), std::size_t{2});
 
-    // Clear write_refusal (simulating handover): Write and ForgetPeer succeed without restarting server.
+    // Clear write_refusal (simulating handover): Write, WriteBound and ForgetPeer succeed without restarting server.
     refuse.store(false, std::memory_order_release);
     CHECK(table.at("Write")(*channel, nullptr).status.ok());
+    CHECK(table.at("WriteBound")(*channel, nullptr).status.ok());
     CHECK(table.at("ForgetPeer")(*channel, nullptr).status.ok());
-    CHECK_EQ(link->sent.load(), 1);
+    CHECK_EQ(link->sent.load(), 2);
     CHECK_EQ(hub.peers().size(), std::size_t{1});
 }
