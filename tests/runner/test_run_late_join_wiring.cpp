@@ -576,23 +576,23 @@ struct WatchHarness
     PeerStopOutcome stop_in_process_ecu(std::unique_ptr<InProcessEcu>& ecu, const std::string& name,
                                         control::ConnectionId conn_id, const std::string& inc)
     {
-        std::promise<PeerStopOutcome> done;
-        auto fut = done.get_future();
+        auto dec_p = std::make_shared<std::promise<PeerStopDecision>>();
+        auto done_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto dec_f = dec_p->get_future();
+        auto done_f = done_p->get_future();
         PeerStopRequest req;
         req.participant = name;
         req.connection_id = conn_id;
         req.incarnation = inc;
-        req.on_decision = [&](const PeerStopDecision& d) {
-            CHECK(d.accepted);
-            ecu->runtime->request_stop("individual stop");
-        };
-        req.on_complete = [&](const PeerStopOutcome& o) { done.set_value(o); };
+        req.on_decision = [dec_p](const PeerStopDecision& d) { dec_p->set_value(d); };
+        req.on_complete = [done_p](const PeerStopOutcome& o) { done_p->set_value(o); };
         CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
-        CHECK(eventually([&] { return ecu->runtime->stop_requested(); }, 10s));
+        CHECK(dec_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
         ecu->stop();
         ecu.reset();
-        CHECK(fut.wait_for(scaled_timeout(15s)) == std::future_status::ready);
-        return fut.get();
+        CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        return done_f.get();
     }
 
     std::size_t started_event_count()
@@ -971,13 +971,13 @@ TEST_CASE(run_late_join_standby_confirm_running_paused_and_zero_ecu_paused_and_r
 
     // 4. Stale Stop targeting old generation -> ConnectionMismatch; new generation Stop succeeds.
     {
-        std::promise<PeerStopOutcome> stale_p;
-        auto stale_f = stale_p.get_future();
+        auto stale_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto stale_f = stale_p->get_future();
         PeerStopRequest stale;
         stale.participant = "Base";
         stale.connection_id = base_conn1;
         stale.incarnation = base_inc1;
-        stale.on_complete = [&](const PeerStopOutcome& o) { stale_p.set_value(o); };
+        stale.on_complete = [stale_p](const PeerStopOutcome& o) { stale_p->set_value(o); };
         CHECK(h.controls.request_peer_stop(std::move(stale)).accepted_for_watch);
         CHECK(stale_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
         const PeerStopOutcome stale_out = stale_f.get();
@@ -2042,10 +2042,10 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
         auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
         h.start_initial_children_and_controller({base.get()});
 
-        std::atomic<bool> hold_monitor_connected{false};
+        auto hold_monitor_connected = std::make_shared<std::atomic<bool>>(false);
         const vehicle_sil::detail::MonitorConnectedProbe monitor_probe =
-            [&hold_monitor_connected](const std::string& who, bool real_connected) {
-                if (who == "Standby" && hold_monitor_connected.load(std::memory_order_acquire))
+            [hold_monitor_connected](const std::string& who, bool real_connected) {
+                if (who == "Standby" && hold_monitor_connected->load(std::memory_order_acquire))
                 {
                     return true;
                 }
@@ -2059,28 +2059,28 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
 
         WatchThreadGuard watch_guard(h);
 
-        std::atomic<int> decision_count{0};
-        std::atomic<int> complete_count{0};
-        std::promise<PeerStartDecision> dec_p;
-        std::promise<PeerStartOutcome> done_p;
-        auto dec_f = dec_p.get_future();
-        auto done_f = done_p.get_future();
+        auto decision_count = std::make_shared<std::atomic<int>>(0);
+        auto complete_count = std::make_shared<std::atomic<int>>(0);
+        auto dec_p = std::make_shared<std::promise<PeerStartDecision>>();
+        auto done_p = std::make_shared<std::promise<PeerStartOutcome>>();
+        auto dec_f = dec_p->get_future();
+        auto done_f = done_p->get_future();
 
         PeerStartRequest req;
         req.participant = "Standby";
-        req.on_decision = [&](const PeerStartDecision& d) {
+        req.on_decision = [hold_monitor_connected, decision_count, dec_p](const PeerStartDecision& d) {
             // Flip probe synchronously on the watch thread right after pre-spawn
             // clear_disconnected_peer_status("Standby") succeeded and the child was spawned.
-            hold_monitor_connected.store(true, std::memory_order_release);
-            if (decision_count.fetch_add(1, std::memory_order_acq_rel) == 0)
+            hold_monitor_connected->store(true, std::memory_order_release);
+            if (decision_count->fetch_add(1, std::memory_order_acq_rel) == 0)
             {
-                dec_p.set_value(d);
+                dec_p->set_value(d);
             }
         };
-        req.on_complete = [&](const PeerStartOutcome& o) {
-            if (complete_count.fetch_add(1, std::memory_order_acq_rel) == 0)
+        req.on_complete = [complete_count, done_p](const PeerStartOutcome& o) {
+            if (complete_count->fetch_add(1, std::memory_order_acq_rel) == 0)
             {
-                done_p.set_value(o);
+                done_p->set_value(o);
             }
         };
         CHECK(h.controls.request_peer_start(std::move(req)).accepted_for_watch);
@@ -2094,8 +2094,8 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
         vehicle_sil::detail::set_monitor_connected_probe(nullptr);
         base->stop();
 
-        CHECK_EQ(decision_count.load(std::memory_order_acquire), 1);
-        CHECK_EQ(complete_count.load(std::memory_order_acquire), 1);
+        CHECK_EQ(decision_count->load(std::memory_order_acquire), 1);
+        CHECK_EQ(complete_count->load(std::memory_order_acquire), 1);
         CHECK(out.completion == PeerStartCompletion::Failed);
         CHECK(out.reap_unconfirmed);
         CHECK(h.outcome.participants[1].reap_unconfirmed);
@@ -2122,26 +2122,26 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
         h.start_initial_children_and_controller({base.get()});
         WatchThreadGuard watch_guard(h);
 
-        std::atomic<int> complete_count{0};
-        std::promise<PeerStartOutcome> done_p;
-        auto done_f = done_p.get_future();
+        auto complete_count = std::make_shared<std::atomic<int>>(0);
+        auto done_p = std::make_shared<std::promise<PeerStartOutcome>>();
+        auto done_f = done_p->get_future();
 
         PeerStartRequest fail_req;
         fail_req.participant = "Standby";
         ParticipantConfig early_cfg = check.config->participants[1];
         early_cfg.command = helper_immediate_exit_cmd(3);
         fail_req.effective_participant = std::move(early_cfg);
-        fail_req.on_complete = [&](const PeerStartOutcome& o) {
-            if (complete_count.fetch_add(1, std::memory_order_acq_rel) == 0)
+        fail_req.on_complete = [complete_count, done_p](const PeerStartOutcome& o) {
+            if (complete_count->fetch_add(1, std::memory_order_acq_rel) == 0)
             {
-                done_p.set_value(o);
+                done_p->set_value(o);
             }
         };
         CHECK(h.controls.request_peer_start(std::move(fail_req)).accepted_for_watch);
         CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
         const PeerStartOutcome fail_out = done_f.get();
 
-        CHECK_EQ(complete_count.load(std::memory_order_acquire), 1);
+        CHECK_EQ(complete_count->load(std::memory_order_acquire), 1);
         CHECK(fail_out.completion == PeerStartCompletion::Failed);
         CHECK(!fail_out.reap_unconfirmed);
         CHECK(fail_out.exit.has_value());
@@ -2426,10 +2426,10 @@ TEST_CASE(run_late_join_reap_unconfirmed_excludes_post_failure_late_hello_maps)
     const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
     const std::string base_inc = std::string(h.participants.active_incarnation(0));
 
-    std::atomic<bool> hold_monitor_connected{false};
+    auto hold_monitor_connected = std::make_shared<std::atomic<bool>>(false);
     const vehicle_sil::detail::MonitorConnectedProbe monitor_probe =
-        [&hold_monitor_connected](const std::string& who, bool real_connected) {
-            if (who == "Base" && hold_monitor_connected.load(std::memory_order_acquire))
+        [hold_monitor_connected](const std::string& who, bool real_connected) {
+            if (who == "Base" && hold_monitor_connected->load(std::memory_order_acquire))
             {
                 return true;
             }
@@ -2456,15 +2456,25 @@ TEST_CASE(run_late_join_reap_unconfirmed_excludes_post_failure_late_hello_maps)
     });
     req.effective_participant = std::move(bad_base);
 
-    std::promise<PeerStartDecision> dec_p;
-    std::promise<PeerStartOutcome> done_p;
-    auto dec_f = dec_p.get_future();
-    auto done_f = done_p.get_future();
-    req.on_decision = [&](const PeerStartDecision& d) {
-        hold_monitor_connected.store(true, std::memory_order_release);
-        dec_p.set_value(d);
+    auto decision_count = std::make_shared<std::atomic<int>>(0);
+    auto complete_count = std::make_shared<std::atomic<int>>(0);
+    auto dec_p = std::make_shared<std::promise<PeerStartDecision>>();
+    auto done_p = std::make_shared<std::promise<PeerStartOutcome>>();
+    auto dec_f = dec_p->get_future();
+    auto done_f = done_p->get_future();
+    req.on_decision = [hold_monitor_connected, decision_count, dec_p](const PeerStartDecision& d) {
+        hold_monitor_connected->store(true, std::memory_order_release);
+        if (decision_count->fetch_add(1, std::memory_order_acq_rel) == 0)
+        {
+            dec_p->set_value(d);
+        }
     };
-    req.on_complete = [&](const PeerStartOutcome& o) { done_p.set_value(o); };
+    req.on_complete = [complete_count, done_p](const PeerStartOutcome& o) {
+        if (complete_count->fetch_add(1, std::memory_order_acq_rel) == 0)
+        {
+            done_p->set_value(o);
+        }
+    };
     CHECK(h.controls.request_peer_start(std::move(req)).accepted_for_watch);
 
     CHECK(dec_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
@@ -2475,6 +2485,8 @@ TEST_CASE(run_late_join_reap_unconfirmed_excludes_post_failure_late_hello_maps)
     watch_guard.join();
     vehicle_sil::detail::set_monitor_connected_probe(nullptr);
 
+    CHECK_EQ(decision_count->load(std::memory_order_acquire), 1);
+    CHECK_EQ(complete_count->load(std::memory_order_acquire), 1);
     CHECK(out.completion == PeerStartCompletion::Failed);
     CHECK(out.reap_unconfirmed);
     CHECK(watch_guard.watched.result.end == WatchEnd::Failed);
@@ -2562,24 +2574,23 @@ TEST_CASE(run_late_join_paused_recovers_dropped_initial_probe)
 
     // Subscribe to command topic AFTER on_hello() dropped its initial Probe, then bring Standby
     // to Running while the controller stays paused (zero Step messages).
-    std::atomic<int> probes_seen{0};
+    auto probes_seen = std::make_shared<std::atomic<int>>(0);
     standby_part.CreateDataSubscriber(
         "vehicle_sil.control.command", make_spec("vehicle_sil.control.command"),
-        [&, submitted_pub](SilKit::Services::PubSub::IDataSubscriber*,
-                           const SilKit::Services::PubSub::DataMessageEvent& event) {
+        [probes_seen, submitted_pub, session = kSession](SilKit::Services::PubSub::IDataSubscriber*,
+                                                         const SilKit::Services::PubSub::DataMessageEvent& event) {
             const std::span<const std::uint8_t> span(event.data.data(), event.data.size());
             const auto msg = control::wire::addressed(span);
-            if (msg && msg->kind == control::wire::Kind::Probe && msg->session == kSession)
+            if (msg && msg->kind == control::wire::Kind::Probe && msg->session == session)
             {
-                probes_seen.fetch_add(1, std::memory_order_release);
+                probes_seen->fetch_add(1, std::memory_order_release);
                 control::wire::Bytes ready_bytes;
-                control::wire::encode_session(control::wire::Kind::Ready, kSession, ready_bytes);
+                control::wire::encode_session(control::wire::Kind::Ready, session, ready_bytes);
                 submitted_pub->Publish(SilKit::Util::Span<const std::uint8_t>(ready_bytes.data(), ready_bytes.size()));
             }
         });
 
-    std::thread standby_starter([&] { standby_rt->start(scaled_timeout(30s)); });
-    standby_starter.join();
+    standby_rt->start(scaled_timeout(30s));
 
     // RunWatch + step_active_peer_start() must re-probe the unready paused link and commit Started.
     const PeerStartOutcome out = pending.wait_outcome(15s);
@@ -2587,7 +2598,7 @@ TEST_CASE(run_late_join_paused_recovers_dropped_initial_probe)
     CHECK(!out.reap_unconfirmed);
     CHECK(out.connection_id != 0);
     CHECK(!out.incarnation.empty());
-    CHECK(probes_seen.load(std::memory_order_acquire) >= 1);
+    CHECK(probes_seen->load(std::memory_order_acquire) >= 1);
     CHECK(h.controller->time_state().paused);
 
     finish_operator_stop_with_no_errors(h, watch_guard);

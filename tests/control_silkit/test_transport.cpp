@@ -3086,17 +3086,18 @@ TEST_CASE(hub_transport_probe_recovers_unready_no_step_link)
         30s));
 
     // Subscribe to the command topic AFTER on_hello() already ran and dropped its initial Probe.
-    std::atomic<int> probes_seen{0};
+    auto probes_seen = std::make_shared<std::atomic<int>>(0);
     late->CreateDataSubscriber(
         topics::kCommandTopic, topics::command_spec(topics::command_group("LatePaused")),
-        [&, submitted_pub](pubsub::IDataSubscriber*, const pubsub::DataMessageEvent& event) {
+        [probes_seen, submitted_pub, session = kSession](pubsub::IDataSubscriber*,
+                                                         const pubsub::DataMessageEvent& event) {
             const std::span<const std::uint8_t> span(event.data.data(), event.data.size());
             const auto msg = wire::addressed(span);
-            if (msg && msg->kind == wire::Kind::Probe && msg->session == kSession)
+            if (msg && msg->kind == wire::Kind::Probe && msg->session == session)
             {
-                probes_seen.fetch_add(1, std::memory_order_release);
+                probes_seen->fetch_add(1, std::memory_order_release);
                 wire::Bytes ready_bytes;
-                wire::encode_session(wire::Kind::Ready, kSession, ready_bytes);
+                wire::encode_session(wire::Kind::Ready, session, ready_bytes);
                 submitted_pub->Publish(topics::span_of(ready_bytes));
             }
         });
@@ -3114,7 +3115,7 @@ TEST_CASE(hub_transport_probe_recovers_unready_no_step_link)
         30s));
 
     CHECK(probe_sent);
-    CHECK(probes_seen.load(std::memory_order_acquire) >= 1);
+    CHECK(probes_seen->load(std::memory_order_acquire) >= 1);
     CHECK(!side.transport->probe("LatePaused"));
 
     // Next valid operation: with_ready_link() now succeeds on the recovered link.
