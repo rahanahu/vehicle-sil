@@ -1274,3 +1274,631 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(saw_overflow);
     CHECK_EQ(reconnected_errors, 2);
 }
+
+TEST_CASE(runner_dynamic_first_step_propagation_non_coincident_unobserved_and_overflow_bounds)
+{
+    // End-to-end in-process RunScenario + control::Hub + SIL Kit verification of:
+    //  1) Unobserved late-joined EcuB (first_step == nullopt, FirstStepOrigin::Unknown):
+    //     - Write target rejects pre-start with scenario-write (NOT scenario-time-overflow),
+    //       start_at == nullopt, over_at == nullopt, and 0 writes to BOTH EcuA and EcuB.
+    //     - Read-only target is allowed without converting first_step to 0 and starts immediately
+    //       at p + step (no 0-origin LCM wait).
+    //  2) Observed late-joined EcuB (first_step = 805 ms, step = 100 ms) + 0-origin EcuA
+    //     (first_step = 0 ms, step = 10 ms) — non-coincident step grids:
+    //     - Dynamic scenario at p = 895 ms starts immediately at origin = 900 ms (no impossible
+    //       common-step wait), applies EcuA at 900 ms and EcuB at 905 ms, and passes 910 ms expect.
+    //  3) Offset first_step overflow control: write reflecting past kMaxMillis on 805 + 100k
+    //     (which would fit under 0-origin) rejects pre-start as scenario-time-overflow with 0 writes.
+    //  4) Exact boundary control: applied steps landing exactly at kMaxMillis (0 + 10k) and
+    //     kMaxMillis - 95 ms (805 + 100k) are allowed past pre-start overflow checks.
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    const auto add_ecu = [&](const char* name, SimDuration step) {
+        ParticipantConfig cfg;
+        cfg.name = name;
+        cfg.manual = true;
+        cfg.describe = true;
+        check.config->participants.push_back(cfg);
+        ParticipantResult res;
+        res.status = ParticipantStatus::Described;
+        res.ecu.emplace();
+        res.ecu->description.step = step;
+        res.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion)};
+        check.participants.push_back(res);
+    };
+    add_ecu("EcuA", 10ms);
+    add_ecu("EcuB", 100ms);
+
+    RunChoices choices;
+    choices.allow_scenarios = true;
+    choices.start_paused = false;
+    RunPlan plan = plan_run(check, nullptr, ".", choices);
+    plan.timing.time_step_ms = 5;
+    plan.allow_scenarios = true;
+
+    const auto make_two_ecu_base = []() {
+        Scenario sc;
+        sc.samples = ScenarioSamples::EveryStep;
+        sc.participants.push_back(ScenarioParticipant{"EcuA", 10ms});
+        sc.participants.push_back(ScenarioParticipant{"EcuB", 100ms});
+
+        ScenarioVariable va;
+        va.participant = 0;
+        va.name = "level";
+        va.source = "level";
+        va.type = control::ValueType::Integer;
+        va.text = "EcuA.level";
+        sc.variables.push_back(va);
+
+        ScenarioVariable vb;
+        vb.participant = 1;
+        vb.name = "level";
+        vb.source = "level";
+        vb.type = control::ValueType::Integer;
+        vb.text = "EcuB.level";
+        sc.variables.push_back(vb);
+        return sc;
+    };
+
+    std::atomic<int> prepared_kind{0};
+    RunObservers observers;
+    observers.prepare_dynamic_scenario = [&](const DynamicScenarioRequest& req, std::int64_t,
+                                             std::optional<std::int64_t>) -> PreparedDynamicScenario {
+        PreparedDynamicScenario out;
+        out.findings_file = req.scenario.empty() ? "<inline>" : req.scenario;
+        const int kind = prepared_kind.load();
+        Scenario sc = make_two_ecu_base();
+        std::string label;
+        if (kind == 1)
+        {
+            // Parallel write to EcuA (0 ms) and unobserved EcuB (40 ms): must reject with 0 writes to BOTH.
+            label = "dyn_unobserved_write.yaml";
+            ScenarioStep b1;
+            b1.kind = StepKind::Set;
+            b1.line = 4;
+            b1.text = "set EcuA.level = 11";
+            b1.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{11}}, "EcuA.level = 11", 4});
+            sc.steps.push_back(b1);
+
+            ScenarioStep b2;
+            b2.kind = StepKind::Set;
+            b2.line = 6;
+            b2.after_ms = 40;
+            b2.text = "set EcuB.level = 22";
+            b2.writes.push_back(ScenarioWrite{1, control::Value{std::int64_t{22}}, "EcuB.level = 22", 6});
+            sc.steps.push_back(b2);
+
+            ScenarioParallelGroup grp;
+            grp.line = 3;
+            grp.first_step = 0;
+            grp.step_count = 2;
+            grp.length_ms = 40;
+            grp.branch_first_steps = {0, 1};
+            grp.start_order = {{0, 0}, {40, 1}};
+            sc.parallel_groups.push_back(grp);
+        }
+        else if (kind == 2)
+        {
+            // Read-only scenario referencing unobserved EcuB: must NOT fail and must start at p + step.
+            label = "dyn_unobserved_read.yaml";
+            ScenarioStep w;
+            w.kind = StepKind::WaitUntil;
+            w.line = 3;
+            w.at_ms = 0;
+            w.within_ms = 200;
+            w.text = "wait_until EcuB.level == 0 within 200 ms";
+            ScenarioCondition c;
+            c.variable = 1;
+            c.text = "EcuB.level == 0";
+            c.line = 3;
+            c.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{0}}, 0.0, std::nullopt});
+            w.conditions.push_back(c);
+            sc.steps.push_back(w);
+        }
+        else if (kind == 3)
+        {
+            // Non-coincident observed EcuA (0 + 10k) & EcuB (805 + 100k) at origin = 900 ms.
+            label = "dyn_non_coincident.yaml";
+            ScenarioStep s1;
+            s1.kind = StepKind::Set;
+            s1.line = 3;
+            s1.at_ms = 0;
+            s1.text = "set EcuA.level = 11, EcuB.level = 22";
+            s1.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{11}}, "EcuA.level = 11", 3});
+            s1.writes.push_back(ScenarioWrite{1, control::Value{std::int64_t{22}}, "EcuB.level = 22", 3});
+            sc.steps.push_back(s1);
+
+            ScenarioStep s2;
+            s2.kind = StepKind::Expect;
+            s2.line = 4;
+            s2.at_ms = 10;
+            s2.text = "expect EcuA.level == 11 and EcuB.level == 22";
+            ScenarioCondition ca;
+            ca.variable = 0;
+            ca.text = "EcuA.level == 11";
+            ca.line = 4;
+            ca.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{11}}, 0.0, std::nullopt});
+            s2.conditions.push_back(ca);
+            ScenarioCondition cb;
+            cb.variable = 1;
+            cb.text = "EcuB.level == 22";
+            cb.line = 4;
+            cb.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{22}}, 0.0, std::nullopt});
+            s2.conditions.push_back(cb);
+            sc.steps.push_back(s2);
+        }
+        else if (kind == 4)
+        {
+            // Offset overflow control: at origin = 1000 ms, nominal kMaxMillis - 5 ms reflects to
+            // kMaxMillis under 0-origin but to kMaxMillis + 5 ms under first_step = 805 ms -> overflow!
+            label = "dyn_offset_overflow.yaml";
+            ScenarioStep s1;
+            s1.kind = StepKind::Set;
+            s1.line = 3;
+            s1.at_ms = 0;
+            s1.text = "set EcuA.level = 77";
+            s1.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{77}}, "EcuA.level = 77", 3});
+            sc.steps.push_back(s1);
+
+            ScenarioStep s2;
+            s2.kind = StepKind::Set;
+            s2.line = 4;
+            s2.at_ms = config::kMaxMillis - 1005;
+            s2.text = "set EcuB.level = 88";
+            s2.writes.push_back(ScenarioWrite{1, control::Value{std::int64_t{88}}, "EcuB.level = 88", 4});
+            sc.steps.push_back(s2);
+        }
+        else
+        {
+            // Exact boundary control: at origin = 1000 ms, EcuB write lands at kMaxMillis - 95 ms
+            // (exact last step on 805 + 100k) and EcuA write lands at exact kMaxMillis (0 + 10k).
+            // Step 1 fails immediately at 1000 ms with scenario-failed after proving pre-start allowed it.
+            label = "dyn_exact_boundary.yaml";
+            ScenarioStep s1;
+            s1.kind = StepKind::Expect;
+            s1.line = 3;
+            s1.at_ms = 0;
+            s1.text = "expect EcuA.level == 999";
+            ScenarioCondition ca;
+            ca.variable = 0;
+            ca.text = "EcuA.level == 999";
+            ca.line = 3;
+            ca.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{999}}, 0.0, std::nullopt});
+            s1.conditions.push_back(ca);
+            sc.steps.push_back(s1);
+
+            ScenarioStep s2;
+            s2.kind = StepKind::Set;
+            s2.line = 4;
+            s2.at_ms = config::kMaxMillis - 1095;
+            s2.text = "set EcuB.level = 88";
+            s2.writes.push_back(ScenarioWrite{1, control::Value{std::int64_t{88}}, "EcuB.level = 88", 4});
+            sc.steps.push_back(s2);
+
+            ScenarioStep s3;
+            s3.kind = StepKind::Set;
+            s3.line = 5;
+            s3.at_ms = config::kMaxMillis - 1000;
+            s3.text = "set EcuA.level = 99";
+            s3.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{99}}, "EcuA.level = 99", 5});
+            sc.steps.push_back(s3);
+        }
+        ScenarioCheck chk;
+        chk.file = std::move(label);
+        chk.steps = sc.steps.size();
+        chk.scenario = std::move(sc);
+        out.check = std::move(chk);
+        return out;
+    };
+
+    RecordedDynamicEvents events;
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/false,
+                         /*allow_scenarios=*/true);
+    controls.set_time_lock({});
+    RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({"EcuA", "EcuB"}, {}, /*keep_history=*/true);
+    RunCanRecorder can_recorder;
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    scenario.prepare(5ms);
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = registry.uri;
+    ctrlOpts.required_participants = {"EcuA"};
+    ctrlOpts.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+    SimulationController controller(ctrlOpts);
+    samples.tap(control.hub(), 5ms, [&] { return controller.time_state().now; });
+    control_silkit::HubTransport transport(control.hub(), controller.runtime());
+    attach_controller(controls.time(), controller, 5, std::nullopt);
+
+    // 0-origin coordinated EcuA (step = 10 ms).
+    ParticipantRuntime ecu_a(
+        vehicle_sil::unit::coordinated_options("EcuA", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    std::atomic<std::int64_t> a_level{0};
+    std::mutex apply_mutex;
+    std::vector<std::pair<SimTime, std::int64_t>> a_applies;
+    std::vector<std::pair<SimTime, std::int64_t>> b_applies;
+    SimTime a_step_now{};
+    SimTime b_step_now{};
+
+    control::AgentOptions a_opts;
+    a_opts.sample_period = 0ms;
+    control::Agent a_agent(a_opts);
+    a_agent.input(
+        "level",
+        [&a_level]() -> std::int64_t { return a_level.load(); },
+        [&](std::int64_t v) {
+            a_level.store(v);
+            const std::lock_guard lock(apply_mutex);
+            a_applies.emplace_back(a_step_now, v);
+        });
+    control_silkit::AgentTransportOptions a_topts;
+    a_topts.step = 10ms;
+    control_silkit::AgentTransport a_transport(a_agent, ecu_a, a_topts);
+    ecu_a.set_step_handler([&](SimTime now, SimDuration) {
+        a_step_now = now;
+        a_agent.on_step_begin(now);
+        a_agent.on_step_end(now);
+    });
+
+    std::thread a_thread([&] {
+        try
+        {
+            ecu_a.start(vehicle_sil::test::scaled_timeout(30s));
+        }
+        catch (const std::exception&)
+        {
+        }
+    });
+
+    // Late-joining autonomous EcuB (created later at virtual time 800 ms, step = 100 ms).
+    std::unique_ptr<ParticipantRuntime> ecu_b;
+    std::unique_ptr<control::Agent> b_agent;
+    std::unique_ptr<control_silkit::AgentTransport> b_transport;
+    std::thread b_thread;
+    std::atomic<std::int64_t> b_level{0};
+
+    struct Cleanup
+    {
+        std::function<void()> fn;
+        ~Cleanup()
+        {
+            if (fn)
+            {
+                fn();
+            }
+        }
+    };
+    bool cleaned_up = false;
+    Cleanup cleanup{[&] {
+        if (cleaned_up)
+        {
+            return;
+        }
+        cleaned_up = true;
+        try
+        {
+            controller.stop("done");
+        }
+        catch (...)
+        {
+        }
+        try
+        {
+            ecu_a.request_stop("done");
+        }
+        catch (...)
+        {
+        }
+        if (ecu_b)
+        {
+            try
+            {
+                ecu_b->request_stop("done");
+            }
+            catch (...)
+            {
+            }
+        }
+        if (b_thread.joinable())
+        {
+            b_thread.join();
+        }
+        if (a_thread.joinable())
+        {
+            a_thread.join();
+        }
+        if (ecu_b)
+        {
+            try
+            {
+                ecu_b->stop("done");
+            }
+            catch (...)
+            {
+            }
+        }
+        try
+        {
+            ecu_a.stop("done");
+        }
+        catch (...)
+        {
+        }
+        scenario.end();
+        samples.untap();
+    }};
+
+    controller.start(vehicle_sil::test::scaled_timeout(30s));
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& link : transport.links())
+            {
+                if (link.participant == "EcuA" && link.state == control_silkit::LinkState::Connected && link.ready)
+                {
+                    return true;
+                }
+            }
+            return false;
+        },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    scenario.start_dynamic(controller, transport);
+
+    // Advance to p = 800 ms so EcuA has observed first_step = 0 ms, then attach autonomous late-join
+    // EcuB with expect_late_join("EcuB") so Hub marks it FirstStepOrigin::Unknown (unobserved).
+    // Creating AgentTransport before calling ecu_b->start() publishes Hello and completes the
+    // Ready handshake while EcuB has not yet taken its first simulation step (guaranteed unobserved).
+    controller.step(800ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 800ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& peer : control.hub().peers())
+            {
+                if (peer.participant == "EcuA" && peer.connected)
+                {
+                    return peer.first_step == std::optional<SimTime>(SimTime{});
+                }
+            }
+            return false;
+        },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    control.hub().expect_late_join("EcuB");
+    {
+        ParticipantRuntimeOptions b_rt_opts;
+        b_rt_opts.participant_name = "EcuB";
+        b_rt_opts.registry_uri = registry.uri;
+        b_rt_opts.lifecycle_mode = LifecycleMode::Autonomous;
+        b_rt_opts.virtual_time = VirtualTimeOptions{100ms, std::nullopt};
+        ecu_b = std::make_unique<ParticipantRuntime>(std::move(b_rt_opts));
+
+        control::AgentOptions b_opts;
+        b_opts.sample_period = 0ms;
+        b_agent = std::make_unique<control::Agent>(b_opts);
+        b_agent->input(
+            "level",
+            [&b_level]() -> std::int64_t { return b_level.load(); },
+            [&](std::int64_t v) {
+                b_level.store(v);
+                const std::lock_guard lock(apply_mutex);
+                b_applies.emplace_back(b_step_now, v);
+            });
+        control_silkit::AgentTransportOptions b_topts;
+        b_topts.step = 100ms;
+        b_transport = std::make_unique<control_silkit::AgentTransport>(*b_agent, *ecu_b, b_topts);
+        ecu_b->set_step_handler([&](SimTime now, SimDuration) {
+            b_step_now = now;
+            b_agent->on_step_begin(now);
+            b_agent->on_step_end(now);
+        });
+    }
+
+    // Wait until EcuB's control link is Connected+Ready while still unobserved (no step yet at p = 800 ms).
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            bool link_ok = false;
+            for (const auto& link : transport.links())
+            {
+                if (link.participant == "EcuB" && link.state == control_silkit::LinkState::Connected && link.ready)
+                {
+                    link_ok = true;
+                    break;
+                }
+            }
+            if (!link_ok)
+            {
+                return false;
+            }
+            for (const auto& peer : control.hub().peers())
+            {
+                if (peer.participant == "EcuB" && peer.connected)
+                {
+                    return !peer.first_step.has_value() && peer.first_step_origin == control::FirstStepOrigin::Unknown;
+                }
+            }
+            return false;
+        },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    // --- Case 1: Unobserved late-join write target -> scenario-write (NOT overflow), 0 writes ---
+    prepared_kind.store(1);
+    DynamicScenarioRequest req1;
+    req1.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req1, "api").accepted);
+    const auto res1 = events.wait_result(1, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res1.has_value());
+    CHECK(res1->status == ScenarioStatus::Failed);
+    CHECK(res1->code == "scenario-write");
+    CHECK(res1->message.find("no observed first step time") != std::string::npos);
+    CHECK(!res1->start_at.has_value());
+    CHECK(!res1->over_at.has_value());
+    CHECK(controller.time_state().now == SimTime{} + 800ms);
+    CHECK(!controls.write_refusal().has_value());
+    {
+        const std::lock_guard lock(apply_mutex);
+        CHECK(a_applies.empty());
+        CHECK(b_applies.empty());
+    }
+
+    // --- Case 2: Unobserved late-join read-only scenario -> allowed, immediate start at 805 ms ---
+    // Step 5 ms to 805 ms BEFORE starting ecu_b so run_dynamic_job() deterministically runs
+    // query_and_validate_peers(), scenario_aligned_origin() (immediate 805 ms, not 900 ms), and
+    // begin_at(800 ms) while EcuB.first_step is strictly std::nullopt. Then start EcuB at 805 ms
+    // so its first step runs at 805 ms (latched as first_step = 805 ms) and satisfies wait_until.
+    prepared_kind.store(2);
+    DynamicScenarioRequest req2;
+    req2.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req2, "api").accepted);
+    controller.step(5ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 805ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    b_thread = std::thread([&] {
+        try
+        {
+            ecu_b->start(vehicle_sil::test::scaled_timeout(30s));
+        }
+        catch (const std::exception&)
+        {
+        }
+    });
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& peer : control.hub().peers())
+            {
+                if (peer.participant == "EcuB" && peer.connected)
+                {
+                    return peer.first_step == std::optional<SimTime>(SimTime{} + 805ms);
+                }
+            }
+            return false;
+        },
+        vehicle_sil::test::scaled_timeout(15s)));
+    controller.step(15ms);
+    const auto res2 = events.wait_result(2, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res2.has_value());
+    CHECK(res2->status == ScenarioStatus::Passed);
+    CHECK(res2->start_at == std::optional<SimTime>(SimTime{} + 805ms));
+    CHECK(res2->steps[0].at == std::optional<SimTime>(SimTime{} + 805ms));
+    CHECK(!controls.write_refusal().has_value());
+
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 820ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    // --- Case 3: Non-coincident EcuA (0 + 10k) & EcuB (805 + 100k) at origin = 900 ms ---
+    // Advance to p = 895 ms (p + 5 ms = 900 ms). Must start immediately at 900 ms without waiting
+    // for an impossible common step, apply EcuA at 900 ms and EcuB at 905 ms, and pass 910 ms expect.
+    controller.step(75ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 895ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    prepared_kind.store(3);
+    DynamicScenarioRequest req3;
+    req3.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req3, "api").accepted);
+    controller.step(30ms);
+    const auto res3 = events.wait_result(3, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res3.has_value());
+    CHECK(res3->status == ScenarioStatus::Passed);
+    CHECK(res3->start_at == std::optional<SimTime>(SimTime{} + 900ms));
+    CHECK(res3->steps[0].at == std::optional<SimTime>(SimTime{} + 905ms));
+    CHECK(res3->steps[1].at == std::optional<SimTime>(SimTime{} + 910ms));
+    CHECK(!controls.write_refusal().has_value());
+    {
+        const std::lock_guard lock(apply_mutex);
+        CHECK_EQ(a_applies.size(), std::size_t{1});
+        CHECK(a_applies[0].first == SimTime{} + 900ms);
+        CHECK_EQ(a_applies[0].second, std::int64_t{11});
+        CHECK_EQ(b_applies.size(), std::size_t{1});
+        CHECK(b_applies[0].first == SimTime{} + 905ms);
+        CHECK_EQ(b_applies[0].second, std::int64_t{22});
+    }
+
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 925ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    // --- Case 4: Offset first_step overflow control -> scenario-time-overflow, 0 writes ---
+    // Advance to p = 995 ms (origin = 1000 ms). EcuB step at kMaxMillis - 5 ms reflects to
+    // kMaxMillis + 5 ms on 805 + 100k -> must reject pre-start with 0 writes to BOTH ECUs.
+    controller.step(70ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 995ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    prepared_kind.store(4);
+    DynamicScenarioRequest req4;
+    req4.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req4, "api").accepted);
+    const auto res4 = events.wait_result(4, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res4.has_value());
+    CHECK(res4->status == ScenarioStatus::Failed);
+    CHECK(res4->code == "scenario-time-overflow");
+    CHECK(!res4->start_at.has_value());
+    CHECK(!res4->over_at.has_value());
+    CHECK(!controls.write_refusal().has_value());
+    {
+        const std::lock_guard lock(apply_mutex);
+        CHECK_EQ(a_applies.size(), std::size_t{1});
+        CHECK_EQ(b_applies.size(), std::size_t{1});
+    }
+
+    // --- Case 5: Exact boundary control -> allowed past pre-start overflow check ---
+    // At p = 995 ms (origin = 1000 ms), EcuB write reflects to kMaxMillis - 95 ms and EcuA write
+    // reflects to exact kMaxMillis. Pre-start MUST accept it (start_at == 1000 ms) so step 1 runs
+    // and fails with scenario-failed (never scenario-time-overflow).
+    prepared_kind.store(5);
+    DynamicScenarioRequest req5;
+    req5.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req5, "api").accepted);
+    controller.step(15ms);
+    const auto res5 = events.wait_result(5, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res5.has_value());
+    CHECK(res5->status == ScenarioStatus::Failed);
+    CHECK(res5->start_at == std::optional<SimTime>(SimTime{} + 1000ms));
+    CHECK(res5->code.empty());
+    CHECK(res5->steps[0].code == "scenario-failed");
+    CHECK(!controls.write_refusal().has_value());
+
+    controller.stop("done");
+    ecu_a.request_stop("done");
+    ecu_b->request_stop("done");
+    b_thread.join();
+    a_thread.join();
+    ecu_b->stop("done");
+    ecu_a.stop("done");
+    WatchResult watched;
+    watched.end = WatchEnd::Ended;
+    scenario.finish(controller, watched, /*for_scenario=*/false, outcome);
+    samples.untap();
+    cleaned_up = true;
+
+    CHECK_EQ(outcome.scenario.dynamic_results.size(), std::size_t{5});
+    const std::vector<Finding> findings = assess_run(outcome);
+    bool saw_write = false;
+    bool saw_overflow = false;
+    for (const Finding& f : findings)
+    {
+        if (f.severity == Severity::Error && f.code == "scenario-write")
+        {
+            saw_write = true;
+        }
+        if (f.severity == Severity::Error && f.code == "scenario-time-overflow")
+        {
+            saw_overflow = true;
+        }
+    }
+    CHECK(saw_write);
+    CHECK(saw_overflow);
+}
