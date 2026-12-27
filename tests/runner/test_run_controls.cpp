@@ -2136,3 +2136,203 @@ TEST_CASE(is_os_forced_exit_distinguishes_platform_force_codes_from_app_exits)
     CHECK(!is_os_forced_exit(ExitStatus{1, std::nullopt}, /*windows=*/false));
     CHECK(!is_os_forced_exit(ExitStatus{Process::kWindowsForceStopExitCode, std::nullopt}, /*windows=*/false));
 }
+
+TEST_CASE(pause_for_zero_ecus_transitions_unpaused_and_future_targets_only)
+{
+    using vehicle_sil::runner::detail::TimeCommandsAccess;
+
+    // 1. FreeRun (unpaused) -> transitions to Pause without emitting on_command or setting
+    //    first_time_change(); repeated call while already paused is a complete no-op;
+    //    in-flight run_until and future pause_at reservations are cleared and paused;
+    //    global stop and detach make it a no-op.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = false};
+        vehicle_sil::SimulationController controller(options);
+        auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+            "Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+        StopRequests stops;
+        std::vector<RunState> states;
+        std::vector<Command> commands;
+        RunControls::Observers obs;
+        obs.on_state = [&](const RunState& st) { states.push_back(st); };
+        obs.on_command = [&](const Command& c, std::string_view) { commands.push_back(c); };
+        RunControls controls(stops, /*start_paused=*/false, std::move(obs), false);
+        controls.set_time_lock({});
+        vehicle_sil::runner::detail::attach_controller(controls.time(), controller, 10, std::nullopt);
+        vehicle_sil::unit::start_together(controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
+        controls.set_phase(Phase::Running);
+
+        const std::uint64_t epoch0 = controls.time().time_epoch();
+        const std::size_t states0 = states.size();
+        const std::size_t cmds0 = commands.size();
+
+        CHECK(TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch0 + 1);
+        CHECK_EQ(commands.size(), cmds0);
+        CHECK(!controls.time().first_time_change().has_value());
+        CHECK(states.size() > states0);
+        const auto paused0 = controls.time().wait_paused(vehicle_sil::test::scaled_timeout(10s));
+        CHECK(paused0.has_value());
+        CHECK(controls.state().paused);
+
+        // Already standing paused -> complete no-op (no epoch bump, no on_state, no on_command).
+        const std::uint64_t epoch1 = controls.time().time_epoch();
+        const std::size_t states1 = states.size();
+        CHECK(!TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch1);
+        CHECK_EQ(states.size(), states1);
+        CHECK_EQ(commands.size(), cmds0);
+        CHECK(!controls.time().first_time_change().has_value());
+
+        // In-flight run_until (future pause_target > now, paced so it stays in-flight) ->
+        // clears future pause_target and pauses without touching on_command or first_time_change.
+        auto slow = Command::make("speed");
+        slow.speed = 0.01;
+        CHECK(controls.time().apply(slow, "stdin").accepted);
+        const auto first_change_before = controls.time().first_time_change();
+        CHECK(first_change_before.has_value());
+        const std::int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(paused0->time_since_epoch()).count();
+        auto ru = Command::make("run_until");
+        ru.at_ms = now_ms + 60000;
+        CHECK(controls.time().apply(ru, "stdin").accepted);
+        CHECK(!controls.state().paused);
+
+        const std::uint64_t epoch_ru = controls.time().time_epoch();
+        const std::size_t cmds_ru = commands.size();
+        CHECK(TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch_ru + 1);
+        CHECK_EQ(commands.size(), cmds_ru);
+        CHECK(controls.time().first_time_change().has_value());
+        CHECK(controls.time().first_time_change()->command == first_change_before->command);
+        const auto paused_ru = controls.time().wait_paused(vehicle_sil::test::scaled_timeout(10s));
+        CHECK(paused_ru.has_value());
+        CHECK(*paused_ru < vehicle_sil::SimTime{} + std::chrono::milliseconds(*ru.at_ms));
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        // Relative step is unblocked after pause_for_zero_ecus cleared the future target;
+        // an in-flight step (future pause_target > now) is also cleared and paused.
+        auto stp = Command::make("step");
+        stp.ms = 60000;
+        CHECK(controls.time().apply(stp, "stdin").accepted);
+        CHECK(!controls.state().paused);
+        const std::uint64_t epoch_stp = controls.time().time_epoch();
+        CHECK(TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch_stp + 1);
+        const auto paused_stp = controls.time().wait_paused(vehicle_sil::test::scaled_timeout(10s));
+        CHECK(paused_stp.has_value());
+        CHECK(*paused_stp < vehicle_sil::SimTime{} + std::chrono::milliseconds(now_ms + 60000));
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        // Future pause_at reservation while already paused is also cleared by pause_for_zero_ecus.
+        const std::int64_t after_stp_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(paused_stp->time_since_epoch()).count();
+        auto pa = Command::make("pause");
+        pa.at_ms = after_stp_ms + 5000;
+        CHECK(controls.time().apply(pa, "stdin").accepted);
+        CHECK(controller.time_state().pause_target.has_value());
+        const std::uint64_t epoch_pa = controls.time().time_epoch();
+        CHECK(TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch_pa + 1);
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        // Global stop request makes pause_for_zero_ecus a no-op even if unpaused.
+        CHECK(controls.time().apply(Command::make("resume"), "stdin").accepted);
+        stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+        const std::uint64_t epoch_stop = controls.time().time_epoch();
+        const std::size_t states_stop = states.size();
+        CHECK(!TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch_stop);
+        CHECK_EQ(states.size(), states_stop);
+
+        // Global stop via TimeCommands::apply("stop") also makes pause_for_zero_ecus a no-op.
+        {
+            StopRequests stops2;
+            std::vector<RunState> states2;
+            RunControls::Observers obs2;
+            obs2.on_state = [&](const RunState& st) { states2.push_back(st); };
+            RunControls controls2(stops2, /*start_paused=*/false, std::move(obs2), false);
+            controls2.set_time_lock({});
+            vehicle_sil::unit::InProcessRegistry registry2;
+            vehicle_sil::SimulationControllerOptions options2;
+            options2.registry_uri = registry2.uri;
+            options2.required_participants = {"Member"};
+            options2.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = false};
+            vehicle_sil::SimulationController controller2(options2);
+            auto peer2 = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+                "Member", registry2.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+            peer2->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+            vehicle_sil::runner::detail::attach_controller(controls2.time(), controller2, 10, std::nullopt);
+            vehicle_sil::unit::start_together(controller2, {peer2.get()}, vehicle_sil::test::scaled_timeout(30s));
+            controls2.set_phase(Phase::Running);
+
+            // Mismatched controller is a no-op.
+            const std::uint64_t epoch_mis = controls2.time().time_epoch();
+            CHECK(!TimeCommandsAccess::pause_for_zero_ecus(controls2.time(), controller));
+            CHECK_EQ(controls2.time().time_epoch(), epoch_mis);
+
+            // Accepted stop command makes pause_for_zero_ecus a no-op.
+            CHECK(controls2.time().apply(Command::make("stop"), "stdin").accepted);
+            const std::uint64_t epoch_st2 = controls2.time().time_epoch();
+            const std::size_t states_st2 = states2.size();
+            CHECK(!TimeCommandsAccess::pause_for_zero_ecus(controls2.time(), controller2));
+            CHECK_EQ(controls2.time().time_epoch(), epoch_st2);
+            CHECK_EQ(states2.size(), states_st2);
+
+            controls2.time().detach("done");
+            controller2.stop("done");
+            peer2->stop("done");
+        }
+
+        // Detached controller makes pause_for_zero_ecus a no-op.
+        controls.time().detach("done");
+        const std::uint64_t epoch_det = controls.time().time_epoch();
+        const std::size_t states_det = states.size();
+        CHECK(!TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch_det);
+        CHECK_EQ(states.size(), states_det);
+
+        controller.stop("done");
+        peer->stop("done");
+    }
+
+    // 2. Time-locked run (fixed real-time) -> complete no-op.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = false};
+        vehicle_sil::SimulationController controller(options);
+        auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+            "Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+        StopRequests stops;
+        std::vector<RunState> states;
+        RunControls::Observers obs;
+        obs.on_state = [&](const RunState& st) { states.push_back(st); };
+        RunControls controls(stops, /*start_paused=*/false, std::move(obs), false);
+        controls.set_time_lock(vehicle_sil::config::TimeLock{true, {}, {"Gateway"}});
+        vehicle_sil::runner::detail::attach_controller(controls.time(), controller, 10, std::nullopt);
+        vehicle_sil::unit::start_together(controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
+        controls.set_phase(Phase::Running);
+
+        const std::uint64_t epoch0 = controls.time().time_epoch();
+        const std::size_t states0 = states.size();
+        CHECK(!TimeCommandsAccess::pause_for_zero_ecus(controls.time(), controller));
+        CHECK_EQ(controls.time().time_epoch(), epoch0);
+        CHECK_EQ(states.size(), states0);
+        CHECK(!controls.state().paused);
+
+        controls.time().detach("done");
+        controller.stop("done");
+        peer->stop("done");
+    }
+}

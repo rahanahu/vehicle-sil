@@ -720,6 +720,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         conditional_step_future_pause_and_stop_refusal
                         run_watch_zero_ms_wake_and_live_can_before_state
                         individual_stop_batch_orders_and_zero_ecu_pause
+                        individual_stop_freerun_can_zero_ecu_pause_and_hold
                         individual_stop_preceding_faults_and_global_races
                         individual_stop_unresponsive_forced_and_unconfirmed
                         individual_stop_signals_and_cooperative_exit_codes

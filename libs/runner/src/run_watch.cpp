@@ -291,7 +291,7 @@ void RunWatch::close_peer_stops(std::exception_ptr& error)
     }
 }
 
-void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step)
+void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller)
 {
     const PeerStopOutcome& result = *step.completed_outcome;
     const ParticipantRun& run = outcome_.participants[step.slot];
@@ -319,6 +319,14 @@ void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step)
     {
         try_notify(error, [&] {
             out_.say("cannot force-stop " + run.name + " (os error " + std::to_string(*step.force_error) + ")");
+        });
+    }
+    if ((result.completion == PeerStopCompletion::Stopped ||
+         result.completion == PeerStopCompletion::ForcedStop) &&
+        !participants_.has_post_start_virtual_ecu() && !ctx_.check.time_lock.locked)
+    {
+        try_notify(error, [&] {
+            static_cast<void>(TimeCommandsAccess::pause_for_zero_ecus(ctx_.commands, controller));
         });
     }
     if (step.on_complete)
@@ -671,7 +679,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                     if (step.completed_outcome)
                     {
                         processFailed = step.completed_outcome->completion == PeerStopCompletion::Failed;
-                        complete_peer_stop(step);
+                        complete_peer_stop(step, controller);
                         return processFailed;
                     }
                     if (!step.failed_peer.empty())
