@@ -27,6 +27,7 @@ inline constexpr std::string_view kLauncherArguments[] = {"--describe",
                                                           "--j1939-node",
                                                           "--sample-every-step",
                                                           "--autonomous-batch-start",
+                                                          "--autonomous-late-join",
                                                           "--initial-inputs",
                                                           "--help",
                                                           "-h"};
@@ -62,6 +63,14 @@ inline constexpr std::string_view kFeatureSampleEveryStep = "sample-every-step";
 /// An executable that takes it says so in its --describe: kFeatureAutonomousBatchStart in "features".
 inline constexpr std::string_view kAutonomousBatchStartArgument = "--autonomous-batch-start";
 inline constexpr std::string_view kFeatureAutonomousBatchStart = "autonomous-batch-start";
+
+/// The argument that makes a managed standard virtual-time ECU executable join an already-running
+/// simulation as an Autonomous participant without the t = 0 batch-start hold, after confirming
+/// that SimulationController is Running and connected (with --registry-uri; no value, mutually
+/// exclusive with --autonomous-batch-start). An executable that takes it says so in its
+/// --describe: kFeatureAutonomousLateJoin in "features".
+inline constexpr std::string_view kAutonomousLateJoinArgument = "--autonomous-late-join";
+inline constexpr std::string_view kFeatureAutonomousLateJoin = "autonomous-late-join";
 
 /// The argument that gives an ECU executable a binary control::wire CommandMessage file whose
 /// writes are applied once during setup before the standard AgentTransport is attached and before

@@ -41,6 +41,10 @@ private:
 /// fail afterwards.
 void set_abort_wait(std::chrono::milliseconds wait) noexcept;
 
+/// For tests: how long a Simulation waits for its participants to finish once the simulation or
+/// a stop began (10 s unless set). Returns the previous wait so tests can restore it via RAII.
+std::chrono::milliseconds set_end_wait(std::chrono::milliseconds wait) noexcept;
+
 /// Win32 ERROR_BROKEN_PIPE (109), kept as a portable constant so Windows consoleless pipe EOF
 /// classification can be unit-tested on Linux as well as Windows.
 inline constexpr std::uint32_t kWindowsErrorBrokenPipe = 109u;

@@ -57,6 +57,7 @@ int main(int argc, char** argv)
 | `--map-network <シミュレーションの名前>=<実行ファイルの名前>` | `--registry-uri` のときだけ使えます。ECU のコードが `<実行ファイルの名前>` で作ったネットワークを、SIL Kit のネットワーク `<シミュレーションの名前>` につなぎます（[ネットワークの名前を替える](#ネットワークの名前を替える--map-network)）。 |
 | `--j1939-node <ネットワーク>=<設定>` | `--registry-uri` のときだけ使えます。この実行で、ECU の J1939 のノードのアドレスと NAME の欄を替えます（[J1939 のノードのアドレスと NAME を替える](#j1939-のノードのアドレスと-name-を替える--j1939-node)）。 |
 | `--sample-every-step` | `--registry-uri` のときだけ。コードの `sample_period` にかかわらず、ECU のステップごとに変数の値を送信します（[変数を公開する](#変数を公開する--registry-uri)）。 |
+| `--autonomous-late-join` | `--registry-uri` のときだけ（`--autonomous-batch-start` との併用不可）。`SimulationController` が `Running` であることを確認したうえで、実行中のシミュレーションに自律仮想時間 participant として途中参加します。 |
 | `--initial-inputs <path>` | `--registry-uri` のときだけ（`--no-control` との併用不可）。標準の制御トランスポート生成前かつ初回ステップ前に、バイナリの `control::wire` コマンドファイルから起動時の入力値を一度だけ適用します。 |
 | `--local --run-for-ms <ms>` | この ECU だけを、プロセス内の仮想バスの上で、仮想時間で `<ms>` ミリ秒（1 以上の整数）動かします。 |
 | `--name <name>` | `EcuMainOptions::name` の代わりの participant 名です（ASCII か UTF-8）。 |
@@ -110,7 +111,7 @@ int main(int argc, char** argv)
 | 同じ引数の 2 回目 | `--map-network` と `--j1939-node` は別です（[ネットワークの名前を替える](#ネットワークの名前を替える--map-network)、[J1939 のノードのアドレスと NAME を替える](#j1939-のノードのアドレスと-name-を替える--j1939-node)）。 |
 | `--map-network` の値のエラー | [ネットワークの名前を替える](#ネットワークの名前を替える--map-network) にあります。 |
 | `--j1939-node` の値のエラー、ぶつかる 2 つの `--j1939-node` | [J1939 のノードのアドレスと NAME を替える](#j1939-のノードのアドレスと-name-を替える--j1939-node) にあります。 |
-| `--registry-uri` のない `--map-network`、`--j1939-node`、`--sample-every-step`、`--initial-inputs` | `--initial-inputs` は `--no-control` との併用も拒否します。 |
+| `--registry-uri` のない `--map-network`、`--j1939-node`、`--sample-every-step`、`--autonomous-batch-start`、`--autonomous-late-join`、`--initial-inputs` | `--autonomous-batch-start` と `--autonomous-late-join` は互いに排他です。`--initial-inputs` は `--no-control` との併用も拒否します。 |
 | `--run-for-ms` のない `--local`、`--local` のない `--run-for-ms` | |
 | `--registry-uri` のない `--start-timeout-ms` | |
 | 整数でない、0 の、または 10^12 を超える `--run-for-ms` と `--start-timeout-ms` | |
@@ -528,7 +529,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `control.wire_version` | メッセージの形式のバージョン（整数） |
 | `control.wire_revision` | 実行ファイルが書く、その形式の改訂番号（整数）。同じバージョンで改訂の違うランチャーも、変数をふつうに読み書きします。古い実行ファイルからは後の改訂で足したもの（改訂 1: 変数の利用状態）が届かないので、check が注記します（`control-link-revision`） |
 | `control.sample_period_ns` | 制御エージェントが変数をサンプリングする周期（整数ナノ秒、`AgentOptions::sample_period`、`0` は毎ステップ、未報告なら `null`）。正の周期よりステップ幅が短い ECU には check が注記します（`coarse-sample-period`） |
-| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を受け取ります。`"initial-inputs"` は `--initial-inputs` を受け取ることを示し、`control` が非 `null` のときだけ含まれます（`--no-control` やアプリ独自トランスポートがあるときは省略）。`"vector-xl-direct"` は対応する Vector XL 直結実行先ペアの契約を明示したときだけ含まれます（`EcuMainOptions::vector_xl_direct = true`。Vector XL の DLL や実機の利用可能性は表さず、一般 ECU には含まれません） |
+| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を、`"autonomous-late-join"` は `--autonomous-late-join` を受け取ります。`"initial-inputs"` は `--initial-inputs` を受け取ることを示し、`control` が非 `null` のときだけ含まれます（`--no-control` やアプリ独自トランスポートがあるときは省略）。`"vector-xl-direct"` は対応する Vector XL 直結実行先ペアの契約を明示したときだけ含まれます（`EcuMainOptions::vector_xl_direct = true`。Vector XL の DLL や実機の利用可能性は表さず、一般 ECU には含まれません） |
 
 キーのない JSON の読み方は次のとおりです。
 
@@ -661,6 +662,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
     "sample-every-step",
     "describe-availability",
     "autonomous-batch-start",
+    "autonomous-late-join",
     "initial-inputs"
   ]
 }

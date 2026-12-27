@@ -458,6 +458,16 @@ TEST_CASE(an_ecu_main_command_has_no_launcher_argument_and_no_placeholder)
                "E 7 launcher-argument: participant 'B': the command has '--initial-inputs=/tmp/in.bin', but "
                "vehicle_sil_launch gives an ecu_main executable --initial-inputs itself: remove it (or set describe: false "
                "for an executable not made with ecu_main)\n");
+
+    // --autonomous-late-join (bare and '=' forms) is reserved for the launcher.
+    check_text(read(with_participants("  - name: A\n    command: [a, --autonomous-late-join]\n"
+                                      "  - name: B\n    command: [b, \"--autonomous-late-join=1\"]\n")),
+               "E 5 launcher-argument: participant 'A': the command has '--autonomous-late-join', but vehicle_sil_launch "
+               "gives an ecu_main executable --autonomous-late-join itself: remove it (or set describe: false for an "
+               "executable not made with ecu_main)\n"
+               "E 7 launcher-argument: participant 'B': the command has '--autonomous-late-join=1', but "
+               "vehicle_sil_launch gives an ecu_main executable --autonomous-late-join itself: remove it (or set describe: "
+               "false for an executable not made with ecu_main)\n");
 }
 
 TEST_CASE(other_commands_have_known_placeholders_and_the_registry)
