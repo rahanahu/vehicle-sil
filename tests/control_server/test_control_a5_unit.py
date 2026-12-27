@@ -96,6 +96,8 @@ class _A5MockServer:
         self.sent_requests: Dict[int, Any] = {}
         self.next_seq = 1
         self.require_run_match = True
+        self.features: List[str] = ["bound-write-v1"]
+        self.write_bound_unimplemented = False
         self.side_effects: List[Tuple[str, str, Any]] = []
 
         # Optional per-RPC hooks: hook(request, context, server) -> reply or None (use default)
@@ -186,6 +188,7 @@ class _A5MockServer:
                     server_version="vehicle-sil control v1",
                     vehicle_sil=vehicle_sil_control.__version__,
                     run=outer.run_id,
+                    features=list(outer.features),
                 )
 
             def ListPeers(self, request: Any, context: Any) -> Any:
@@ -237,6 +240,24 @@ class _A5MockServer:
                 copied = pb.WriteRequest()
                 copied.CopyFrom(request)
                 outer.calls.append(("Write", copied, meta))
+                if outer.on_write is not None:
+                    res = outer.on_write(request, context, outer)
+                    if res is not None:
+                        return res
+                seq = outer.next_seq
+                outer.next_seq += 1
+                outer.sent_requests[seq] = copied
+                for w in copied.writes:
+                    outer.side_effects.append((outer.run_id, w.peer, w.name))
+                return pb.WriteReply(seq=seq)
+
+            def WriteBound(self, request: Any, context: Any) -> Any:
+                meta = outer._check_auth_and_run(context)
+                copied = pb.WriteRequest()
+                copied.CopyFrom(request)
+                outer.calls.append(("WriteBound", copied, meta))
+                if outer.write_bound_unimplemented:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "Method not implemented!")
                 if outer.on_write is not None:
                     res = outer.on_write(request, context, outer)
                     if res is not None:
@@ -496,12 +517,20 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             srv.clear_calls()
             op = c.write(updates={"Engine": {"v0": 42}})
             self.assertTrue(op.ok)
-            # Steady-state 3 RPCs: GetTime, Write(at=None, apply_next), WaitOperation(done).
-            self.assertEqual(srv.rpc_names(), ["GetTime", "Write", "WaitOperation"])
-            write_req = srv.calls[1][1]
+            # First write on an unprepared Control binds peer targets once via ListPeers, then GetTime/Write/WaitOperation.
+            self.assertEqual(srv.rpc_names(), ["ListPeers", "GetTime", "WriteBound", "WaitOperation"])
+            write_req = srv.calls[2][1]
             self.assertFalse(write_req.HasField("at_ns"))
             self.assertEqual(write_req.late, pb.LATE_POLICY_APPLY_NEXT)
-            self.assertEqual(srv.calls[2][1][1], pb.WAIT_FOR_DONE)
+            self.assertEqual(len(write_req.targets), 1)
+            self.assertEqual((write_req.targets[0].peer, write_req.targets[0].connection_id), ("Engine", 1))
+            self.assertEqual(srv.calls[3][1][1], pb.WAIT_FOR_DONE)
+
+            # Steady-state second write on bound peer issues exact 3 RPCs (0 ListPeers).
+            srv.clear_calls()
+            op2 = c.write(updates={"Engine": {"v0": 43}})
+            self.assertTrue(op2.ok)
+            self.assertEqual(srv.rpc_names(), ["GetTime", "WriteBound", "WaitOperation"])
 
             # Paused, initial hold, ended, unavailable, contradictory hold -> Write 0 (preflight/not-sent).
             bad_states = [
@@ -585,6 +614,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 self.assertEqual(w_past.exception.reason, "out-of-range")
                 self.assertEqual((w_past.exception.stage, w_past.exception.outcome), ("preflight", "not-sent"))
                 self.assertNotIn("Write", srv.rpc_names())
+                self.assertNotIn("WriteBound", srv.rpc_names())
 
             # Standalone run_until(P) with reservation 1000 ms succeeds when reservation stays 1000 ms.
             srv.time_box["pause_target_ns"] = ms(1000).ns
@@ -685,7 +715,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             srv.clear_calls()
             op0 = c.write(updates={"Engine": {"v0": 1}, "Dash": {"v0": 2}}, until=ms(0))
             self.assertTrue(op0.ok)
-            self.assertEqual(srv.rpc_names(), ["GetTime", "Write", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
+            self.assertEqual(srv.rpc_names(), ["GetTime", "WriteBound", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
             w0 = srv.calls[1][1]
             self.assertFalse(w0.HasField("at_ns"))
             self.assertEqual(w0.late, pb.LATE_POLICY_APPLY_NEXT)
@@ -866,13 +896,13 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             self.assertEqual(ping_count[0], 1)
             self.assertEqual(c.run, "run-A")
 
-            # Low-level mutations carry both auth and pinned vehicle-sil-run.
+            # Low-level mutations carry both auth and pinned vehicle-sil-run, binding target once via ListPeers.
             srv.clear_calls()
             seq = c.low.submit_write({"Engine": {"v0": 7}})
             self.assertEqual(seq, 1)
-            self.assertEqual(srv.rpc_names(), ["Write"])
-            self.assertEqual(srv.calls[0][2].get("vehicle-sil-run"), "run-A")
-            self.assertEqual(srv.calls[0][2].get("authorization"), "Bearer secret-tok")
+            self.assertEqual(srv.rpc_names(), ["ListPeers", "WriteBound"])
+            self.assertEqual(srv.calls[1][2].get("vehicle-sil-run"), "run-A")
+            self.assertEqual(srv.calls[1][2].get("authorization"), "Bearer secret-tok")
 
             # Server swaps run-A -> run-B: old Control keeps sending run-A, gets run-changed, 0 side effects on run-B!
             srv.run_id = "run-B"
@@ -1521,7 +1551,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             self.assertTrue(op_eng.ok)
             self.assertEqual(
                 srv.rpc_names(),
-                ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
             )
 
         # Case 2: Initially connected -> snapshot() observes disconnect -> write fails preflight,
@@ -1616,7 +1646,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             self.assertTrue(op_inact.ok)
             self.assertEqual(
                 srv2.rpc_names(),
-                ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
             )
 
             # Later reconnect of Dash (new incarnation) is STILL caught (no silent rebind).
@@ -1822,7 +1852,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                     self.assertTrue(op_eng.ok)
                     self.assertEqual(
                         srv.rpc_names(),
-                        ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                        ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
                     )
 
         # 2. GetSnapshot path (snapshot()) in both peer orderings.
@@ -1934,7 +1964,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                     self.assertTrue(op_eng.ok)
                     self.assertEqual(
                         srv.rpc_names(),
-                        ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                        ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
                     )
 
         # 3. Malformed GetSnapshot (invalid-snapshot) MUST NOT mutate _bound_peers (neither disconnect Dash nor invalidate Aux).
@@ -2342,7 +2372,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 slow_no_to = _ClockAdvancingMapping({"Engine": {"v0": 3}}, clock, on_iter=100.0)
                 seq_no_to = c_no_to.low.submit_write(slow_no_to)
                 self.assertGreater(seq_no_to, 0)
-                self.assertEqual(srv.rpc_names(), ["Ping", "Write"])
+                self.assertEqual(srv.rpc_names(), ["Ping", "ListPeers", "WriteBound"])
 
     def test_write_error_wraps_control_error_without_duplicate_status_prefix(self) -> None:
         srv = self._start(peers=[("Engine", True, ms(10).ns)])
@@ -2435,6 +2465,228 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 self.assertEqual((pre_err.stage, pre_err.outcome, pre_err.seq, pre_err.operation, pre_err.failed), ("preflight", "not-sent", None, None, []))
                 self.assertIsInstance(pre_err.__cause__, ControlError)
                 self.assertEqual(srv_pre.rpc_names(), ["Ping"])
+
+    def test_write_target_binding_restart_reconnect_and_zero_fallback(self) -> None:
+        """Explicit write targets enforce (incarnation, connection_id) across restart, reconnect,
+        target-less raw RPCs, and unknown pre-seq responses without auto-resending."""
+        srv = self._start(peers=[("Engine", True, ms(10).ns), ("Dash", True, ms(5).ns)])
+        live: Dict[str, Tuple[str, int]] = {
+            "Engine": ("inc-eng-1", 1),
+            "Dash": ("inc-dash-1", 2),
+        }
+        deliveries: List[Tuple[int, str, str, int]] = []
+        ops_by_seq: Dict[int, Any] = {}
+        write_attempts = 0
+        fail_write_with: List[Optional[Tuple[Any, str]]] = [None]
+
+        def _list_peers(_req: Any, _ctx: Any, _s: _A5MockServer) -> Any:
+            return pb.ListPeersReply(
+                peers=[
+                    pb.PeerInfo(
+                        participant=name,
+                        incarnation=inc,
+                        connected=True,
+                        has_agent=True,
+                        virtual_time=True,
+                        step_ns=ms(10).ns if name == "Engine" else ms(5).ns,
+                        connection_id=cid,
+                    )
+                    for name, (inc, cid) in live.items()
+                ]
+            )
+
+        def _write(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+            nonlocal write_attempts
+            write_attempts += 1
+            if fail_write_with[0] is not None:
+                code, msg = fail_write_with[0]
+                ctx.abort(code, msg)
+            seq = s.next_seq
+            s.next_seq += 1
+            s.sent_requests[seq] = req
+            expected = {t.peer: (t.incarnation, int(t.connection_id)) for t in req.targets}
+            peers_ordered = list(dict.fromkeys(w.peer for w in req.writes))
+            t_results = []
+            for p in peers_ordered:
+                cur = live.get(p)
+                exp = expected.get(p)
+                if cur is None or exp is None or exp[0] == "" or exp[1] == 0 or exp != cur:
+                    t_results.append(
+                        pb.TargetResult(
+                            peer=p,
+                            status=pb.TARGET_STATUS_INVALID,
+                            reason=f"target mismatch for {p}",
+                            applied_writes=0,
+                        )
+                    )
+                else:
+                    deliveries.append((seq, p, cur[0], cur[1]))
+                    t_results.append(
+                        pb.TargetResult(
+                            peer=p,
+                            status=pb.TARGET_STATUS_APPLIED,
+                            applied_at_ns=s.time_box["now_ns"],
+                            applied_writes=sum(1 for w in req.writes if w.peer == p),
+                        )
+                    )
+            op = pb.Operation(seq=seq, request=req, targets=t_results, done=True)
+            ops_by_seq[seq] = op
+            return pb.WriteReply(seq=seq, accepted_at_ns=s.time_box["now_ns"], operation=op)
+
+        def _wait_op(req: Any, _ctx: Any, _s: _A5MockServer) -> Any:
+            return ops_by_seq[req.seq]
+
+        srv.on_list_peers = _list_peers
+        srv.on_write = _write
+        srv.on_wait_operation = _wait_op
+
+        with Control(srv.address, run=srv.run_id, timeout=5.0) as c:
+            peers_before = {p.participant: p for p in c.peers()}
+            captured_before = {
+                name: (peers_before[name].incarnation, peers_before[name].connection_id)
+                for name in ("Engine", "Dash")
+            }
+
+            # 1. Restart Dash (new incarnation + new connection_id): stale batch {Engine, old_Dash}
+            #    delivers to Engine only; old_Dash settles invalid with applied_writes=0 and 0 delivery.
+            live["Dash"] = ("inc-dash-2", 3)
+            seq_partial = c.low.submit_write(
+                {"Engine": {"v0": 1}, "Dash": {"v0": 2}},
+                targets=captured_before,
+            )
+            op_partial = c.low.wait(seq_partial)
+            by_peer = {t.peer: t for t in op_partial.targets}
+            self.assertEqual(by_peer["Engine"].status, "applied")
+            self.assertEqual(by_peer["Dash"].status, "invalid")
+            self.assertEqual(by_peer["Dash"].applied_writes, 0)
+            self.assertEqual(deliveries, [(seq_partial, "Engine", "inc-eng-1", 1)])
+
+            # New target for restarted Dash succeeds.
+            seq_new_dash = c.low.submit_write(
+                {"Dash": {"v0": 3}},
+                targets={"Dash": ("inc-dash-2", 3)},
+            )
+            op_new_dash = c.low.wait(seq_new_dash)
+            self.assertEqual(op_new_dash.targets[0].status, "applied")
+            self.assertEqual(deliveries[-1], (seq_new_dash, "Dash", "inc-dash-2", 3))
+
+            # 2. Same-process reconnect of Dash (same incarnation, higher connection_id):
+            #    old connection_id=3 is rejected; new connection_id=4 succeeds.
+            live["Dash"] = ("inc-dash-2", 4)
+            seq_stale_conn = c.low.submit_write(
+                {"Dash": {"v0": 4}},
+                targets={"Dash": ("inc-dash-2", 3)},
+            )
+            op_stale_conn = c.low.wait(seq_stale_conn)
+            self.assertEqual(op_stale_conn.targets[0].status, "invalid")
+            self.assertEqual(op_stale_conn.targets[0].applied_writes, 0)
+            self.assertFalse(any(d[3] == 4 for d in deliveries))
+
+            seq_reconn = c.low.submit_write(
+                {"Dash": {"v0": 5}},
+                targets={"Dash": ("inc-dash-2", 4)},
+            )
+            op_reconn = c.low.wait(seq_reconn)
+            self.assertEqual(op_reconn.targets[0].status, "applied")
+            self.assertEqual(deliveries[-1], (seq_reconn, "Dash", "inc-dash-2", 4))
+
+            # 3. Raw target-less WriteRequest has zero fallback by peer name.
+            raw_reply = c._stub.Write(
+                pb.WriteRequest(writes=[pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(i=99))]),
+                metadata=(("vehicle-sil-run", srv.run_id),),
+                timeout=5.0,
+            )
+            self.assertEqual(raw_reply.operation.targets[0].status, pb.TARGET_STATUS_INVALID)
+            self.assertEqual(raw_reply.operation.targets[0].applied_writes, 0)
+            self.assertFalse(any(d[0] == raw_reply.seq for d in deliveries))
+
+            # 4. Unknown response (DEADLINE_EXCEEDED / UNAVAILABLE) never auto-resends.
+            for status_code, detail in (
+                (grpc.StatusCode.DEADLINE_EXCEEDED, "write deadline exceeded"),
+                (grpc.StatusCode.UNAVAILABLE, "transport dropped"),
+            ):
+                fail_write_with[0] = (status_code, detail)
+                before_attempts = write_attempts
+                with self.assertRaises(WriteError) as err_ctx:
+                    c.low.submit_write({"Engine": {"v0": 10}}, targets={"Engine": ("inc-eng-1", 1)})
+                self.assertEqual(err_ctx.exception.stage, "submit")
+                self.assertEqual(err_ctx.exception.outcome, "unknown")
+                self.assertIsNone(err_ctx.exception.seq)
+                self.assertEqual(write_attempts - before_attempts, 1)
+            fail_write_with[0] = None
+
+    def test_old_server_without_bound_write_refuses_before_send_and_never_falls_back(self) -> None:
+        """Old 0.14.0/v1 servers (matching version, features=[], WriteBound UNIMPLEMENTED, legacy
+        Write name-only) must refuse Control.write() and Control.low.submit_write() in preflight
+        with 0 Write and 0 WriteBound RPCs, and a lying server returning UNIMPLEMENTED on WriteBound
+        must also fail as preflight/not-sent unsupported-server with 0 fallback to legacy Write."""
+        ecu_value = [20.0]
+
+        def legacy_or_bound_write(req: Any, _ctx: Any, _srv: Any) -> Any:
+            ecu_value[0] = req.writes[0].value.d
+            return pb.WriteReply(seq=1)
+
+        # 1. Old 0.14.0/v1 server: features=[], WriteBound UNIMPLEMENTED, legacy Write mutates by name.
+        old_srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        old_srv.features = []
+        old_srv.write_bound_unimplemented = True
+        old_srv.on_write = legacy_or_bound_write
+
+        with Control(old_srv.address) as c:
+            with self.assertRaises(WriteError) as w_ctx:
+                c.write(updates={"Engine": {"v0": 66.0}}, step=ms(10))
+            self.assertEqual(
+                (w_ctx.exception.stage, w_ctx.exception.outcome, w_ctx.exception.code, w_ctx.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.UNIMPLEMENTED, "unsupported-server"),
+            )
+            with self.assertRaises(WriteError) as low_ctx:
+                c.low.submit_write({"Engine": {"v0": 66.0}}, targets={"Engine": ("Engine-inc1", 1)})
+            self.assertEqual(
+                (low_ctx.exception.stage, low_ctx.exception.outcome, low_ctx.exception.code, low_ctx.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.UNIMPLEMENTED, "unsupported-server"),
+            )
+            self.assertEqual(old_srv.rpc_names().count("Write"), 0)
+            self.assertEqual(old_srv.rpc_names().count("WriteBound"), 0)
+            self.assertEqual(ecu_value[0], 20.0)
+
+            # Raw stub.WriteBound fails loudly with UNIMPLEMENTED (0 legacy Write calls, value stays 20.0).
+            with self.assertRaises(grpc.RpcError) as raw_ctx:
+                c._stub.WriteBound(
+                    pb.WriteRequest(writes=[pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(d=66.0))]),
+                    metadata=(("vehicle-sil-run", old_srv.run_id),),
+                    timeout=5.0,
+                )
+            self.assertEqual(raw_ctx.exception.code(), grpc.StatusCode.UNIMPLEMENTED)
+            self.assertEqual(old_srv.rpc_names().count("Write"), 0)
+            self.assertEqual(ecu_value[0], 20.0)
+
+        # 2. Lying server: advertises bound-write-v1 in Ping, but WriteBound raises UNIMPLEMENTED.
+        lying_srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        lying_srv.features = ["bound-write-v1"]
+        lying_srv.write_bound_unimplemented = True
+        lying_srv.on_write = legacy_or_bound_write
+
+        with Control.for_current_run(lying_srv.address) as c2:
+            lying_srv.clear_calls()
+            with self.assertRaises(WriteError) as lie_ctx:
+                c2.low.submit_write({"Engine": {"v0": 66.0}}, targets={"Engine": ("Engine-inc1", 1)})
+            self.assertEqual(
+                (lie_ctx.exception.stage, lie_ctx.exception.outcome, lie_ctx.exception.code, lie_ctx.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.UNIMPLEMENTED, "unsupported-server"),
+            )
+            self.assertEqual(lying_srv.rpc_names().count("Write"), 0)
+            self.assertEqual(lying_srv.rpc_names().count("WriteBound"), 1)
+            self.assertEqual(ecu_value[0], 20.0)
+
+        # 3. Nonexistent peer via low.submit_write omits targets entry and reaches WriteBound (preserving
+        #    server-side PERMISSION_DENIED for viewer and Invalid target settlement for operator).
+        new_srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        with Control.for_current_run(new_srv.address) as c3:
+            new_srv.clear_calls()
+            seq_x = c3.low.submit_write({"X": {"y": 1}})
+            self.assertGreater(seq_x, 0)
+            self.assertEqual(new_srv.rpc_names(), ["ListPeers", "WriteBound"])
+            self.assertEqual(len(new_srv.sent_requests[seq_x].targets), 0)
 
 
 class StaticTypingAndPublicExportTest(unittest.TestCase):

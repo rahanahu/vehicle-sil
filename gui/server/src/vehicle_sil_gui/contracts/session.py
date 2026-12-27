@@ -104,6 +104,8 @@ InitialCatalogSummary = Annotated[
 
 class VariablePeer(ContractModel):
     name: NonEmptyStr
+    incarnation: StrictStr = ""
+    connection_id: NonNegInt = 0
     connected: StrictBool
     step0_eligible: StrictBool
     virtual_time: StrictBool | None = None

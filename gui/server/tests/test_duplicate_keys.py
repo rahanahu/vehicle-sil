@@ -173,6 +173,7 @@ def test_http_rejects_duplicate_keys_with_zero_side_effects_across_operations(tm
                     "Engine": {"engine.demand": 15, "engine.mode": "on", "ecu.connected": True},
                     "Dashboard": {"dashboard.demand": 5, "ecu.connected": True},
                 },
+                "targets": await c.targets(["Engine", "Dashboard"]),
             },
         )
         assert st_w == 200 and w_ok["operation"] == 1, w_ok
@@ -287,9 +288,11 @@ def test_step_and_read_rejects_duplicate_keys_with_mutated_false_and_allows_sibl
 
         # Immediately following valid step-and-read with identical key names across sibling peer objects
         # executes exactly once and advances time from 10 ms to 30 ms.
+        t_json = json.dumps(await c.targets(["Engine", "Dashboard"]), separators=(",", ":"))
         sib_raw = (
             f'{{"instance":"{inst}","step_ms":20,'
             '"writes":{"Engine":{"engine.demand":25,"ecu.connected":true},"Dashboard":{"dashboard.demand":10,"ecu.connected":true}},'
+            f'"targets":{t_json},'
             '"read":{"eng":"Engine.engine.demand"}}'
         )
         status, body = await c.post(

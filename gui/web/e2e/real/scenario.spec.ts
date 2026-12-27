@@ -370,7 +370,16 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
     await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
     const sessionInfo = (await (
       await page.request.get(new URL('api/session', target.base).href, { headers })
-    ).json()) as { instance: string };
+    ).json()) as {
+      instance: string;
+      session: {
+        variables: { peers: { name: string; incarnation: string; connection_id: number }[] };
+      };
+    };
+    const enginePeer = sessionInfo.session.variables.peers.find((p) => p.name === 'Engine')!;
+    const engineTarget = {
+      Engine: { incarnation: enginePeer.incarnation, connection_id: enginePeer.connection_id },
+    };
     const w1 = await page.request.post(new URL('api/write', target.base).href, {
       headers,
       data: {
@@ -378,6 +387,7 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
         run_id: runId,
         at_ms: 0,
         writes: { Engine: { 'engine.throttle': 60 } },
+        targets: engineTarget,
       },
     });
     expect(w1.status(), await w1.text()).toBe(200);
@@ -388,6 +398,7 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
         run_id: runId,
         at_ms: 350,
         writes: { Engine: { 'engine.throttle': 15 } },
+        targets: engineTarget,
       },
     });
     expect(w2.status(), await w2.text()).toBe(200);

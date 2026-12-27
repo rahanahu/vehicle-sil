@@ -42,7 +42,7 @@ def sample(ms: int, sequence: int, rpm: int = 0) -> ListSample:
     return ListSample("a", ms * MS, sequence, [0.0, rpm, 0, False, 0, 0.0])
 
 
-BODY = PeerInfo("Body", "b", True, SCHEMA[:1])
+BODY = PeerInfo("Body", "b", True, SCHEMA[:1], connection_id=1)
 
 
 def body(ms: int, sequence: int) -> ListSample:
@@ -107,19 +107,19 @@ class Scripted:
             return self.wait_queued_answers[seq]
         if seq in self.operations:
             return self.operations[seq]
-        writes, _, _ = self.written[seq - 1]
+        writes, _, _, _ = self.written[seq - 1]
         peers = dict.fromkeys(w[0] for w in writes)
         return OperationInfo(seq, False, [TargetInfo(peer, "queued") for peer in peers])
 
     async def read_peers(self, timeout_s: float):
         return list(self.peers)
 
-    async def write(self, writes, at_ns, late, timeout_s: float) -> int:
+    async def write(self, writes, at_ns, late, timeout_s: float, *, targets=None) -> int:
         if self.write_gate is not None:
             await self.write_gate.wait()
         if self.write_error is not None:
             raise self.write_error
-        self.written.append((writes, at_ns, late))
+        self.written.append((writes, at_ns, late, targets))
         return len(self.written)
 
     async def close(self) -> None:
@@ -131,7 +131,7 @@ def make(limits: Limits | None = None, ending=lambda: False, secret: str | None 
     v = Variables(7, sent.extend, limits=limits, ending=ending, secret=secret)
     source = Scripted()
     v.connect(source)
-    v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+    v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
     return v, source, sent
 
 
@@ -311,7 +311,7 @@ def test_disconnected_peer_omitted_snapshot_preserves_sample_standstill_and_thro
 
         # Engine disconnects: same incarnation keeps peer.sample per protocol, while Hub's GetSnapshot
         # omits Engine's snapshot (returns None) because the peer is disconnected.
-        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA, connection_id=1)], [])
         source.values["Engine"] = None
         source.time = standing(110)
         source.values["Body"] = body(100, 10)
@@ -359,8 +359,8 @@ def test_same_incarnation_reconnect_before_sample_preserves_standstill_and_incar
 
         # Engine disconnects and reconnects under the same incarnation before producing a new sample:
         # Hub clears has_live_sample so GetSnapshot omits Engine's snapshot (None).
-        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA, connection_id=1)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         source.values["Engine"] = None
         source.time = standing(110)
         source.values["Body"] = body(100, 10)
@@ -398,7 +398,7 @@ def test_same_incarnation_reconnect_before_sample_preserves_standstill_and_incar
 
         # A SIL Kit simulation_state change (Running -> Paused) for an already-connected peer with a live sample
         # must NOT re-arm _awaiting_live_sample; unexpected None still drops paused to False.
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running", connection_id=1)], [])
         assert "Engine" not in v._awaiting_live_sample
         await v.refresh()
         assert message(v)["paused"] is False
@@ -410,7 +410,7 @@ def test_same_incarnation_reconnect_before_sample_preserves_standstill_and_incar
         await v.refresh()
         assert (message(v)["paused"], message(v)["peers"]["Engine"]["values"]["rpm"]) == (True, 1650)
 
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running", connection_id=1)], [])
         assert "Engine" in v._awaiting_live_sample
         source.values["Engine"] = None
         advance(variables_mod.STANDING_READ_S + 0.05)
@@ -425,7 +425,7 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
 
     async def main() -> None:
         v, source, _ = make()
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running", connection_id=1)], [])
         v.on_synced()
         source.time = standing(100)
         source.values = {"Engine": sample(90, 9, rpm=1200)}
@@ -435,7 +435,7 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
 
         # 1. Pure SIL Kit simulation_state transition (Running -> Paused) on an already-connected peer with a live
         #    sample must NOT arm _awaiting_live_sample.
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Paused")], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Paused", connection_id=1)], [])
         assert "Engine" not in v._awaiting_live_sample
         source.values["Engine"] = None
         advance(variables_mod.STANDING_READ_S + 0.05)
@@ -449,7 +449,7 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
 
         # 2. Stale pre-disconnect Watch push (on_samples) arriving after on_peers(connected=False)
         #    must NOT clear _awaiting_live_sample while peer.connected is False.
-        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA, simulation_state="Paused")], [])
+        v.on_peers([PeerInfo("Engine", "a", False, SCHEMA, simulation_state="Paused", connection_id=1)], [])
         assert "Engine" in v._awaiting_live_sample
         v.on_samples({"Engine": sample(100, 11, rpm=1350)})
         assert "Engine" in v._awaiting_live_sample
@@ -468,9 +468,9 @@ def test_on_peers_and_on_samples_awaiting_live_sample_edge_cases(monkeypatch) ->
 
         # Reconnect (False -> True, even with simulation_state change): arms _awaiting_live_sample,
         # and a subsequent SIL Kit simulation_state change before first sample preserves the armed generation.
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running")], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Running", connection_id=1)], [])
         armed_gen = v._awaiting_live_sample["Engine"]
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Paused")], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, simulation_state="Paused", connection_id=1)], [])
         assert v._awaiting_live_sample.get("Engine") == armed_gen
         advance(variables_mod.STANDING_READ_S + 0.05)
         await v.refresh()
@@ -515,13 +515,13 @@ def test_inflight_refresh_before_same_incarnation_reconnect_does_not_clear_await
         # or watch-stream on_lost -> F->T and Hub clears has_live_sample (subsequent GetSnapshot returns None).
         if mode == "on_lost->T":
             v.on_lost("transient stream drop", fatal=False)
-            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
             v.on_synced()
         elif mode == "T->T":
-            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         else:
-            v.on_peers([PeerInfo("Engine", "a", False, SCHEMA)], [])
-            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+            v.on_peers([PeerInfo("Engine", "a", False, SCHEMA, connection_id=1)], [])
+            v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
 
         # Release the stale pre-reconnect RPC response.
         source.gate.set()
@@ -619,7 +619,7 @@ def test_a_read_that_fails_changes_nothing_and_one_read_is_made_at_a_time() -> N
         assert v.state == "connecting" and not v.has_values and message(v)["paused"] is False
         assert sent[-1]["variables"]["reason"].endswith("connecting again")
         assert sent[-1]["variables"]["peers"][0]["connected"] is False
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
         assert v.state == "ready" and message(v)["paused"] is False  # read before the connection was lost
         await v.refresh()
@@ -697,7 +697,7 @@ def test_an_answer_from_before_a_command_does_not_say_paused_after_it(monkeypatc
 def test_values_that_do_not_fit_one_answer_are_read_with_as_many_calls_as_it_takes(caplog) -> None:
     async def main() -> None:
         v, source, _ = make()
-        cabin = PeerInfo("Cabin", "b", True, SCHEMA[:1])
+        cabin = PeerInfo("Cabin", "b", True, SCHEMA[:1], connection_id=1)
         v.on_peers([BODY, cabin], [])
         v.on_synced()
         both, cabin_only = [("Body", "throttle"), ("Cabin", "throttle")], [("Cabin", "throttle")]
@@ -754,7 +754,7 @@ def test_values_that_do_not_fit_one_answer_are_read_with_as_many_calls_as_it_tak
             "the values of Engine do not fit one answer of the control server: they are not read"]
         # Until it is another process (or has other variables).
         source.room = None
-        v.on_peers([PeerInfo("Engine", "a2", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a2", True, SCHEMA, connection_id=1)], [])
         del source.reads[:]
         v.unsettle()
         await v.refresh()
@@ -766,7 +766,7 @@ def test_values_that_do_not_fit_one_answer_are_read_with_as_many_calls_as_it_tak
 def test_after_a_reconnection_gone_peers_are_dropped_and_open_operations_read_again() -> None:
     async def main() -> None:
         v, source, sent = make()
-        v.on_peers([PeerInfo("Body", "b", True, SCHEMA[:1])], [])
+        v.on_peers([PeerInfo("Body", "b", True, SCHEMA[:1], connection_id=1)], [])
         v.on_synced()
         v.on_operations([OperationInfo(3, False, [TargetInfo("Engine", "queued")]),
                          OperationInfo(4, True, [TargetInfo("Engine", "applied", 0)])])
@@ -774,13 +774,13 @@ def test_after_a_reconnection_gone_peers_are_dropped_and_open_operations_read_ag
         # While it was away: the operation was applied, and Body left.
         source.operations[3] = OperationInfo(3, True, [TargetInfo("Engine", "applied", 50 * MS)])
         del sent[:]
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
         await settle()
         assert [p["name"] for p in v.summary()["peers"]] == ["Engine"]
         assert [(m["seq"], m["state"]) for m in sent if m["type"] == "operation"] == [(3, "applied")]
         # Changes were lost on the way: the peers are read again too.
-        source.peers = [PeerInfo("Engine", "a", False, SCHEMA), PeerInfo("Cabin", "c", True, SCHEMA[:1])]
+        source.peers = [PeerInfo("Engine", "a", False, SCHEMA, connection_id=1), PeerInfo("Cabin", "c", True, SCHEMA[:1], connection_id=1)]
         v.on_dropped()
         assert v._reconciling is not None
         await v._reconciling
@@ -795,9 +795,9 @@ def test_a_schema_that_changes_under_one_incarnation_drops_the_sample_read_with_
         v.on_synced()
         v.on_samples({"Engine": sample(10, 1, rpm=7)})
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 7
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])  # the same schema again: the sample stays
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])  # the same schema again: the sample stays
         assert message(v)["peers"]["Engine"]["values"]["rpm"] == 7
-        v.on_peers([PeerInfo("Engine", "a", True, [SCHEMA[1], SCHEMA[0], *SCHEMA[2:]])], [])
+        v.on_peers([PeerInfo("Engine", "a", True, [SCHEMA[1], SCHEMA[0], *SCHEMA[2:]], connection_id=1)], [])
         assert message(v)["peers"] == {}  # not the old values under the new names
         await v.close()
     asyncio.run(main())
@@ -869,7 +869,7 @@ def test_the_schema_is_kept_up_to_its_limits_and_the_rest_is_counted() -> None:
                dict(SCHEMA[2], name="many", enum=[("a", 0), ("b", 1), ("c", 2)]),
                dict(SCHEMA[0], name="long", unit="kilometres", description="d" * 9),
                dict(SCHEMA[0], name="nan", min=math.nan, max=math.inf), dict(SCHEMA[0], name="what", type="text")]
-        v.on_peers([PeerInfo("Body", "b", True, odd), PeerInfo("Third", "c", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Body", "b", True, odd, connection_id=1), PeerInfo("Third", "c", True, SCHEMA, connection_id=1)], [])
         s = v.summary()
         assert [p["name"] for p in s["peers"]] == ["Engine", "Body"] and s["peers_omitted"] == 1
         body = s["peers"][1]["variables"]
@@ -904,15 +904,15 @@ def test_a_peer_that_is_another_process_now_loses_its_values(monkeypatch) -> Non
         v = Variables(7, emit)
         source = Scripted()
         v.connect(source)
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
         v.on_samples({"Engine": sample(10, 5)})
-        v.on_peers([PeerInfo("Engine", "b", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "b", True, SCHEMA, connection_id=1)], [])
         assert message(v)["peers"] == {}
         v.on_samples({"Engine": ListSample("b", 0, 1, [1.0, 1, 0, True, 0, 0.0])})
         assert message(v)["peers"]["Engine"]["values"]["lamp"] is True
         # the changed peer is told once, a little later (peers come one by one)
-        v.on_peers([PeerInfo("Engine", "b", False, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "b", False, SCHEMA, connection_id=1)], [])
         assert [m["type"] for m in sent] == ["variables"]
         await asyncio.wait_for(second_variables.wait(), timeout=2.0)
         assert [m["type"] for m in sent] == ["variables"] * 2 and sent[-1]["variables"]["peers"][0]["connected"] is False
@@ -943,7 +943,7 @@ def test_a_watch_message_is_checked() -> None:
 
 def test_the_stamp_of_a_watch_changes_only_with_what_it_shows() -> None:
     v, source, _ = make()
-    v.on_peers([PeerInfo("Body", "b", True, SCHEMA[:1])], [])
+    v.on_peers([PeerInfo("Body", "b", True, SCHEMA[:1], connection_id=1)], [])
     v.on_synced()
     engine = Watch(1, [("Engine", "rpm"), ("Engine", "nothing"), ("Nobody", "x")], 0.02, 0.0, lambda w: None)
     assert engine.sent != v.stamp(engine)
@@ -1038,7 +1038,7 @@ def ready():
 def test_a_write_is_checked_against_the_schema(value: dict, expected) -> None:
     v, _, _ = ready()
     try:
-        writes, at_ns, late = v.check_write({"writes": {"Engine": value}})
+        writes, _targets, at_ns, late = v.check_write({"writes": {"Engine": value}, "targets": {"Engine": {"incarnation": "a", "connection_id": 1}}})
     except Rejected as e:
         assert e.code == expected, str(e)
         assert e.status == 400 and len(str(e)) < 400
@@ -1049,16 +1049,18 @@ def test_a_write_is_checked_against_the_schema(value: dict, expected) -> None:
 
 def test_the_rest_of_a_write_is_checked() -> None:
     v, _, _ = ready()
-    ok = {"writes": {"Engine": {"throttle": 1}}}
-    assert v.check_write({**ok, "at_ms": 250, "late": "apply"})[1:] == (250 * MS, "apply")
-    assert v.check_write({**ok, "at_ms": 10 ** 12})[1] == 10 ** 12 * MS
+    ok = {"writes": {"Engine": {"throttle": 1}}, "targets": {"Engine": {"incarnation": "a", "connection_id": 1}}}
+    assert v.check_write({**ok, "at_ms": 250, "late": "apply"})[2:] == (250 * MS, "apply")
+    assert v.check_write({**ok, "at_ms": 10 ** 12})[2] == 10 ** 12 * MS
     for bad, code in (({}, "invalid-field"), ({"writes": []}, "invalid-field"), ({"writes": {}}, "invalid-field"),
-                      ({"writes": {"Engine": 1}}, "invalid-field"), ({**ok, "at_ms": -1}, "invalid-field"),
+                      ({"writes": {"Engine": {"throttle": 1}}}, "invalid-field"),
+                      ({"writes": {"Engine": 1}, "targets": {"Engine": {"incarnation": "a", "connection_id": 1}}}, "invalid-field"),
+                      ({**ok, "at_ms": -1}, "invalid-field"),
                       ({**ok, "at_ms": 1.5}, "invalid-field"), ({**ok, "at_ms": True}, "invalid-field"),
                       ({**ok, "at_ms": 10 ** 12 + 1}, "invalid-field"), ({**ok, "late": "apply_next"}, "invalid-field"),
                       ({**ok, "late": None}, "invalid-field"), ({**ok, "at": 5}, "invalid-field"),
-                      ({"writes": {"Nobody": {"x": 1}}}, "unknown-variable"),
-                      ({"writes": {"Engine": {f"v{n}": 1 for n in range(257)}}}, "invalid-field")):
+                      ({"writes": {"Nobody": {"x": 1}}, "targets": {"Nobody": {"incarnation": "n", "connection_id": 1}}}, "unknown-variable"),
+                      ({"writes": {"Engine": {f"v{n}": 1 for n in range(257)}}, "targets": {"Engine": {"incarnation": "a", "connection_id": 1}}}, "invalid-field")):
         with pytest.raises(Rejected) as e:
             v.check_write(bad)
         assert e.value.code == code, bad
@@ -1072,7 +1074,7 @@ def test_writes_go_to_the_source_in_the_order_asked_and_fail_with_a_reason() -> 
     async def main() -> None:
         v, source, sent = ready()
         source.write_gate = asyncio.Event()
-        calls = [asyncio.create_task(v.write([("Engine", "throttle", float(n))], None, "reject")) for n in range(5)]
+        calls = [asyncio.create_task(v.write([("Engine", "throttle", float(n))], None, "reject", targets={"Engine": ("a", 1)})) for n in range(5)]
         await settle()
         source.write_gate.set()
         assert await asyncio.gather(*calls) == [1, 2, 3, 4, 5]
@@ -1086,15 +1088,33 @@ def test_writes_go_to_the_source_in_the_order_asked_and_fail_with_a_reason() -> 
         assert sent_ops[0]["peers"] == {"Engine": {"state": "sent", "applied_at_ms": None, "late": False, "reason": None,
                                                    "applied_writes": None, "failed_write": None}}
         assert [v.operations[n]["state"] for n in range(1, 6)] == ["queued"] * 5
-        for kind, status, code in (("timeout", 504, "write-timeout"), ("refused", 400, "write-refused"),
-                                   ("unavailable", 502, "write-failed")):
+        unknown_calls = 0
+
+        def _mark_unknown() -> None:
+            nonlocal unknown_calls
+            unknown_calls += 1
+
+        for kind, status, code, expect_unknown in (
+            ("timeout", 504, "write-timeout", 1),
+            ("refused", 400, "write-refused", 0),
+            ("unsupported-server", 409, "launcher-unsupported", 0),
+            ("unavailable", 502, "write-failed", 1),
+        ):
+            before_unknown = unknown_calls
             source.write_error = SourceError(kind, "X: why")
             with pytest.raises(Rejected) as e:
-                await v.write([("Engine", "throttle", 1.0)], None, "reject")
+                await v.write(
+                    [("Engine", "throttle", 1.0)],
+                    None,
+                    "reject",
+                    targets={"Engine": ("a", 1)},
+                    on_unknown_write=_mark_unknown,
+                )
             assert (e.value.status, e.value.code, e.value.detail) == (status, code, None)
+            assert unknown_calls - before_unknown == expect_unknown
         await v.close()
         with pytest.raises(Rejected) as e:
-            await v.write([("Engine", "throttle", 1.0)], None, "reject")
+            await v.write([("Engine", "throttle", 1.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert e.value.code == "variables-not-ready"
     asyncio.run(main())
 
@@ -1104,7 +1124,7 @@ def test_writes_do_not_pile_up_behind_a_source_that_does_not_answer() -> None:
         v, source, _ = make(Limits(writes_waiting=3, write_timeout_s=0.2))
         v.on_synced()
         source.write_gate = asyncio.Event()
-        calls = [asyncio.create_task(v.write([("Engine", "throttle", 1.0)], None, "reject")) for _ in range(6)]
+        calls = [asyncio.create_task(v.write([("Engine", "throttle", 1.0)], None, "reject", targets={"Engine": ("a", 1)})) for _ in range(6)]
         results = await asyncio.gather(*calls[3:], return_exceptions=True)  # the ones over the limit: at once
         assert [r.code for r in results] == ["write-busy"] * 3
         results = await asyncio.gather(*calls[1:3], return_exceptions=True)  # waited for their turn in vain
@@ -1126,7 +1146,7 @@ def test_writes_do_not_pile_up_behind_a_source_that_does_not_answer() -> None:
         v.on_operations([op(1, True, ("Engine", "applied", 10 * MS))])
         assert v.operations[1]["state"] == "applied" and v.operations[1]["done"] is True
         # FIFO / slot locks are released: an immediate independent write succeeds with seq=2.
-        assert await v.write([("Engine", "throttle", 2.0)], None, "reject") == 2
+        assert await v.write([("Engine", "throttle", 2.0)], None, "reject", targets={"Engine": ("a", 1)}) == 2
         assert [seq for seq, _ in source.wait_queued_calls] == [2]
         await v.close()
     asyncio.run(main())
@@ -1233,7 +1253,7 @@ def test_a_write_taken_while_the_run_ends_gets_its_end() -> None:
     async def main() -> None:
         v, source, sent = ready()
         source.write_gate = asyncio.Event()
-        writing = asyncio.create_task(v.write([("Engine", "throttle", 1.0)], None, "reject"))
+        writing = asyncio.create_task(v.write([("Engine", "throttle", 1.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         closing = asyncio.create_task(v.close())
         await settle()
@@ -1249,7 +1269,7 @@ def test_a_write_taken_while_the_run_ends_gets_its_end() -> None:
 
         # Multi-ECU write where one peer already reached FINAL before _closed flipped mid-source.write preserves FINAL.
         v2, source2, sent2 = make()
-        v2.on_peers([PeerInfo("Body", "b", True, SCHEMA)], [])
+        v2.on_peers([PeerInfo("Body", "b", True, SCHEMA, connection_id=1)], [])
         v2.on_synced()
         source2.write_gate = asyncio.Event()
         recorded: list[dict | None] = []
@@ -1259,7 +1279,7 @@ def test_a_write_taken_while_the_run_ends_gets_its_end() -> None:
                 None,
                 "reject",
                 on_wrote=lambda seq: recorded.append(v2.operations.get(seq)),
-            )
+             targets={"Engine": ("a", 1), "Body": ("b", 1)},)
         )
         await settle()
         v2.on_operations([op(1, False, ("Engine", "applied", 10 * MS), ("Body", "sent"))])
@@ -1282,7 +1302,7 @@ def test_close_during_wait_queued_while_sent_rejects_502_and_operation_monotonic
         # 1) close() cancelling in-flight wait_queued while still 'sent' & done=False MUST raise 502 write-failed
         #    (never return HTTP 200 on self._closed while unconfirmed).
         v, source, sent = make(Limits(operations=2, write_timeout_s=1.0))
-        v.on_peers([PeerInfo("Body", "b", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Body", "b", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
 
         gate1 = source.wait_queued_gates[1] = asyncio.Event()
@@ -1296,7 +1316,7 @@ def test_close_during_wait_queued_while_sent_rejects_502_and_operation_monotonic
             await orig_close()
 
         source.close = slow_close  # type: ignore[method-assign]
-        in_flight = asyncio.create_task(v.write([("Engine", "throttle", 15.0)], None, "reject"))
+        in_flight = asyncio.create_task(v.write([("Engine", "throttle", 15.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         assert v.operations[1]["state"] == "sent" and v.operations[1]["done"] is False
         closing = asyncio.create_task(v.close())
@@ -1313,11 +1333,11 @@ def test_close_during_wait_queued_while_sent_rejects_502_and_operation_monotonic
 
         # 2) Watch advancing operation to 'queued' (done=False) before wait_queued fails DOES confirm queue arrival.
         v2, source2, sent2 = make(Limits(operations=2, write_timeout_s=1.0))
-        v2.on_peers([PeerInfo("Body", "b", True, SCHEMA)], [])
+        v2.on_peers([PeerInfo("Body", "b", True, SCHEMA, connection_id=1)], [])
         v2.on_synced()
         gate_q = source2.wait_queued_gates[1] = asyncio.Event()
         source2.wait_queued_errors[1] = SourceError("unavailable", "UNAVAILABLE: transient drop")
-        queued_race = asyncio.create_task(v2.write([("Engine", "throttle", 20.0)], None, "reject"))
+        queued_race = asyncio.create_task(v2.write([("Engine", "throttle", 20.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         v2.on_operations([op(1, False, ("Engine", "queued"))])
         gate_q.set()
@@ -1356,15 +1376,15 @@ def test_close_during_wait_queued_while_sent_rejects_502_and_operation_monotonic
 def test_wait_queued_runs_in_parallel_without_blocking_other_ecus_and_classifies_failures() -> None:
     async def main() -> None:
         v, source, sent = make(Limits(write_timeout_s=0.15))
-        v.on_peers([PeerInfo("Body", "b", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Body", "b", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
 
         # Operation 1 to Engine hangs in wait_queued; operation 2 to Body registers FIFO seq=2 and finishes at once.
         source.wait_queued_gates[1] = asyncio.Event()
-        slow_engine = asyncio.create_task(v.write([("Engine", "throttle", 10.0)], None, "reject"))
+        slow_engine = asyncio.create_task(v.write([("Engine", "throttle", 10.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         assert not slow_engine.done()
-        fast_body = await v.write([("Body", "throttle", 20.0)], None, "reject")
+        fast_body = await v.write([("Body", "throttle", 20.0)], None, "reject", targets={"Body": ("b", 1)})
         assert fast_body == 2
         assert v.operations[2]["state"] == "queued"
 
@@ -1380,7 +1400,7 @@ def test_wait_queued_runs_in_parallel_without_blocking_other_ecus_and_classifies
         # Disconnect/error in wait_queued while unsettled -> 502 write-failed (never 503 write-busy).
         source.wait_queued_errors[3] = SourceError("unavailable", "UNAVAILABLE: channel closed")
         with pytest.raises(Rejected) as exc2:
-            await v.write([("Engine", "throttle", 30.0)], None, "reject")
+            await v.write([("Engine", "throttle", 30.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert (exc2.value.status, exc2.value.code, exc2.value.detail) == (
             502,
             "write-failed",
@@ -1390,7 +1410,7 @@ def test_wait_queued_runs_in_parallel_without_blocking_other_ecus_and_classifies
         # Forgotten operation (None) while unsettled -> 502 write-failed with detail.
         source.wait_queued_answers[4] = None
         with pytest.raises(Rejected) as exc3:
-            await v.write([("Engine", "throttle", 40.0)], None, "reject")
+            await v.write([("Engine", "throttle", 40.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert (exc3.value.status, exc3.value.code, exc3.value.detail) == (
             502,
             "write-failed",
@@ -1400,7 +1420,7 @@ def test_wait_queued_runs_in_parallel_without_blocking_other_ecus_and_classifies
         # Disconnect in wait_queued AFTER Watch already settled seq=5 as done=True -> returns seq=5 (HTTP 200).
         gate5 = source.wait_queued_gates[5] = asyncio.Event()
         source.wait_queued_errors[5] = SourceError("unavailable", "UNAVAILABLE: stream ended")
-        settled_race = asyncio.create_task(v.write([("Engine", "throttle", 50.0)], None, "reject"))
+        settled_race = asyncio.create_task(v.write([("Engine", "throttle", 50.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         v.on_operations([op(5, True, ("Engine", "applied", 0))])
         gate5.set()
@@ -1513,7 +1533,7 @@ def test_merge_snapshot_reads_settled_and_on_wake_transitions() -> None:
         # Before READY: paused time does not spuriously wake (on_synced wakes via variables message).
         v.on_time(TimeInfo(0, True, False, False))
         assert wakes == 0
-        v.on_peers([PeerInfo("Engine", "1", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "1", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
         assert v.state == "ready"
 
@@ -1567,7 +1587,7 @@ def test_pre_start_hold_values_sets_holding_flag_and_post_step0_omits_it() -> No
         v = Variables("run-hold", lambda _msgs: None, on_wake=on_wake)
         src = Scripted()
         v.connect(src)
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
 
         # Pre-start hold: running=False, paused=True -> paused=True, holding=True, empty peers.
@@ -1640,7 +1660,7 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
                 "reject",
                 on_wrote=on_wrote_seqs.append,
                 before_dispatch=_abort,
-            )
+             targets={"Engine": ("a", 1)},)
         assert source.written == []
         assert on_wrote_seqs == []
         assert v.operations == {}
@@ -1649,7 +1669,7 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
         assert [m for m in sent if m["type"] == "operation"] == []
 
         # 2. Normal write without before_dispatch succeeds immediately afterwards.
-        seq_ok = await v.write([("Engine", "throttle", 20.0)], None, "reject")
+        seq_ok = await v.write([("Engine", "throttle", 20.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert seq_ok == 1
         assert [w[0][0][2] for w in source.written] == [20.0]
         assert not v._writing.locked()
@@ -1667,11 +1687,11 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
             before_called.set()
             raise _AbortWrite("second aborted")
 
-        t1 = asyncio.create_task(v.write([("Engine", "throttle", 30.0)], None, "reject"))
+        t1 = asyncio.create_task(v.write([("Engine", "throttle", 30.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         # Waiters must stay within writes_waiting=2; hold slot 1 in t1 and slot 2 in t2, then verify t3 after t2 fails.
         t2 = asyncio.create_task(
-            v.write([("Engine", "throttle", 40.0)], None, "reject", before_dispatch=_abort_second)
+            v.write([("Engine", "throttle", 40.0)], None, "reject", before_dispatch=_abort_second, targets={"Engine": ("a", 1)})
         )
         await settle()
         assert not before_called.is_set()
@@ -1686,7 +1706,7 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
 
         # Third write runs cleanly and receives next FIFO sequence number.
         source.write_gate = None
-        seq_third = await v.write([("Engine", "throttle", 50.0)], None, "reject")
+        seq_third = await v.write([("Engine", "throttle", 50.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert seq_third == 2
         assert [w[0][0][2] for w in source.written] == [30.0, 50.0]
 
@@ -1701,7 +1721,7 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
         await v._write_slots.acquire()
         try:
             with pytest.raises(Rejected) as exc_slots:
-                await v.write([("Engine", "throttle", 55.0)], None, "reject", before_dispatch=_should_not_run)
+                await v.write([("Engine", "throttle", 55.0)], None, "reject", before_dispatch=_should_not_run, targets={"Engine": ("a", 1)})
             assert (exc_slots.value.status, exc_slots.value.code) == (503, "write-busy")
         finally:
             v._write_slots.release()
@@ -1711,7 +1731,7 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
         # 4b. remaining <= 0 after _writing.acquire() -> 503 write-busy without calling before_dispatch
         await v._writing.acquire()
         t_exp = asyncio.create_task(
-            v.write([("Engine", "throttle", 56.0)], None, "reject", before_dispatch=_should_not_run, timeout_s=1.0)
+            v.write([("Engine", "throttle", 56.0)], None, "reject", before_dispatch=_should_not_run, timeout_s=1.0, targets={"Engine": ("a", 1)})
         )
         await settle()
         advance(2.0)
@@ -1724,7 +1744,7 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
         # 4c. on_lost while waiting -> 409 variables-not-ready without calling before_dispatch
         await v._writing.acquire()
         t_lost = asyncio.create_task(
-            v.write([("Engine", "throttle", 57.0)], None, "reject", before_dispatch=_should_not_run)
+            v.write([("Engine", "throttle", 57.0)], None, "reject", before_dispatch=_should_not_run, targets={"Engine": ("a", 1)})
         )
         await settle()
         v.on_lost("connection dropped", False)
@@ -1782,12 +1802,13 @@ def test_enum_item_name_length_limit_and_collision_handling() -> None:
     ]
 
     # Write by name and by integer value, record, and reload YAML
-    w1, _, _ = v_ok.check_write({"writes": {"Engine": {"mode_255": name_255, "mode_256": name_256}}})
-    w2, _, _ = v_ok.check_write({"writes": {"Engine": {"mode_255": 0, "mode_256": 2}}})
+    t_e1 = {"Engine": {"incarnation": "e1", "connection_id": 1}}
+    w1, _, _, _ = v_ok.check_write({"writes": {"Engine": {"mode_255": name_255, "mode_256": name_256}}, "targets": t_e1})
+    w2, _, _, _ = v_ok.check_write({"writes": {"Engine": {"mode_255": 0, "mode_256": 2}}, "targets": t_e1})
     assert w1 == [("Engine", "mode_255", name_255), ("Engine", "mode_256", name_256)]
     assert w2 == [("Engine", "mode_255", 0), ("Engine", "mode_256", 2)]
     with pytest.raises(Rejected) as bad_write:
-        v_ok.check_write({"writes": {"Engine": {"mode_256": name_256 + "..."}}})
+        v_ok.check_write({"writes": {"Engine": {"mode_256": name_256 + "..."}}, "targets": t_e1})
     assert (bad_write.value.status, bad_write.value.code) == (400, "invalid-field")
 
     rec = Recording()
@@ -1823,7 +1844,7 @@ def test_enum_item_name_length_limit_and_collision_handling() -> None:
         assert peer.slots[0] is None and peer.types == ["enum", "real"], case_name
 
         v_over, _, _ = make(Limits())
-        v_over.on_peers([PeerInfo("Body", "b1", True, [var_over, var_good])], [])
+        v_over.on_peers([PeerInfo("Body", "b1", True, [var_over, var_good], connection_id=1)], [])
         v_over.on_synced()
         assert v_over.summary()["variables_omitted"] == 1, case_name
         # Sample decoding stays slot-aligned for sibling variables
@@ -1832,7 +1853,7 @@ def test_enum_item_name_length_limit_and_collision_handling() -> None:
         # Cannot write by full 257-char name, 256-char prefix, truncated `...` name, or integer value
         for candidate in (items[0][0], items[0][0][:256], items[0][0][:256] + "...", 0):
             with pytest.raises(Rejected) as rej:
-                v_over.check_write({"writes": {"Body": {f"enum_{case_name}": candidate}}})
+                v_over.check_write({"writes": {"Body": {f"enum_{case_name}": candidate}}, "targets": {"Body": {"incarnation": "b1", "connection_id": 1}}})
             assert (rej.value.status, rej.value.code) == (400, "unknown-variable"), (case_name, candidate)
 
     # 3. Malformed enum item marks schema_invalid (not schema_limit_hit)
@@ -1998,13 +2019,13 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
         source = Scripted()
         v = Variables("7", emit, limits=Limits(write_timeout_s=5.0, read_timeout_s=2.0))
         v.connect(source)
-        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
+        v.on_peers([PeerInfo("Engine", "a", True, SCHEMA, connection_id=1)], [])
         v.on_synced()
 
         orig_write = source.write
 
-        async def write_advancing_clock(writes, at_ns, late, timeout_s):
-            seq = await orig_write(writes, at_ns, late, timeout_s)
+        async def write_advancing_clock(writes, at_ns, late, timeout_s, *, targets=None):
+            seq = await orig_write(writes, at_ns, late, timeout_s, targets=targets)
             if seq == 1:
                 fake_now[0] += 60.0
             return seq
@@ -2016,7 +2037,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
                 9 * MS,
                 "reject",
                 on_wrote=lambda seq: rec.wrote(seq, [("Engine", "throttle", 10.0)], v.operations.get(seq), 9),
-            )
+             targets={"Engine": ("a", 1)},)
         assert (exc1.value.status, exc1.value.code, exc1.value.detail) == (
             504,
             "write-timeout",
@@ -2036,7 +2057,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
             1 * MS,
             "reject",
             on_wrote=lambda seq: rec.wrote(seq, [("Engine", "throttle", 20.0)], v.operations.get(seq), 1),
-        )
+         targets={"Engine": ("a", 1)},)
         assert seq2 == 2
         assert len(source.wait_queued_calls) == 1
         assert source.wait_queued_calls[0][0] == 2 and source.wait_queued_calls[0][1] == pytest.approx(5.0)
@@ -2058,7 +2079,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
                 25 * MS,
                 "reject",
                 on_wrote=lambda seq: rec.wrote(seq, [("Engine", "throttle", 30.0)], v.operations.get(seq), 25),
-            )
+             targets={"Engine": ("a", 1)},)
         assert (exc3.value.status, exc3.value.code, exc3.value.detail) == (
             504,
             "write-timeout",
@@ -2073,7 +2094,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
         #    issue 0 RPCs (no 1 ms resurrection), and late read_operation reply merges fact while still timing out.
         writes_before = len(source.written)
         with pytest.raises(Rejected) as exc_zero:
-            await v.write([("Engine", "throttle", 40.0)], None, "reject", timeout_s=0.0)
+            await v.write([("Engine", "throttle", 40.0)], None, "reject", timeout_s=0.0, targets={"Engine": ("a", 1)})
         assert (exc_zero.value.status, exc_zero.value.code) == (504, "write-timeout")
         assert len(source.written) == writes_before
 
@@ -2108,7 +2129,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
         # 4. Cancellation during source.write AND during wait_queued + late notification + next recovery.
         source.write = orig_write  # type: ignore[method-assign]
         source.write_gate = asyncio.Event()
-        cancel_in_write = asyncio.create_task(v.write([("Engine", "throttle", 50.0)], None, "reject"))
+        cancel_in_write = asyncio.create_task(v.write([("Engine", "throttle", 50.0)], None, "reject", targets={"Engine": ("a", 1)}))
         await settle()
         cancel_in_write.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -2117,7 +2138,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
         assert not v._writing.locked() and not v._write_slots.locked()
 
         # Next write after cancel-in-write succeeds.
-        seq_after_cancel_write = await v.write([("Engine", "throttle", 55.0)], None, "reject")
+        seq_after_cancel_write = await v.write([("Engine", "throttle", 55.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert seq_after_cancel_write == 4
 
         # Cancel during wait_queued after seq=5 is assigned -> releases locks, late notification records, next -> seq=6.
@@ -2128,7 +2149,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
                 40 * MS,
                 "reject",
                 on_wrote=lambda seq: rec.wrote(seq, [("Engine", "throttle", 60.0)], v.operations.get(seq), 40),
-            )
+             targets={"Engine": ("a", 1)},)
         )
         await settle()
         assert 5 in v.operations and v.operations[5]["state"] == "sent"
@@ -2139,7 +2160,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
         v.on_operations([op(5, True, ("Engine", "applied", 40 * MS, False, "", 1))])
         assert v.operations[5]["state"] == "applied" and v.operations[5]["done"] is True
         assert any(e[0] == 40 and e[4] == 60.0 for e in rec.entries)
-        assert await v.write([("Engine", "throttle", 65.0)], None, "reject") == 6
+        assert await v.write([("Engine", "throttle", 65.0)], None, "reject", targets={"Engine": ("a", 1)}) == 6
 
         await v.close()
 
@@ -2155,7 +2176,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
                 src_close.wait_queued_answers[1] = op(1, True, ("Engine", "applied", 10 * MS, False, "", 1))
             else:
                 src_close.wait_queued_errors[1] = SourceError("unavailable", "CANCELLED: channel closed")
-            in_flight = asyncio.create_task(v_close.write([("Engine", "throttle", 70.0)], None, "reject"))
+            in_flight = asyncio.create_task(v_close.write([("Engine", "throttle", 70.0)], None, "reject", targets={"Engine": ("a", 1)}))
             await settle()
             await v_close.close()
             assert v_close.operations[1]["state"] == "unknown" and v_close.operations[1]["done"] is True
@@ -2173,7 +2194,7 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
             assert v_close.operations[1]["state"] == "unknown"
             # Subsequent write after close cleanly refuses with 409 variables-not-ready.
             with pytest.raises(Rejected) as exc_next:
-                await v_close.write([("Engine", "throttle", 75.0)], None, "reject")
+                await v_close.write([("Engine", "throttle", 75.0)], None, "reject", targets={"Engine": ("a", 1)})
             assert (exc_next.value.status, exc_next.value.code) == (409, "variables-not-ready")
 
     asyncio.run(main())
@@ -2203,7 +2224,7 @@ def test_close_during_wait_queued_with_timeout_error_before_local_deadline_never
 
         source.wait_queued = on_wq_close_then_timeout  # type: ignore[method-assign]
         with pytest.raises(Rejected) as exc_b1:
-            await v.write([("Engine", "throttle", 1.0)], None, "reject", timeout_s=5.0)
+            await v.write([("Engine", "throttle", 1.0)], None, "reject", timeout_s=5.0, targets={"Engine": ("a", 1)})
         assert (exc_b1.value.status, exc_b1.value.code, exc_b1.value.detail) == (
             504,
             "write-timeout",
@@ -2212,7 +2233,7 @@ def test_close_during_wait_queued_with_timeout_error_before_local_deadline_never
         assert v.operations[1]["state"] == "unknown" and v.operations[1]["done"] is True
         assert not v._writing.locked() and not v._write_slots.locked()
         with pytest.raises(Rejected) as exc_after:
-            await v.write([("Engine", "throttle", 2.0)], None, "reject")
+            await v.write([("Engine", "throttle", 2.0)], None, "reject", targets={"Engine": ("a", 1)})
         assert (exc_after.value.status, exc_after.value.code) == (409, "variables-not-ready")
 
         # 2. Adjacent: close() completes during wait_queued and wait_queued raises non-timeout SourceError
@@ -2228,7 +2249,7 @@ def test_close_during_wait_queued_with_timeout_error_before_local_deadline_never
 
         source2.wait_queued = on_wq_close_after_deadline  # type: ignore[method-assign]
         with pytest.raises(Rejected) as exc_b1_late:
-            await v2.write([("Engine", "throttle", 3.0)], None, "reject", timeout_s=5.0)
+            await v2.write([("Engine", "throttle", 3.0)], None, "reject", timeout_s=5.0, targets={"Engine": ("a", 1)})
         assert (exc_b1_late.value.status, exc_b1_late.value.code, exc_b1_late.value.detail) == (
             504,
             "write-timeout",
@@ -2247,7 +2268,7 @@ def test_close_during_wait_queued_with_timeout_error_before_local_deadline_never
             raise SourceError("timeout", "DEADLINE_EXCEEDED: server wait_queued timed out")
 
         source3.wait_queued = on_wq_watch_confirmed_then_timeout  # type: ignore[method-assign]
-        assert await v3.write([("Engine", "throttle", 4.0)], None, "reject", timeout_s=5.0) == 1
+        assert await v3.write([("Engine", "throttle", 4.0)], None, "reject", timeout_s=5.0, targets={"Engine": ("a", 1)}) == 1
         assert not v3._writing.locked() and not v3._write_slots.locked()
 
     asyncio.run(main())

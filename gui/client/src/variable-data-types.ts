@@ -4,9 +4,10 @@ import type {
   InitialCatalogStatus,
   Open,
   VariableAvailability,
+  WriteTargetRef,
 } from './protocol-public';
 
-export type { InitialCatalogCode, InitialCatalogStatus };
+export type { InitialCatalogCode, InitialCatalogStatus, WriteTargetRef };
 
 /**
  * Value of a variable: a number for reals, integers and enums, a boolean for bool. A non-finite real (NaN, infinity) is
@@ -47,6 +48,10 @@ export interface VariablePeer {
   connected: boolean;
   /** Whether this participant is eligible for Step-0 initial parameters (required controllable ECU). */
   step0_eligible: boolean;
+  /** Boot incarnation published by the Control Server (non-empty when connected). */
+  incarnation?: string;
+  /** Monotonic Control Server connection identifier (`>= 1` when connected). */
+  connection_id?: number;
   variables: VariableInfo[];
 }
 

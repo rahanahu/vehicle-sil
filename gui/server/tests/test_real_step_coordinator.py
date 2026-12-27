@@ -123,10 +123,11 @@ def test_real_launcher_step_and_read_write_recording_snapshot_and_interrupts(tmp
         run_id, inst = started["run_id"], started["instance"]
         await _wait_ready_and_paused(c, ws)
 
+        eng_t = await c.targets(["Engine"])
         # 1. Stage a Step-0 write (throttle = 50%), then step 500ms with staged_operation_seq
         w_st, w_body = await c.post(
             "api/write",
-            {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 50}}},
+            {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 50}}, "targets": eng_t},
         )
         assert w_st == 200, w_body
         staged_seq = w_body["operation"]
@@ -168,6 +169,7 @@ def test_real_launcher_step_and_read_write_recording_snapshot_and_interrupts(tmp
                 "instance": inst,
                 "step_ms": 100,
                 "writes": {"Engine": {"engine.throttle": 0}},
+                "targets": eng_t,
                 "read": {
                     "rpm": "Engine.engine.speed",
                     "thr": "Engine.engine.throttle",
@@ -224,7 +226,7 @@ def test_real_launcher_step_and_read_write_recording_snapshot_and_interrupts(tmp
         # Conflicting write and time(step) are immediately rejected with 409 step-in-progress
         cw, ew = await c.post(
             "api/write",
-            {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 10}}},
+            {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 10}}, "targets": eng_t},
         )
         assert cw == 409 and ew["error"]["code"] == "step-in-progress"
         assert ew["error"]["detail"]["mutated"] is False

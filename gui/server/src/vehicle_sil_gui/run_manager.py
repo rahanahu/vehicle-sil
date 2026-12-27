@@ -1582,7 +1582,7 @@ class RunManager:
         assert run is not None
         self.step_coord.reject_if_active("write", run_id=run.session.id)
         try:
-            writes, at_ns, late = run.variables.check_write(body)
+            writes, targets, at_ns, late = run.variables.check_write(body)
         except Rejected as e:
             raise Refused(e.status, e.code, str(e), e.detail) from None
         run_id = run.session.id
@@ -1592,12 +1592,14 @@ class RunManager:
                 writes,
                 at_ns,
                 late,
+                targets=targets,
                 on_wrote=lambda seq: run.recording.wrote(
                     seq,
                     writes,
                     run.variables.operations.get(seq),
                     requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
                 ),
+                on_unknown_write=run.recording.record_unknown_write,
             )
         except Rejected as e:
             raise Refused(e.status, e.code, str(e), e.detail) from None

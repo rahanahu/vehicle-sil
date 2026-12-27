@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -470,6 +470,17 @@ async def until_async(condition: Callable[[], Awaitable[bool]], timeout: float =
     return await condition()
 
 
+def peer_targets(variables: dict, peers: Collection[str] | None = None) -> dict[str, dict[str, object]]:
+    """Extracts `{peer: {incarnation, connection_id}}` from a `variables` summary (or `session['variables']`)."""
+    wanted = set(peers) if peers is not None else None
+    out: dict[str, dict[str, object]] = {}
+    for p in variables.get("peers", ()):
+        name = p["name"]
+        if wanted is None or name in wanted:
+            out[name] = {"incarnation": p["incarnation"], "connection_id": p["connection_id"]}
+    return out
+
+
 class Client:
     """What the screen does: HTTP with the token and the server's Origin, and the WebSocket."""
 
@@ -488,6 +499,12 @@ class Client:
         data = raw if raw is not None else json.dumps(body if body is not None else {}).encode()
         async with self.http.post(f"{self.gui.base}/{path}", data=data, headers=h) as r:
             return r.status, await r.json(content_type=None)
+
+    async def targets(self, peers: Collection[str] | None = None) -> dict[str, dict[str, object]]:
+        """Reads current peer `{incarnation, connection_id}` targets from GET api/session."""
+        status, body = await self.get("api/session")
+        assert status == 200 and body.get("session") is not None, body
+        return peer_targets(body["session"]["variables"], peers)
 
     async def ws(self, auth: dict | None = None, origin: str | None = "") -> "Socket":
         headers = {} if origin is None else {"Origin": origin or self.gui.origin}

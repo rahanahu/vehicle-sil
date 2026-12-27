@@ -209,6 +209,7 @@ describe('variable widgets', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.enabled': true } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     expect(text(fixture, 'widget-write')).toBe('… 送っています');
     expect(button.getAttribute('aria-checked')).toBe('true');
@@ -240,6 +241,7 @@ describe('variable widgets', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'ecu.connected': false } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     request.flush({ run_id: '1', operation: 5 });
     await deliver(fixture, operation(5, 'applied', true, { applied_at_ms: 200 }));
@@ -348,12 +350,22 @@ describe('variable widgets', () => {
     release(60);
     const first = writes();
     expect(first.map((r) => r.request.body)).toEqual([
-      { run_id: '1', instance: 'x', writes: { Engine: { 'engine.demand': 40 } } },
+      {
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'engine.demand': 40 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ]);
     first[0].flush({ run_id: '1', operation: 1 });
     const second = writes();
     expect(second.map((r) => r.request.body)).toEqual([
-      { run_id: '1', instance: 'x', writes: { Engine: { 'engine.demand': 60 } } },
+      {
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'engine.demand': 60 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ]);
     second[0].flush({ run_id: '1', operation: 2 });
     await deliver(
@@ -374,7 +386,12 @@ describe('variable widgets', () => {
     release(80);
     const rejected = writes();
     expect(rejected.map((r) => r.request.body)).toEqual([
-      { run_id: '1', instance: 'x', writes: { Engine: { 'engine.demand': 80 } } },
+      {
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'engine.demand': 80 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ]);
     rejected[0].flush(
       { error: { code: 'out-of-range', message: 'value out of range', detail: null } },
@@ -411,6 +428,7 @@ describe('variable widgets', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.offset': 12.5 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     request.flush(
       {
@@ -618,6 +636,7 @@ describe('variable widgets', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.demand': 42.5 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     expect(text(fixture, 'widget-value')).toBe('42.50 %');
     expect(element(fixture, '[data-testid="slider-hint"]')).toBeNull();
@@ -660,7 +679,12 @@ describe('variable widgets', () => {
     option.click();
     fixture.detectChanges();
     expect(writes().map((r) => r.request.body)).toEqual([
-      { run_id: '1', instance: 'x', writes: { Engine: { 'engine.gear': 3 } } },
+      {
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'engine.gear': 3 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ]);
   });
 
@@ -761,6 +785,7 @@ describe('variable widgets', () => {
           'ecu.bus.CAN1.rx': false,
         },
       },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     rxRequests[0].flush({ run_id: '1', operation: 10 });
     await deliver(

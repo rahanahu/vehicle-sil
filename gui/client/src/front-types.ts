@@ -51,6 +51,7 @@ import type {
   VariableRef,
   VariableValue,
   WriteAppliedWaitOptions,
+  WriteTargetRef,
 } from './variable-data-types';
 import type { Readable, SubscribeOptions } from './values';
 
@@ -709,6 +710,8 @@ export type StepTargetChoice =
 /** Input accepted by `run.stepAndRead(options)`. */
 export type StepAndReadInput = StepTargetChoice & {
   readonly writes?: FlatVariableWrites | undefined;
+  /** Optional explicit per-peer target bindings captured at operation-creation time (keys must match `writes`). */
+  readonly targets?: Readonly<Record<string, WriteTargetRef>> | undefined;
   readonly atMs?: number | undefined;
   readonly late?: 'reject' | 'apply' | undefined;
   readonly read?: VariableRefMap | undefined;
@@ -1138,6 +1141,8 @@ export interface VariableWriteLatestOptions {
 export interface FrontWriteOptions {
   /** Pins the write to a specific `{ instance, run_id }` run target; rejects with `session-changed`/`refused` if the active run differs. */
   readonly target?: RunTarget | undefined;
+  /** Optional explicit per-peer target bindings captured at operation-creation time (keys must match written peers). */
+  readonly targets?: Readonly<Record<string, WriteTargetRef>> | undefined;
   /** Virtual time at which to apply the write (ms). Omitted: the next step of the ECU. */
   readonly atMs?: number | undefined;
   /** If `atMs` cannot be met: `'reject'` (default; not applied) or `'apply'` (applied in the next step). */

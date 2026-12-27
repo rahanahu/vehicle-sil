@@ -239,7 +239,7 @@ def test_real_gui_server_rejects_duplicate_keys_with_zero_side_effects(tmp_path:
             # Immediately following valid write, step, and stop each execute once.
             st_w, w_ok = await c.post(
                 "api/write",
-                {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.throttle": 45.0}}},
+                {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.throttle": 45.0}}, "targets": await c.targets(["Engine"])},
             )
             assert st_w == 200 and isinstance(w_ok["operation"], int) and w_ok["operation"] >= 1, w_ok
             await ws.until(_is_operation(w_ok["operation"], "queued"))

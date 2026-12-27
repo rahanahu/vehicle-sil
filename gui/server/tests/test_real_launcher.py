@@ -700,7 +700,7 @@ def test_real_template_provenance_multicase_error_and_recording_playback_parity(
             await ws.until(lambda m: True, timeout=30)
 
         before_write = len(ws.received)
-        st, w = await c.post("api/write", {"run_id": rid2, "instance": started2["instance"], "writes": {"Engine": {"engine.throttle": 40}}})
+        st, w = await c.post("api/write", {"run_id": rid2, "instance": started2["instance"], "writes": {"Engine": {"engine.throttle": 40}}, "targets": await c.targets(["Engine"])})
         assert st == 200, w
         st_step, step_resp = await c.post("api/time", {"command": "step", "ms": 20, "run_id": rid2, "instance": started2["instance"]})
         assert st_step == 200, step_resp

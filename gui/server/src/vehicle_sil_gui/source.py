@@ -8,6 +8,7 @@ block that loop and end within their timeout.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -177,9 +178,10 @@ class Source(Protocol):
         (None: the source does not know it any more)."""
 
     async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
-                    timeout_s: float) -> int:
-        """Writes (peer, variable, value) together; the operation's number. Its result comes by on_operations
-        (and wait_queued waits until every target has left `sent`)."""
+                    timeout_s: float, *, targets: Mapping[str, tuple[str, int]]) -> int:
+        """Writes (peer, variable, value) together bound to explicit per-peer `(incarnation, connection_id)` targets;
+        returns the operation's number. Its result comes by on_operations (and wait_queued waits until every target
+        has left `sent`)."""
 
     async def close(self) -> None:
         """Ends everything of the source; nothing is told after it returns. Safe to call twice."""

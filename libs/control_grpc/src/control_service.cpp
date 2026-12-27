@@ -29,6 +29,8 @@ namespace {
 constexpr std::size_t kMaxPendingSnapshots = 64;
 /// Waits are cut into slices this long to see cancellation and shutdown.
 constexpr auto kWaitSlice = std::chrono::milliseconds(200);
+/// Maximum byte length of WriteTarget.peer and WriteTarget.incarnation.
+constexpr std::size_t kMaxWriteTargetStringBytes = 256;
 
 // ---- the client service ------------------------------------------------------------------------
 
@@ -244,14 +246,7 @@ public:
             {
                 if (const auto refusal = options_.write_refusal())
                 {
-                    audit(call, std::string(rule->what), "refused (" + refusal->reason + ")");
-                    if (!refusal->reason.empty() &&
-                        refusal->reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
-                    {
-                        context->AddTrailingMetadata(kRefusalReasonKey, refusal->reason);
-                    }
-                    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
-                                        "cannot " + std::string(rule->what) + ": " + refusal->message);
+                    return refuse_write(call, *refusal);
                 }
             }
             return body(call);
@@ -279,6 +274,18 @@ public:
         }
     }
 
+    grpc::Status refuse_write(const Call& call, const WriteRefusal& refusal)
+    {
+        audit(call, std::string(call.rule->what), "refused (" + refusal.reason + ")");
+        if (!refusal.reason.empty() &&
+            refusal.reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+        {
+            call.context->AddTrailingMetadata(kRefusalReasonKey, refusal.reason);
+        }
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "cannot " + std::string(call.rule->what) + ": " + refusal.message);
+    }
+
     grpc::Status Ping(grpc::ServerContext* context, const v1::PingRequest* request, v1::PingReply* reply) override
     {
         return guarded(context, "Ping", [&](const Call&) -> grpc::Status {
@@ -286,6 +293,7 @@ public:
             reply->set_server_version("vehicle-sil control v1");
             reply->set_vehicle_sil(vehicle_sil::version());
             reply->set_run(options_.run);
+            reply->add_features("bound-write-v1");
             return grpc::Status::OK;
         });
     }
@@ -336,6 +344,7 @@ public:
                     {
                         reply->set_has_values(true);
                         reply->set_incarnation(latest.front().incarnation);
+                        reply->set_connection_id(latest.front().connection_id);
                         detail::to_proto(*latest.front().snapshot, *reply->mutable_snapshot());
                     }
                     return grpc::Status::OK;
@@ -345,14 +354,36 @@ public:
         });
     }
 
-    grpc::Status Write(grpc::ServerContext* context, const v1::WriteRequest* request, v1::WriteReply* reply) override
+    grpc::Status handle_write(grpc::ServerContext* context, std::string_view method, const v1::WriteRequest* request,
+                              v1::WriteReply* reply)
     {
-        return guarded(context, "Write", [&](const Call& call) -> grpc::Status {
+        return guarded(context, method, [&](const Call& call) -> grpc::Status {
             if (static_cast<std::size_t>(request->writes_size()) > options_.max_writes_per_request)
             {
                 audit(call, "write " + std::to_string(request->writes_size()) + " values", "refused (too many)");
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                                     "at most " + std::to_string(options_.max_writes_per_request) + " writes in one request");
+            }
+            if (static_cast<std::size_t>(request->targets_size()) > options_.max_writes_per_request)
+            {
+                audit(call, "write " + std::to_string(request->targets_size()) + " targets", "refused (too many targets)");
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                    "at most " + std::to_string(options_.max_writes_per_request) + " write targets in one request");
+            }
+            for (const auto& t : request->targets())
+            {
+                if (t.peer().size() > kMaxWriteTargetStringBytes)
+                {
+                    audit(call, "write", "refused (target peer name too long)");
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                        "write target peer exceeds " + std::to_string(kMaxWriteTargetStringBytes) + " bytes");
+                }
+                if (t.incarnation().size() > kMaxWriteTargetStringBytes)
+                {
+                    audit(call, "write", "refused (target incarnation too long)");
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                        "write target incarnation exceeds " + std::to_string(kMaxWriteTargetStringBytes) + " bytes");
+                }
             }
             OperationRequest r;
             std::string parse_error;
@@ -362,6 +393,11 @@ public:
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, parse_error);
             }
             r.client = call.who.name + "@" + peer_of(*context);
+            std::map<std::string, PeerTarget> expected_targets;
+            for (const auto& t : r.targets)
+            {
+                expected_targets.emplace(t.peer, PeerTarget{t.connection_id, t.incarnation});
+            }
             std::string what = "write";
             constexpr std::size_t kNamed = 16; // the audit line names the first ones
             for (std::size_t i = 0; i < r.writes.size() && i < kNamed; ++i)
@@ -376,19 +412,79 @@ public:
             {
                 what += " (+" + std::to_string(r.writes.size() - kNamed) + " more)";
             }
-            try
+
+            // Serialize admission across concurrent gRPC writes so accepted_at_ns is monotonic
+            // non-decreasing with seq. Lock hierarchy: write_admit_mutex_ ->
+            // (TimeControl::state() acquires/releases TimeCommands::mutex) ->
+            // (Hub::admit_bound_targets() acquires/releases Hub::mutex_). TimeCommands::mutex and
+            // Hub::mutex_ stay strictly disjoint, and flush_admitted() / AgentLink::send() runs
+            // strictly outside write_admit_mutex_.
+            std::optional<std::int64_t> accepted_at_ns;
+            AdmittedWrite admitted;
             {
-                const auto seq = hub_.write(std::move(r));
-                reply->set_seq(seq);
-                audit(call, what, "seq " + std::to_string(seq));
+                std::unique_lock admit_lock(write_admit_mutex_);
+                if (options_.write_refusal)
+                {
+                    if (const auto refusal = options_.write_refusal())
+                    {
+                        admit_lock.unlock();
+                        return refuse_write(call, *refusal);
+                    }
+                }
+                if (options_.time != nullptr)
+                {
+                    try
+                    {
+                        const TimeView tv = options_.time->state();
+                        if (tv.available)
+                        {
+                            accepted_at_ns = detail::ns_of(tv.now);
+                        }
+                    }
+                    catch (const std::exception&)
+                    {
+                        // Best-effort acceptance timestamp: never fail an otherwise valid write.
+                    }
+                }
+                try
+                {
+                    admitted = hub_.admit_bound_targets(std::move(r), expected_targets);
+                }
+                catch (const std::exception& e)
+                {
+                    admit_lock.unlock();
+                    audit(call, what, e.what());
+                    return error_status(e);
+                }
             }
-            catch (const std::exception& e)
+
+            hub_.flush_admitted(admitted);
+            reply->set_seq(admitted.seq);
+            if (accepted_at_ns)
             {
-                audit(call, what, e.what());
-                return error_status(e);
+                reply->set_accepted_at_ns(*accepted_at_ns);
             }
+            if (const auto op = hub_.operation(admitted.seq))
+            {
+                detail::to_proto(*op, *reply->mutable_operation());
+            }
+            else if (admitted.snapshot)
+            {
+                detail::to_proto(*admitted.snapshot, *reply->mutable_operation());
+            }
+            audit(call, what, "seq " + std::to_string(admitted.seq));
             return grpc::Status::OK;
         });
+    }
+
+    grpc::Status Write(grpc::ServerContext* context, const v1::WriteRequest* request, v1::WriteReply* reply) override
+    {
+        return handle_write(context, "Write", request, reply);
+    }
+
+    grpc::Status WriteBound(grpc::ServerContext* context, const v1::WriteRequest* request, v1::WriteReply* reply) override
+    {
+        return handle_write(context, "WriteBound", request, reply);
     }
 
     grpc::Status GetOperation(grpc::ServerContext* context, const v1::GetOperationRequest* request, v1::Operation* reply) override
@@ -1321,6 +1417,7 @@ private:
     const std::atomic<bool>& stopping_;
     const Authorizer& auth_;
     const AuditLog& audit_;
+    std::mutex write_admit_mutex_;
     std::atomic<std::size_t> waiting_{0};
     std::mutex watches_mutex_;
     std::condition_variable watches_cv_;

@@ -563,6 +563,7 @@ class RecordingSummary(ContractModel):
     reason: StrictStr | None
     writes: NonNegInt
     omitted: NonNegInt
+    unrecorded_unknown: OmitNonNegInt = None
     steps: NonNegInt
     end_ms: AtMs | None
     yaml: StrictStr | None

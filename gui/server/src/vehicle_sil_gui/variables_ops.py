@@ -5,10 +5,11 @@ Contains only deterministic functions with no asyncio or I/O.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 import math
 
 from pydantic import ValidationError
+from vehicle_sil_control.grpc_helpers import validate_write_value
 
 from .contracts import WritePayload, format_validation_error
 from .source import OperationInfo
@@ -94,37 +95,62 @@ def validate_write_payload(
     reason: str | None,
     source_present: bool,
     peers: dict[str, _Peer],
-) -> tuple[list[tuple[str, str, object]], int | None, str]:
-    """Validates POST /api/write payload against current peer schemas and returns `(writes, at_ns, late)`."""
+    seen_peers: Collection[str] = (),
+) -> tuple[list[tuple[str, str, object]], dict[str, tuple[str, int]], int | None, str]:
+    """Validates POST /api/write payload against target bindings and peer schemas.
+
+    Returns `(writes, targets, at_ns, late)`. When a peer's target `(incarnation, connection_id)`
+    matches the current live peer, validates variable names, writability, and value bounds against
+    that peer's schema. When a peer was observed in this run but the caller-supplied target is stale
+    (peer restarted or reconnected), forwards the scalar values and original target unchanged so
+    sibling peers proceed and the Control Server settles the stale peer as `invalid` with zero
+    delivery.
+    """
     payload = {k: v for k, v in body.items() if k not in ("run_id", "instance")} if isinstance(body, dict) else body
     try:
         req = WritePayload.model_validate(payload, context={"limits": limits})
     except ValidationError as exc:
         _, message = format_validation_error(exc)
         raise Rejected(400, "invalid-field", message) from None
-    writes, at_ms, late = req.writes, req.at_ms, req.late
+    writes, req_targets, at_ms, late = req.writes, req.targets, req.at_ms, req.late
     if state != READY or not source_present:
         why = {CONNECTING: "the variables are not read yet: wait for the state ready",
                ENDED: "the run has ended"}.get(state, "the variables cannot be reached")
         raise Rejected(409, "variables-not-ready", f"{why}{': ' + reason if reason else ''}")
-    out = []
+    out: list[tuple[str, str, object]] = []
+    target_bindings: dict[str, tuple[str, int]] = {}
     for peer_name, variables in writes.items():
+        target = req_targets[peer_name]
+        target_bindings[peer_name] = (target.incarnation, target.connection_id)
         peer = peers.get(peer_name)
-        if peer is None:
+        if peer is None and peer_name not in seen_peers:
             raise Rejected(400, "unknown-variable",
                            f"no peer named {cut(peer_name, 80)!r} has variables in this run: the peers are "
                            f"{', '.join(list(peers)[:20]) or 'none'}", {"peer": cut(peer_name, 256)})
+        matches_live_target = (
+            peer is not None
+            and peer.incarnation == target.incarnation
+            and peer.connection_id == target.connection_id
+        )
         for name, value in variables.items():
-            entry = peer.index.get(name)
             detail = {"peer": peer_name, "name": cut(name, 256)}
-            if entry is None:
-                raise Rejected(400, "unknown-variable", f"{peer_name} has no variable {cut(name, 80)!r}: the "
-                                                        "summary's variables.peers lists them", detail)
-            if not entry["writable"]:
-                raise Rejected(400, "not-writable", f"{peer_name}'s {name} is an output: only inputs and "
-                                                    "parameters can be written", detail)
-            out.append((peer_name, name, check_value(peer_name, entry, value, detail)))
-    return out, None if at_ms is None else at_ms * NS_PER_MS, late
+            if matches_live_target:
+                assert peer is not None
+                entry = peer.index.get(name)
+                if entry is None:
+                    raise Rejected(400, "unknown-variable", f"{peer_name} has no variable {cut(name, 80)!r}: the "
+                                                            "summary's variables.peers lists them", detail)
+                if not entry["writable"]:
+                    raise Rejected(400, "not-writable", f"{peer_name}'s {name} is an output: only inputs and "
+                                                        "parameters can be written", detail)
+                out.append((peer_name, name, check_value(peer_name, entry, value, detail)))
+            else:
+                try:
+                    normalized = validate_write_value(value)
+                except (TypeError, ValueError) as exc:
+                    raise Rejected(400, "invalid-field", f"{peer_name}'s {name}: {exc}", detail) from None
+                out.append((peer_name, name, normalized))
+    return out, target_bindings, None if at_ms is None else at_ms * NS_PER_MS, late
 
 
 def merge_operation(prev: dict | None, op: OperationInfo, clean: Callable[[str], str]) -> dict:
@@ -259,6 +285,8 @@ def build_variables_summary(
         "peers": [
             {
                 "name": p.name,
+                "incarnation": p.incarnation,
+                "connection_id": p.connection_id,
                 "connected": p.connected,
                 "step0_eligible": bool(
                     initial_ready

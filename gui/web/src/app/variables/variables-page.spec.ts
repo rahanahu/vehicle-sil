@@ -71,6 +71,8 @@ const peerOf = (name: string, ...variables: VariableInfo[]): VariablePeer => ({
   name,
   connected: true,
   step0_eligible: true,
+  incarnation: `inc-${name}`,
+  connection_id: 1,
   variables,
 });
 const input = (name: string, over: Partial<VariableInfo> = {}) =>
@@ -345,7 +347,14 @@ describe('VariablesPage', () => {
     sendValues(sampleMs, peers);
     await flush();
   };
-  const writeBody = (writes: Rec) => ({ run_id: '1', instance: 'inst-1', writes });
+  const writeBody = (writes: Rec) => ({
+    run_id: '1',
+    instance: 'inst-1',
+    writes,
+    targets: Object.fromEntries(
+      Object.keys(writes).map((peer) => [peer, { incarnation: `inc-${peer}`, connection_id: 1 }]),
+    ),
+  });
 
   /** Opens the page against a fake server that answers with `message` (and the given dashboard). */
   async function mount(message: Rec = hello(), dashboard: Rec = noDashboard) {
@@ -1423,6 +1432,8 @@ describe('VariablesPage', () => {
               name: 'Engine',
               connected: true,
               step0_eligible: true,
+              incarnation: 'inc-Engine',
+              connection_id: 1,
               variables: [
                 { ...input('engine.enabled'), availability: 'active' },
                 { ...output('engine.speed'), availability: 'active' },

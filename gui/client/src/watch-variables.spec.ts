@@ -65,6 +65,8 @@ const TEN_VARS_SUMMARY = (
       name: 'Table',
       connected: true,
       step0_eligible: true,
+      incarnation: 'inc-Table',
+      connection_id: 1,
       variables: [
         varDecl('table.ball_x', { unit: 'mm' }),
         varDecl('table.ball_y', { unit: 'mm' }),
@@ -78,6 +80,8 @@ const TEN_VARS_SUMMARY = (
       name: 'Score',
       connected: scoreConnected,
       step0_eligible: true,
+      incarnation: 'inc-Score',
+      connection_id: scoreConnected ? 1 : 0,
       variables: [
         varDecl('score.points', { type: 'integer' }),
         varDecl('score.combo', { type: 'integer' }),

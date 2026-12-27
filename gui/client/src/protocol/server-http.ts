@@ -367,6 +367,8 @@ export interface Recording {
   writes: number;
   /** Number of values beyond the limit that were left out. */
   omitted: number;
+  /** Number of writes that failed with an unknown outcome before a sequence number was received (omitted when 0). */
+  unrecorded_unknown?: number;
   /** Number of steps (`set`) in the YAML. */
   steps: number;
   /** Finalized end virtual time (ms) of the run once ended, or null while running / unavailable. */
@@ -388,6 +390,9 @@ export const readRecording = (value: unknown): Recording | null => {
     reason: field(r, path, 'reason', nullable(string)),
     writes: field(r, path, 'writes', nonNegativeInteger),
     omitted: field(r, path, 'omitted', nonNegativeInteger),
+    ...(r['unrecorded_unknown'] === undefined
+      ? {}
+      : { unrecorded_unknown: field(r, path, 'unrecorded_unknown', nonNegativeInteger) }),
     steps: field(r, path, 'steps', nonNegativeInteger),
     end_ms: field(r, path, 'end_ms', optional(nullable(nonNegativeInteger), null)),
     yaml: field(r, path, 'yaml', nullable(string)),
@@ -1712,6 +1717,12 @@ export interface StepWindowWire {
   readonly initial_hold: boolean;
 }
 
+/** Per-peer target identity captured at operation-creation time and bound to a write. */
+export interface WriteTargetRef {
+  readonly incarnation: string;
+  readonly connection_id: number;
+}
+
 /** Structured `{ peer, name }` variable reference accepted by `StepAndReadRequest.read`. */
 export interface VariableRefInput {
   readonly peer: string;
@@ -1724,6 +1735,7 @@ export interface StepAndReadRequest {
   step_ms?: number | null;
   run_until_ms?: number | null;
   writes?: Record<string, Record<string, WriteScalarValue>> | null;
+  targets?: Record<string, WriteTargetRef> | null;
   at_ms?: number | null;
   late?: 'reject' | 'apply';
   read?: Record<string, string | VariableRefInput> | null;

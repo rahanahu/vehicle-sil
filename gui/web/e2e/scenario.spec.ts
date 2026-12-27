@@ -215,13 +215,23 @@ test('saves the writes of a run as a scenario YAML (mid-run without end_ms and p
     await page.request.get(new URL('api/session', target.base).href, {
       headers: { Authorization: `Bearer ${target.token}` },
     })
-  ).json()) as { instance: string; session: { id: string } };
+  ).json()) as {
+    instance: string;
+    session: {
+      id: string;
+      variables: { peers: { name: string; incarnation: string; connection_id: number }[] };
+    };
+  };
+  const enginePeer = sessionResp0.session.variables.peers.find((p) => p.name === 'Engine')!;
   const write = await page.request.post(new URL('api/write', target.base).href, {
     headers: { Authorization: `Bearer ${target.token}`, Origin: new URL(target.base).origin },
     data: {
       instance: sessionResp0.instance,
       run_id: sessionResp0.session.id,
       writes: { Engine: { 'engine.demand': 30 } },
+      targets: {
+        Engine: { incarnation: enginePeer.incarnation, connection_id: enginePeer.connection_id },
+      },
     },
   });
   expect(write.status(), await write.text()).toBe(200);

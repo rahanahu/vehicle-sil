@@ -153,6 +153,7 @@ export type {
   VariableRef,
   VariableValue,
   WriteAppliedWaitOptions,
+  WriteTargetRef,
   WriteWaitOptions,
 } from './variable-data-types';
 export type {
