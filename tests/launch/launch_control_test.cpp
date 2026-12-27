@@ -964,6 +964,14 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
 
             std::string beh_a = "step-ms 5\npid\nrange-variables\nstep-variables\nu-setter-marker A.u_setter\n";
             std::string beh_b = "step-ms 10\npid\nrange-variables\nstep-variables\nu-setter-marker B.u_setter\n";
+            // Keep step 0 unfinished until the duplicate command returns. Otherwise a
+            // descheduled driver can find the run ended or already paused at 10 ms.
+            const fs::path step_go = sub / "step0.go";
+            if (release_mode != 2)
+            {
+                fs::remove(step_go);
+                beh_a += "gate-at-ms 0 step0.in step0.go\n";
+            }
             if (reverse_order)
             {
                 beh_a += "wait-file-before-connect second.go\n";
@@ -1067,8 +1075,9 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                         require(controls.time().apply(resume_command(), "control_server").accepted,
                                 tag + ": Resume refused");
                         // Duplicate Resume must not double-start or duplicate initial input.
-                        require(controls.time().apply(resume_command(), "control_server").accepted,
-                                tag + ": duplicate Resume should be idempotent");
+                        const auto dup_resume = controls.time().apply(resume_command(), "control_server");
+                        write_atomic_file(step_go, "go\n");
+                        require(dup_resume.accepted, tag + ": duplicate Resume should be idempotent");
                     }
                     else if (release_mode == 1)
                     {
@@ -1077,7 +1086,9 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                         require(controls.time().apply(step_cmd, "control_server").accepted, tag + ": Step(10ms) refused");
                         // Immediate duplicate Step while advancing must be refused.
                         const auto dup_step = controls.time().apply(step_cmd, "control_server");
-                        require(!dup_step.accepted, tag + ": immediate duplicate Step must be refused");
+                        write_atomic_file(step_go, "go\n");
+                        require(!dup_step.accepted && dup_step.reason == "not-paused",
+                                tag + ": duplicate Step must be refused while advancing");
                     }
                     else
                     {
