@@ -2653,12 +2653,25 @@ TEST_CASE(autonomous_batch_start_serializes_stateful_give_up_under_tsan)
 
         ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
         a.set_step_handler([](SimTime, SimDuration) {});
+        struct JoinOnExit
+        {
+            std::thread* t = nullptr;
+            ~JoinOnExit()
+            {
+                if (t && t->joinable())
+                {
+                    t->join();
+                }
+            }
+        };
         std::thread ta([&] { a.start(scaled_timeout(30s)); });
+        JoinOnExit join_a{&ta};
         std::thread releaser([&] {
             CHECK(eventually([&] { return window_open.load(std::memory_order_acquire); }, 30s));
             std::this_thread::sleep_for(15ms);
             release_window.store(true, std::memory_order_release);
         });
+        JoinOnExit join_releaser{&releaser};
 
         // Plain unsynchronized state mutated on every give_up invocation.
         std::size_t calls = 0;

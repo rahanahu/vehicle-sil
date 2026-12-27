@@ -114,9 +114,11 @@ private:
 
 /// The start of the simulation, on the main thread.
 ///
-/// Threads and locks: wait_for_start() and everything it calls is the main thread's (also
-/// start_given_up(): SimulationController::start() calls its give_up on the caller's thread), as
-/// are the RunOutcome and the members below but `shared_`. window() is called on the
+/// Threads and locks: wait_for_start() and everything it calls is the main thread's, as are the
+/// RunOutcome and the members below but `shared_`. start_given_up() is also invoked from
+/// SimulationController's start-window thread in autonomous_participants mode, serialized against
+/// the caller thread by SimulationController (and manual_timed_out_ is only touched when
+/// waits_for_manual() is true, which disables autonomous_batch_start). window() is called on the
 /// controller's thread and only hands on to the RunStartWindow.
 class RunStart
 {

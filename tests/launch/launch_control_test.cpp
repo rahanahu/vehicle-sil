@@ -764,9 +764,10 @@ void an_interrupt_ends_the_hold(const fs::path& ecu, const fs::path& helper, con
 
 /// Multi-ECU pre-first-step hold/release (normal and reversed startup orders), separate Resume /
 /// Step / run_until(0) releases verifying exact (t=0, seq=1) sample with value 42 applied once,
-/// pre-submit duplicate initial-input guard with repeatable ordinary writes, post-step-0
+/// duplicate Resume/Step handling with repeatable ordinary post-start writes, post-step-0
 /// availability, global Stop (operator stop and Ctrl+C) while holding with 0 steps / 0 samples /
-/// 0 Hub-staged setter calls, prior child fault preservation during hold, Stop-vs-Release races,
+/// 0 Hub-staged setter calls, prior child fault preservation during hold, Stop-vs-Release races
+/// (including Stop injected on holding true->false state transition), post-release start_timeout_ms,
 /// immediate post-release Pause, and normal unpaused start.
 void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const fs::path&, const fs::path& dir)
 {
@@ -947,8 +948,8 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
 
     // 1. Two ECUs (A 5 ms, B 10 ms) in both normal (A->B) and reversed (B->A) startup orders,
     //    released separately via Resume (runs to 50 ms), Step(10 ms), and run_until(0).
-    //    Also tests pre-submit duplicate initial-input guard, repeatable ordinary writes, and
-    //    duplicate Resume/Step idempotency/refusal.
+    //    Also tests single initial-input application at (t=0, seq=1), repeatable ordinary
+    //    post-start writes, and duplicate Resume/Step idempotency/refusal.
     for (const bool reverse_order : {false, true})
     {
         for (const int release_mode : {0, 1, 2}) // 0=Resume, 1=Step(10ms), 2=run_until(0)
@@ -1645,8 +1646,8 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         asked.intent.stop_at_ms = 50;
-        asked.host.start_timeout_ms = 1000;
-        asked.host.stop_timeout_ms = 1000;
+        asked.host.start_timeout_ms = scaled_timeout(1000ms).count();
+        asked.host.stop_timeout_ms = scaled_timeout(1000ms).count();
 
         std::string driver_error;
         long pid_a = 0;
@@ -1706,6 +1707,123 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                     report.run->start.error.find("B (") != std::string::npos,
                 "post-release timeout: expected start_timeout_ms naming B after hold:\n" +
                     launch::format_run_text(report));
+    }
+
+    // 7. Stop (both kStopCommand and SIGINT) arriving synchronously on the holding true->false
+    //    state notification inside TimeCommands::hold_before_start() (~EndHold) must NEVER be
+    //    misclassified as RunResult::Failed (exit 1): it must end cleanly as Stopped(0) or
+    //    Interrupted(130) with empty start.error, and if NotStarted then 0 steps executed.
+    for (const bool use_sigint : {false, true})
+    {
+        for (const int on_state_delay_ms : {0, 15})
+        {
+            const std::string tag =
+                std::string(use_sigint ? "on_state_sigint_" : "on_state_stop_") + std::to_string(on_state_delay_ms) + "ms";
+            const fs::path sub = dir / tag;
+            fs::create_directories(sub);
+            write_atomic_file(sub / "A.behaviour", "step-ms 5\npid\n");
+            write_atomic_file(sub / "B.behaviour", "step-ms 10\npid\n");
+            write_atomic_file(sub / "sim.yaml",
+                              "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+                              "  - name: A\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n"
+                              "  - name: B\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n");
+
+            HoldEndpoint endpoint;
+            PidAndStateSink sink;
+            vehicle_sil::runner::StopRequests stops;
+            std::atomic<bool> saw_holding_true{false};
+            std::atomic<bool> injected_stop{false};
+            vehicle_sil::runner::RunControls::Observers cobs;
+            cobs.on_phase = [&](vehicle_sil::runner::Phase p) { sink.phase(p); };
+            cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view src) { sink.command(c, src); };
+            cobs.on_state = [&](const vehicle_sil::runner::RunState& st) {
+                sink.state(st);
+                if (st.holding)
+                {
+                    saw_holding_true.store(true, std::memory_order_release);
+                }
+                else if (saw_holding_true.load(std::memory_order_acquire) &&
+                         !injected_stop.exchange(true, std::memory_order_acq_rel))
+                {
+                    stops.request(use_sigint ? 2 : vehicle_sil::runner::stop_source::kStopCommand);
+                    if (on_state_delay_ms > 0)
+                    {
+                        // Give the caller thread's start_give_up() time to win pre-commit abort
+                        // while ~EndHold() is still on the stack before hold_released is stored.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(on_state_delay_ms));
+                    }
+                }
+            };
+            vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+            controls.set_control_server(true);
+
+            launch::RunRequest asked = sim_of(sub);
+            asked.intent.start_paused = true;
+            std::string driver_error;
+            long pid_a = 0;
+            long pid_b = 0;
+            std::thread driver([&] {
+                try
+                {
+                    static_cast<void>(endpoint.wait_hub());
+                    require(sink.wait_holding(), tag + ": never entered holding");
+                    pid_a = sink.wait_pid("A");
+                    pid_b = sink.wait_pid("B");
+                    require(controls.time().apply(resume_command(), "control_server").accepted,
+                            tag + ": Resume refused");
+                }
+                catch (const std::exception& e)
+                {
+                    driver_error = e.what();
+                    stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                    controls.publish();
+                }
+            });
+            struct JoinDriver
+            {
+                HoldEndpoint& ep;
+                std::thread& t;
+                ~JoinDriver()
+                {
+                    ep.end();
+                    if (t.joinable())
+                    {
+                        t.join();
+                    }
+                }
+            } join_driver{endpoint, driver};
+
+            launch::RunLent lent;
+            lent.controls = &controls;
+            lent.events = &sink;
+            lent.control_endpoint = &endpoint;
+            vehicle_sil::runner::RunObservers obs;
+            obs.write_line = [](std::string_view) {};
+            obs.interrupt_name = [] { return std::string("SIGINT"); };
+            const launch::RunReport report = launch::run_file(asked, obs, lent);
+            endpoint.end();
+            driver.join();
+            require(driver_error.empty(), tag + " driver failed: " + driver_error);
+            wait_pid_gone(pid_a);
+            wait_pid_gone(pid_b);
+
+            const launch::RunResult expected_result =
+                use_sigint ? launch::RunResult::Interrupted : launch::RunResult::Stopped;
+            const int expected_exit = use_sigint ? launch::kExitInterrupted : 0;
+            require(report.result() == expected_result && report.exit_code() == expected_exit,
+                    tag + ": expected clean Stopped(0)/Interrupted(130), never Failed(1):\n" +
+                        launch::format_run_text(report));
+            require(report.run.has_value() && report.run->start.error.empty() &&
+                        !report.run->end.interrupted_by.empty(),
+                    tag + ": expected empty start.error and populated interrupted_by:\n" +
+                        launch::format_run_text(report));
+            if (report.run->end.simulation == vehicle_sil::runner::SimulationEnd::NotStarted)
+            {
+                std::error_code ec;
+                require(!fs::exists(sub / "A.pid", ec) && !fs::exists(sub / "B.pid", ec),
+                        tag + ": NotStarted must have 0 steps executed");
+            }
+        }
     }
 }
 

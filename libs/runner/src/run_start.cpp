@@ -1005,18 +1005,25 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
             out_.say("the simulation did not start: " + outcome_.start.error);
             return false;
         }
-        // A stop request ends the start of a run waiting for manual participants or still holding
-        // before release in autonomous batch-start mode without executing step 0.
-        const bool holding_stop_active =
-            ctx_.holds() && ctx_.plan.autonomous_batch_start &&
-            !shared_.hold_released.load(std::memory_order_acquire) &&
-            controller.runtime().state() != orch::ParticipantState::Running;
-        if ((config::waits_for_manual(ctx_.config) || holding_stop_active) && ctx_.stop_requested())
+        // A stop request ends the start of a run waiting for manual participants or holding before
+        // the first step in autonomous batch-start mode without executing step 0. Do not gate on
+        // !shared_.hold_released here: a Stop racing with ~EndHold() -> on_state(holding=false)
+        // can atomically win abort before hold_before_start() returns and stores hold_released.
+        // Instead check that the controller never reached Running/finished and that the thrown
+        // give_up reason is actually ctx_.stop_text(), so pre-hold and post-release
+        // start_timeout_ms failures remain Failed(1).
+        const std::string what = one_line(e.what());
+        const PeerStatus ctrl_status{controller.runtime().state()};
+        const bool pre_commit_hold_stop =
+            ctx_.holds() && ctx_.plan.autonomous_batch_start && ctx_.stop_requested() &&
+            !is_running(ctrl_status) && !has_finished(ctrl_status) &&
+            what.ends_with(": " + ctx_.stop_text());
+        if ((config::waits_for_manual(ctx_.config) && ctx_.stop_requested()) || pre_commit_hold_stop)
         {
             interrupted_before_start();
             return false;
         }
-        outcome_.start.error = one_line(e.what());
+        outcome_.start.error = what;
         out_.say("the simulation did not start: " + outcome_.start.error);
         return false;
     }
