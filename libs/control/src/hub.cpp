@@ -578,11 +578,14 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
-    const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
-    if (new_incarnation)
+    auto& history = incarnation_history_[hello.participant];
+    if (history.generation == 0 || history.last_incarnation != hello.incarnation)
     {
-        ++entry.incarnation_generation;
+        ++history.generation;
+        history.last_incarnation = hello.incarnation;
     }
+    entry.incarnation_generation = history.generation;
+    const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
         const bool was_connected = entry.info.connected;

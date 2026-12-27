@@ -530,10 +530,10 @@ public:
     /// Invokes `fn(live_connection, live_incarnation, incarnation_generation)` under the hub's lock
     /// if and only if `participant` is currently connected on `expected_connection` (non-zero) with
     /// a non-null link and, when `expected_incarnation` is non-empty, matching incarnation.
-    /// `incarnation_generation` starts at `1` on a peer entry's first hello, increments by `1` on
-    /// each different-incarnation replacement (including ABA), and stays unchanged across
-    /// same-incarnation reconnects (erased only if `forget_peer()` removes the peer entry). Does
-    /// not require a live sample on that connection. `fn` must be short, non-blocking, and must not
+    /// `incarnation_generation` starts at `1` on `participant`'s first hello in this hub,
+    /// increments by `1` on each different-incarnation replacement (including ABA), and stays
+    /// unchanged across same-incarnation reconnects, persisting across `forget_peer()`. Does not
+    /// require a live sample on that connection. `fn` must be short, non-blocking, and must not
     /// call back into the hub, transport, SIL Kit, I/O, or user callbacks.
     [[nodiscard]] bool with_connected_peer(
         std::string_view participant, ConnectionId expected_connection, std::string_view expected_incarnation,
@@ -713,9 +713,16 @@ private:
         std::deque<std::uint64_t> outbox; ///< seqs to send, in order
         bool sending = false;            ///< a thread is in AgentLink::send() for this peer
         std::uint64_t generation = 0;    ///< unique per entry: tells an entry made again after forget_peer() apart
-        /// Counts distinct incarnations seen for this peer entry: 1 on first hello, +1 on each
-        /// different-incarnation replacement (including ABA), unchanged on same-incarnation reconnect.
+        /// Monotonic distinct-incarnation count for this participant across the hub's lifetime
+        /// (copied from `incarnation_history_`, persisting across `forget_peer()`): 1 on first
+        /// hello, +1 on each different-incarnation replacement (including ABA), unchanged on
+        /// same-incarnation reconnect.
         std::uint64_t incarnation_generation = 0;
+    };
+    struct IncarnationHistory
+    {
+        std::string last_incarnation{};
+        std::uint64_t generation = 0;
     };
     struct Target
     {
@@ -795,6 +802,9 @@ private:
     DisconnectTap disconnect_tap_;
     ReconnectTap reconnect_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
+    /// Per-participant distinct-incarnation generation history under `mutex_`, preserved across
+    /// `forget_peer()` so recreating a `PeerEntry` never resets `incarnation_generation` to 1.
+    std::map<std::string, IncarnationHistory> incarnation_history_;
 };
 
 } // namespace vehicle_sil::control

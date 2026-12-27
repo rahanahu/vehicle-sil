@@ -1859,10 +1859,14 @@ void check_individual_stop_target_binding(bool explicit_incarnation)
     outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
 
     control::Hub hub;
-    const auto make_hello = [](std::string inc) {
+    control::Agent schema_agent;
+    schema_agent.output("x", [] { return 1.0; });
+    schema_agent.complete_schema();
+    const auto make_hello = [&](std::string inc) {
         control::PeerHello h;
         h.participant = "B";
         h.incarnation = std::move(inc);
+        h.schema = schema_agent.schema();
         h.max_pending = 16;
         return h;
     };
@@ -2263,6 +2267,8 @@ enum class OptionalLateStopMode
 {
     ReplacementAndAbaRejected,
     SameGenerationReconnectAccepted,
+    ForgetPeerReplacementAndAbaRejected,
+    ForgetPeerSameGenerationReconnectAccepted,
     FirstConnectIdOnlyAccepted,
     FirstConnectExplicitIncarnationAccepted,
 };
@@ -2376,10 +2382,14 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
     outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
 
     control::Hub hub;
-    const auto make_hello = [](std::string inc) {
+    control::Agent schema_agent;
+    schema_agent.output("x", [] { return 1.0; });
+    schema_agent.complete_schema();
+    const auto make_hello = [&](std::string inc) {
         control::PeerHello h;
         h.participant = "B";
         h.incarnation = std::move(inc);
+        h.schema = schema_agent.schema();
         h.max_pending = 16;
         return h;
     };
@@ -2518,6 +2528,50 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
         hub.agent_disconnected(c1);
         const control::ConnectionId c2 = hub.agent_connected(make_hello("inc-opt-1"), std::make_shared<DummyLink>());
         CHECK(c2 != 0 && c2 != c1);
+        expect_rejected(c1, "", PeerStopRejection::ConnectionMismatch);
+        expect_accepted_stop(c2, "", "inc-opt-1");
+    }
+    else if (mode == OptionalLateStopMode::ForgetPeerReplacementAndAbaRejected)
+    {
+        // Disconnect + forget_peer("B") (as triggered by operator ForgetPeer) must NOT reset
+        // incarnation_generation to 1: replacement "inc-opt-2", a subsequent forget_peer + "inc-opt-3",
+        // and ABA back to "inc-opt-1" all reject with ConnectionMismatch without closing the still-running
+        // inc-opt-1 child's stdin.
+        hub.agent_disconnected(c1);
+        CHECK(hub.forget_peer("B"));
+        CHECK(hub.peers().empty());
+
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("inc-opt-2"), std::make_shared<DummyLink>());
+        CHECK(c2 != 0 && c2 != c1);
+        expect_rejected(c2, "", PeerStopRejection::ConnectionMismatch);
+        expect_rejected(c2, "inc-opt-2", PeerStopRejection::ConnectionMismatch);
+
+        hub.agent_disconnected(c2);
+        CHECK(hub.forget_peer("B"));
+        const control::ConnectionId c3 = hub.agent_connected(make_hello("inc-opt-3"), std::make_shared<DummyLink>());
+        CHECK(c3 != 0 && c3 != c2);
+        expect_rejected(c3, "", PeerStopRejection::ConnectionMismatch);
+        expect_rejected(c3, "inc-opt-3", PeerStopRejection::ConnectionMismatch);
+
+        hub.agent_disconnected(c3);
+        CHECK(hub.forget_peer("B"));
+        const control::ConnectionId c4 = hub.agent_connected(make_hello("inc-opt-1"), std::make_shared<DummyLink>());
+        CHECK(c4 != 0 && c4 != c3);
+        expect_rejected(c4, "", PeerStopRejection::ConnectionMismatch);
+        expect_rejected(c4, "inc-opt-1", PeerStopRejection::ConnectionMismatch);
+        CHECK(!outcome.participants[1].exit.has_value());
+    }
+    else if (mode == OptionalLateStopMode::ForgetPeerSameGenerationReconnectAccepted)
+    {
+        hub.agent_values(c1, control::Snapshot{SimTime{} + 10ms, 1, {control::Value{1.0}}});
+        CHECK(hub.peers().front().first_step == std::optional<SimTime>(SimTime{} + 10ms));
+        hub.agent_disconnected(c1);
+        CHECK(hub.forget_peer("B"));
+        CHECK(hub.peers().empty());
+
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("inc-opt-1"), std::make_shared<DummyLink>());
+        CHECK(c2 != 0 && c2 != c1);
+        CHECK(!hub.peers().front().first_step.has_value());
         expect_rejected(c1, "", PeerStopRejection::ConnectionMismatch);
         expect_accepted_stop(c2, "", "inc-opt-1");
     }
@@ -2865,6 +2919,8 @@ TEST_CASE(run_watch_optional_late_connect_individual_stop_generation_guard)
 {
     check_optional_late_connect_stop(OptionalLateStopMode::ReplacementAndAbaRejected);
     check_optional_late_connect_stop(OptionalLateStopMode::SameGenerationReconnectAccepted);
+    check_optional_late_connect_stop(OptionalLateStopMode::ForgetPeerReplacementAndAbaRejected);
+    check_optional_late_connect_stop(OptionalLateStopMode::ForgetPeerSameGenerationReconnectAccepted);
     check_optional_late_connect_stop(OptionalLateStopMode::FirstConnectIdOnlyAccepted);
     check_optional_late_connect_stop(OptionalLateStopMode::FirstConnectExplicitIncarnationAccepted);
 }
@@ -2874,4 +2930,505 @@ TEST_CASE(run_watch_individual_stop_hub_disconnect_preserves_preceding_fault)
     check_hub_disconnect_preceding_fault(HubFaultCase::TargetBError);
     check_hub_disconnect_preceding_fault(HubFaultCase::TargetBErrorThrowingOnDecision);
     check_hub_disconnect_preceding_fault(HubFaultCase::OtherRequiredAErrorWithStaleBConn);
+}
+
+namespace {
+
+enum class ExitFaultPrecedenceMode
+{
+    OptionalPreCheckWithRequiredFault,
+    OptionalPostGateUnmatchedHubWithRequiredFault,
+    OptionalInsideHubGateExitWithRequiredFault,
+    RequiredMismatchWindowExit,
+    UnwindBeforeScanWithRequiredFault,
+    OptionalExitHealthyAtPreCheck,
+    OptionalExitHealthyAtPostGateUnmatchedHub,
+};
+
+void check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode mode, bool throw_on_decision)
+{
+    using vehicle_sil::detail::StartProbe;
+    using vehicle_sil::detail::StartProbePoint;
+    using vehicle_sil::test::scaled_timeout;
+
+    struct DecisionBoom final : std::runtime_error
+    {
+        DecisionBoom() : std::runtime_error("decision callback boom") {}
+    };
+    struct DummyLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    const auto kill_and_wait_os_exit = [](long pid, [[maybe_unused]] unsigned code = 7) {
+        CHECK(pid > 0);
+#ifdef _WIN32
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        CHECK(h != nullptr);
+        CHECK(TerminateProcess(h, code) != 0);
+        CHECK(WaitForSingleObject(h, static_cast<DWORD>(scaled_timeout(30s).count())) == WAIT_OBJECT_0);
+        CloseHandle(h);
+#else
+        CHECK(::kill(static_cast<pid_t>(pid), SIGTERM) == 0);
+#ifdef __linux__
+        CHECK(vehicle_sil::unit::eventually(
+            [pid] {
+                std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+                std::string content;
+                std::getline(stat, content);
+                const std::size_t rparen = content.rfind(')');
+                return rparen != std::string::npos && rparen + 2 < content.size() && content[rparen + 2] == 'Z';
+            },
+            30s));
+#else
+        CHECK(vehicle_sil::unit::eventually([pid] { return ::kill(static_cast<pid_t>(pid), 0) != 0; }, 30s));
+#endif
+#endif
+    };
+    const auto read_pid = [](const std::filesystem::path& file) {
+        long pid = 0;
+        std::ifstream in(file);
+        in >> pid;
+        CHECK(pid > 0);
+        return pid;
+    };
+
+    const bool b_required = mode == ExitFaultPrecedenceMode::RequiredMismatchWindowExit;
+    const bool healthy_optional = mode == ExitFaultPrecedenceMode::OptionalExitHealthyAtPreCheck ||
+                                  mode == ExitFaultPrecedenceMode::OptionalExitHealthyAtPostGateUnmatchedHub;
+    const bool unwind_before_scan = mode == ExitFaultPrecedenceMode::UnwindBeforeScanWithRequiredFault;
+    const bool inject_in_gate = mode == ExitFaultPrecedenceMode::OptionalPostGateUnmatchedHubWithRequiredFault ||
+                                mode == ExitFaultPrecedenceMode::OptionalInsideHubGateExitWithRequiredFault ||
+                                mode == ExitFaultPrecedenceMode::RequiredMismatchWindowExit ||
+                                mode == ExitFaultPrecedenceMode::OptionalExitHealthyAtPostGateUnmatchedHub;
+    const bool use_stale_conn = mode == ExitFaultPrecedenceMode::OptionalPostGateUnmatchedHubWithRequiredFault ||
+                                mode == ExitFaultPrecedenceMode::OptionalExitHealthyAtPostGateUnmatchedHub;
+
+    std::atomic<bool> arm_gate_probe{false};
+    std::function<void()> on_gate_probe;
+    const StartProbe probe = [&](StartProbePoint point) {
+        if (point == StartProbePoint::BeforeIndividualStopGate &&
+            arm_gate_probe.exchange(false, std::memory_order_acq_rel) && on_gate_probe)
+        {
+            on_gate_probe();
+        }
+    };
+    vehicle_sil::detail::set_start_probe(&probe);
+    struct ResetProbe
+    {
+        ~ResetProbe() { vehicle_sil::detail::set_start_probe(nullptr); }
+    } const reset_probe;
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = b_required ? std::vector<std::string>{"A", "B"} : std::vector<std::string>{"A"};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    options.stop_at = 30ms;
+    options.autonomous_participants = true;
+    SimulationController controller(options);
+
+    auto pA = vehicle_sil::unit::coordinated_options("A", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+    pA.lifecycle_mode = LifecycleMode::Autonomous;
+    pA.wait_for_controller_ready = options.participant_name;
+    ParticipantRuntime peerA(pA);
+    peerA.set_step_handler([](SimTime, SimDuration) {});
+
+    auto pB = vehicle_sil::unit::coordinated_options("B", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+    pB.lifecycle_mode = LifecycleMode::Autonomous;
+    pB.wait_for_controller_ready = options.participant_name;
+    auto peerB = std::make_unique<ParticipantRuntime>(pB);
+    peerB->set_step_handler([](SimTime, SimDuration) {});
+
+    std::unique_ptr<ParticipantRuntime> peerC;
+    if (healthy_optional)
+    {
+        auto pC = vehicle_sil::unit::coordinated_options("C", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        pC.lifecycle_mode = LifecycleMode::Autonomous;
+        pC.wait_for_controller_ready = options.participant_name;
+        peerC = std::make_unique<ParticipantRuntime>(pC);
+        peerC->set_step_handler([](SimTime, SimDuration) {});
+    }
+
+    struct TempDir
+    {
+        std::filesystem::path path;
+        TempDir()
+        {
+            do
+            {
+                path = std::filesystem::temp_directory_path() /
+                       ("vehicle-sil-watch-exit-prec-" + std::to_string(std::random_device{}()));
+            } while (!std::filesystem::create_directory(path));
+        }
+        ~TempDir()
+        {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } const temp_dir;
+    const std::filesystem::path pid_b_file = temp_dir.path / "B.pid";
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    {
+        ParticipantConfig a;
+        a.name = "A";
+        a.required = true;
+        a.manual = true;
+        a.describe = false;
+        check.config->participants.push_back(a);
+        check.participants.emplace_back();
+    }
+    {
+        ParticipantConfig b;
+        b.name = "B";
+        b.required = b_required;
+        b.describe = true;
+        b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--on-stop", "7", "--out",
+                     "b_ready\n", "--read-stdin", "--exit", "0", "--uri", "{registry_uri}"};
+        check.config->participants.push_back(b);
+        ParticipantResult cb;
+        cb.status = ParticipantStatus::NotChecked;
+        cb.executable = VEHICLE_SIL_PROCESS_HELPER;
+        cb.ecu.emplace();
+        cb.ecu->description.name = "B";
+        cb.ecu->description.control.emplace();
+        cb.ecu->description.control->transport = "silkit";
+        cb.ecu->description.control->wire_version = control::wire::kVersion;
+        check.participants.push_back(cb);
+    }
+    {
+        ParticipantConfig opt;
+        opt.name = "Opt";
+        opt.required = false;
+        opt.describe = false;
+        opt.command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "opt_ready\n", "--exit", "7", "--uri", "{registry_uri}"};
+        check.config->participants.push_back(opt);
+        ParticipantResult co;
+        co.status = ParticipantStatus::NotChecked;
+        co.executable = VEHICLE_SIL_PROCESS_HELPER;
+        check.participants.push_back(co);
+    }
+    if (healthy_optional)
+    {
+        ParticipantConfig c;
+        c.name = "C";
+        c.required = false;
+        c.describe = true;
+        c.command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "c_ready\n", "--read-stdin", "--exit", "0", "--uri",
+                     "{registry_uri}"};
+        check.config->participants.push_back(c);
+        ParticipantResult cc;
+        cc.status = ParticipantStatus::NotChecked;
+        cc.executable = VEHICLE_SIL_PROCESS_HELPER;
+        cc.ecu.emplace();
+        cc.ecu->description.name = "C";
+        cc.ecu->description.control.emplace();
+        cc.ecu->description.control->transport = "silkit";
+        cc.ecu->description.control->wire_version = control::wire::kVersion;
+        check.participants.push_back(cc);
+    }
+
+    RunLimits limits;
+    limits.poll = 20ms;
+    RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{}, limits);
+    plan.autonomous_batch_start = true;
+    plan.stop_at_ms = 30;
+    plan.stop_timeout_ms = static_cast<int>(scaled_timeout(10s).count());
+
+    std::mutex out_mu;
+    std::condition_variable out_cv;
+    bool b_ready = false;
+    bool c_ready = !healthy_optional;
+    RunObservers observers;
+
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/true, {}, false);
+    controls.set_time_lock({});
+    attach_controller(controls.time(), controller, 10, std::nullopt);
+    RunOutcome outcome = planned_outcome(plan);
+    outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
+
+    FindingHookEvents events;
+    events.on_log = [&](const std::string& source, const std::string& line) {
+        if (source == "B" && line.find("b_ready") != std::string::npos)
+        {
+            {
+                const std::lock_guard lock(out_mu);
+                b_ready = true;
+            }
+            out_cv.notify_all();
+        }
+        if (source == "C" && line.find("c_ready") != std::string::npos)
+        {
+            {
+                const std::lock_guard lock(out_mu);
+                c_ready = true;
+            }
+            out_cv.notify_all();
+        }
+        if (unwind_before_scan && source == "B" && line.find("early_reader_boom") != std::string::npos)
+        {
+            throw DecisionBoom();
+        }
+    };
+
+    control::Hub hub;
+    const auto make_hello = [](std::string peer, std::string inc) {
+        control::PeerHello h;
+        h.participant = std::move(peer);
+        h.incarnation = std::move(inc);
+        h.max_pending = 16;
+        return h;
+    };
+
+    RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({}, {});
+    RunCanRecorder can_recorder;
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
+    RunNotes notes(ctx, participants);
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    RunRecorder recorder(ctx, control, samples, can_recorder);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
+                   {}, &hub);
+
+    CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+    {
+        std::unique_lock lock(out_mu);
+        CHECK(out_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_ready && c_ready; }));
+    }
+    const long pidB = read_pid(pid_b_file);
+
+    std::vector<ParticipantRuntime*> peers = {&peerA, peerB.get()};
+    if (peerC)
+    {
+        peers.push_back(peerC.get());
+    }
+    vehicle_sil::unit::start_together(controller, peers, scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+    control::ConnectionId b_conn = hub.agent_connected(make_hello("B", "inc-b-1"), std::make_shared<DummyLink>());
+    participants.record_startup_incarnation(1, "inc-b-1");
+    if (mode == ExitFaultPrecedenceMode::RequiredMismatchWindowExit)
+    {
+        b_conn = hub.agent_connected(make_hello("B", "inc-b-2"), std::make_shared<DummyLink>());
+    }
+    control::ConnectionId c_conn = 0;
+    if (healthy_optional)
+    {
+        c_conn = hub.agent_connected(make_hello("C", "inc-c-1"), std::make_shared<DummyLink>());
+        participants.record_startup_incarnation(3, "inc-c-1");
+    }
+
+    controls.set_phase(Phase::Running);
+    RunControlsAccess::open_peer_stop_intake(controls);
+
+    std::atomic<bool> injected{false};
+    std::atomic<bool> decision_seen{false};
+    std::atomic<bool> complete_seen{false};
+    PeerStopDecision observed_decision;
+    PeerStopOutcome observed_outcome;
+    std::string failed_at_decision;
+    std::promise<void> first_rejection_done;
+    auto first_rejection_fut = first_rejection_done.get_future();
+
+    const auto trigger_exit_and_fault = [&] {
+        if (!unwind_before_scan)
+        {
+            kill_and_wait_os_exit(pidB);
+        }
+        if (!healthy_optional && !b_required)
+        {
+            peerA.report_failure("simulated SIL Kit error on A");
+            CHECK(vehicle_sil::unit::eventually(
+                [&] { return controller.failed_participant() == std::optional<std::string>("A"); }, 30s));
+        }
+    };
+
+    on_gate_probe = trigger_exit_and_fault;
+
+    const auto queue_stop_b = [&] {
+        PeerStopRequest req;
+        req.participant = "B";
+        req.connection_id = use_stale_conn ? (b_conn + 99) : b_conn;
+        req.on_decision = [&](const PeerStopDecision& d) {
+            observed_decision = d;
+            failed_at_decision = outcome.end.failed_participant;
+            decision_seen.store(true, std::memory_order_release);
+            if (throw_on_decision)
+            {
+                throw DecisionBoom();
+            }
+        };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            observed_outcome = o;
+            complete_seen.store(true, std::memory_order_release);
+            if (healthy_optional)
+            {
+                first_rejection_done.set_value();
+            }
+        };
+        CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+    };
+
+    if (unwind_before_scan)
+    {
+        injected.store(true, std::memory_order_release);
+        trigger_exit_and_fault();
+        queue_stop_b();
+        output.on_line(1, "early_reader_boom");
+    }
+    else
+    {
+        events.on_finding = [&](const config::Finding&) {
+            if (injected.exchange(true, std::memory_order_acq_rel))
+            {
+                return;
+            }
+            if (inject_in_gate)
+            {
+                arm_gate_probe.store(true, std::memory_order_release);
+            }
+            else
+            {
+                trigger_exit_and_fault();
+            }
+            queue_stop_b();
+        };
+    }
+
+    if (healthy_optional)
+    {
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = watch.watch(controller); });
+
+        CHECK(first_rejection_fut.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(injected.load(std::memory_order_acquire));
+        CHECK(decision_seen.load(std::memory_order_acquire));
+        CHECK(complete_seen.load(std::memory_order_acquire));
+        CHECK(!observed_decision.accepted);
+        CHECK(observed_decision.rejection == PeerStopRejection::TargetNotRunning);
+        CHECK(observed_decision.detail.find("'B'") != std::string::npos);
+        CHECK(failed_at_decision.empty());
+        CHECK(outcome.end.failed_participant.empty());
+
+        // Complete B's optional reap cleanly and verify the next valid operations succeed:
+        // individually stopping healthy managed ECU C and running the simulation to stop_at_ms.
+        hub.agent_disconnected(b_conn);
+        peerB->stop("optional B exited");
+        peerB.reset();
+        controller.runtime().wake_waiters();
+
+        std::promise<PeerStopDecision> c_dec_p;
+        std::promise<PeerStopOutcome> c_comp_p;
+        auto c_dec_f = c_dec_p.get_future();
+        auto c_comp_f = c_comp_p.get_future();
+        PeerStopRequest stop_c;
+        stop_c.participant = "C";
+        stop_c.connection_id = c_conn;
+        stop_c.incarnation = "inc-c-1";
+        stop_c.on_decision = [&](const PeerStopDecision& d) { c_dec_p.set_value(d); };
+        stop_c.on_complete = [&](const PeerStopOutcome& o) { c_comp_p.set_value(o); };
+        CHECK(controls.request_peer_stop(std::move(stop_c)).accepted_for_watch);
+        controller.runtime().wake_waiters();
+
+        CHECK(c_dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        const PeerStopDecision cd = c_dec_f.get();
+        CHECK(cd.accepted);
+        CHECK(cd.rejection == PeerStopRejection::None);
+        hub.agent_disconnected(c_conn);
+        peerC->stop("cooperative individual stop");
+        peerC.reset();
+        controller.runtime().wake_waiters();
+        CHECK(c_comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(c_comp_f.get().completion == PeerStopCompletion::Stopped);
+
+        controller.resume();
+        watcher.join();
+        static_cast<void>(watch.settle(controller, watched));
+        peerA.stop("done");
+
+        std::exception_ptr cleanup_error;
+        participants.end_children(false, 0, cleanup_error);
+        CHECK(!cleanup_error);
+        CHECK(watched.result.end == WatchEnd::Ended);
+        CHECK(outcome.end.simulation == SimulationEnd::ReachedStopAt);
+        CHECK(outcome.end.failed_participant.empty());
+        return;
+    }
+
+    bool caught_boom = false;
+    RunWatch::Watched watched;
+    try
+    {
+        watched = watch.watch(controller);
+    }
+    catch (const DecisionBoom&)
+    {
+        caught_boom = true;
+    }
+
+    const bool expects_throw = throw_on_decision || unwind_before_scan;
+    if (expects_throw)
+    {
+        controller.abort();
+    }
+    else
+    {
+        static_cast<void>(watch.settle(controller, watched));
+    }
+
+    if (peerB)
+    {
+        peerB->stop("done");
+        peerB.reset();
+    }
+    peerA.stop("done");
+
+    std::exception_ptr cleanup_error;
+    participants.end_children(true, 0, cleanup_error);
+    CHECK(!cleanup_error);
+
+    const std::string expected_failed = b_required ? "B" : "A";
+    CHECK(injected.load(std::memory_order_acquire));
+    CHECK(decision_seen.load(std::memory_order_acquire));
+    CHECK(caught_boom == expects_throw);
+    CHECK(!observed_decision.accepted);
+    CHECK(observed_decision.rejection == PeerStopRejection::PrecedingFault);
+    CHECK(observed_decision.detail.find("'" + expected_failed + "'") != std::string::npos);
+    CHECK(failed_at_decision == expected_failed);
+    CHECK(outcome.end.failed_participant == expected_failed);
+    if (!expects_throw)
+    {
+        CHECK(complete_seen.load(std::memory_order_acquire));
+        CHECK(observed_outcome.completion == PeerStopCompletion::Rejected);
+        CHECK(watched.result.end == WatchEnd::Failed);
+    }
+}
+
+} // namespace
+
+TEST_CASE(run_watch_optional_exit_and_mismatch_exit_preserve_preceding_faults)
+{
+    for (const bool throw_on_decision : {false, true})
+    {
+        check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::OptionalPreCheckWithRequiredFault,
+                                                   throw_on_decision);
+        check_child_exit_and_preceding_fault_order(
+            ExitFaultPrecedenceMode::OptionalPostGateUnmatchedHubWithRequiredFault, throw_on_decision);
+        check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::OptionalInsideHubGateExitWithRequiredFault,
+                                                   throw_on_decision);
+        check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::RequiredMismatchWindowExit,
+                                                   throw_on_decision);
+    }
+    check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::UnwindBeforeScanWithRequiredFault, false);
+    check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::OptionalExitHealthyAtPreCheck, false);
+    check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::OptionalExitHealthyAtPostGateUnmatchedHub,
+                                               false);
 }

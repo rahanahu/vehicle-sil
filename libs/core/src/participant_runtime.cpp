@@ -1904,6 +1904,7 @@ std::optional<PeerStopAcceptResult> ParticipantRuntime::accept_individual_stop_g
     {
         return std::nullopt;
     }
+    start_probe(detail::StartProbePoint::BeforeIndividualStopGate);
     std::optional<PeerStopAcceptResult> result;
     const std::function<void()> commit = [&] {
         if (!result)
