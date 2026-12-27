@@ -53,7 +53,10 @@
 #endif
 #include <windows.h>
 #else
+#include "process_test_hooks.hpp"
+#include <cerrno>
 #include <csignal>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -1267,4 +1270,463 @@ TEST_CASE(run_watch_checks_shutdown_time_when_rejection_outlasts_the_deadline)
 {
     check_stop_rejection(ExitCase::UnknownTarget);
     check_stop_rejection(ExitCase::LateShutdown);
+}
+
+namespace {
+
+enum class NaturalStopReapCase
+{
+    UnresponsiveForceReapPastForceDeadline,
+    OperatorStopAfterFinalSync,
+    CooperativeSelfExitPastConfirmDeadline,
+#ifndef _WIN32
+    PosixForceStopError,
+#endif
+};
+
+void check_active_stop_across_natural_end(NaturalStopReapCase mode)
+{
+    using vehicle_sil::detail::MonitorConnectedProbe;
+    using vehicle_sil::detail::StartProbe;
+    using vehicle_sil::detail::StartProbePoint;
+    using vehicle_sil::test::scaled_timeout;
+
+    const bool cooperative_exit = mode == NaturalStopReapCase::CooperativeSelfExitPastConfirmDeadline;
+    const bool operator_stop_after_sync = mode == NaturalStopReapCase::OperatorStopAfterFinalSync;
+#ifndef _WIN32
+    const bool inject_eperm = mode == NaturalStopReapCase::PosixForceStopError;
+#else
+    const bool inject_eperm = false;
+#endif
+
+    const auto wait_os_process_exited_or_zombie = [](long pid) {
+        CHECK(pid > 0);
+#ifdef _WIN32
+        HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        if (h == nullptr)
+        {
+            return;
+        }
+        const DWORD waited = WaitForSingleObject(h, static_cast<DWORD>(scaled_timeout(30s).count()));
+        CloseHandle(h);
+        CHECK(waited == WAIT_OBJECT_0);
+#elif defined(__linux__)
+        CHECK(vehicle_sil::unit::eventually(
+            [pid] {
+                if (::kill(static_cast<pid_t>(pid), 0) != 0)
+                {
+                    return true;
+                }
+                std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+                std::string content;
+                std::getline(stat, content);
+                const std::size_t rparen = content.rfind(')');
+                return rparen != std::string::npos && rparen + 2 < content.size() && content[rparen + 2] == 'Z';
+            },
+            30s));
+#else
+        CHECK(vehicle_sil::unit::eventually([pid] { return ::kill(static_cast<pid_t>(pid), 0) != 0; }, 30s));
+#endif
+    };
+
+    struct DummyLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    std::atomic<bool> in_stop_sync{false};
+    std::promise<void> stop_sync_entered;
+    auto stop_sync_fut = stop_sync_entered.get_future();
+    std::mutex sync_gate_mu;
+    std::condition_variable sync_gate_cv;
+    bool allow_shutdown = false;
+    const auto release_stop_sync = [&] {
+        {
+            const std::lock_guard lock(sync_gate_mu);
+            allow_shutdown = true;
+        }
+        sync_gate_cv.notify_all();
+    };
+
+    const StartProbe start_probe = [&](StartProbePoint point) {
+        if (point == StartProbePoint::AfterStopSync && !in_stop_sync.exchange(true, std::memory_order_acq_rel))
+        {
+            stop_sync_entered.set_value();
+            std::unique_lock lock(sync_gate_mu);
+            sync_gate_cv.wait_for(lock, scaled_timeout(30s), [&] { return allow_shutdown; });
+        }
+    };
+    const MonitorConnectedProbe monitor_probe = [](const std::string& who, bool real_connected) {
+        // Keep SIL Kit monitor disconnect unconfirmed while Controller is held before Shutdown so
+        // post-reap polls past force_deadline prove no spurious reap_unconfirmed failure.
+        return who == "B" || real_connected;
+    };
+    vehicle_sil::detail::set_start_probe(&start_probe);
+    vehicle_sil::detail::set_monitor_connected_probe(&monitor_probe);
+    struct ResetProbes
+    {
+        ~ResetProbes()
+        {
+            vehicle_sil::detail::set_monitor_connected_probe(nullptr);
+            vehicle_sil::detail::set_start_probe(nullptr);
+        }
+    } const reset_probes;
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"A", "B"};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    options.stop_at = 30ms;
+    options.autonomous_participants = true;
+    SimulationController controller(options);
+    struct ReleaseSyncBeforeControllerDestruction
+    {
+        std::function<void()> release;
+        ~ReleaseSyncBeforeControllerDestruction() { release(); }
+    } const release_guard{release_stop_sync};
+
+    auto pA = vehicle_sil::unit::coordinated_options("A", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+    pA.lifecycle_mode = LifecycleMode::Autonomous;
+    pA.wait_for_controller_ready = options.participant_name;
+    ParticipantRuntime peerA(pA);
+    peerA.set_step_handler([](SimTime, SimDuration) {});
+
+    auto pB = vehicle_sil::unit::coordinated_options("B", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+    pB.lifecycle_mode = LifecycleMode::Autonomous;
+    pB.wait_for_controller_ready = options.participant_name;
+    ParticipantRuntime peerB(pB);
+    peerB.set_step_handler([](SimTime, SimDuration) {});
+
+    struct TempDir
+    {
+        std::filesystem::path path;
+        TempDir()
+        {
+            do
+            {
+                path = std::filesystem::temp_directory_path() /
+                       ("vehicle-sil-watch-reap-" + std::to_string(std::random_device{}()));
+            } while (!std::filesystem::create_directory(path));
+        }
+        ~TempDir()
+        {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } const temp_dir;
+    const std::filesystem::path pid_b_file = temp_dir.path / "B.pid";
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    {
+        ParticipantConfig a;
+        a.name = "A";
+        a.required = true;
+        a.manual = true;
+        a.describe = false;
+        check.config->participants.push_back(a);
+        check.participants.emplace_back();
+    }
+    {
+        ParticipantConfig b;
+        b.name = "B";
+        b.required = true;
+        b.describe = true;
+        if (cooperative_exit)
+        {
+            b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--out", "b_ready\n",
+                         "--read-stdin", "--exit", "0", "--uri", "{registry_uri}"};
+        }
+        else
+        {
+            b.command = {VEHICLE_SIL_PROCESS_HELPER, "--pid-file", pid_b_file.string(), "--out", "b_ready\n",
+                         "--sleep-ms", "600000", "--uri", "{registry_uri}"};
+        }
+        check.config->participants.push_back(b);
+        ParticipantResult cb;
+        cb.status = ParticipantStatus::NotChecked;
+        cb.executable = VEHICLE_SIL_PROCESS_HELPER;
+        check.participants.push_back(cb);
+    }
+
+    RunLimits limits;
+    limits.poll = 5ms;
+    RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{}, limits);
+    plan.autonomous_batch_start = true;
+    plan.stop_at_ms = 30;
+    plan.stop_timeout_ms = 400;
+
+    std::mutex out_mu;
+    std::condition_variable out_cv;
+    bool b_ready = false;
+    bool saw_force_stop_log = false;
+    RunObservers observers;
+    observers.write_line = [&](std::string_view line) {
+        bool notify = false;
+        {
+            const std::lock_guard lock(out_mu);
+            if (line.find("[B] b_ready") != std::string_view::npos)
+            {
+                b_ready = true;
+                notify = true;
+            }
+            if (line.find("ending B by force (it did not respond to individual stop)") != std::string_view::npos)
+            {
+                saw_force_stop_log = true;
+                notify = true;
+            }
+        }
+        if (notify)
+        {
+            out_cv.notify_all();
+        }
+    };
+
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/true, {}, false);
+    controls.set_time_lock({});
+    attach_controller(controls.time(), controller, 10, std::nullopt);
+    RunOutcome outcome = planned_outcome(plan);
+    outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
+
+    control::Hub hub;
+    control::PeerHello helloB;
+    helloB.participant = "B";
+    helloB.incarnation = "inc-b-1";
+    helloB.max_pending = 16;
+    const control::ConnectionId connB = hub.agent_connected(std::move(helloB), std::make_shared<DummyLink>());
+
+    std::atomic<std::int64_t> clock_advance_ms{0};
+    std::atomic<int> post_sync_polls{0};
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({}, {});
+    RunCanRecorder can_recorder;
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
+    RunNotes notes(ctx, participants);
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    RunRecorder recorder(ctx, control, samples, can_recorder);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunWatch watch(
+        ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
+        [&] {
+            if (in_stop_sync.load(std::memory_order_acquire))
+            {
+                post_sync_polls.fetch_add(1, std::memory_order_acq_rel);
+            }
+            return std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(clock_advance_ms.load(std::memory_order_acquire));
+        },
+        &hub);
+
+    CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+    {
+        std::unique_lock lock(out_mu);
+        CHECK(out_cv.wait_for(lock, scaled_timeout(30s), [&] { return b_ready; }));
+    }
+    long pidB = 0;
+    {
+        std::ifstream in(pid_b_file);
+        in >> pidB;
+    }
+    CHECK(pidB > 0);
+
+#ifndef _WIN32
+    static std::atomic<pid_t> g_eperm_pid{0};
+    g_eperm_pid.store(inject_eperm ? static_cast<pid_t>(pidB) : 0, std::memory_order_release);
+    const process::detail::ScopedPosixKillHook eperm_hook([](pid_t p, int sig) noexcept -> int {
+        const pid_t target = g_eperm_pid.load(std::memory_order_acquire);
+        if (target > 0 && (p == target || p == -target) && (sig == SIGKILL || sig == 0))
+        {
+            errno = EPERM;
+            return -1;
+        }
+        return ::kill(p, sig);
+    });
+    struct ResetEpermPid
+    {
+        long pid = 0;
+        ~ResetEpermPid()
+        {
+            g_eperm_pid.store(0, std::memory_order_release);
+            if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) == 0)
+            {
+                static_cast<void>(::kill(static_cast<pid_t>(pid), SIGKILL));
+                int st = 0;
+                while (::waitpid(static_cast<pid_t>(pid), &st, WNOHANG) < 0 && errno == EINTR)
+                {
+                }
+            }
+        }
+    } reset_eperm{inject_eperm ? pidB : 0};
+#endif
+
+    vehicle_sil::unit::start_together(controller, {&peerA, &peerB}, scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(SimTime{}));
+    controls.set_phase(Phase::Running);
+    RunControlsAccess::open_peer_stop_intake(controls);
+
+    RunWatch::Watched watched;
+    std::thread watcher([&] { watched = watch.watch(controller); });
+
+    std::atomic<int> decisions{0};
+    std::atomic<int> completions{0};
+    std::promise<PeerStopDecision> decision_p;
+    auto decision_f = decision_p.get_future();
+    std::promise<PeerStopOutcome> complete_p;
+    auto complete_f = complete_p.get_future();
+
+    PeerStopRequest req;
+    req.participant = "B";
+    req.connection_id = connB;
+    req.incarnation = "inc-b-1";
+    req.on_decision = [&](const PeerStopDecision& d) {
+        if (decisions.fetch_add(1, std::memory_order_acq_rel) == 0)
+        {
+            decision_p.set_value(d);
+        }
+    };
+    req.on_complete = [&](const PeerStopOutcome& o) {
+        if (completions.fetch_add(1, std::memory_order_acq_rel) == 0)
+        {
+            complete_p.set_value(o);
+        }
+    };
+    CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+    CHECK(decision_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+    CHECK(decision_f.get().accepted);
+
+    if (cooperative_exit)
+    {
+        wait_os_process_exited_or_zombie(pidB);
+    }
+
+    // Resume into natural stop_at; AfterStopSync holds Controller with !controller_running() and
+    // !wait_until_finished(0ms).has_value() before Shutdown completes.
+    controller.resume();
+    CHECK(stop_sync_fut.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+
+    if (operator_stop_after_sync)
+    {
+        CHECK(controls.time()
+                  .apply(Command::make("stop"), "stdin", [&] { stops.request(stop_source::kStopCommand); })
+                  .accepted);
+        controls.publish();
+    }
+
+    // Advance synthetic clock past op.deadline while Controller is stopped awaiting Shutdown.
+    clock_advance_ms.store(1500, std::memory_order_release);
+    controller.runtime().wake_waiters();
+
+    if (inject_eperm)
+    {
+        CHECK(complete_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        const PeerStopOutcome outB = complete_f.get();
+        watcher.join();
+        release_stop_sync();
+        static_cast<void>(watch.settle(controller, watched));
+        peerA.stop("done");
+        peerB.stop("done");
+#ifndef _WIN32
+        g_eperm_pid.store(0, std::memory_order_release);
+        reset_eperm.pid = 0;
+#endif
+        std::exception_ptr cleanup_error;
+        participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK_EQ(decisions.load(std::memory_order_acquire), 1);
+        CHECK_EQ(completions.load(std::memory_order_acquire), 1);
+        CHECK(outB.completion == PeerStopCompletion::Failed);
+        CHECK(outB.reap_unconfirmed);
+        CHECK(watched.result.end == WatchEnd::Failed);
+        CHECK(outcome.end.failed_participant == "B");
+        CHECK(outcome.participants[1].reap_unconfirmed);
+        return;
+    }
+
+    if (!cooperative_exit)
+    {
+        {
+            std::unique_lock lock(out_mu);
+            CHECK(out_cv.wait_for(lock, scaled_timeout(30s), [&] { return saw_force_stop_log; }));
+        }
+        wait_os_process_exited_or_zombie(pidB);
+    }
+
+    // Advance past op.force_deadline while Hub and MonitorConnectedProbe still report B connected
+    // and Controller is still finishing Shutdown: RunWatch must not spuriously fail or busy-spin.
+    const int polls_before = post_sync_polls.load(std::memory_order_acquire);
+    clock_advance_ms.store(5000, std::memory_order_release);
+    controller.runtime().wake_waiters();
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return post_sync_polls.load(std::memory_order_acquire) >= polls_before + 4; }, 30s));
+    CHECK_EQ(completions.load(std::memory_order_acquire), 0);
+
+    release_stop_sync();
+    watcher.join();
+    CHECK(complete_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+    const PeerStopOutcome outB = complete_f.get();
+    static_cast<void>(watch.settle(controller, watched));
+    peerA.stop("done");
+    peerB.stop("done");
+
+    std::exception_ptr cleanup_error;
+    participants.end_children(true, 0, cleanup_error);
+    CHECK(!cleanup_error);
+
+    CHECK_EQ(decisions.load(std::memory_order_acquire), 1);
+    CHECK_EQ(completions.load(std::memory_order_acquire), 1);
+    CHECK(watched.result.end == WatchEnd::Ended);
+    CHECK(outcome.end.simulation == SimulationEnd::ReachedStopAt);
+    CHECK(outcome.end.failed_participant.empty());
+    CHECK(outB.completion == PeerStopCompletion::HandedOver);
+    CHECK(outB.forced == !cooperative_exit);
+    CHECK(!outB.reap_unconfirmed);
+    CHECK(!outcome.participants[1].reap_unconfirmed);
+
+    if (cooperative_exit)
+    {
+        CHECK(!outcome.participants[1].forced_individual_stop);
+        CHECK(outcome.participants[1].ending == Ending::Exited);
+        CHECK(outcome.participants[1].exit.has_value());
+        CHECK_EQ(outcome.participants[1].exit->code, 0);
+    }
+    else
+    {
+        CHECK(outcome.participants[1].forced_individual_stop);
+        CHECK(outcome.participants[1].ending == Ending::Killed);
+        const std::vector<Finding> findings = assess_run(outcome);
+        std::size_t errors = 0;
+        std::size_t forced_warnings = 0;
+        for (const Finding& f : findings)
+        {
+            if (f.severity == Severity::Error)
+            {
+                ++errors;
+            }
+            if (f.severity == Severity::Warning && f.code == "participant-forced-stop" && f.participant == "B")
+            {
+                ++forced_warnings;
+            }
+        }
+        CHECK_EQ(errors, std::size_t{0});
+        CHECK_EQ(forced_warnings, std::size_t{1});
+    }
+}
+
+} // namespace
+
+TEST_CASE(run_watch_reaps_active_individual_stop_across_natural_stop_without_spurious_post_reap_failure)
+{
+    check_active_stop_across_natural_end(NaturalStopReapCase::UnresponsiveForceReapPastForceDeadline);
+    check_active_stop_across_natural_end(NaturalStopReapCase::OperatorStopAfterFinalSync);
+    check_active_stop_across_natural_end(NaturalStopReapCase::CooperativeSelfExitPastConfirmDeadline);
+#ifndef _WIN32
+    check_active_stop_across_natural_end(NaturalStopReapCase::PosixForceStopError);
+#endif
 }

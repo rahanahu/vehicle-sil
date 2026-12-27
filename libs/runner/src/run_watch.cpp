@@ -560,6 +560,21 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         // stop_at_ms transition during drain/events is not judged under stale running == true.
         // (The time gate stands still in Running: a process that ends while the simulation is
         // paused fails the run as well.)
+        const auto step_active_stop_while_stopping = [&](std::chrono::steady_clock::time_point wall_now) {
+            if (ctx_.plan.autonomous_batch_start && hub_ != nullptr &&
+                participants_.has_active_peer_stop() && !interrupt_pending() &&
+                !controller.wait_until_finished(std::chrono::milliseconds(0)).has_value())
+            {
+                auto step = participants_.step_active_peer_stop(controller, *hub_, wall_now);
+                if (step.completed_outcome)
+                {
+                    processFailed = step.completed_outcome->completion == PeerStopCompletion::Failed;
+                    complete_peer_stop(step, controller);
+                    return processFailed;
+                }
+            }
+            return false;
+        };
         if (!controller_running())
         {
             // It moved again just before it stopped (a simulation that ends soon after).
@@ -568,9 +583,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             {
                 out_.say(line);
             }
-            // Stopping: the ends of the processes are looked at after the simulation's end
-            // (RunParticipants::end_children()), so that they come after it in the output.
-            return false;
+            // While SIL Kit waits for all connected participants to reply during stop/shutdown,
+            // an accepted individual stop whose target stopped responding still has to be reaped
+            // at its deadline so its open socket cannot block shutdown indefinitely.
+            return step_active_stop_while_stopping(now);
         }
         if (const std::string line = stand_still_.look(
                 sim_ms(controller, time), time.paused,
@@ -625,7 +641,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (!controller_running())
         {
-            return false;
+            return step_active_stop_while_stopping(now);
         }
         if (fault_sim_.active())
         {
@@ -689,6 +705,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                         record_failed_peer(step.failed_peer);
                         return true;
                     }
+                }
+                else if (!controller_running())
+                {
+                    return step_active_stop_while_stopping(now);
                 }
             }
             else if (RunControlsAccess::has_pending_peer_stop(ctx_.controls))
@@ -919,27 +939,38 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         if (ctx_.scenario == nullptr)
         {
             std::chrono::milliseconds wait_timeout = timeout;
-            // After natural stop wins, neither a pending request nor an expired
-            // individual deadline can make progress until control is handed over.
-            const bool peer_ops = ctx_.plan.autonomous_batch_start && controller_running();
+            const bool running = controller_running();
+            // After natural stop wins, pending requests and optional exit checks wait for
+            // handover, while an already accepted individual stop still enforces its reap
+            // deadline if an unresponsive peer is blocking SIL Kit's shutdown barrier.
+            const bool peer_ops = ctx_.plan.autonomous_batch_start && running;
+            const bool active_stop_during_stop =
+                ctx_.plan.autonomous_batch_start && hub_ != nullptr && !running &&
+                participants_.has_active_peer_stop() && !interrupt_pending();
             std::optional<std::chrono::steady_clock::time_point> op_deadline = participants_.active_peer_stop_deadline();
-            const bool optional_reaping = participants_.earliest_optional_reap_deadline().has_value();
-            if (const auto opt_dl = participants_.earliest_optional_reap_deadline())
+            const bool optional_reaping = peer_ops && participants_.earliest_optional_reap_deadline().has_value();
+            if (peer_ops)
             {
-                op_deadline = op_deadline ? std::min(*op_deadline, *opt_dl) : *opt_dl;
+                if (const auto opt_dl = participants_.earliest_optional_reap_deadline())
+                {
+                    op_deadline = op_deadline ? std::min(*op_deadline, *opt_dl) : *opt_dl;
+                }
             }
-            if (peer_ops && op_deadline && !global_stop_claimed())
+            if (((peer_ops && !global_stop_claimed()) || active_stop_during_stop) && op_deadline)
             {
+                const bool confirming = participants_.active_peer_stop_confirming() || optional_reaping;
                 const auto now_wall = now_();
                 if (now_wall >= *op_deadline)
                 {
-                    wait_timeout = std::chrono::milliseconds(0);
+                    wait_timeout = (active_stop_during_stop && confirming)
+                                       ? std::min(wait_timeout, std::chrono::milliseconds(25))
+                                       : std::chrono::milliseconds(0);
                 }
                 else
                 {
                     const auto rem = std::chrono::ceil<std::chrono::milliseconds>(*op_deadline - now_wall);
                     wait_timeout = std::min(wait_timeout, std::max(rem, std::chrono::milliseconds(1)));
-                    if (participants_.active_peer_stop_confirming() || optional_reaping)
+                    if (confirming)
                     {
                         wait_timeout = std::min(wait_timeout, std::chrono::milliseconds(25));
                     }
