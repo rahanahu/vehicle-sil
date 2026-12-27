@@ -575,12 +575,15 @@ private:
     {
         std::size_t participant = 0;
         bool has_sample_at_from = false;                ///< non-beside: true if step_at_or_before(from) was observed when watch opened
-        std::uint64_t grid_samples_in_window = 0;       ///< distinct on-grid samples in [from, until] (beside) or (from, until] (non-beside)
+        std::uint64_t grid_samples_in_window = 0;       ///< distinct on-grid samples in [segment_from, until], [from, until] (beside), or (from, until] (non-beside)
         std::optional<SimTime> last_counted_time{};     ///< deduplicates duplicate/same-t samples
         bool seq_gap_in_window = false;
         std::optional<SimTime> seq_gap_at{};
         std::uint64_t seq_gap_from = 0;
         std::uint64_t seq_gap_to = 0;
+        std::string prior_incomplete_code{};            ///< latched incomplete code ("scenario-missing-sample" or "scenario-first-step-unobserved"); never cleared
+        std::string prior_missing_message{};            ///< latched at Disconnect/off-grid reconnect if coverage was broken; never cleared
+        std::optional<SimTime> segment_from{};          ///< set to t_reconn on reconnect/restart so post-reconnect coverage checks closed [t_reconn, hi]
     };
     struct Watch
     {

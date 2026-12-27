@@ -1803,3 +1803,680 @@ TEST_CASE(scenario_every_step_cross_participant_and_write_first_step_separation)
         CHECK(eng.run().steps[1].message.find("no observed first step time") != std::string::npos);
     }
 }
+
+TEST_CASE(scenario_every_step_pre_disconnect_missing_sample_survives_restart_and_reconnect)
+{
+    ScenarioCatalog cat;
+    cat.push_back(CatalogParticipant{"EcuA", "", 10ms, model_variables()});
+    cat.push_back(CatalogParticipant{"EcuB", "", 100ms, model_variables()});
+
+    const auto make_wait_yaml = [](bool is_wait, const std::string& expr, std::int64_t ms) {
+        return is_wait ? "  - at_ms: 0\n    wait_until: { " + expr + " }\n    timeout_ms: " + std::to_string(ms) + "\n"
+                       : "  - at_ms: 0\n    expect: { " + expr + " }\n    within_ms: " + std::to_string(ms) + "\n";
+    };
+
+    // 1. Pre-disconnect dropped cycle (both sequence-jump and timestamp-only seq==0) before 250ms disconnect
+    //    and 305ms same-name restart (seq==1, level==42) -> Incomplete; complete pre-disconnect control -> Passed at 305ms.
+    for (const bool is_wait : {true, false})
+    {
+        const Scenario sc = read(kHead + make_wait_yaml(is_wait, "EcuB.level: 42", 500), cat);
+        const std::size_t ecub = participant_index(sc, "EcuB");
+
+        // 1a. Missing 100ms (seq 1 -> 3) -> Incomplete (scenario-missing-sample).
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            // 100ms dropped
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+
+        // 1b. Control: 100ms present -> Passed at 305ms (disconnected [250ms, 305ms) is never missing).
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().steps[0].status == StepStatus::Passed);
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(305ms)));
+        }
+
+        // 1c. Timestamp-only (seq == 0) with 100ms omitted before disconnect -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 0, 0));
+            // 100ms omitted
+            eng.sample(ecub, make_snap(at(200ms), 0, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        }
+
+        // 1d. Timestamp-only (seq == 0) with 100ms omitted and 200ms sample tying with 200ms disconnect -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 0, 0));
+            // 100ms omitted; 200ms arrives at the exact disconnect timestamp and must not mask the 100ms drop.
+            eng.sample(ecub, make_snap(at(200ms), 0, 0));
+            eng.peer_disconnected(ecub, at(200ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+        }
+
+        // 1e. Missing sample at `from` (0ms dropped) before disconnect + restart -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            // 0ms dropped
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+        }
+
+        // 2. Non-matching through timeout (500ms):
+        // 2a. Pre-disconnect missing + complete post-restart (305ms, 405ms) -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            // 100ms dropped
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 0));
+            eng.sample(ecub, make_snap(at(405ms), 2, 0));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        }
+
+        // 2b. Complete pre-disconnect + disconnect [250ms, 305ms) + complete post-restart -> Failed (timeout).
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 0));
+            eng.sample(ecub, make_snap(at(405ms), 2, 0));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].status == StepStatus::Failed);
+            CHECK(eng.run().steps[0].code == (is_wait ? "scenario-timeout" : "scenario-failed"));
+        }
+
+        // 2c. Complete pre-disconnect + post-restart drop (405ms omitted) -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 0));
+            // 405ms dropped
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+        }
+
+        // 3. Same-generation reconnect (seq > 1):
+        // 3a. Complete pre-disconnect + disconnect [150ms, 300ms) + reconnect at 300ms (seq 4, val 42) -> Passed.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.peer_disconnected(ecub, at(150ms));
+            // 200ms fell inside [150ms, 300ms) disconnect and must NOT be treated as missing.
+            eng.sample(ecub, make_snap(at(300ms), 4, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(300ms)));
+        }
+
+        // 3b. Same-generation reconnect non-matching through timeout with complete segments -> Failed (timeout).
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.peer_disconnected(ecub, at(150ms));
+            eng.sample(ecub, make_snap(at(300ms), 4, 0));
+            eng.sample(ecub, make_snap(at(400ms), 5, 0));
+            eng.sample(ecub, make_snap(at(500ms), 6, 0));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].code == (is_wait ? "scenario-timeout" : "scenario-failed"));
+        }
+
+        // 3c. Same-generation reconnect after pre-disconnect drop -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            // 100ms dropped
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(300ms), 4, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+        }
+
+        // 3d. Same-generation reconnect with post-reconnect drop (400ms omitted) -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc, 10ms, port);
+            eng.begin(connected_peers(sc, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.peer_disconnected(ecub, at(150ms));
+            eng.sample(ecub, make_snap(at(300ms), 4, 0));
+            // 400ms dropped
+            eng.sample(ecub, make_snap(at(500ms), 6, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+        }
+
+        // 4. Multiple disconnect/restart cycles: drop in 2nd segment (305ms omitted) before 2nd disconnect -> Incomplete;
+        //    complete 2nd segment control -> Passed at 505ms.
+        for (const bool drop_second_segment : {true, false})
+        {
+            const Scenario sc_multi = read(kHead + make_wait_yaml(is_wait, "EcuB.level: 42", 600), cat);
+            const std::size_t ecub_m = participant_index(sc_multi, "EcuB");
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_multi, 10ms, port);
+            eng.begin(connected_peers(sc_multi, at(0ms)));
+            eng.sample(ecub_m, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub_m, make_snap(at(100ms), 2, 0));
+            eng.peer_disconnected(ecub_m, at(150ms));
+            eng.sample(ecub_m, make_snap(at(205ms), 1, 0));
+            if (!drop_second_segment)
+            {
+                eng.sample(ecub_m, make_snap(at(305ms), 2, 0));
+            }
+            eng.sample(ecub_m, make_snap(at(405ms), 0, 0)); // seq==0 checks grid-count path on 2nd segment too
+            eng.peer_disconnected(ecub_m, at(450ms));
+            eng.sample(ecub_m, make_snap(at(505ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 620; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            if (drop_second_segment)
+            {
+                CHECK(eng.run().status == ScenarioStatus::Incomplete);
+                CHECK(eng.run().code == "scenario-missing-sample");
+            }
+            else
+            {
+                CHECK(eng.run().status == ScenarioStatus::Passed);
+                CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(505ms)));
+            }
+        }
+
+        // 5. AsSent mode preserved: pre-disconnect drop + restart 42 still passes at 305ms.
+        {
+            const Scenario sc_as_sent =
+                read("vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n" + make_wait_yaml(is_wait, "EcuB.level: 42", 500),
+                     cat);
+            const std::size_t ecub_a = participant_index(sc_as_sent, "EcuB");
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_as_sent, 10ms, port);
+            eng.begin(connected_peers(sc_as_sent, at(0ms)));
+            eng.sample(ecub_a, make_snap(at(0ms), 1, 0));
+            // 100ms dropped
+            eng.sample(ecub_a, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub_a, at(250ms));
+            eng.sample(ecub_a, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(305ms)));
+        }
+    }
+
+    // 6. Normal NG preserved: observed anomaly before disconnect or after restart fails immediately as Failed.
+    {
+        // 6a. Anomaly at 200ms after a dropped 100ms before disconnect -> Failed at 200ms.
+        const Scenario sc_hold = read(kHead +
+                                          "  - at_ms: 0\n"
+                                          "    expect: { EcuB.level: 0 }\n"
+                                          "    hold_for_ms: 500\n",
+                                      cat);
+        const std::size_t ecub = participant_index(sc_hold, "EcuB");
+        ImmediateAppliedPort port;
+        ScenarioEngine eng(sc_hold, 10ms, port);
+        eng.begin(connected_peers(sc_hold, at(0ms)));
+        eng.sample(ecub, make_snap(at(0ms), 1, 0));
+        // 100ms dropped
+        eng.sample(ecub, make_snap(at(200ms), 3, 99)); // fresh anomaly before 250ms disconnect
+        eng.peer_disconnected(ecub, at(250ms));
+        eng.sample(ecub, make_snap(at(305ms), 1, 0));
+
+        for (std::int64_t ms = 0; ms <= 520; ms += 10)
+        {
+            if (eng.tick(at(std::chrono::milliseconds(ms))))
+            {
+                break;
+            }
+        }
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].code == "scenario-failed");
+        CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(200ms)));
+    }
+    {
+        // 6b. Anomaly after restart on subsequent hold_for_ms -> Failed at 405ms.
+        const Scenario sc_after = read(kHead +
+                                           "  - at_ms: 0\n"
+                                           "    wait_until: { EcuB.level: 42 }\n"
+                                           "    timeout_ms: 500\n"
+                                           "  - after_ms: 0\n"
+                                           "    expect: { EcuB.level: 42 }\n"
+                                           "    hold_for_ms: 150\n",
+                                       cat);
+        const std::size_t ecub = participant_index(sc_after, "EcuB");
+        ImmediateAppliedPort port;
+        ScenarioEngine eng(sc_after, 10ms, port);
+        eng.begin(connected_peers(sc_after, at(0ms)));
+        eng.sample(ecub, make_snap(at(0ms), 1, 0));
+        eng.sample(ecub, make_snap(at(100ms), 2, 0));
+        eng.sample(ecub, make_snap(at(200ms), 3, 0));
+        eng.peer_disconnected(ecub, at(250ms));
+        eng.sample(ecub, make_snap(at(305ms), 1, 42));
+        eng.sample(ecub, make_snap(at(405ms), 2, 99)); // post-restart anomaly
+
+        for (std::int64_t ms = 0; ms <= 520; ms += 10)
+        {
+            if (eng.tick(at(std::chrono::milliseconds(ms))))
+            {
+                break;
+            }
+        }
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.run().steps[1].status == StepStatus::Failed);
+        CHECK(eng.run().steps[1].code == "scenario-failed");
+        CHECK(eng.run().steps[1].at == std::optional<SimTime>(at(405ms)));
+    }
+
+    // 7. Multi-participant isolation: EcuA (10ms) + EcuB (100ms).
+    {
+        const Scenario sc_multi = read(kHead + make_wait_yaml(true, "EcuA.level: 1, EcuB.level: 42", 500), cat);
+        const std::size_t ecua = participant_index(sc_multi, "EcuA");
+        const std::size_t ecub = participant_index(sc_multi, "EcuB");
+
+        enum class MultiCase { BothClean, DropEcuBBeforeDisconnect, DropEcuAWhileEcuBRestarts };
+        for (const MultiCase mc : {MultiCase::BothClean, MultiCase::DropEcuBBeforeDisconnect,
+                                   MultiCase::DropEcuAWhileEcuBRestarts})
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_multi, 10ms, port);
+            eng.begin(connected_peers(sc_multi, at(0ms)));
+
+            std::uint64_t seqA = 0;
+            for (std::int64_t ms = 0; ms <= 320; ms += 10)
+            {
+                ++seqA;
+                if (mc == MultiCase::DropEcuAWhileEcuBRestarts && ms == 100)
+                {
+                    continue;
+                }
+                eng.sample(ecua, make_snap(at(std::chrono::milliseconds(ms)), seqA, ms >= 310 ? 1 : 0));
+            }
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            if (mc != MultiCase::DropEcuBBeforeDisconnect)
+            {
+                eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            }
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            if (mc == MultiCase::BothClean)
+            {
+                CHECK(eng.run().status == ScenarioStatus::Passed);
+                CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(310ms)));
+            }
+            else
+            {
+                CHECK(eng.run().status == ScenarioStatus::Incomplete);
+                CHECK(eng.run().code == "scenario-missing-sample");
+                if (mc == MultiCase::DropEcuBBeforeDisconnect)
+                {
+                    CHECK(eng.run().message.find("'EcuB'") != std::string::npos);
+                }
+                else
+                {
+                    CHECK(eng.run().message.find("'EcuA'") != std::string::npos);
+                }
+            }
+        }
+    }
+
+    // 8. Post-reconnect off-grid sample without seq == 1 (including dropped post-restart seq == 1):
+    //    must report Incomplete (scenario-missing-sample) for both matching and non-matching values,
+    //    never corrupt Failed with 0 failed conditions.
+    for (const bool is_wait : {true, false})
+    {
+        // 8a. Shifted restart where 305ms (seq == 1) was dropped and 405ms (seq == 2, val == 42 or 0) arrives.
+        const Scenario sc_450 = read(kHead + make_wait_yaml(is_wait, "EcuB.level: 42", 450), cat);
+        const std::size_t ecub = participant_index(sc_450, "EcuB");
+        for (const std::int64_t val : {std::int64_t{42}, std::int64_t{0}})
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_450, 10ms, port);
+            eng.begin(connected_peers(sc_450, at(0ms)));
+            eng.sample(ecub, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.peer_disconnected(ecub, at(150ms));
+            eng.sample(ecub, make_snap(at(405ms), 2, val));
+
+            for (std::int64_t ms = 0; ms <= 470; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+
+        // 8b. Same-generation off-grid reconnect (305ms seq == 4 val == 42) with timeout_ms: 350 -> Incomplete.
+        {
+            const Scenario sc_350 = read(kHead + make_wait_yaml(is_wait, "EcuB.level: 42", 350), cat);
+            const std::size_t ecub_s = participant_index(sc_350, "EcuB");
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_350, 10ms, port);
+            eng.begin(connected_peers(sc_350, at(0ms)));
+            eng.sample(ecub_s, make_snap(at(0ms), 1, 0));
+            eng.sample(ecub_s, make_snap(at(100ms), 2, 0));
+            eng.peer_disconnected(ecub_s, at(150ms));
+            eng.sample(ecub_s, make_snap(at(305ms), 4, 42));
+
+            for (std::int64_t ms = 0; ms <= 370; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        }
+    }
+
+    // 9. Pre-disconnect unobserved first_step (first_step == nullopt):
+    //    if samples arrived before disconnect without observing seq == 1, restart seq == 1 cannot erase it;
+    //    if zero samples arrived before disconnect, clean seq == 1 restart still passes.
+    for (const bool is_wait : {true, false})
+    {
+        const Scenario sc_u = read(kHead + make_wait_yaml(is_wait, "EcuB.level: 42", 500), cat);
+        const std::size_t ecub = participant_index(sc_u, "EcuB");
+
+        // 9a. 100ms (seq == 2), 200ms (seq == 3), disconnect 250ms, restart 305ms (seq == 1, val == 42) -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_u, 10ms, port);
+            eng.begin(connected_peers(sc_u, std::nullopt));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-first-step-unobserved");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+            CHECK(eng.run().steps[0].code == "scenario-first-step-unobserved");
+        }
+
+        // 9b. seq == 0 drop before disconnect with first_step == nullopt + restart 305ms (seq == 1, val == 42) -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_u, 10ms, port);
+            eng.begin(connected_peers(sc_u, std::nullopt));
+            eng.sample(ecub, make_snap(at(0ms), 0, 0));
+            // 100ms dropped
+            eng.sample(ecub, make_snap(at(200ms), 0, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-first-step-unobserved");
+        }
+
+        // 9c. Unobserved first_step samples before disconnect + non-matching post-restart through timeout -> Incomplete.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_u, 10ms, port);
+            eng.begin(connected_peers(sc_u, std::nullopt));
+            eng.sample(ecub, make_snap(at(100ms), 2, 0));
+            eng.sample(ecub, make_snap(at(200ms), 3, 0));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 0));
+            eng.sample(ecub, make_snap(at(405ms), 2, 0));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-first-step-unobserved");
+        }
+
+        // 9d. Control: zero samples before disconnect with first_step == nullopt + clean seq == 1 restart -> Passed.
+        {
+            ImmediateAppliedPort port;
+            ScenarioEngine eng(sc_u, 10ms, port);
+            eng.begin(connected_peers(sc_u, std::nullopt));
+            eng.peer_disconnected(ecub, at(250ms));
+            eng.sample(ecub, make_snap(at(305ms), 1, 42));
+
+            for (std::int64_t ms = 0; ms <= 520; ms += 10)
+            {
+                if (eng.tick(at(std::chrono::milliseconds(ms))))
+                {
+                    break;
+                }
+            }
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(305ms)));
+        }
+    }
+
+    // 10. Post-reconnect segment_from combined with stopped_at(P) (final_boundary == true, until == P):
+    //     clean post-restart segment -> Failed (timeout); post-restart drop -> Incomplete (scenario-missing-sample).
+    for (const bool drop_post_restart : {false, true})
+    {
+        const Scenario sc_stop = read(kHead + make_wait_yaml(true, "EcuB.level: 42", 500), cat);
+        const std::size_t ecub = participant_index(sc_stop, "EcuB");
+        ImmediateAppliedPort port;
+        ScenarioEngine eng(sc_stop, 10ms, port, {}, nullptr, at(500ms));
+        eng.begin(connected_peers(sc_stop, at(0ms)));
+        eng.sample(ecub, make_snap(at(0ms), 1, 0));
+        eng.sample(ecub, make_snap(at(100ms), 2, 0));
+        eng.sample(ecub, make_snap(at(200ms), 3, 0));
+        eng.peer_disconnected(ecub, at(250ms));
+        eng.sample(ecub, make_snap(at(305ms), 1, 0));
+        if (!drop_post_restart)
+        {
+            eng.sample(ecub, make_snap(at(405ms), 2, 0));
+        }
+
+        for (std::int64_t ms = 0; ms < 500; ms += 10)
+        {
+            CHECK(!eng.tick(at(std::chrono::milliseconds(ms))));
+        }
+        eng.stopped_at(at(500ms));
+        if (!drop_post_restart)
+        {
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].code == "scenario-timeout");
+            CHECK(eng.run().steps[0].at == std::optional<SimTime>(at(500ms)));
+        }
+        else
+        {
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().code == "scenario-missing-sample");
+            CHECK(eng.run().steps[0].status == StepStatus::Unfinished);
+        }
+    }
+}
