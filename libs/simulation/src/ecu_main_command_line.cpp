@@ -119,6 +119,7 @@ std::string usage(const std::string& program, const EcuMainOptions& options)
            "       " + pad + "                      [--j1939-node <network>=<setting>:<value>[,...]]...\n"
            "       " + pad + "                      [--sample-every-step]\n"
            "       " + pad + "                      [--autonomous-batch-start]\n"
+           "       " + pad + "                      [--autonomous-late-join]\n"
            "       " + pad + "                      [--initial-inputs <path>]\n"
            "       " + pad + " --local --run-for-ms <ms> [--name <name>]\n"
            "       " + pad + " --help\n"
@@ -146,6 +147,8 @@ std::string usage(const std::string& program, const EcuMainOptions& options)
            "                          gives it to the ECUs whose values a scenario reads\n"
            "  --autonomous-batch-start  with --registry-uri: join as an autonomous virtual-time participant\n"
            "                          and hold initial CommunicationReady until SimulationController is ready\n"
+           "  --autonomous-late-join  with --registry-uri: join an already-running simulation as an autonomous\n"
+           "                          virtual-time participant once SimulationController is Running\n"
            "  --initial-inputs <path> with --registry-uri (without --no-control): apply startup input values\n"
            "                          from a binary control command file before the first step\n"
            "  --local                 run this ECU alone on local virtual buses, for --run-for-ms\n"
@@ -217,6 +220,10 @@ CommandLine parse(const std::vector<std::string_view>& args)
         else if (arg == ecu_executable::kAutonomousBatchStartArgument)
         {
             c.autonomous_batch_start = true;
+        }
+        else if (arg == ecu_executable::kAutonomousLateJoinArgument)
+        {
+            c.autonomous_late_join = true;
         }
         else if (arg == "--registry-uri")
         {
@@ -387,6 +394,19 @@ CommandLine parse(const std::vector<std::string_view>& args)
                                "--autonomous-batch-start out"
                              : "--autonomous-batch-start is for --registry-uri: --local runs the ECU alone on local "
                                "virtual buses, without SIL Kit; leave --autonomous-batch-start out");
+    }
+    if (c.autonomous_late_join && !c.registry_uri)
+    {
+        throw UsageError(c.describe
+                             ? "--autonomous-late-join is for --registry-uri: --describe runs nothing; leave "
+                               "--autonomous-late-join out"
+                             : "--autonomous-late-join is for --registry-uri: --local runs the ECU alone on local "
+                               "virtual buses, without SIL Kit; leave --autonomous-late-join out");
+    }
+    if (c.autonomous_batch_start && c.autonomous_late_join)
+    {
+        throw UsageError("--autonomous-batch-start and --autonomous-late-join exclude each other: give at most one of "
+                         "them");
     }
     if (const std::string error = ecu_executable::j1939_node_arguments_error(c.j1939_nodes); !error.empty())
     {

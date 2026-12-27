@@ -33,6 +33,7 @@ struct CommandLine
     bool no_control = false;
     bool sample_every_step = false;      ///< --sample-every-step
     bool autonomous_batch_start = false; ///< --autonomous-batch-start
+    bool autonomous_late_join = false;   ///< --autonomous-late-join
     std::optional<std::string> registry_uri;
     std::optional<std::string> name;
     std::optional<std::string> silkit_config;

@@ -57,6 +57,7 @@ The last word that `last_word_wait` waits on tells the launcher about cancelled 
 | `--map-network <simulation name>=<executable name>` | Only with `--registry-uri`. Connects the network that the ECU's code created as `<executable name>` to the SIL Kit network `<simulation name>` (see [Renaming networks](#renaming-networks---map-network)). |
 | `--j1939-node <network>=<settings>` | Only with `--registry-uri`. Changes the address and NAME fields of a J1939 node of the ECU for this run (see [Changing J1939 node addresses and NAMEs](#changing-j1939-node-addresses-and-names---j1939-node)). |
 | `--sample-every-step` | Only with `--registry-uri`. Sends the values of the ECU's variables after every ECU step, whatever the code's `sample_period` is (see [Exposing variables](#exposing-variables---registry-uri)). |
+| `--autonomous-late-join` | Only with `--registry-uri` (cannot be combined with `--autonomous-batch-start`). Joins an already-running simulation as an autonomous virtual-time participant once `SimulationController` is `Running`. |
 | `--initial-inputs <path>` | Only with `--registry-uri` (without `--no-control`). Applies startup input values from a binary `control::wire` command file once during setup, before the standard control transport starts and before the first step. |
 | `--local --run-for-ms <ms>` | Runs this ECU alone on in-process virtual buses for `<ms>` milliseconds of virtual time (an integer of 1 or more). |
 | `--name <name>` | Participant name used instead of `EcuMainOptions::name` (ASCII or UTF-8). |
@@ -110,7 +111,7 @@ The following give exit code 4. The ECU starts nothing and writes the usage to s
 | An argument given twice | `--map-network` and `--j1939-node` are exceptions (see [Renaming networks](#renaming-networks---map-network) and [Changing J1939 node addresses and NAMEs](#changing-j1939-node-addresses-and-names---j1939-node)). |
 | An error in the value of `--map-network` | See [Renaming networks](#renaming-networks---map-network). |
 | An error in the value of `--j1939-node`, or 2 of them that clash | See [Changing J1939 node addresses and NAMEs](#changing-j1939-node-addresses-and-names---j1939-node). |
-| `--map-network`, `--j1939-node`, `--sample-every-step` or `--initial-inputs` without `--registry-uri` | `--initial-inputs` is also rejected with `--no-control`. |
+| `--map-network`, `--j1939-node`, `--sample-every-step`, `--autonomous-batch-start`, `--autonomous-late-join` or `--initial-inputs` without `--registry-uri` | `--autonomous-batch-start` and `--autonomous-late-join` also exclude each other; `--initial-inputs` is also rejected with `--no-control`. |
 | `--local` without `--run-for-ms`, or `--run-for-ms` without `--local` | |
 | `--start-timeout-ms` without `--registry-uri` | |
 | A `--run-for-ms` or `--start-timeout-ms` that is not an integer, is 0 or exceeds 10^12 | |
@@ -528,7 +529,7 @@ A reader rejects an unknown version and ignores unknown keys. An unknown value o
 | `control.wire_version` | The message format version (an integer) |
 | `control.wire_revision` | The revision of that format the executable writes (an integer). A launcher of another revision of the same version reads and writes the variables as usual; the check notes an older executable (`control-link-revision`), because what later revisions added does not arrive from it (revision 1: the availability of the variables) |
 | `control.sample_period_ns` | How often the control agent samples its variables, in integer nanoseconds (`AgentOptions::sample_period`; `0`: every step; `null` if not reported). The check notes an ECU whose step is shorter than this positive period (`coarse-sample-period`) |
-| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. `"initial-inputs"`: it accepts `--initial-inputs` (included only when `control` is non-null; omitted with `--no-control` or an application-attached transport). `"vector-xl-direct"`: opt-in declaration (`EcuMainOptions::vector_xl_direct = true`) indicating a paired direct Vector XL executable contract (does not imply Vector XL DLL or hardware availability; omitted on general ECUs) |
+| `features` | Array of the names (strings) of the arguments and behaviors that this executable accepts from or announces to the program that starts it. `"map-network"`: it accepts `--map-network`. `"j1939-node"`: it accepts `--j1939-node`. `"sample-every-step"`: it accepts `--sample-every-step`. `"describe-availability"`: its `--describe` writes `"reports_availability": true` on variables that report their availability. `"autonomous-batch-start"`: it accepts `--autonomous-batch-start`. `"autonomous-late-join"`: it accepts `--autonomous-late-join`. `"initial-inputs"`: it accepts `--initial-inputs` (included only when `control` is non-null; omitted with `--no-control` or an application-attached transport). `"vector-xl-direct"`: opt-in declaration (`EcuMainOptions::vector_xl_direct = true`) indicating a paired direct Vector XL executable contract (does not imply Vector XL DLL or hardware availability; omitted on general ECUs) |
 
 How to read JSON in which a key is missing:
 
@@ -661,6 +662,7 @@ Example: the output of `vehicle_sil_engine_ecu --describe`. The CTest test `ecu_
     "sample-every-step",
     "describe-availability",
     "autonomous-batch-start",
+    "autonomous-late-join",
     "initial-inputs"
   ]
 }

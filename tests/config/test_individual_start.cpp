@@ -154,6 +154,8 @@ TEST_CASE(peer_start_config_standalone_peer_checks_reserved_arguments_including_
         {", '{{name}}'", true, ""},
         {", --initial-inputs, init.bin", false, "launcher-argument"},
         {", --initial-inputs=init.bin", false, "launcher-argument"},
+        {", --autonomous-late-join", false, "launcher-argument"},
+        {", --autonomous-late-join=1", false, "launcher-argument"},
         {", --name, Other", false, "launcher-argument"},
         {", --map-network, Bus=CAN0", false, "launcher-argument"},
         {", --j1939-node, Bus=address:0x10", false, "launcher-argument"},
@@ -788,6 +790,24 @@ TEST_CASE(peer_start_config_scoped_c_plan_conflicts_occupancy_and_strict_warning
                   make_described("D", 10ms, {},
                                  {std::string(ecu_executable::kFeatureMapNetwork),
                                   std::string(ecu_executable::kFeatureInitialInputs)}))
+                  .ready());
+
+        // Older binary lacking "autonomous-late-join" is rejected pre-spawn with feature-unsupported.
+        IndividualStartTarget with_late_join{"D", &target_d};
+        with_late_join.required_features = {std::string(ecu_executable::kFeatureAutonomousLateJoin)};
+        CHECK(has_code(evaluate_individual_start(
+                           ctx, with_late_join, target_d, false,
+                           make_described("D", 10ms, {},
+                                          {std::string(ecu_executable::kFeatureMapNetwork),
+                                           std::string(ecu_executable::kFeatureAutonomousBatchStart)}))
+                           .findings,
+                       "feature-unsupported", Severity::Error));
+        CHECK(evaluate_individual_start(
+                  ctx, with_late_join, target_d, false,
+                  make_described("D", 10ms, {},
+                                 {std::string(ecu_executable::kFeatureMapNetwork),
+                                  std::string(ecu_executable::kFeatureAutonomousBatchStart),
+                                  std::string(ecu_executable::kFeatureAutonomousLateJoin)}))
                   .ready());
     }
 

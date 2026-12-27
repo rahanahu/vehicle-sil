@@ -61,13 +61,18 @@ TEST_CASE(j1939_node_argument_names_are_fixed)
 {
     CHECK(vehicle_sil::ecu_executable::kJ1939NodeArgument == "--j1939-node");
     CHECK(vehicle_sil::ecu_executable::kFeatureJ1939Node == "j1939-node");
-    // The launcher gives it (j1939_nodes in the configuration), so a command of the configuration may not have it.
-    bool given = false;
+    CHECK(vehicle_sil::ecu_executable::kAutonomousLateJoinArgument == "--autonomous-late-join");
+    CHECK(vehicle_sil::ecu_executable::kFeatureAutonomousLateJoin == "autonomous-late-join");
+    // The launcher gives these, so a command of the configuration may not have them.
+    bool given_j1939 = false;
+    bool given_late_join = false;
     for (const auto argument : vehicle_sil::ecu_executable::kLauncherArguments)
     {
-        given = given || argument == vehicle_sil::ecu_executable::kJ1939NodeArgument;
+        given_j1939 = given_j1939 || argument == vehicle_sil::ecu_executable::kJ1939NodeArgument;
+        given_late_join = given_late_join || argument == vehicle_sil::ecu_executable::kAutonomousLateJoinArgument;
     }
-    CHECK(given);
+    CHECK(given_j1939);
+    CHECK(given_late_join);
 }
 
 TEST_CASE(j1939_node_argument_is_read_back_as_it_was_written)

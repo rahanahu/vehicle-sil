@@ -354,6 +354,7 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
             silkit.registry_uri = *c.registry_uri;
             silkit.controller = false;
             silkit.autonomous_batch_start = c.autonomous_batch_start;
+            silkit.autonomous_late_join = c.autonomous_late_join;
             silkit.start_timeout = c.start_timeout.value_or(kDefaultStartTimeout);
             bool renames = false;
             for (const auto& [simulation, executable] : c.network_map)
@@ -370,7 +371,8 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
             {
                 silkit.participant_configuration = silkit_configuration(*c.silkit_config, name, *c.registry_uri, renames);
             }
-            const bool cooperative_stop_stdin = c.autonomous_batch_start && env_cooperative_stop_stdin;
+            const bool cooperative_stop_stdin =
+                (c.autonomous_batch_start || c.autonomous_late_join) && env_cooperative_stop_stdin;
             const detail::ScopedCooperativeStopStdin cooperative_stop_guard(cooperative_stop_stdin);
             sim.emplace(silkit);
             stop_on_signal.emplace(name);
@@ -533,7 +535,8 @@ int ecu_main(int argc, const char* const* argv, const EcuMainOptions& options, c
                                  std::string(ecu_executable::kFeatureJ1939Node),
                                  std::string(ecu_executable::kFeatureSampleEveryStep),
                                  std::string(ecu_executable::kFeatureDescribeAvailability),
-                                 std::string(ecu_executable::kFeatureAutonomousBatchStart)};
+                                 std::string(ecu_executable::kFeatureAutonomousBatchStart),
+                                 std::string(ecu_executable::kFeatureAutonomousLateJoin)};
         if (description.control.has_value())
         {
             description.features.emplace_back(ecu_executable::kFeatureInitialInputs);
