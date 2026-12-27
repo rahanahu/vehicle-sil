@@ -144,6 +144,22 @@ constexpr int kStopDefault = -2;
 volatile std::sig_atomic_t g_stop_code = kStopDefault;
 std::atomic<bool> g_clean_stop_exit_zero{false};
 volatile const char g_test_binary_stamp[] = "VEHICLE_SIL_TEST_BINARY_STAMP_0";
+volatile std::int64_t g_step_probe_sink = 0;
+
+} // namespace
+
+// Non-inlined C-linkage entry probe called at the beginning of TestEcu's first step when
+// `step-variables` is active so native debuggers (e.g. GDB) can break cleanly before step 0 body.
+extern "C"
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void vehicle_sil_test_ecu_step_entry(std::int64_t now_ms, std::int64_t u_value, std::int64_t step_count)
+{
+    g_step_probe_sink = now_ms + u_value + step_count;
+}
+
+namespace {
 
 void write_path_atomic(const std::filesystem::path& path, const std::string& content)
 {
@@ -369,9 +385,18 @@ public:
                     [this](std::int64_t v) {
                         u_ = v;
                         ++u_writes_;
+                        if (!u_setter_marker_.empty())
+                        {
+                            write_path_atomic(vehicle_sil::process::path_from_utf8(u_setter_marker_),
+                                              std::to_string(u_writes_) + "\n");
+                        }
                     });
                 ecu.input("cap", &cap_, {.min = 0.0, .max = 100.0});
                 ecu.output("u_writes", &u_writes_);
+            }
+            else if (word == "u-setter-marker")
+            {
+                in >> u_setter_marker_;
             }
             else if (word == "u-init")
             {
@@ -552,6 +577,14 @@ public:
             {
                 in >> exit_on_file_ >> exit_on_file_code_;
             }
+            else if (word == "exit-on-file-before-start")
+            {
+                in >> exit_before_start_file_ >> exit_before_start_file_code_;
+            }
+            else if (word == "stall-in-comm-ready")
+            {
+                stall_in_comm_ready_ = true;
+            }
             else if (word == "drop-control-on-file")
             {
                 in >> drop_control_on_file_ >> drop_control_done_file_;
@@ -621,6 +654,7 @@ public:
             ecu.on_step([this](vehicle_sil::SimTime now) {
                 const std::int64_t ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                vehicle_sil_test_ecu_step_entry(ms, u_, step_count_);
                 if (first_step_ms_ < 0)
                 {
                     first_step_ms_ = ms;
@@ -633,14 +667,24 @@ public:
         {
             std::_Exit(*exit_before_start_);
         }
-        if (for_run &&
-            (!exit_on_file_.empty() || !drop_control_on_file_.empty() || !clean_stop_on_file_.empty()))
+        if (for_run && (!exit_before_start_file_.empty() || !exit_on_file_.empty() ||
+                        !drop_control_on_file_.empty() || !clean_stop_on_file_.empty()))
         {
             // Peer destroys step callbacks after Peer::stop() and before runtime_ and agent_,
             // whereas emplaced objects (TestEcu) are destroyed last. Anchoring watcher teardown
             // here joins all watcher threads and releases own_control while ParticipantRuntime
             // and EcuAgent are still alive.
             ecu.on_step([shutdown = std::make_shared<WatcherShutdown>(watchers_)](vehicle_sil::SimTime) {});
+        }
+        if (for_run && !exit_before_start_file_.empty())
+        {
+            watchers_->pre_start_exit_watcher = std::thread(
+                [file = exit_before_start_file_, code = exit_before_start_file_code_, watchers = watchers_] {
+                    if (wait_for_file(file, &watchers->stop_watchers))
+                    {
+                        std::_Exit(code);
+                    }
+                });
         }
         if (for_run && !drop_control_on_file_.empty() && peer_ != nullptr)
         {
@@ -655,6 +699,12 @@ public:
         if (for_run && exit_on_stop_ && peer_ != nullptr)
         {
             peer_->runtime().set_stop_observer([code = *exit_on_stop_] { std::_Exit(code); });
+        }
+        if (for_run && stall_in_comm_ready_ && peer_ != nullptr)
+        {
+            // Keep this participant in CommunicationInitialized even after the controller releases
+            // ReadyToRun so post-hold start_timeout_ms can be tested cross-platform.
+            peer_->runtime().set_communication_ready_handler_async([] {});
         }
         if (parallel_vars_ && log_writes_)
         {
@@ -921,6 +971,7 @@ private:
     struct WatcherResources
     {
         std::atomic<bool> stop_watchers{false};
+        std::thread pre_start_exit_watcher;
         std::thread exit_watcher;
         std::thread control_drop_watcher;
         std::thread clean_stop_watcher;
@@ -930,6 +981,10 @@ private:
         void shutdown() noexcept
         {
             stop_watchers.store(true, std::memory_order_release);
+            if (pre_start_exit_watcher.joinable())
+            {
+                pre_start_exit_watcher.join();
+            }
             if (exit_watcher.joinable())
             {
                 exit_watcher.join();
@@ -977,6 +1032,10 @@ private:
     std::optional<int> exit_on_stop_;
     std::string exit_on_file_;
     int exit_on_file_code_ = 0;
+    std::string exit_before_start_file_;
+    int exit_before_start_file_code_ = 0;
+    bool stall_in_comm_ready_ = false;
+    std::string u_setter_marker_;
     std::string drop_control_on_file_;
     std::string drop_control_done_file_;
     std::string clean_stop_on_file_;

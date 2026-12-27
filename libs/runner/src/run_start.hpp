@@ -65,6 +65,8 @@ struct StartShared
     std::atomic<std::int64_t> hold_ms{-1}; ///< how long the hold before the first step lasted (-1: none)
     /// --timeout-ms ended the hold.
     std::atomic<bool> hold_timed_out{false};
+    /// A release command (or pre-window release) let the pre-first-step hold proceed.
+    std::atomic<bool> hold_released{false};
 
     /// manual_wait_began_ns as a time; empty for -1.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> manual_wait_began() const
@@ -113,8 +115,8 @@ private:
 /// The start of the simulation, on the main thread.
 ///
 /// Threads and locks: wait_for_start() and everything it calls is the main thread's (also
-/// start_given_up(): SimulationController::start() calls its give_up on the caller's thread), as
-/// are the RunOutcome and the members below but `shared_`. window() is called on the
+/// start_given_up(): SimulationController::start() calls its give_up exclusively on the caller's
+/// thread), as are the RunOutcome and the members below but `shared_`. window() is called on the
 /// controller's thread and only hands on to the RunStartWindow.
 class RunStart
 {

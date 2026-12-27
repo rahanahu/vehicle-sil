@@ -415,6 +415,19 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             {
                 return false; // do not erase a required participant failure observed just before Stop
             }
+            if (start_.hold_timed_out() && watch.deadline &&
+                (watch.clock ? watch.clock() : std::chrono::steady_clock::now()) >= *watch.deadline)
+            {
+                return false; // preserve --timeout-ms expiry that already ended the pre-start hold
+            }
+            if (scenario_.refused())
+            {
+                if (watch.failed() || observe_left())
+                {
+                    return false;
+                }
+                forScenario = true;
+            }
             return true;
         }
         if (scenario_.over())

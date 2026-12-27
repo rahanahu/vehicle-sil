@@ -103,11 +103,13 @@ struct SimulationController::Window
     std::function<void(const StartWindow&)> function;
     std::mutex mutex;
     std::condition_variable cv;
-    bool open = false;      ///< the participants wait before their first step (SIL Kit thread)
-    bool cancelled = false; ///< start() gave up, or the controller goes: the function is not called (any more)
-    bool running = false;   ///< the function runs
-    bool quit = false;      ///< the controller goes: the thread ends even if the window never opened
-    std::string error;      ///< what the function threw
+    bool open = false;          ///< the participants wait before their first step (SIL Kit thread)
+    bool cancelled = false;     ///< start() gave up, or the controller goes: the function is not called (any more)
+    bool released = false;      ///< committed to complete_communication_ready()
+    bool function_done = false; ///< window function returned (autonomous_participants: caller thread commits)
+    bool running = false;       ///< the function runs
+    bool quit = false;          ///< the controller goes: the thread ends even if the window never opened
+    std::string error;          ///< what the function threw
     /// run_window(); started by start(). It lives until the window has opened and been completed,
     /// or the controller goes: a window that opens after start() gave up is completed all the same.
     std::thread thread;
@@ -730,27 +732,28 @@ void SimulationController::run_window(std::chrono::steady_clock::time_point dead
     {
         error = "unknown exception";
     }
-    bool cancelled = false;
+    if (options_.autonomous_participants)
+    {
+        // In autonomous-participants mode, start()'s calling thread exclusively evaluates give_up
+        // and owns the commit-vs-abort decision (calling complete_communication_ready() only if
+        // start() has not given up). Signal completion and wake the caller thread immediately.
+        {
+            const std::lock_guard lock(w.mutex);
+            w.error = std::move(error);
+            w.running = false;
+            w.function_done = true;
+        }
+        w.cv.notify_all();
+        runtime_->wake_waiters();
+        return;
+    }
     {
         const std::lock_guard lock(w.mutex);
         w.error = std::move(error);
         w.running = false;
-        cancelled = w.cancelled;
+        w.released = true;
     }
     w.cv.notify_all();
-    if (options_.autonomous_participants)
-    {
-        const bool any_required_left =
-            std::any_of(options_.required_participants.begin(), options_.required_participants.end(),
-                        [this](const std::string& name) { return has_finished(runtime_->peer_status(name)); });
-        if (cancelled || runtime_->stop_requested() || any_required_left)
-        {
-            // Do not release autonomous participants to ReadyToRun/Running when start was cancelled
-            // or a required participant left before start.
-            runtime_->wake_waiters();
-            return;
-        }
-    }
     // In every case: nobody's first step runs before this.
     runtime_->complete_communication_ready();
 }
@@ -895,33 +898,120 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
     }
     system_controller_->SetWorkflowConfiguration(orch::WorkflowConfiguration{workflow});
 
-    if (window_ && !window_->thread.joinable())
-    {
-        window_->thread = std::thread([this, deadline] { run_window(deadline); });
-    }
     std::function<std::string()> start_give_up = give_up;
     if (options_.autonomous_participants)
     {
-        start_give_up = [give_up, first_left_before_start]() -> std::string {
-            if (give_up)
+        // Runs exclusively on the calling thread of start(): before release, snapshots window
+        // completion under window_->mutex prior to evaluating give_up, required-peer departures,
+        // stop requests, and the single start deadline so complete_communication_ready() commits
+        // only if none fired; after release, continues evaluating give_up, required-peer
+        // departures, and the deadline until this controller reaches Running.
+        start_give_up = [this, &give_up, &first_left_before_start, limited, deadline, timeout]() -> std::string {
+            bool already_released = false;
+            bool ready_to_commit = false;
+            if (window_)
             {
-                if (std::string why = give_up(); !why.empty())
+                const std::lock_guard lock(window_->mutex);
+                already_released = window_->released;
+                if (!already_released)
                 {
-                    return why;
+                    ready_to_commit = window_->function_done && !window_->cancelled;
                 }
             }
-            return first_left_before_start();
+            std::string why;
+            if (give_up)
+            {
+                why = give_up();
+            }
+            if (why.empty())
+            {
+                why = first_left_before_start();
+            }
+            if (why.empty() && window_ && !already_released && runtime_->stop_requested())
+            {
+                why = "stop requested";
+            }
+            if (!why.empty())
+            {
+                if (window_ && !already_released)
+                {
+                    {
+                        const std::lock_guard lock(window_->mutex);
+                        window_->cancelled = true;
+                    }
+                    window_->cv.notify_all();
+                }
+                return why;
+            }
+            if (window_)
+            {
+                if (!already_released)
+                {
+                    if (limited && std::chrono::steady_clock::now() >= deadline)
+                    {
+                        {
+                            const std::lock_guard lock(window_->mutex);
+                            window_->cancelled = true;
+                        }
+                        window_->cv.notify_all();
+                        throw StartTimeoutError("SIL Kit lifecycle of '" + options_.participant_name +
+                                                "' did not reach Running within " + std::to_string(timeout.count()) +
+                                                " ms, state: " + orch::to_string(runtime_->state()));
+                    }
+                    if (ready_to_commit && !runtime_->failed_before_start_.load(std::memory_order_acquire) &&
+                        !has_finished(PeerStatus{runtime_->state()}))
+                    {
+                        {
+                            const std::lock_guard lock(window_->mutex);
+                            window_->released = true;
+                        }
+                        window_->cv.notify_all();
+                        runtime_->complete_communication_ready();
+                    }
+                }
+                else if (limited && std::chrono::steady_clock::now() >= deadline)
+                {
+                    const bool running_entered = runtime_->running_entered_.load(std::memory_order_acquire);
+                    const bool step_entered = runtime_->step_entered_.load(std::memory_order_acquire);
+                    const bool starting_entered = runtime_->starting_entered_.load(std::memory_order_acquire);
+                    const auto current = runtime_->state();
+                    if (current == orch::ParticipantState::Running || running_entered || step_entered ||
+                        (starting_entered && current != orch::ParticipantState::ReadyToRun) ||
+                        runtime_->failed_before_start_.load(std::memory_order_acquire) ||
+                        has_finished(PeerStatus{current}))
+                    {
+                        return {};
+                    }
+                    throw std::runtime_error("SimulationController: the start was released, but '" +
+                                             options_.participant_name + "' did not reach Running within " +
+                                             std::to_string(timeout.count()) + " ms, state: " +
+                                             orch::to_string(current));
+                }
+            }
+            return {};
         };
+    }
+    if (window_)
+    {
+        const std::lock_guard lock(window_->mutex);
+        if (!window_->thread.joinable())
+        {
+            window_->thread = std::thread([this, deadline] { run_window(deadline); });
+        }
     }
     try
     {
-        runtime_->start(remaining(), start_give_up);
+        // When autonomous_participants has a start window, start_give_up owns the start deadline
+        // both before committing complete_communication_ready() (throwing StartTimeoutError only
+        // when step 0 was not released) and after release while waiting to reach Running.
+        const auto runtime_timeout = (options_.autonomous_participants && window_) ? kNoStartLimit : remaining();
+        runtime_->start(runtime_timeout, start_give_up);
     }
     catch (...)
     {
         // The function is told to give up and waited for: once start() has returned, either way,
         // it does not run any more (what it uses may be destroyed). The thread stays: if the
-        // window opens later, it completes it.
+        // window opens later, it completes it (except in autonomous_participants mode).
         cancel_window();
         throw;
     }

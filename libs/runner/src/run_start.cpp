@@ -68,6 +68,7 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
         const std::lock_guard lock(shared_.found_mutex);
         shared_.control_start = ControlStart{std::move(report), std::move(links)};
     }
+    bool has_before_start_error = false;
     if (ctx_.observers.before_start && !cancelled())
     {
         // The simulation starts whatever happens here: a failure is kept, and the run ends
@@ -85,10 +86,17 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
         {
             error = "unknown exception";
         }
-        const std::lock_guard lock(shared_.found_mutex);
-        shared_.before_start_error = std::move(error);
+        {
+            const std::lock_guard lock(shared_.found_mutex);
+            shared_.before_start_error = std::move(error);
+            has_before_start_error = !shared_.before_start_error.empty();
+        }
+        if (ctx_.holds() && has_before_start_error)
+        {
+            shared_.hold_released.store(true, std::memory_order_release);
+        }
     }
-    bool has_before_start_error = false;
+    if (!has_before_start_error)
     {
         const std::lock_guard lock(shared_.found_mutex);
         has_before_start_error = !shared_.before_start_error.empty();
@@ -104,6 +112,10 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
     if (ctx_.scenario != nullptr && !cancelled())
     {
         scenario_.begin(transport, cancelled);
+        if (ctx_.holds() && scenario_.refused())
+        {
+            shared_.hold_released.store(true, std::memory_order_release);
+        }
     }
     else if (recorder_.active() && !cancelled())
     {
@@ -147,16 +159,31 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
                 "with a control server)");
         };
         const auto give_up = [&] {
+            if (!gone_before_start(ctx_, controller).empty() || cancelled())
+            {
+                return true;
+            }
             // With a participant started by hand, --timeout-ms counts from the wait for the participants.
             const auto from = shared_.manual_wait_began().value_or(began);
             if (ctx_.plan.timeout && std::chrono::steady_clock::now() >= from + *ctx_.plan.timeout)
             {
                 shared_.hold_timed_out.store(true);
+                if (!config::waits_for_manual(ctx_.config))
+                {
+                    shared_.hold_released.store(true, std::memory_order_release);
+                }
                 return true;
             }
-            return cancelled() || !gone_before_start(ctx_, controller).empty();
+            return false;
         };
-        if (ctx_.commands.hold_before_start(give_up, std::chrono::milliseconds(20), on_hold) != TimeCommands::Hold::None)
+        const TimeCommands::Hold hold = ctx_.commands.hold_before_start(give_up, std::chrono::milliseconds(20), on_hold);
+        if (hold != TimeCommands::Hold::GaveUp ||
+            (shared_.hold_timed_out.load() && !config::waits_for_manual(ctx_.config) && !cancelled() &&
+             gone_before_start(ctx_, controller).empty()))
+        {
+            shared_.hold_released.store(true, std::memory_order_release);
+        }
+        if (hold != TimeCommands::Hold::None)
         {
             shared_.hold_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
             // From here on, the participants have start_timeout_ms to get to their first step
@@ -164,6 +191,12 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
             shared_.limit.end_hold(std::chrono::steady_clock::now(), std::chrono::milliseconds(ctx_.plan.start_timeout_ms),
                                    config::waits_for_manual(ctx_.config));
         }
+    }
+    else if (ctx_.holds() && (scenario_.refused() || has_before_start_error))
+    {
+        // Bypassing the hold proceeds directly to releasing the start window so wait_for_start()
+        // can abort the started run; disarm pre-release hold-stop cancellation before release.
+        shared_.hold_released.store(true, std::memory_order_release);
     }
 }
 
@@ -213,21 +246,33 @@ RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, R
 
 std::string RunStart::start_given_up(SimulationController& controller)
 {
-    // With a participant started by hand, a stop request ends the start too: without a limit,
-    // it would wait for ever for one that stands still in a debugger. (Without one, the start
-    // has its limit and a stop takes effect once it is over, as it always did.)
-    if (config::waits_for_manual(ctx_.config) && ctx_.stop_requested())
+    // Check peer departure before stop requests so a confirmed pre-start fault is never masked
+    // by a concurrent or subsequent Stop.
+    if (std::string gone = gone_before_start(ctx_, controller); !gone.empty())
     {
-        return ctx_.stop_text();
+        return gone;
+    }
+    // With a participant started by hand, or while still holding before release in autonomous
+    // batch-start mode, a stop request ends the start without running step 0. Once release has
+    // occurred (or the controller already reached Running), let post-commit stop proceed through
+    // the normal running/shutdown path while keeping start_timeout_ms and peer departure active.
+    // Check stop_requested() before loading hold_released so any Stop requested causally at or
+    // after hold release / hold timeout (e.g. from ~EndHold() -> on_state) observes hold_released.
+    if (ctx_.stop_requested())
+    {
+        const bool holding_stop_active =
+            ctx_.holds() && ctx_.plan.autonomous_batch_start &&
+            !shared_.hold_released.load(std::memory_order_acquire) &&
+            controller.runtime().state() != orch::ParticipantState::Running;
+        if (config::waits_for_manual(ctx_.config) || holding_stop_active)
+        {
+            return ctx_.stop_text();
+        }
     }
     if (const auto from = shared_.manual_wait_began(); from && ctx_.plan.timeout && std::chrono::steady_clock::now() >= *from + *ctx_.plan.timeout)
     {
         manual_timed_out_ = "not at their first step: " + not_ready(controller);
         return "--timeout-ms";
-    }
-    if (std::string gone = gone_before_start(ctx_, controller); !gone.empty())
-    {
-        return gone;
     }
     // With a participant started by hand, the limit begins once every such participant is
     // ready for its first step (not while the run stands still before it).
@@ -815,28 +860,12 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     while (true)
     {
         const auto peerGeneration = controller.runtime().peer_generation();
-        if (ctx_.stop_requested())
-        {
-            interrupted_before_start();
-            return false;
-        }
-        if (const auto from = shared_.manual_wait_began(); from && std::chrono::steady_clock::now() >= *from + *ctx_.plan.timeout)
-        {
-            std::string names;
-            const std::vector<std::string> left = controller.missing_participants();
-            for (const auto& name : left)
-            {
-                names += (names.empty() ? "" : ", ") + name + (manual(name) ? " (manual)" : "");
-            }
-            return start_timed_out(names + (left.size() == 1 ? " has not joined" : " have not joined"));
-        }
         // Who has not joined is read before the ends of the processes: at the deadline, who
-        // did not come is named even if a process ends in the same round.
+        // did not come is named even if a process ends in the same round. Check child/fault-sim
+        // exits before stop requests so an already-confirmed startup fault is never masked.
         const std::vector<std::string> missing = controller.missing_participants();
         const bool onlyManual = std::all_of(missing.begin(), missing.end(), manual);
         const bool late = !onlyManual && std::chrono::steady_clock::now() >= deadline;
-        notes_.note_joined(controller, outcome_);
-        tell_strangers(controller);
         std::exception_ptr child_error;
         const int ended = participants_.look_at_children(true, false, child_error);
         if (ended >= 0 && !late)
@@ -865,6 +894,23 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
                 return false;
             }
         }
+        if (ctx_.stop_requested())
+        {
+            interrupted_before_start();
+            return false;
+        }
+        if (const auto from = shared_.manual_wait_began(); from && std::chrono::steady_clock::now() >= *from + *ctx_.plan.timeout)
+        {
+            std::string names;
+            const std::vector<std::string> left = controller.missing_participants();
+            for (const auto& name : left)
+            {
+                names += (names.empty() ? "" : ", ") + name + (manual(name) ? " (manual)" : "");
+            }
+            return start_timed_out(names + (left.size() == 1 ? " has not joined" : " have not joined"));
+        }
+        notes_.note_joined(controller, outcome_);
+        tell_strangers(controller);
         if (missing.empty())
         {
             break;
@@ -944,19 +990,15 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     }
     catch (const std::exception& e)
     {
-        // A stop request and --timeout-ms end the start of a run with a participant started by
-        // hand as they end the wait above.
-        if (config::waits_for_manual(ctx_.config) && ctx_.stop_requested())
-        {
-            interrupted_before_start();
-            return false;
-        }
         if (!manual_timed_out_.empty())
         {
             return start_timed_out(manual_timed_out_);
         }
+        // Check child exits, fault-simulator exit, and peer departure BEFORE stop requests so a
+        // confirmed pre-start failure is never overwritten by a concurrent or subsequent Stop.
+        const std::string peer_left = gone_before_start(ctx_, controller);
         std::exception_ptr gone_error;
-        const int gone = participants_.gone_process(!gone_before_start(ctx_, controller).empty(), gone_error);
+        const int gone = participants_.gone_process(!peer_left.empty(), gone_error);
         if (gone >= 0)
         {
             // A participant's process ended before the simulation started: as in the wait above.
@@ -984,7 +1026,70 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
                 return false;
             }
         }
-        outcome_.start.error = one_line(e.what());
+        const std::string what = one_line(e.what());
+        const auto gave_up_for_stop = [&] {
+            if (!ctx_.stop_requested())
+            {
+                return false;
+            }
+            const std::string stop = one_line(ctx_.stop_text());
+            return (!stop.empty() && what.ends_with(": " + stop)) ||
+                   what.ends_with(": stopped by a stop request");
+        };
+        if (!peer_left.empty())
+        {
+            outcome_.start.error = gave_up_for_stop() ? peer_left : what;
+            out_.say("the simulation did not start: " + outcome_.start.error);
+            return false;
+        }
+        {
+            const std::lock_guard lock(shared_.found_mutex);
+            outcome_.start.before_start_error = shared_.before_start_error;
+        }
+        if (!outcome_.start.before_start_error.empty())
+        {
+            std::exception_ptr bs_err;
+            try_notify(bs_err, [&] { note_control(transport); });
+            try_notify(bs_err, [&] {
+                out_.say("the simulation did not start: what was to be done before it failed (" +
+                         outcome_.start.before_start_error + ")");
+            });
+            if (bs_err)
+            {
+                std::rethrow_exception(bs_err);
+            }
+            return false;
+        }
+        if (scenario_.refused())
+        {
+            std::exception_ptr sc_err;
+            try_notify(sc_err, [&] { note_control(transport); });
+            try_notify(sc_err, [&] { scenario_.finish(controller, WatchResult{}, false, outcome_); });
+            if (sc_err)
+            {
+                std::rethrow_exception(sc_err);
+            }
+            return false;
+        }
+        // A stop request ends the start of a run waiting for manual participants or holding before
+        // the first step in autonomous batch-start mode without executing step 0. Do not gate on
+        // !shared_.hold_released here: a Stop racing with ~EndHold() -> on_state(holding=false)
+        // can atomically win abort before hold_before_start() returns and stores hold_released.
+        // Instead check that the controller never reached Running/finished and that the thrown
+        // give_up reason came from ctx_.stop_text() (including the pre-first() "stopped by a stop
+        // request" fallback before TimeCommands::apply("stop") invokes accepted()), so pre-hold
+        // and post-release start_timeout_ms failures remain Failed(1).
+        const PeerStatus ctrl_status{controller.runtime().state()};
+        const bool pre_commit_hold_stop =
+            ctx_.holds() && ctx_.plan.autonomous_batch_start &&
+            !is_running(ctrl_status) && !has_finished(ctrl_status) &&
+            gave_up_for_stop();
+        if ((config::waits_for_manual(ctx_.config) && ctx_.stop_requested()) || pre_commit_hold_stop)
+        {
+            interrupted_before_start();
+            return false;
+        }
+        outcome_.start.error = what;
         out_.say("the simulation did not start: " + outcome_.start.error);
         return false;
     }
