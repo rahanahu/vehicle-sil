@@ -285,6 +285,13 @@ public:
         return active_op_.has_value() && !active_op_->handed_over &&
                (active_op_->forced_requested || active_op_->observed_exit.has_value());
     }
+    /// Whether the active individual peer stop target's stdout/stderr pipes have reached clean EOF.
+    [[nodiscard]] bool active_peer_stop_output_closed() const noexcept
+    {
+        return active_op_.has_value() && !active_op_->handed_over &&
+               active_op_->slot < children_.size() && children_[active_op_->slot] &&
+               children_[active_op_->slot]->output_closed();
+    }
     /// Current deadline of the in-flight individual peer operation, if any.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> active_peer_stop_deadline() const noexcept;
 

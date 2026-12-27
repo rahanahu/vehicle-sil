@@ -1452,7 +1452,7 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     }
 
     RunLimits limits;
-    limits.poll = 5ms;
+    limits.poll = 50ms;
     RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{}, limits);
     plan.autonomous_batch_start = true;
     plan.stop_at_ms = 30;
@@ -1498,8 +1498,10 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     helloB.max_pending = 16;
     const control::ConnectionId connB = hub.agent_connected(std::move(helloB), std::make_shared<DummyLink>());
 
+    const auto clock_origin = std::chrono::steady_clock::now();
     std::atomic<std::int64_t> clock_advance_ms{0};
     std::atomic<int> post_sync_polls{0};
+    std::atomic<bool> b_output_closed{false};
     RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
     RunOutput output(ctx);
     RunControl control(ctx, output);
@@ -1518,7 +1520,11 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
             {
                 post_sync_polls.fetch_add(1, std::memory_order_acq_rel);
             }
-            return std::chrono::steady_clock::now() +
+            if (participants.active_peer_stop_output_closed())
+            {
+                b_output_closed.store(true, std::memory_order_release);
+            }
+            return clock_origin +
                    std::chrono::milliseconds(clock_advance_ms.load(std::memory_order_acquire));
         },
         &hub);
@@ -1618,9 +1624,15 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
         controls.publish();
     }
 
-    // Advance synthetic clock past op.deadline while Controller is stopped awaiting Shutdown.
-    clock_advance_ms.store(1500, std::memory_order_release);
-    controller.runtime().wake_waiters();
+    // Wait until B's stdout/stderr pipes have reached clean EOF before advancing synthetic time
+    // past op.force_deadline (for cooperative self-exit this happens before clock_advance_ms moves;
+    // for forced stop, op.force_deadline = clock_origin + 1500ms + 400ms has not expired yet).
+    if (!cooperative_exit)
+    {
+        // Advance synthetic clock past op.deadline while Controller is stopped awaiting Shutdown.
+        clock_advance_ms.store(1500, std::memory_order_release);
+        controller.runtime().wake_waiters();
+    }
 
     if (inject_eperm)
     {
@@ -1657,14 +1669,19 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
         }
         wait_os_process_exited_or_zombie(pidB);
     }
+    CHECK(vehicle_sil::unit::eventually([&] { return b_output_closed.load(std::memory_order_acquire); }, 30s));
 
     // Advance past op.force_deadline while Hub and MonitorConnectedProbe still report B connected
-    // and Controller is still finishing Shutdown: RunWatch must not spuriously fail or busy-spin.
+    // and Controller is still finishing Shutdown: RunWatch must not spuriously fail or busy-spin
+    // (with limits.poll = 50ms, confirming waits use the 25ms slice, so 8 post-sync now_() calls
+    // span at least 3 waits instead of spinning at 0ms).
     const int polls_before = post_sync_polls.load(std::memory_order_acquire);
+    const auto spin_start = std::chrono::steady_clock::now();
     clock_advance_ms.store(5000, std::memory_order_release);
     controller.runtime().wake_waiters();
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return post_sync_polls.load(std::memory_order_acquire) >= polls_before + 4; }, 30s));
+        [&] { return post_sync_polls.load(std::memory_order_acquire) >= polls_before + 8; }, 30s));
+    CHECK(std::chrono::steady_clock::now() - spin_start >= 30ms);
     CHECK_EQ(completions.load(std::memory_order_acquire), 0);
 
     release_stop_sync();

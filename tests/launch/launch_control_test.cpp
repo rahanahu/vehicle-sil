@@ -7607,8 +7607,6 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
     static_cast<void>(helper);
     static_cast<void>(dir);
 #else
-    static_cast<void>(helper);
-
     // 1. Deterministic natural stop vs frozen individual stop, followed by an
     //    immediate normal run in the same directory with zero leftover state.
     {
@@ -7635,7 +7633,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         asked.intent.stop_at_ms = 80;
-        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+        asked.host.stop_timeout_ms = scaled_timeout(1000ms).count();
 
         std::atomic<int> decision_calls{0};
         std::atomic<int> complete_calls{0};
@@ -7818,7 +7816,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         asked.intent.stop_at_ms = 80;
-        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+        asked.host.stop_timeout_ms = scaled_timeout(1000ms).count();
 
         std::atomic<int> complete_calls{0};
         std::atomic<long> pidA{0};
@@ -7969,7 +7967,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         asked.intent.stop_at_ms = 80;
-        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+        asked.host.stop_timeout_ms = scaled_timeout(1000ms).count();
 
         std::atomic<int> complete_calls{0};
         std::atomic<long> pidA{0};
@@ -8065,6 +8063,158 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
                         report.run->participants[0].exit->code == 7,
                     tag + ": expected A exit code 7 recorded:\n" + text);
         }
+    }
+
+    // 4. When a detached child holds B's inherited stdout/stderr pipes and SIL Kit sockets open
+    //    across natural stop_at (both forced-kill and cooperative self-exit paths), RunWatch must
+    //    fail at op.force_deadline with reap_unconfirmed instead of deadlocking forever.
+    for (const bool forced_mode : {true, false})
+    {
+        const std::string tag =
+            forced_mode ? "detached_stdout_holder_forced_natstop" : "detached_stdout_holder_self_exit_natstop";
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "step-ms 10\npid\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "step-ms 50\npid\nvariables\ndetached-stdout-holder "
+                                           << process::shown_path(helper) << "\n"
+                                           << (forced_mode ? "" : "exit-on-stop 0\n");
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.stop_at_ms = 80;
+        asked.host.stop_timeout_ms = scaled_timeout(1000ms).count();
+
+        std::atomic<int> complete_calls{0};
+        std::atomic<long> pidA{0};
+        std::atomic<long> pidB{0};
+        std::atomic<long> holder_pid{0};
+        struct HolderCleanup
+        {
+            std::atomic<long>& pid;
+            ~HolderCleanup()
+            {
+                const long p = pid.load(std::memory_order_acquire);
+                if (p > 0)
+                {
+                    static_cast<void>(::kill(static_cast<pid_t>(p), SIGKILL));
+                    try
+                    {
+                        wait_pid_gone(p, 10s);
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
+        } const holder_cleanup{holder_pid};
+
+        runner::PeerStopOutcome outB;
+        std::thread driver([&] {
+            const std::size_t p0 =
+                cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        tag + ": hub missing");
+                h = hub;
+            }
+            require(h->wait_settled({"A", "B"}, SimTime{}, scaled_timeout(30s)), tag + ": not settled at 0ms");
+            pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
+            pidB.store(read_pid_file(sub / "B.pid"), std::memory_order_release);
+            holder_pid.store(read_pid_file(sub / "B-stdout-holder.pid"), std::memory_order_release);
+            const auto lvB = connected_peer_of(*h, "B");
+
+            auto stp = runner::Command::make("step");
+            stp.ms = 60;
+            require(controls.time().apply(stp, "stdin").accepted, tag + ": step 60 refused");
+            cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
+            require(h->wait_settled({"A", "B"}, SimTime{} + 60ms, scaled_timeout(30s)), tag + ": not settled at 60ms");
+
+            if (forced_mode)
+            {
+                require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
+                        tag + ": SIGSTOP B failed");
+            }
+            std::promise<void> acc_p;
+            auto acc_f = acc_p.get_future();
+            std::promise<runner::PeerStopOutcome> done_p;
+            auto done_f = done_p.get_future();
+            runner::PeerStopRequest req;
+            req.participant = "B";
+            req.connection_id = lvB.connection_id;
+            req.incarnation = lvB.incarnation;
+            req.on_decision = [&](const runner::PeerStopDecision& d) {
+                require(d.accepted, tag + ": B stop not accepted");
+                acc_p.set_value();
+            };
+            req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                if (complete_calls.fetch_add(1, std::memory_order_acq_rel) == 0)
+                {
+                    done_p.set_value(o);
+                }
+            };
+            require(controls.request_peer_stop(std::move(req)).accepted_for_watch, tag + ": intake rejected");
+            require(acc_f.wait_for(scaled_timeout(30s)) == std::future_status::ready, tag + ": accept timeout");
+
+            if (!forced_mode)
+            {
+                // Let B call std::_Exit(0) on stdin EOF and be reaped by RunWatch before resume so
+                // stop_at enters the cooperative/self-exit !is_controller_running() branch.
+                wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
+            }
+
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted,
+                    tag + ": resume refused");
+            require(done_f.wait_for(scaled_timeout(20s)) == std::future_status::ready,
+                    tag + ": complete timeout (deadlocked on open output streams)");
+            outB = done_f.get();
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        const std::string text = launch::format_run_text(report);
+        require(complete_calls.load(std::memory_order_acquire) == 1, tag + ": expected 1 completion");
+        require(outB.completion == runner::PeerStopCompletion::Failed && outB.reap_unconfirmed,
+                tag + ": expected Failed with reap_unconfirmed, got " + outB.detail);
+        const std::string expected_detail =
+            forced_mode ? "output stream closure" : "output streams still open";
+        require(outB.detail.find(expected_detail) != std::string::npos,
+                tag + ": expected detail containing '" + expected_detail + "', got: " + outB.detail);
+        require(!process_alive_posix(pidB.load(std::memory_order_acquire)), tag + ": B PID still alive");
+        wait_pid_gone(pidA.load(std::memory_order_acquire), 10s);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 &&
+                    report.errors() >= 1 && report.warnings() == 0,
+                tag + ": expected Failed (1) with 0 warnings:\n" + text);
+        require(report.run && report.run->participants[1].reap_unconfirmed,
+                tag + ": expected participant B reap_unconfirmed == true:\n" + text);
     }
 #endif
 }

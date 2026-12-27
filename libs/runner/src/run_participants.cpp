@@ -1767,9 +1767,10 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
             const bool forced_exit_confirmed =
                 op.observed_exit.has_value() && detail::is_os_forced_exit(*op.observed_exit);
             const bool tree_ok = reaped.status == process::TreeReapStatus::Confirmed;
+            const bool output_ok = proc.output_closed();
             if (!is_controller_running())
             {
-                if (forced_exit_confirmed && tree_ok)
+                if (forced_exit_confirmed && tree_ok && output_ok)
                 {
                     return {};
                 }
@@ -1779,15 +1780,24 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
                 }
                 static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
                 std::string reason = "forced individual stop could not confirm ";
-                reason += (reaped.status == process::TreeReapStatus::LeaderStillRunning) ? "process exit"
-                                                                                         : "descendant reaping";
+                if (reaped.status == process::TreeReapStatus::LeaderStillRunning || !forced_exit_confirmed)
+                {
+                    reason += "process exit";
+                }
+                else if (!tree_ok)
+                {
+                    reason += "descendant reaping";
+                }
+                else
+                {
+                    reason += "output stream closure";
+                }
                 return fail_op(std::move(reason), /*reap_unconfirmed=*/true);
             }
             if (!hub_connection_gone() || !monitor_disconnected())
             {
                 controller.runtime().refresh_peer_statuses();
             }
-            const bool output_ok = proc.output_closed();
             const bool hub_ok = hub_connection_gone();
             const bool monitor_ok = monitor_disconnected();
             if (forced_exit_confirmed && tree_ok && output_ok && hub_ok && monitor_ok)
@@ -1843,7 +1853,9 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         {
             return fail_op("output stream reading failed during individual stop", /*reap_unconfirmed=*/true);
         }
-        if (desc.state == process::DescendantsState::None)
+        const bool tree_ok = desc.state == process::DescendantsState::None;
+        const bool output_ok = proc.output_closed();
+        if (tree_ok && output_ok)
         {
             return {};
         }
@@ -1855,7 +1867,9 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         {
             return {};
         }
-        return fail_op("exited during individual stop with descendant processes still running",
+        static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
+        return fail_op(!tree_ok ? "exited during individual stop with descendant processes still running"
+                                : "exited during individual stop with output streams still open",
                        /*reap_unconfirmed=*/true);
     }
     if (op.observed_exit->signal.has_value() || op.observed_exit->code != 0)
