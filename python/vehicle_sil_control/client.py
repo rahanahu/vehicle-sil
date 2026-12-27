@@ -41,6 +41,7 @@ from ._write_verify import (
 )
 from .can_log import normalize_can_filter_args, normalize_can_j1939_query_args
 from .grpc_helpers import (
+    BOUND_WRITE_FEATURE,
     REASON_KEY,
     RUN_KEY,
     build_can_filter_proto,
@@ -1165,11 +1166,13 @@ class _LowLevel:
                 check_connected=(explicit_targets is None),
             )
             self._c._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            self._c._require_bound_write_feature()
             resolved_targets, _ = self._c._resolve_write_targets(
                 target_peers,
                 explicit_targets=explicit_targets,
                 deadline=deadline,
                 check_connected=(explicit_targets is None),
+                allow_unbound=(explicit_targets is None),
             )
         except ControlError as err:
             raise WriteError(
@@ -1186,6 +1189,7 @@ class _LowLevel:
             late=late,
             allow_gui_late=False,
             targets=resolved_targets,
+            allow_missing_targets=(explicit_targets is None),
         )
         return self._c._submit_write_request(
             request,
@@ -1501,6 +1505,7 @@ class Control:
         self._prepared_peers: Mapping[str, Peer] = MappingProxyType({})
         self._start_catalog: Optional[Mapping[str, int]] = None
         self._checked = False  # the server's release and Run were verified (_check_release)
+        self._server_features: frozenset[str] = frozenset()
         self._check_lock = threading.Lock()
         self.sim = _Simulation(self)
         self.low = _LowLevel(self)
@@ -1738,6 +1743,7 @@ class Control:
             with self._acquire_defs_lock(lock_deadline, label="release check"):
                 if self.run is None:
                     self.run = server_run
+                self._server_features = frozenset(getattr(reply, "features", ()))
                 self._checked = True
             self._ensure_open()
             if lock_deadline is not None and _time_mod.monotonic() >= lock_deadline:
@@ -3065,6 +3071,16 @@ class Control:
             label="pause",
         )
 
+    def _require_bound_write_feature(self) -> None:
+        """Require `BOUND_WRITE_FEATURE` in `PingReply.features` before transmitting any write RPC."""
+        if BOUND_WRITE_FEATURE not in self._server_features:
+            raise ControlError(
+                grpc.StatusCode.UNIMPLEMENTED,
+                f"control server does not advertise required feature {BOUND_WRITE_FEATURE!r} "
+                "(target-bound writes are not supported by this server)",
+                reason="unsupported-server",
+            )
+
     def _submit_write_request(
         self,
         request: Any,
@@ -3073,7 +3089,7 @@ class Control:
         check_peers: Optional[Sequence[str]] = None,
         check_connected: bool = True,
     ) -> int:
-        """Verify connection/run and submit one pre-built `pb.WriteRequest`, returning positive `seq`."""
+        """Verify connection/run and submit one pre-built `pb.WriteRequest` via `WriteBound`, returning positive `seq`."""
         try:
             self._prepare_rpc(
                 deadline=deadline,
@@ -3082,6 +3098,7 @@ class Control:
                 check_connected=check_connected,
             )
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            self._require_bound_write_feature()
         except ControlError as err:
             raise WriteError(
                 _control_error_message(err),
@@ -3093,7 +3110,7 @@ class Control:
 
         try:
             reply = self._invoke_for_mutation(
-                self._stub.Write,
+                self._stub.WriteBound,
                 request,
                 deadline=deadline,
                 label="write",
@@ -3109,6 +3126,15 @@ class Control:
                 reason=pre.error.reason,
             ) from pre.error
         except ControlError as err:
+            if err.code == grpc.StatusCode.UNIMPLEMENTED:
+                raise WriteError(
+                    _control_error_message(err)
+                    or "control server does not implement WriteBound (target-bound writes are not supported)",
+                    stage="preflight",
+                    outcome="not-sent",
+                    code=grpc.StatusCode.UNIMPLEMENTED,
+                    reason="unsupported-server",
+                ) from err
             outcome: WriteOutcome = "refused" if err.code in _REFUSAL_CODES else "unknown"
             raise WriteError(
                 _control_error_message(err),
@@ -3229,6 +3255,7 @@ class Control:
         explicit_targets: Optional[Mapping[str, Tuple[str, int]]],
         deadline: Optional[float],
         check_connected: bool = True,
+        allow_unbound: bool = False,
     ) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, Optional[SimTime]]]:
         """Resolve per-peer write target bindings `(incarnation, connection_id)` and known peer step sizes.
 
@@ -3278,6 +3305,9 @@ class Control:
             for name in target_peers:
                 entry = self._bound_peers.get(name)
                 if not isinstance(entry, _BoundPeerDefinition):
+                    if allow_unbound:
+                        peer_steps[name] = None
+                        continue
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"target peer {name!r} has no bound agent connection in this run",
@@ -3346,6 +3376,7 @@ class Control:
                 check_connected=(explicit_targets is None),
             )
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            self._require_bound_write_feature()
             resolved_targets, bound_peer_steps = self._resolve_write_targets(
                 target_peers,
                 explicit_targets=explicit_targets,

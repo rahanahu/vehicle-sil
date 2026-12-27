@@ -86,6 +86,10 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
                             pb.WriteRequest(writes=[pb.PeerWrite(peer="T1", name="level", value=pb.Value(i=9))]),
                             timeout=10.0,
                         ),
+                        lambda: raw_stub.WriteBound(
+                            pb.WriteRequest(writes=[pb.PeerWrite(peer="T1", name="level", value=pb.Value(i=9))]),
+                            timeout=10.0,
+                        ),
                         lambda: raw_stub.Stop(pb.StopRequest(), timeout=10.0),
                         lambda: raw_stub.Pause(pb.PauseRequest(), timeout=10.0),
                         lambda: raw_stub.Step(pb.StepRequest(duration_ns=ms(10).ns), timeout=10.0),

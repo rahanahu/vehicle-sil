@@ -169,6 +169,7 @@ class _ProgrammableControlServer:
                     server_version="vehicle-sil control v1",
                     vehicle_sil=vehicle_sil_control.__version__,
                     run=outer.run_id,
+                    features=["bound-write-v1"],
                 )
 
             def ListPeers(self, request: Any, context: Any) -> Any:
@@ -203,6 +204,15 @@ class _ProgrammableControlServer:
                 _check_run_metadata(context)
                 with outer._lock:
                     outer.rpc_log.append("Write")
+                    outer.write_requests.append(request)
+                if outer.write_handler is not None:
+                    return outer.write_handler(request, context)
+                return pb.WriteReply(seq=len(outer.write_requests))
+
+            def WriteBound(self, request: Any, context: Any) -> Any:
+                _check_run_metadata(context)
+                with outer._lock:
+                    outer.rpc_log.append("WriteBound")
                     outer.write_requests.append(request)
                 if outer.write_handler is not None:
                     return outer.write_handler(request, context)

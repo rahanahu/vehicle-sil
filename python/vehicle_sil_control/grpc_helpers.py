@@ -31,6 +31,7 @@ RUN_METADATA: str = RUN_KEY
 REASON_KEY: str = "vehicle-sil-reason"
 REASON_METADATA: str = REASON_KEY
 REASON_RUN_CHANGED: str = "run-changed"
+BOUND_WRITE_FEATURE: str = "bound-write-v1"
 SCENARIO_CLIENT: str = "scenario"
 PROTO: Path = Path("vehicle_sil") / "control" / "v1" / "control.proto"
 ROLE_LINE: str = "operator vehicle-sil-gui {token}\n"
@@ -301,20 +302,21 @@ def normalize_write_targets(
     targets: Mapping[str, Any],
     *,
     expected_peers: Sequence[str] | None = None,
+    allow_missing: bool = False,
 ) -> tuple[tuple[str, str, int], ...]:
     """Validate and normalize per-peer write target bindings into ordered `(peer, incarnation, connection_id)` tuples.
 
     Each target value may be a `(incarnation, connection_id)` 2-tuple, a mapping with
     `incarnation` and `connection_id` keys, or an object with `.incarnation` and `.connection_id`
     attributes (such as `Peer` or `PeerSnapshot`). Requires non-empty `incarnation` and positive
-    64-bit `connection_id`. When `expected_peers` is provided, requires exact peer key equality and
-    orders output to match `expected_peers`.
+    64-bit `connection_id`. When `expected_peers` is provided, requires exact peer key equality
+    (or a subset when `allow_missing=True`) and orders output to match `expected_peers`.
     """
     if not isinstance(targets, Mapping):
         raise TypeError(
             f"targets must be a mapping of {{peer: target}}, got {type(targets).__name__}"
         )
-    if not targets:
+    if not targets and not allow_missing:
         raise ValueError("targets must not be empty")
     parsed: dict[str, tuple[str, int]] = {}
     for peer, spec in targets.items():
@@ -367,7 +369,7 @@ def normalize_write_targets(
         ordered_expected = list(dict.fromkeys(expected_peers))
         expected_set = set(ordered_expected)
         actual_set = set(parsed)
-        missing = [p for p in ordered_expected if p not in actual_set]
+        missing = [] if allow_missing else [p for p in ordered_expected if p not in actual_set]
         extra = [p for p in parsed if p not in expected_set]
         if missing or extra:
             parts = []
@@ -376,7 +378,7 @@ def normalize_write_targets(
             if extra:
                 parts.append(f"unexpected target(s) for {extra!r}")
             raise ValueError("write targets must match written peers: " + "; ".join(parts))
-        return tuple((p, parsed[p][0], parsed[p][1]) for p in ordered_expected)
+        return tuple((p, parsed[p][0], parsed[p][1]) for p in ordered_expected if p in parsed)
     return tuple((p, inc, conn) for p, (inc, conn) in parsed.items())
 
 
@@ -388,6 +390,7 @@ def build_write_request(
     late: str = "reject",
     allow_gui_late: bool = True,
     targets: Mapping[str, Any] | None = None,
+    allow_missing_targets: bool = False,
 ) -> Any:
     """Build a `pb.WriteRequest` from an ordered sequence of `(peer, name, value)` tuples.
 
@@ -433,6 +436,7 @@ def build_write_request(
         normalized_targets = normalize_write_targets(
             targets,
             expected_peers=[peer for peer, _, _ in validated],
+            allow_missing=allow_missing_targets,
         )
 
     request = pb.WriteRequest(late=pb_late)

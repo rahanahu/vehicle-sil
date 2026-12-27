@@ -149,6 +149,11 @@ def test_check_stubs_validates_initial_control_v1_wire_descriptors(control_env: 
             },
         )
         messages["WriteTarget"] = write_target_desc
+        messages["PingReply"].fields_by_name["text"] = make_field(1, control._PB_TYPE_STRING)
+        messages["PingReply"].fields_by_name["server_version"] = make_field(2, control._PB_TYPE_STRING)
+        messages["PingReply"].fields_by_name["vehicle_sil"] = make_field(3, control._PB_TYPE_STRING)
+        messages["PingReply"].fields_by_name["run"] = make_field(4, control._PB_TYPE_STRING)
+        messages["PingReply"].fields_by_name["features"] = make_field(5, control._PB_TYPE_STRING, repeated=True)
         messages["PeerInfo"].fields_by_name["connection_id"] = make_field(11, control._PB_TYPE_UINT64)
         messages["WatchRequest"].fields_by_name["start_catalog"] = make_field(10, control._PB_TYPE_BOOL)
         messages["Update"].fields_by_name["initial"] = make_field(
@@ -183,6 +188,12 @@ def test_check_stubs_validates_initial_control_v1_wire_descriptors(control_env: 
     control.check_stubs(pb_ok, rpc_ok, where="synthetic-ok")
 
     mutations = [
+        ("PingReply.features wrong number", lambda m: m["PingReply"].fields_by_name.__setitem__(
+            "features", make_field(6, control._PB_TYPE_STRING, repeated=True))),
+        ("PingReply.features wrong type", lambda m: m["PingReply"].fields_by_name.__setitem__(
+            "features", make_field(5, control._PB_TYPE_UINT64, repeated=True))),
+        ("PingReply.features non-repeated", lambda m: m["PingReply"].fields_by_name.__setitem__(
+            "features", make_field(5, control._PB_TYPE_STRING, repeated=False))),
         ("PeerInfo.connection_id wrong number", lambda m: m["PeerInfo"].fields_by_name.__setitem__(
             "connection_id", make_field(99, control._PB_TYPE_UINT64))),
         ("PeerInfo.connection_id wrong type", lambda m: m["PeerInfo"].fields_by_name.__setitem__(

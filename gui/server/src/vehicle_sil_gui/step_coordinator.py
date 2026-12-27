@@ -42,7 +42,12 @@ log = logging.getLogger("vehicle_sil_gui")
 STEP_STDIN_DRAIN_S = 2.0
 _COMMAND_ID_BASE = 1_000_000_000
 MAX_SAFE_WIRE_ID = min(MAX_ID, (1 << 53) - 1)  # JS Number.MAX_SAFE_INTEGER (MAX_ID is 2**53)
-_PRE_REGISTRATION_REFUSAL_CODES = frozenset({"write-busy", "variables-not-ready", "write-refused"})
+_PRE_REGISTRATION_REFUSAL_CODES = frozenset({
+    "write-busy",
+    "variables-not-ready",
+    "write-refused",
+    "launcher-unsupported",
+})
 _SHUTDOWN_DRAIN_S = 1.0
 _T = TypeVar("_T")
 

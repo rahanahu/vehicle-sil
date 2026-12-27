@@ -2155,6 +2155,12 @@ class Variables:
                     if e.kind == "refused":
                         raise Rejected(400, "write-refused",
                                        f"the control server refused the write: {self._clean(str(e))}") from None
+                    if e.kind == "unsupported-server":
+                        raise Rejected(
+                            409,
+                            "launcher-unsupported",
+                            f"the control server does not support target-bound writes: {self._clean(str(e))}",
+                        ) from None
                     if on_unknown_write is not None:
                         on_unknown_write()
                     raise Rejected(502, "write-failed", f"the write did not reach the control server: "

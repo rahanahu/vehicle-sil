@@ -131,7 +131,10 @@ class FakeControl:
     def __init__(self, peers: dict[str, list[dict]], token: str | None = None, role: str = "operator",
                  snapshot: bool = True, availability: dict[str, dict[str, tuple[str, str]]] | None = None,
                  start_catalog: list[tuple[str, int, str]] | None = None,
-                 defer_start_catalog: bool = False):
+                 defer_start_catalog: bool = False,
+                 features: tuple[str, ...] | list[str] = ("bound-write-v1",),
+                 has_write_bound: bool = True,
+                 allow_legacy_targetless_write: bool = False):
         """peers: the variables of each (the dicts of a check's `variables`). token: every call must carry it;
         role: what the token may do (viewer: read; operator, admin: write too). snapshot: has GetSnapshot.
         availability: of each peer, its variables that report their availability, each with the state it starts
@@ -140,6 +143,9 @@ class FakeControl:
         self.token = token
         self.role = role
         self.has_snapshot = snapshot
+        self.features = list(features)
+        self.has_write_bound = has_write_bound
+        self.allow_legacy_targetless_write = allow_legacy_targetless_write
         self.between_reads = None  # called by GetSnapshot after it read the time, before it reads the values
         self.snapshot_settled: bool | None = None  # optional override for GetSnapshotReply.settled
         self.peer_settled: dict[str, bool] | None = None  # optional per-peer override for PeerValues.settled
@@ -211,7 +217,7 @@ class FakeControl:
         class Service(rpc.ControlServiceServicer):
             def Ping(self, request, context):
                 outer._enter("Ping", context)
-                return outer.pb.PingReply(text=request.text, server_version="fake")
+                return outer.pb.PingReply(text=request.text, server_version="fake", features=list(outer.features))
 
             def ListPeers(self, request, context):
                 outer._enter("ListPeers", context)
@@ -309,7 +315,18 @@ class FakeControl:
 
             def Write(self, request, context):
                 outer._enter("Write", context, writes=True)
-                seq, accepted_at_ns, op_proto = outer._write(request, context)
+                seq, accepted_at_ns, op_proto = outer._write(
+                    request,
+                    context,
+                    enforce_targets=not outer.allow_legacy_targetless_write,
+                )
+                return outer.pb.WriteReply(seq=seq, accepted_at_ns=accepted_at_ns, operation=op_proto)
+
+            def WriteBound(self, request, context):
+                outer._enter("WriteBound", context, writes=True)
+                if not outer.has_write_bound:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "Method not implemented!")
+                seq, accepted_at_ns, op_proto = outer._write(request, context, enforce_targets=True)
                 return outer.pb.WriteReply(seq=seq, accepted_at_ns=accepted_at_ns, operation=op_proto)
 
             def GetOperation(self, request, context):
@@ -577,7 +594,7 @@ class FakeControl:
             kwargs["request"] = op["request"]
         return pb.Operation(**kwargs)
 
-    def _write(self, request, context) -> tuple[int, int, object]:
+    def _write(self, request, context, *, enforce_targets: bool = True) -> tuple[int, int, object]:
         grpc = self.grpc
         if not request.writes:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a write needs at least one value")
@@ -626,11 +643,11 @@ class FakeControl:
                     problem = "the simulation has ended"
                 elif not self.peer_connected.get(peer, True):
                     problem = f"peer '{peer}' is disconnected"
-                elif expected is None:
+                elif enforce_targets and expected is None:
                     problem = f"missing expected target for peer '{peer}'"
-                elif expected[1] == 0 or not expected[0]:
+                elif enforce_targets and (expected[1] == 0 or not expected[0]):
                     problem = f"invalid target binding for peer '{peer}'"
-                elif (
+                elif enforce_targets and (
                     expected[1] != self.peer_connection_ids.get(peer, 0)
                     or expected[0] != self.peer_incarnations.get(peer, "1")
                 ):

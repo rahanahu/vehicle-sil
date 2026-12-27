@@ -1845,6 +1845,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                                 timeout=client_mod._remaining_from_deadline(deadline, label="write"),
                                 check_run=True,
                             )
+                            if hasattr(c, "_require_bound_write_feature"):
+                                c._require_bound_write_feature()
                             resolved_targets, _ = c._resolve_write_targets(
                                 target_peers,
                                 explicit_targets=None,

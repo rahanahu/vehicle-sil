@@ -3416,19 +3416,20 @@ def test_manual_write_unknown_response_never_resends_and_marks_recording(tmp_pat
             await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
             eng_t = await app.client.targets(["Engine"])
 
-            # 1. Pre-seq DEADLINE_EXCEEDED and UNAVAILABLE -> 504 / 502, exact 1 RPC per HTTP call (zero resend).
+            # 1. Pre-seq DEADLINE_EXCEEDED and UNAVAILABLE -> 504 / 502, exact 1 WriteBound RPC per HTTP call (0 Write).
             for grpc_code, expected_http, expected_code in (
                 (grpc_server.grpc.StatusCode.DEADLINE_EXCEEDED, 504, "write-timeout"),
                 (grpc_server.grpc.StatusCode.UNAVAILABLE, 502, "write-failed"),
             ):
                 grpc_server.write_error = (grpc_code, "simulated transport failure")
-                before_calls = grpc_server.calls.count("Write")
+                before_calls = grpc_server.calls.count("WriteBound")
                 st_u, err_u = await app.client.post(
                     "api/write",
                     {**target, "writes": {"Engine": {"engine.demand": 22}}, "targets": eng_t},
                 )
                 assert (st_u, err_u["error"]["code"], err_u["error"]["detail"]) == (expected_http, expected_code, None)
-                assert grpc_server.calls.count("Write") - before_calls == 1
+                assert grpc_server.calls.count("WriteBound") - before_calls == 1
+                assert grpc_server.calls.count("Write") == 0
             grpc_server.write_error = None
 
             # Before any confirmed write applies, Recording explicitly surfaces unrecorded_unknown=2 and explains it.
@@ -3459,5 +3460,143 @@ def test_manual_write_unknown_response_never_resends_and_marks_recording(tmp_pat
         grpc_server.stop()
 
 
+def test_old_server_bound_write_refused_before_send_and_new_server_partial_rejection(
+    tmp_path: Path, control_env: dict
+) -> None:
+    """Old 0.14.0/v1 servers (no bound-write-v1, WriteBound UNIMPLEMENTED, legacy Write name-only)
+    refuse POST /api/write BEFORE sending any write RPC (0 Write, 0 WriteBound, unrecorded_unknown=0);
+    new servers cache Ping once and apply valid targets while rejecting stale targets cleanly."""
+    import fake_control
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui import control
+    from vehicle_sil_gui.variables import Limits as VariableLimits
 
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "dual.yaml").write_text(
+        "vehicle_sil_simulation: 1\nparticipants:\n"
+        "  - name: Engine\n    command: [echo, ok]\n"
+        "  - name: Body\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    lib = control.load()
 
+    # 1. Old server: Ping features=[], WriteBound UNIMPLEMENTED, legacy Write accepts name-only writes.
+    old_srv = fake_control.FakeControl(
+        {"Engine": fake_control.variables("Engine"), "Body": fake_control.variables("Body")},
+        features=(),
+        has_write_bound=False,
+        allow_legacy_targetless_write=True,
+    )
+    old_srv.values["Engine"][1] = 20.0
+    old_addr = old_srv.start()
+
+    async def run_old() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, old_addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "dual.yaml", "start_paused": True})
+            assert status == 200, started
+            target = {"run_id": started["run_id"], "instance": started["instance"]}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=old_addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+            eng_t = await app.client.targets(["Engine"])
+
+            st_old, body_old = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Engine": {"engine.demand": 66.0}}, "targets": eng_t},
+            )
+            assert st_old == 409 and body_old["error"]["code"] == "launcher-unsupported", (st_old, body_old)
+            assert old_srv.calls.count("Ping") == 1
+            assert old_srv.calls.count("Write") == 0
+            assert old_srv.calls.count("WriteBound") == 0
+            assert old_srv.values["Engine"][1] == 20.0
+
+            _, rec_body = await app.client.get("api/recording")
+            assert rec_body["recording"].get("unrecorded_unknown") in (None, 0), rec_body
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(run_old())
+    finally:
+        old_srv.stop()
+
+    # 2. New server: Ping once -> WriteBound happy control + partial rejection {Engine valid, Body stale}.
+    new_srv = fake_control.FakeControl(
+        {"Engine": fake_control.variables("Engine"), "Body": fake_control.variables("Body")},
+        features=("bound-write-v1",),
+        has_write_bound=True,
+    )
+    new_srv.values["Engine"][1] = 20.0
+    new_srv.values["Body"][1] = 10.0
+    new_addr = new_srv.start()
+
+    async def run_new() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, new_addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "dual.yaml", "start_paused": True})
+            assert status == 200, started
+            target = {"run_id": started["run_id"], "instance": started["instance"]}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=new_addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+            live_t = await app.client.targets(["Engine", "Body"])
+
+            # Happy control write.
+            st_ok, body_ok = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Engine": {"engine.demand": 66.0}}, "targets": {"Engine": live_t["Engine"]}},
+            )
+            assert st_ok == 200 and body_ok["all_queued"] is True, (st_ok, body_ok)
+            new_srv.step(0)
+            await sock.until(lambda m: m["type"] == "operation" and m["seq"] == body_ok["operation"] and m["done"])
+            assert new_srv.values["Engine"][1] == 66.0
+
+            # Partial rejection: Engine valid, Body stale.
+            st_part, body_part = await app.client.post(
+                "api/write",
+                {
+                    **target,
+                    "writes": {"Engine": {"engine.demand": 42.0}, "Body": {"body.demand": 99.0}},
+                    "targets": {
+                        "Engine": live_t["Engine"],
+                        "Body": {"incarnation": "stale", "connection_id": live_t["Body"]["connection_id"] + 99},
+                    },
+                },
+            )
+            assert st_part == 200 and body_part["all_queued"] is False, (st_part, body_part)
+            assert body_part["operation_record"]["peers"]["Body"]["state"] == "invalid"
+            assert body_part["operation_record"]["peers"]["Body"]["applied_writes"] == 0
+            new_srv.step(10)
+            done_msg = (
+                await sock.until(lambda m: m["type"] == "operation" and m["seq"] == body_part["operation"] and m["done"])
+            )[-1]
+            assert done_msg["peers"]["Engine"]["state"] == "applied"
+            assert done_msg["peers"]["Body"]["state"] == "invalid"
+            assert new_srv.values["Engine"][1] == 42.0
+            assert new_srv.values["Body"][1] == 10.0
+
+            # Verified once on first write: exact 1 Ping, 0 legacy Write, 2 WriteBound.
+            assert new_srv.calls.count("Ping") == 1
+            assert new_srv.calls.count("Write") == 0
+            assert new_srv.calls.count("WriteBound") == 2
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(run_new())
+    finally:
+        new_srv.stop()

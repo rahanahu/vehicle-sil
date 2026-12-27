@@ -291,7 +291,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 409 | `step-in-progress` | `POST api/runs/<run_id>/step-and-read`、`POST api/write`、`POST api/time`（`step` / `run_until` / `resume`）: 同一実行で別の `step-and-read` が進行中（非キュー即拒否、`detail.mutated: false`） |
 | 409 | `write-in-progress` | `POST api/runs/<run_id>/step-and-read`: 同一実行で通常の `POST api/write` 受付が進行中（非キュー即拒否、`detail.mutated: false`。受付済みで ECU 適用待ちの `queued` は進行を妨げない） |
 | 409 | `interrupted` | `POST api/runs/<run_id>/step-and-read`: ステップ調停が `pause`・`stop`・`forceStop`・実行終了・クライアント切断・Runner の命令拒否（`epoch-mismatch` / `future-pause` 等）・外部 `time_epoch` 変化で中断された（`detail` は `mutated`・`reason`・`operation`・`phase` および判明時は `instance`・`run_id`・`time_epoch`・`time` を持つ `StepAndReadErrorDetail`） |
-| 409 | `launcher-unsupported` | ランチャー機能不一致向けにエラーコードのスキーマで予約（同一バージョンのランチャーは標準の `api/check`・`api/run` オプションをすべてサポート） |
+| 409 | `launcher-unsupported` | ランチャーまたは Control Server の機能不一致: たとえば `bound-write-v1` を広告しない、または `WriteBound` を実装しない Control Server への `api/write` / `step-and-read`（書込み RPC 送信前に拒否し、`unrecorded_unknown` は増やさない） |
 | 409 | `scenario-running` | `api/write`: 動いている実行が引き継ぎ前のシナリオを実行している（シナリオの結果を変えないため、書かない）。例 `error-scenario-running.json` |
 | 409 | `reset-parameters-unavailable` | `api/run` (`reset_from_current`). 前の実行の初期パラメータを再現できない可能性があるため、必要な値を指定して新規起動する。 |
 | 409 | `session-changed` | `api/run`（`if_current` 指定時）、`api/stop-session`、`api/time`、`api/write`（および `?instance=` 付きの `GET api/runs/<run_id>/snapshot`）: サーバーの `instance` または現在の `run_id` が対象・期待と一致しない。起動や操作は送られていない。例 `error-session-changed.json` |

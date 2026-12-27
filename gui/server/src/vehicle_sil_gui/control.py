@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from vehicle_sil_control.grpc_helpers import (
+    BOUND_WRITE_FEATURE,
     PROTO,
     REASON_METADATA,
     REASON_RUN_CHANGED,
@@ -103,8 +104,9 @@ SYNC_TIMEOUT_S = 10.0  # for the control server to send what there is, once conn
 
 # What this server calls of the Control API, checked in the stubs' descriptors before it starts: a stub of another
 # version that lacks one of them is refused at startup instead of failing on the first run.
-REQUIRED_RPCS = ("ListPeers", "Write", "GetOperation", "WaitOperation", "Watch", "GetSnapshot")
+REQUIRED_RPCS = ("Ping", "ListPeers", "WriteBound", "GetOperation", "WaitOperation", "Watch", "GetSnapshot")
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "PingReply": ("text", "server_version", "vehicle_sil", "run", "features"),
     "PeerInfo": ("participant", "incarnation", "connected", "schema", "has_agent", "virtual_time", "step_ns",
                  "sample_period_ns", "simulation_state", "connection_id"),
     "WatchRequest": ("values", "events", "operations", "time", "availability", "operation_clients_excluded",
@@ -515,6 +517,18 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
             return None
         return actual_msg_type
 
+    _check_field(messages.get("PingReply"), "PingReply", "text", number=1, field_type=_PB_TYPE_STRING)
+    _check_field(messages.get("PingReply"), "PingReply", "server_version", number=2, field_type=_PB_TYPE_STRING)
+    _check_field(messages.get("PingReply"), "PingReply", "vehicle_sil", number=3, field_type=_PB_TYPE_STRING)
+    _check_field(messages.get("PingReply"), "PingReply", "run", number=4, field_type=_PB_TYPE_STRING)
+    _check_field(
+        messages.get("PingReply"),
+        "PingReply",
+        "features",
+        number=5,
+        field_type=_PB_TYPE_STRING,
+        repeated=True,
+    )
     _check_field(messages.get("PeerInfo"), "PeerInfo", "connection_id", number=11, field_type=_PB_TYPE_UINT64)
     _check_field(messages.get("GetValuesReply"), "GetValuesReply", "connection_id", number=4, field_type=_PB_TYPE_UINT64)
     _check_field(messages.get("WriteTarget"), "WriteTarget", "peer", number=1, field_type=_PB_TYPE_STRING)
@@ -639,6 +653,7 @@ class GrpcSource:
         self._call = None
         self._scheduled = False
         self._closed = False
+        self._bound_write_verified = False
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
         self._disconnected: dict[str, object] = {}  # peers that observed connected=False before _take()
@@ -848,10 +863,39 @@ class GrpcSource:
             allow_gui_late=True,
             targets=targets,
         )
+        if not self._bound_write_verified:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            ping = await self._unary(
+                self._stub.Ping,
+                self._pb.PingRequest(),
+                remaining,
+                unimplemented=self._UNIMPLEMENTED,
+            )
+            if ping is self._UNIMPLEMENTED or BOUND_WRITE_FEATURE not in getattr(ping, "features", ()):
+                raise SourceError(
+                    "unsupported-server",
+                    f"control server does not advertise required feature {BOUND_WRITE_FEATURE!r} "
+                    "(target-bound writes are not supported by this server)",
+                )
+            self._bound_write_verified = True
         remaining = deadline - loop.time()
         if remaining <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
-        reply = await self._unary(self._stub.Write, request, remaining)
+        reply = await self._unary(
+            self._stub.WriteBound,
+            request,
+            remaining,
+            unimplemented=self._UNIMPLEMENTED,
+        )
+        if reply is self._UNIMPLEMENTED:
+            self._bound_write_verified = False
+            raise SourceError(
+                "unsupported-server",
+                "UNIMPLEMENTED: control server does not implement WriteBound "
+                "(target-bound writes are not supported by this server)",
+            )
         seq = int(reply.seq)
         sink = self._sink
         if (
@@ -1112,6 +1156,7 @@ class GrpcSource:
         return None if reply is None else _can_j1939_message_detail_from_proto(reply)
 
     _NO_DEFAULT = object()
+    _UNIMPLEMENTED = object()
 
     async def _unary(self, method, request, timeout_s: float, missing: object = _NO_DEFAULT,
                      exhausted: str = "refused", unimplemented: object = _NO_DEFAULT):

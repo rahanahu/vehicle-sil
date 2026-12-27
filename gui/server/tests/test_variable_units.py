@@ -1088,12 +1088,30 @@ def test_writes_go_to_the_source_in_the_order_asked_and_fail_with_a_reason() -> 
         assert sent_ops[0]["peers"] == {"Engine": {"state": "sent", "applied_at_ms": None, "late": False, "reason": None,
                                                    "applied_writes": None, "failed_write": None}}
         assert [v.operations[n]["state"] for n in range(1, 6)] == ["queued"] * 5
-        for kind, status, code in (("timeout", 504, "write-timeout"), ("refused", 400, "write-refused"),
-                                   ("unavailable", 502, "write-failed")):
+        unknown_calls = 0
+
+        def _mark_unknown() -> None:
+            nonlocal unknown_calls
+            unknown_calls += 1
+
+        for kind, status, code, expect_unknown in (
+            ("timeout", 504, "write-timeout", 1),
+            ("refused", 400, "write-refused", 0),
+            ("unsupported-server", 409, "launcher-unsupported", 0),
+            ("unavailable", 502, "write-failed", 1),
+        ):
+            before_unknown = unknown_calls
             source.write_error = SourceError(kind, "X: why")
             with pytest.raises(Rejected) as e:
-                await v.write([("Engine", "throttle", 1.0)], None, "reject", targets={"Engine": ("a", 1)})
+                await v.write(
+                    [("Engine", "throttle", 1.0)],
+                    None,
+                    "reject",
+                    targets={"Engine": ("a", 1)},
+                    on_unknown_write=_mark_unknown,
+                )
             assert (e.value.status, e.value.code, e.value.detail) == (status, code, None)
+            assert unknown_calls - before_unknown == expect_unknown
         await v.close()
         with pytest.raises(Rejected) as e:
             await v.write([("Engine", "throttle", 1.0)], None, "reject", targets={"Engine": ("a", 1)})
