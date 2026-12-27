@@ -3725,3 +3725,439 @@ TEST_CASE(control_hub_admit_bound_targets_splits_admission_from_flush)
     hub.flush_admitted(bad1);
     hub.flush_admitted(bad2);
 }
+
+TEST_CASE(control_hub_schedules_sample_at_matches_agent_with_actual_first_step)
+{
+    // Invalid inputs and times before actual first_step never schedule a sample.
+    CHECK(!schedules_sample_at(at(-1ms), 10ms, 10ms, at(0ms)));
+    CHECK(!schedules_sample_at(at(0ms), 10ms, 10ms, at(-1ms)));
+    CHECK(!schedules_sample_at(at(55ms), 0ms, 10ms, at(55ms)));
+    CHECK(!schedules_sample_at(at(55ms), -10ms, 10ms, at(55ms)));
+    CHECK(!schedules_sample_at(at(50ms), 20ms, 20ms, at(55ms))); // before first_step
+    CHECK(!schedules_sample_at(at(60ms), 20ms, 20ms, at(55ms))); // 0-origin multiple, off F + k*step grid
+    CHECK(schedules_sample_at(at(55ms), 20ms, 20ms, at(55ms)));
+    CHECK(schedules_sample_at(at(75ms), 20ms, 20ms, at(55ms)));
+
+    // 3-arg 0-origin overload matches 4-arg overload with first_step == 0.
+    for (int t_ms = 0; t_ms <= 60; ++t_ms)
+    {
+        for (const auto& [step, sp] : std::vector<std::pair<SimDuration, SimDuration>>{
+                 {10ms, 0ms}, {10ms, 10ms}, {5ms, 10ms}, {7ms, 10ms}, {10ms, 30ms}})
+        {
+            CHECK_EQ(schedules_sample_at(at(std::chrono::milliseconds(t_ms)), step, sp),
+                     schedules_sample_at(at(std::chrono::milliseconds(t_ms)), step, sp, at(0ms)));
+        }
+    }
+
+    // Direct cross-check against real control::Agent::on_step_end() across F = 0, off-grid F > 0,
+    // sample_period == 0, sample_period == step, decimated sample_period > step, and non-divisible ratios.
+    struct Case
+    {
+        SimTime first_step;
+        SimDuration step;
+        SimDuration sample_period;
+        int steps;
+    };
+    const std::vector<Case> cases = {
+        {at(0ms), 10ms, 0ms, 20},
+        {at(0ms), 10ms, 10ms, 20},
+        {at(0ms), 5ms, 10ms, 25},
+        {at(0ms), 7ms, 10ms, 25},
+        {at(55ms), 20ms, 0ms, 15},
+        {at(55ms), 20ms, 20ms, 15},
+        {at(55ms), 20ms, 40ms, 15},
+        {at(805ms), 10ms, 0ms, 20},
+        {at(805ms), 10ms, 10ms, 20},
+        {at(805ms), 10ms, 30ms, 25}, // execution anchored to F=805ms, decimation anchored to absolute multiples of 30ms
+        {at(15ms), 7ms, 10ms, 25},
+    };
+    for (const Case& c : cases)
+    {
+        AgentOptions opts;
+        opts.sample_period = c.sample_period;
+        Agent agent(opts);
+        double x = 0.0;
+        agent.output("x", &x);
+        agent.complete_schema();
+
+        std::vector<SimTime> sampled_times;
+        std::vector<std::uint64_t> sampled_seqs;
+        agent.set_step_sink([&](SimTime now, const Snapshot* sample) {
+            if (sample != nullptr)
+            {
+                sampled_times.push_back(now);
+                sampled_seqs.push_back(sample->sequence);
+            }
+        });
+
+        for (int k = 0; k < c.steps; ++k)
+        {
+            const SimTime t = c.first_step + c.step * k;
+            const std::size_t before = sampled_times.size();
+            agent.on_step_begin(t);
+            agent.on_step_end(t);
+            const bool agent_sampled = sampled_times.size() > before;
+            CHECK_EQ(schedules_sample_at(t, c.step, c.sample_period, c.first_step), agent_sampled);
+            if (k == 0)
+            {
+                // Actual first step ALWAYS emits sequence == 1 regardless of sample_period or F.
+                CHECK(agent_sampled);
+                CHECK_EQ(sampled_seqs.front(), std::uint64_t{1});
+                CHECK(sampled_times.front() == c.first_step);
+            }
+            // Off-grid time between this step and the next step is never scheduled.
+            if (c.step > 1ms)
+            {
+                CHECK(!schedules_sample_at(t + 1ms, c.step, c.sample_period, c.first_step));
+            }
+        }
+    }
+}
+
+TEST_CASE(control_hub_generation_first_step_reconnect_restart_and_unobserved)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+
+    const auto make_agent = [](SimDuration sample_period) {
+        AgentOptions opts;
+        opts.sample_period = sample_period;
+        auto agent = std::make_unique<Agent>(opts);
+        agent->output("x", [] { return 1.0; });
+        agent->complete_schema();
+        return agent;
+    };
+
+    Hub hub;
+    const auto peer_first_step = [&](const std::string& name) -> std::optional<SimTime> {
+        for (const auto& p : hub.peers())
+        {
+            if (p.participant == name)
+            {
+                return p.first_step;
+            }
+        }
+        return std::nullopt;
+    };
+
+    // 1. Observed at time 0 is strictly distinct from unobserved (std::nullopt).
+    {
+        auto agent0 = make_agent(10ms);
+        PeerHello h0{"ZeroPeer", "z1", agent0->schema(), 4};
+        h0.virtual_time = true;
+        h0.step = 10ms;
+        h0.sample_period = 10ms;
+        const auto c0 = hub.agent_connected(h0, std::make_shared<NoopLink>());
+
+        CHECK(!peer_first_step("ZeroPeer").has_value());
+        CHECK(!hub.latest_of({"ZeroPeer"}).front().first_step.has_value());
+
+        agent0->on_step_begin(at(0ms));
+        agent0->on_step_end(at(0ms));
+        const Snapshot s0 = agent0->latest();
+        CHECK_EQ(s0.sequence, std::uint64_t{1});
+        hub.agent_values(c0, s0);
+
+        const auto fs_peer = peer_first_step("ZeroPeer");
+        const auto fs_latest = hub.latest_of({"ZeroPeer"}).front().first_step;
+        CHECK(fs_peer.has_value());
+        CHECK(*fs_peer == at(0ms));
+        CHECK(fs_latest.has_value());
+        CHECK(*fs_latest == at(0ms));
+    }
+
+    // 2. First sample received by Hub with sequence > 1 (missed seq == 1) or sequence == 0 MUST stay unobserved.
+    {
+        auto agent = make_agent(20ms);
+        PeerHello h{"MissedSeq1", "m1", agent->schema(), 4};
+        h.virtual_time = true;
+        h.step = 20ms;
+        h.sample_period = 20ms;
+        const auto c1 = hub.agent_connected(h, std::make_shared<NoopLink>());
+
+        // sequence == 0 is not a real first step.
+        hub.agent_values(c1, Snapshot{at(55ms), 0, {Value{1.0}}});
+        CHECK(!peer_first_step("MissedSeq1").has_value());
+        CHECK(!hub.latest_of({"MissedSeq1"}).front().first_step.has_value());
+
+        // Real Agent runs step 1 (55ms, seq=1) which is NOT delivered to Hub, then step 2 (75ms, seq=2) IS delivered.
+        agent->on_step_begin(at(55ms));
+        agent->on_step_end(at(55ms));
+        CHECK_EQ(agent->latest().sequence, std::uint64_t{1});
+        agent->on_step_begin(at(75ms));
+        agent->on_step_end(at(75ms));
+        const Snapshot s2 = agent->latest();
+        CHECK_EQ(s2.sequence, std::uint64_t{2});
+        hub.agent_values(c1, s2);
+
+        CHECK(!peer_first_step("MissedSeq1").has_value());
+        CHECK(!hub.latest_of({"MissedSeq1"}).front().first_step.has_value());
+
+        // Same-generation reconnect followed by seq == 3 still stays unobserved (never estimated).
+        hub.agent_disconnected(c1);
+        const auto c2 = hub.agent_connected(h, std::make_shared<NoopLink>());
+        agent->on_step_begin(at(95ms));
+        agent->on_step_end(at(95ms));
+        hub.agent_values(c2, agent->latest());
+        CHECK(!peer_first_step("MissedSeq1").has_value());
+        CHECK(!hub.latest_of({"MissedSeq1"}).front().first_step.has_value());
+    }
+
+    // 3. Same-generation reconnect preserves first_step; new-generation restart resets to unobserved until new seq == 1.
+    {
+        auto gen1 = make_agent(20ms);
+        PeerHello h1{"LatePeer", "inc1", gen1->schema(), 4};
+        h1.virtual_time = true;
+        h1.step = 20ms;
+        h1.sample_period = 20ms;
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(!peer_first_step("LatePeer").has_value());
+
+        gen1->on_step_begin(at(55ms));
+        gen1->on_step_end(at(55ms));
+        hub.agent_values(c1, gen1->latest());
+        CHECK(peer_first_step("LatePeer") == std::optional<SimTime>{at(55ms)});
+        CHECK(hub.latest_of({"LatePeer"}).front().first_step == std::optional<SimTime>{at(55ms)});
+
+        // Disconnect preserves first_step alongside incarnation/connection_id.
+        hub.agent_disconnected(c1);
+        CHECK(peer_first_step("LatePeer") == std::optional<SimTime>{at(55ms)});
+        CHECK(hub.latest_of({"LatePeer"}).front().first_step == std::optional<SimTime>{at(55ms)});
+
+        // Same-generation reconnect (inc1, new conn c2) preserves first_step == 55ms and does not overwrite on seq == 2.
+        const auto c2 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(c2 != c1);
+        CHECK(peer_first_step("LatePeer") == std::optional<SimTime>{at(55ms)});
+        CHECK(hub.latest_of({"LatePeer"}).front().first_step == std::optional<SimTime>{at(55ms)});
+
+        gen1->on_step_begin(at(75ms));
+        gen1->on_step_end(at(75ms));
+        hub.agent_values(c2, gen1->latest());
+        CHECK(peer_first_step("LatePeer") == std::optional<SimTime>{at(55ms)});
+        CHECK(hub.latest_of({"LatePeer"}).front().first_step == std::optional<SimTime>{at(55ms)});
+
+        // New-generation restart (inc2, conn c3) resets first_step to unobserved immediately.
+        auto gen2 = make_agent(20ms);
+        PeerHello h2{"LatePeer", "inc2", gen2->schema(), 4};
+        h2.virtual_time = true;
+        h2.step = 20ms;
+        h2.sample_period = 20ms;
+        const auto c3 = hub.agent_connected(h2, std::make_shared<NoopLink>());
+        CHECK(!peer_first_step("LatePeer").has_value());
+        CHECK(!hub.latest_of({"LatePeer"}).front().first_step.has_value());
+        {
+            const auto all_live = hub.latest_of({});
+            const auto it = std::find_if(all_live.begin(), all_live.end(),
+                                         [](const LatestValues& v) { return v.participant == "LatePeer"; });
+            CHECK(it != all_live.end());
+            CHECK(!it->first_step.has_value());
+        }
+
+        // If gen2 misses seq == 1 and delivers seq == 2, first_step stays unobserved.
+        gen2->on_step_begin(at(520ms));
+        gen2->on_step_end(at(520ms));
+        gen2->on_step_begin(at(540ms));
+        gen2->on_step_end(at(540ms));
+        hub.agent_values(c3, gen2->latest());
+        CHECK(!peer_first_step("LatePeer").has_value());
+        CHECK(!hub.latest_of({"LatePeer"}).front().first_step.has_value());
+
+        // New-generation restart (inc3, conn c4) delivering real seq == 1 at 805ms latches 805ms.
+        auto gen3 = make_agent(20ms);
+        PeerHello h3{"LatePeer", "inc3", gen3->schema(), 4};
+        h3.virtual_time = true;
+        h3.step = 20ms;
+        h3.sample_period = 20ms;
+        const auto c4 = hub.agent_connected(h3, std::make_shared<NoopLink>());
+        CHECK(!peer_first_step("LatePeer").has_value());
+        gen3->on_step_begin(at(805ms));
+        gen3->on_step_end(at(805ms));
+        hub.agent_values(c4, gen3->latest());
+        CHECK(peer_first_step("LatePeer") == std::optional<SimTime>{at(805ms)});
+        CHECK(hub.latest_of({"LatePeer"}).front().first_step == std::optional<SimTime>{at(805ms)});
+
+        // Replacing inc3 with inc4 (no sample) and reconnecting inc3 does NOT carry over stale 805ms.
+        PeerHello h4{"LatePeer", "inc4", gen3->schema(), 4};
+        static_cast<void>(hub.agent_connected(h4, std::make_shared<NoopLink>()));
+        CHECK(!peer_first_step("LatePeer").has_value());
+        static_cast<void>(hub.agent_connected(h3, std::make_shared<NoopLink>()));
+        CHECK(!peer_first_step("LatePeer").has_value());
+    }
+
+    // 4. mark_run_ending() latches first_step for include_ended reads and clears it on fault end.
+    {
+        Hub end_hub;
+        auto a1 = make_agent(10ms);
+        auto a2 = make_agent(10ms);
+        PeerHello h1{"CleanEnd", "ce1", a1->schema(), 4};
+        PeerHello h2{"FaultEnd", "fe1", a2->schema(), 4};
+        const auto c1 = end_hub.agent_connected(h1, std::make_shared<NoopLink>());
+        const auto c2 = end_hub.agent_connected(h2, std::make_shared<NoopLink>());
+        a1->on_step_begin(at(35ms));
+        a1->on_step_end(at(35ms));
+        a2->on_step_begin(at(45ms));
+        a2->on_step_end(at(45ms));
+        end_hub.agent_values(c1, a1->latest());
+        end_hub.agent_values(c2, a2->latest());
+
+        end_hub.mark_run_ending();
+        // In-flight seq == 1 arriving after mark_run_ending() on a connected latched peer also latches run_end.first_step.
+        auto a3 = make_agent(10ms);
+        // Connect before mark_run_ending in a fresh hub to verify post-mark_run_ending in-flight seq == 1 latching.
+        {
+            Hub inflight_hub;
+            PeerHello h3{"InflightEnd", "ie1", a3->schema(), 4};
+            const auto c3 = inflight_hub.agent_connected(h3, std::make_shared<NoopLink>());
+            inflight_hub.mark_run_ending();
+            CHECK(!inflight_hub.latest_of({"InflightEnd"}, /*include_ended=*/true).front().first_step.has_value());
+            a3->on_step_begin(at(65ms));
+            a3->on_step_end(at(65ms));
+            inflight_hub.agent_values(c3, a3->latest());
+            inflight_hub.agent_ended(c3, "done", /*clean=*/true);
+            CHECK(inflight_hub.latest_of({"InflightEnd"}, /*include_ended=*/true).front().first_step ==
+                  std::optional<SimTime>{at(65ms)});
+        }
+        end_hub.agent_ended(c1, "done", /*clean=*/true);
+        end_hub.agent_ended(c2, "fault", /*clean=*/false);
+
+        const auto ended_named = end_hub.latest_of({"CleanEnd", "FaultEnd"}, /*include_ended=*/true);
+        CHECK(ended_named[0].first_step == std::optional<SimTime>{at(35ms)});
+        CHECK(!ended_named[1].first_step.has_value());
+        const auto ended_all = end_hub.latest_of({}, /*include_ended=*/true);
+        CHECK_EQ(ended_all.size(), std::size_t{2});
+        CHECK(ended_all[0].participant == "CleanEnd" && ended_all[0].first_step == std::optional<SimTime>{at(35ms)});
+        CHECK(ended_all[1].participant == "FaultEnd" && !ended_all[1].first_step.has_value());
+    }
+}
+
+TEST_CASE(control_hub_wait_settled_uses_observed_first_step_and_preserves_unobserved_wait)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+
+    Hub hub;
+
+    // 1. Off-grid late-joiner (step=20ms, sample_period=20ms, F=55ms):
+    //    - While unobserved (first_step == nullopt), wait_settled preserves existing waiting guarantees.
+    //    - Once seq == 1 arrives at 55ms, 60ms settles immediately (off F + 20k grid) while 75ms waits.
+    {
+        AgentOptions opts;
+        opts.sample_period = 20ms;
+        Agent agent(opts);
+        agent.output("x", [] { return 1.0; });
+        agent.complete_schema();
+
+        PeerHello h{"Late", "l1", agent.schema(), 4};
+        h.virtual_time = true;
+        h.step = 20ms;
+        h.sample_period = 20ms;
+        const auto c1 = hub.agent_connected(h, std::make_shared<NoopLink>());
+
+        // Unobserved: existing waiting guarantees remain intact (0ms and 20ms are unsettled).
+        CHECK(!hub.latest_of({"Late"}).front().first_step.has_value());
+        CHECK(!hub.wait_settled({"Late"}, at(0ms), 0ms));
+        CHECK(!hub.wait_settled({"Late"}, at(20ms), 0ms));
+
+        // Actual first step at 55ms (seq == 1).
+        agent.on_step_begin(at(55ms));
+        agent.on_step_end(at(55ms));
+        hub.agent_values(c1, agent.latest());
+        CHECK(hub.latest_of({"Late"}).front().first_step == std::optional<SimTime>{at(55ms)});
+
+        // 50ms (< F) and 60ms (0-origin multiple, NOT on 55 + 20k) settle immediately without hanging.
+        CHECK(hub.wait_settled({"Late"}, at(50ms), 0ms));
+        CHECK(hub.wait_settled({"Late"}, at(60ms), 0ms));
+        CHECK(all_settled_at(hub.latest_of({"Late"}), at(60ms)));
+
+        // 75ms IS on 55 + 20k: unsettled until real Agent publishes seq == 2 at 75ms.
+        CHECK(!hub.wait_settled({"Late"}, at(75ms), 0ms));
+        CHECK(!all_settled_at(hub.latest_of({"Late"}), at(75ms)));
+        agent.on_step_begin(at(75ms));
+        agent.on_step_end(at(75ms));
+        const Snapshot s2 = agent.latest();
+        std::thread pub([&] {
+            std::this_thread::sleep_for(10ms);
+            hub.agent_values(c1, s2);
+        });
+        CHECK(hub.wait_settled({"Late"}, at(75ms), scaled_timeout(2000ms)));
+        pub.join();
+        CHECK(all_settled_at(hub.latest_of({"Late"}), at(75ms)));
+
+        // Same-generation reconnect preserves first_step == 55ms while clearing has_live_sample:
+        // 80ms (off 55 + 20k) settles immediately; 95ms (on 55 + 20k) waits for live sample on c2.
+        hub.agent_disconnected(c1);
+        const auto c2 = hub.agent_connected(h, std::make_shared<NoopLink>());
+        CHECK(hub.wait_settled({"Late"}, at(80ms), 0ms));
+        CHECK(!hub.wait_settled({"Late"}, at(95ms), 0ms));
+        agent.on_step_begin(at(95ms));
+        agent.on_step_end(at(95ms));
+        hub.agent_values(c2, agent.latest());
+        CHECK(hub.wait_settled({"Late"}, at(95ms), 0ms));
+    }
+
+    // 2. Decimated off-grid late-joiner (step=10ms, sample_period=30ms, F=805ms):
+    //    real Agent samples at 805ms, 815ms, skips 825ms and 835ms, then samples at 845ms.
+    {
+        AgentOptions opts;
+        opts.sample_period = 30ms;
+        Agent agent(opts);
+        agent.output("x", [] { return 2.0; });
+        agent.complete_schema();
+
+        PeerHello h{"Decim", "d1", agent.schema(), 4};
+        h.virtual_time = true;
+        h.step = 10ms;
+        h.sample_period = 30ms;
+        const auto conn = hub.agent_connected(h, std::make_shared<NoopLink>());
+
+        agent.on_step_begin(at(805ms));
+        agent.on_step_end(at(805ms));
+        hub.agent_values(conn, agent.latest());
+        CHECK(hub.latest_of({"Decim"}).front().first_step == std::optional<SimTime>{at(805ms)});
+
+        // 815ms crosses absolute multiple 810ms -> Agent WILL sample -> unsettled until delivered.
+        CHECK(!hub.wait_settled({"Decim"}, at(815ms), 0ms));
+        agent.on_step_begin(at(815ms));
+        agent.on_step_end(at(815ms));
+        hub.agent_values(conn, agent.latest());
+        CHECK(hub.wait_settled({"Decim"}, at(815ms), 0ms));
+
+        // 825ms and 835ms do NOT cross 840ms -> Agent skips -> settled immediately.
+        agent.on_step_begin(at(825ms));
+        agent.on_step_end(at(825ms));
+        CHECK(hub.wait_settled({"Decim"}, at(825ms), 0ms));
+        agent.on_step_begin(at(835ms));
+        agent.on_step_end(at(835ms));
+        CHECK(hub.wait_settled({"Decim"}, at(835ms), 0ms));
+
+        // 845ms crosses 840ms -> Agent samples -> unsettled until delivered.
+        CHECK(!hub.wait_settled({"Decim"}, at(845ms), 0ms));
+        agent.on_step_begin(at(845ms));
+        agent.on_step_end(at(845ms));
+        hub.agent_values(conn, agent.latest());
+        CHECK(hub.wait_settled({"Decim"}, at(845ms), 0ms));
+    }
+
+    // 3. Missing seq == 1 leaves first_step unobserved and does not weaken wait_settled().
+    {
+        AgentOptions opts;
+        opts.sample_period = 20ms;
+        Agent agent(opts);
+        agent.output("x", [] { return 3.0; });
+        agent.complete_schema();
+
+        PeerHello h{"NoSeq1", "n1", agent.schema(), 4};
+        h.virtual_time = true;
+        h.step = 20ms;
+        h.sample_period = 20ms;
+        const auto conn = hub.agent_connected(h, std::make_shared<NoopLink>());
+
+        hub.agent_values(conn, Snapshot{at(55ms), 2, {Value{3.0}}});
+        CHECK(!hub.latest_of({"NoSeq1"}).front().first_step.has_value());
+        CHECK(!hub.wait_settled({"NoSeq1"}, at(60ms), 0ms));
+    }
+}

@@ -30,6 +30,7 @@ void RunSamples::switch_incarnation_locked(Kept& kept, const std::string& incarn
         kept.avail_history.clear();
         kept.last_step_time = SimTime{};
         kept.current_first_sample.reset();
+        kept.generation_first_sample.reset();
     }
 }
 
@@ -59,6 +60,10 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             if (!kept.current_first_sample)
             {
                 kept.current_first_sample = sample;
+            }
+            if (!kept.generation_first_sample && sample->sequence == 1)
+            {
+                kept.generation_first_sample = sample;
             }
             if (!kept.first_observed_sample)
             {
@@ -406,6 +411,17 @@ std::shared_ptr<const control::Snapshot> RunSamples::current_connection_first_sa
         return nullptr;
     }
     return kept_[index].current_first_sample;
+}
+
+std::shared_ptr<const control::Snapshot> RunSamples::generation_first_sample(
+    std::size_t index, std::string_view incarnation) const
+{
+    const std::lock_guard lock(mutex_);
+    if (index >= kept_.size() || incarnation.empty() || kept_[index].incarnation != incarnation)
+    {
+        return nullptr;
+    }
+    return kept_[index].generation_first_sample;
 }
 
 RunSamples::ObservedSampleSummary RunSamples::observed_samples(std::size_t index) const

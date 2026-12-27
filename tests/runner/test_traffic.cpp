@@ -1369,3 +1369,137 @@ TEST_CASE(run_samples_take_scenario_events_atomic_ordering)
         CHECK(checked);
     }
 }
+
+TEST_CASE(run_samples_generation_first_sample_preserves_reconnect_resets_restart_and_ignores_missing_seq1)
+{
+    struct NoopLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    control::Hub hub;
+    RunSamples samples({"A"}, TrafficPlan{});
+    SimTime now = at(0ms);
+    samples.tap(hub, 10ms, [&] { return now; });
+
+    control::VariableInfo sig;
+    sig.name = "x";
+    sig.type = control::ValueType::Real;
+    sig.causality = control::Causality::Output;
+
+    // Before any sample: unobserved (nullptr), never 0.
+    CHECK(samples.generation_first_sample(0, "inc0") == nullptr);
+    CHECK(samples.generation_first_sample(0, "") == nullptr);
+    CHECK(samples.generation_first_sample(1, "inc0") == nullptr);
+    CHECK(samples.current_connection_first_sample(0, "inc0") == nullptr);
+    CHECK_EQ(samples.observed_samples(0).count, std::uint64_t{0});
+
+    // 1. Observed at time 0 (seq == 1) is clearly distinct from unobserved (nullptr).
+    {
+        control::PeerHello h0{"A", "inc0", {sig}, 4};
+        const auto c0 = hub.agent_connected(h0, std::make_shared<NoopLink>());
+        hub.agent_values(c0, control::Snapshot{at(0ms), 1, {1.0}});
+
+        const auto gen0 = samples.generation_first_sample(0, "inc0");
+        CHECK(gen0 != nullptr);
+        CHECK(gen0->time == at(0ms));
+        CHECK_EQ(gen0->sequence, std::uint64_t{1});
+        CHECK(samples.generation_first_sample(0, "other") == nullptr);
+        CHECK(samples.current_connection_first_sample(0, "inc0") != nullptr);
+        CHECK_EQ(samples.observed_samples(0).count, std::uint64_t{1});
+        CHECK(samples.observed_samples(0).first != nullptr);
+        CHECK(samples.observed_samples(0).first->time == at(0ms));
+    }
+
+    // 2. New generation (inc1) emitting seq == 1 at 55ms, then same-generation reconnect (inc1, conn2):
+    //    disconnect/reconnect clear current_connection_first_sample, while preserving generation_first_sample == 55ms.
+    {
+        control::PeerHello h1{"A", "inc1", {sig}, 4};
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        // Before inc1 emits its first sample, querying inc1 returns nullptr (never stuck at inc0's 0ms).
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        now = at(55ms);
+        hub.agent_values(c1, control::Snapshot{at(55ms), 1, {2.0}});
+        const auto gen1 = samples.generation_first_sample(0, "inc1");
+        CHECK(gen1 != nullptr);
+        CHECK(gen1->time == at(55ms));
+        CHECK_EQ(gen1->sequence, std::uint64_t{1});
+        CHECK(samples.current_connection_first_sample(0, "inc1") != nullptr);
+        CHECK(samples.current_connection_first_sample(0, "inc1")->time == at(55ms));
+
+        // Disconnect clears current_connection_first_sample, preserves generation_first_sample.
+        hub.agent_disconnected(c1);
+        CHECK(samples.current_connection_first_sample(0, "inc1") == nullptr);
+        const auto gen1_after_disc = samples.generation_first_sample(0, "inc1");
+        CHECK(gen1_after_disc != nullptr);
+        CHECK(gen1_after_disc->time == at(55ms));
+
+        // Same-generation reconnect (inc1, new conn c2): preserves generation_first_sample == 55ms.
+        const auto c2 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(c2 != c1);
+        CHECK(samples.current_connection_first_sample(0, "inc1") == nullptr);
+        const auto gen1_after_reconn = samples.generation_first_sample(0, "inc1");
+        CHECK(gen1_after_reconn != nullptr);
+        CHECK(gen1_after_reconn->time == at(55ms));
+
+        // Next sample on c2 (seq == 2 at 75ms) sets current_connection_first_sample to 75ms,
+        // while generation_first_sample remains anchored at 55ms (seq == 1).
+        now = at(75ms);
+        hub.agent_values(c2, control::Snapshot{at(75ms), 2, {3.0}});
+        CHECK(samples.current_connection_first_sample(0, "inc1") != nullptr);
+        CHECK(samples.current_connection_first_sample(0, "inc1")->time == at(75ms));
+        const auto gen1_after_next = samples.generation_first_sample(0, "inc1");
+        CHECK(gen1_after_next != nullptr);
+        CHECK(gen1_after_next->time == at(55ms));
+        CHECK_EQ(gen1_after_next->sequence, std::uint64_t{1});
+
+        // Direct same-incarnation replacement (without explicit disconnect; triggers reconnect_tap):
+        // clears current_connection_first_sample, still preserves generation_first_sample == 55ms.
+        const auto c2b = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(c2b != c2);
+        CHECK(samples.current_connection_first_sample(0, "inc1") == nullptr);
+        const auto gen1_after_direct_reconn = samples.generation_first_sample(0, "inc1");
+        CHECK(gen1_after_direct_reconn != nullptr);
+        CHECK(gen1_after_direct_reconn->time == at(55ms));
+    }
+
+    // 3. New generation (inc2) missing seq == 1 (first received sample has seq == 2 at 540ms):
+    //    generation_first_sample resets on incarnation switch and stays nullptr (never guessed as 540ms).
+    {
+        control::PeerHello h2{"A", "inc2", {sig}, 4};
+        const auto c3 = hub.agent_connected(h2, std::make_shared<NoopLink>());
+        CHECK(samples.generation_first_sample(0, "inc2") == nullptr);
+
+        now = at(540ms);
+        hub.agent_values(c3, control::Snapshot{at(540ms), 2, {4.0}});
+        CHECK(samples.generation_first_sample(0, "inc2") == nullptr);
+        CHECK(samples.current_connection_first_sample(0, "inc2") != nullptr);
+        CHECK(samples.current_connection_first_sample(0, "inc2")->time == at(540ms));
+    }
+
+    // 4. New generation (inc3) emitting real seq == 1 at 805ms latches 805ms; run-wide observed_samples stays intact.
+    {
+        control::PeerHello h3{"A", "inc3", {sig}, 4};
+        const auto c4 = hub.agent_connected(h3, std::make_shared<NoopLink>());
+        CHECK(samples.generation_first_sample(0, "inc3") == nullptr);
+
+        now = at(805ms);
+        hub.agent_values(c4, control::Snapshot{at(805ms), 1, {5.0}});
+        now = at(825ms);
+        hub.agent_values(c4, control::Snapshot{at(825ms), 2, {6.0}});
+
+        const auto gen3 = samples.generation_first_sample(0, "inc3");
+        CHECK(gen3 != nullptr);
+        CHECK(gen3->time == at(805ms));
+        CHECK_EQ(gen3->sequence, std::uint64_t{1});
+
+        // Run-wide observed_samples remains intact across the entire run.
+        const auto summary = samples.observed_samples(0);
+        CHECK_EQ(summary.count, std::uint64_t{6});
+        CHECK(summary.first != nullptr);
+        CHECK(summary.first->time == at(0ms));
+    }
+
+    samples.untap();
+}

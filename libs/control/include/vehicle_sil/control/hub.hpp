@@ -93,6 +93,11 @@ struct PeerInfo
     /// reconnect, including same-incarnation reconnects). Retained across disconnect alongside
     /// `incarnation` while `connected` becomes false.
     ConnectionId connection_id = 0;
+    /// Observed virtual time of this incarnation's actual first step (latched only when the
+    /// authoritative first sample `sequence == 1` is accepted by the hub), or empty if not yet
+    /// observed (never substituted with 0, and never guessed from a later sample `sequence > 1`).
+    /// Preserved across disconnect and same-incarnation reconnect; cleared on a new incarnation.
+    std::optional<SimTime> first_step{};
 };
 
 /// One expected target row of a run's frozen StartCatalog.
@@ -310,6 +315,10 @@ struct LatestValues
     /// when serving latched run-end state (`include_ended && run_ending`), or 0 for an unknown
     /// peer / peer disconnected before run end.
     ConnectionId connection_id = 0;
+    /// Observed virtual time of this incarnation's actual first step (`PeerInfo::first_step` on a
+    /// live read, latched `RunEndState::first_step` when serving run-end state), or empty if
+    /// unobserved / unknown (never substituted with 0).
+    std::optional<SimTime> first_step{};
 };
 
 /// Whether no sample or live availability report in `values` of a peer on the simulation's
@@ -323,6 +332,15 @@ struct LatestValues
 /// and publishes a sample at simulation time `now`. Returns false if `now < 0`, `step <= 0`
 /// (step grid unknown), or `now` is not on the `step` grid. Matches `Agent::on_step_end()`.
 [[nodiscard]] bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept;
+
+/// Whether a virtual-time agent with fixed `step`, `sample_period`, and observed actual first step
+/// `first_step` executes and publishes a sample at simulation time `now`. Execution steps lie on
+/// `first_step + k * step` (`k >= 0`); sampling follows `Agent::on_step_end()` (the first step at
+/// `first_step` always samples, and later steps sample when crossing an absolute `sample_period`
+/// multiple from virtual-time origin 0). Returns false if `now < 0`, `first_step < 0`, `step <= 0`,
+/// `now < first_step`, or `(now - first_step)` is not a multiple of `step`.
+[[nodiscard]] bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period,
+                                       SimTime first_step) noexcept;
 
 /// Whether a single peer entry is settled at `now`: true if disconnected, real-time,
 /// not scheduled to sample at `now` (schedules_sample_at()), or already has a live sample
@@ -659,6 +677,7 @@ private:
             std::shared_ptr<const Snapshot> snapshot;
             std::vector<Availability> availability;
             std::optional<SimTime> availability_time;
+            std::optional<SimTime> first_step;
         };
         RunEndState run_end;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map

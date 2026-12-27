@@ -154,6 +154,14 @@ public:
     [[nodiscard]] std::shared_ptr<const control::Snapshot> current_connection_first_sample(
         std::size_t index, std::string_view incarnation) const;
 
+    /// Authoritative first-step sample (`sequence == 1`) observed for `incarnation` of participant
+    /// `index`, or nullptr if unobserved (before its first step, if `sequence == 1` was not
+    /// observed, or if `incarnation` does not match the current generation — never substituted
+    /// with 0). Preserved across disconnect and same-incarnation reconnect; cleared only on an
+    /// incarnation switch.
+    [[nodiscard]] std::shared_ptr<const control::Snapshot> generation_first_sample(
+        std::size_t index, std::string_view incarnation) const;
+
     /// Total live sample count and first observed live sample for participant `index` across the
     /// run (preserved even if the participant disconnects before startup confirmation completes).
     [[nodiscard]] ObservedSampleSummary observed_samples(std::size_t index) const;
@@ -178,6 +186,9 @@ private:
         SimTime last_step_time{};
         /// First live sample accepted on the current active connection (cleared on disconnect/reconnect).
         std::shared_ptr<const control::Snapshot> current_first_sample{};
+        /// Authoritative first-step sample (`sequence == 1`) observed for `incarnation` (preserved
+        /// across disconnect and same-incarnation reconnect; cleared only on incarnation switch).
+        std::shared_ptr<const control::Snapshot> generation_first_sample{};
         /// First live sample ever observed for this participant in this run (never erased on disconnect).
         std::shared_ptr<const control::Snapshot> first_observed_sample{};
         /// Total live samples observed for this participant in this run (never erased on disconnect).
