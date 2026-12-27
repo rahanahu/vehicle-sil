@@ -9,8 +9,10 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -59,6 +61,63 @@ std::size_t failed_line_for(const ScenarioStep& def, const TimelineFailure& fail
         }
     }
     return 0;
+}
+
+struct RuntimeParallelSpanMeta
+{
+    std::size_t variable = 0;
+    std::uint32_t branch = 0;
+    std::uint32_t leaf_in_branch = 0;
+    std::size_t line = 0;
+    std::int64_t start_ms = 0;
+    std::int64_t end_ms = 0;
+    std::int64_t period_ns = 0;
+    std::int64_t first_step_ns = 0;
+};
+
+std::string format_runtime_parallel_conflict(const Scenario& scenario, SimTime group_origin,
+                                             const RuntimeParallelSpanMeta& first,
+                                             const RuntimeParallelSpanMeta& second,
+                                             const parallel_conflict::ConflictHit& hit)
+{
+    const ScenarioVariable& first_var = scenario.variables[first.variable];
+    const ScenarioVariable& second_var = scenario.variables[second.variable];
+    const std::string& participant = scenario.participants[first_var.participant].name;
+    const std::string_view real_io = first_var.source.empty() ? std::string_view(first_var.name) : std::string_view(first_var.source);
+    const std::string var_desc = first_var.text == second_var.text
+                                     ? first_var.text
+                                     : first_var.text + " and " + second_var.text + " (same real I/O " + participant +
+                                           "." + std::string(real_io) + ")";
+    const auto format_loc = [](const RuntimeParallelSpanMeta& m) {
+        std::string out = "branch " + std::to_string(m.branch) + "/leaf " + std::to_string(m.leaf_in_branch) +
+                          " (line " + std::to_string(m.line) + ", requested ";
+        if (m.start_ms == m.end_ms)
+        {
+            out += std::to_string(m.start_ms) + " ms";
+        }
+        else
+        {
+            out += std::to_string(m.start_ms) + ".." + std::to_string(m.end_ms) + " ms";
+        }
+        out += ")";
+        return out;
+    };
+
+    std::string msg = "parallel conflict on " + var_desc + ": " + format_loc(first) + " and " + format_loc(second) +
+                      " collide on ECU period P=" + detail::ms_text(SimTime{SimDuration{first.period_ns}}) +
+                      " ms, first step f=" + detail::ms_text(SimTime{SimDuration{first.first_step_ns}}) +
+                      " ms, origin G=" + detail::ms_text(group_origin) + " ms";
+    if (hit.common_apply_ns)
+    {
+        msg += ", common reflected apply time " + detail::ms_text(SimTime{SimDuration{*hit.common_apply_ns}}) + " ms";
+    }
+    if (hit.suggested_next_start_ns)
+    {
+        msg += "; move the later write to start at >= " +
+               detail::ms_text(SimTime{SimDuration{*hit.suggested_next_start_ns}}) +
+               " ms (relative to the parallel block)";
+    }
+    return msg;
 }
 
 } // namespace
@@ -121,6 +180,126 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end)
                 {
                     fail_group_overflow();
                     return;
+                }
+                {
+                    // Re-check cross-branch reflection conflicts at concrete runtime origin G using each
+                    // participant's observed actual first step before opening the group or issuing writes.
+                    // Unusable variables (disconnected, schema mismatch, unobserved/negative first_step)
+                    // are skipped here so unusable() reports scenario-write rather than substituting 0.
+                    std::map<std::pair<std::size_t, std::string_view>, std::size_t> canonical_io_ids;
+                    std::vector<parallel_conflict::Span> spans;
+                    std::vector<RuntimeParallelSpanMeta> span_metas;
+                    const auto intern_canonical_io = [&](std::size_t var_index) {
+                        const ScenarioVariable& var = scenario_.variables[var_index];
+                        const std::string_view real_io =
+                            var.source.empty() ? std::string_view(var.name) : std::string_view(var.source);
+                        const auto [it, inserted] =
+                            canonical_io_ids.emplace(std::make_pair(var.participant, real_io), canonical_io_ids.size());
+                        return it->second;
+                    };
+                    for (const ParallelStartEntry& entry : grp.start_order)
+                    {
+                        if (entry.leaf_index >= scenario_.steps.size())
+                        {
+                            continue;
+                        }
+                        const ScenarioStep& leaf = scenario_.steps[entry.leaf_index];
+                        if (!leaf.skipped.empty())
+                        {
+                            continue;
+                        }
+                        const ParallelLeafRef ref = scenario_.parallel_leaf_ref(entry.leaf_index);
+                        const std::size_t branch_zero =
+                            ref.branch > 0 ? static_cast<std::size_t>(ref.branch - 1) : std::size_t{0};
+                        const auto add_span = [&](std::size_t var_index, std::size_t entry_line,
+                                                  std::int64_t length_ms) {
+                            if (var_index >= scenario_.variables.size() || !variables_[var_index].problem.empty())
+                            {
+                                return;
+                            }
+                            const std::optional<std::int64_t> first_step_ns = variable_first_step_ns(var_index);
+                            if (!first_step_ns)
+                            {
+                                return;
+                            }
+                            const std::int64_t period_ns =
+                                detail::participant_effective_step_ns(scenario_, var_index, tick_);
+                            if (period_ns <= 0)
+                            {
+                                return;
+                            }
+                            const std::int64_t start_ns = entry.offset_ms * kNanosPerMilli;
+                            std::int64_t end_ns = (entry.offset_ms + length_ms) * kNanosPerMilli;
+                            if (stop_at_)
+                            {
+                                const SimTime abs_start = SimTime{SimDuration{*group_start_ns + start_ns}};
+                                if (!applies_before_stop(abs_start, var_index))
+                                {
+                                    return;
+                                }
+                                const SimTime abs_end = SimTime{SimDuration{*group_start_ns + end_ns}};
+                                if (!applies_before_stop(abs_end, var_index))
+                                {
+                                    const std::int64_t stop_ns = to_ns(*stop_at_);
+                                    const std::int64_t last_step_ns =
+                                        *first_step_ns + ((stop_ns - 1 - *first_step_ns) / period_ns) * period_ns;
+                                    end_ns = std::max(start_ns, last_step_ns - *group_start_ns);
+                                }
+                            }
+                            const std::size_t item_id = span_metas.size();
+                            span_metas.push_back(RuntimeParallelSpanMeta{
+                                var_index, ref.branch, ref.leaf, entry_line > 0 ? entry_line : leaf.line,
+                                entry.offset_ms, entry.offset_ms + length_ms, period_ns, *first_step_ns});
+                            spans.push_back(parallel_conflict::Span{
+                                intern_canonical_io(var_index), branch_zero, start_ns, end_ns, period_ns, item_id,
+                                *first_step_ns});
+                        };
+                        for (const ScenarioWrite& w : leaf.writes)
+                        {
+                            add_span(w.variable, w.line, 0);
+                        }
+                        for (const ScenarioMotion& m : leaf.motions)
+                        {
+                            add_span(m.variable, m.line, m.length_ms);
+                        }
+                        for (const ScenarioOverlay& ov : leaf.overlays)
+                        {
+                            add_span(ov.variable, ov.line, 0);
+                        }
+                    }
+                    if (spans.size() >= 2)
+                    {
+                        const parallel_conflict::ScanResult scan = parallel_conflict::scan_parent_conflicts(
+                            std::move(spans), *group_start_ns, /*phase_step_ns=*/0);
+                        if (scan.error == parallel_conflict::ScanResult::Error::Overflow)
+                        {
+                            fail_group_overflow();
+                            return;
+                        }
+                        for (const parallel_conflict::ConflictHit& hit : scan.hits)
+                        {
+                            if (hit.verdict == parallel_conflict::Verdict::Safe ||
+                                hit.first_item >= span_metas.size() || hit.second_item >= span_metas.size())
+                            {
+                                continue;
+                            }
+                            run_.code = "scenario-parallel-conflict";
+                            run_.message = format_runtime_parallel_conflict(
+                                scenario_, G, span_metas[hit.first_item], span_metas[hit.second_item], hit);
+                            run_.failed_file = grp.file;
+                            run_.failed_line = grp.line;
+                            run_.failed_name = grp.name;
+                            run_.failed_call_stack = grp.call_stack;
+                            run_.failed_at = now_;
+                            if (*gi < run_.parallel_groups.size())
+                            {
+                                run_.parallel_groups[*gi].status = StepStatus::Failed;
+                            }
+                            independent_failure_established_ = true;
+                            finish(ScenarioStatus::Failed);
+                            return;
+                        }
+                    }
                 }
                 const SimTime join = SimTime{} + SimDuration(*group_start_ns + grp.length_ms * kNanosPerMilli);
                 active_group_ = *gi;

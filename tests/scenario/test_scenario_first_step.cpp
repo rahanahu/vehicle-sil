@@ -1205,3 +1205,491 @@ TEST_CASE(scenario_first_step_parallel_wait_until_after_steps_and_runtime_overfl
         CHECK(world.issued_writes.empty());
     }
 }
+
+TEST_CASE(scenario_first_step_parallel_runtime_conflict_and_adjacent_paths)
+{
+    const ScenarioCatalog cat = two_ecu_catalog(10ms, 100ms);
+
+    // 1. Offset cross-branch collision: origin 900 ms, tick 5 ms, EcuB period 100 ms.
+    //    Branch 1 sets EcuB.level at rel 0 ms (abs 900 ms); Branch 2 sets EcuB.level at rel 5 ms (abs 905 ms).
+    //    Under 0-origin (900 -> 900, 905 -> 1000) -> PASS.
+    //    Under first_step = 805 ms (both reflect to 905 ms) -> scenario-parallel-conflict, 0 writes.
+    {
+        const Scenario s = read(kHead + "  - at_ms: 0\n"
+                                        "    parallel:\n"
+                                        "      branches:\n"
+                                        "        - steps:\n"
+                                        "            - set: { EcuB.level: 11 }\n"
+                                        "        - steps:\n"
+                                        "            - after_ms: 5\n"
+                                        "              set: { EcuB.level: 22 }\n",
+                                cat);
+        {
+            OffsetWorld world;
+            world.tick = 5ms;
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            world.add_ecu("EcuB", 100ms, at(0ms));
+            const ScenarioRun run = world.run_at(s, at(895ms));
+            CHECK(run.status == ScenarioStatus::Passed);
+            CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+            const auto writes = world.write_times_for("EcuB", "level");
+            CHECK_EQ(writes.size(), std::size_t{2});
+            CHECK(writes[0] == TimePair(900, 900));
+            CHECK(writes[1] == TimePair(905, 1000));
+        }
+        {
+            OffsetWorld world;
+            world.tick = 5ms;
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            world.add_ecu("EcuB", 100ms, at(805ms));
+            ScenarioEngine eng(s, 5ms, world, {}, nullptr, std::nullopt, std::nullopt, at(900ms));
+            eng.begin_at(at(895ms), world.make_peers(s));
+            CHECK(eng.over());
+            CHECK(world.issued_writes.empty());
+            const ScenarioRun& run = eng.run();
+            CHECK(run.status == ScenarioStatus::Failed);
+            CHECK(run.code == "scenario-parallel-conflict");
+            CHECK(run.message.find("905 ms") != std::string::npos);
+            CHECK(run.message.find("805 ms") != std::string::npos);
+            CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+            CHECK(!run.parallel_groups[0].origin.has_value());
+            CHECK(run.steps[0].status == StepStatus::NotRun);
+            CHECK(run.steps[1].status == StepStatus::NotRun);
+            CHECK(!run.steps[0].issued);
+            CHECK(!run.steps[1].issued);
+            // Independent failure: superseded() and subsequent operations preserve Failed.
+            eng.superseded();
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().code == "scenario-parallel-conflict");
+            CHECK(eng.tick(at(900ms)));
+            CHECK(world.issued_writes.empty());
+        }
+    }
+
+    // 2. Same written value across different branches (11 and 11 both reflecting to 905 ms) MUST reject.
+    {
+        const Scenario same_val = read(kHead + "  - at_ms: 0\n"
+                                               "    parallel:\n"
+                                               "      branches:\n"
+                                               "        - steps:\n"
+                                               "            - set: { EcuB.level: 11 }\n"
+                                               "        - steps:\n"
+                                               "            - after_ms: 5\n"
+                                               "              set: { EcuB.level: 11 }\n",
+                                       cat);
+        OffsetWorld world;
+        world.tick = 5ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(same_val, at(895ms));
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-parallel-conflict");
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(world.issued_writes.empty());
+    }
+
+    // 3. Different variables on the same ECU (EcuB.level vs EcuB.ratio at 905 ms) MUST pass.
+    {
+        const Scenario diff_var = read(kHead + "  - at_ms: 0\n"
+                                               "    parallel:\n"
+                                               "      branches:\n"
+                                               "        - steps:\n"
+                                               "            - set: { EcuB.level: 11 }\n"
+                                               "        - steps:\n"
+                                               "            - after_ms: 5\n"
+                                               "              set: { EcuB.ratio: 0.5 }\n",
+                                       cat);
+        OffsetWorld world;
+        world.tick = 5ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(diff_var, at(895ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+        CHECK_EQ(world.write_times_for("EcuB", "level").size(), std::size_t{1});
+        CHECK_EQ(world.write_times_for("EcuB", "ratio").size(), std::size_t{1});
+        CHECK(world.write_times_for("EcuB", "level")[0] == TimePair(900, 905));
+        CHECK(world.write_times_for("EcuB", "ratio")[0] == TimePair(905, 905));
+    }
+
+    // 4. Serial writes within the SAME branch (0 ms and after_ms: 5) MUST pass.
+    {
+        const Scenario same_branch = read(kHead + "  - at_ms: 0\n"
+                                                  "    parallel:\n"
+                                                  "      branches:\n"
+                                                  "        - steps:\n"
+                                                  "            - set: { EcuB.level: 11 }\n"
+                                                  "            - after_ms: 5\n"
+                                                  "              set: { EcuB.level: 22 }\n",
+                                          cat);
+        OffsetWorld world;
+        world.tick = 5ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(same_branch, at(895ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+        CHECK_EQ(world.write_times_for("EcuB", "level").size(), std::size_t{2});
+    }
+
+    // 5. Non-conflicting separate branches with first_step = 805 ms (0 ms -> 905 ms, 6 ms -> 1005 ms) MUST pass.
+    {
+        const Scenario disjoint = read(kHead + "  - at_ms: 0\n"
+                                               "    parallel:\n"
+                                               "      branches:\n"
+                                               "        - steps:\n"
+                                               "            - set: { EcuB.level: 11 }\n"
+                                               "        - steps:\n"
+                                               "            - after_ms: 6\n"
+                                               "              set: { EcuB.level: 22 }\n",
+                                       cat);
+        OffsetWorld world;
+        world.tick = 1ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(disjoint, at(899ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+        const auto writes = world.write_times_for("EcuB", "level");
+        CHECK_EQ(writes.size(), std::size_t{2});
+        CHECK(writes[0] == TimePair(900, 905));
+        CHECK(writes[1] == TimePair(906, 1005));
+    }
+
+    // 6. t < f cross-branch collision (both reflect to f = 805 ms) rejects with 0 writes;
+    //    t < f vs f + 1 (805 ms vs 905 ms) passes.
+    {
+        const Scenario pre_f_collide = read(kHead + "  - at_ms: 0\n"
+                                                    "    parallel:\n"
+                                                    "      branches:\n"
+                                                    "        - steps:\n"
+                                                    "            - set: { EcuB.level: 11 }\n"
+                                                    "        - steps:\n"
+                                                    "            - after_ms: 500\n"
+                                                    "              set: { EcuB.level: 22 }\n",
+                                            cat);
+        OffsetWorld world;
+        world.tick = 10ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_static(pre_f_collide);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-parallel-conflict");
+        CHECK(run.message.find("805 ms") != std::string::npos);
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(world.issued_writes.empty());
+    }
+    {
+        const Scenario pre_f_safe = read(kHead + "  - at_ms: 0\n"
+                                                 "    parallel:\n"
+                                                 "      branches:\n"
+                                                 "        - steps:\n"
+                                                 "            - set: { EcuB.level: 11 }\n"
+                                                 "        - steps:\n"
+                                                 "            - after_ms: 806\n"
+                                                 "              set: { EcuB.level: 22 }\n",
+                                         cat);
+        OffsetWorld world;
+        world.tick = 10ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_static(pre_f_safe);
+        CHECK(run.status == ScenarioStatus::Passed);
+        const auto writes = world.write_times_for("EcuB", "level");
+        CHECK_EQ(writes.size(), std::size_t{2});
+        CHECK(writes[0] == TimePair(0, 805));
+        CHECK(writes[1] == TimePair(806, 905));
+    }
+
+    // 7. Adjacent path 1: parallel AFTER wait_until (dynamic runtime G).
+    //    7a. Colliding when G < f (both branches reflect to f = 805 ms) with prior passed and later not_run steps.
+    {
+        const Scenario post_wait_pre_f = read(kHead + "  - at_ms: 0\n"
+                                                      "    set: { EcuA.level: 1 }\n"
+                                                      "  - wait_until: { EcuA.level: 1 }\n"
+                                                      "    timeout_ms: 100\n"
+                                                      "  - parallel:\n"
+                                                      "      branches:\n"
+                                                      "        - steps:\n"
+                                                      "            - set: { EcuB.level: 11 }\n"
+                                                      "        - steps:\n"
+                                                      "            - after_ms: 100\n"
+                                                      "              set: { EcuB.level: 22 }\n"
+                                                      "  - after_ms: 10\n"
+                                                      "    set: { EcuA.level: 2 }\n",
+                                              cat);
+        OffsetWorld world;
+        world.tick = 10ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_static(post_wait_pre_f);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-parallel-conflict");
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(run.steps[2].status == StepStatus::NotRun);
+        CHECK(run.steps[3].status == StepStatus::NotRun);
+        CHECK(run.steps[4].status == StepStatus::NotRun);
+        CHECK(world.write_times_for("EcuB", "level").empty());
+        CHECK_EQ(world.write_times_for("EcuA", "level").size(), std::size_t{1});
+    }
+    //    7b. Colliding after wait_until when G > f (controller_step == 100 ms passes 0-origin parse check,
+    //        but first_step = 805 ms makes G + 0 and G + 5 both reflect to 1005 ms).
+    {
+        ScenarioContext ctx;
+        ctx.controller_step = 100ms;
+        const ScenarioRead r = read_scenario(kHead + "  - at_ms: 0\n"
+                                                     "    set: { EcuA.level: 1 }\n"
+                                                     "  - wait_until: { EcuA.level: 1 }\n"
+                                                     "    timeout_ms: 200\n"
+                                                     "  - parallel:\n"
+                                                     "      branches:\n"
+                                                     "        - steps:\n"
+                                                     "            - set: { EcuB.level: 11 }\n"
+                                                     "        - steps:\n"
+                                                     "            - after_ms: 5\n"
+                                                     "              set: { EcuB.level: 22 }\n",
+                                             cat, ctx);
+        CHECK(r.scenario.has_value());
+        OffsetWorld world;
+        world.tick = 100ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        // origin = 900 ms; EcuA sets 1 at 900 ms -> wait_until observes at tick(1000 ms) -> G = 1100 ms -> both 1100 & 1105 reflect to 1105 ms.
+        const ScenarioRun run = world.run_at(*r.scenario, at(800ms));
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-parallel-conflict");
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(world.write_times_for("EcuB", "level").empty());
+    }
+    //    7c. Non-colliding parallel after wait_until passes.
+    {
+        const Scenario post_wait_ok = read(kHead + "  - at_ms: 0\n"
+                                                   "    set: { EcuA.level: 1 }\n"
+                                                   "  - wait_until: { EcuA.level: 1 }\n"
+                                                   "    timeout_ms: 100\n"
+                                                   "  - parallel:\n"
+                                                   "      branches:\n"
+                                                   "        - steps:\n"
+                                                   "            - set: { EcuB.level: 11 }\n"
+                                                   "        - steps:\n"
+                                                   "            - after_ms: 100\n"
+                                                   "              set: { EcuB.level: 22 }\n",
+                                           cat);
+        OffsetWorld world;
+        world.tick = 10ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(post_wait_ok, at(890ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+        const auto writes = world.write_times_for("EcuB", "level");
+        CHECK_EQ(writes.size(), std::size_t{2});
+        CHECK(writes[0].second != writes[1].second);
+    }
+
+    // 8. Adjacent path 2: motion (ramp / wave / CSV points) inside parallel branches.
+    //    At origin = 900 ms, first_step = 805 ms, P = 100 ms:
+    //    motion [0, 100 ms] -> abs [900, 1000 ms] reflects to {905, 1005};
+    //    Branch 2 set at 105 ms -> abs 1005 ms reflects to 1005 ms (collides!) while 0-origin had 100 vs 200 (safe!).
+    //    Branch 2 set at 106 ms -> abs 1006 ms reflects to 1105 ms -> PASS.
+    {
+        const ScenarioContext csv_ctx = with_files({{"curve.csv", "ms,value\n0,10\n100,50\n"}});
+        const std::vector<std::pair<std::string, ScenarioContext>> motions = {
+            {"            - ramp: { EcuB.level: { from: 10, to: 50, over_ms: 100 } }\n", {}},
+            {"            - wave: { EcuB.level: { points: [[0, 10], [100, 50]] } }\n", {}},
+            {"            - wave: { EcuB.level: { points: { file: curve.csv, value: value, time: ms } } }\n", csv_ctx},
+        };
+        for (const auto& [branch1_yaml, ctx] : motions)
+        {
+            const ScenarioRead r_collide = read_scenario(
+                kHead + "  - at_ms: 0\n"
+                        "    parallel:\n"
+                        "      branches:\n"
+                        "        - steps:\n" +
+                    branch1_yaml +
+                    "        - steps:\n"
+                    "            - after_ms: 105\n"
+                    "              set: { EcuB.level: 99 }\n",
+                cat, ctx);
+            CHECK(r_collide.scenario.has_value());
+            {
+                OffsetWorld world;
+                world.tick = 5ms;
+                world.add_ecu("EcuA", 10ms, at(0ms));
+                world.add_ecu("EcuB", 100ms, at(805ms));
+                const ScenarioRun run = world.run_at(*r_collide.scenario, at(895ms));
+                CHECK(run.status == ScenarioStatus::Failed);
+                CHECK(run.code == "scenario-parallel-conflict");
+                CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+                CHECK(world.issued_writes.empty());
+            }
+
+            const ScenarioRead r_safe = read_scenario(
+                kHead + "  - at_ms: 0\n"
+                        "    parallel:\n"
+                        "      branches:\n"
+                        "        - steps:\n" +
+                    branch1_yaml +
+                    "        - steps:\n"
+                    "            - after_ms: 106\n"
+                    "              set: { EcuB.level: 99 }\n",
+                cat, ctx);
+            CHECK(r_safe.scenario.has_value());
+            {
+                OffsetWorld world;
+                world.tick = 1ms;
+                world.add_ecu("EcuA", 10ms, at(0ms));
+                world.add_ecu("EcuB", 100ms, at(805ms));
+                const ScenarioRun run = world.run_at(*r_safe.scenario, at(899ms));
+                CHECK(run.status == ScenarioStatus::Passed);
+                CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+            }
+        }
+    }
+
+    // 9. Adjacent path 3: skipped branch leaves are excluded from conflict detection, and steps
+    //    before a failing parallel group preserve Passed while steps after remain NotRun.
+    {
+        ScenarioCatalog skip_cat = cat;
+        skip_cat[1].absent = {"boost"};
+        ScenarioContext ctx;
+        ctx.variant = "small";
+        const ScenarioRead r = read_scenario(
+            kHead + "  - at_ms: 0\n"
+                    "    parallel:\n"
+                    "      branches:\n"
+                    "        - steps:\n"
+                    "            - set: { EcuB.level: 11, EcuB.boost: 1 }\n" // mixed absent -> skipped leaf
+                    "        - steps:\n"
+                    "            - after_ms: 5\n"
+                    "              set: { EcuB.level: 22 }\n",
+            skip_cat, ctx);
+        CHECK(r.scenario.has_value());
+        CHECK(!r.scenario->steps[0].skipped.empty());
+        OffsetWorld world;
+        world.tick = 5ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(*r.scenario, at(895ms));
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[0].status == StepStatus::Skipped);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Passed);
+        CHECK_EQ(world.write_times_for("EcuB", "level").size(), std::size_t{1});
+    }
+    {
+        const Scenario sandwich = read(kHead + "  - at_ms: 0\n"
+                                               "    set: { EcuA.level: 7 }\n"
+                                               "  - after_ms: 100\n"
+                                               "    parallel:\n"
+                                               "      branches:\n"
+                                               "        - steps:\n"
+                                               "            - set: { EcuB.level: 11 }\n"
+                                               "        - steps:\n"
+                                               "            - after_ms: 5\n"
+                                               "              set: { EcuB.level: 22 }\n"
+                                               "  - after_ms: 10\n"
+                                               "    set: { EcuA.level: 9 }\n",
+                                       cat);
+        // At origin = 800 ms: step 0 sets EcuA at 800 ms (passes at 800 ms); parallel opens at G = 900 ms
+        // where EcuB(805 ms, 100 ms) collides on 905 ms -> step 0 Passed, parallel Failed (0 EcuB writes),
+        // step 3 (after parallel) NotRun!
+        OffsetWorld world;
+        world.tick = 5ms;
+        world.add_ecu("EcuA", 10ms, at(0ms));
+        world.add_ecu("EcuB", 100ms, at(805ms));
+        const ScenarioRun run = world.run_at(sandwich, at(795ms));
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.code == "scenario-parallel-conflict");
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(run.steps[1].status == StepStatus::NotRun);
+        CHECK(run.steps[2].status == StepStatus::NotRun);
+        CHECK(run.steps[3].status == StepStatus::NotRun);
+        CHECK_EQ(world.write_times_for("EcuA", "level").size(), std::size_t{1});
+        CHECK(world.write_times_for("EcuB", "level").empty());
+    }
+
+    // 10. Ordering checks: unobserved first_step / disconnected peer -> scenario-write (never silent 0);
+    //     stop_at_ aligns with applies_before_stop; scenario-time-overflow takes precedence over conflict.
+    {
+        const Scenario colliding = read(kHead + "  - at_ms: 0\n"
+                                                "    parallel:\n"
+                                                "      branches:\n"
+                                                "        - steps:\n"
+                                                "            - set: { EcuB.level: 11 }\n"
+                                                "        - steps:\n"
+                                                "            - after_ms: 5\n"
+                                                "              set: { EcuB.level: 22 }\n",
+                                        cat);
+        // 10a. Unobserved first_step -> scenario-write, 0 writes.
+        {
+            OffsetWorld world;
+            world.tick = 5ms;
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            world.add_ecu("EcuB", 100ms, at(805ms));
+            std::vector<EnginePeer> peers = world.make_peers(colliding);
+            peers[0].first_step = std::nullopt;
+            const ScenarioRun run = world.run_at(colliding, at(895ms), 3s, peers);
+            CHECK(run.status == ScenarioStatus::Failed);
+            CHECK(run.code.empty());
+            CHECK(run.steps[0].code == "scenario-write");
+            CHECK(run.steps[0].message.find("no observed first step time") != std::string::npos);
+            CHECK(world.issued_writes.empty());
+        }
+        // 10b. Disconnected peer with known first_step = 805 ms -> scenario-write, 0 writes.
+        {
+            OffsetWorld world;
+            world.tick = 5ms;
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            std::vector<EnginePeer> peers(colliding.participants.size());
+            peers[0].connected = false;
+            peers[0].first_step = at(805ms);
+            const ScenarioRun run = world.run_at(colliding, at(895ms), 3s, peers);
+            CHECK(run.status == ScenarioStatus::Failed);
+            CHECK(run.code.empty());
+            CHECK(run.steps[0].code == "scenario-write");
+            CHECK(world.issued_writes.empty());
+        }
+        // 10c. stop_at_ == 905 ms (neither write applies before stop) -> Incomplete, 0 writes;
+        //      stop_at_ == 906 ms (both apply at 905 ms < 906 ms) -> scenario-parallel-conflict, 0 writes.
+        {
+            OffsetWorld world;
+            world.tick = 1ms;
+            world.stop_at = at(905ms);
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            world.add_ecu("EcuB", 100ms, at(805ms));
+            const ScenarioRun run = world.run_at(colliding, at(899ms));
+            CHECK(run.status == ScenarioStatus::Incomplete);
+            CHECK(world.issued_writes.empty());
+        }
+        {
+            OffsetWorld world;
+            world.tick = 1ms;
+            world.stop_at = at(906ms);
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            world.add_ecu("EcuB", 100ms, at(805ms));
+            const ScenarioRun run = world.run_at(colliding, at(899ms));
+            CHECK(run.status == ScenarioStatus::Failed);
+            CHECK(run.code == "scenario-parallel-conflict");
+            CHECK(world.issued_writes.empty());
+        }
+        // 10d. Overflow near kMaxMillis precedes conflict detection -> scenario-time-overflow, 0 writes.
+        {
+            OffsetWorld world;
+            world.tick = 5ms;
+            world.add_ecu("EcuA", 10ms, at(0ms));
+            world.add_ecu("EcuB", 100ms, at(805ms));
+            const SimTime near_max = at(std::chrono::milliseconds(config::kMaxMillis - 5));
+            ScenarioEngine eng(colliding, 5ms, world, {}, nullptr, std::nullopt, std::nullopt, near_max);
+            eng.begin_at(near_max - 5ms, world.make_peers(colliding));
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().code == "scenario-time-overflow");
+            CHECK(world.issued_writes.empty());
+        }
+    }
+}

@@ -55,12 +55,13 @@ enum class Verdict
 /// One resolved write/motion span on a canonical real I/O inside a single `parallel` parent (all times in ns).
 struct Span
 {
-    std::size_t canonical_io = 0; ///< Canonical real I/O ID (unique per (participant, real source variable))
-    std::size_t branch = 0;       ///< 0-based branch index within the parent
-    std::int64_t start_ns = 0;    ///< Relative start offset from parent origin G (ns >= 0)
-    std::int64_t end_ns = 0;      ///< Relative end offset from parent origin G (ns >= start_ns; == start_ns for set)
-    std::int64_t period_ns = 0;   ///< Authoritative ECU step period P (ns > 0)
-    std::size_t item_id = 0;      ///< Caller-owned index into span metadata (source location, call_stack, leaf)
+    std::size_t canonical_io = 0;   ///< Canonical real I/O ID (unique per (participant, real source variable))
+    std::size_t branch = 0;         ///< 0-based branch index within the parent
+    std::int64_t start_ns = 0;      ///< Relative start offset from parent origin G (ns >= 0)
+    std::int64_t end_ns = 0;        ///< Relative end offset from parent origin G (ns >= start_ns; == start_ns for set)
+    std::int64_t period_ns = 0;     ///< Authoritative ECU step period P (ns > 0)
+    std::size_t item_id = 0;        ///< Caller-owned index into span metadata (source location, call_stack, leaf)
+    std::int64_t first_step_ns = 0; ///< Authoritative ECU first step time f (ns >= 0; 0 for static/parse-time scans)
 };
 
 struct ConflictHit
@@ -80,7 +81,7 @@ struct ScanResult
     enum class Error
     {
         None,
-        InvalidInput, ///< Negative time/origin/step, start > end, period <= 0, or inconsistent period for same I/O
+        InvalidInput, ///< Negative time/origin/step/first_step, start > end, period <= 0, phase_step > 0 with first_step > 0, or inconsistent period/first_step for same I/O
         Overflow,     ///< origin + end or reflected apply time exceeds cap_ns
     };
     Error error = Error::None;
