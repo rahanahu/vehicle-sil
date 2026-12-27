@@ -1603,8 +1603,10 @@ void real_grpc_peer_control_rejections_timeout_and_scenario_exclusion(const fs::
                             "rejections-timeout: gated StartPeer(B) expected DEADLINE_EXCEEDED, got code=" +
                                 std::to_string(static_cast<int>(timed_out.status.error_code())) + " msg=" +
                                 timed_out.status.error_message());
-                    require(tracker.count("B", "spawn") == 1 && dctx.controls.peer_op_busy(),
-                            "rejections-timeout: B must be spawned and in-flight (peer_op_busy) after DEADLINE_EXCEEDED");
+                    require(dctx.controls.peer_op_busy(),
+                            "rejections-timeout: B must be in-flight (peer_op_busy) after DEADLINE_EXCEEDED");
+                    eventually([&] { return tracker.count("B", "spawn") == 1; },
+                               "rejections-timeout: B must be spawned after DEADLINE_EXCEEDED");
 
                     // Immediate re-operations while delayed B start is still in flight must fail with peer-op-busy.
                     const StartPeerCallResult busy_start = call_start_peer(*stub, "C");

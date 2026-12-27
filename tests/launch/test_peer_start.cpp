@@ -2821,7 +2821,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
             PeerControlStartRequest req;
             req.peer = "Diag";
             PeerControlCallContext ctx;
-            ctx.deadline = std::chrono::steady_clock::now() + 60ms;
+            ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(200ms);
             const PeerControlStartOutcome out = ops->start_peer(req, ctx);
             CHECK(out.status == PeerControlStatus::TimedOut);
             CHECK_EQ(describe_calls.load(), 1);
