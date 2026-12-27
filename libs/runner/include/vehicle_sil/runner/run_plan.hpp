@@ -210,7 +210,8 @@ struct RunPlan
     /// True only for a managed single-peer initial Run created by plan_individual_initial_run().
     bool individual_initial_start = false;
     /// Untouched Run-fixed SimulationConfig when `individual_initial_start` is true (`check.config`
-    /// holds only the 1-peer initial execution view at index 0).
+    /// places the single active initial peer at index 0 and retains the other defined participants
+    /// from `fixed_config` as disabled standby slots).
     std::optional<config::SimulationConfig> fixed_config{};
     /// Verified working directory for the single initial peer when `individual_initial_start` is true.
     std::string initial_working_directory{};
@@ -273,7 +274,8 @@ struct IndividualInitialStartInput
 
 /// Builds a `RunPlan` for a managed single-peer initial Run, keeping `input.fixed_config`
 /// untouched (original `enabled` flags and full bus table, or 0 buses for a portless standalone
-/// peer) while projecting only the single target peer at index 0 of the initial execution view.
+/// peer) while placing the active initial target peer at index 0 and preserving other participants
+/// defined in `input.fixed_config` as unprobed `enabled = false` (`Disabled`) standby slots.
 [[nodiscard]] RunPlan plan_individual_initial_run(IndividualInitialStartInput input,
                                                   const RunChoices& choices,
                                                   const RunLimits& limits = {},

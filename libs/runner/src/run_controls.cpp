@@ -390,6 +390,12 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
             intake.detail = "the simulation is not running or a global stop has already been requested";
             return;
         }
+        if ((facts.situation.scenario && !facts.situation.handed_over) || facts.situation.dynamic_scenario_running)
+        {
+            intake.rejection = PeerStopRejection::ScenarioRunning;
+            intake.detail = "cannot stop an individual participant while a scenario is running";
+            return;
+        }
         if (!peer_op_intake_open_)
         {
             intake.rejection = PeerStopRejection::UnsupportedRun;
@@ -435,6 +441,12 @@ PeerStartIntake RunControls::request_peer_start(PeerStartRequest request)
         {
             intake.rejection = PeerStartRejection::NotRunning;
             intake.detail = "the simulation is not running or a global stop has already been requested";
+            return;
+        }
+        if ((facts.situation.scenario && !facts.situation.handed_over) || facts.situation.dynamic_scenario_running)
+        {
+            intake.rejection = PeerStartRejection::ScenarioRunning;
+            intake.detail = "cannot start an individual participant while a scenario is running";
             return;
         }
         if (!peer_op_intake_open_)
@@ -550,6 +562,14 @@ Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& reque
                       "another dynamic scenario is already running: wait for scenario_result before sending another "
                       "run_scenario");
     }
+    bool peer_busy = false;
+    time_.look([&](const TimeFacts&) { peer_busy = peer_op_busy_; });
+    if (peer_busy)
+    {
+        return refuse(reason::kScenarioBusy,
+                      "an individual participant start/stop operation is currently in progress: wait for it to "
+                      "finish before sending run_scenario");
+    }
     const bool has_scenario = !request.scenario.empty();
     const bool has_yaml = !request.yaml.empty();
     if (has_scenario == has_yaml)
@@ -598,7 +618,7 @@ Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& reque
                 dynamic_handler_->on_start(scenario_id, request.command_id, *prepared.check, prepared.findings);
             }
         },
-        refused);
+        refused, [this] { return peer_op_busy_; });
     if (!began)
     {
         return refused;

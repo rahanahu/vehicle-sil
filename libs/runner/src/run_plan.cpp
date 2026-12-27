@@ -445,6 +445,7 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     view_config.params = plan.fixed_config->params;
     view_config.time_step_ms = plan.fixed_config->time_step_ms;
     view_config.networks = plan.fixed_config->networks;
+    const std::string initial_name = input.effective_participant.name;
     view_config.participants.push_back(std::move(input.effective_participant));
 
     plan.check.file = std::move(input.file);
@@ -456,10 +457,32 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     plan.check.checked_after_scenario = choices.after_scenario;
     plan.check.start_timeout_ms = choices.start_timeout_ms;
     plan.check.stop_timeout_ms = choices.stop_timeout_ms;
-    plan.check.config = std::move(view_config);
     plan.check.participants.push_back(std::move(input.result));
 
-    plan.members.resize(1);
+    for (const config::ParticipantConfig& defined : plan.fixed_config->participants)
+    {
+        if (defined.name.empty() || defined.name == initial_name)
+        {
+            continue;
+        }
+        const bool already_present = std::any_of(
+            view_config.participants.begin(), view_config.participants.end(),
+            [&](const config::ParticipantConfig& existing) { return existing.name == defined.name; });
+        if (already_present)
+        {
+            continue;
+        }
+        config::ParticipantConfig standby = defined;
+        standby.enabled = false;
+        view_config.participants.push_back(std::move(standby));
+        config::ParticipantResult standby_result;
+        standby_result.status = config::ParticipantStatus::Disabled;
+        plan.check.participants.push_back(std::move(standby_result));
+    }
+
+    plan.check.config = std::move(view_config);
+
+    plan.members.resize(plan.check.config->participants.size());
     plan.recorded_variables = choices.recorded_variables;
     plan.record_events = choices.record_events;
     plan.record_can = choices.record_can;

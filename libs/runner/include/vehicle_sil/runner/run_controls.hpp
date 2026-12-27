@@ -154,6 +154,7 @@ enum class PeerStopRejection
     NotRunning,          ///< run is not in Phase::Running, detached, or global stop arrived first
     UnsupportedRun,      ///< run does not support individual managed peer stop
     Busy,                ///< another individual peer operation is already pending or in flight
+    ScenarioRunning,     ///< a static or dynamic scenario is currently executing
     InvalidRequest,      ///< empty participant name or connection_id == 0
     UnknownParticipant,  ///< participant is not a managed running child of this run
     ConnectionMismatch,  ///< hub peer is not connected or connection_id / incarnation differs
@@ -225,6 +226,7 @@ enum class PeerStartRejection
     NotRunning,         ///< run is not in Phase::Running, detached, or global stop arrived first
     UnsupportedRun,     ///< run does not support mid-run individual peer start
     Busy,               ///< another individual peer operation is already pending or in flight
+    ScenarioRunning,    ///< a static or dynamic scenario is currently executing
     InvalidRequest,     ///< empty participant name or invalid request payload
     UnknownParticipant, ///< participant is not a defined slot of this run
     AlreadyActive,      ///< participant slot already owns a running or unreaped child process
