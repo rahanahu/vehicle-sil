@@ -311,6 +311,29 @@ bool check_expected_target(const std::string& peer, const std::string& current_i
     return true;
 }
 
+SettleState classify_settle_state(bool connected, bool virtual_time, SimDuration step, SimDuration sample_period,
+                                  const Snapshot* live_snapshot, const std::optional<SimTime>& first_step,
+                                  FirstStepOrigin first_step_origin, SimTime now) noexcept
+{
+    if (!connected || !virtual_time || step <= SimDuration::zero() || to_ns(now) < 0)
+    {
+        return SettleState::Settled;
+    }
+    if (live_snapshot != nullptr && live_snapshot->time >= now)
+    {
+        return SettleState::Settled;
+    }
+    if (first_step.has_value())
+    {
+        return schedules_sample_at(now, step, sample_period, *first_step) ? SettleState::Waiting : SettleState::Settled;
+    }
+    if (first_step_origin == FirstStepOrigin::Unknown)
+    {
+        return SettleState::Undetermined;
+    }
+    return schedules_sample_at(now, step, sample_period) ? SettleState::Waiting : SettleState::Settled;
+}
+
 } // namespace
 
 Hub::Hub(HubOptions options) : options_(options), next_seq_(options.first_seq.value_or(default_first_seq()))
@@ -578,12 +601,18 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
+    FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
     if (const auto history = incarnation_history_.find(hello.participant); history != incarnation_history_.end())
     {
         if (history->second.generation == 0 || history->second.last_incarnation != hello.incarnation)
         {
             ++history->second.generation;
             history->second.last_incarnation = hello.incarnation;
+        }
+        if (history->second.unknown_origin_after_generation.has_value()
+            && history->second.generation > *history->second.unknown_origin_after_generation)
+        {
+            first_step_origin = FirstStepOrigin::Unknown;
         }
     }
     const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
@@ -684,6 +713,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.info.step = hello.step;
     entry.info.sample_period = hello.sample_period;
     entry.info.connection_id = id;
+    entry.info.first_step_origin = first_step_origin;
     entry.connection = id;
     entry.max_pending = hello.max_pending;
     entry.has_live_availability = false;
@@ -811,6 +841,7 @@ void Hub::mark_run_ending()
             end.connection = entry.connection;
             end.snapshot = entry.has_live_sample ? entry.latest : nullptr;
             end.first_step = entry.info.first_step;
+            end.first_step_origin = entry.info.first_step_origin;
             if (entry.reports_availability)
             {
                 end.availability = entry.availability;
@@ -840,6 +871,7 @@ void Hub::agent_ended(ConnectionId id, const std::string& reason, bool clean)
                 it->second.run_end.connected = false;
                 it->second.run_end.snapshot.reset();
                 it->second.run_end.first_step.reset();
+                it->second.run_end.first_step_origin = FirstStepOrigin::Zero;
                 it->second.run_end.availability.clear();
                 it->second.run_end.availability_time.reset();
             }
@@ -878,6 +910,21 @@ void Hub::retain_incarnation_history(std::string participant)
     }
     const std::lock_guard lock(mutex_);
     incarnation_history_.try_emplace(std::move(participant));
+}
+
+bool Hub::expect_late_join(std::string_view participant)
+{
+    const std::lock_guard lock(mutex_);
+    const auto it = incarnation_history_.find(participant);
+    if (it == incarnation_history_.end())
+    {
+        return false;
+    }
+    if (!it->second.unknown_origin_after_generation.has_value())
+    {
+        it->second.unknown_origin_after_generation = it->second.generation;
+    }
+    return true;
 }
 
 std::string Hub::reason_as_seen(const std::string& participant, const std::string& reason) const
@@ -1247,7 +1294,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
                                            end.connected ? end.availability : std::vector<Availability>{},
                                            end.connected ? end.availability_time : std::optional<SimTime>{},
                                            end.connected, true, end.connection,
-                                           end.connected ? end.first_step : std::optional<SimTime>{}});
+                                           end.connected ? end.first_step : std::optional<SimTime>{},
+                                           end.connected ? end.first_step_origin : FirstStepOrigin::Zero});
                 continue;
             }
             const bool valid = entry.info.connected;
@@ -1262,7 +1310,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
                                        entry.info.step, entry.info.sample_period, std::move(availability), availability_time,
                                        entry.run_end.connected, is_ending, entry.info.connection_id,
-                                       entry.info.first_step});
+                                       entry.info.first_step, entry.info.first_step_origin});
         }
         return out;
     }
@@ -1291,6 +1339,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             values.sample_period = end.sample_period;
             values.connection_id = end.connection;
             values.first_step = end.connected ? end.first_step : std::nullopt;
+            values.first_step_origin = end.connected ? end.first_step_origin : FirstStepOrigin::Zero;
             if (end.connected)
             {
                 values.availability = end.availability;
@@ -1308,6 +1357,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         values.sample_period = entry.info.sample_period;
         values.connection_id = entry.info.connection_id;
         values.first_step = entry.info.first_step;
+        values.first_step_origin = entry.info.first_step_origin;
         if (valid && entry.reports_availability)
         {
             values.availability = entry.availability;
@@ -1352,20 +1402,15 @@ bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_perio
     return schedules_sample_at(now, step, sample_period, SimTime{});
 }
 
+SettleState peer_settle_state(const LatestValues& peer, SimTime now) noexcept
+{
+    return classify_settle_state(peer.connected, peer.virtual_time, peer.step, peer.sample_period, peer.snapshot.get(),
+                                 peer.first_step, peer.first_step_origin, now);
+}
+
 bool peer_settled_at(const LatestValues& v, SimTime now) noexcept
 {
-    if (!v.connected || !v.virtual_time)
-    {
-        return true;
-    }
-    const bool scheduled = v.first_step.has_value()
-                               ? schedules_sample_at(now, v.step, v.sample_period, *v.first_step)
-                               : schedules_sample_at(now, v.step, v.sample_period);
-    if (!scheduled)
-    {
-        return true;
-    }
-    return v.snapshot != nullptr && v.snapshot->time >= now;
+    return peer_settle_state(v, now) == SettleState::Settled;
 }
 
 bool all_settled_at(const std::vector<LatestValues>& values, SimTime now) noexcept
@@ -1373,34 +1418,47 @@ bool all_settled_at(const std::vector<LatestValues>& values, SimTime now) noexce
     return std::all_of(values.begin(), values.end(), [&](const LatestValues& v) { return peer_settled_at(v, now); });
 }
 
+bool any_waiting_at(const std::vector<LatestValues>& values, SimTime now) noexcept
+{
+    return std::any_of(values.begin(), values.end(),
+                       [&](const LatestValues& v) { return peer_settle_state(v, now) == SettleState::Waiting; });
+}
+
 bool Hub::wait_settled(const std::vector<std::string>& peers, SimTime paused_at,
                        std::chrono::milliseconds timeout) const
 {
-    const auto is_peer_settled = [&](const PeerEntry& entry) noexcept {
-        if (!entry.info.connected || !entry.info.virtual_time)
+    const auto entry_state = [&](const PeerEntry& entry) noexcept {
+        const Snapshot* live_snapshot = entry.has_live_sample ? entry.latest.get() : nullptr;
+        return classify_settle_state(entry.info.connected, entry.info.virtual_time, entry.info.step,
+                                     entry.info.sample_period, live_snapshot, entry.info.first_step,
+                                     entry.info.first_step_origin, paused_at);
+    };
+    const auto any_waiting = [&]() noexcept {
+        if (peers.empty())
         {
-            return true;
+            return std::any_of(peers_.begin(), peers_.end(),
+                               [&](const auto& kv) { return entry_state(kv.second) == SettleState::Waiting; });
         }
-        const bool scheduled =
-            entry.info.first_step.has_value()
-                ? schedules_sample_at(paused_at, entry.info.step, entry.info.sample_period, *entry.info.first_step)
-                : schedules_sample_at(paused_at, entry.info.step, entry.info.sample_period);
-        if (!scheduled)
+        for (const auto& name : peers)
         {
-            return true;
+            const auto it = peers_.find(name);
+            if (it != peers_.end() && entry_state(it->second) == SettleState::Waiting)
+            {
+                return true;
+            }
         }
-        return entry.has_live_sample && entry.latest != nullptr && entry.latest->time >= paused_at;
+        return false;
     };
     const auto all_settled = [&]() noexcept {
         if (peers.empty())
         {
             return std::all_of(peers_.begin(), peers_.end(),
-                               [&](const auto& kv) { return is_peer_settled(kv.second); });
+                               [&](const auto& kv) { return entry_state(kv.second) == SettleState::Settled; });
         }
         for (const auto& name : peers)
         {
             const auto it = peers_.find(name);
-            if (it != peers_.end() && !is_peer_settled(it->second))
+            if (it != peers_.end() && entry_state(it->second) != SettleState::Settled)
             {
                 return false;
             }
@@ -1408,15 +1466,11 @@ bool Hub::wait_settled(const std::vector<std::string>& peers, SimTime paused_at,
         return true;
     };
     std::unique_lock lock(mutex_);
-    if (all_settled())
+    if (any_waiting() && timeout > std::chrono::milliseconds::zero())
     {
-        return true;
+        values_changed_.wait_for(lock, timeout, [&] { return !any_waiting(); });
     }
-    if (timeout <= std::chrono::milliseconds::zero())
-    {
-        return false;
-    }
-    return values_changed_.wait_for(lock, timeout, all_settled);
+    return all_settled();
 }
 
 bool Hub::forget_peer(const std::string& peer)

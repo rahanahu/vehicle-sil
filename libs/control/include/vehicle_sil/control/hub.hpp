@@ -70,6 +70,22 @@ struct PeerHello
     SimDuration sample_period{};
 };
 
+/// Whether an incarnation's unobserved first step defaults to virtual time 0 (`Zero`) or is
+/// unknown because the participant is expected to late-join or restart mid-run (`Unknown`).
+enum class FirstStepOrigin : std::uint8_t
+{
+    Zero,
+    Unknown,
+};
+
+/// Three-way settling classification of a single peer at a paused simulation time.
+enum class SettleState : std::uint8_t
+{
+    Settled,
+    Waiting,
+    Undetermined,
+};
+
 struct PeerInfo
 {
     std::string participant;
@@ -98,6 +114,10 @@ struct PeerInfo
     /// observed (never substituted with 0, and never guessed from a later sample `sequence > 1`).
     /// Preserved across disconnect and same-incarnation reconnect; cleared on a new incarnation.
     std::optional<SimTime> first_step{};
+    /// Unobserved first-step origin policy assigned to this incarnation when it connected
+    /// (`FirstStepOrigin::Zero` by default; `FirstStepOrigin::Unknown` for generations that
+    /// connect after `Hub::expect_late_join()`). Observed `first_step` always takes precedence.
+    FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
 };
 
 /// One expected target row of a run's frozen StartCatalog.
@@ -319,6 +339,10 @@ struct LatestValues
     /// live read, latched `RunEndState::first_step` when serving run-end state), or empty if
     /// unobserved / unknown (never substituted with 0).
     std::optional<SimTime> first_step{};
+    /// Unobserved first-step origin policy (`PeerInfo::first_step_origin` on a live read, latched
+    /// `RunEndState::first_step_origin` when serving run-end state, or `FirstStepOrigin::Zero`
+    /// for an unknown / disconnected-before-run-end peer).
+    FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
 };
 
 /// Whether no sample or live availability report in `values` of a peer on the simulation's
@@ -342,14 +366,21 @@ struct LatestValues
 [[nodiscard]] bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period,
                                        SimTime first_step) noexcept;
 
-/// Whether a single peer entry is settled at `now`: true if disconnected, real-time,
-/// not scheduled to sample at `now` (schedules_sample_at()), or already has a live sample
-/// at or after `now`.
+/// Classifies whether a single peer entry is `Settled`, `Waiting` (definitely schedules a sample
+/// at `now` that has not yet arrived), or `Undetermined` (`first_step` is unobserved and
+/// `first_step_origin == FirstStepOrigin::Unknown`, so whether a step executes at `now` cannot be
+/// proven without an authoritative sample at or after `now`).
+[[nodiscard]] SettleState peer_settle_state(const LatestValues& peer, SimTime now) noexcept;
+
+/// Whether a single peer entry is settled at `now` (`peer_settle_state(v, now) == SettleState::Settled`).
 [[nodiscard]] bool peer_settled_at(const LatestValues& v, SimTime now) noexcept;
 
-/// Whether every connected virtual-time peer in `values` that schedules a sample at `now`
-/// (schedules_sample_at()) already has a live sample at or after `now`.
+/// Whether every peer entry in `values` is `SettleState::Settled` at `now`.
 [[nodiscard]] bool all_settled_at(const std::vector<LatestValues>& values, SimTime now) noexcept;
+
+/// Whether any peer entry in `values` is `SettleState::Waiting` at `now` (and therefore worth
+/// waiting on event-driven sample delivery).
+[[nodiscard]] bool any_waiting_at(const std::vector<LatestValues>& values, SimTime now) noexcept;
 
 struct SubscriptionOptions
 {
@@ -475,6 +506,19 @@ public:
     /// generation `0` (unknown) in `with_connected_peer()`.
     void retain_incarnation_history(std::string participant);
 
+    /// Declares that subsequent new incarnations of registered `participant` may join after
+    /// virtual time 0 with an unknown actual first step (`FirstStepOrigin::Unknown`).
+    ///
+    /// Applies only to participants registered via `retain_incarnation_history()`; returns `false`
+    /// without allocating history if `participant` is unregistered. On the first call for a
+    /// registered participant, records its current `generation` as the boundary once; subsequent
+    /// calls are idempotent and return `true`. Lasts for the `Hub`'s lifetime across all
+    /// subsequent new generations (`generation > boundary`, including across `forget_peer()`,
+    /// failed retries, and incarnation reuse), never affects the currently active or earlier
+    /// generations (`generation <= boundary`), and an observed `first_step` (`sequence == 1`)
+    /// always takes precedence.
+    bool expect_late_join(std::string_view participant);
+
     // ---- agent side (transports) -----------------------------------------------------------
 
     /// An agent connected. The same participant with the same incarnation is the same process
@@ -571,9 +615,9 @@ public:
     /// started before that time), and none_after() tells whether they hold anything later.
     [[nodiscard]] std::vector<LatestValues> latest_of(const std::vector<std::string>& peers,
                                                       bool include_ended = false) const;
-    /// Waits up to `timeout` until every requested connected virtual-time peer that schedules a
-    /// sample at `paused_at` has a live sample at or after `paused_at` (or disconnects / leaves).
-    /// `peers` empty waits on all known peers in the hub. Returns true if settled before `timeout`.
+    /// Waits up to `timeout` only while any requested peer is `SettleState::Waiting` at `paused_at`
+    /// (never waiting for `SettleState::Undetermined` peers). `peers` empty checks all known peers
+    /// in the hub. Returns `true` iff every requested peer is `SettleState::Settled` upon return.
     [[nodiscard]] bool wait_settled(const std::vector<std::string>& peers, SimTime paused_at,
                                     std::chrono::milliseconds timeout) const;
     /// Removes a disconnected peer (subscribers get a PeerUpdate with removed); its open commands
@@ -699,6 +743,7 @@ private:
             std::vector<Availability> availability;
             std::optional<SimTime> availability_time;
             std::optional<SimTime> first_step;
+            FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
         };
         RunEndState run_end;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map
@@ -727,6 +772,7 @@ private:
     {
         std::string last_incarnation{};
         std::uint64_t generation = 0;
+        std::optional<std::uint64_t> unknown_origin_after_generation{};
     };
     struct Target
     {
