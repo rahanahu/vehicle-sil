@@ -1374,6 +1374,8 @@ error: s.yaml:4: wait_until Body.ticks ge 10; Body.level eq 6 (timeout 100 ms): 
 | `scenario-timeout` | `wait_until` が `timeout_ms` の間に成り立たなかった。 |
 | `scenario-write` | `set`、`ramp`、`wave`、`dither` の書き込みを送信前に停止した（導出した波形値や `dither` 合成値が範囲または `int32_t` の外、`dither` 有効時の直接 `set` が `int32_t` 外、継承した基準が `int32_t` 外または型不一致、enum の値が宣言項目にない、全手順の成功後 `end_ms` までの単独 `dither` 書き込みが失敗した、など）、`ramp` の始まりの値や `wave` の中心の値がない、または送信した書き込みを ECU/Agent が反映しなかった。 |
 | `scenario-incomplete` | シナリオが終わる前に、ほかの理由でシミュレーションが終わった。 |
+| `scenario-missing-sample` | `samples: every_step` で、監視対象の participant に期待されるステップごとのサンプルが欠落または飛び（ステップ格子の不足、判定時刻での古いサンプル、またはサンプル連番の飛び）していた。シナリオは `passed` でも `failed` でもなく `incomplete`（手順は `unfinished`）で終わる。 |
+| `scenario-first-step-unobserved` | `samples: every_step` で、監視対象の participant の最初のステップ時刻（`sequence == 1`）が未観測のままだったため、`0 ms` 起点へフォールバックせず全周期の網羅を確認できなかった。シナリオは `incomplete`（手順は `unfinished`）で終わる。 |
 | `scenario-not-observed` | シナリオを始めなかった。シナリオが値を読む ECU が、ステップより粗い頻度で値を送信していて、サンプルとサンプルの間の変数の動きが条件から見えない。条件は 1 つも判定していない（条件が成り立たなかった `scenario-failed` とは違う）。指摘の文に、participant、その `sample_period` とステップがある。実行ファイルをこの vehicle-sil で作り直すか、`samples: as_sent` を書く（[ECU が値を送る頻度](#ecu-が値を送る頻度samples)）。 |
 
 ## 照合（`check --scenario`、`run --scenario` の最初）

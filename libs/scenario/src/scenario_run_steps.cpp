@@ -778,10 +778,11 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
             watch.until = lastApplied;
             watch.hold = true;
             watch.beside = true;
-            watches_.push_back(watch);
+            populate_watch_participants(watch, step);
+            watches_.push_back(std::move(watch));
             if (record_ != nullptr)
             {
-                record_->watch(index, TimelineRecord::Watch{WatchMode::During, watch.from, watch.until});
+                record_->watch(index, TimelineRecord::Watch{WatchMode::During, watches_.back().from, watches_.back().until});
             }
             ++open_writes_[index];
         }
@@ -819,11 +820,13 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
                 base_ = time;
             }
         }
-        watches_.push_back(watch);
+        populate_watch_participants(watch, step);
+        watches_.push_back(std::move(watch));
         if (record_ != nullptr)
         {
-            record_->watch(index, TimelineRecord::Watch{!watch.until ? WatchMode::At : watch.hold ? WatchMode::Always : WatchMode::Once,
-                                                        watch.from, watch.until});
+            const Watch& added = watches_.back();
+            record_->watch(index, TimelineRecord::Watch{!added.until ? WatchMode::At : added.hold ? WatchMode::Always : WatchMode::Once,
+                                                        added.from, added.until});
         }
         break;
     }
@@ -844,6 +847,43 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
         }
         break;
     }
+    }
+}
+
+void ScenarioEngine::populate_watch_participants(Watch& watch, const ScenarioStep& step) const
+{
+    if (scenario_.samples != ScenarioSamples::EveryStep)
+    {
+        return;
+    }
+    const auto add_participant = [&](std::size_t var_index) {
+        if (var_index >= scenario_.variables.size())
+        {
+            return;
+        }
+        const std::size_t participant = scenario_.variables[var_index].participant;
+        if (std::none_of(watch.participants.begin(), watch.participants.end(),
+                         [participant](const WatchParticipantState& wp) { return wp.participant == participant; }))
+        {
+            WatchParticipantState wp;
+            wp.participant = participant;
+            watch.participants.push_back(wp);
+        }
+    };
+    for (const ScenarioCondition& condition : step.conditions)
+    {
+        if (condition.all.empty())
+        {
+            continue;
+        }
+        add_participant(condition.variable);
+        for (const ScenarioComparison& comp : condition.all)
+        {
+            if (comp.rhs_variable)
+            {
+                add_participant(*comp.rhs_variable);
+            }
+        }
     }
 }
 
@@ -881,7 +921,7 @@ void ScenarioEngine::pass(std::size_t index, SimTime at, SimTime end)
 }
 
 void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::string message, TimelineFailure failure,
-                          bool allow_tail)
+                          bool allow_tail, std::optional<bool> independent_failure)
 {
     const std::size_t failedLine = failed_line_for(scenario_.steps[index], failure);
     StepFailure detail = detail::describe_failure(scenario_, scenario_.steps[index], failure);
@@ -906,7 +946,7 @@ void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::
     {
         on_step_(step);
     }
-    if (allow_tail)
+    if (independent_failure.value_or(allow_tail))
     {
         independent_failure_established_ = true;
     }
@@ -916,6 +956,18 @@ void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::
         return;
     }
     finish(ScenarioStatus::Failed);
+}
+
+void ScenarioEngine::incomplete_observation(std::size_t index, SimTime at, std::string code, std::string message)
+{
+    started(index);
+    run_.code = code;
+    run_.message = message;
+    ScenarioStepRun& step = run_.steps[index];
+    step.at = at;
+    step.code = std::move(code);
+    step.message = std::move(message);
+    finish(ScenarioStatus::Incomplete);
 }
 
 void ScenarioEngine::finish(ScenarioStatus status)

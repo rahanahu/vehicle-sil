@@ -90,7 +90,8 @@ inline Scenario read(const std::string& text, const ScenarioCatalog& c = catalog
 
 const std::string kHead = "vehicle_sil_scenario: 2\nsteps:\n";
 
-/// One ECU of the model: it steps every `step`, samples every 10 ms, applies the commands whose
+/// One ECU of the model: it steps every `step`, samples every step by default (`sample_period == 0`,
+/// or every `sample_period` when positive), applies the commands whose
 /// time has come at the start of a step as control::Agent does (a command that arrives after a
 /// step at or after its time is late), and has a small model: `speed` moves by up to 50 towards
 /// 10 * level per step; `pulse` is true in the step at 200 ms only.
@@ -98,7 +99,7 @@ struct ModelEcu
 {
     std::string name;
     SimDuration step{10ms};
-    SimDuration sample_period{10ms};
+    SimDuration sample_period{SimDuration::zero()};
     std::int64_t level = 0, gain = 0, mode = 0, changed_at = -1, gain_at_0 = -1;
     bool lamp = false, pulse = false;
     double ratio = 0.0, speed = 0.0;
@@ -568,7 +569,7 @@ private:
         m.pulse = now == at(200ms);
         const double target = 10.0 * static_cast<double>(m.level);
         m.speed += std::clamp(target - m.speed, -50.0, 50.0);
-        if (to_ns(now) % m.sample_period.count() == 0)
+        if (m.sample_period <= SimDuration::zero() || to_ns(now) % m.sample_period.count() == 0)
         {
             control::Snapshot sample;
             sample.time = now;

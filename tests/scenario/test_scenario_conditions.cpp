@@ -307,12 +307,15 @@ TEST_CASE(scenario_holds_exact_numeric_and_non_finite_semantics)
         }
     }
 
-    // 5. In ScenarioEngine: missing RHS sample or NaN on RHS makes even `ne` fail!
+    // 5. In ScenarioEngine: missing RHS sample or NaN on RHS makes even `ne` fail under as_sent,
+    //    and reports Incomplete (scenario-missing-sample) under default every_step!
     const Scenario sNe = read(kHead + "  - expect: { Body.ratio: { ne: { variable: Door.ratio } } }\n");
+    const Scenario sNeAsSent = read("vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n"
+                                    "  - expect: { Body.ratio: { ne: { variable: Door.ratio } } }\n");
     {
-        // Door has not sent a sample yet -> `ne` must fail (not pass!).
+        // Under as_sent: Door has not sent a sample yet -> `ne` must fail (not pass!).
         World world;
-        ScenarioEngine engine(sNe, 10ms, world);
+        ScenarioEngine engine(sNeAsSent, 10ms, world);
         std::vector<EnginePeer> peers(2);
         peers[0].connected = peers[1].connected = true;
         peers[0].schema = peers[1].schema = model_variables();
@@ -328,6 +331,28 @@ TEST_CASE(scenario_holds_exact_numeric_and_non_finite_semantics)
         const ScenarioRun run = engine.run();
         CHECK(run.status == ScenarioStatus::Failed);
         CHECK(run.steps[0].message.find("Door.ratio had no value yet") != std::string::npos);
+    }
+    {
+        // Under every_step: missing Door(0ms) sample is Incomplete (scenario-missing-sample), never Passed.
+        World world;
+        ScenarioEngine engine(sNe, 10ms, world);
+        std::vector<EnginePeer> peers(2);
+        peers[0].connected = peers[1].connected = true;
+        peers[0].schema = peers[1].schema = model_variables();
+        engine.begin(peers);
+        auto bodySnap = std::make_shared<control::Snapshot>();
+        bodySnap->time = at(0ms);
+        bodySnap->sequence = 1;
+        bodySnap->values = {Value{std::int64_t{0}}, Value{std::int64_t{0}}, Value{std::int64_t{0}}, Value{false}, Value{0.25},
+                            Value{std::int64_t{0}}, Value{std::int64_t{0}}, Value{false},           Value{0.0}};
+        engine.sample(0, bodySnap);
+        CHECK(!engine.tick(at(0ms)));
+        CHECK(engine.tick(at(10ms)));
+        const ScenarioRun run = engine.run();
+        CHECK(run.status == ScenarioStatus::Incomplete);
+        CHECK(run.code == "scenario-missing-sample");
+        CHECK(run.steps[0].status == StepStatus::Unfinished);
+        CHECK(run.steps[0].code == "scenario-missing-sample");
     }
     {
         // Door sends NaN -> `ne` must fail and report NaN!
@@ -1227,10 +1252,12 @@ TEST_CASE(scenario_peer_disconnected_guards_expect_wait_until_hold_and_recovery)
         CHECK(eng.run().steps[0].message.find("participant 'Body' disconnected at 10 ms") != std::string::npos);
     }
 
-    // 3. Multi-peer wait_until + recovery: Body reaches 42 then disconnects; Door matches later (no false pass);
+    // 3. Multi-peer wait_until + recovery (as_sent): Body reaches 42 then disconnects; Door matches later (no false pass);
     //    sample at t == t_disc does NOT recover; fresh sample at t > t_disc DOES recover and pass.
     {
-        const Scenario sc = read(kHead +
+        const Scenario sc = read("vehicle_sil_scenario: 2\n"
+                                 "samples: as_sent\n"
+                                 "steps:\n"
                                  "  - at_ms: 0\n"
                                  "    wait_until: { Body.level: 42, Door.lamp: true }\n"
                                  "    timeout_ms: 60\n");
@@ -1255,7 +1282,9 @@ TEST_CASE(scenario_peer_disconnected_guards_expect_wait_until_hold_and_recovery)
         CHECK(!eng.tick(at(50ms)));
         CHECK(eng.run().steps[0].status == StepStatus::Running);
 
-        // Fresh sample with t > t_disc (50ms > 20ms) recovers Body and passes wait_until at 50ms.
+        // Fresh sample with t > t_disc (50ms > 20ms) recovers Body and passes wait_until at 50ms
+        // once Door also has its 50ms step sample.
+        eng.sample(door, make_snapshot(at(50ms), 3, 0, true));
         eng.sample(body, make_snapshot(at(50ms), 3, 42));
         CHECK(eng.tick(at(60ms)));
         CHECK(eng.run().status == ScenarioStatus::Passed);
@@ -1322,7 +1351,11 @@ TEST_CASE(scenario_peer_disconnected_guards_expect_wait_until_hold_and_recovery)
 
         eng.sample(door, make_snapshot(at(0ms), 1, 0));
         eng.sample(body, make_snapshot(at(10ms), 1, 42));
+        eng.sample(body, make_snapshot(at(20ms), 2, 42));
         eng.peer_disconnected(door, at(30ms));
+        eng.sample(body, make_snapshot(at(30ms), 3, 42));
+        eng.sample(body, make_snapshot(at(40ms), 4, 42));
+        eng.sample(body, make_snapshot(at(50ms), 5, 42));
 
         for (std::int64_t ms = 0; ms <= 50; ms += 10)
         {

@@ -748,11 +748,12 @@ TEST_CASE(scenario_parallel_post_wait_and_post_wait_reflection_overflow)
         eng.begin(b.connected_peers());
         for (SimTime p{}; !eng.over() && p <= at(200ms); p += 10ms)
         {
-            if (p == at(40ms))
+            if (p >= at(10ms) && p <= at(40ms))
             {
                 auto snap = std::make_shared<control::Snapshot>();
-                snap->time = at(30ms);
-                snap->values = {control::Value{std::int64_t{0}}, control::Value{std::int64_t{1}}};
+                snap->time = p - 10ms;
+                snap->sequence = static_cast<std::uint64_t>(to_ns(p) / to_ns(at(10ms)));
+                snap->values = {control::Value{std::int64_t{0}}, control::Value{std::int64_t{p == at(40ms) ? 1 : 0}}};
                 eng.sample(0, snap);
             }
             port.apply_due(p);
