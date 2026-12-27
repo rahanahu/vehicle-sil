@@ -4391,8 +4391,10 @@ void individual_stop_freerun_can_zero_ecu_pause_and_hold(const fs::path& ecu, co
                     return sa && *sa >= 2 && sb && *sb >= 2;
                 },
                 "hold_reject: A and B steps after release");
+#ifndef _WIN32
             const long pidA = read_pid_file(sub / "A.pid");
             const long pidB = read_pid_file(sub / "B.pid");
+#endif
             const auto lvA = connected_peer_of(*h, "A");
             const auto lvB = connected_peer_of(*h, "B");
 
