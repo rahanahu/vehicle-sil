@@ -639,10 +639,12 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
             });
         detail::attach_controller(ctx_.commands, *connection->controller, ctx_.plan.timing.time_step_ms, ctx_.plan.timing.speed);
         // Every sample the hub takes, in every run: for the traffic of the result, and for
-        // the scenario; opt-in structured ECU events when --timeline and --record-events are set.
+        // the scenario; opt-in structured ECU events when --timeline and --record-events are set,
+        // and opt-in generation lifecycle tracking when manual timeline recording is active.
         const bool tap_events = !ctx_.plan.timeline.empty() && ctx_.plan.record_events;
         samples_.tap(control_.hub(), std::chrono::milliseconds(ctx_.plan.timing.time_step_ms),
-                     [c = connection->controller.get()] { return c->runtime().now(); }, tap_events);
+                     [c = connection->controller.get()] { return c->runtime().now(); }, tap_events,
+                     recorder_.active());
         const bool want_live_can = ctx_.plan.live_can;
         const bool want_scenario_can =
             (ctx_.scenario != nullptr && ctx_.scenario->uses_can_assertions()) || plan_.allow_scenarios;

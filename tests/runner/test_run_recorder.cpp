@@ -239,21 +239,22 @@ struct RecorderFixture
     }
 
     static RunPlan make_plan(const CheckReport& chk, std::vector<scenario::RecordedVariable> recorded,
-                             bool record_events)
+                             bool record_events, bool record_can = false)
     {
         RunChoices choices;
         choices.timeline = "manual.timeline.json";
         choices.recorded_variables = std::move(recorded);
         choices.record_events = record_events;
+        choices.record_can = record_can;
         RunPlan p = plan_run(chk, nullptr, ".", choices);
         p.autonomous_batch_start = true;
         return p;
     }
 
     RecorderFixture(std::string participant_name, std::vector<scenario::RecordedVariable> recorded,
-                    bool record_events = false) :
+                    bool record_events = false, bool record_can = false) :
       check(make_check(participant_name)),
-      plan(make_plan(check, std::move(recorded), record_events)),
+      plan(make_plan(check, std::move(recorded), record_events, record_can)),
       controls(stops, /*start_paused=*/true),
       ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()},
       outcome(planned_outcome(plan)),
@@ -270,7 +271,8 @@ struct RecorderFixture
         copts.autonomous_participants = true;
         controller = std::make_unique<SimulationController>(std::move(copts));
         transport = std::make_unique<control_silkit::HubTransport>(control.hub(), controller->runtime());
-        samples.tap(control.hub(), 10ms, [this] { return controller->runtime().now(); }, record_events);
+        samples.tap(control.hub(), 10ms, [this] { return controller->runtime().now(); }, record_events,
+                    recorder.active());
     }
 
     ~RecorderFixture()
@@ -1418,5 +1420,310 @@ TEST_CASE(run_recorder_pre_begin_overflow_preserves_disconnect_reconnect_and_cra
         CHECK(s.gaps[0].after == at(630ms) && !s.gaps[0].before.has_value() &&
               s.gaps[0].kind == "disconnected" && s.gaps[0].from_generation == 1 &&
               !s.gaps[0].to_generation.has_value());
+    }
+}
+
+// Opt-in generation tap (Disabled phase):
+// When tap_generations == false (both normal runs keep_history=false and scenario runs keep_history=true):
+// 1. Hub::set_lifecycle_tap() is NOT installed by tap() and NOT cleared by untap().
+// 2. Intermediate snapshots that age out of TrafficLatest / first_observed_sample / prev+curr expire
+//    immediately BEFORE finish()/untap() (zero retention in rec_pre_begin_items).
+// 3. Scenario queues, dynamic_scenario_begins(), observed_samples(), current_connection_first_sample(),
+//    and disconnect handling remain 100% preserved.
+TEST_CASE(run_samples_disabled_generation_tap_releases_snapshots_and_skips_lifecycle_tap)
+{
+    for (const bool keep_history : {false, true})
+    {
+        control::Hub hub;
+        hub.retain_incarnation_history("A");
+
+        // Probe lifecycle tap installed BEFORE RunSamples::tap(..., tap_generations=false):
+        // must remain active across tap() and untap().
+        std::size_t probe_events = 0;
+        static_cast<void>(hub.set_lifecycle_tap([&probe_events](const control::PeerLifecycleEvent&) {
+            ++probe_events;
+        }));
+
+        SimTime now = at(0ms);
+        RunSamples samples({"A"}, TrafficPlan{}, keep_history);
+        samples.tap(hub, 10ms, [&now] { return now; }, /*tap_events=*/false, /*tap_generations=*/false);
+        CHECK(samples.tapped());
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        CHECK_EQ(probe_events, std::size_t{1}); // Connected still reached the probe tap
+
+        // Emit 6 samples advancing controller time so samples #2 and #3 age out of Hub::latest,
+        // TrafficLatest (settled_/ahead_), and keep_history_ (prev/curr).
+        std::weak_ptr<const control::Snapshot> wp1;
+        std::weak_ptr<const control::Snapshot> wp2;
+        std::weak_ptr<const control::Snapshot> wp3;
+        for (int k = 0; k < 6; ++k)
+        {
+            now = at(std::chrono::milliseconds{k * 10});
+            emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10},
+                        {control::Value{std::int64_t{k}}});
+            if (k == 0)
+            {
+                wp1 = hub.latest("A");
+            }
+            else if (k == 1)
+            {
+                wp2 = hub.latest("A");
+            }
+            else if (k == 2)
+            {
+                wp3 = hub.latest("A");
+            }
+        }
+        CHECK_EQ(probe_events, std::size_t{2}); // FirstStep still reached the probe tap
+
+        // Sample #1 is legitimately held by first_observed_sample / current_first_sample.
+        CHECK(!wp1.expired());
+        // Intermediate samples #2 and #3 MUST have expired BEFORE finish()/untap()!
+        CHECK(wp2.expired());
+        CHECK(wp3.expired());
+
+        // calling recording_generations_begins() in Disabled phase is a safe no-op.
+        samples.recording_generations_begins();
+        CHECK(samples.take_recorded_items().empty());
+
+        // Adjacent scenario path stays 100% functional with tap_generations == false.
+        if (keep_history)
+        {
+            const auto seeds = samples.dynamic_scenario_begins({"inc-1"}, at(60ms));
+            CHECK_EQ(seeds.size(), std::size_t{1});
+            CHECK(seeds[0] != nullptr && seeds[0]->time == at(50ms));
+        }
+        else
+        {
+            samples.scenario_begins({"inc-1"});
+        }
+        now = at(60ms);
+        emit_sample(hub, c1, 7, 60ms, {control::Value{std::int64_t{6}}});
+        hub.agent_disconnected(c1);
+        const auto evs = samples.take_scenario_events();
+        CHECK_EQ(evs.samples.size(), std::size_t{1});
+        CHECK_EQ(evs.disconnects.size(), std::size_t{1});
+        CHECK_EQ(samples.observed_samples(0).count, std::uint64_t{7});
+        CHECK(samples.observed_samples(0).first != nullptr && samples.observed_samples(0).first->sequence == 1);
+        CHECK(samples.current_connection_first_sample(0, "inc-1") == nullptr);
+        samples.scenario_ends();
+
+        // untap() must NOT clear the probe lifecycle tap when lifecycle_tapped_ == false.
+        samples.untap();
+        CHECK(!samples.tapped());
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-2"), std::make_shared<DummyLink>());
+        CHECK_EQ(probe_events, std::size_t{3});
+        hub.agent_disconnected(c2);
+    }
+}
+
+// Pre-begin abort / startup failure (PendingBegin -> recording_ends() -> Ended):
+// Pre-begin snapshots are held while pending, released immediately on recording_ends() BEFORE
+// untap(), and late samples/disconnects/reconnects/new-gen connects before untap() NEVER
+// re-accumulate into rec_pre_begin_items or recorder_items_.
+TEST_CASE(run_samples_recording_ends_before_begin_releases_snapshots_and_blocks_reaccumulation)
+{
+    control::Hub hub;
+    hub.retain_incarnation_history("A");
+
+    SimTime now = at(0ms);
+    RunSamples samples({"A"}, TrafficPlan{}, /*keep_history=*/false);
+    samples.tap(hub, 10ms, [&now] { return now; }, /*tap_events=*/false, /*tap_generations=*/true);
+    CHECK(samples.tapped());
+
+    const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    std::weak_ptr<const control::Snapshot> wp2;
+    std::weak_ptr<const control::Snapshot> wp3;
+    for (int k = 0; k < 5; ++k)
+    {
+        now = at(std::chrono::milliseconds{k * 10});
+        emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10},
+                    {control::Value{std::int64_t{k}}});
+        if (k == 1)
+        {
+            wp2 = hub.latest("A");
+        }
+        else if (k == 2)
+        {
+            wp3 = hub.latest("A");
+        }
+    }
+
+    // While in PendingBegin, samples #2 and #3 are already out of Hub::latest and TrafficLatest,
+    // so they are held solely by rec_pre_begin_items.
+    CHECK(!wp2.expired());
+    CHECK(!wp3.expired());
+
+    // Startup fails before begin(): EndScenario -> recorder_.end() -> recording_ends() runs BEFORE untap().
+    samples.recording_ends();
+    CHECK(wp2.expired());
+    CHECK(wp3.expired());
+    CHECK(samples.take_recorded_items().empty());
+
+    // Late arrivals BEFORE untap(): samples, disconnect, reconnect, and a new-generation connect.
+    std::weak_ptr<const control::Snapshot> wp6;
+    for (int k = 5; k < 9; ++k)
+    {
+        now = at(std::chrono::milliseconds{k * 10});
+        emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10},
+                    {control::Value{std::int64_t{k}}});
+        if (k == 5)
+        {
+            wp6 = hub.latest("A");
+        }
+    }
+    // Sample #6 aged out of Hub::latest and TrafficLatest and MUST NOT be re-buffered!
+    CHECK(wp6.expired());
+
+    hub.agent_disconnected(c1);
+    CHECK(samples.current_connection_first_sample(0, "inc-1") == nullptr);
+    const control::ConnectionId c1_re = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    now = at(90ms);
+    emit_sample(hub, c1_re, 10, 90ms, {control::Value{std::int64_t{9}}});
+    CHECK(samples.current_connection_first_sample(0, "inc-1") != nullptr);
+    hub.agent_disconnected(c1_re);
+
+    const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-2"), std::make_shared<DummyLink>());
+    now = at(100ms);
+    emit_sample(hub, c2, 1, 100ms, {control::Value{std::int64_t{10}}});
+    CHECK(samples.current_connection_first_sample(0, "inc-2") != nullptr);
+    CHECK_EQ(samples.observed_samples(0).count, std::uint64_t{11});
+
+    // Ended phase never re-accumulates and never resurrects on a late recording_generations_begins().
+    CHECK(samples.take_recorded_items().empty());
+    samples.recording_generations_begins();
+    CHECK(samples.take_recorded_items().empty());
+
+    static_cast<void>(samples.finish(110));
+    CHECK(!samples.tapped());
+    hub.agent_disconnected(c2);
+}
+
+// Normal end (PendingBegin -> Active -> take_recorded_items_and_end() -> Ended):
+// 1. recording_generations_begins() drains and releases rec_pre_begin_items immediately.
+// 2. After take_recorded_items_and_end() (while tap is still attached until samples.finish()/untap()),
+//    late samples, disconnects, reconnects, and new-generation connects NEVER re-accumulate into
+//    rec_pre_begin_items or recorder_items_, while observed_samples / TrafficLatest / disconnect
+//    handling remain 100% intact.
+TEST_CASE(run_samples_post_normal_end_blocks_late_reaccumulation_and_releases_snapshots)
+{
+    control::Hub hub;
+    hub.retain_incarnation_history("A");
+
+    SimTime now = at(0ms);
+    RunSamples samples({"A"}, TrafficPlan{}, /*keep_history=*/false);
+    samples.tap(hub, 10ms, [&now] { return now; }, /*tap_events=*/false, /*tap_generations=*/true);
+
+    const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    std::weak_ptr<const control::Snapshot> wp2;
+    for (int k = 0; k < 5; ++k)
+    {
+        now = at(std::chrono::milliseconds{k * 10});
+        emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10},
+                    {control::Value{std::int64_t{k}}});
+        if (k == 1)
+        {
+            wp2 = hub.latest("A");
+        }
+    }
+    CHECK(!wp2.expired()); // held in rec_pre_begin_items before begin()
+
+    // PendingBegin -> Active: drains rec_pre_begin_items into recorder_items_ and releases buffer.
+    samples.recording_generations_begins();
+    {
+        auto drained = samples.take_recorded_items();
+        CHECK_EQ(drained.size(), std::size_t{6}); // Connected + 5 pre-begin samples
+        CHECK(drained[0].kind == RunSamples::RecorderItemKind::Connected);
+        CHECK(drained[1].kind == RunSamples::RecorderItemKind::Sample);
+    }
+    CHECK(wp2.expired()); // released immediately after drain!
+
+    // Active sample, then normal end via take_recorded_items_and_end() (while still tapped!).
+    now = at(50ms);
+    emit_sample(hub, c1, 6, 50ms, {control::Value{std::int64_t{5}}});
+    {
+        auto tail = samples.take_recorded_items_and_end();
+        CHECK_EQ(tail.size(), std::size_t{1});
+        CHECK(tail[0].kind == RunSamples::RecorderItemKind::Sample && tail[0].sample->sequence == 6);
+    }
+    CHECK(samples.tapped());
+
+    // Late arrivals between RunRecorder::finish() and RunSamples::finish()/untap():
+    std::weak_ptr<const control::Snapshot> wp7;
+    for (int k = 6; k < 10; ++k)
+    {
+        now = at(std::chrono::milliseconds{k * 10});
+        emit_sample(hub, c1, static_cast<std::uint64_t>(k + 1), std::chrono::milliseconds{k * 10},
+                    {control::Value{std::int64_t{k}}});
+        if (k == 6)
+        {
+            wp7 = hub.latest("A");
+        }
+    }
+    // Sample #7 aged out of Hub::latest and TrafficLatest and MUST NOT be re-buffered!
+    CHECK(wp7.expired());
+
+    hub.agent_disconnected(c1);
+    CHECK(samples.current_connection_first_sample(0, "inc-1") == nullptr);
+    const control::ConnectionId c1_re = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    now = at(100ms);
+    emit_sample(hub, c1_re, 11, 100ms, {control::Value{std::int64_t{10}}});
+    CHECK(samples.current_connection_first_sample(0, "inc-1") != nullptr);
+    hub.agent_disconnected(c1_re);
+
+    const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-2"), std::make_shared<DummyLink>());
+    now = at(110ms);
+    emit_sample(hub, c2, 1, 110ms, {control::Value{std::int64_t{11}}});
+    CHECK(samples.current_connection_first_sample(0, "inc-2") != nullptr);
+    CHECK_EQ(samples.observed_samples(0).count, std::uint64_t{12});
+
+    // Zero re-accumulation after take_recorded_items_and_end().
+    CHECK(samples.take_recorded_items().empty());
+
+    static_cast<void>(samples.finish(120));
+    CHECK(!samples.tapped());
+    hub.agent_disconnected(c2);
+}
+
+// Adjacent path: RunRecorder::active() == true with --record-events or --record-can alone (no
+// --record variables) still opts into tap_generations and records peer_generations across restarts.
+TEST_CASE(run_recorder_events_or_can_only_taps_generations_via_active)
+{
+    for (const bool record_events : {true, false})
+    {
+        const bool record_can = !record_events;
+        RecorderFixture fix("A", {}, record_events, record_can);
+        CHECK(fix.recorder.active());
+        control::Hub& hub = fix.control.hub();
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        emit_sample(hub, c1, 1, 0ms, {control::Value{std::int64_t{1}}});
+        fix.recorder.begin(*fix.transport);
+        hub.agent_disconnected(c1);
+
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-2"), std::make_shared<DummyLink>());
+        emit_sample(hub, c2, 1, 20ms, {control::Value{std::int64_t{2}}});
+        if (record_events)
+        {
+            hub.agent_events(c2, {control::Event{at(30ms), control::EventLevel::Info, "restarted"}});
+        }
+        fix.recorder.drain();
+
+        hub.mark_run_ending();
+        hub.agent_disconnected(c2);
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{2});
+        CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+        CHECK_EQ(rec->peer_generations()[1].generation, std::uint64_t{2});
+        if (record_events)
+        {
+            CHECK(rec->peer_generations()[0].first_step == std::optional<SimTime>{at(0ms)});
+            CHECK(rec->peer_generations()[1].first_step == std::optional<SimTime>{at(20ms)});
+            CHECK_EQ(rec->events().size(), std::size_t{1});
+        }
     }
 }
