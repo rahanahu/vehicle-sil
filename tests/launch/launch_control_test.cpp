@@ -3857,6 +3857,595 @@ void individual_stop_batch_orders_and_zero_ecu_pause(const fs::path& ecu, const 
     }
 }
 
+/// Unpaused free-run with CAN traffic: stopping the first-started ECU keeps
+/// surviving ECUs advancing and exchanging CAN frames; stopping the last ECU
+/// (cooperatively or by force, with or without an event stream) transitions to
+/// 0-ECU pause without recording a user time command; pre-start holding rejects
+/// individual stop with NotRunning without disturbing the hold or step 0.
+void individual_stop_freerun_can_zero_ecu_pause_and_hold(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    const auto try_int_value = [](const control::Hub& hub, const std::string& peer,
+                                  const std::string& name) -> std::optional<std::int64_t> {
+        const auto snapshot = hub.latest(peer);
+        if (!snapshot)
+        {
+            return std::nullopt;
+        }
+        for (const auto& info : hub.peers())
+        {
+            if (info.participant != peer)
+            {
+                continue;
+            }
+            for (std::size_t i = 0; i < info.schema.size() && i < snapshot->values.size(); ++i)
+            {
+                if (info.schema[i].name == name && std::holds_alternative<std::int64_t>(snapshot->values[i]))
+                {
+                    return std::get<std::int64_t>(snapshot->values[i]);
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    const auto wait_for_cond = [&](const std::function<bool()>& pred, const std::string& what) {
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (pred())
+            {
+                return;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        require(false, "timed out waiting for " + what);
+    };
+
+    // 1. Pure SIL FreeRun (start_paused = false) + CAN0 network:
+    //    - Stop first-started ECU A -> A reaped & Stopped
+    //    - Double-stop stopped A -> UnknownParticipant; wrong incarnation on B -> ConnectionMismatch
+    //    - Surviving B & C keep connections, PIDs, virtual time, computation, and CAN TX->RX
+    //    - Stop B -> C continues; stop last ECU C -> automatic 0-ECU pause -> global Stop (0)
+    {
+        const fs::path sub = dir / "freerun_can_zero_ecu_pause";
+        fs::create_directories(sub);
+        const std::vector<std::string> names{"A", "B", "C"};
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\nstep-variables\ntalk CAN0\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nstep-variables\ntalk CAN0\n";
+        std::ofstream(sub / "C.behaviour") << "pid\nvariables\nstep-variables\nhear-count CAN0\n";
+        {
+            std::ofstream out(sub / "sim.yaml", std::ios::binary);
+            out << "vehicle_sil_simulation: 3\n"
+                << "networks:\n"
+                << "  - name: CAN0\n"
+                << "    kind: can\n"
+                << "participants:\n";
+            for (const std::string& name : names)
+            {
+                out << "  - name: " << name << "\n"
+                    << "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+            }
+        }
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { stream.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { stream.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { stream.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/false, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = false;
+
+        std::string driver_error;
+        std::thread driver([&] {
+            try
+            {
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":false,",
+                          "\"paused_at_ns\":null,"});
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        "freerun_can: hub missing");
+                h = hub;
+            }
+            wait_for_cond(
+                [&] {
+                    const auto sa = try_int_value(*h, "A", "step_count");
+                    const auto sb = try_int_value(*h, "B", "step_count");
+                    const auto sc = try_int_value(*h, "C", "step_count");
+                    const auto hc = try_int_value(*h, "C", "heard_frames");
+                    return sa && *sa >= 2 && sb && *sb >= 2 && sc && *sc >= 2 && hc && *hc >= 1;
+                },
+                "freerun_can: initial steps and CAN frames");
+
+            std::map<std::string, long> pids;
+            std::map<std::string, control::ConnectionId> conns;
+            std::map<std::string, std::string> incs;
+            for (const std::string& n : names)
+            {
+                pids[n] = read_pid_file(sub / (n + ".pid"));
+                const auto lv = connected_peer_of(*h, n);
+                conns[n] = lv.connection_id;
+                incs[n] = lv.incarnation;
+            }
+
+            // Stop first-started ECU A while unpaused.
+            std::optional<runner::PeerStopDecision> decA;
+            const auto outA = stop_peer_and_wait(controls, "A", conns["A"], incs["A"], &decA);
+            require(decA && decA->accepted, "freerun_can: A stop not accepted");
+            require(outA.completion == runner::PeerStopCompletion::Stopped && !outA.forced && !outA.reap_unconfirmed,
+                    "freerun_can: A stop failed: " + outA.detail);
+            require(outA.exit && !outA.exit->signal && outA.exit->code == 0, "freerun_can: A exit != 0");
+#ifndef _WIN32
+            require(!process_alive_posix(pids["A"]), "freerun_can: A PID still alive");
+#endif
+
+            // Consecutive double-stop of already-stopped A -> UnknownParticipant.
+            {
+                std::optional<runner::PeerStopDecision> dup_dec;
+                const auto dup = stop_peer_and_wait(controls, "A", conns["A"], incs["A"], &dup_dec);
+                require(dup_dec && !dup_dec->accepted &&
+                            dup_dec->rejection == runner::PeerStopRejection::UnknownParticipant,
+                        "freerun_can: double-stop A expected UnknownParticipant");
+                require(dup.completion == runner::PeerStopCompletion::Rejected &&
+                            dup.decision.rejection == runner::PeerStopRejection::UnknownParticipant,
+                        "freerun_can: double-stop A outcome mismatch");
+            }
+
+            // Matching connection_id + mismatched incarnation on live B -> ConnectionMismatch.
+            {
+                std::optional<runner::PeerStopDecision> mis_dec;
+                const auto mis =
+                    stop_peer_and_wait(controls, "B", conns["B"], incs["B"] + "-wrong-incarnation", &mis_dec);
+                require(mis_dec && !mis_dec->accepted &&
+                            mis_dec->rejection == runner::PeerStopRejection::ConnectionMismatch,
+                        "freerun_can: wrong incarnation B expected ConnectionMismatch");
+                require(mis.completion == runner::PeerStopCompletion::Rejected &&
+                            mis.decision.rejection == runner::PeerStopRejection::ConnectionMismatch,
+                        "freerun_can: wrong incarnation B outcome mismatch");
+            }
+
+            // Surviving B & C continue advancing virtual time, computation, and CAN TX->RX.
+            const std::int64_t b_steps_0 = int_value_of(*h, "B", "step_count");
+            const std::int64_t b_ticks_0 = int_value_of(*h, "B", "ticks");
+            const std::int64_t b_ms_0 = int_value_of(*h, "B", "last_step_ms");
+            const std::int64_t c_steps_0 = int_value_of(*h, "C", "step_count");
+            const std::int64_t c_ticks_0 = int_value_of(*h, "C", "ticks");
+            const std::int64_t c_ms_0 = int_value_of(*h, "C", "last_step_ms");
+            const std::int64_t c_heard_0 = int_value_of(*h, "C", "heard_frames");
+            wait_for_cond(
+                [&] {
+                    const auto bs = try_int_value(*h, "B", "step_count");
+                    const auto bt = try_int_value(*h, "B", "ticks");
+                    const auto bm = try_int_value(*h, "B", "last_step_ms");
+                    const auto cs = try_int_value(*h, "C", "step_count");
+                    const auto ct = try_int_value(*h, "C", "ticks");
+                    const auto cm = try_int_value(*h, "C", "last_step_ms");
+                    const auto ch = try_int_value(*h, "C", "heard_frames");
+                    return bs && *bs >= b_steps_0 + 3 && bt && *bt >= b_ticks_0 + 3 && bm && *bm > b_ms_0 && cs &&
+                           *cs >= c_steps_0 + 3 && ct && *ct >= c_ticks_0 + 3 && cm && *cm > c_ms_0 && ch &&
+                           *ch >= c_heard_0 + 3;
+                },
+                "freerun_can: B and C continuation and CAN TX->RX after A stop");
+            for (const char* name_c : {"B", "C"})
+            {
+                const std::string n(name_c);
+                const auto lv = connected_peer_of(*h, n);
+                require(lv.connection_id == conns[n] && lv.incarnation == incs[n],
+                        "freerun_can: surviving " + n + " connection changed");
+#ifndef _WIN32
+                require(process_alive_posix(pids[n]), "freerun_can: surviving " + n + " PID not alive");
+#endif
+            }
+            require(!controls.state().paused, "freerun_can: must remain unpaused while B and C run");
+
+            // Stop B while unpaused; C still continues unpaused.
+            const auto outB = stop_peer_and_wait(controls, "B", conns["B"], incs["B"]);
+            require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
+                    "freerun_can: B stop failed: " + outB.detail);
+#ifndef _WIN32
+            require(!process_alive_posix(pids["B"]), "freerun_can: B PID still alive");
+#endif
+            const std::int64_t c_steps_1 = int_value_of(*h, "C", "step_count");
+            wait_for_cond(
+                [&] {
+                    const auto cs = try_int_value(*h, "C", "step_count");
+                    return cs && *cs >= c_steps_1 + 3;
+                },
+                "freerun_can: C continuation after B stop");
+            {
+                const auto lvC = connected_peer_of(*h, "C");
+                require(lvC.connection_id == conns["C"] && lvC.incarnation == incs["C"],
+                        "freerun_can: surviving C connection changed");
+#ifndef _WIN32
+                require(process_alive_posix(pids["C"]), "freerun_can: surviving C PID not alive");
+#endif
+                require(!controls.state().paused, "freerun_can: must remain unpaused while C runs");
+            }
+
+            // Stop last remaining ECU C while unpaused -> must automatically enter settled 0-ECU pause.
+            const std::size_t before_last_stop = cap.snapshot().size();
+            const auto outC = stop_peer_and_wait(controls, "C", conns["C"], incs["C"]);
+            require(outC.completion == runner::PeerStopCompletion::Stopped && !outC.forced,
+                    "freerun_can: C stop failed: " + outC.detail);
+#ifndef _WIN32
+            require(!process_alive_posix(pids["C"]), "freerun_can: C PID still alive");
+#endif
+
+            const auto paused_at = controls.time().wait_paused(scaled_timeout(10s));
+            require(paused_at.has_value(),
+                    "freerun_can: stopping last ECU while unpaused did not enter settled 0-ECU pause");
+            const std::int64_t paused_ns = to_ns(*paused_at);
+            cap.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
+                          "\"paused_at_ns\":" + std::to_string(paused_ns) + ","},
+                         before_last_stop);
+
+            const auto st0 = controls.state();
+            require(st0.phase == runner::Phase::Running && st0.paused && st0.paused_at_ns == paused_ns,
+                    "freerun_can: RunControls::state() did not reflect settled 0-ECU pause");
+            SimTime seen_now{};
+            bool seen_paused = false;
+            const auto stage = controls.time().inspect_time([&](const vehicle_sil::TimeView& v) {
+                seen_now = v.now;
+                seen_paused = v.paused;
+            });
+            require(stage == runner::TimeCommands::Stage::Attached && seen_paused && seen_now == *paused_at,
+                    "freerun_can: virtual time did not stay paused at 0-ECU pause boundary");
+            require(!controls.time().first_time_change().has_value(),
+                    "freerun_can: automatic 0-ECU pause must not record first_time_change");
+            for (const std::string& line : cap.snapshot())
+            {
+                require(line.find("\"event\":\"command\"") == std::string::npos,
+                        "freerun_can: automatic 0-ECU pause must not emit a command event: " + line);
+            }
+
+            // Global Stop ends the 0-ECU paused run cleanly.
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            }
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &stream;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        require(driver_error.empty(), driver_error);
+
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                "freerun_can: expected Stopped (0), got:\n" + text);
+        require(report.errors() == 0 && report.warnings() == 0, "freerun_can: unexpected findings:\n" + text);
+        require(report.run && !report.run->time_changed.has_value(),
+                "freerun_can: run outcome unexpectedly recorded time_changed");
+    }
+
+#ifndef _WIN32
+    // 2. Unpaused ForcedStop of the last ECU without an EventStream (on_state observer only):
+    //    must still publish settled 0-ECU pause and complete cleanly on global Stop.
+    {
+        const fs::path sub = dir / "freerun_forced_last_ecu_zero_ecu_pause";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\nstep-variables\n";
+        write_abc_sim_yaml(sub, ecu, {"A"});
+
+        std::mutex state_mu;
+        std::condition_variable state_cv;
+        bool saw_running_unpaused = false;
+        std::optional<std::int64_t> settled_paused_ns;
+
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_state = [&](const runner::RunState& st) {
+            {
+                const std::lock_guard lock(state_mu);
+                if (st.phase == runner::Phase::Running && !st.paused)
+                {
+                    saw_running_unpaused = true;
+                }
+                if (saw_running_unpaused && st.phase == runner::Phase::Running && st.paused &&
+                    st.paused_at_ns.has_value())
+                {
+                    settled_paused_ns = *st.paused_at_ns;
+                }
+            }
+            state_cv.notify_all();
+        };
+        runner::RunControls controls(stops, /*start_paused=*/false, std::move(cobs), false);
+
+        std::shared_ptr<control::Hub> hub;
+        std::mutex hub_mu;
+        std::condition_variable hub_cv;
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = false;
+        // Short stop timeout scoped exclusively to this unresponsive-child forced-stop case.
+        asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
+
+        std::string driver_error;
+        std::thread driver([&] {
+            try
+            {
+            {
+                std::unique_lock lock(state_mu);
+                require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return saw_running_unpaused; }),
+                        "freerun_forced: never observed running unpaused state");
+            }
+            std::shared_ptr<control::Hub> h;
+            {
+                std::unique_lock lock(hub_mu);
+                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        "freerun_forced: hub missing");
+                h = hub;
+            }
+            wait_for_cond(
+                [&] {
+                    const auto sa = try_int_value(*h, "A", "step_count");
+                    return sa && *sa >= 2;
+                },
+                "freerun_forced: A initial steps");
+            const long pidA = read_pid_file(sub / "A.pid");
+            const auto lvA = connected_peer_of(*h, "A");
+
+            require(::kill(-static_cast<pid_t>(pidA), SIGSTOP) == 0, "freerun_forced: SIGSTOP A failed");
+            const auto outA = stop_peer_and_wait(controls, "A", lvA.connection_id, lvA.incarnation);
+            require(outA.completion == runner::PeerStopCompletion::ForcedStop && outA.forced && !outA.reap_unconfirmed,
+                    "freerun_forced: expected ForcedStop for A, got " + outA.detail);
+            require(!process_alive_posix(pidA), "freerun_forced: A PID still alive after ForcedStop");
+
+            const auto paused_at = controls.time().wait_paused(scaled_timeout(10s));
+            require(paused_at.has_value(),
+                    "freerun_forced: ForcedStop of last unpaused ECU did not enter settled 0-ECU pause");
+            {
+                std::unique_lock lock(state_mu);
+                require(state_cv.wait_for(lock, scaled_timeout(10s), [&] { return settled_paused_ns.has_value(); }),
+                        "freerun_forced: on_state did not receive settled 0-ECU pause without EventStream");
+                require(*settled_paused_ns == to_ns(*paused_at),
+                        "freerun_forced: on_state paused_at_ns diverged from wait_paused");
+            }
+            require(!controls.time().first_time_change().has_value(),
+                    "freerun_forced: automatic 0-ECU pause must not record first_time_change");
+
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            }
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        watching.before_start = [&](const std::shared_ptr<control::Hub>& h) {
+            {
+                const std::lock_guard lock(hub_mu);
+                hub = h;
+            }
+            hub_cv.notify_all();
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        require(driver_error.empty(), driver_error);
+
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                "freerun_forced: expected Stopped (0), got:\n" + text);
+        require(report.errors() == 0 && report.warnings() == 1,
+                "freerun_forced: expected 0 errors and 1 forced-stop warning:\n" + text);
+    }
+#endif
+
+    // 3. Pre-start holding (start_paused + control server):
+    //    request_peer_stop while holding == true is rejected with NotRunning without disturbing
+    //    holding or step 0; releasing the hold allows normal individual stop and 0-ECU pause.
+    {
+        struct HoldEndpoint final : launch::ControlEndpoint
+        {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::shared_ptr<control::Hub> hub;
+
+            runner::ControlServerInfo start(std::shared_ptr<control::Hub> served) override
+            {
+                {
+                    const std::lock_guard lock(mu);
+                    hub = std::move(served);
+                }
+                cv.notify_all();
+                return {"127.0.0.1:0", false, false};
+            }
+            void end() override {}
+            std::shared_ptr<control::Hub> wait_hub()
+            {
+                std::unique_lock lock(mu);
+                require(cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }),
+                        "hold_reject: hub not started");
+                return hub;
+            }
+        };
+
+        const fs::path sub = dir / "pre_start_holding_rejects_individual_stop";
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "pid\nvariables\nstep-variables\n";
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\nstep-variables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        HoldEndpoint endpoint;
+        std::mutex state_mu;
+        std::condition_variable state_cv;
+        bool saw_holding = false;
+        bool saw_running = false;
+
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_state = [&](const runner::RunState& st) {
+            {
+                const std::lock_guard lock(state_mu);
+                if (st.phase == runner::Phase::Waiting && st.holding)
+                {
+                    saw_holding = true;
+                }
+                if (st.phase == runner::Phase::Running)
+                {
+                    saw_running = true;
+                }
+            }
+            state_cv.notify_all();
+        };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+        controls.set_control_server(true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+
+        std::string driver_error;
+        std::thread driver([&] {
+            try
+            {
+            const auto h = endpoint.wait_hub();
+            {
+                std::unique_lock lock(state_mu);
+                require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return saw_holding; }),
+                        "hold_reject: never entered pre-start holding");
+            }
+            const auto st_before = controls.state();
+            require(st_before.phase == runner::Phase::Waiting && st_before.holding && st_before.paused &&
+                        st_before.paused_at_ns == std::optional<std::int64_t>(0),
+                    "hold_reject: expected holding at Waiting/0ns");
+            std::error_code ec;
+            require(!fs::exists(sub / "A.pid", ec) && !fs::exists(sub / "B.pid", ec),
+                    "hold_reject: step 0 executed while holding");
+
+            // Individual stop while holding == true must be rejected synchronously as NotRunning.
+            const auto lvA_hold = connected_peer_of(*h, "A");
+            int decided = 0;
+            int completed = 0;
+            runner::PeerStopRequest req;
+            req.participant = "A";
+            req.connection_id = lvA_hold.connection_id;
+            req.incarnation = lvA_hold.incarnation;
+            req.on_decision = [&](const runner::PeerStopDecision& d) {
+                ++decided;
+                require(!d.accepted && d.rejection == runner::PeerStopRejection::NotRunning,
+                        "hold_reject: expected NotRunning decision while holding");
+            };
+            req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                ++completed;
+                require(o.completion == runner::PeerStopCompletion::Rejected &&
+                            o.decision.rejection == runner::PeerStopRejection::NotRunning,
+                        "hold_reject: expected Rejected/NotRunning completion while holding");
+            };
+            const auto intake = controls.request_peer_stop(std::move(req));
+            require(!intake.accepted_for_watch && intake.rejection == runner::PeerStopRejection::NotRunning,
+                    "hold_reject: intake was not rejected as NotRunning");
+            require(decided == 1 && completed == 1, "hold_reject: expected exactly 1 decision and 1 completion");
+
+            // Holding and step-0 suppression remain intact after rejection.
+            const auto st_after = controls.state();
+            require(st_after.phase == runner::Phase::Waiting && st_after.holding && st_after.paused &&
+                        st_after.paused_at_ns == std::optional<std::int64_t>(0),
+                    "hold_reject: holding state was disturbed by rejected peer stop");
+            require(!fs::exists(sub / "A.pid", ec) && !fs::exists(sub / "B.pid", ec),
+                    "hold_reject: step 0 ran after rejected peer stop");
+
+            // Release the hold with resume -> Running -> individual stops succeed cleanly.
+            require(controls.time().apply(runner::Command::make("resume"), "stdin").accepted,
+                    "hold_reject: resume to release hold failed");
+            {
+                std::unique_lock lock(state_mu);
+                require(state_cv.wait_for(lock, scaled_timeout(30s), [&] { return saw_running; }),
+                        "hold_reject: never reached Running after release");
+            }
+            wait_for_cond(
+                [&] {
+                    const auto sa = try_int_value(*h, "A", "step_count");
+                    const auto sb = try_int_value(*h, "B", "step_count");
+                    return sa && *sa >= 2 && sb && *sb >= 2;
+                },
+                "hold_reject: A and B steps after release");
+            const long pidA = read_pid_file(sub / "A.pid");
+            const long pidB = read_pid_file(sub / "B.pid");
+            const auto lvA = connected_peer_of(*h, "A");
+            const auto lvB = connected_peer_of(*h, "B");
+
+            const auto outA = stop_peer_and_wait(controls, "A", lvA.connection_id, lvA.incarnation);
+            require(outA.completion == runner::PeerStopCompletion::Stopped && !outA.forced,
+                    "hold_reject: A stop after release failed: " + outA.detail);
+#ifndef _WIN32
+            require(!process_alive_posix(pidA), "hold_reject: A PID still alive");
+#endif
+            const std::int64_t b_steps_0 = int_value_of(*h, "B", "step_count");
+            wait_for_cond(
+                [&] {
+                    const auto sb = try_int_value(*h, "B", "step_count");
+                    return sb && *sb >= b_steps_0 + 3;
+                },
+                "hold_reject: B continuation after A stop");
+
+            const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
+            require(outB.completion == runner::PeerStopCompletion::Stopped && !outB.forced,
+                    "hold_reject: B stop after release failed: " + outB.detail);
+#ifndef _WIN32
+            require(!process_alive_posix(pidB), "hold_reject: B PID still alive");
+#endif
+            const auto paused_at = controls.time().wait_paused(scaled_timeout(10s));
+            require(paused_at.has_value(), "hold_reject: last unpaused ECU stop did not enter 0-ECU pause");
+
+            stops.request(runner::stop_source::kStopCommand);
+            controls.publish();
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+                stops.request(runner::stop_source::kStopCommand);
+                controls.publish();
+            }
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.control_endpoint = &endpoint;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        driver.join();
+        require(driver_error.empty(), driver_error);
+
+        const std::string text = launch::format_run_text(report);
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                "hold_reject: expected Stopped (0), got:\n" + text);
+        require(report.errors() == 0 && report.warnings() == 0, "hold_reject: unexpected findings:\n" + text);
+    }
+}
+
 /// A required ECU that exits or stops itself before acceptance fails the run,
 /// even when a peer stop or global Stop is pending. After acceptance a global
 /// Stop takes over the same child. Busy and stale requests have no side effects.
@@ -7080,6 +7669,7 @@ int main(int argc, char** argv)
              run_watch_zero_ms_wake_and_live_can_before_state(ecu, dir);
          }},
         {"individual_stop_batch_orders_and_zero_ecu_pause", individual_stop_batch_orders_and_zero_ecu_pause},
+        {"individual_stop_freerun_can_zero_ecu_pause_and_hold", individual_stop_freerun_can_zero_ecu_pause_and_hold},
         {"individual_stop_preceding_faults_and_global_races", individual_stop_preceding_faults_and_global_races},
         {"individual_stop_unresponsive_forced_and_unconfirmed", individual_stop_unresponsive_forced_and_unconfirmed},
         {"individual_stop_signals_and_cooperative_exit_codes", individual_stop_signals_and_cooperative_exit_codes},

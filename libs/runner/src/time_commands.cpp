@@ -803,6 +803,32 @@ bool detail::TimeCommandsAccess::try_detach_for_no_virtual_ecus(TimeCommands& co
     return true;
 }
 
+bool detail::TimeCommandsAccess::pause_for_zero_ecus(TimeCommands& commands, SimulationController& controller)
+{
+    TimeCommands::State& s = *commands.state_;
+    {
+        const std::lock_guard lock(s.mutex);
+        if (s.detached || s.controller != &controller || s.time_locked || s.holding || has_stop_request(s))
+        {
+            return false;
+        }
+        const TimeState t = controller.time_state();
+        const bool future_target = t.pause_target && *t.pause_target > t.now;
+        const bool already_paused_or_pausing =
+            t.paused || (s.paused && t.pause_next) || (t.pause_target && *t.pause_target <= t.now);
+        if (already_paused_or_pausing && !future_target)
+        {
+            return false;
+        }
+        ++s.time_epoch;
+        s.paused = true;
+        controller.pause();
+        tell(s);
+    }
+    s.wait_signal->notify();
+    return true;
+}
+
 void TimeCommands::detach(std::string end)
 {
     State& s = *state_;

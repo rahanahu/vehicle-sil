@@ -84,6 +84,8 @@
 //                           there in every 10 ms step (may be given for several networks)
 //   hear <network>          has the raw CAN network <network> and writes "<name>.heard" in its working
 //                           directory when the first frame arrives there
+//   hear-count <network>    has the raw CAN network <network> and exposes output "heard_frames" counting
+//                           each received CAN frame
 //   j1939 <network> <address>  has the J1939 network <network> (the name in its code) with one node at
 //                           <address> (decimal, no NAME), which sends one message (PGN 0xFF20, to all)
 //                           in every 10 ms step (may be given for several networks)
@@ -450,6 +452,13 @@ public:
                         vehicle_sil::test::write_text_atomic(name_ + ".heard", "heard\n");
                     }
                 });
+            }
+            else if (word == "hear-count")
+            {
+                std::string network;
+                in >> network;
+                ecu.output("heard_frames", &heard_frames_);
+                ecu.can(network).on_frame([this](const vehicle_sil::can::TimedFrame&) { ++heard_frames_; });
             }
             else if (word == "availability" || word == "availability-silent")
             {
@@ -1094,6 +1103,7 @@ private:
     std::vector<vehicle_sil::can::RawChannel*> talk_{};
     std::vector<vehicle_sil::j1939::Node*> nodes_{};
     bool heard_ = false;
+    std::int64_t heard_frames_ = 0;
     bool parallel_vars_ = false;
     bool log_writes_ = false;
     bool reject_y_80_ = false;

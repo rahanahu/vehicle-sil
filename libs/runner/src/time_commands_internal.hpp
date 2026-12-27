@@ -83,6 +83,11 @@ struct TimeCommandsAccess
     /// scenario is running, and no stop request has been claimed; returns false otherwise.
     [[nodiscard]] static bool try_detach_for_no_virtual_ecus(TimeCommands& commands,
                                                              std::exception_ptr& error);
+    /// Pauses an unpaused (or future-targeted) attached controller when no virtual ECUs remain
+    /// running, without emitting a command event or recording `first_time_change()`. Returns false
+    /// with no side effects when already paused/pausing (without a future target), detached,
+    /// time-locked, holding, or stopping.
+    [[nodiscard]] static bool pause_for_zero_ecus(TimeCommands& commands, SimulationController& controller);
     /// True once an accepted "stop" command has been recorded on `commands` (lock-free acquire).
     [[nodiscard]] static bool stop_requested(const TimeCommands& commands) noexcept;
     /// Registers or clears a leaf-lock wake callback invoked on every WaitSignal notification.
