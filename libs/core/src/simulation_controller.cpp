@@ -901,10 +901,11 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
     std::function<std::string()> start_give_up = give_up;
     if (options_.autonomous_participants)
     {
-        // Runs exclusively on the calling thread of start(): evaluates give_up, required-peer
-        // departures, and stop requests, and commits complete_communication_ready() once the start
-        // window function has returned without giving up.
-        start_give_up = [this, &give_up, &first_left_before_start, limited, deadline]() -> std::string {
+        // Runs exclusively on the calling thread of start(): snapshots window completion under
+        // window_->mutex before evaluating give_up, required-peer departures, stop requests, and
+        // the single start deadline, committing complete_communication_ready() only if none fired.
+        start_give_up = [this, &give_up, &first_left_before_start, limited, deadline, timeout]() -> std::string {
+            bool ready_to_commit = false;
             if (window_)
             {
                 const std::lock_guard lock(window_->mutex);
@@ -912,6 +913,7 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
                 {
                     return {};
                 }
+                ready_to_commit = window_->function_done && !window_->cancelled;
             }
             std::string why;
             if (give_up)
@@ -940,22 +942,19 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
             }
             if (window_)
             {
-                bool ready_to_commit = false;
+                if (limited && std::chrono::steady_clock::now() >= deadline)
                 {
-                    const std::lock_guard lock(window_->mutex);
-                    ready_to_commit = window_->function_done && !window_->cancelled && !window_->released;
-                }
-                if (ready_to_commit && (!limited || std::chrono::steady_clock::now() < deadline))
-                {
-                    if (runtime_->stop_requested())
                     {
-                        {
-                            const std::lock_guard lock(window_->mutex);
-                            window_->cancelled = true;
-                        }
-                        window_->cv.notify_all();
-                        return "stop requested";
+                        const std::lock_guard lock(window_->mutex);
+                        window_->cancelled = true;
                     }
+                    window_->cv.notify_all();
+                    throw StartTimeoutError("SIL Kit lifecycle of '" + options_.participant_name +
+                                            "' did not reach Running within " + std::to_string(timeout.count()) +
+                                            " ms, state: " + orch::to_string(runtime_->state()));
+                }
+                if (ready_to_commit)
+                {
                     {
                         const std::lock_guard lock(window_->mutex);
                         window_->released = true;
@@ -977,7 +976,11 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
     }
     try
     {
-        runtime_->start(remaining(), start_give_up);
+        // When autonomous_participants has a start window, start_give_up owns the single deadline
+        // check before committing complete_communication_ready() so StartTimeoutError and step 0
+        // release are mutually exclusive.
+        const auto runtime_timeout = (options_.autonomous_participants && window_) ? kNoStartLimit : remaining();
+        runtime_->start(runtime_timeout, start_give_up);
     }
     catch (...)
     {

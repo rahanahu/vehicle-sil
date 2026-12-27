@@ -2186,6 +2186,24 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
             ParticipantRuntime* first = reverse_order ? &b : &a;
             ParticipantRuntime* second = reverse_order ? &a : &b;
             std::atomic<bool> cancel_peers{false};
+            struct CancelJoinPeer
+            {
+                std::atomic<bool>& cancel;
+                ParticipantRuntime* peer = nullptr;
+                std::thread* thread = nullptr;
+                ~CancelJoinPeer()
+                {
+                    cancel.store(true, std::memory_order_release);
+                    if (peer)
+                    {
+                        peer->wake_waiters();
+                    }
+                    if (thread && thread->joinable())
+                    {
+                        thread->join();
+                    }
+                }
+            };
             std::thread tFirst([&] {
                 try
                 {
@@ -2197,6 +2215,7 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
                 {
                 }
             });
+            CancelJoinPeer join_first{cancel_peers, first, &tFirst};
             CHECK(eventually([&] { return first->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
             std::thread tSecond([&] {
                 try
@@ -2209,6 +2228,7 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
                 {
                 }
             });
+            CancelJoinPeer join_second{cancel_peers, second, &tSecond};
             CHECK(eventually([&] { return second->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
 
             CHECK(throws<std::runtime_error>([&] {
@@ -2734,6 +2754,24 @@ TEST_CASE(autonomous_batch_start_one_shot_give_up_runs_only_on_caller_thread)
                 ParticipantRuntime* first = reverse_order ? &b : &a;
                 ParticipantRuntime* second = reverse_order ? &a : &b;
                 std::atomic<bool> cancel_peers{false};
+                struct CancelJoinPeer
+                {
+                    std::atomic<bool>& cancel;
+                    ParticipantRuntime* peer = nullptr;
+                    std::thread* thread = nullptr;
+                    ~CancelJoinPeer()
+                    {
+                        cancel.store(true, std::memory_order_release);
+                        if (peer)
+                        {
+                            peer->wake_waiters();
+                        }
+                        if (thread && thread->joinable())
+                        {
+                            thread->join();
+                        }
+                    }
+                };
                 std::thread tFirst([&] {
                     try
                     {
@@ -2746,6 +2784,7 @@ TEST_CASE(autonomous_batch_start_one_shot_give_up_runs_only_on_caller_thread)
                     {
                     }
                 });
+                CancelJoinPeer join_first{cancel_peers, first, &tFirst};
                 CHECK(eventually([&] { return first->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
                 std::thread tSecond([&] {
                     try
@@ -2759,6 +2798,7 @@ TEST_CASE(autonomous_batch_start_one_shot_give_up_runs_only_on_caller_thread)
                     {
                     }
                 });
+                CancelJoinPeer join_second{cancel_peers, second, &tSecond};
                 CHECK(eventually([&] { return second->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
 
                 std::atomic<std::size_t> caller_calls{0};
@@ -2899,6 +2939,24 @@ TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly
             b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
 
             std::atomic<bool> cancel_peers{false};
+            struct CancelJoinPeer
+            {
+                std::atomic<bool>& cancel;
+                ParticipantRuntime* peer = nullptr;
+                std::thread* thread = nullptr;
+                ~CancelJoinPeer()
+                {
+                    cancel.store(true, std::memory_order_release);
+                    if (peer)
+                    {
+                        peer->wake_waiters();
+                    }
+                    if (thread && thread->joinable())
+                    {
+                        thread->join();
+                    }
+                }
+            };
             std::thread ta([&] {
                 try
                 {
@@ -2910,6 +2968,7 @@ TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly
                 {
                 }
             });
+            CancelJoinPeer join_a{cancel_peers, &a, &ta};
             std::thread tb([&] {
                 try
                 {
@@ -2921,6 +2980,7 @@ TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly
                 {
                 }
             });
+            CancelJoinPeer join_b{cancel_peers, &b, &tb};
             CHECK(eventually([&] {
                 return a.state() == orch::ParticipantState::CommunicationInitialized &&
                        b.state() == orch::ParticipantState::CommunicationInitialized;
@@ -3011,6 +3071,24 @@ TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly
         std::atomic<int> steps_a{0};
         a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
         std::atomic<bool> cancel_peer{false};
+        struct CancelJoinPeer
+        {
+            std::atomic<bool>& cancel;
+            ParticipantRuntime* peer = nullptr;
+            std::thread* thread = nullptr;
+            ~CancelJoinPeer()
+            {
+                cancel.store(true, std::memory_order_release);
+                if (peer)
+                {
+                    peer->wake_waiters();
+                }
+                if (thread && thread->joinable())
+                {
+                    thread->join();
+                }
+            }
+        };
         std::thread ta([&] {
             try
             {
@@ -3022,6 +3100,7 @@ TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly
             {
             }
         });
+        CancelJoinPeer join_a{cancel_peer, &a, &ta};
         CHECK(eventually([&] { return a.state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
 
         bool threw_timeout = false;
@@ -3051,4 +3130,145 @@ TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly
         controller.stop("cleanup");
         CHECK_EQ(steps_a.load(), 0);
     }
+}
+
+TEST_CASE(autonomous_batch_start_tight_timeout_never_cooccurs_with_step_zero)
+{
+    // When SimulationController::start(finite_timeout) runs with autonomous_participants and a
+    // start window returning right near window.deadline(), StartTimeoutError and step 0 execution
+    // on autonomous peers must be mutually exclusive (no truncation-skew or post-commit
+    // StartTimeoutError co-occurrence).
+    const std::array<int, 6> deltas_us{1000, 800, 600, 400, 200, 0};
+    int timeout_count = 0;
+    for (int round = 0; round < 2; ++round)
+    {
+        for (const int delta_us : deltas_us)
+        {
+            const InProcessRegistry registry;
+            SimulationControllerOptions c;
+            c.registry_uri = registry.uri;
+            c.required_participants = {"A", "B"};
+            c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+            c.autonomous_participants = true;
+            SimulationController controller(c);
+
+            controller.set_start_window([delta_us](const StartWindow& window) {
+                const auto target = window.deadline() - std::chrono::microseconds(delta_us);
+                while (!window.cancelled() && std::chrono::steady_clock::now() < target)
+                {
+                    const auto rem = target - std::chrono::steady_clock::now();
+                    if (rem > 2ms)
+                    {
+                        std::this_thread::sleep_for(1ms);
+                    }
+                    else
+                    {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+
+            ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+            ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+            std::atomic<int> steps_a{0};
+            std::atomic<int> steps_b{0};
+            a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+            b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+
+            std::atomic<bool> cancel_peers{false};
+            struct CancelJoinPeer
+            {
+                std::atomic<bool>& cancel;
+                ParticipantRuntime* peer = nullptr;
+                std::thread* thread = nullptr;
+                ~CancelJoinPeer()
+                {
+                    cancel.store(true, std::memory_order_release);
+                    if (peer)
+                    {
+                        peer->wake_waiters();
+                    }
+                    if (thread && thread->joinable())
+                    {
+                        thread->join();
+                    }
+                }
+            };
+            std::thread ta([&] {
+                try
+                {
+                    a.start(scaled_timeout(30s), [&] {
+                        return cancel_peers.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                    });
+                }
+                catch (const std::exception&)
+                {
+                }
+            });
+            CancelJoinPeer join_a{cancel_peers, &a, &ta};
+            std::thread tb([&] {
+                try
+                {
+                    b.start(scaled_timeout(30s), [&] {
+                        return cancel_peers.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                    });
+                }
+                catch (const std::exception&)
+                {
+                }
+            });
+            CancelJoinPeer join_b{cancel_peers, &b, &tb};
+            CHECK(eventually([&] {
+                return a.state() == orch::ParticipantState::CommunicationInitialized &&
+                       b.state() == orch::ParticipantState::CommunicationInitialized;
+            }, 30s));
+
+            bool started = false;
+            bool threw_start_timeout = false;
+            try
+            {
+                controller.start(scaled_timeout(80ms));
+                started = true;
+            }
+            catch (const StartTimeoutError&)
+            {
+                threw_start_timeout = true;
+                ++timeout_count;
+            }
+            catch (const std::runtime_error&)
+            {
+                // Post-commit peer Running timeout (after complete_communication_ready() committed
+                // before deadline) is distinct from StartTimeoutError.
+            }
+
+            if (threw_start_timeout)
+            {
+                // Brief settle to prove no queued complete_communication_ready() leaks step 0.
+                std::this_thread::sleep_for(20ms);
+                CHECK(controller.runtime().state() != orch::ParticipantState::Running);
+                CHECK_EQ(steps_a.load(), 0);
+                CHECK_EQ(steps_b.load(), 0);
+            }
+            else if (started)
+            {
+                CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+                CHECK(eventually([&] { return steps_a.load() >= 1 && steps_b.load() >= 1; }, 30s));
+            }
+
+            cancel_peers.store(true, std::memory_order_release);
+            a.wake_waiters();
+            b.wake_waiters();
+            ta.join();
+            tb.join();
+            a.stop("cleanup");
+            b.stop("cleanup");
+            controller.stop("cleanup");
+            if (threw_start_timeout)
+            {
+                CHECK_EQ(steps_a.load(), 0);
+                CHECK_EQ(steps_b.load(), 0);
+            }
+        }
+    }
+    CHECK(timeout_count > 0);
 }
