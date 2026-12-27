@@ -18,7 +18,9 @@ import type {
   RawFailedCompared,
   RawFailedCondition,
   RawFailedWrite,
+  RawPeerGeneration,
   RawSeries,
+  RawSeriesGap,
   RawStep,
   RawTimeline,
   ScalarValue,
@@ -233,6 +235,21 @@ export interface TimelineAvailabilityDiff {
   readonly transitionsAfter: number;
 }
 
+export interface TimelineSeriesGapDiff {
+  readonly variable: string;
+  readonly source: string;
+  readonly beforeGaps: RawSeriesGap[];
+  readonly afterGaps: RawSeriesGap[];
+}
+
+export interface TimelinePeerGenerationDiff {
+  readonly participant: string;
+  readonly generation: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly before: RawPeerGeneration | null;
+  readonly after: RawPeerGeneration | null;
+}
+
 export interface TimelineEventDiffEntry {
   readonly atMs: number;
   readonly participant: string;
@@ -308,6 +325,8 @@ export interface TimelineDiffResult {
     readonly limit: number;
     readonly truncated: boolean;
   };
+  readonly seriesGapDiffs?: TimelineSeriesGapDiff[];
+  readonly peerGenerationDiffs?: TimelinePeerGenerationDiff[];
 }
 
 interface DroppedGap {
@@ -323,6 +342,7 @@ interface DiffSeries {
   readonly appliedLen: number;
   readonly lastMs: number | null;
   readonly droppedGaps: DroppedGap[];
+  readonly unobservedGaps: RawSeriesGap[];
   readonly availability: RawAvailabilityEntry[] | null;
 }
 
@@ -428,6 +448,15 @@ function holdIndex(series: DiffSeries, atMs: number): number {
   const idx = upperBound(series.times, atMs, series.appliedLen) - 1;
   if (idx < 0) return -1;
   const prevMs = series.times[idx];
+  for (const ug of series.unobservedGaps) {
+    if (atMs > ug.after_ms) {
+      if (ug.before_ms === null || ug.before_ms > ug.after_ms) {
+        if (prevMs <= ug.after_ms) return -1;
+      } else if (prevMs < ug.after_ms) {
+        return -1;
+      }
+    }
+  }
   if (prevMs === atMs) return idx;
   for (const g of series.droppedGaps) {
     if (g.fromMs <= atMs && (g.beforeMs === null || g.beforeMs > prevMs)) {
@@ -522,6 +551,7 @@ function parseDiffSeries(doc: RawTimeline): Map<string, DiffSeries> {
       appliedLen,
       lastMs,
       droppedGaps: gapsByKey.get(key) ?? [],
+      unobservedGaps: Array.isArray(s.gaps) ? s.gaps.map((g) => ({ ...g })) : [],
       availability: Array.isArray(s.availability) ? s.availability : null,
     });
   }
@@ -604,6 +634,10 @@ function endMsOf(
       if (isObject(lastAv) && isNum(lastAv.at_ms) && lastAv.at_ms > end) {
         end = lastAv.at_ms;
       }
+    }
+    for (const ug of s.unobservedGaps) {
+      if (isNum(ug.after_ms) && ug.after_ms > end) end = ug.after_ms;
+      if (isNum(ug.before_ms) && ug.before_ms > end) end = ug.before_ms;
     }
   }
   for (const ev of events) {
@@ -1291,11 +1325,90 @@ function selectVariables(
   return out;
 }
 
+function compareSeriesGapOrder(a: RawSeriesGap, b: RawSeriesGap): number {
+  if (a.after_ms !== b.after_ms) return a.after_ms - b.after_ms;
+  const ba = a.before_ms ?? Infinity;
+  const bb = b.before_ms ?? Infinity;
+  if (ba !== bb) return ba - bb;
+  if (a.from_generation !== b.from_generation) return a.from_generation - b.from_generation;
+  const ta = a.to_generation ?? -1;
+  const tb = b.to_generation ?? -1;
+  if (ta !== tb) return ta - tb;
+  return compareTextAsc(a.kind, b.kind);
+}
+
+function seriesGapsEqual(
+  gapsA: readonly RawSeriesGap[],
+  gapsB: readonly RawSeriesGap[],
+  atol: number,
+  rtol: number,
+): boolean {
+  if (gapsA.length !== gapsB.length) return false;
+  for (let i = 0; i < gapsA.length; i++) {
+    const a = gapsA[i];
+    const b = gapsB[i];
+    if (!valuesClose(a.after_ms, b.after_ms, atol, rtol).isClose) return false;
+    if (!valuesClose(a.before_ms, b.before_ms, atol, rtol).isClose) return false;
+    if (a.kind !== b.kind) return false;
+    if (a.from_generation !== b.from_generation) return false;
+    if (a.to_generation !== b.to_generation) return false;
+  }
+  return true;
+}
+
+function diffPeerGenerations(
+  docA: RawTimeline,
+  docB: RawTimeline,
+  partFilter: Set<string> | null,
+  atol: number,
+  rtol: number,
+): TimelinePeerGenerationDiff[] {
+  const mapA = new Map<string, RawPeerGeneration>();
+  const mapB = new Map<string, RawPeerGeneration>();
+  for (const pg of docA.peer_generations ?? []) {
+    if (partFilter !== null && !partFilter.has(pg.participant)) continue;
+    mapA.set(JSON.stringify([pg.participant, pg.generation]), { ...pg });
+  }
+  for (const pg of docB.peer_generations ?? []) {
+    if (partFilter !== null && !partFilter.has(pg.participant)) continue;
+    mapB.set(JSON.stringify([pg.participant, pg.generation]), { ...pg });
+  }
+  const allEntries: { key: string; participant: string; generation: number }[] = [];
+  const seen = new Set<string>();
+  for (const [key, pg] of [...mapA.entries(), ...mapB.entries()]) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    allEntries.push({ key, participant: pg.participant, generation: pg.generation });
+  }
+  allEntries.sort(
+    (a, b) => compareTextAsc(a.participant, b.participant) || a.generation - b.generation,
+  );
+  const diffs: TimelinePeerGenerationDiff[] = [];
+  for (const { key, participant, generation } of allEntries) {
+    const a = mapA.get(key) ?? null;
+    const b = mapB.get(key) ?? null;
+    if (!a && b) {
+      diffs.push({ participant, generation, change: 'added', before: null, after: b });
+    } else if (a && !b) {
+      diffs.push({ participant, generation, change: 'removed', before: a, after: null });
+    } else if (a && b) {
+      const same =
+        valuesClose(a.first_step_ms, b.first_step_ms, atol, rtol).isClose &&
+        a.first_step_origin === b.first_step_origin &&
+        a.reconnects === b.reconnects;
+      if (!same) {
+        diffs.push({ participant, generation, change: 'changed', before: a, after: b });
+      }
+    }
+  }
+  return diffs;
+}
+
 /**
- * Compares two vehicle-sil timelines (JSON string or parsed object, format 2 or 3)
+ * Compares two vehicle-sil timelines (JSON string or parsed object, format 2, 3, or 4)
  * with the same semantics as Python `vehicle_sil_control.timeline.diff_timelines()`.
  *
- * - Normalizes v2 and v3 inputs non-destructively via `readTimeline()`.
+ * - Normalizes v2, v3, and v4 inputs non-destructively via `readTimeline()`.
  * - Excludes wall-clock metrics (`isWallClockVariable()`) by default (`excludeWallClock: true`),
  *   keeping deterministic built-in variables (`ecu.connected`, `peer.steps`, `j1939.*`, `can.*`, `lin.*`, `eth.*`).
  * - Compares each `(variable, source)` series independently on the timestamp union in `[0, commonEndMs]`
@@ -1515,6 +1628,7 @@ export function diffTimelines(
   }
 
   const diverged: TimelineVariableDiff[] = [];
+  const seriesGapDiffs: TimelineSeriesGapDiff[] = [];
   for (const varName of commonVariables) {
     const sources: string[] = [];
     for (const src of ['sampled', 'written']) {
@@ -1544,6 +1658,25 @@ export function diffTimelines(
             tsSet.add(g.beforeMs);
           }
         }
+        for (const ug of s.unobservedGaps) {
+          if (ug.after_ms >= 0 && ug.after_ms <= commonEndMs) tsSet.add(ug.after_ms);
+          if (ug.before_ms !== null && ug.before_ms >= 0 && ug.before_ms <= commonEndMs) {
+            tsSet.add(ug.before_ms);
+          }
+          const upper = ug.before_ms !== null ? Math.min(ug.before_ms, commonEndMs) : commonEndMs;
+          if (ug.after_ms >= 0 && ug.after_ms < upper) {
+            const mid = (ug.after_ms + upper) / 2;
+            if (mid > ug.after_ms && mid < upper) {
+              tsSet.add(mid);
+            } else {
+              const afterStep = nextAfterPosInf(ug.after_ms);
+              if (afterStep < upper) tsSet.add(afterStep);
+            }
+          }
+          if (ug.before_ms === null && ug.after_ms < commonEndMs) {
+            tsSet.add(commonEndMs);
+          }
+        }
         if (s.source === 'sampled' && s.lastMs !== null) {
           if (s.lastMs >= 0 && s.lastMs <= commonEndMs) tsSet.add(s.lastMs);
           if (s.lastMs < commonEndMs) hasEarlyHorizon = true;
@@ -1552,6 +1685,23 @@ export function diffTimelines(
       collectSeries(sa, hiA);
       collectSeries(sb, hiB);
       if (hasEarlyHorizon) tsSet.add(commonEndMs);
+
+      const gapsInRangeA = (sa?.unobservedGaps ?? [])
+        .filter((g) => g.after_ms >= 0 && g.after_ms <= commonEndMs)
+        .map((g) => ({ ...g }))
+        .sort(compareSeriesGapOrder);
+      const gapsInRangeB = (sb?.unobservedGaps ?? [])
+        .filter((g) => g.after_ms >= 0 && g.after_ms <= commonEndMs)
+        .map((g) => ({ ...g }))
+        .sort(compareSeriesGapOrder);
+      if (!seriesGapsEqual(gapsInRangeA, gapsInRangeB, atol, rtol)) {
+        seriesGapDiffs.push({
+          variable: varName,
+          source: sourceLabel,
+          beforeGaps: gapsInRangeA,
+          afterGaps: gapsInRangeB,
+        });
+      }
 
       const timesUnion = [...tsSet].sort((a, b) => a - b);
       let firstDivMs: number | null = null;
@@ -1810,6 +1960,11 @@ export function diffTimelines(
   );
   const faultsDiffTotal = faultsOnlyBefore.length + faultsOnlyAfter.length;
 
+  seriesGapDiffs.sort(
+    (a, b) => compareTextAsc(a.variable, b.variable) || compareTextAsc(a.source, b.source),
+  );
+  const peerGenerationDiffs = diffPeerGenerations(docA, docB, partFilter, atol, rtol);
+
   const beforeRecordedToMs = isNum(docA.recorded_to_ms) ? docA.recorded_to_ms : null;
   const afterRecordedToMs = isNum(docB.recorded_to_ms) ? docB.recorded_to_ms : null;
   const endClose = valuesClose(endA, endB, atol, rtol).isClose;
@@ -1823,6 +1978,8 @@ export function diffTimelines(
     addedVariables.length === 0 &&
     removedVariables.length === 0 &&
     diverged.length === 0 &&
+    seriesGapDiffs.length === 0 &&
+    peerGenerationDiffs.length === 0 &&
     availDiverged.length === 0 &&
     evDiffTotal === 0 &&
     canDiffTotal === 0 &&
@@ -1886,6 +2043,8 @@ export function diffTimelines(
       limit: maxFaults,
       truncated: faultsOnlyBefore.length > maxFaults || faultsOnlyAfter.length > maxFaults,
     },
+    seriesGapDiffs,
+    peerGenerationDiffs,
   };
 }
 
@@ -1941,6 +2100,44 @@ export function earliestDivergenceMs(
   }
   for (const item of diff.availability?.items ?? []) {
     consider(item.firstDivergenceMs);
+  }
+  for (const item of diff.seriesGapDiffs ?? []) {
+    const matchedAfter = new Set<number>();
+    for (const bg of item.beforeGaps) {
+      const idx = item.afterGaps.findIndex(
+        (ag, j) =>
+          !matchedAfter.has(j) &&
+          valuesClose(bg.after_ms, ag.after_ms, atol, rtol).isClose &&
+          valuesClose(bg.before_ms, ag.before_ms, atol, rtol).isClose &&
+          bg.kind === ag.kind &&
+          bg.from_generation === ag.from_generation &&
+          bg.to_generation === ag.to_generation,
+      );
+      if (idx >= 0) {
+        matchedAfter.add(idx);
+      } else {
+        consider(bg.after_ms);
+        consider(bg.before_ms);
+      }
+    }
+    item.afterGaps.forEach((ag, j) => {
+      if (!matchedAfter.has(j)) {
+        consider(ag.after_ms);
+        consider(ag.before_ms);
+      }
+    });
+  }
+  for (const pg of diff.peerGenerationDiffs ?? []) {
+    if (pg.change === 'added') {
+      consider(pg.after?.first_step_ms);
+    } else if (pg.change === 'removed') {
+      consider(pg.before?.first_step_ms);
+    } else if (
+      !valuesClose(pg.before?.first_step_ms, pg.after?.first_step_ms, atol, rtol).isClose
+    ) {
+      consider(pg.before?.first_step_ms);
+      consider(pg.after?.first_step_ms);
+    }
   }
 
   for (const sd of diff.stepDiffs) {

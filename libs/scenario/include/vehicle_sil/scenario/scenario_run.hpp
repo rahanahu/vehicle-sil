@@ -594,6 +594,28 @@ private:
         std::optional<SimTime> availability_time; ///< last accepted AvailabilitySnapshot time (never advanced by ValueSample)
         std::optional<SimTime> availability_since_time; ///< transition time from AvailabilitySnapshot::since[idx]
     };
+    struct ParticipantSampling
+    {
+        std::optional<SimTime> observed_first_step{};   ///< read-side observed first step (from EnginePeer or seq==1)
+        std::optional<SimTime> last_sample_time{};      ///< last accepted ValueSample time (incl. begin_at seed)
+        std::optional<SimTime> last_grid_sample_time{}; ///< last accepted on-grid ValueSample time
+        std::uint64_t last_sequence = 0;                ///< last accepted non-zero Snapshot::sequence (0 = none/synthetic)
+        std::optional<SimTime> disconnected_at{};       ///< last disconnect time until a sample at t > disconnected_at arrives
+    };
+    struct WatchParticipantState
+    {
+        std::size_t participant = 0;
+        bool has_sample_at_from = false;                ///< non-beside: true if step_at_or_before(from) was observed when watch opened
+        std::uint64_t grid_samples_in_window = 0;       ///< distinct on-grid samples in [segment_from, until], [from, until] (beside), or (from, until] (non-beside)
+        std::optional<SimTime> last_counted_time{};     ///< deduplicates duplicate/same-t samples
+        bool seq_gap_in_window = false;
+        std::optional<SimTime> seq_gap_at{};
+        std::uint64_t seq_gap_from = 0;
+        std::uint64_t seq_gap_to = 0;
+        std::string prior_incomplete_code{};            ///< latched incomplete code ("scenario-missing-sample" or "scenario-first-step-unobserved"); never cleared
+        std::string prior_missing_message{};            ///< latched at Disconnect/off-grid reconnect if coverage was broken; never cleared
+        std::optional<SimTime> segment_from{};          ///< set to t_reconn on reconnect/restart so post-reconnect coverage checks closed [t_reconn, hi]
+    };
     struct Watch
     {
         std::size_t step = 0;
@@ -602,6 +624,7 @@ private:
         bool hold = false;              ///< until: true all the time (else: true at some time)
         bool beside = false;            ///< the expect beside a ramp or a wave: only samples from `from` count
         bool opened = false;
+        std::vector<WatchParticipantState> participants{}; ///< distinct value-watched participants under EveryStep
     };
     struct CanWatch
     {
@@ -692,9 +715,27 @@ private:
     void fail_grid_write(SimTime at, std::string message, TimelineFailure failure, const ScenarioOverlay* dither);
     /// The step of the variable's ECU (the controller's, if that is not known).
     [[nodiscard]] SimDuration step_of(std::size_t variable) const;
+    /// Valid non-negative write-grid first step time in nanoseconds for `participant` (from EnginePeer only).
+    [[nodiscard]] std::optional<std::int64_t> participant_first_step_ns(std::size_t participant) const noexcept;
+    /// Valid non-negative read-side observed first step time in nanoseconds for `participant`
+    /// (from EnginePeer or latched from sequence == 1).
+    [[nodiscard]] std::optional<std::int64_t> observed_first_step_ns(std::size_t participant) const noexcept;
     /// Valid non-negative first step time in nanoseconds for `variable`'s participant, or empty
     /// if unobserved or negative.
     [[nodiscard]] std::optional<std::int64_t> variable_first_step_ns(std::size_t variable) const noexcept;
+    /// True when `participant` has a fresh on-grid sample for `t` under EveryStep (or always true under AsSent).
+    [[nodiscard]] bool is_participant_fresh_at(std::size_t participant, SimTime t) const noexcept;
+    /// True when `participant` is fresh at `t` OR delivered a live ValueSample at exact `t` (for anomaly detection).
+    [[nodiscard]] bool is_participant_fresh_for_anomaly_at(std::size_t participant, SimTime t) const noexcept;
+    /// True when `condition` is authoritatively unmet at `t` (fresh/live anomaly, availability-only, or disconnect).
+    [[nodiscard]] bool is_condition_authoritatively_unmet_at(const ScenarioCondition& condition,
+                                                             std::optional<SimTime> since, SimTime t) const noexcept;
+    /// True when every failed condition in `failure` was caused solely by participant disconnect (`disconnected_at`).
+    [[nodiscard]] bool is_disconnect_only_failure(const ScenarioStep& step, const TimelineFailure& failure,
+                                                  std::optional<SimTime> since,
+                                                  std::optional<SimTime> authoritative_at = std::nullopt) const noexcept;
+    void populate_watch_participants(Watch& watch, const ScenarioStep& step) const;
+    void open_watch(Watch& watch);
     /// True if a write to `variable` at `at` applies before `stop_at_` (or no `stop_at_` is set).
     [[nodiscard]] bool applies_before_stop(SimTime at, std::size_t variable) const noexcept;
     /// True if `t` falls on `variable`'s ECU step grid (`first_step + n * step`, `n >= 0`).
@@ -716,13 +757,14 @@ private:
     void observe_tail(std::optional<SimTime> before_exclusive, SimTime max_inclusive);
     void record_tail_sample(std::size_t participant, bool extra_only, const control::Snapshot& sample, SimTime max_inclusive);
     void evaluate(Watch& watch, SimTime t);
-    void close(Watch& watch, SimTime t);
+    void close(Watch& watch, SimTime t, bool final_boundary = false);
     void evaluate_can_observation(CanWatch& watch, const CanObservation& obs);
     void close_can_watch(CanWatch& watch, SimTime until);
     void started(std::size_t step);
     void pass(std::size_t step, SimTime at, SimTime end);
     void fail(std::size_t step, SimTime at, std::string code, std::string message, TimelineFailure failure = {},
-              bool allow_tail = false);
+              bool allow_tail = false, std::optional<bool> independent_failure = std::nullopt);
+    void incomplete_observation(std::size_t step, SimTime at, std::string code, std::string message);
     void begin_failing_tail(SimTime at);
     void finish_failing_tail(SimTime to);
     void finish(ScenarioStatus status);
@@ -735,10 +777,13 @@ private:
     // Why a step failed, for its message and the record (scenario_failure.cpp).
 
     /// The conditions of `step` that the values do not meet ("" if none); with `since`, only those
-    /// whose latest sample is at or after it are judged.
-    [[nodiscard]] std::string unmet(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt) const;
+    /// whose latest sample is at or after it are judged. With `authoritative_at`, under EveryStep
+    /// only conditions authoritative at that time are included.
+    [[nodiscard]] std::string unmet(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt,
+                                    std::optional<SimTime> authoritative_at = std::nullopt) const;
     /// The same conditions, for the record: which, with the value and the time of its sample.
-    [[nodiscard]] TimelineFailure unmet_values(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt) const;
+    [[nodiscard]] TimelineFailure unmet_values(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt,
+                                               std::optional<SimTime> authoritative_at = std::nullopt) const;
     /// Permanent `not_reported` conditions of `step` only (for immediate failure on wait_until / within_ms).
     [[nodiscard]] std::string unmet_not_reported(const ScenarioStep& step) const;
     [[nodiscard]] TimelineFailure unmet_not_reported_values(const ScenarioStep& step) const;
@@ -793,6 +838,7 @@ private:
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
+    std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
     std::vector<Variable> variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> samples_; ///< per participant, not looked at yet
     std::vector<std::deque<std::shared_ptr<const control::AvailabilitySnapshot>>> availabilities_; ///< per participant

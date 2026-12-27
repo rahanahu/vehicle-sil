@@ -580,6 +580,26 @@ export interface TimelineIndexedLine extends TimelineLine {
   index: number;
 }
 
+/** Per-participant generation lifecycle metadata in top-level `peer_generations[]` (format 4). */
+export interface TimelineDocumentPeerGeneration {
+  participant: string;
+  generation: number;
+  first_step_ms: number | null;
+  first_step_origin: string;
+  reconnects: number;
+  [key: string]: unknown;
+}
+
+/** Unobserved interval on a serialized series in `series[].gaps[]` (format 4). */
+export interface TimelineDocumentSeriesGap {
+  after_ms: number;
+  before_ms: number | null;
+  kind: string;
+  from_generation: number;
+  to_generation: number | null;
+  [key: string]: unknown;
+}
+
 /** Serialized value series entry in a timeline document. */
 export interface TimelineDocumentSeries {
   variable: string;
@@ -592,6 +612,7 @@ export interface TimelineDocumentSeries {
   last_ms?: number | null;
   samples?: number | null;
   availability?: TimelineDocumentAvailabilityEntry[];
+  gaps?: TimelineDocumentSeriesGap[];
   [key: string]: unknown;
 }
 
@@ -723,7 +744,7 @@ export interface TimelineScenario {
   [key: string]: unknown;
 }
 
-/** Format-2 or format-3 timeline JSON document validated by `readTimeline()`. */
+/** Format-2, format-3, or format-4 timeline JSON document validated by `readTimeline()`. */
 export interface TimelineDocument {
   vehicle_sil_timeline: number;
   vehicle_sil?: string;
@@ -744,6 +765,7 @@ export interface TimelineDocument {
   can_frames?: TimelineDocumentCanFrame[];
   can_log?: Record<string, unknown> | null;
   faults?: TimelineDocumentFault[];
+  peer_generations?: TimelineDocumentPeerGeneration[];
   [key: string]: unknown;
 }
 
@@ -779,6 +801,7 @@ export interface TimelineSeries {
   lastMs: number | null;
   samples: number | null;
   availability?: TimelineDocumentAvailabilityEntry[] | null;
+  gaps?: TimelineDocumentSeriesGap[] | null;
 }
 
 /** Comparison resolved to a concrete value over one band slice. */
@@ -1012,6 +1035,7 @@ export interface TimelineModel {
   canDropped: TimelineDroppedCan[];
   canLog: VehicleSilTimelineCanLogMeta | null;
   faults: VehicleSilTimelineFault[];
+  peerGenerations?: TimelineDocumentPeerGeneration[];
   late: boolean;
   domain: TimelineView;
 }
@@ -1223,6 +1247,23 @@ export interface TimelineAvailabilityDiff {
   readonly transitionsAfter: number;
 }
 
+/** Structural unobserved-gap divergence for one `(variable, source)` series in `diffTimelines()`. */
+export interface TimelineSeriesGapDiff {
+  readonly variable: string;
+  readonly source: string;
+  readonly beforeGaps: TimelineDocumentSeriesGap[];
+  readonly afterGaps: TimelineDocumentSeriesGap[];
+}
+
+/** Structural participant generation divergence reported by `diffTimelines()`. */
+export interface TimelinePeerGenerationDiff {
+  readonly participant: string;
+  readonly generation: number;
+  readonly change: 'added' | 'removed' | 'changed';
+  readonly before: TimelineDocumentPeerGeneration | null;
+  readonly after: TimelineDocumentPeerGeneration | null;
+}
+
 /** Event entry inside `TimelineDiffResult.events`. */
 export interface TimelineEventDiffEntry {
   readonly atMs: number;
@@ -1301,6 +1342,8 @@ export interface TimelineDiffResult {
     readonly limit: number;
     readonly truncated: boolean;
   };
+  readonly seriesGapDiffs?: TimelineSeriesGapDiff[];
+  readonly peerGenerationDiffs?: TimelinePeerGenerationDiff[];
 }
 
 /** Built-in per-participant wall-clock metric suffixes excluded during determinism comparisons. */
@@ -1317,7 +1360,7 @@ export interface EarliestDivergenceOptions {
   rtol?: number;
 }
 
-/** Compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics. */
+/** Compares two timelines (JSON string or parsed document, format 2, 3, or 4) with Python `diff_timelines()` semantics. */
 export declare function diffTimelines(
   before: unknown,
   after: unknown,

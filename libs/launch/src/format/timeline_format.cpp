@@ -575,6 +575,28 @@ void write_series(JsonWriter& w, const TimelineInput& input)
                 }
                 w.end_array();
             }
+            if (series.sampled && !series.gaps.empty())
+            {
+                w.begin_array("gaps");
+                for (const scenario::SeriesGap& gap : series.gaps)
+                {
+                    w.begin_object();
+                    write_ms(w, "after_ms", gap.after);
+                    write_ms(w, "before_ms", gap.before);
+                    w.string("kind", gap.kind);
+                    w.unsigned_integer("from_generation", gap.from_generation);
+                    if (gap.to_generation)
+                    {
+                        w.unsigned_integer("to_generation", *gap.to_generation);
+                    }
+                    else
+                    {
+                        w.null("to_generation");
+                    }
+                    w.end_object();
+                }
+                w.end_array();
+            }
             w.end_object();
         }
     }
@@ -1552,6 +1574,21 @@ std::string format_timeline_json(const TimelineInput& input)
             w.string("sha256", *input.can_log_sha256);
         }
         w.end_object();
+    }
+    if (input.record != nullptr && !input.record->peer_generations().empty())
+    {
+        w.begin_array("peer_generations");
+        for (const scenario::PeerGeneration& pg : input.record->peer_generations())
+        {
+            w.begin_object();
+            w.string("participant", pg.participant);
+            w.unsigned_integer("generation", pg.generation);
+            write_ms(w, "first_step_ms", pg.first_step);
+            w.string("first_step_origin", pg.first_step_origin);
+            w.unsigned_integer("reconnects", pg.reconnects);
+            w.end_object();
+        }
+        w.end_array();
     }
     w.end_object();
     return w.take() + "\n";

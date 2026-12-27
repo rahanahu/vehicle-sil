@@ -79,6 +79,52 @@ constexpr std::int64_t kNanosPerMilli = 1'000'000;
            (t_ns - first_step_ns) % period_ns == 0;
 }
 
+/// Largest `first_step_ns + n * period_ns` (`n >= 0`) less than or equal to `t_ns`,
+/// or `std::nullopt` if `t_ns < first_step_ns` or arguments are invalid (`first_step_ns < 0 || period_ns <= 0`).
+[[nodiscard]] inline std::optional<std::int64_t> step_at_or_before_ns(
+    std::int64_t t_ns, std::int64_t first_step_ns, std::int64_t period_ns) noexcept
+{
+    if (first_step_ns < 0 || period_ns <= 0 || t_ns < first_step_ns)
+    {
+        return std::nullopt;
+    }
+    const std::int64_t diff = t_ns - first_step_ns;
+    return first_step_ns + (diff / period_ns) * period_ns;
+}
+
+/// Number of ECU grid steps `first_step_ns + n * period_ns` (`n >= 0`) falling inside the closed
+/// interval `[lo_ns, hi_ns]`. Returns 0 when the interval is empty, invalid, or contains no step.
+[[nodiscard]] inline std::uint64_t expected_steps_in_closed_range(
+    std::int64_t lo_ns, std::int64_t hi_ns, std::int64_t first_step_ns, std::int64_t period_ns) noexcept
+{
+    if (first_step_ns < 0 || period_ns <= 0 || lo_ns > hi_ns || hi_ns < first_step_ns)
+    {
+        return 0;
+    }
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    const std::int64_t clamped_lo = std::max(lo_ns, first_step_ns);
+    const auto s_first = parallel_conflict::checked_step_at_or_after(clamped_lo, first_step_ns, period_ns, kMax);
+    const auto s_last = step_at_or_before_ns(hi_ns, first_step_ns, period_ns);
+    if (!s_first || !s_last || *s_first > *s_last)
+    {
+        return 0;
+    }
+    return static_cast<std::uint64_t>((*s_last - *s_first) / period_ns) + 1;
+}
+
+/// Number of ECU grid steps `first_step_ns + n * period_ns` (`n >= 0`) falling inside the half-open
+/// interval `(lo_exclusive_ns, hi_inclusive_ns]`. Overflow-safe at `INT64_MAX`.
+[[nodiscard]] inline std::uint64_t expected_steps_in_half_open_range(
+    std::int64_t lo_exclusive_ns, std::int64_t hi_inclusive_ns, std::int64_t first_step_ns,
+    std::int64_t period_ns) noexcept
+{
+    if (lo_exclusive_ns == std::numeric_limits<std::int64_t>::max())
+    {
+        return 0;
+    }
+    return expected_steps_in_closed_range(lo_exclusive_ns + 1, hi_inclusive_ns, first_step_ns, period_ns);
+}
+
 [[nodiscard]] inline bool applies_before_stop(SimTime at, SimDuration step, SimTime first_step,
                                               const std::optional<SimTime>& stop) noexcept
 {

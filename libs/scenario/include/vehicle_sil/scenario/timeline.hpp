@@ -122,6 +122,28 @@ struct TimelineFailure
     std::optional<std::size_t> write{};
 };
 
+/// One observed participant incarnation (generation) recorded during a run.
+struct PeerGeneration
+{
+    std::string participant{};
+    std::uint64_t generation = 0;
+    std::optional<SimTime> first_step{};
+    std::string first_step_origin{"zero"};
+    std::uint64_t reconnects = 0;
+};
+
+/// Authoritative unobserved/missing value interval in a sampled series (distinct from capacity
+/// eviction in `limits.dropped`). Endpoints at `after` and `before` remain real observed samples;
+/// values strictly between them (or after `after` when `before` is empty) are unobserved.
+struct SeriesGap
+{
+    SimTime after{};
+    std::optional<SimTime> before{};
+    std::string kind{};
+    std::uint64_t from_generation = 0;
+    std::optional<std::uint64_t> to_generation{};
+};
+
 /// What a scenario's engine wrote and saw, per variable of the scenario. The engine fills it on
 /// the thread that runs it, and closes it when the scenario is over; then it only is read. Not
 /// thread safe.
@@ -175,6 +197,9 @@ public:
         bool sampled = false;
         std::vector<Written> written{};
         std::vector<Sampled> samples{};
+        /// Sampled: authoritative unobserved intervals (disconnect, generation restart, or schema
+        /// incompatibility). Separate from capacity-eviction `dropped`.
+        std::vector<SeriesGap> gaps{};
         /// Sampled: true if at least one non-skipped scenario condition checks `availability:` on this variable.
         bool availability_watched = false;
         /// Sampled (when `availability_watched`): deduplicated piecewise-constant availability transitions.
@@ -297,8 +322,18 @@ public:
     /// record keeps none.
     std::optional<std::uint64_t> written(std::size_t step, std::size_t variable, SimTime at, const control::Value& value, bool motion,
                                          double base = 0.0);
-    /// A sample of `variable` (kept if a condition reads the variable).
-    void sampled(std::size_t variable, SimTime at, const control::Value& value);
+    /// A sample of `variable` (kept if a condition reads the variable). When `break_hold` is true
+    /// (first sample after an unobserved gap), never RLE-merges with the previous run and forces
+    /// `repeats = false` so the post-gap sample emits its own explicit point.
+    void sampled(std::size_t variable, SimTime at, const control::Value& value, bool break_hold = false);
+    /// Appends an authoritative unobserved gap on the sampled series of `variable`.
+    void series_gap(std::size_t variable, SeriesGap gap);
+    /// Registers or updates an observed participant generation record.
+    void peer_generation(PeerGeneration gen);
+    /// Latches the authoritative `first_step` on an existing `(participant, generation)` record.
+    void update_peer_generation_first_step(std::string_view participant, std::uint64_t generation, SimTime first_step);
+    /// Increments the same-generation `reconnects` counter on `(participant, generation)`.
+    void increment_peer_generation_reconnects(std::string_view participant, std::uint64_t generation);
     /// Effective availability state of `variable` from `at` onward (empty on disconnect); kept if a
     /// non-skipped condition checks `availability:` on `variable`.
     void availability(std::size_t variable, SimTime at, std::optional<control::Availability> state);
@@ -387,6 +422,8 @@ public:
     [[nodiscard]] const std::vector<RecordedVariable>& extra_variables() const noexcept { return extra_variables_; }
     /// Total number of variables in the record (Scenario::variables.size() + extra_variables().size()).
     [[nodiscard]] std::size_t variable_count() const noexcept { return sampled_.size(); }
+    /// Observed participant generation records (sorted by `(participant, generation)` on close()).
+    [[nodiscard]] const std::vector<PeerGeneration>& peer_generations() const noexcept { return peer_generations_; }
 
 private:
     struct ParticipantEvents
@@ -462,6 +499,7 @@ private:
     std::uint64_t next_can_seq_ = 0;
     std::vector<CanFrame> can_frames_{};
     std::vector<CanDrop> can_dropped_{};
+    std::vector<PeerGeneration> peer_generations_{};
 };
 
 } // namespace vehicle_sil::scenario

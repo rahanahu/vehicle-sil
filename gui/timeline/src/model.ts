@@ -35,6 +35,7 @@ import type {
   FailureWriteModel,
   IndexedLine,
   RawFailedCondition,
+  RawPeerGeneration,
   RawTimeline,
   RawVariable,
   ScalarValue,
@@ -428,6 +429,12 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
       if (s && Array.isArray(s.availability) && s.availability.length) {
         end = Math.max(end, s.availability[s.availability.length - 1].at_ms);
       }
+      if (s && Array.isArray(s.gaps) && s.gaps.length) {
+        for (const g of s.gaps) {
+          if (isNum(g.after_ms)) end = Math.max(end, g.after_ms);
+          if (isNum(g.before_ms)) end = Math.max(end, g.before_ms);
+        }
+      }
     }
   }
   if (failure && isNum(failure.at)) end = Math.max(end, failure.at);
@@ -505,6 +512,9 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
   const eventsRecording = readEventsRecording(tl);
   const canLog = readCanLogMeta(tl.can_log);
   const faults = readFaults(tl.faults);
+  const peerGenerations: RawPeerGeneration[] = Array.isArray(tl.peer_generations)
+    ? tl.peer_generations.filter(isObject).map((g) => ({ ...g }))
+    : [];
   let hasAppliedFault = false;
   for (const fault of faults) {
     if (fault.applied && fault.effectiveEndMs !== null) {
@@ -541,6 +551,7 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
     canDropped,
     canLog,
     faults,
+    peerGenerations,
     late: findings.some((f) => f.code === 'control-link-late-values'),
     domain: events.length > 0 || canFrames.length > 0 || hasAppliedFault ? finalDomain : domain,
   };

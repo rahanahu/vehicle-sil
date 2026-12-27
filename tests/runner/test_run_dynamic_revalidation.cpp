@@ -2416,9 +2416,9 @@ TEST_CASE(runner_scenario_settle_for_tick_unobserved_late_join_exits_without_han
     controller.step(15ms);
     const auto res = events.wait_result(1, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res.has_value());
-    CHECK(res->status == ScenarioStatus::Failed);
-    CHECK(res->steps[0].status == StepStatus::Failed);
-    CHECK(res->steps[0].code == "scenario-failed");
+    CHECK(res->status == ScenarioStatus::Incomplete);
+    CHECK(res->steps[0].status == StepStatus::Unfinished);
+    CHECK(res->steps[0].code == "scenario-first-step-unobserved");
     CHECK(res->steps[1].status == StepStatus::NotRun);
     CHECK(!res->steps[1].issued);
     CHECK_EQ(a_writes.load(std::memory_order_acquire), 0);

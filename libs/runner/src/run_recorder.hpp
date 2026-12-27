@@ -16,8 +16,11 @@
 #include "vehicle_sil/scenario/timeline.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -70,7 +73,30 @@ private:
         std::size_t value_index = 0;    ///< index in control::Snapshot::values (mapped schema)
     };
 
-    void consume(std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken);
+    struct PendingGap
+    {
+        std::string kind{};
+        std::uint64_t from_generation = 0;
+        std::optional<std::uint64_t> to_generation{};
+    };
+
+    struct VarState
+    {
+        std::optional<SimTime> last_sample_time{};
+        std::uint64_t last_sample_generation = 0;
+        std::optional<PendingGap> pending_gap{};
+    };
+
+    struct ParticipantState
+    {
+        std::uint64_t current_generation = 0;
+        bool connected = false;
+        std::vector<Binding> bindings{};
+    };
+
+    [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const noexcept;
+    void mark_disconnected_pending(std::size_t participant, std::uint64_t generation);
+    void consume_items(std::vector<RunSamples::RecorderItem> items);
     void consume_events(std::vector<RunSamples::EventBatch> batches);
 
     const RunContext& ctx_;
@@ -78,7 +104,9 @@ private:
     RunSamples& samples_;
     RunCanRecorder& can_recorder_;
     std::shared_ptr<scenario::TimelineRecord> record_{};
-    std::vector<std::vector<Binding>> bindings_{}; ///< per configuration participant index
+    std::vector<std::vector<std::size_t>> participant_vars_{}; ///< per participant: recorded timeline indices
+    std::vector<ParticipantState> participant_states_{};       ///< per configuration participant index
+    std::vector<VarState> var_states_{};                       ///< per recorded variable timeline index
     std::optional<SimTime> last_seen_{};
 };
 

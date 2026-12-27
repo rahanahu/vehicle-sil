@@ -2769,7 +2769,7 @@ TEST_CASE(manual_timeline_record_and_json_format_without_scenario)
         Finding{Severity::Warning, "behind-real-time", "slow", 0, "", "", "", ""},
     };
     const std::string json = format_timeline_json(in);
-    CHECK(json.find("  \"vehicle_sil_timeline\": 3,\n") != std::string::npos);
+    CHECK(json.find("  \"vehicle_sil_timeline\": 4,\n") != std::string::npos);
     CHECK(json.find("\"stage\"") == std::string::npos);
     CHECK(json.find("  \"params\": [],\n") != std::string::npos);
     CHECK(json.find("  \"scenario\": null,\n  \"recorded_to_ms\": 20,\n") != std::string::npos);
@@ -2798,6 +2798,60 @@ TEST_CASE(manual_timeline_record_and_json_format_without_scenario)
     CHECK(emptyJson.find("\"recording\": {\n    \"events\": false\n  }") != std::string::npos);
     CHECK(emptyJson.find("\"events\": [") == std::string::npos);
     CHECK(emptyJson.find("\"events_per_participant\"") == std::string::npos);
+    CHECK(emptyJson.find("\"peer_generations\"") == std::string::npos);
+    CHECK(emptyJson.find("\"gaps\"") == std::string::npos);
+
+    // 3. Timeline v4 peer_generations[] and series[].gaps[] formatting + equal-value break_hold.
+    TimelineRecord v4Record(std::span<const RecordedVariable>{&v1, 1});
+    v4Record.peer_generation(scenario::PeerGeneration{"Body", 1, at(0ms), "zero", 1});
+    v4Record.peer_generation(scenario::PeerGeneration{"Body", 2, std::nullopt, "unknown", 0});
+    v4Record.sampled(0, at(0ms), control::Value{42.0});
+    v4Record.sampled(0, at(10ms), control::Value{42.0});
+    v4Record.sampled(0, at(30ms), control::Value{42.0});
+    v4Record.series_gap(0, scenario::SeriesGap{at(30ms), at(80ms), "disconnected", 1, 1});
+    v4Record.sampled(0, at(80ms), control::Value{42.0}, /*break_hold=*/true);
+    v4Record.sampled(0, at(90ms), control::Value{42.0});
+    v4Record.series_gap(0, scenario::SeriesGap{at(90ms), std::nullopt, "generation_changed", 1, 2});
+    v4Record.close(at(90ms));
+
+    TimelineInput v4In = in;
+    v4In.record = &v4Record;
+    v4In.findings.clear();
+    const std::string v4Json = format_timeline_json(v4In);
+    CHECK(v4Json.find("  \"vehicle_sil_timeline\": 4,\n") != std::string::npos);
+    CHECK(v4Json.find("      \"points\": [\n        [0, 42],\n        [80, 42]\n      ],\n") != std::string::npos);
+    CHECK(v4Json.find("      \"gaps\": [\n"
+                      "        {\n"
+                      "          \"after_ms\": 30,\n"
+                      "          \"before_ms\": 80,\n"
+                      "          \"kind\": \"disconnected\",\n"
+                      "          \"from_generation\": 1,\n"
+                      "          \"to_generation\": 1\n"
+                      "        },\n"
+                      "        {\n"
+                      "          \"after_ms\": 90,\n"
+                      "          \"before_ms\": null,\n"
+                      "          \"kind\": \"generation_changed\",\n"
+                      "          \"from_generation\": 1,\n"
+                      "          \"to_generation\": 2\n"
+                      "        }\n"
+                      "      ]\n") != std::string::npos);
+    CHECK(v4Json.find("  \"peer_generations\": [\n"
+                      "    {\n"
+                      "      \"participant\": \"Body\",\n"
+                      "      \"generation\": 1,\n"
+                      "      \"first_step_ms\": 0,\n"
+                      "      \"first_step_origin\": \"zero\",\n"
+                      "      \"reconnects\": 1\n"
+                      "    },\n"
+                      "    {\n"
+                      "      \"participant\": \"Body\",\n"
+                      "      \"generation\": 2,\n"
+                      "      \"first_step_ms\": null,\n"
+                      "      \"first_step_origin\": \"unknown\",\n"
+                      "      \"reconnects\": 0\n"
+                      "    }\n"
+                      "  ]\n") != std::string::npos);
 }
 
 TEST_CASE(timeline_record_events_bounded_eviction_truncation_and_json_format)

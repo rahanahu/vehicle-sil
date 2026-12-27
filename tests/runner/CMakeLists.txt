@@ -10,17 +10,20 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
   NO_TSAN_BATCH_SOURCES
     test_control_rules.cpp
     test_run.cpp
+    test_run_assessment.cpp
     test_run_can_recorder.cpp
     test_run_controls.cpp
     test_run_dynamic_revalidation.cpp
     test_run_late_join_wiring.cpp
     test_run_participants_parallel.cpp
+    test_run_recorder.cpp
     test_run_watch_wiring.cpp
     test_stop_requests.cpp
     test_traffic.cpp
   SOURCES
     test_control_rules.cpp
     test_run.cpp
+    test_run_assessment.cpp
     test_run_can_recorder.cpp
     test_run_controls.cpp
     test_run_dynamic_revalidation.cpp
@@ -28,6 +31,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run_outside.cpp
     test_run_participants_parallel.cpp
     test_run_plan.cpp
+    test_run_recorder.cpp
     test_run_watch_wiring.cpp
     test_stop_requests.cpp
     test_traffic.cpp

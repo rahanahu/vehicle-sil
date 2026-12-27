@@ -607,6 +607,7 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     }
     run_ = scenario_not_run(scenario);
     peer_first_step_.assign(scenario.participants.size(), SimTime{});
+    sampling_.resize(scenario.participants.size());
     variables_.resize(scenario.variables.size());
     participants_read_ = participants_read(scenario);
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
@@ -691,15 +692,29 @@ SimDuration ScenarioEngine::step_of(std::size_t variable) const
     return step > SimDuration::zero() ? step : tick_;
 }
 
-std::optional<std::int64_t> ScenarioEngine::variable_first_step_ns(std::size_t variable) const noexcept
+std::optional<std::int64_t> ScenarioEngine::participant_first_step_ns(std::size_t participant) const noexcept
 {
-    const std::size_t participant = scenario_.variables[variable].participant;
     if (participant >= peer_first_step_.size() || !peer_first_step_[participant].has_value())
     {
         return std::nullopt;
     }
     const std::int64_t ns = to_ns(*peer_first_step_[participant]);
     return ns >= 0 ? std::optional<std::int64_t>(ns) : std::nullopt;
+}
+
+std::optional<std::int64_t> ScenarioEngine::observed_first_step_ns(std::size_t participant) const noexcept
+{
+    if (participant >= sampling_.size() || !sampling_[participant].observed_first_step.has_value())
+    {
+        return std::nullopt;
+    }
+    const std::int64_t ns = to_ns(*sampling_[participant].observed_first_step);
+    return ns >= 0 ? std::optional<std::int64_t>(ns) : std::nullopt;
+}
+
+std::optional<std::int64_t> ScenarioEngine::variable_first_step_ns(std::size_t variable) const noexcept
+{
+    return participant_first_step_ns(scenario_.variables[variable].participant);
 }
 
 bool ScenarioEngine::applies_before_stop(SimTime at, std::size_t variable) const noexcept
@@ -756,11 +771,13 @@ SimTime ScenarioEngine::next_tick_after(SimTime t) const
 void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
 {
     peer_first_step_.assign(scenario_.participants.size(), std::nullopt);
+    sampling_.assign(scenario_.participants.size(), ParticipantSampling{});
     for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
     {
         if (p < peers.size())
         {
             peer_first_step_[p] = peers[p].first_step;
+            sampling_[p].observed_first_step = peers[p].first_step;
         }
     }
     for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
@@ -835,6 +852,32 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
     now_ = p;
     run_.start_at = origin_;
     bind_peers(peers);
+    for (std::size_t participant = 0; participant < scenario_.participants.size(); ++participant)
+    {
+        if (participant < peers.size() && peers[participant].connected && participant < seed_samples.size() &&
+            seed_samples[participant])
+        {
+            const control::Snapshot& snap = *seed_samples[participant];
+            if (snap.time < p)
+            {
+                if (!sampling_[participant].observed_first_step.has_value() && snap.sequence == 1 && snap.time >= SimTime{})
+                {
+                    sampling_[participant].observed_first_step = snap.time;
+                }
+                sampling_[participant].last_sample_time = snap.time;
+                if (snap.sequence > 0)
+                {
+                    sampling_[participant].last_sequence = snap.sequence;
+                }
+                const auto first_ns = observed_first_step_ns(participant);
+                const std::int64_t period_ns = scenario_.participants[participant].step.count();
+                if (first_ns && period_ns > 0 && detail::is_on_step_grid_ns(to_ns(snap.time), *first_ns, period_ns))
+                {
+                    sampling_[participant].last_grid_sample_time = snap.time;
+                }
+            }
+        }
+    }
     for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
     {
         const std::size_t participant = scenario_.variables[i].participant;
@@ -1518,6 +1561,12 @@ void ScenarioEngine::superseded()
             step.message.clear();
             step.failure.reset();
             step.can_evidence.reset();
+        }
+        else if (step.status == StepStatus::Unfinished)
+        {
+            step.at.reset();
+            step.code.clear();
+            step.message.clear();
         }
     }
     for (ScenarioParallelGroupRun& gr : run_.parallel_groups)

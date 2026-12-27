@@ -793,7 +793,8 @@ TEST_CASE(scenario_lookahead_offset_first_step_805ms_and_unobserved_first_step)
         CHECK_EQ(world.ecus[1].level, std::int64_t{80});
     }
 
-    // Unobserved first_step == std::nullopt on Body (read): never falls back to 0, suppresses 910ms write.
+    // Unobserved first_step == std::nullopt on Body (read): never falls back to 0, reports
+    // Incomplete (scenario-first-step-unobserved) under every_step, and suppresses 910ms write.
     {
         World world;
         world.tick = 5ms;
@@ -806,8 +807,9 @@ TEST_CASE(scenario_lookahead_offset_first_step_805ms_and_unobserved_first_step)
         world.settle_before_write = true;
 
         const ScenarioRun run = world.run(s, 1100ms);
-        CHECK(run.status == ScenarioStatus::Failed);
-        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK(run.status == ScenarioStatus::Incomplete);
+        CHECK(run.steps[0].status == StepStatus::Unfinished);
+        CHECK(run.steps[0].code == "scenario-first-step-unobserved");
         CHECK(run.steps[1].status == StepStatus::NotRun);
         CHECK(!run.steps[1].issued);
         CHECK_EQ(world.write_calls(), std::size_t{0});
