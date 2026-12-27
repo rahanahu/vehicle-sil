@@ -765,7 +765,7 @@ RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutco
     const std::size_t n = ctx.config.participants.size();
     initial_input_files_.resize(n);
     startup_incarnations_.resize(n);
-    rolled_back_start_peers_.resize(n);
+    uncommitted_mid_run_peer_.resize(n);
     handed_over_start_prior_.resize(n);
     optional_reap_deadlines_.resize(n);
     gates_.resize(n);

@@ -378,7 +378,6 @@ public:
         std::size_t slot = 0;
         std::optional<PeerStartOutcome> completed_outcome{};
         std::function<void(const PeerStartOutcome&)> on_complete{};
-        bool reap_unconfirmed = false;
     };
 
     /// Advances the in-flight mid-run peer start non-blockingly on one RunWatch tick.
@@ -389,7 +388,7 @@ public:
     /// Hands over an in-flight mid-run peer start once when global Stop/end or a preceding fault
     /// arrives before confirmation.
     [[nodiscard]] std::optional<std::pair<PeerStartOutcome, std::function<void(const PeerStartOutcome&)>>>
-    hand_over_active_peer_start();
+    hand_over_active_peer_start(const control::Hub* hub = nullptr);
 
     struct HandedOverPeerOp
     {
@@ -397,7 +396,7 @@ public:
         std::optional<std::pair<PeerStartOutcome, std::function<void(const PeerStartOutcome&)>>> start{};
     };
     /// Hands over whichever single individual peer op (Stop or Start) is currently in flight.
-    [[nodiscard]] HandedOverPeerOp hand_over_active_peer_op();
+    [[nodiscard]] HandedOverPeerOp hand_over_active_peer_op(const control::Hub* hub = nullptr);
 
     struct ActiveStopStep
     {
@@ -495,7 +494,7 @@ private:
         ReapingFailed,
     };
 
-    struct FailedStartPeerIdentity
+    struct UncommittedMidRunPeer
     {
         control::ConnectionId connection_id = 0;
         std::string incarnation{};
@@ -509,6 +508,7 @@ private:
         std::chrono::steady_clock::time_point graceful_deadline{};
         std::chrono::steady_clock::time_point reap_deadline{};
         bool force_requested = false;
+        std::optional<int> force_stop_error{};
         bool handed_over = false;
         config::ParticipantConfig effective_participant{};
         std::string working_directory{};
@@ -526,7 +526,8 @@ private:
         std::function<void(const PeerStartOutcome&)> on_complete{};
     };
 
-    void record_rolled_back_start_peer(std::size_t slot, control::ConnectionId connection_id, std::string incarnation);
+    void record_uncommitted_mid_run_peer(std::size_t slot, control::ConnectionId connection_id,
+                                         std::string incarnation);
     void release_reaped_child(std::size_t slot);
     [[nodiscard]] static std::string_view missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
                                                               bool hub_ok) noexcept;
@@ -541,8 +542,11 @@ private:
     RunSocketDir socket_dir_; ///< before children_: destroyed after children_ are killed and reaped
     std::vector<std::filesystem::path> initial_input_files_;
     std::vector<std::string> startup_incarnations_;
-    std::vector<std::vector<FailedStartPeerIdentity>> rolled_back_start_peers_;
-    std::vector<std::optional<FailedStartPeerIdentity>> handed_over_start_prior_;
+    /// Fixed-size per-slot latest failed/handed-over uncommitted Hub identity (at most 1 per slot).
+    std::vector<std::optional<UncommittedMidRunPeer>> uncommitted_mid_run_peer_;
+    /// Fixed-size per-slot prior Hub identity captured at handover to also exclude a late Hello
+    /// arriving from the handed-over child after close_peer_ops() and before note_late_maps().
+    std::vector<std::optional<UncommittedMidRunPeer>> handed_over_start_prior_;
     std::vector<std::optional<std::chrono::steady_clock::time_point>> optional_reap_deadlines_;
     bool close_on_sole_optional_exit_ = false;
     std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads

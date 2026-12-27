@@ -257,7 +257,11 @@ enum class PeerStartCompletion
     Rejected,   ///< refused before spawning (zero child spawns)
     Started,    ///< spawned, connected on Hub/transport, Running in SIL Kit, obligation committed
     HandedOver, ///< global shutdown or preceding required fault took over before confirmation
-    Failed,     ///< spawn or confirmation failed and the failed child was locally reaped (run continues)
+    /// Mid-run start failed: with `reap_unconfirmed == false` the failed child was locally reaped
+    /// cleanly, surviving ECUs continue, and subsequent operations or retries remain valid; with
+    /// `reap_unconfirmed == true` forced stop failed or child/disconnect reaping timed out without
+    /// confirmation and the run itself is failing.
+    Failed,
 };
 
 struct PeerStartOutcome
@@ -267,6 +271,11 @@ struct PeerStartOutcome
     control::ConnectionId connection_id = 0;
     std::string incarnation{};
     std::optional<process::ExitStatus> exit{};
+    /// True iff `completion == PeerStartCompletion::Failed` and forced stop failed or
+    /// child/disconnect reaping timed out without confirmation (the run itself is failing).
+    /// False when a failed mid-run start was locally reaped cleanly (surviving ECUs continue and
+    /// subsequent operations or retries remain valid), and false for all non-Failed completions.
+    bool reap_unconfirmed = false;
     std::string detail{};
 };
 

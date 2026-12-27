@@ -386,6 +386,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         failed.decision.accepted = true;
         failed.decision.rejection = PeerStartRejection::None;
         failed.decision.participant = request.participant;
+        failed.reap_unconfirmed = false;
         failed.detail = spawn_error;
         out.immediate_outcome = std::move(failed);
         return out;
@@ -500,6 +501,10 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
                     {
                         op.force_requested = true;
                     }
+                    else if (forced.outcome == process::ForceStopOutcome::Failed)
+                    {
+                        op.force_stop_error = forced.os_error;
+                    }
                 }
             }
             else
@@ -513,11 +518,11 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
     const auto finish_failed = [&](std::string detail, bool reap_unconfirmed) -> ActiveStartStep {
         ActiveStartStep step;
         step.slot = slot;
-        step.reap_unconfirmed = reap_unconfirmed;
         PeerStartOutcome& res = step.completed_outcome.emplace();
         res.completion = PeerStartCompletion::Failed;
         res.decision = std::move(op.decision);
         res.exit = op.observed_exit;
+        res.reap_unconfirmed = reap_unconfirmed;
         res.detail = std::move(detail);
         step.on_complete = std::move(op.on_complete);
         for (const control::PeerInfo& info : hub.peers())
@@ -525,7 +530,7 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
             if (info.participant == run.name &&
                 (info.connection_id != op.prior_hub_connection_id || info.incarnation != op.prior_hub_incarnation))
             {
-                record_rolled_back_start_peer(slot, info.connection_id, info.incarnation);
+                record_uncommitted_mid_run_peer(slot, info.connection_id, info.incarnation);
                 break;
             }
         }
@@ -630,6 +635,14 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
                                 !committed_incarnation.empty())
                             {
                                 startup_incarnations_[slot] = committed_incarnation;
+                                if (slot < uncommitted_mid_run_peer_.size())
+                                {
+                                    uncommitted_mid_run_peer_[slot].reset();
+                                }
+                                if (slot < handed_over_start_prior_.size())
+                                {
+                                    handed_over_start_prior_[slot].reset();
+                                }
                                 run.enabled = true;
                                 run.required = op.effective_participant.required;
                                 run.control = ControlLink::Connected;
@@ -725,6 +738,12 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
 
     // ReapingFailed: non-blockingly stop/kill ONLY children_[slot], reap descendants + output +
     // Hub & Monitor disconnect, and restore transient slot state so surviving ECUs stay healthy.
+    if (op.force_stop_error)
+    {
+        return finish_failed("failed mid-run start could not force-stop '" + run.name + "' (os error " +
+                                 std::to_string(*op.force_stop_error) + ")",
+                             /*reap_unconfirmed=*/true);
+    }
     if (!op.observed_exit)
     {
         if (auto st = proc.poll())
@@ -829,7 +848,7 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
 }
 
 std::optional<std::pair<PeerStartOutcome, std::function<void(const PeerStartOutcome&)>>>
-RunParticipants::hand_over_active_peer_start()
+RunParticipants::hand_over_active_peer_start(const control::Hub* hub)
 {
     if (!active_start_op_ || active_start_op_->handed_over)
     {
@@ -837,10 +856,23 @@ RunParticipants::hand_over_active_peer_start()
     }
     ActivePeerStartOp& op = *active_start_op_;
     op.handed_over = true;
+    if (hub != nullptr && op.slot < outcome_.participants.size())
+    {
+        const std::string& name = outcome_.participants[op.slot].name;
+        for (const control::PeerInfo& info : hub->peers())
+        {
+            if (info.participant == name &&
+                (info.connection_id != op.prior_hub_connection_id || info.incarnation != op.prior_hub_incarnation))
+            {
+                record_uncommitted_mid_run_peer(op.slot, info.connection_id, info.incarnation);
+                break;
+            }
+        }
+    }
     if (op.slot < handed_over_start_prior_.size())
     {
         handed_over_start_prior_[op.slot] =
-            FailedStartPeerIdentity{op.prior_hub_connection_id, op.prior_hub_incarnation};
+            UncommittedMidRunPeer{op.prior_hub_connection_id, op.prior_hub_incarnation};
     }
     if (!op.observed_exit && op.slot < children_.size() && children_[op.slot])
     {
@@ -853,45 +885,38 @@ RunParticipants::hand_over_active_peer_start()
     out.completion = PeerStartCompletion::HandedOver;
     out.decision = std::move(op.decision);
     out.exit = op.observed_exit;
+    out.reap_unconfirmed = false;
     out.detail = "handed over to global run end";
     auto cb = std::move(op.on_complete);
     op.on_complete = nullptr;
     return std::pair{std::move(out), std::move(cb)};
 }
 
-void RunParticipants::record_rolled_back_start_peer(std::size_t slot, control::ConnectionId connection_id,
-                                                    std::string incarnation)
+void RunParticipants::record_uncommitted_mid_run_peer(std::size_t slot, control::ConnectionId connection_id,
+                                                      std::string incarnation)
 {
-    if (slot >= rolled_back_start_peers_.size())
+    if (slot >= uncommitted_mid_run_peer_.size())
     {
         return;
     }
-    auto& entries = rolled_back_start_peers_[slot];
-    const bool known = std::any_of(entries.begin(), entries.end(), [&](const FailedStartPeerIdentity& entry) {
-        return entry.connection_id == connection_id && entry.incarnation == incarnation;
-    });
-    if (!known)
-    {
-        entries.push_back(FailedStartPeerIdentity{connection_id, std::move(incarnation)});
-    }
+    uncommitted_mid_run_peer_[slot] = UncommittedMidRunPeer{connection_id, std::move(incarnation)};
 }
 
 bool RunParticipants::is_uncommitted_mid_run_peer(std::size_t i, control::ConnectionId connection_id,
                                                   std::string_view incarnation) const noexcept
 {
-    if (i < rolled_back_start_peers_.size())
+    if (i < uncommitted_mid_run_peer_.size() && uncommitted_mid_run_peer_[i].has_value())
     {
-        for (const FailedStartPeerIdentity& entry : rolled_back_start_peers_[i])
+        const UncommittedMidRunPeer& recorded = *uncommitted_mid_run_peer_[i];
+        if ((recorded.connection_id != 0 && recorded.connection_id == connection_id) ||
+            (!recorded.incarnation.empty() && recorded.incarnation == incarnation))
         {
-            if (entry.connection_id == connection_id && entry.incarnation == incarnation)
-            {
-                return true;
-            }
+            return true;
         }
     }
     if (i < handed_over_start_prior_.size() && handed_over_start_prior_[i].has_value())
     {
-        const FailedStartPeerIdentity& prior = *handed_over_start_prior_[i];
+        const UncommittedMidRunPeer& prior = *handed_over_start_prior_[i];
         if (connection_id != prior.connection_id || incarnation != prior.incarnation)
         {
             return true;
@@ -900,11 +925,11 @@ bool RunParticipants::is_uncommitted_mid_run_peer(std::size_t i, control::Connec
     return false;
 }
 
-RunParticipants::HandedOverPeerOp RunParticipants::hand_over_active_peer_op()
+RunParticipants::HandedOverPeerOp RunParticipants::hand_over_active_peer_op(const control::Hub* hub)
 {
     HandedOverPeerOp out;
     out.stop = hand_over_active_peer_stop();
-    out.start = hand_over_active_peer_start();
+    out.start = hand_over_active_peer_start(hub);
     return out;
 }
 

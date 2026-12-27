@@ -273,7 +273,7 @@ void RunWatch::note_timing(SimulationController& controller)
 void RunWatch::close_peer_ops(std::exception_ptr& error)
 {
     auto dropped = RunControlsAccess::close_peer_op_intake(ctx_.controls);
-    auto handed = participants_.hand_over_active_peer_op();
+    auto handed = participants_.hand_over_active_peer_op(hub_);
     if (handed.stop || handed.start)
     {
         RunControlsAccess::finish_peer_op(ctx_.controls);
@@ -306,7 +306,7 @@ void RunWatch::complete_peer_start(const RunParticipants::ActiveStartStep& step,
 {
     const PeerStartOutcome& result = *step.completed_outcome;
     const ParticipantRun& run = outcome_.participants[step.slot];
-    if (step.reap_unconfirmed && outcome_.end.failed_participant.empty())
+    if (result.reap_unconfirmed && outcome_.end.failed_participant.empty())
     {
         outcome_.end.failed_participant = run.name;
         outcome_.end.failure_reason = result.detail;
@@ -817,7 +817,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         participants_.step_active_peer_start(controller, *hub_, *transport, now, global_stop_claimed);
                     if (step.completed_outcome)
                     {
-                        processFailed = step.reap_unconfirmed;
+                        processFailed = step.completed_outcome->reap_unconfirmed;
                         complete_peer_start(step, controller);
                         return processFailed;
                     }
