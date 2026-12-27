@@ -725,6 +725,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         individual_stop_unresponsive_forced_and_unconfirmed
                         individual_stop_signals_and_cooperative_exit_codes
                         individual_stop_handover_and_boundary_races
+                        individual_stop_natural_stop_reaps_frozen_peer
                         individual_initial_start_standalone_and_registered_standby
                         individual_initial_start_unregistered_bus_revalidation_and_inputs
                         individual_initial_start_pre_commit_exits_stop_and_zero_hold
