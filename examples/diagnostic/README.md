@@ -33,5 +33,8 @@ vehicle_sil_diagnostic_xl --xl-target virtual --xl-channel 1 --expect-xl 100,0,0
 ```
 
 - Prints `vector-xl-ready` once on `stdout` (flushed) after port activation and the first real-time `Host` application step complete without a stop request or fault.
+- Optional `--stop-on-stdin-eof`: stops cleanly (`exit 0`) when a dedicated anonymous `stdin` pipe reaches EOF (used by managed launchers such as the GUI server on Windows). Non-pipe `stdin` is rejected with `exit 3` before opening the driver/port; an already-closed pipe exits `0` without opening the driver/port. Omitting `--stop-on-stdin-eof` keeps the default CLI behavior of ignoring `stdin`.
+- If the initial controller chip-state query is refused before any query is answered, prints one line `vector-xl-monitor-unavailable <reason>` on `stderr` and continues running without promoting to a Fault. Subsequent chip-state failures after monitoring was established still terminate with Fault (`exit 1`).
+- **Start failure and no unconditional retry:** port activation and real-time stepping start before `vector-xl-ready` is flushed and observed by a caller. Even if startup fails (for example, ready-line write failure, pre-ready fault, or caller startup timeout), CAN frames (`0x701`) may already have been transmitted on the bus; callers must not unconditionally retry a failed start.
 - Errors and fault reasons go to `stderr`.
-- Exit codes: `0` normal stop (`SIGINT` / `SIGTERM` / `Ctrl+Break` / console closed) or `--help`, `1` runtime fault, `3` setup failure (missing/mismatched/indistinguishable channel or driver/port error), `4` invalid arguments.
+- Exit codes: `0` normal stop (`SIGINT` / `SIGTERM` / `Ctrl+Break` / console closed / `--stop-on-stdin-eof` EOF) or `--help`, `1` runtime fault, `3` setup failure (missing/mismatched/indistinguishable channel, non-pipe `--stop-on-stdin-eof`, or driver/port error), `4` invalid arguments.

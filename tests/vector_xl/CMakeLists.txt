@@ -116,7 +116,9 @@ vehicle_sil_add_scenario_tests(vehicle_sil_diagnostic_xl_it_launcher
     bad-usage
     channel-mismatch
     device-lost
+    monitor-unavailable
     no-driver
     ready-and-stop
+    stdin-eof-stop
   ARGS --diagnostic-xl $<TARGET_FILE:vehicle_sil_diagnostic_xl_on_fake>
        --timeout-ms 60000)
