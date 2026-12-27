@@ -289,6 +289,11 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     {
         throw std::invalid_argument("plan_run: detailed_can cannot be combined with selective CAN fault rules");
     }
+    if (plan.detailed_can && !can::silkit_supports_netsim_departure())
+    {
+        throw std::invalid_argument(
+            "plan_run: detailed_can requires patched SIL Kit with NetSim controller departure support");
+    }
     if (const scenario::Scenario* read = plan.scenario(); read != nullptr)
     {
         const std::span<const scenario::RecordedVariable> recordedForSampling =

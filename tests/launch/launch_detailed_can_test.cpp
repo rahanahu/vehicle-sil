@@ -14,6 +14,7 @@
 #include "vehicle_sil/can/bus_model.hpp"
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
+#include "vehicle_sil/runner/detail/runner.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 
 #include <silkit/config/IParticipantConfiguration.hpp>
@@ -333,6 +334,18 @@ launch::RunRequest detailed_can_request(const fs::path& dir)
     return req;
 }
 
+void require_planned_autonomous_detailed_can(const launch::RunRequest& req, const fs::path& sub,
+                                             const std::string& label)
+{
+    const launch::Checked checked = launch::check_file(req);
+    require(checked.passed() && checked.config.has_value(),
+            label + ": check_file failed: " + launch::format_text(checked));
+    const runner::RunChoices choices = launch::run_choices(req);
+    const runner::RunPlan plan = runner::plan_run(checked, nullptr, sub, choices, {}, /*control_server=*/false);
+    require(plan.detailed_can, label + ": expected plan.detailed_can == true");
+    require(plan.autonomous_batch_start, label + ": expected plan.autonomous_batch_start == true");
+}
+
 // ============================================================================
 // Part 1: Real-Runner detailed CAN lifecycle: initial & late-join individual
 // Stop, same-name restart, CAN arbitration & exact transmission time, per-ECU
@@ -354,14 +367,16 @@ void detailed_can_lifecycle_arbitration_and_timing(const fs::path& ecu, const fs
     write_file_atomic(sub / "B.behaviour",
                       "pid\ncan-bitrate CAN0 500000\ntalk-id CAN0 0x200 std 8\nstep-variables\n");
     write_file_atomic(sub / "C.behaviour",
-                      "pid\ncan-bitrate CAN0 500000\nhear-log CAN0 " + process::shown_path(hear_log) +
-                          "\nstep-variables\n");
+                      "pid\ncan-bitrate CAN0 500000\nhear-log CAN0 C_heard.csv\nstep-variables\n");
     write_file_atomic(sub / "D.behaviour",
                       "pid\ncan-bitrate CAN0 500000\ntalk-id CAN0 0x180 std 8\nstep-variables\n");
 
     write_sim_yaml(sub, ecu,
                    {{"A", true, true}, {"B", true, true}, {"C", true, true}, {"D", false}},
                    {"CAN0"}, static_cast<int>(kSimStepMs));
+
+    const launch::RunRequest req = detailed_can_request(sub);
+    require_planned_autonomous_detailed_can(req, sub, "Part 1 detailed CAN lifecycle");
 
     const CheckedOccupants checked = check_sim_occupants(sub);
     const config::SimulationConfig& fixed_cfg = checked.config;
@@ -380,7 +395,7 @@ void detailed_can_lifecycle_arbitration_and_timing(const fs::path& ecu, const fs
     std::int64_t slot_before_d_restart = -1;
 
     const launch::RunReport report = run_file_with_driver(
-        detailed_can_request(sub), "detailed CAN lifecycle", [&](DriverContext& dctx) {
+        req, "detailed CAN lifecycle", [&](DriverContext& dctx) {
             const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
             wait_for_intake_ready(dctx.controls, "detailed CAN lifecycle");
 
@@ -525,7 +540,8 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
 {
     const std::int64_t frame_dur_ns = classic_std_8byte_duration_ns(kBitrate);
 
-    // Subcase 2a: optional D sudden death -> run survives, arbitration & sequence continue cleanly.
+    // Subcase 2a: optional D sudden death in TRUE autonomous_batch_start == true mode ->
+    // run survives, arbitration & sequence continue cleanly.
     {
         const TempDir sub_dir(dir, "dcan_kill_optional");
         const fs::path& sub = sub_dir.path;
@@ -536,36 +552,26 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
         write_file_atomic(sub / "B.behaviour",
                           "pid\ncan-bitrate CAN0 500000\ntalk-id CAN0 0x200 std 8\nstep-variables\n");
         write_file_atomic(sub / "C.behaviour",
-                          "pid\ncan-bitrate CAN0 500000\nhear-log CAN0 " + process::shown_path(hear_log) +
-                              "\nstep-variables\n");
+                          "pid\ncan-bitrate CAN0 500000\nhear-log CAN0 C_heard.csv\nstep-variables\n");
         write_file_atomic(sub / "D.behaviour",
                           "pid\ncan-bitrate CAN0 500000\ntalk-id CAN0 0x180 std 8\nstep-variables\n");
 
-        const std::string quoted_ecu = yaml_quote(process::shown_path(ecu));
-        {
-            std::ostringstream oss;
-            oss << "vehicle_sil_simulation: 3\n"
-                << "time_step_ms: " << kSimStepMs << "\n"
-                << "networks:\n"
-                << "  - name: CAN0\n"
-                << "    kind: can\n"
-                << "participants:\n"
-                << "  - name: A\n"
-                << "    required: true\n"
-                << "    command: [" << quoted_ecu << "]\n"
-                << "  - name: B\n"
-                << "    required: true\n"
-                << "    command: [" << quoted_ecu << "]\n"
-                << "  - name: C\n"
-                << "    required: true\n"
-                << "    command: [" << quoted_ecu << "]\n"
-                << "  - name: D\n"
-                << "    describe: false\n"
-                << "    required: false\n"
-                << "    command: [" << quoted_ecu
-                << ", --name, D, --registry-uri, \"{registry_uri}\", --map-network, CAN0=CAN0, --autonomous-late-join]\n";
-            write_file_atomic(sub / "sim.yaml", oss.str());
-        }
+        write_sim_yaml(sub, ecu,
+                       {{"A", true, true}, {"B", true, true}, {"C", true, true}, {"D", true, true}},
+                       {"CAN0"}, static_cast<int>(kSimStepMs));
+
+        const launch::RunRequest req = detailed_can_request(sub);
+        launch::Checked checked = launch::check_file(req);
+        require(checked.passed() && checked.config.has_value(),
+                "Subcase 2a check_file failed: " + launch::format_text(checked));
+        require(checked.config->participants.size() == 4 && checked.config->participants[3].name == "D",
+                "Subcase 2a expected participant[3] == 'D'");
+        checked.config->participants[3].required = false;
+
+        const runner::RunChoices choices = launch::run_choices(req);
+        runner::RunPlan plan = runner::plan_run(checked, nullptr, sub, choices, {}, /*control_server=*/false);
+        require(plan.detailed_can && plan.autonomous_batch_start,
+                "Subcase 2a must run with detailed_can == true and autonomous_batch_start == true");
 
         long a_pid = 0;
         long b_pid = 0;
@@ -573,8 +579,21 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
         long d_pid = 0;
         std::int64_t slot_after_d_kill = -1;
 
-        const launch::RunReport report = run_file_with_driver(
-            detailed_can_request(sub), "optional sudden death", [&](DriverContext& dctx) {
+        const launch::RunReport report = run_with_driver(
+            /*start_paused=*/false, /*control_server=*/false,
+            [&](runner::RunObservers& obs, launch::RunLent& lent) {
+                lent.controls->set_phase(runner::Phase::Checking);
+                lent.controls->set_time_lock(checked.time_lock);
+                launch::RunReport rep;
+                rep.check = checked;
+                runner::detail::Runner r(std::move(plan), obs, nullptr, *lent.controls);
+                require(r.prepare() != nullptr, "Subcase 2a Runner::prepare returned null");
+                rep.run = r.run({});
+                rep.findings = runner::assess_run(*rep.run);
+                lent.controls->set_phase(runner::Phase::Ended);
+                return rep;
+            },
+            [&](DriverContext& dctx) {
                 const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
                 wait_for_intake_ready(dctx.controls, "optional sudden death");
 
@@ -633,18 +652,20 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
         write_file_atomic(sub / "B.behaviour",
                           "pid\ncan-bitrate CAN0 500000\ntalk-id CAN0 0x200 std 8\nstep-variables\n");
         write_file_atomic(sub / "C.behaviour",
-                          "pid\ncan-bitrate CAN0 500000\nhear-log CAN0 " + process::shown_path(hear_log) +
-                              "\nstep-variables\n");
+                          "pid\ncan-bitrate CAN0 500000\nhear-log CAN0 C_heard.csv\nstep-variables\n");
 
         write_sim_yaml(sub, ecu, {{"A", true, true}, {"B", true, true}, {"C", true, true}},
                        {"CAN0"}, static_cast<int>(kSimStepMs));
+
+        const launch::RunRequest req = detailed_can_request(sub);
+        require_planned_autonomous_detailed_can(req, sub, "Subcase 2b required sudden death");
 
         long a_pid = 0;
         long b_pid = 0;
         long c_pid = 0;
 
         const launch::RunReport report = run_file_with_driver(
-            detailed_can_request(sub), "required sudden death",
+            req, "required sudden death",
             [&](DriverContext& dctx) {
                 static_cast<void>(dctx.hub_latch.wait());
                 wait_for_intake_ready(dctx.controls, "required sudden death");
@@ -791,6 +812,9 @@ void detailed_can_guards_and_connection_lifetime(const fs::path& ecu, const fs::
         colliding.participants[0].name = runner::kFaultSimulatorName;
         require(!runner::detail::validate_in_process_can_simulator(colliding, {}, nets, true, err),
                 "participant name colliding with kFaultSimulatorName must be rejected");
+        colliding.participants[0].enabled = false;
+        require(!runner::detail::validate_in_process_can_simulator(colliding, {}, nets, true, err),
+                "disabled standby participant colliding with kFaultSimulatorName must be rejected");
     }
 
     // 3b. ConnectionOf + close_connection_within() reverse destruction order (normal & deadline overrun).
@@ -915,14 +939,13 @@ void detailed_can_guards_and_connection_lifetime(const fs::path& ecu, const fs::
         }
     }
 
-    // 3c. RunCanSimulator early cancel & idempotent stop against a real in-process registry.
+    // 3c. RunCanSimulator early cancel, idempotent stop, and real close_connection_within()
+    //     deadline-overrun teardown (detached closing thread destroys RunCanSimulator after caller scope exits).
     {
         auto registry = SilKit::Vendor::Vector::CreateSilKitRegistry(
             SilKit::Config::ParticipantConfigurationFromString(std::string(default_registry_configuration())));
         const std::string uri = registry->StartListening("silkit://127.0.0.1:0");
 
-        std::atomic<bool> log_called_after_detach{false};
-        std::atomic<bool> detached{false};
         runner::detail::RunCanSimulatorOptions opts;
         opts.participant_name = runner::kFaultSimulatorName;
         opts.registry_uri = uri;
@@ -931,22 +954,85 @@ void detailed_can_guards_and_connection_lifetime(const fs::path& ecu, const fs::
         opts.autonomous_batch_start = true;
         opts.controller_name = config::kControllerName;
 
-        auto sim = std::make_unique<runner::detail::RunCanSimulator>(
-            std::move(opts), [&](can::CanBusSimulator::LogLevel, std::string_view) {
-                if (detached.load(std::memory_order_acquire))
-                {
-                    log_called_after_detach.store(true, std::memory_order_release);
-                }
-            });
+        auto sim = std::make_unique<runner::detail::RunCanSimulator>(std::move(opts));
         sim->start_async();
-        sim->detach_log();
-        detached.store(true, std::memory_order_release);
         sim->stop();
         sim->stop(); // idempotent
         sim.reset();
         registry.reset();
-        require(!log_called_after_detach.load(std::memory_order_acquire),
-                "RunCanSimulator invoked detached log callback after detach_log()");
+    }
+    {
+        struct NoopHub
+        {
+        };
+        struct NoopPart
+        {
+        };
+        using RealCanSimConn =
+            runner::detail::ConnectionOf<NoopHub, SilKit::Vendor::Vector::ISilKitRegistry, NoopPart, NoopPart,
+                                         runner::detail::RunCanSimulator>;
+
+        auto entered = std::make_shared<std::promise<void>>();
+        auto entered_f = entered->get_future();
+        auto release = std::make_shared<std::promise<void>>();
+        auto release_f = release->get_future().share();
+        struct ReleaseOnExit
+        {
+            std::shared_ptr<std::promise<void>> p;
+            bool released = false;
+            void release_now() noexcept
+            {
+                if (!released && p)
+                {
+                    released = true;
+                    p->set_value();
+                }
+            }
+            ~ReleaseOnExit() noexcept { release_now(); }
+        } release_guard{release};
+        std::weak_ptr<NoopHub> weak_hub;
+
+        std::optional<runner::detail::CloseLeft> left;
+        {
+            auto hub = std::make_shared<NoopHub>();
+            weak_hub = hub;
+            auto conn = std::make_shared<RealCanSimConn>(std::move(hub));
+            conn->registry = SilKit::Vendor::Vector::CreateSilKitRegistry(
+                SilKit::Config::ParticipantConfigurationFromString(std::string(default_registry_configuration())));
+            const std::string uri = conn->registry->StartListening("silkit://127.0.0.1:0");
+
+            runner::detail::RunCanSimulatorOptions opts;
+            opts.participant_name = runner::kFaultSimulatorName;
+            opts.registry_uri = uri;
+            opts.time_step_ms = kSimStepMs;
+            opts.can_networks = {"CAN0"};
+            opts.autonomous_batch_start = true;
+            opts.controller_name = config::kControllerName;
+
+            conn->can_simulator = std::make_unique<runner::detail::RunCanSimulator>(std::move(opts));
+            conn->can_simulator->start_async();
+
+            // Gate inside before_close + delay (80 ms) > limit (50 ms) guarantees deterministic
+            // deadline overrun even under loaded/sanitizer scheduling: the detached closing thread
+            // destroys the real RunCanSimulator + registry AFTER this caller scope exits.
+            left = runner::detail::close_connection_within(
+                std::move(conn), 50ms, 5ms, [] { return false; }, 80ms,
+                [entered, release_f](const RealCanSimConn&) {
+                    entered->set_value();
+                    release_f.wait();
+                });
+            require(left.has_value(),
+                    "real RunCanSimulator close with delay > limit must trigger deadline overrun");
+            require(entered_f.wait_for(scaled_timeout(5s)) == std::future_status::ready,
+                    "detached closing thread did not start before caller scope exit");
+            // Caller scope exits here while detached closing thread still owns RunCanSimulator + registry.
+        }
+
+        require(!weak_hub.expired(),
+                "detached closing thread must still own real RunCanSimulator + registry after caller scope exits");
+        release_guard.release_now();
+        eventually([&] { return weak_hub.expired(); },
+                   "detached closing thread finishes tearing down real RunCanSimulator and registry");
     }
 }
 

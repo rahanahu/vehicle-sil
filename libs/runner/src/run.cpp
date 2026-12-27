@@ -482,21 +482,6 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     } const detach{ctx_.commands};
     const bool in_process_can_sim =
         ctx_.plan.detailed_can && ctx_.plan.faults.empty() && !ctx_.plan.can_networks.empty();
-    // Detaches any RunCanSimulator log callback before RunConnection is destroyed or handed over
-    // to close_connection_within(), so a detached closing thread can never touch RunOutput.
-    struct DetachCanSimLog
-    {
-        RunConnection* conn = nullptr;
-        void detach() noexcept
-        {
-            if (conn != nullptr && conn->can_simulator)
-            {
-                conn->can_simulator->detach_log();
-            }
-            conn = nullptr;
-        }
-        ~DetachCanSimLog() noexcept { detach(); }
-    } detachCanSimLog{connection.get()};
     // The hub's tap and the scenario's thread end with the run, before the controller (whose
     // time the tap reads) and the transport go (declared after them); the thread first.
     struct EndSamples
@@ -751,11 +736,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 sim_opts.can_networks = ctx_.plan.can_networks;
                 sim_opts.autonomous_batch_start = ctx_.plan.autonomous_batch_start;
                 sim_opts.controller_name = std::string(config::kControllerName);
-                connection->can_simulator = std::make_unique<RunCanSimulator>(
-                    std::move(sim_opts),
-                    [this](can::CanBusSimulator::LogLevel, std::string_view message) {
-                        out_.on_extra_line(std::string(kFaultSimulatorName), message);
-                    });
+                connection->can_simulator = std::make_unique<RunCanSimulator>(std::move(sim_opts));
                 connection->can_simulator->start_async();
                 return true;
             }
@@ -927,7 +908,6 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
             outcome_.end.failure_reason = one_line(std::move(reason));
         }
     }
-    detachCanSimLog.detach();
     // From here on the connection is the closing thread's: nothing of it is named after this.
     try_notify(run_exception, [&] { close_connection(std::move(connection)); });
     if (run_exception)

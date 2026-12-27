@@ -16,12 +16,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -56,16 +54,15 @@ struct RunCanSimulatorOptions
 ///   ECU child process starts), and registers the step handler.
 /// - start_async() runs ParticipantRuntime::start() on a dedicated thread (with give_up
 ///   cancellation). Any startup exception is captured in start_error() rather than terminating.
-/// - stop() and ~RunCanSimulator() are idempotent: they clear the optional log callback, signal
-///   cancellation, wake and join start_thread_, stop and destroy runtime_ BEFORE destroying
-///   simulator_.
-/// - Holds zero references to RunnerImpl, RunContext, RunPlan, RunOutput, or RunOutcome.
+/// - stop() and ~RunCanSimulator() are idempotent: they signal cancellation, wake and join
+///   start_thread_, and stop and destroy runtime_ BEFORE destroying simulator_.
+/// - Pure value-only: takes only RunCanSimulatorOptions and never holds any callback, pointer, or
+///   reference to RunnerImpl, RunContext, RunPlan, RunOutput, or RunOutcome at any point in its
+///   lifetime.
 class RunCanSimulator
 {
 public:
-    using Log = can::CanBusSimulator::Log;
-
-    explicit RunCanSimulator(RunCanSimulatorOptions options, Log log = {});
+    explicit RunCanSimulator(RunCanSimulatorOptions options);
     ~RunCanSimulator() noexcept;
 
     RunCanSimulator(const RunCanSimulator&) = delete;
@@ -74,9 +71,6 @@ public:
     /// Begins ParticipantRuntime::start() asynchronously on a background thread.
     /// Must be called at most once before stop().
     void start_async();
-
-    /// Detaches any external log callback under lock before handing ownership to a closing thread.
-    void detach_log() noexcept;
 
     /// Cancels startup if still pending, stops stepping, and destroys runtime_ before simulator_.
     /// Safe to call multiple times.
@@ -93,9 +87,6 @@ private:
     mutable std::mutex error_mutex_{};
     std::string start_error_{};
     std::string cached_step_error_{};
-
-    mutable std::mutex log_mutex_{};
-    Log log_{};
 
     std::atomic<bool> cancel_{false};
     bool started_ = false;

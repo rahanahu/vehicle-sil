@@ -182,29 +182,98 @@ void vehicle_sil_test_ecu_step_entry(std::int64_t now_ms, std::int64_t u_value, 
 
 namespace {
 
+bool try_write_path_atomic(const std::filesystem::path& path, const std::string& content,
+                           std::string* error_out = nullptr) noexcept
+{
+    try
+    {
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+        static std::atomic<std::uint64_t> seq{0};
+        std::filesystem::path tmp = path;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(++seq);
+        bool wrote_ok = false;
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (out)
+            {
+                out.write(content.data(), static_cast<std::streamsize>(content.size()));
+                out.flush();
+                wrote_ok = static_cast<bool>(out);
+            }
+        }
+        if (!wrote_ok)
+        {
+            std::error_code remove_ec;
+            std::filesystem::remove(tmp, remove_ec);
+            if (error_out != nullptr)
+            {
+                *error_out = "failed to write temp file for " + vehicle_sil::process::utf8_from_path(path);
+            }
+            return false;
+        }
+#ifdef _WIN32
+        if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        {
+            const DWORD err = ::GetLastError();
+            std::error_code remove_ec;
+            std::filesystem::remove(tmp, remove_ec);
+            if (error_out != nullptr)
+            {
+                *error_out = "MoveFileExW failed (err=" + std::to_string(err) + ") for " +
+                             vehicle_sil::process::utf8_from_path(path);
+            }
+            return false;
+        }
+#else
+        std::error_code rename_ec;
+        std::filesystem::rename(tmp, path, rename_ec);
+        if (rename_ec)
+        {
+            std::error_code remove_ec;
+            std::filesystem::remove(tmp, remove_ec);
+            if (error_out != nullptr)
+            {
+                *error_out = "rename failed (" + rename_ec.message() + ") for " +
+                             vehicle_sil::process::utf8_from_path(path);
+            }
+            return false;
+        }
+#endif
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        if (error_out != nullptr)
+        {
+            try
+            {
+                *error_out = e.what();
+            }
+            catch (...)
+            {
+            }
+        }
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 void write_path_atomic(const std::filesystem::path& path, const std::string& content)
 {
-#ifdef _WIN32
-    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-    static std::atomic<std::uint64_t> seq{0};
-    std::filesystem::path tmp = path;
-    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(++seq);
+    std::string err;
+    if (!try_write_path_atomic(path, content, &err))
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.flush();
+        throw std::runtime_error(err.empty()
+                                     ? ("write_path_atomic failed for " + vehicle_sil::process::utf8_from_path(path))
+                                     : err);
     }
-#ifdef _WIN32
-    if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
-    {
-        throw std::runtime_error("MoveFileExW failed for " + vehicle_sil::process::utf8_from_path(path));
-    }
-#else
-    std::filesystem::rename(tmp, path);
-#endif
 }
 
 std::vector<std::string> utf8_command_line_args(int argc, char** argv)
@@ -1112,7 +1181,7 @@ public:
         }
         if (!hear_logs_.empty())
         {
-            ecu.on_step([this](vehicle_sil::SimTime) { flush_hear_logs(); });
+            ecu.on_step([this](vehicle_sil::SimTime) { flush_hear_logs(/*final_flush=*/false); });
         }
         if (dump_coop_env_)
         {
@@ -1395,9 +1464,9 @@ public:
         watchers_->shutdown();
         try
         {
-            flush_hear_logs();
+            flush_hear_logs(/*final_flush=*/true);
         }
-        catch (const std::exception&)
+        catch (...)
         {
         }
         if (ran_ && linger_ > 0)
@@ -1643,7 +1712,7 @@ private:
         bool dirty = false;
     };
 
-    void flush_hear_logs()
+    void flush_hear_logs(bool final_flush) noexcept
     {
         for (const std::unique_ptr<HearLogSpec>& spec : hear_logs_)
         {
@@ -1651,14 +1720,44 @@ private:
             {
                 continue;
             }
-            const std::filesystem::path path = vehicle_sil::process::path_from_utf8(spec->file);
-            if (const std::filesystem::path parent = path.parent_path(); !parent.empty())
+            std::filesystem::path path;
+            try
             {
-                std::error_code ec;
-                std::filesystem::create_directories(parent, ec);
+                path = vehicle_sil::process::path_from_utf8(spec->file);
+                if (const std::filesystem::path parent = path.parent_path(); !parent.empty())
+                {
+                    std::error_code ec;
+                    std::filesystem::create_directories(parent, ec);
+                }
             }
-            write_path_atomic(path, spec->content);
-            spec->dirty = false;
+            catch (...)
+            {
+                continue;
+            }
+            if (!final_flush)
+            {
+                // Never sleep or throw inside on_step(): if a transient file-replace error occurs
+                // (e.g. Windows sharing violation while the test driver reads), keep dirty = true
+                // so the next step retries immediately without losing any recorded lines.
+                if (try_write_path_atomic(path, spec->content))
+                {
+                    spec->dirty = false;
+                }
+                continue;
+            }
+            // After stepping ends (~TestEcu), perform bounded retries on transient replace failure.
+            for (int attempt = 0; attempt < 20; ++attempt)
+            {
+                if (try_write_path_atomic(path, spec->content))
+                {
+                    spec->dirty = false;
+                    break;
+                }
+                if (attempt + 1 < 20)
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+            }
         }
     }
 

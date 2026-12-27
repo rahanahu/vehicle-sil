@@ -13,20 +13,21 @@ bool validate_in_process_can_simulator(const config::SimulationConfig& config,
                                        std::span<const std::string> can_networks,
                                        bool autonomous_batch_start, std::string& error)
 {
+    static_cast<void>(autonomous_batch_start);
     if (!faults.empty())
     {
         error = "in-process detailed CAN simulator cannot be combined with selective CAN fault rules";
         return false;
     }
-    if (autonomous_batch_start && !can::silkit_supports_netsim_departure())
+    if (!can::silkit_supports_netsim_departure())
     {
-        error = "detailed CAN with dynamic participant lifecycle requires patched SIL Kit with NetSim "
+        error = "in-process detailed CAN simulation requires patched SIL Kit with NetSim "
                 "controller departure support";
         return false;
     }
     const bool collides = std::any_of(config.participants.begin(), config.participants.end(),
                                       [](const config::ParticipantConfig& p) {
-                                          return p.enabled && p.name == kFaultSimulatorName;
+                                          return p.name == kFaultSimulatorName;
                                       });
     if (collides)
     {
@@ -43,7 +44,7 @@ bool validate_in_process_can_simulator(const config::SimulationConfig& config,
     return true;
 }
 
-RunCanSimulator::RunCanSimulator(RunCanSimulatorOptions options, Log log) : log_(std::move(log))
+RunCanSimulator::RunCanSimulator(RunCanSimulatorOptions options)
 {
     if (options.participant_name.empty())
     {
@@ -65,18 +66,16 @@ RunCanSimulator::RunCanSimulator(RunCanSimulatorOptions options, Log log) : log_
     {
         throw std::invalid_argument("RunCanSimulator: default_bitrate and transmit_queue_capacity must be > 0");
     }
-    if (options.autonomous_batch_start)
+    if (!can::silkit_supports_netsim_departure())
     {
-        if (!can::silkit_supports_netsim_departure())
-        {
-            throw std::logic_error(
-                "RunCanSimulator: dynamic participant lifecycle under detailed CAN requires patched SIL Kit");
-        }
-        if (options.controller_name.empty())
-        {
-            throw std::invalid_argument(
-                "RunCanSimulator: controller_name must not be empty when autonomous_batch_start is true");
-        }
+        throw std::logic_error(
+            "RunCanSimulator: in-process detailed CAN requires patched SIL Kit with NetSim "
+            "controller departure support");
+    }
+    if (options.autonomous_batch_start && options.controller_name.empty())
+    {
+        throw std::invalid_argument(
+            "RunCanSimulator: controller_name must not be empty when autonomous_batch_start is true");
     }
 
     ParticipantRuntimeOptions runtime_options;
@@ -103,26 +102,8 @@ RunCanSimulator::RunCanSimulator(RunCanSimulatorOptions options, Log log) : log_
     sim_options.transmit_queue_capacity = options.transmit_queue_capacity;
     sim_options.allow_dynamic_departure = options.autonomous_batch_start;
 
-    can::CanBusSimulator::Log bridged_log = [this](can::CanBusSimulator::LogLevel level, std::string_view message) {
-        Log callback;
-        {
-            const std::lock_guard lock(log_mutex_);
-            callback = log_;
-        }
-        if (callback)
-        {
-            try
-            {
-                callback(level, message);
-            }
-            catch (...)
-            {
-            }
-        }
-    };
-
     simulator_ = std::make_unique<can::CanBusSimulator>(
-        runtime_->participant(), options.can_networks, std::move(sim_options), std::move(bridged_log));
+        runtime_->participant(), options.can_networks, std::move(sim_options));
 
     runtime_->set_step_handler([sim = simulator_.get()](SimTime now, SimDuration step) { sim->step(now, step); });
 }
@@ -169,12 +150,6 @@ void RunCanSimulator::start_async()
     });
 }
 
-void RunCanSimulator::detach_log() noexcept
-{
-    const std::lock_guard lock(log_mutex_);
-    log_ = {};
-}
-
 void RunCanSimulator::stop() noexcept
 {
     if (stopped_)
@@ -182,7 +157,6 @@ void RunCanSimulator::stop() noexcept
         return;
     }
     stopped_ = true;
-    detach_log();
     cancel_.store(true, std::memory_order_release);
     if (runtime_)
     {
