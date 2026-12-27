@@ -1944,6 +1944,211 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         require(!fs::exists(sub / "A.pid", ec) && !fs::exists(sub / "B.pid", ec),
                 tag + ": expected 0 steps executed");
     }
+
+    // 9. When --timeout-ms expires during hold_before_start() (hold_timed_out), a concurrent or
+    //    post-release Stop (injected synchronously on holding true->false, synchronously on
+    //    entering Phase::Running, or racing across post-release ReadyToRun startup) must preserve
+    //    Failed(1) with timed_out && timed_out_while_holding rather than misclassifying the run as
+    //    NotStarted / Stopped(0).
+    for (const int stop_mode : {0, 1, 2})
+    {
+        const std::string tag = "hold_timeout_post_release_stop_mode_" + std::to_string(stop_mode);
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        write_atomic_file(sub / "A.behaviour", "step-ms 5\npid\n");
+        write_atomic_file(sub / "B.behaviour", "step-ms 10\npid\n");
+        write_atomic_file(sub / "sim.yaml",
+                          "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+                          "  - name: A\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n"
+                          "  - name: B\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n");
+
+        HoldEndpoint endpoint;
+        PidAndStateSink sink;
+        vehicle_sil::runner::StopRequests stops;
+        std::atomic<bool> saw_holding_true{false};
+        std::atomic<bool> injected_stop{false};
+        std::mutex stop_sync_mu;
+        std::condition_variable stop_sync_cv;
+        bool delayed_stop_done = false;
+        std::thread delayed_stopper;
+        struct JoinDelayedStopper
+        {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& done;
+            std::thread& t;
+            ~JoinDelayedStopper()
+            {
+                {
+                    const std::lock_guard lock(mu);
+                    done = true;
+                }
+                cv.notify_all();
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } join_delayed{stop_sync_mu, stop_sync_cv, delayed_stop_done, delayed_stopper};
+
+        vehicle_sil::runner::RunControls::Observers cobs;
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) {
+            sink.phase(p);
+            if (p == vehicle_sil::runner::Phase::Running)
+            {
+                if (stop_mode == 1 && !injected_stop.exchange(true, std::memory_order_acq_rel))
+                {
+                    stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                }
+                else if (stop_mode == 2)
+                {
+                    // Gate Phase::Running -> RunWatch::settle() so the post-hold async Stop
+                    // always lands during ReadyToRun or active startup/watch, never during
+                    // Phase::Stopping child teardown.
+                    std::unique_lock lock(stop_sync_mu);
+                    stop_sync_cv.wait_for(lock, scaled_timeout(5s), [&] { return delayed_stop_done; });
+                }
+            }
+        };
+        cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view src) { sink.command(c, src); };
+        cobs.on_state = [&](const vehicle_sil::runner::RunState& st) {
+            sink.state(st);
+            if (st.holding)
+            {
+                saw_holding_true.store(true, std::memory_order_release);
+            }
+            else if (stop_mode != 1 && saw_holding_true.load(std::memory_order_acquire) &&
+                     !injected_stop.exchange(true, std::memory_order_acq_rel))
+            {
+                if (stop_mode == 0)
+                {
+                    stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                }
+                else
+                {
+                    delayed_stopper = std::thread([&] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                        {
+                            const std::lock_guard lock(stop_sync_mu);
+                            delayed_stop_done = true;
+                        }
+                        stop_sync_cv.notify_all();
+                    });
+                }
+            }
+        };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+        controls.set_control_server(true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.host.timeout = scaled_timeout(200ms);
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &sink;
+        lent.control_endpoint = &endpoint;
+        vehicle_sil::runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, obs, lent);
+        endpoint.end();
+        if (delayed_stopper.joinable())
+        {
+            delayed_stopper.join();
+        }
+
+        require(saw_holding_true.load(std::memory_order_acquire), tag + ": never entered holding");
+        require(injected_stop.load(std::memory_order_acquire), tag + ": stop was not injected");
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                tag + ": expected Failed(1), never Stopped(0):\n" + launch::format_run_text(report));
+        require(report.run.has_value() && report.run->end.timed_out && report.run->end.timed_out_while_holding &&
+                    report.run->end.simulation == vehicle_sil::runner::SimulationEnd::Aborted &&
+                    vehicle_sil::runner::end_reason(*report.run) == vehicle_sil::runner::EndReason::Failed &&
+                    report.run->end.interrupted_by.empty(),
+                tag + ": expected timed_out && timed_out_while_holding && Aborted && EndReason::Failed:\n" +
+                    launch::format_run_text(report));
+        const bool has_hold_timeout_finding = std::any_of(
+            report.findings.begin(), report.findings.end(), [](const config::Finding& f) {
+                return f.code == "timeout" &&
+                       f.message.find("it stood still before its first step all that time") != std::string::npos;
+            });
+        require(has_hold_timeout_finding,
+                tag + ": missing hold timeout finding:\n" + launch::format_run_text(report));
+    }
+
+    // 10. Under --start-paused with a control server, a confirmed before_start failure racing with
+    //     a concurrent Stop (both immediately before throwing and with a pre-throw window so the
+    //     main thread's pre-commit give_up poll can win first with 0 steps) must preserve Failed(1)
+    //     with before_start_error and the before-start finding rather than masking it as Stopped(0).
+    for (const int before_throw_delay_ms : {0, 25})
+    {
+        const std::string tag = "before_start_error_concurrent_stop_" + std::to_string(before_throw_delay_ms) + "ms";
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        write_atomic_file(sub / "A.behaviour", "step-ms 5\npid\n");
+        write_atomic_file(sub / "B.behaviour", "step-ms 10\npid\n");
+        write_atomic_file(sub / "sim.yaml",
+                          "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+                          "  - name: A\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n"
+                          "  - name: B\n    command: [" + yaml_quote(process::shown_path(ecu)) + "]\n");
+
+        HoldEndpoint endpoint;
+        PidAndStateSink sink;
+        vehicle_sil::runner::StopRequests stops;
+        vehicle_sil::runner::RunControls::Observers cobs;
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) { sink.phase(p); };
+        cobs.on_state = [&](const vehicle_sil::runner::RunState& st) { sink.state(st); };
+        cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view src) { sink.command(c, src); };
+        vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
+        controls.set_control_server(true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &sink;
+        lent.control_endpoint = &endpoint;
+        vehicle_sil::runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
+        obs.before_start = [&](const std::shared_ptr<control::Hub>&) {
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+            controls.publish();
+            if (before_throw_delay_ms > 0)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(before_throw_delay_ms));
+            }
+            throw std::runtime_error("the scenario could not be set up");
+        };
+        const launch::RunReport report = launch::run_file(asked, obs, lent);
+        endpoint.end();
+
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1,
+                tag + ": expected Failed(1), never Stopped(0):\n" + launch::format_run_text(report));
+        require(report.run.has_value() &&
+                    report.run->start.before_start_error == "the scenario could not be set up" &&
+                    report.run->end.interrupted_by.empty(),
+                tag + ": expected preserved before_start_error and empty interrupted_by:\n" +
+                    launch::format_run_text(report));
+        const bool has_before_start_finding = std::any_of(
+            report.findings.begin(), report.findings.end(), [](const config::Finding& f) {
+                return f.code == "before-start" &&
+                       f.message.find("the scenario could not be set up") != std::string::npos;
+            });
+        require(has_before_start_finding,
+                tag + ": missing before-start finding:\n" + launch::format_run_text(report));
+        const auto refused =
+            controls.allowed(vehicle_sil::runner::Operation::RunUntil, vehicle_sil::runner::Entry::ControlServer);
+        require(!refused.ok &&
+                    refused.message.find("what was to be done before it failed: the scenario could not be set up") !=
+                        std::string::npos,
+                tag + ": unexpected refusal message: " + refused.message);
+        if (report.run->end.simulation == vehicle_sil::runner::SimulationEnd::NotStarted)
+        {
+            std::error_code ec;
+            require(!fs::exists(sub / "A.pid", ec) && !fs::exists(sub / "B.pid", ec),
+                    tag + ": pre-commit NotStarted must have 0 steps executed");
+        }
+    }
 }
 
 /// A scenario that the run refuses to begin (its ECU sends the values it reads less often than its
@@ -1952,50 +2157,60 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
 /// --start-paused; a caller of run_file() can ask for both.)
 void a_refused_scenario_does_not_hold(const fs::path& ecu, const fs::path& dir)
 {
-    std::ofstream(dir / "sim.yaml", std::ios::binary)
-        << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: ["
-        << yaml_quote(process::shown_path(ecu)) << "]\n";
-    std::ofstream(dir / "Engine.behaviour", std::ios::binary) << "sample-ms 10 scenario-variables\n";
-    std::ofstream(dir / "test-ecu-step-ms", std::ios::binary) << "1\n";
-    std::ofstream(dir / "test-ecu-own-sample-period", std::ios::binary) << "\n";
-    std::ofstream(dir / "s.yaml", std::ios::binary)
-        << "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    expect: { Engine.ticks: { ge: 0 } }\n";
-    runner::StopRequests stops;
-    runner::RunControls controls(stops, true, {}, true);
-    controls.set_control_server(true); // the endpoint below is the run's control server
-    launch::RunRequest asked = sim_of(dir);
-    asked.host.start_timeout_ms = 5000;
-    asked.intent.start_paused = true;
-    asked.intent.scenario = process::utf8_from_path(dir / "s.yaml");
-    asked.host.timeout = 20s; // a run that held would end by this, as a failure of another kind
-    runner::RunObservers watching;
-    launch::RunLent lent;
-    lent.controls = &controls;
-    struct NoServer final : launch::ControlEndpoint
+    for (const bool with_concurrent_stop : {false, true})
     {
-        runner::ControlServerInfo start(std::shared_ptr<control::Hub>) override { return {"(test)", false, false}; }
-        void end() override {}
-    } endpoint;
-    lent.control_endpoint = &endpoint;
-    std::string lines;
-    watching.write_line = [&](std::string_view line) { lines += std::string(line) + "\n"; };
-    const launch::RunReport report = launch::run_file(asked, watching, lent, runner::RunLimits{});
-    fs::remove(dir / "test-ecu-step-ms");
-    fs::remove(dir / "test-ecu-own-sample-period");
-    fs::remove(dir / "Engine.behaviour");
-    std::string codes;
-    for (const config::Finding& f : report.findings)
-    {
-        codes += f.code + " ";
+        std::ofstream(dir / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: Engine\n    command: ["
+            << yaml_quote(process::shown_path(ecu)) << "]\n";
+        std::ofstream(dir / "Engine.behaviour", std::ios::binary) << "sample-ms 10 scenario-variables\n";
+        std::ofstream(dir / "test-ecu-step-ms", std::ios::binary) << "1\n";
+        std::ofstream(dir / "test-ecu-own-sample-period", std::ios::binary) << "\n";
+        std::ofstream(dir / "s.yaml", std::ios::binary)
+            << "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    expect: { Engine.ticks: { ge: 0 } }\n";
+        runner::StopRequests stops;
+        runner::RunControls controls(stops, true, {}, true);
+        controls.set_control_server(true); // the endpoint below is the run's control server
+        launch::RunRequest asked = sim_of(dir);
+        asked.host.start_timeout_ms = 5000;
+        asked.intent.start_paused = true;
+        asked.intent.scenario = process::utf8_from_path(dir / "s.yaml");
+        asked.host.timeout = 20s; // a run that held would end by this, as a failure of another kind
+        runner::RunObservers watching;
+        launch::RunLent lent;
+        lent.controls = &controls;
+        struct NoServer final : launch::ControlEndpoint
+        {
+            runner::ControlServerInfo start(std::shared_ptr<control::Hub>) override { return {"(test)", false, false}; }
+            void end() override {}
+        } endpoint;
+        lent.control_endpoint = &endpoint;
+        std::string lines;
+        watching.write_line = [&](std::string_view line) {
+            lines += std::string(line) + "\n";
+            if (with_concurrent_stop && line.find("scenario: not begun") != std::string_view::npos)
+            {
+                stops.request(runner::stop_source::kStopCommand);
+            }
+        };
+        const launch::RunReport report = launch::run_file(asked, watching, lent, runner::RunLimits{});
+        fs::remove(dir / "test-ecu-step-ms");
+        fs::remove(dir / "test-ecu-own-sample-period");
+        fs::remove(dir / "Engine.behaviour");
+        std::string codes;
+        for (const config::Finding& f : report.findings)
+        {
+            codes += f.code + " ";
+        }
+        const std::string seen = "\nfindings: " + codes + "\n" + lines;
+        require(lines.find("standing still before the first step") == std::string::npos, "the run did not hold" + seen);
+        require(report.result() == launch::RunResult::Failed && codes.find("scenario-not-observed") != std::string::npos &&
+                    codes.find("timeout") == std::string::npos,
+                "the run failed for the scenario, not for a timeout" + seen);
+        require(report.run && report.run->timing.sim_ms == 0 && report.run->end.interrupted_by.empty() &&
+                    report.run->scenario.result &&
+                    report.run->scenario.result->status == scenario::ScenarioStatus::Failed,
+                "it ended at 0 ms with the scenario failed" + seen);
     }
-    const std::string seen = "\nfindings: " + codes + "\n" + lines;
-    require(lines.find("standing still before the first step") == std::string::npos, "the run did not hold" + seen);
-    require(report.result() == launch::RunResult::Failed && codes.find("scenario-not-observed") != std::string::npos &&
-                codes.find("timeout") == std::string::npos,
-            "the run failed for the scenario, not for a timeout" + seen);
-    require(report.run && report.run->timing.sim_ms == 0 && report.run->scenario.result &&
-                report.run->scenario.result->status == scenario::ScenarioStatus::Failed,
-            "it ended at 0 ms with the scenario failed" + seen);
 }
 
 /// A resume before the window: the run does not hold (and runs to stop_at_ms). It comes before

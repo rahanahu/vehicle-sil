@@ -3280,6 +3280,7 @@ struct ReadyToRunDelayGate
     std::mutex mutex;
     std::condition_variable cv;
     bool released = false;
+    std::atomic<bool> seen_ready{false};
     std::atomic<bool> entered{false};
     std::atomic<bool> holding{false};
 
@@ -3287,14 +3288,19 @@ struct ReadyToRunDelayGate
     {
         controller.runtime().set_peer_status_observer([this, max_hold](const std::string& name, const PeerStatus& st) {
             if (name == "SimulationController" && st.state == orch::ParticipantState::ReadyToRun &&
-                !entered.exchange(true, std::memory_order_acq_rel))
+                !seen_ready.exchange(true, std::memory_order_acq_rel))
             {
                 std::unique_lock lock(mutex);
                 if (!released)
                 {
                     holding.store(true, std::memory_order_release);
+                    entered.store(true, std::memory_order_release);
                     cv.wait_for(lock, max_hold, [this] { return released; });
                     holding.store(false, std::memory_order_release);
+                }
+                else
+                {
+                    entered.store(true, std::memory_order_release);
                 }
             }
         });
@@ -3345,8 +3351,6 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give
     // reason instead of ignoring give_up() until Running, without double completion, and allowing
     // a clean subsequent startup with the same participant names.
     const InProcessRegistry registry;
-    bool confirmed_post_release = false;
-    for (int attempt = 0; attempt < 5 && !confirmed_post_release; ++attempt)
     {
         ReadyToRunDelayGate ready_gate;
         SimulationControllerOptions c;
@@ -3357,7 +3361,7 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give
         SimulationController controller(c);
         UnblockReadyOnExit unblock_ready{ready_gate};
         controller.set_start_window([](const StartWindow&) {});
-        ready_gate.install(controller, scaled_timeout(2s));
+        ready_gate.install(controller, scaled_timeout(5s));
 
         std::atomic<int> steps_a{0};
         ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
@@ -3382,9 +3386,9 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give
         }, 30s));
 
         const auto caller_thread_id = std::this_thread::get_id();
-        const auto begin = std::chrono::steady_clock::now();
         const auto give_up_after = scaled_timeout(20ms);
-        const auto start_limit = scaled_timeout(30ms);
+        const auto start_limit = scaled_timeout(1s);
+        std::optional<std::chrono::steady_clock::time_point> holding_seen_at;
         std::atomic<std::size_t> off_caller_calls{0};
         std::size_t post_ready_calls = 0;
         bool threw_start_timeout = false;
@@ -3400,10 +3404,15 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give
                 {
                     off_caller_calls.fetch_add(1, std::memory_order_relaxed);
                 }
-                if (ready_gate.entered.load(std::memory_order_acquire))
+                if (ready_gate.holding.load(std::memory_order_acquire))
                 {
                     ++post_ready_calls;
-                    if (std::chrono::steady_clock::now() - begin >= give_up_after)
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!holding_seen_at)
+                    {
+                        holding_seen_at = now;
+                    }
+                    if (now - *holding_seen_at >= give_up_after)
                     {
                         return "late-stop";
                     }
@@ -3427,22 +3436,7 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give
         ready_gate.release();
 
         CHECK_EQ(off_caller_calls.load(), 0u);
-        if (!ready_gate.entered.load(std::memory_order_acquire))
-        {
-            // Pre-release timeout under heavy host contention before ReadyToRun was reached:
-            // verify 0 steps were released and retry to exercise the post-release window.
-            CHECK(threw_start_timeout);
-            CHECK_EQ(steps_a.load(), 0);
-            cancel_peer.store(true, std::memory_order_release);
-            a.wake_waiters();
-            ta.join();
-            a.stop("cleanup");
-            controller.stop("cleanup");
-            CHECK_EQ(steps_a.load(), 0);
-            continue;
-        }
-
-        confirmed_post_release = true;
+        CHECK(ready_gate.entered.load(std::memory_order_acquire));
         CHECK(!threw_start_timeout);
         CHECK(threw_runtime);
         CHECK(post_ready_calls >= 1u);
@@ -3456,7 +3450,6 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give
         a.stop("cleanup");
         controller.stop("cleanup");
     }
-    CHECK(confirmed_post_release);
 
     // Subsequent normal startup with the same participant names succeeds cleanly at 0 ms.
     {
@@ -3488,8 +3481,9 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_de
     //    no give_up predicate, start() must fail promptly with a post-release std::runtime_error
     //    (specifically NOT StartTimeoutError, which is reserved for pre-release 0-step aborts).
     const InProcessRegistry registry;
+    const std::array<std::chrono::milliseconds, 5> limits{30ms, 80ms, 200ms, 500ms, 1000ms};
     bool confirmed_post_release = false;
-    for (int attempt = 0; attempt < 5 && !confirmed_post_release; ++attempt)
+    for (std::size_t attempt = 0; attempt < limits.size() && !confirmed_post_release; ++attempt)
     {
         ReadyToRunDelayGate ready_gate;
         SimulationControllerOptions c;
@@ -3500,7 +3494,7 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_de
         SimulationController controller(c);
         UnblockReadyOnExit unblock_ready{ready_gate};
         controller.set_start_window([](const StartWindow&) {});
-        ready_gate.install(controller, scaled_timeout(2s));
+        ready_gate.install(controller, scaled_timeout(5s));
 
         std::atomic<int> steps_a{0};
         ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
@@ -3531,7 +3525,7 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_de
         std::string caught_message;
         try
         {
-            controller.start(scaled_timeout(30ms));
+            controller.start(scaled_timeout(limits[attempt]));
         }
         catch (const StartTimeoutError& ex)
         {
@@ -3713,7 +3707,7 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_no_limit_gi
         }
     } join_starter{ready_gate, controller, fire_give_up, &starter};
 
-    CHECK(eventually([&] { return ready_gate.entered.load(std::memory_order_acquire); }, 30s));
+    CHECK(eventually([&] { return ready_gate.holding.load(std::memory_order_acquire); }, 30s));
     fire_give_up.store(true, std::memory_order_release);
     controller.runtime().wake_waiters();
 

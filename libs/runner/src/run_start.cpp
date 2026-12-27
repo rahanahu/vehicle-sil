@@ -68,6 +68,7 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
         const std::lock_guard lock(shared_.found_mutex);
         shared_.control_start = ControlStart{std::move(report), std::move(links)};
     }
+    bool has_before_start_error = false;
     if (ctx_.observers.before_start && !cancelled())
     {
         // The simulation starts whatever happens here: a failure is kept, and the run ends
@@ -85,10 +86,17 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
         {
             error = "unknown exception";
         }
-        const std::lock_guard lock(shared_.found_mutex);
-        shared_.before_start_error = std::move(error);
+        {
+            const std::lock_guard lock(shared_.found_mutex);
+            shared_.before_start_error = std::move(error);
+            has_before_start_error = !shared_.before_start_error.empty();
+        }
+        if (ctx_.holds() && has_before_start_error)
+        {
+            shared_.hold_released.store(true, std::memory_order_release);
+        }
     }
-    bool has_before_start_error = false;
+    if (!has_before_start_error)
     {
         const std::lock_guard lock(shared_.found_mutex);
         has_before_start_error = !shared_.before_start_error.empty();
@@ -104,6 +112,10 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
     if (ctx_.scenario != nullptr && !cancelled())
     {
         scenario_.begin(transport, cancelled);
+        if (ctx_.holds() && scenario_.refused())
+        {
+            shared_.hold_released.store(true, std::memory_order_release);
+        }
     }
     else if (recorder_.active() && !cancelled())
     {
@@ -156,12 +168,18 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
             if (ctx_.plan.timeout && std::chrono::steady_clock::now() >= from + *ctx_.plan.timeout)
             {
                 shared_.hold_timed_out.store(true);
+                if (!config::waits_for_manual(ctx_.config))
+                {
+                    shared_.hold_released.store(true, std::memory_order_release);
+                }
                 return true;
             }
             return false;
         };
         const TimeCommands::Hold hold = ctx_.commands.hold_before_start(give_up, std::chrono::milliseconds(20), on_hold);
-        if (hold != TimeCommands::Hold::GaveUp)
+        if (hold != TimeCommands::Hold::GaveUp ||
+            (shared_.hold_timed_out.load() && !config::waits_for_manual(ctx_.config) && !cancelled() &&
+             gone_before_start(ctx_, controller).empty()))
         {
             shared_.hold_released.store(true, std::memory_order_release);
         }
@@ -174,7 +192,7 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
                                    config::waits_for_manual(ctx_.config));
         }
     }
-    else if (ctx_.holds() && !cancelled() && (scenario_.refused() || has_before_start_error))
+    else if (ctx_.holds() && (scenario_.refused() || has_before_start_error))
     {
         // Bypassing the hold proceeds directly to releasing the start window so wait_for_start()
         // can abort the started run; disarm pre-release hold-stop cancellation before release.
@@ -1017,6 +1035,35 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         {
             outcome_.start.error = gave_up_for_stop() ? peer_left : what;
             out_.say("the simulation did not start: " + outcome_.start.error);
+            return false;
+        }
+        {
+            const std::lock_guard lock(shared_.found_mutex);
+            outcome_.start.before_start_error = shared_.before_start_error;
+        }
+        if (!outcome_.start.before_start_error.empty())
+        {
+            std::exception_ptr bs_err;
+            try_notify(bs_err, [&] { note_control(transport); });
+            try_notify(bs_err, [&] {
+                out_.say("the simulation did not start: what was to be done before it failed (" +
+                         outcome_.start.before_start_error + ")");
+            });
+            if (bs_err)
+            {
+                std::rethrow_exception(bs_err);
+            }
+            return false;
+        }
+        if (scenario_.refused())
+        {
+            std::exception_ptr sc_err;
+            try_notify(sc_err, [&] { note_control(transport); });
+            try_notify(sc_err, [&] { scenario_.finish(controller, WatchResult{}, false, outcome_); });
+            if (sc_err)
+            {
+                std::rethrow_exception(sc_err);
+            }
             return false;
         }
         // A stop request ends the start of a run waiting for manual participants or holding before
