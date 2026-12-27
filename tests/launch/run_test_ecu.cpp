@@ -106,12 +106,16 @@
 // there has no variables at all and offers its control agent (wire version 2): an executable
 // that is not built with ecu_main, whose ECUs always have the built-in variables.
 #include "spawn_sleeper.hpp"
+#include "topics.hpp"
 
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/control_silkit/agent_transport.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/peer/peer.hpp"
 #include "vehicle_sil/process/paths.hpp"
 #include "vehicle_sil/simulation/ecu_main.hpp"
+
+#include <silkit/services/pubsub/all.hpp>
 
 #ifdef _WIN32
 #include <shellapi.h>
@@ -120,6 +124,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
@@ -127,9 +132,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -271,6 +278,262 @@ bool wait_for_file(const std::string& path, const std::atomic<bool>* stop = null
     }
     return false;
 }
+
+class CustomWireTransport
+{
+public:
+    struct Options
+    {
+        bool drop_first_sample = false;
+        bool wrong_wire_version = false;
+    };
+
+    CustomWireTransport(vehicle_sil::control::Agent& agent, vehicle_sil::ParticipantRuntime& runtime, Options opts) :
+      wrong_wire_version_(opts.wrong_wire_version)
+    {
+        namespace pubsub = SilKit::Services::PubSub;
+        namespace wire = vehicle_sil::control::wire;
+        namespace topics = vehicle_sil::control_silkit::detail;
+
+        agent.complete_schema();
+        auto state = std::make_shared<State>();
+        state->agent = &agent;
+        state->drop_first_sample = opts.drop_first_sample;
+        state->session = make_session(state.get());
+
+        wire::Hello hello;
+        hello.participant = runtime.name();
+        hello.session = state->session;
+        hello.virtual_time = runtime.uses_virtual_time();
+        hello.step = runtime.uses_virtual_time() ? runtime.virtual_time_step() : vehicle_sil::SimDuration::zero();
+        hello.sample_period = agent.options().sample_period;
+        hello.max_pending = agent.options().max_pending;
+        hello.schema = agent.schema();
+
+        wire::Bytes hello_bytes;
+        std::string why;
+        if (!wire::encode_hello(hello, hello_bytes, why))
+        {
+            throw std::invalid_argument("CustomWireTransport: failed to encode hello: " + why);
+        }
+        if (opts.wrong_wire_version && hello_bytes.size() >= 6)
+        {
+            const auto bad_ver = static_cast<std::uint16_t>(wire::kVersion + 1);
+            hello_bytes[4] = static_cast<std::uint8_t>(bad_ver & 0xFFu);
+            hello_bytes[5] = static_cast<std::uint8_t>((bad_ver >> 8) & 0xFFu);
+        }
+
+        if (opts.wrong_wire_version)
+        {
+            agent.set_step_sink([](vehicle_sil::SimTime, const vehicle_sil::control::Snapshot*) {});
+            auto& participant = runtime.participant();
+            state->hello = participant.CreateDataPublisher(topics::kHelloTopic, topics::spec(topics::kHelloTopic), 1);
+            state->hello->Publish(topics::span_of(hello_bytes));
+            lease_ = std::make_unique<vehicle_sil::control::TransportLease>(agent);
+            state_ = std::move(state);
+            return;
+        }
+
+        agent.set_step_sink([state](vehicle_sil::SimTime now, const vehicle_sil::control::Snapshot* sample) {
+            state->on_step(now, sample);
+        });
+        {
+            const std::lock_guard lock(state->step_mutex);
+            state->step_closed = true;
+        }
+        auto& participant = runtime.participant();
+        state->hello = participant.CreateDataPublisher(topics::kHelloTopic, topics::spec(topics::kHelloTopic), 1);
+        state->step = participant.CreateDataPublisher(topics::kStepTopic, topics::spec(topics::kStepTopic), 0);
+        state->submitted =
+            participant.CreateDataPublisher(topics::kSubmittedTopic, topics::spec(topics::kSubmittedTopic), 0);
+        state->emit = [s = state.get()](const wire::Bytes& message) {
+            s->step->Publish(topics::span_of(message));
+        };
+        {
+            const std::lock_guard lock(state->command_mutex);
+            state->command_closed = true;
+        }
+        participant.CreateDataSubscriber(topics::kCommandTopic,
+                                         topics::command_spec(topics::command_group(runtime.name())),
+                                         [state](pubsub::IDataSubscriber*, const pubsub::DataMessageEvent& event) {
+                                             state->on_command(event.data);
+                                         });
+        state->hello->Publish(topics::span_of(hello_bytes));
+        lease_ = std::make_unique<vehicle_sil::control::TransportLease>(agent);
+        {
+            const std::lock_guard lock(state->command_mutex);
+            state->command_closed = false;
+        }
+        {
+            const std::lock_guard lock(state->step_mutex);
+            state->step_closed = false;
+        }
+        state_ = std::move(state);
+    }
+
+    ~CustomWireTransport()
+    {
+        if (!state_)
+        {
+            return;
+        }
+        if (wrong_wire_version_)
+        {
+            lease_.reset();
+            return;
+        }
+        bool wait = false;
+        {
+            const std::lock_guard lock(state_->command_mutex);
+            state_->command_closed = true;
+            wait = state_->hub_heard;
+        }
+        {
+            const std::lock_guard lock(state_->step_mutex);
+            state_->step_closed = true;
+            try
+            {
+                state_->publish(state_->last_step, nullptr, true);
+            }
+            catch (const std::exception&)
+            {
+                wait = false;
+            }
+        }
+        if (wait)
+        {
+            std::unique_lock lock(state_->command_mutex);
+            state_->last_word_answer.wait_for(lock, std::chrono::seconds(2),
+                                              [this] { return state_->last_word_received; });
+        }
+        lease_.reset();
+    }
+
+    CustomWireTransport(const CustomWireTransport&) = delete;
+    CustomWireTransport& operator=(const CustomWireTransport&) = delete;
+
+private:
+    static std::uint64_t make_session(const void* salt)
+    {
+        std::uint64_t x = 0;
+        try
+        {
+            std::random_device device;
+            x = (static_cast<std::uint64_t>(device()) << 32) ^ device();
+        }
+        catch (const std::exception&)
+        {
+        }
+        const auto mix = [&x](std::uint64_t v) {
+            x ^= v + 0x9E3779B97F4A7C15ULL + (x << 6) + (x >> 2);
+            x *= 0xBF58476D1CE4E5B9ULL;
+            x ^= x >> 31;
+        };
+        mix(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+        mix(reinterpret_cast<std::uintptr_t>(salt));
+        return x != 0 ? x : 1;
+    }
+
+    struct State
+    {
+        vehicle_sil::control::Agent* agent = nullptr;
+        bool drop_first_sample = false;
+        std::uint64_t session = 0;
+        SilKit::Services::PubSub::IDataPublisher* hello = nullptr;
+        SilKit::Services::PubSub::IDataPublisher* step = nullptr;
+        SilKit::Services::PubSub::IDataPublisher* submitted = nullptr;
+
+        std::mutex step_mutex;
+        bool step_closed = false;
+        vehicle_sil::SimTime last_step{};
+        std::vector<vehicle_sil::control::CommandResult> results;
+        std::vector<vehicle_sil::control::Event> events;
+        vehicle_sil::control::wire::Bytes step_bytes;
+        std::function<void(const vehicle_sil::control::wire::Bytes&)> emit;
+
+        std::mutex command_mutex;
+        bool command_closed = false;
+        bool hub_heard = false;
+        bool last_word_received = false;
+        std::condition_variable last_word_answer;
+        vehicle_sil::control::wire::CommandMessage command;
+        vehicle_sil::control::wire::Bytes submitted_bytes;
+
+        void publish(vehicle_sil::SimTime now, const vehicle_sil::control::Snapshot* sample, bool final)
+        {
+            results.clear();
+            events.clear();
+            agent->drain_results(results);
+            agent->drain_events(events);
+            vehicle_sil::control::wire::encode_step(session, now, final, results, events, sample, nullptr,
+                                                    vehicle_sil::control::wire::kMaxMessageBytes, step_bytes, emit);
+        }
+
+        void on_step(vehicle_sil::SimTime now, const vehicle_sil::control::Snapshot* sample)
+        {
+            const std::lock_guard lock(step_mutex);
+            if (step_closed)
+            {
+                return;
+            }
+            last_step = now;
+            const vehicle_sil::control::Snapshot* filtered =
+                (drop_first_sample && sample != nullptr && sample->sequence == 1) ? nullptr : sample;
+            publish(now, filtered, false);
+        }
+
+        void on_command(SilKit::Util::Span<const std::uint8_t> data)
+        {
+            namespace wire = vehicle_sil::control::wire;
+            namespace topics = vehicle_sil::control_silkit::detail;
+            const std::lock_guard lock(command_mutex);
+            const std::span<const std::uint8_t> bytes(data.data(), data.size());
+            const auto to = wire::addressed(bytes);
+            if (command_closed)
+            {
+                if (to && to->kind == wire::Kind::LastWordReceived && to->session == session)
+                {
+                    last_word_received = true;
+                    last_word_answer.notify_all();
+                }
+                return;
+            }
+            if (!to || to->kind == wire::Kind::Ready || to->session != session ||
+                to->kind == wire::Kind::LastWordReceived)
+            {
+                return;
+            }
+            hub_heard = true;
+            if (to->kind == wire::Kind::Probe)
+            {
+                wire::encode_session(wire::Kind::Ready, session, submitted_bytes);
+                submitted->Publish(topics::span_of(submitted_bytes));
+                return;
+            }
+            if (wire::decode_command(bytes, command))
+            {
+                return;
+            }
+            wire::SubmittedMessage answer;
+            answer.session = session;
+            answer.seq = command.command.seq;
+            try
+            {
+                answer.result = agent->submit(std::move(command.command));
+            }
+            catch (const std::exception& e)
+            {
+                answer.result = vehicle_sil::control::SubmitResult{vehicle_sil::control::SubmitStatus::Invalid, e.what()};
+            }
+            wire::encode_submitted(answer, submitted_bytes);
+            submitted->Publish(topics::span_of(submitted_bytes));
+        }
+    };
+
+    bool wrong_wire_version_ = false;
+    std::shared_ptr<State> state_;
+    std::unique_ptr<vehicle_sil::control::TransportLease> lease_;
+};
 
 class TestEcu
 {
@@ -422,7 +685,7 @@ public:
             {
                 std::string network;
                 in >> network;
-                talk_.push_back(&ecu.can(network));
+                talk_.push_back(can_channel(ecu, network));
             }
             else if (word == "j1939")
             {
@@ -445,7 +708,7 @@ public:
             {
                 std::string network;
                 in >> network;
-                ecu.can(network).on_frame([this](const vehicle_sil::can::TimedFrame&) {
+                can_channel(ecu, network)->on_frame([this](const vehicle_sil::can::TimedFrame&) {
                     if (!heard_)
                     {
                         heard_ = true;
@@ -458,7 +721,7 @@ public:
                 std::string network;
                 in >> network;
                 ecu.output("heard_frames", &heard_frames_);
-                ecu.can(network).on_frame([this](const vehicle_sil::can::TimedFrame&) { ++heard_frames_; });
+                can_channel(ecu, network)->on_frame([this](const vehicle_sil::can::TimedFrame&) { ++heard_frames_; });
             }
             else if (word == "availability" || word == "availability-silent")
             {
@@ -598,6 +861,14 @@ public:
             {
                 in >> drop_control_on_file_ >> drop_control_done_file_;
             }
+            else if (word == "drop-first-sample")
+            {
+                drop_first_sample_ = true;
+            }
+            else if (word == "wrong-wire-version")
+            {
+                wrong_wire_version_ = true;
+            }
             else if (word == "exit-on-stop")
             {
                 int code = 0;
@@ -677,12 +948,13 @@ public:
             std::_Exit(*exit_before_start_);
         }
         if (for_run && (!exit_before_start_file_.empty() || !exit_on_file_.empty() ||
-                        !drop_control_on_file_.empty() || !clean_stop_on_file_.empty()))
+                        !drop_control_on_file_.empty() || !clean_stop_on_file_.empty() ||
+                        drop_first_sample_ || wrong_wire_version_))
         {
             // Peer destroys step callbacks after Peer::stop() and before runtime_ and agent_,
             // whereas emplaced objects (TestEcu) are destroyed last. Anchoring watcher teardown
-            // here joins all watcher threads and releases own_control while ParticipantRuntime
-            // and EcuAgent are still alive.
+            // here joins all watcher threads and releases custom/own transports while
+            // ParticipantRuntime and EcuAgent are still alive.
             ecu.on_step([shutdown = std::make_shared<WatcherShutdown>(watchers_)](vehicle_sil::SimTime) {});
         }
         if (for_run && !exit_before_start_file_.empty())
@@ -703,6 +975,17 @@ public:
                 vehicle_sil::control_silkit::AgentTransportOptions transport_opts;
                 transport_opts.step = peer_->runtime().virtual_time_step();
                 watchers_->own_control.emplace(*agent, peer_->runtime(), transport_opts);
+            }
+        }
+        if (for_run && (drop_first_sample_ || wrong_wire_version_) && peer_ != nullptr)
+        {
+            if (vehicle_sil::control::Agent* agent = peer_->find_agent();
+                agent != nullptr && agent->transports() == 0)
+            {
+                watchers_->custom_wire.emplace(
+                    *agent, peer_->runtime(),
+                    CustomWireTransport::Options{.drop_first_sample = drop_first_sample_,
+                                                 .wrong_wire_version = wrong_wire_version_});
             }
         }
         if (for_run && exit_on_stop_ && peer_ != nullptr)
@@ -986,6 +1269,7 @@ private:
         std::thread clean_stop_watcher;
         std::mutex own_control_mu;
         std::optional<vehicle_sil::control_silkit::AgentTransport> own_control;
+        std::optional<CustomWireTransport> custom_wire;
 
         void shutdown() noexcept
         {
@@ -1008,6 +1292,7 @@ private:
             }
             const std::lock_guard lock(own_control_mu);
             own_control.reset();
+            custom_wire.reset();
         }
 
         ~WatcherResources()
@@ -1047,6 +1332,8 @@ private:
     std::string u_setter_marker_;
     std::string drop_control_on_file_;
     std::string drop_control_done_file_;
+    bool drop_first_sample_ = false;
+    bool wrong_wire_version_ = false;
     std::string clean_stop_on_file_;
     bool clean_stop_exit_zero_ = false;
     std::shared_ptr<WatcherResources> watchers_ = std::make_shared<WatcherResources>();
@@ -1100,6 +1387,17 @@ private:
     std::string aux_mode_{};
     double aux_lever_ = 0.0;
     double aux_valve_ = 0.0;
+    vehicle_sil::can::RawChannel* can_channel(vehicle_sil::Ecu& ecu, const std::string& network)
+    {
+        auto [it, inserted] = can_channels_.emplace(network, nullptr);
+        if (inserted)
+        {
+            it->second = &ecu.can(network);
+        }
+        return it->second;
+    }
+
+    std::map<std::string, vehicle_sil::can::RawChannel*> can_channels_{};
     std::vector<vehicle_sil::can::RawChannel*> talk_{};
     std::vector<vehicle_sil::j1939::Node*> nodes_{};
     bool heard_ = false;
