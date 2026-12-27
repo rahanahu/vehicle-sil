@@ -2382,3 +2382,112 @@ TEST_CASE(peer_start_initial_run_entry_validates_interrupts_usage_and_feature_ga
         }
     }
 }
+
+TEST_CASE(mid_run_peer_start_helper_requires_late_join_revalidates_and_consumes_initial_inputs_once)
+{
+    const fs::path root = scratch("mid_run_peer_start_helper");
+    const fs::path peer_dir = root / "diag";
+    const fs::path exe = copy_helper(peer_dir, "diag");
+
+    config::SimulationConfig run_cfg;
+    {
+        config::NetworkConfig net;
+        net.name = "CAN0";
+        net.kind = NetworkKind::Can;
+        net.valid = true;
+        run_cfg.networks.push_back(std::move(net));
+
+        config::ParticipantConfig p;
+        p.name = "Diag";
+        p.enabled = false;
+        p.required = false;
+        p.describe = true;
+        p.base_dir = peer_dir;
+        p.command = {exe.filename().string(), "--out-file", "desc.json"};
+        run_cfg.participants.push_back(std::move(p));
+    }
+
+    const auto make_desc = [](std::string_view features_json) {
+        return "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+               "\",\"name\":\"Diag\",\"step_ns\":10000000,"
+               "\"features\":[" +
+               std::string(features_json) +
+               "],\"networks\":[{\"name\":\"CAN0\",\"kind\":\"can\",\"use\":\"raw\",\"nodes\":[]}],"
+               "\"variables\":[{\"name\":\"target_rpm\",\"type\":\"integer\",\"causality\":\"input\","
+               "\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\",\"items\":[]}],"
+               "\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+               std::to_string(control::wire::kVersion) + ",\"wire_revision\":0}}";
+    };
+
+    // 1. Old binary lacking autonomous-late-join is rejected by prepare_mid_run_individual_start().
+    write_text(peer_dir / "desc.json", make_desc("\"map-network\",\"sample-every-step\",\"autonomous-batch-start\""));
+    {
+        IndividualStartRequest req;
+        req.current_manager_id = "mgr-1";
+        req.expected_manager_id = "mgr-1";
+        req.current_run_id = std::string("run-1");
+        req.expected_run_id = std::string("run-1");
+        req.run_config = &run_cfg;
+        req.run_participant_base = root;
+        req.registered_name = "Diag";
+        const IndividualStartPreparation rejected = prepare_mid_run_individual_start(req);
+        CHECK(!rejected.ready());
+        CHECK(rejected.status == IndividualStartStatus::Rejected);
+    }
+
+    // 2. Binary advertising autonomous-late-join + initial-inputs prepares cleanly and builds a
+    //    runner::PeerStartRequest whose before_spawn calls revalidate_prepared_individual_start()
+    //    and whose initial_inputs were consumed once via take_once().
+    write_text(peer_dir / "desc.json",
+               make_desc("\"map-network\",\"sample-every-step\",\"autonomous-batch-start\","
+                         "\"autonomous-late-join\",\"initial-inputs\""));
+    {
+        IndividualStartRequest req;
+        req.current_manager_id = "mgr-1";
+        req.expected_manager_id = "mgr-1";
+        req.current_run_id = std::string("run-1");
+        req.expected_run_id = std::string("run-1");
+        req.run_config = &run_cfg;
+        req.run_participant_base = root;
+        req.registered_name = "Diag";
+        req.sample_every_step = true;
+        req.initial_inputs = {control::Write{"target_rpm", std::int64_t{1500}}};
+
+        IndividualStartPreparation prep = prepare_mid_run_individual_start(req);
+        CHECK(prep.ready());
+        CHECK(prep.prepared.has_value());
+        CHECK(prep.prepared->initial_inputs.has_value());
+
+        bool run_stopping = false;
+        runner::PeerStartRequest runner_req = make_mid_run_peer_start_request(
+            std::move(*prep.prepared), [&]() {
+                IndividualRevalidationContext ctx;
+                ctx.expected_manager_id = "mgr-1";
+                ctx.current_manager_id = "mgr-1";
+                ctx.expected_run_id = std::string("run-1");
+                ctx.current_run_id = std::string("run-1");
+                ctx.run_stopping = run_stopping;
+                ctx.vehicle_config = &run_cfg;
+                ctx.default_base = root;
+                return ctx;
+            });
+
+        CHECK(runner_req.participant == "Diag");
+        CHECK(runner_req.effective_participant.has_value());
+        CHECK(runner_req.result.has_value());
+        CHECK(!runner_req.working_directory.empty());
+        CHECK(runner_req.mapped_variables.has_value());
+        CHECK(runner_req.sample_every_step == std::optional<bool>(true));
+        CHECK_EQ(runner_req.initial_inputs.size(), std::size_t{1});
+        CHECK(runner_req.initial_inputs[0].name == "target_rpm");
+        CHECK(static_cast<bool>(runner_req.before_spawn));
+
+        const runner::PeerStartRevalidation ok_reval = runner_req.before_spawn();
+        CHECK(ok_reval.ok);
+
+        run_stopping = true;
+        const runner::PeerStartRevalidation bad_reval = runner_req.before_spawn();
+        CHECK(!bad_reval.ok);
+        CHECK(has_code(bad_reval.findings, "run-stopping", Severity::Error));
+    }
+}

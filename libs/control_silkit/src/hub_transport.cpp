@@ -275,10 +275,16 @@ struct HubTransport::State
                     // A connected agent of this name stays what it is: this hello is another's.
                     if (current.find(hello.participant) == current.end())
                     {
+                        std::uint64_t mismatches = 0;
+                        if (const auto existing = names.find(hello.participant); existing != names.end())
+                        {
+                            mismatches = existing->second.version_mismatches;
+                        }
                         LinkInfo info;
                         info.participant = hello.participant;
                         info.state = LinkState::VersionMismatch;
                         info.version = error.version;
+                        info.version_mismatches = mismatches + 1;
                         names[hello.participant] = std::move(info);
                     }
                 }
@@ -357,6 +363,10 @@ struct HubTransport::State
                     remember_ended(*old->second);
                     sessions.erase(old);
                 }
+            }
+            if (const auto existing = names.find(link->info.participant); existing != names.end())
+            {
+                link->info.version_mismatches = existing->second.version_mismatches;
             }
             sessions[link->session] = link;
             current[link->info.participant] = link->session;
@@ -873,6 +883,26 @@ std::optional<LinkInfo> HubTransport::link(std::string_view participant) const
         return std::nullopt;
     }
     return it->second;
+}
+
+bool HubTransport::probe(std::string_view participant)
+{
+    std::shared_ptr<State::Link> active;
+    {
+        const std::lock_guard lock(state_->mutex);
+        const auto curr_it = state_->current.find(participant);
+        if (curr_it == state_->current.end())
+        {
+            return false;
+        }
+        const auto sess_it = state_->sessions.find(curr_it->second);
+        if (sess_it == state_->sessions.end() || sess_it->second == nullptr || sess_it->second->info.ready)
+        {
+            return false;
+        }
+        active = sess_it->second;
+    }
+    return active->probe();
 }
 
 bool HubTransport::with_ready_link(

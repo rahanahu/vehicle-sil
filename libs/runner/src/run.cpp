@@ -717,14 +717,18 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 {
                     ran = true;
                     scenario_.start(*connection->controller, outcome_);
-                    const RunWatch::Watched watched = watch_.watch(*connection->controller);
+                    const RunWatch::Watched watched =
+                        watch_.watch(*connection->controller, connection->transport.get());
                     interrupts_at_end_ = watch_.settle(*connection->controller, watched);
                     if (outcome_.end.simulation != SimulationEnd::Aborted && outcome_.end.interrupted_by.empty())
                     {
                         participants_.note_bridges_ended_with_run();
                     }
                     control_.note_late_values(outcome_, *connection->transport);
-                    control_.note_late_maps(outcome_);
+                    control_.note_late_maps(
+                        outcome_, [this](std::size_t i, control::ConnectionId conn, std::string_view inc) {
+                            return participants_.is_uncommitted_mid_run_peer(i, conn, inc);
+                        });
                 }
             }
         }
@@ -743,7 +747,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         // window even if startup or watch setup threw. Already consumed requests stay consumed.
         if (run_exception || !ran)
         {
-            watch_.close_peer_stops(run_exception);
+            watch_.close_peer_ops(run_exception);
         }
     }
     // No time command from here on, also if the simulation did not start: a stop accepted from

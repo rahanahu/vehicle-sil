@@ -22,20 +22,26 @@
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/runner/run_events.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <cstdint>
-#include <cstdio>
+#include <random>
 #include <string>
+#include <string_view>
 #include <thread>
-#include <initializer_list>
 #include <vector>
 
 #ifndef _WIN32
@@ -115,5 +121,69 @@ inline RunOutcome stopped_run(std::string by, vehicle_sil::runner::StopKind kind
     o.end.interrupted_kind = kind;
     return o;
 }
+
+/// RAII temporary directory under the system temp directory with random suffix.
+struct TempDir
+{
+    std::filesystem::path path;
+    explicit TempDir(std::string_view prefix)
+    {
+        do
+        {
+            path = std::filesystem::temp_directory_path() /
+                   (std::string(prefix) + std::to_string(std::random_device{}()));
+        } while (!std::filesystem::create_directory(path));
+    }
+    ~TempDir()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+/// Reads the full contents of a file into a string.
+inline std::string read_file_text(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+/// Minimal no-op RunEvents base so test observers override only the callbacks they inspect.
+struct NullRunEvents : RunEvents
+{
+    void registry(const std::string&) override {}
+    void control_server(const std::string&, bool, bool) override {}
+    void participant(const std::string&, ParticipantState) override {}
+    void participant_not_started(const std::string&, const std::string&) override {}
+    void participant_failed(const std::string&, std::string_view, const std::string&) override {}
+    void participant_started(const std::string&, long, const std::vector<std::string>&,
+                             const std::string&) override
+    {
+    }
+    void participant_ended(const std::string&, const process::ExitStatus&) override {}
+    void participant_manual(const std::string&, const std::vector<std::string>&, const std::string&,
+                            const std::string&,
+                            const std::vector<std::pair<std::string, std::string>>&) override
+    {
+    }
+    void control_link(const std::string&, std::string_view, std::optional<std::size_t>,
+                      std::optional<int>) override
+    {
+    }
+    void scenario_step(const scenario::ScenarioStepRun&) override {}
+    void log(const std::string&, const std::string&) override {}
+    void can_status(std::string_view, const std::vector<std::string>&) override {}
+    void can_batch(const std::vector<std::string>&, std::span<const CapturedCanFrame>) override {}
+    void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>&,
+                     const std::vector<std::pair<std::string, std::uint64_t>>&) override
+    {
+    }
+    void outside(const std::string&, std::uint64_t, std::uint64_t) override {}
+    void finding(const std::string&, const config::Finding&) override {}
+    void time(const TimeEvent&) override {}
+    std::size_t waiting_events() const override { return 0; }
+};
 
 } // namespace vehicle_sil::runner::test::run_support

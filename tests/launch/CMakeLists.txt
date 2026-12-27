@@ -361,7 +361,9 @@ endif()
 # (run_test_ecu.cpp), with the helper of tests/process.
 if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
   add_executable(vehicle_sil_launch_test_ecu run_test_ecu.cpp)
-  target_include_directories(vehicle_sil_launch_test_ecu PRIVATE ${PROJECT_SOURCE_DIR}/tests/process)
+  target_include_directories(vehicle_sil_launch_test_ecu PRIVATE
+    ${PROJECT_SOURCE_DIR}/tests/process
+    ${PROJECT_SOURCE_DIR}/libs/control_silkit/src)
   target_link_libraries(vehicle_sil_launch_test_ecu PRIVATE vehicle_sil::simulation vehicle_sil::control_silkit vehicle_sil::process vehicle_sil_test_support)
   if(WIN32)
     target_link_libraries(vehicle_sil_launch_test_ecu PRIVATE shell32)
@@ -743,6 +745,54 @@ if(TARGET vehicle_sil_launch_test_ecu)
   set_tests_properties(launch_control.the_start_is_limited_before_and_after_the_hold_but_not_in_it PROPERTIES COST 15)
   set_tests_properties(launch_control.individual_stop_unresponsive_forced_and_unconfirmed PROPERTIES COST 15)
   set_tests_properties(launch_control.individual_stop_handover_and_boundary_races PROPERTIES COST 35)
+
+  add_executable(vehicle_sil_launch_late_join_test launch_late_join_test.cpp)
+  target_link_libraries(vehicle_sil_launch_late_join_test PRIVATE vehicle_sil::launch vehicle_sil::control SilKit::SilKit
+                                                          vehicle_sil_test_support)
+  target_include_directories(vehicle_sil_launch_late_join_test PRIVATE
+                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/core/src
+                             ${PROJECT_SOURCE_DIR}/libs/launch/src
+                             ${PROJECT_SOURCE_DIR}/libs/process/src
+                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
+  vehicle_sil_target_defaults(vehicle_sil_launch_late_join_test)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_late_join_test)
+  add_dependencies(vehicle_sil_launch_late_join_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+  _vehicle_sil_scaled_ctest_timeout(_launch_late_join_timeout 300)
+  foreach(part IN ITEMS freerun_simple_can_stop_and_same_name_restart
+                        standby_late_join_initial_individual_restart_and_fixed_config_rejection
+                        capability_retry_paused_and_lifecycle_races)
+    add_test(NAME launch_late_join.${part}
+             COMMAND vehicle_sil_launch_late_join_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                     ${CMAKE_CURRENT_BINARY_DIR}/late_join $<TARGET_FILE:vehicle_sil_process_helper> ${part})
+    set_tests_properties(launch_late_join.${part} PROPERTIES LABELS "integration;launch;control"
+                         TIMEOUT ${_launch_late_join_timeout})
+    _vehicle_sil_tell_ctest_timeout_factor(launch_late_join.${part})
+  endforeach()
+
+  if(VEHICLE_SIL_BUILD_CONTROL_SERVER)
+    add_executable(vehicle_sil_launch_late_join_grpc_test launch_late_join_grpc_test.cpp)
+    target_link_libraries(vehicle_sil_launch_late_join_grpc_test PRIVATE
+                          vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
+                          vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
+    target_include_directories(vehicle_sil_launch_late_join_grpc_test PRIVATE
+                               ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                               ${PROJECT_SOURCE_DIR}/libs/core/src
+                               ${PROJECT_SOURCE_DIR}/libs/launch/src
+                               ${PROJECT_SOURCE_DIR}/libs/process/src
+                               ${PROJECT_SOURCE_DIR}/libs/runner/src)
+    vehicle_sil_target_defaults(vehicle_sil_launch_late_join_grpc_test)
+    vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_late_join_grpc_test)
+    add_dependencies(vehicle_sil_launch_late_join_grpc_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+    add_test(NAME launch_late_join.real_grpc_get_snapshot_late_join_settling
+             COMMAND vehicle_sil_launch_late_join_grpc_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                     ${CMAKE_CURRENT_BINARY_DIR}/late_join_grpc $<TARGET_FILE:vehicle_sil_process_helper>
+                     real_grpc_get_snapshot_late_join_settling)
+    set_tests_properties(launch_late_join.real_grpc_get_snapshot_late_join_settling
+                         PROPERTIES LABELS "integration;launch;control"
+                         TIMEOUT ${_launch_late_join_timeout})
+    _vehicle_sil_tell_ctest_timeout_factor(launch_late_join.real_grpc_get_snapshot_late_join_settling)
+  endif()
 endif()
 
 # End-to-end CAN/J1939 scenario assertion tests (real check_file, run_file, test_file + real SIL Kit + real Runner).

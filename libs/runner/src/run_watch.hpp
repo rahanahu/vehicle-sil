@@ -18,6 +18,7 @@
 #include "run_scenario.hpp"
 #include "run_start.hpp"
 
+#include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/core/simulation_watch.hpp"
 
@@ -86,10 +87,12 @@ public:
     };
 
     /// Watches until the simulation is over (stopping or aborting it if it has to).
-    [[nodiscard]] Watched watch(SimulationController& controller);
+    [[nodiscard]] Watched watch(SimulationController& controller,
+                                control_silkit::HubTransport* transport = nullptr);
 
     /// Drain once on leaving the watch, or on an early exit between opening intake and watching.
-    void close_peer_stops(std::exception_ptr& error);
+    void close_peer_ops(std::exception_ptr& error);
+    void close_peer_stops(std::exception_ptr& error) { close_peer_ops(error); }
 
     /// The simulation that `over` watched is over: ends the scenario, notes its timing and
     /// traffic, ends the time commands, and notes in the outcome how it ended. Returns the stop
@@ -109,6 +112,7 @@ public:
 
 private:
     void complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller);
+    void complete_peer_start(const RunParticipants::ActiveStartStep& step, SimulationController& controller);
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.
     void note_timing(SimulationController& controller);

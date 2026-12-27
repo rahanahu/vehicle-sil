@@ -8,6 +8,7 @@
 #include "run_output.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/process/child_process.hpp"
 
@@ -31,6 +32,18 @@
 namespace vehicle_sil::runner::detail {
 
 class RunFaultSimulator;
+class RunNotes;
+
+/// `path` without its "." parts ("dir/./engine" as "dir/engine"); ".." stays (it may cross a
+/// symbolic link).
+[[nodiscard]] std::filesystem::path without_dots(const std::filesystem::path& path);
+
+/// Normalizes a participant executable path for spawning and reporting.
+[[nodiscard]] std::filesystem::path normalize_participant_executable(const std::filesystem::path& path);
+
+/// Formats a command line for human-readable diagnostic output.
+[[nodiscard]] std::string command_text(const std::filesystem::path& executable,
+                                       const std::vector<std::string>& arguments);
 
 /// True iff `status` carries OS-level evidence of forced termination by this launcher:
 /// POSIX `SIGKILL` (when `windows == false`) or Win32 `Process::kWindowsForceStopExitCode`
@@ -244,6 +257,11 @@ public:
 
     /// Fixed slot index for `name`, or nullopt if unknown.
     [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const;
+    /// Sets the registry URI used for mid-run child spawns (also captured automatically by
+    /// start_children_with() and falling back to outcome_.setup.registry_uri).
+    void set_registry_uri(std::string uri) { registry_uri_ = std::move(uri); }
+    /// Whether slot `i` currently owns a running or unreaped managed child process.
+    [[nodiscard]] bool is_slot_active(std::size_t i) const noexcept;
     /// Whether slot `i` currently owns a managed autonomous standard ECU eligible for individual stop.
     [[nodiscard]] bool can_individually_stop(std::size_t i) const;
     /// Only returns true on the first observation. The owner of an active stop polls its own child.
@@ -276,16 +294,31 @@ public:
         return close_on_sole_optional_exit_ && !has_active_virtual_ecu();
     }
 
-    /// Whether a single individual peer operation is currently in flight (not yet handed over).
+    /// Whether a single individual peer stop is currently in flight (not yet handed over).
     [[nodiscard]] bool has_active_peer_stop() const noexcept
     {
         return active_op_.has_value() && !active_op_->handed_over;
+    }
+    /// Whether a single individual mid-run peer start is currently in flight (not yet handed over).
+    [[nodiscard]] bool has_active_peer_start() const noexcept
+    {
+        return active_start_op_.has_value() && !active_start_op_->handed_over;
+    }
+    /// Whether any single individual peer operation (Stop or Start) is currently in flight.
+    [[nodiscard]] bool has_active_peer_op() const noexcept
+    {
+        return has_active_peer_stop() || has_active_peer_start();
     }
     /// Whether the active individual peer stop is already draining exit/reap/disconnect confirmation.
     [[nodiscard]] bool active_peer_stop_confirming() const noexcept
     {
         return active_op_.has_value() && !active_op_->handed_over &&
                (active_op_->forced_requested || active_op_->observed_exit.has_value());
+    }
+    /// Whether the active individual peer op (Stop or Start) needs bounded fast wakeup polling.
+    [[nodiscard]] bool active_peer_op_confirming() const noexcept
+    {
+        return active_peer_stop_confirming() || has_active_peer_start();
     }
     /// Whether the active individual peer stop target's stdout/stderr pipes have reached clean EOF.
     [[nodiscard]] bool active_peer_stop_output_closed() const noexcept
@@ -294,8 +327,10 @@ public:
                active_op_->slot < children_.size() && children_[active_op_->slot] &&
                children_[active_op_->slot]->output_closed();
     }
-    /// Current deadline of the in-flight individual peer operation, if any.
+    /// Current deadline of the in-flight individual peer stop, if any.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> active_peer_stop_deadline() const noexcept;
+    /// Current deadline of the in-flight individual peer operation (Stop or Start), if any.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> active_peer_op_deadline() const noexcept;
 
     /// Begins the single in-flight individual cooperative stop for fixed slot `slot`: commits
     /// `active_op_` ownership and closes only its dedicated stdin write-end before external output.
@@ -303,6 +338,65 @@ public:
     const PeerStopDecision& begin_individual_stop(std::size_t slot, PeerStopDecision decision,
                                                  std::chrono::steady_clock::time_point deadline,
                                                  std::function<void(const PeerStopOutcome&)> on_complete);
+
+    /// Whether a Hub PeerInfo `(connection_id, incarnation)` on slot `i` belongs to a rolled-back
+    /// or handed-over uncommitted mid-run start attempt and must not be imported by note_late_maps().
+    [[nodiscard]] bool is_uncommitted_mid_run_peer(std::size_t i, control::ConnectionId connection_id,
+                                                   std::string_view incarnation) const noexcept;
+
+    struct BeginStartResult
+    {
+        bool started_waiting = false;
+        /// Non-empty when a preceding required peer failure was observed during pre-spawn checks.
+        std::string failed_peer{};
+        /// Set when rejected before spawn (zero spawns).
+        std::optional<PeerStartRejection> rejection{};
+        std::string detail{};
+        std::vector<config::Finding> findings{};
+        /// Set when pre-spawn succeeded, spawn itself failed, and no child is running.
+        std::optional<PeerStartOutcome> immediate_outcome{};
+        /// Borrowed decision when `started_waiting` is true (owned by `active_start_op_`).
+        const PeerStartDecision* accepted_decision = nullptr;
+        std::string participant{};
+    };
+
+    /// Validates, prepares, and spawns a single mid-run peer start on a defined standby or reaped
+    /// slot without pausing surviving participants. Precondition: no active peer op.
+    /// Leaves `request.on_decision` untouched and moves `request.on_complete` into
+    /// `active_start_op_` only once the child is spawned and committed, so callers can recover
+    /// callbacks cleanly on any pre-commit exception.
+    [[nodiscard]] BeginStartResult begin_individual_start(
+        PeerStartRequest& request, SimulationController& controller, control::Hub& hub,
+        control_silkit::HubTransport& transport, RunNotes& notes, std::chrono::steady_clock::time_point now,
+        const std::function<bool()>& global_stop_pending = {});
+
+    struct ActiveStartStep
+    {
+        // Another required peer failed before mid-run start commit; keep active_start_op_ for handover.
+        std::string failed_peer{};
+        // Terminal result owns the only completion callback; neither is retained in active_start_op_.
+        std::size_t slot = 0;
+        std::optional<PeerStartOutcome> completed_outcome{};
+        std::function<void(const PeerStartOutcome&)> on_complete{};
+    };
+
+    /// Advances the in-flight mid-run peer start non-blockingly on one RunWatch tick.
+    [[nodiscard]] ActiveStartStep step_active_peer_start(
+        SimulationController& controller, control::Hub& hub, control_silkit::HubTransport& transport,
+        std::chrono::steady_clock::time_point now, const std::function<bool()>& global_stop_pending = {});
+
+    /// Hands over an in-flight mid-run peer start once when global Stop/end or a preceding fault
+    /// arrives before confirmation.
+    [[nodiscard]] std::optional<std::pair<PeerStartOutcome, std::function<void(const PeerStartOutcome&)>>>
+    hand_over_active_peer_start(const control::Hub* hub = nullptr);
+
+    struct HandedOverPeerOp
+    {
+        std::optional<std::pair<PeerStopOutcome, std::function<void(const PeerStopOutcome&)>>> stop{};
+        std::optional<std::pair<PeerStartOutcome, std::function<void(const PeerStartOutcome&)>>> start{};
+    };
+    /// Hands over whichever single individual peer op (Stop or Start) is currently in flight.
+    [[nodiscard]] HandedOverPeerOp hand_over_active_peer_op(const control::Hub* hub = nullptr);
 
     struct ActiveStopStep
     {
@@ -372,6 +466,8 @@ private:
                                                 const std::filesystem::path& executable,
                                                 const std::filesystem::path& participantWorkDir, bool bridge,
                                                 const std::string& listen_value);
+    [[nodiscard]] bool stage_initial_inputs(std::size_t slot, const std::vector<control::Write>& writes,
+                                            const control::MappedSchema* mapped_schema, std::string& error_out);
     void cleanup_initial_input_file(std::size_t i) noexcept;
     void cleanup_all_initial_input_files() noexcept;
     [[nodiscard]] bool required_running(std::exception_ptr& error);
@@ -392,18 +488,71 @@ private:
         std::function<void(const PeerStopOutcome&)> on_complete{};
     };
 
+    enum class PeerStartPhase
+    {
+        WaitingConfirm,
+        ReapingFailed,
+    };
+
+    struct UncommittedMidRunPeer
+    {
+        control::ConnectionId connection_id = 0;
+        std::string incarnation{};
+    };
+
+    struct ActivePeerStartOp
+    {
+        std::size_t slot = 0;
+        PeerStartPhase phase = PeerStartPhase::WaitingConfirm;
+        std::chrono::steady_clock::time_point deadline{};
+        std::chrono::steady_clock::time_point graceful_deadline{};
+        std::chrono::steady_clock::time_point reap_deadline{};
+        bool force_requested = false;
+        std::optional<int> force_stop_error{};
+        bool handed_over = false;
+        config::ParticipantConfig effective_participant{};
+        std::string working_directory{};
+        std::optional<SimDuration> step{};
+        bool sample_every_step = false;
+        control::ConnectionId prior_connection_id = 0;
+        std::string prior_incarnation{};
+        std::uint64_t prior_version_mismatches = 0;
+        control::ConnectionId prior_hub_connection_id = 0;
+        std::string prior_hub_incarnation{};
+        std::optional<process::ExitStatus> observed_exit{};
+        std::string failure_detail{};
+        ParticipantRun saved_run{};
+        PeerStartDecision decision{};
+        std::function<void(const PeerStartOutcome&)> on_complete{};
+    };
+
+    void record_uncommitted_mid_run_peer(std::size_t slot, control::ConnectionId connection_id,
+                                         std::string incarnation);
+    void release_reaped_child(std::size_t slot);
+    [[nodiscard]] static std::string_view missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
+                                                              bool hub_ok) noexcept;
+    static void restore_transient_run_state(ParticipantRun& run, const ParticipantRun& saved);
+    static void reset_transient_run_state_for_start(ParticipantRun& run);
+
     const RunContext& ctx_;
     RunOutput& out_;
     RunOutcome& outcome_; ///< the main thread's
     std::filesystem::path base_;
+    std::string registry_uri_;
     RunSocketDir socket_dir_; ///< before children_: destroyed after children_ are killed and reaped
     std::vector<std::filesystem::path> initial_input_files_;
     std::vector<std::string> startup_incarnations_;
+    /// Fixed-size per-slot latest failed/handed-over uncommitted Hub identity (at most 1 per slot).
+    std::vector<std::optional<UncommittedMidRunPeer>> uncommitted_mid_run_peer_;
+    /// Fixed-size per-slot prior Hub identity captured at handover or unconfirmed-reap failure to
+    /// also exclude any late Hello arriving from an unreaped child before note_late_maps().
+    std::vector<std::optional<UncommittedMidRunPeer>> handed_over_start_prior_;
     std::vector<std::optional<std::chrono::steady_clock::time_point>> optional_reap_deadlines_;
     bool close_on_sole_optional_exit_ = false;
     std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads
     std::vector<std::unique_ptr<process::Process>> children_;
-    std::optional<ActivePeerOp> active_op_{}; ///< at most 1 in-flight individual op; destroyed on completion
+    std::optional<ActivePeerOp> active_op_{};             ///< at most 1 in-flight individual stop
+    std::optional<ActivePeerStartOp> active_start_op_{};  ///< at most 1 in-flight individual start
 };
 
 } // namespace vehicle_sil::runner::detail

@@ -309,4 +309,19 @@ struct IndividualInitialRunResult
     const runner::RunLimits& limits = {},
     const IndividualInitialRunOptions& options = {});
 
+/// Prepares a mid-run individual peer Start into an existing Run by requiring the
+/// `autonomous-late-join` executable capability alongside all standard prepare_individual_start()
+/// validation, live --describe, and bus checks. Starts no process.
+[[nodiscard]] IndividualStartPreparation prepare_mid_run_individual_start(
+    IndividualStartRequest request, const IndividualStartOptions& options = {});
+
+/// Constructs a runner::PeerStartRequest from a ready PreparedIndividualPeer, consuming any
+/// validated InitialInputsHandoff at most once via take_once() and wiring `before_spawn` to
+/// revalidate_prepared_individual_start() using the live context supplied by `context_provider`.
+[[nodiscard]] runner::PeerStartRequest make_mid_run_peer_start_request(
+    PreparedIndividualPeer prepared,
+    std::function<IndividualRevalidationContext()> context_provider,
+    std::function<void(const runner::PeerStartDecision&)> on_decision = {},
+    std::function<void(const runner::PeerStartOutcome&)> on_complete = {});
+
 } // namespace vehicle_sil::launch::detail

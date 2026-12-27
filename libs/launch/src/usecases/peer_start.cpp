@@ -937,4 +937,57 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     return out;
 }
 
+IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartRequest request,
+                                                            const IndividualStartOptions& options)
+{
+    if (std::find(request.required_features.begin(), request.required_features.end(),
+                  ecu_executable::kFeatureAutonomousLateJoin) == request.required_features.end())
+    {
+        request.required_features.emplace_back(ecu_executable::kFeatureAutonomousLateJoin);
+    }
+    return prepare_individual_start(request, options);
+}
+
+runner::PeerStartRequest make_mid_run_peer_start_request(
+    PreparedIndividualPeer prepared,
+    std::function<IndividualRevalidationContext()> context_provider,
+    std::function<void(const runner::PeerStartDecision&)> on_decision,
+    std::function<void(const runner::PeerStartOutcome&)> on_complete)
+{
+    runner::PeerStartRequest req;
+    req.participant = prepared.effective_participant.name;
+    req.effective_participant = prepared.effective_participant;
+    req.result = prepared.result;
+    req.working_directory = prepared.executable_identity.working_directory;
+    req.mapped_variables = prepared.mapped_variables;
+    if (prepared.initial_inputs)
+    {
+        if (auto writes = prepared.initial_inputs->take_once())
+        {
+            req.initial_inputs = std::move(*writes);
+        }
+    }
+    req.sample_every_step = prepared.sample_every_step;
+    if (context_provider)
+    {
+        auto shared_prepared = std::make_shared<PreparedIndividualPeer>(std::move(prepared));
+        req.before_spawn = [shared_prepared = std::move(shared_prepared),
+                            context_provider = std::move(context_provider)]() -> runner::PeerStartRevalidation {
+            IndividualRevalidationResult reval =
+                revalidate_prepared_individual_start(*shared_prepared, context_provider());
+            runner::PeerStartRevalidation out;
+            out.ok = reval.ok;
+            if (!reval.ok && !reval.findings.empty())
+            {
+                out.detail = reval.findings.front().message;
+            }
+            out.findings = std::move(reval.findings);
+            return out;
+        };
+    }
+    req.on_decision = std::move(on_decision);
+    req.on_complete = std::move(on_complete);
+    return req;
+}
+
 } // namespace vehicle_sil::launch::detail

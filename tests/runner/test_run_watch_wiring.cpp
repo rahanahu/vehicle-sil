@@ -3189,7 +3189,9 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
     //    - A (enabled, required, manual, empty variables)
     //    - OptPlain (enabled, optional, empty variables)
     //    - OptMapped (enabled, optional, non-empty variables)
-    //    - DisabledPeer (enabled=false, non-empty variables -> NOT registered!)
+    //    - DisabledPeer (enabled=false standby, non-empty variables -> incarnation history
+    //      registered for mid-run late join, variable map deferred until pre-spawn)
+    //    - TransientPeer (not in config -> NOT registered!)
     {
         vehicle_sil::unit::InProcessRegistry registry;
         const auto options = make_autonomous_controller_options(registry.uri, {"A"});
@@ -3253,11 +3255,13 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
 
         auto sub = hub->subscribe(control::SubscriptionOptions{.values = false, .events = false, .operations = false});
 
-        // Disabled and transient peers must NOT be registered by RunControl::shared_hub().
+        // Standby (enabled=false) participants are registered for bounded incarnation history
+        // without eagerly applying their variable map before mid-run start; unknown transient
+        // peers must NOT be registered by RunControl::shared_hub().
         {
             const control::ConnectionId d1 =
                 hub->agent_connected(make_peer_hello("DisabledPeer", "inc-dis-1"), std::make_shared<DummyLink>());
-            CHECK_EQ(read_gen("DisabledPeer", d1), std::uint64_t{0});
+            CHECK_EQ(read_gen("DisabledPeer", d1), std::uint64_t{1});
             const control::PeerInfo dinfo = find_peer("DisabledPeer");
             CHECK(!dinfo.schema.empty() && dinfo.schema.front().name == "x");
             hub->agent_disconnected(d1);

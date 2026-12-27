@@ -1,0 +1,1034 @@
+// SPDX-License-Identifier: MIT
+//
+// End-to-end integration tests for mid-run individual ECU late-join, same-name restart,
+// standby/initial-individual/fixed-config rejection, capability/failure reaping, and paused
+// lifecycle races.
+//
+// usage: vehicle_sil_launch_late_join_test <test ECU executable> <scratch directory> <process helper> <part>
+#include "launch_late_join_support.hpp"
+
+namespace {
+
+using namespace std::chrono_literals;
+using namespace vehicle_sil;
+using namespace vehicle_sil::launch_late_join_test;
+
+// ============================================================================
+// Part 1: Pure-SIL FreeRun simple-CAN stop, B continuation, same-name restart,
+// initial_inputs once, stale write/stop rejection, reconnect vs restart gen,
+// bidirectional CAN resume, and built-in bus gate variables intact/functional.
+// ============================================================================
+void freerun_simple_can_stop_and_same_name_restart(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    const TempDir sub_dir(dir, "freerun_simple_can");
+    const fs::path& sub = sub_dir.path;
+    std::error_code ec;
+
+    write_file_atomic(sub / "A.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\nrange-variables\n");
+    write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\nrange-variables\n");
+    write_sim_yaml(sub, ecu, {{"A"}, {"B"}}, {"CAN0"});
+
+    const CheckedOccupants checked = check_sim_occupants(sub);
+    const config::SimulationConfig& fixed_cfg = checked.config;
+
+    run_file_with_driver(sim_of(sub), "Part 1", [&](DriverContext& dctx) {
+        const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+
+        // 1. Wait for initial bidirectional CAN between A and B.
+        eventually(
+            [&] {
+                const auto sa = try_int_value(*h, "A", "step_count");
+                const auto sb = try_int_value(*h, "B", "step_count");
+                const auto ha = try_int_value(*h, "A", "heard_frames");
+                const auto hb = try_int_value(*h, "B", "heard_frames");
+                return sa && *sa >= 3 && sb && *sb >= 3 && ha && *ha >= 2 && hb && *hb >= 2;
+            },
+            "initial bidirectional CAN between A and B");
+
+        const control::PeerInfo old_a = connected_peer_of(*h, "A");
+        const control::PeerInfo init_b = connected_peer_of(*h, "B");
+        const long old_a_pid = read_pid_file(sub / "A.pid");
+        const long b_pid = read_pid_file(sub / "B.pid");
+        const std::uint64_t old_a_gen = peer_generation_of(*h, "A", old_a.connection_id, old_a.incarnation);
+        require(old_a_gen == 1, "expected initial A generation == 1");
+        require(old_a.first_step == std::optional<SimTime>(SimTime{}), "initial A first_step must be 0");
+
+        // 2. Individually stop first-started A and confirm OS reap.
+        const SyncPeerStopResult stop_a = sync_peer_stop(dctx.controls, "A", old_a.connection_id, old_a.incarnation);
+        require(stop_a.intake.accepted_for_watch, "stop A intake rejected: " + stop_a.intake.detail);
+        require(stop_a.decision && stop_a.decision->accepted, "stop A decision rejected");
+        require(stop_a.outcome && stop_a.outcome->completion == runner::PeerStopCompletion::Stopped,
+                "stop A did not complete as Stopped");
+        eventually([&] { return !process_alive(old_a_pid); }, "OS reap of old A PID");
+        {
+            const auto a_after = find_peer_info(*h, "A");
+            require(!a_after || !a_after->connected, "stopped A must not remain connected in Hub");
+        }
+        fs::remove(sub / "A.pid", ec);
+
+        // 3. Verify B continues computing, maintains its 10 ms period, and keeps CAN TX active while A is stopped.
+        const std::int64_t b_steps_0 = int_value_of(*h, "B", "step_count");
+        const std::int64_t b_last_0 = int_value_of(*h, "B", "last_step_ms");
+        eventually(
+            [&] {
+                const auto bs = try_int_value(*h, "B", "step_count");
+                const auto bl = try_int_value(*h, "B", "last_step_ms");
+                return bs && *bs >= b_steps_0 + 5 && bl && *bl > b_last_0;
+            },
+            "B continuation while A is stopped");
+        {
+            const control::PeerInfo b_now = connected_peer_of(*h, "B");
+            const auto b_snap = h->latest("B");
+            require(b_snap != nullptr, "missing B snapshot while A was stopped");
+            const auto b_first = int_from_snapshot(b_now, *b_snap, "first_step_ms");
+            const auto b_last = int_from_snapshot(b_now, *b_snap, "last_step_ms");
+            const auto b_cnt = int_from_snapshot(b_now, *b_snap, "step_count");
+            require(b_first && *b_first == 0 && b_cnt && *b_cnt > 1 && b_last &&
+                        (*b_last - *b_first) == (*b_cnt - 1) * 10,
+                    "B did not maintain its 10 ms step period while A was stopped");
+            require(try_bool_value(*h, "B", "ecu.connected") == std::optional<bool>(true),
+                    "B ecu.connected must remain true");
+            require(try_bool_value(*h, "B", "ecu.bus.CAN0.tx") == std::optional<bool>(true),
+                    "B ecu.bus.CAN0.tx must remain true while A is stopped");
+            require(b_now.connection_id == init_b.connection_id && b_now.incarnation == init_b.incarnation,
+                    "B connection changed while A was stopped");
+            require(process_alive(b_pid), "B PID must remain alive while A is stopped");
+            require(!dctx.controls.state().paused, "FreeRun must remain unpaused while B runs");
+        }
+
+        // 4. Restart A by the same name with initial_inputs (u = 42, u-setter-marker).
+        const fs::path u_marker = sub / "A_u_writes.txt";
+        write_file_atomic(sub / "A.behaviour",
+                          "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\nrange-variables\n"
+                          "u-setter-marker " +
+                              process::shown_path(u_marker) + "\n");
+
+        const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
+        launch::detail::IndividualStartPreparation prep =
+            prepare_registered_mid_run(fixed_cfg, sub, "A", occ_b, {control::Write{"u", std::int64_t{42}}});
+        require(prep.ready() && prep.prepared.has_value() && prep.prepared->initial_inputs.has_value(),
+                "prepare_mid_run_individual_start for A restart failed: " + format_findings(prep.findings));
+        {
+            launch::detail::InitialInputsHandoff probe = *prep.prepared->initial_inputs;
+            const auto first_take = probe.take_once();
+            const auto second_take = probe.take_once();
+            require(first_take.has_value() && first_take->size() == 1 && !second_take.has_value(),
+                    "InitialInputsHandoff::take_once() must yield writes once and then empty");
+        }
+
+        const std::int64_t b_heard_before_restart = int_value_of(*h, "B", "heard_frames");
+        const SyncPeerStartResult start_a =
+            sync_peer_start(dctx.controls, make_runner_start_req(std::move(*prep.prepared), fixed_cfg, sub, occ_b));
+        require(start_a.intake.accepted_for_watch, "start A intake rejected: " + start_a.intake.detail);
+        require(start_a.decision && start_a.decision->accepted, "start A decision rejected");
+        require(start_a.outcome && start_a.outcome->completion == runner::PeerStartCompletion::Started,
+                "start A did not complete as Started: " + (start_a.outcome ? start_a.outcome->detail : "none"));
+
+        const control::PeerInfo new_a = connected_peer_of(*h, "A");
+        const long new_a_pid = read_pid_file(sub / "A.pid");
+        require(new_a.connection_id > old_a.connection_id, "new A connection_id must exceed old");
+        require(new_a.incarnation != old_a.incarnation, "new A incarnation must differ from old");
+        require(new_a_pid != old_a_pid, "new A PID must differ from old");
+        const std::uint64_t new_a_gen = peer_generation_of(*h, "A", new_a.connection_id, new_a.incarnation);
+        require(new_a_gen == old_a_gen + 1, "restarted A incarnation_generation must increment");
+
+        eventually(
+            [&] {
+                const auto sa = try_int_value(*h, "A", "step_count");
+                const auto u = try_int_value(*h, "A", "u");
+                const auto uw = try_int_value(*h, "A", "u_writes");
+                const auto ha = try_int_value(*h, "A", "heard_frames");
+                const auto hb = try_int_value(*h, "B", "heard_frames");
+                return sa && *sa >= 3 && u && *u == 42 && uw && *uw == 1 && ha && *ha >= 3 && hb &&
+                       *hb >= b_heard_before_restart + 3;
+            },
+            "restarted A initial inputs and resumed bidirectional CAN");
+        require(read_file_text(u_marker) == "1\n", "u-setter-marker expected exactly 1 initial write");
+        {
+            const control::PeerInfo refreshed_a = connected_peer_of(*h, "A");
+            require(refreshed_a.first_step.has_value() && *refreshed_a.first_step > SimTime{},
+                    "restarted A must observe non-zero first_step");
+        }
+
+        // 5. Stale write AND stale request_peer_stop targeting old (old_conn_id, old_incarnation) are BOTH rejected.
+        {
+            control::OperationRequest stale_write;
+            stale_write.writes.push_back(control::PeerWrite{"A", "u", control::Value{std::int64_t{99}}, std::nullopt});
+            stale_write.targets.push_back(control::WriteTarget{"A", old_a.incarnation, old_a.connection_id});
+            const std::uint64_t seq = h->write_bound_targets(
+                std::move(stale_write), {{"A", control::PeerTarget{old_a.connection_id, old_a.incarnation}}});
+            const auto res = h->wait_done(seq, scaled_timeout(10s));
+            require(res.has_value() && res->targets.size() == 1 &&
+                        res->targets[0].status == control::TargetStatus::Invalid &&
+                        res->targets[0].applied_writes == std::optional<std::uint32_t>(0),
+                    "stale bound write to old A must be rejected with Invalid / 0 applied");
+        }
+        {
+            const SyncPeerStopResult stale_stop =
+                sync_peer_stop(dctx.controls, "A", old_a.connection_id, old_a.incarnation);
+            require(stale_stop.intake.accepted_for_watch, "stale stop should reach watch arbitration");
+            require(stale_stop.decision && !stale_stop.decision->accepted &&
+                        stale_stop.decision->rejection == runner::PeerStopRejection::ConnectionMismatch,
+                    "stale stop targeting old A must reject with ConnectionMismatch");
+            require(stale_stop.outcome && stale_stop.outcome->completion == runner::PeerStopCompletion::Rejected,
+                    "stale stop outcome must be Rejected");
+        }
+        require(int_value_of(*h, "A", "u") == 42 && int_value_of(*h, "A", "u_writes") == 1,
+                "stale requests must not mutate new A");
+        {
+            const control::PeerInfo a_still = connected_peer_of(*h, "A");
+            require(a_still.connection_id == new_a.connection_id && a_still.incarnation == new_a.incarnation,
+                    "new A connection must remain intact after stale rejections");
+        }
+
+        // 6. Verify ecu.connected and ecu.bus.CAN0.{connected,tx,rx} are intact and functional on both A and B.
+        for (const std::string& p : {std::string("A"), std::string("B")})
+        {
+            for (const char* var : {"ecu.connected", "ecu.bus.CAN0.connected", "ecu.bus.CAN0.tx", "ecu.bus.CAN0.rx"})
+            {
+                require(try_bool_value(*h, p, var) == std::optional<bool>(true), p + "." + var + " must be true");
+            }
+        }
+        {
+            control::OperationRequest mute;
+            mute.writes.push_back(control::PeerWrite{"A", "ecu.bus.CAN0.tx", control::Value{false}, std::nullopt});
+            const auto mute_seq = h->write_bound_targets(
+                std::move(mute), {{"A", control::PeerTarget{new_a.connection_id, new_a.incarnation}}});
+            const auto mute_res = h->wait_done(mute_seq, scaled_timeout(10s));
+            require(mute_res && mute_res->targets.size() == 1 &&
+                        mute_res->targets[0].status == control::TargetStatus::Applied,
+                    "muting A.ecu.bus.CAN0.tx must apply");
+            eventually([&] { return try_bool_value(*h, "A", "ecu.bus.CAN0.tx") == std::optional<bool>(false); },
+                       "A.ecu.bus.CAN0.tx reflected false");
+
+            control::OperationRequest unmute;
+            unmute.writes.push_back(control::PeerWrite{"A", "ecu.bus.CAN0.tx", control::Value{true}, std::nullopt});
+            const auto unmute_seq = h->write_bound_targets(
+                std::move(unmute), {{"A", control::PeerTarget{new_a.connection_id, new_a.incarnation}}});
+            const auto unmute_res = h->wait_done(unmute_seq, scaled_timeout(10s));
+            require(unmute_res && unmute_res->targets.size() == 1 &&
+                        unmute_res->targets[0].status == control::TargetStatus::Applied,
+                    "unmuting A.ecu.bus.CAN0.tx must apply");
+            const std::int64_t hb_after_unmute = int_value_of(*h, "B", "heard_frames");
+            eventually(
+                [&] {
+                    const auto hb = try_int_value(*h, "B", "heard_frames");
+                    return try_bool_value(*h, "A", "ecu.bus.CAN0.tx") == std::optional<bool>(true) && hb &&
+                           *hb >= hb_after_unmute + 2;
+                },
+                "B receives CAN frames after A.ecu.bus.CAN0.tx restored");
+        }
+
+        dctx.stop();
+    });
+
+    // 7. Focused sub-step on a real control::Hub distinguishing same-generation reconnect vs new-generation restart.
+    {
+        struct NoopLink final : control::AgentLink
+        {
+            bool send(const control::Command&) override { return true; }
+            void close() override {}
+        };
+        control::Hub local_hub;
+        local_hub.retain_incarnation_history("A");
+        require(local_hub.expect_late_join("A"), "expect_late_join on registered peer must succeed");
+
+        control::PeerHello h1;
+        h1.participant = "A";
+        h1.incarnation = "inc-1";
+        h1.virtual_time = true;
+        h1.step = 10ms;
+        h1.sample_period = 10ms;
+        h1.max_pending = 8;
+        const control::ConnectionId c1 = local_hub.agent_connected(h1, std::make_shared<NoopLink>());
+        local_hub.agent_values(c1, control::Snapshot{SimTime{805ms}, 1, {}});
+        const std::uint64_t g1 = peer_generation_of(local_hub, "A", c1, "inc-1");
+        require(g1 == 1, "first generation must be 1");
+        require(connected_peer_of(local_hub, "A").first_step == std::optional<SimTime>(SimTime{805ms}),
+                "first_step must latch on seq==1");
+
+        local_hub.agent_disconnected(c1);
+        const control::ConnectionId c2 = local_hub.agent_connected(h1, std::make_shared<NoopLink>());
+        require(c2 > c1, "reconnect connection_id must increase");
+        require(peer_generation_of(local_hub, "A", c2, "inc-1") == g1,
+                "same-incarnation reconnect must keep incarnation_generation");
+        require(connected_peer_of(local_hub, "A").first_step == std::optional<SimTime>(SimTime{805ms}),
+                "same-incarnation reconnect must preserve first_step");
+
+        control::PeerHello h2 = h1;
+        h2.incarnation = "inc-2";
+        const control::ConnectionId c3 = local_hub.agent_connected(h2, std::make_shared<NoopLink>());
+        require(c3 > c2, "restart connection_id must increase");
+        require(peer_generation_of(local_hub, "A", c3, "inc-2") == g1 + 1,
+                "new incarnation must increment incarnation_generation");
+        require(!connected_peer_of(local_hub, "A").first_step.has_value(),
+                "new incarnation must clear first_step until its own seq==1 arrives");
+    }
+}
+
+// ============================================================================
+// Part 2: Defined standby mid-run late-join, initial individual A with [A, B]
+// fixed_config-only peer B rejection (0 spawns, A unaffected), A same-name
+// restart, and unregistered initial individual Diag same-name restart.
+// ============================================================================
+void standby_late_join_initial_individual_restart_and_fixed_config_rejection(const fs::path& ecu, const fs::path&,
+                                                                             const fs::path& dir)
+{
+    std::error_code ec;
+
+    // (a) Defined standby (enabled: false) ECU mid-run late-join.
+    {
+        const TempDir sub_dir(dir, "standby_late_join");
+        const fs::path& sub = sub_dir.path;
+        InvocationTracker tracker(sub / "invocations");
+        tracker.enable_in(sub);
+
+        write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\n");
+        write_file_atomic(sub / "Standby.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\n");
+        write_sim_yaml(sub, ecu, {{"B"}, {"Standby", /*enabled=*/false}}, {"CAN0"});
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const config::SimulationConfig& fixed_cfg = checked.config;
+
+        run_file_with_driver(sim_of(sub), "standby", [&](DriverContext& dctx) {
+            const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+            eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 5; },
+                       "standby: B initial steps");
+            require(tracker.count("Standby", "spawn") == 0,
+                    "standby ECU must have 0 spawns before mid-run start request");
+
+            const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
+            start_registered_peer(dctx.controls, fixed_cfg, sub, "Standby", occ_b, "standby");
+            require(tracker.count("Standby", "spawn") == 1, "standby ECU must be spawned exactly once");
+
+            eventually(
+                [&] {
+                    const auto ss = try_int_value(*h, "Standby", "step_count");
+                    const auto hs = try_int_value(*h, "Standby", "heard_frames");
+                    const auto hb = try_int_value(*h, "B", "heard_frames");
+                    return ss && *ss >= 3 && hs && *hs >= 2 && hb && *hb >= 2;
+                },
+                "standby ECU exchanges CAN with B");
+            const control::PeerInfo standby_info = connected_peer_of(*h, "Standby");
+            require(standby_info.first_step.has_value() && *standby_info.first_step > SimTime{},
+                    "standby ECU must observe non-zero first_step");
+            require(int_value_of(*h, "Standby", "first_step_ms") > 0, "Standby first_step_ms must be > 0");
+
+            dctx.stop();
+        });
+    }
+
+    // (b) run_initial_individual_peer(A) with vehicle config [A, B]:
+    //     - Requesting mid-run start of B rejects with UnknownParticipant, 0 spawns of B, A unaffected.
+    //     - Stop A individually -> same-name restart A succeeds & steps cleanly.
+    {
+        const TempDir sub_dir(dir, "initial_individual_fixed_config");
+        const fs::path& sub = sub_dir.path;
+        InvocationTracker tracker(sub / "invocations");
+        tracker.enable_in(sub);
+
+        write_file_atomic(sub / "A.behaviour", "pid\ntalk CAN0\nstep-variables\n");
+        write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nstep-variables\n");
+        write_sim_yaml(sub, ecu, {{"A"}, {"B"}}, {"CAN0"});
+
+        launch::detail::IndividualStartRequest init_req;
+        init_req.current_manager_id = "mgr-1";
+        init_req.expected_manager_id = "mgr-1";
+        init_req.vehicle_config_path = process::shown_path(sub / "sim.yaml");
+        init_req.registered_name = "A";
+        init_req.describe_timeout = scaled_timeout(15s);
+
+        launch::RunRequest run_req;
+        run_req.intent.start_paused = false;
+        run_req.host.log_dir = process::shown_path(sub / "logs");
+
+        std::mutex fixed_mu;
+        std::optional<config::SimulationConfig> fixed_cfg;
+        std::map<std::string, config::ParticipantResult> init_results;
+        fs::path fixed_base;
+        launch::detail::IndividualInitialRunOptions init_opts;
+        init_opts.before_revalidate = [&](const launch::detail::PreparedIndividualPeer& p) {
+            const std::lock_guard lock(fixed_mu);
+            fixed_cfg = p.run_fixed_config;
+            init_results[p.effective_participant.name] = p.result;
+            fixed_base = p.run_participant_base;
+        };
+
+        const auto init_res = run_with_driver(
+            /*start_paused=*/false, /*control_server=*/false,
+            [&](runner::RunObservers& obs, launch::RunLent& lent) {
+                return launch::detail::run_initial_individual_peer(init_req, run_req, obs, lent, {}, init_opts);
+            },
+            [&](DriverContext& dctx) {
+                const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+                eventually([&] { return try_int_value(*h, "A", "step_count").value_or(0) >= 3; },
+                           "initial individual A stepping");
+                require(tracker.count("B", "spawn") == 0, "B must have 0 spawns during initial A run");
+
+                config::SimulationConfig cfg_copy;
+                std::map<std::string, config::ParticipantResult> res_copy;
+                fs::path base_copy;
+                {
+                    const std::lock_guard lock(fixed_mu);
+                    require(fixed_cfg.has_value(), "run_fixed_config missing");
+                    cfg_copy = *fixed_cfg;
+                    res_copy = init_results;
+                    base_copy = fixed_base;
+                }
+
+                const control::PeerInfo old_a = connected_peer_of(*h, "A");
+                const long old_a_pid = read_pid_file(sub / "A.pid");
+                const std::int64_t a_steps_before_b = int_value_of(*h, "A", "step_count");
+
+                const auto occ_a = occupants_of(cfg_copy, res_copy, {"A"});
+                auto prep_b = prepare_registered_mid_run(cfg_copy, base_copy, "B", occ_a);
+                require(prep_b.ready() && prep_b.prepared.has_value(),
+                        "prepare B from fixed_config must succeed so Runner slot boundary is exercised: " +
+                            format_findings(prep_b.findings));
+                const SyncPeerStartResult start_b = sync_peer_start(
+                    dctx.controls, make_runner_start_req(std::move(*prep_b.prepared), cfg_copy, base_copy, occ_a));
+                require(start_b.intake.accepted_for_watch, "start B should reach watch arbitration");
+                require(start_b.decision && !start_b.decision->accepted &&
+                            start_b.decision->rejection == runner::PeerStartRejection::UnknownParticipant,
+                        "fixed_config-only peer B must be rejected with UnknownParticipant");
+                require(start_b.outcome && start_b.outcome->completion == runner::PeerStartCompletion::Rejected,
+                        "fixed_config-only peer B outcome must be Rejected");
+                require(tracker.count("B", "spawn") == 0, "fixed_config-only peer B must have 0 spawns");
+
+                eventually([&] { return try_int_value(*h, "A", "step_count").value_or(0) >= a_steps_before_b + 3; },
+                           "A continues unaffected after B rejection");
+                {
+                    const control::PeerInfo a_now = connected_peer_of(*h, "A");
+                    require(a_now.connection_id == old_a.connection_id && a_now.incarnation == old_a.incarnation,
+                            "A connection must remain unchanged after B rejection");
+                }
+
+                const SyncPeerStopResult stop_a =
+                    sync_peer_stop(dctx.controls, "A", old_a.connection_id, old_a.incarnation);
+                require(stop_a.outcome && stop_a.outcome->completion == runner::PeerStopCompletion::Stopped,
+                        "individual stop of A failed");
+                eventually([&] { return !process_alive(old_a_pid); }, "OS reap of A");
+                eventually([&] { return dctx.controls.state().paused; }, "0-ECU pause after stopping sole A");
+                fs::remove(sub / "A.pid", ec);
+
+                start_registered_peer(dctx.controls, cfg_copy, base_copy, "A", {}, "same-name restart A");
+                const control::PeerInfo new_a = connected_peer_of(*h, "A");
+                require(new_a.connection_id > old_a.connection_id && new_a.incarnation != old_a.incarnation,
+                        "restarted A must have new connection_id and incarnation");
+
+                apply_time_cmd(dctx.controls, runner::Command::make("resume"), "resume after A restart");
+                eventually([&] { return try_int_value(*h, "A", "step_count").value_or(0) >= 3; },
+                           "restarted A steps cleanly");
+                require(read_pid_file(sub / "A.pid") != old_a_pid, "restarted A must have a new PID");
+
+                dctx.stop();
+            });
+        require(init_res.report.ok(), "initial individual A run failed: " + init_res.report.message());
+    }
+
+    // (c) Unregistered initial individual Diag -> stop Diag -> same-name restart Diag -> steps cleanly.
+    {
+        const TempDir sub_dir(dir, "initial_unregistered_diag");
+        const fs::path& sub = sub_dir.path;
+
+        write_file_atomic(sub / "Diag.behaviour", "pid\ntalk CAN0\nstep-variables\n");
+        const fs::path diag_yaml = sub / "diag.yaml";
+        write_file_atomic(diag_yaml,
+                          "vehicle_sil_peer: 1\n"
+                          "name: Diag\n"
+                          "command: [" +
+                              yaml_quote(process::shown_path(ecu)) + "]\n");
+
+        launch::detail::IndividualStartRequest init_req;
+        init_req.current_manager_id = "mgr-1";
+        init_req.expected_manager_id = "mgr-1";
+        init_req.unregistered_peer_path = process::shown_path(diag_yaml);
+        init_req.describe_timeout = scaled_timeout(15s);
+
+        launch::RunRequest run_req;
+        run_req.intent.start_paused = false;
+        run_req.host.log_dir = process::shown_path(sub / "logs");
+
+        std::mutex orig_mu;
+        std::optional<config::SimulationConfig> fixed_cfg;
+        std::optional<config::detail::UnregisteredPeerOrigin> origin;
+        fs::path fixed_base;
+        std::vector<config::detail::BusAssignment> resolved_assignments;
+        launch::detail::IndividualInitialRunOptions init_opts;
+        init_opts.before_revalidate = [&](const launch::detail::PreparedIndividualPeer& p) {
+            const std::lock_guard lock(orig_mu);
+            fixed_cfg = p.run_fixed_config;
+            origin = p.unregistered_origin;
+            fixed_base = p.run_participant_base;
+            resolved_assignments = p.resolved_assignments;
+        };
+
+        const auto init_res = run_with_driver(
+            /*start_paused=*/false, /*control_server=*/false,
+            [&](runner::RunObservers& obs, launch::RunLent& lent) {
+                return launch::detail::run_initial_individual_peer(init_req, run_req, obs, lent, {}, init_opts);
+            },
+            [&](DriverContext& dctx) {
+                const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+                eventually([&] { return try_int_value(*h, "Diag", "step_count").value_or(0) >= 3; },
+                           "unregistered Diag initial steps");
+
+                const control::PeerInfo old_diag = connected_peer_of(*h, "Diag");
+                const long old_diag_pid = read_pid_file(sub / "Diag.pid");
+
+                const SyncPeerStopResult stop_diag =
+                    sync_peer_stop(dctx.controls, "Diag", old_diag.connection_id, old_diag.incarnation);
+                require(stop_diag.outcome && stop_diag.outcome->completion == runner::PeerStopCompletion::Stopped,
+                        "individual stop of Diag failed");
+                eventually([&] { return !process_alive(old_diag_pid); }, "OS reap of Diag");
+                eventually([&] { return dctx.controls.state().paused; }, "0-ECU pause after stopping Diag");
+                fs::remove(sub / "Diag.pid", ec);
+
+                config::SimulationConfig cfg_copy;
+                std::vector<config::detail::UnregisteredPeerOrigin> hist;
+                fs::path base_copy;
+                std::vector<config::detail::BusAssignment> assigns;
+                {
+                    const std::lock_guard lock(orig_mu);
+                    require(fixed_cfg.has_value() && origin.has_value(), "Diag fixed config/origin missing");
+                    cfg_copy = *fixed_cfg;
+                    hist.push_back(*origin);
+                    base_copy = fixed_base;
+                    assigns = resolved_assignments;
+                }
+
+                launch::detail::IndividualStartRequest restart_prep_req;
+                restart_prep_req.current_manager_id = "mgr-1";
+                restart_prep_req.expected_manager_id = "mgr-1";
+                restart_prep_req.current_run_id = std::string("run-1");
+                restart_prep_req.expected_run_id = std::string("run-1");
+                restart_prep_req.run_config = &cfg_copy;
+                restart_prep_req.run_participant_base = base_copy;
+                restart_prep_req.unregistered_peer_path = process::shown_path(diag_yaml);
+                restart_prep_req.unregistered_history = hist;
+                restart_prep_req.explicit_assignments = assigns;
+                restart_prep_req.describe_timeout = scaled_timeout(15s);
+
+                auto prep_diag = launch::detail::prepare_mid_run_individual_start(std::move(restart_prep_req));
+                require(prep_diag.ready() && prep_diag.prepared.has_value(),
+                        "prepare same-name restart of unregistered Diag failed");
+                const SyncPeerStartResult restart_diag = sync_peer_start(
+                    dctx.controls,
+                    make_runner_start_req(std::move(*prep_diag.prepared), cfg_copy, base_copy, {}, std::move(hist)));
+                require(restart_diag.outcome && restart_diag.outcome->completion == runner::PeerStartCompletion::Started,
+                        "same-name restart of Diag failed: " +
+                            (restart_diag.outcome ? restart_diag.outcome->detail : "none"));
+                const control::PeerInfo new_diag = connected_peer_of(*h, "Diag");
+                require(new_diag.connection_id > old_diag.connection_id && new_diag.incarnation != old_diag.incarnation,
+                        "restarted Diag must have new connection_id and incarnation");
+
+                apply_time_cmd(dctx.controls, runner::Command::make("resume"), "resume after Diag restart");
+                eventually([&] { return try_int_value(*h, "Diag", "step_count").value_or(0) >= 3; },
+                           "restarted Diag steps cleanly");
+                require(read_pid_file(sub / "Diag.pid") != old_diag_pid, "restarted Diag must have new PID");
+
+                dctx.stop();
+            });
+        require(init_res.report.ok(), "initial unregistered Diag run failed: " + init_res.report.message());
+    }
+}
+
+// ============================================================================
+// Part 3: Pre-spawn capability rejections (0 spawns), mid-run failure local
+// reaping & retries (exit-before-start, wire VersionMismatch, fault-scoped
+// stall-in-comm-ready), Paused & 0-ECU Pause late-join + pre-first-step Stop
+// without forcing Resume, whole-run Stop race, and preceding required-ECU fault.
+// ============================================================================
+void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    std::error_code ec;
+
+    // (a) + (b1-b3) Capability rejections (0 spawns) and local reaping/retry for exit-before-start + wire VersionMismatch.
+    {
+        const TempDir sub_dir(dir, "capability_and_retry");
+        const fs::path& sub = sub_dir.path;
+        InvocationTracker tracker(sub / "invocations");
+        tracker.enable_in(sub);
+
+        write_file_atomic(sub / "B.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "OldEcu.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "NoLjEcu.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "Flaky.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "test-ecu-old", "OldEcu\n");
+        write_sim_yaml(sub, ecu,
+                       {{"B"},
+                        {"OldEcu", /*enabled=*/false},
+                        {"NoLjEcu", /*enabled=*/false},
+                        {"Flaky", /*enabled=*/false}});
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const config::SimulationConfig& fixed_cfg = checked.config;
+
+        run_file_with_driver(sim_of(sub), "capability/retry", [&](DriverContext& dctx) {
+            const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+            eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "cap/retry: B running");
+            const control::PeerInfo init_b = connected_peer_of(*h, "B");
+            const long b_pid = read_pid_file(sub / "B.pid");
+            const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
+
+            // Helper for capability rejection checks (prepare rejected + direct Runner Rejected/UnsupportedTarget + 0 spawns).
+            const auto verify_unsupported = [&](std::size_t idx, const std::string& name, const std::string& label) {
+                auto prep = prepare_registered_mid_run(fixed_cfg, sub, name, occ_b);
+                require(!prep.ready() && prep.status == config::detail::IndividualStartStatus::Rejected,
+                        label + " must be rejected by prepare_mid_run_individual_start");
+
+                config::ParticipantConfig cfg = fixed_cfg.participants[idx];
+                cfg.enabled = true;
+                auto described = launch::detail::describe_single_participant(
+                    cfg, sub, launch::describe_by_running(scaled_timeout(15s), sub));
+                require(described.result.status == config::ParticipantStatus::Described,
+                        label + " live describe should succeed");
+
+                runner::PeerStartRequest direct;
+                direct.participant = name;
+                direct.effective_participant = cfg;
+                direct.result = described.result;
+                direct.working_directory = process::shown_path(sub);
+                const SyncPeerStartResult r = sync_peer_start(dctx.controls, std::move(direct));
+                require(r.decision && !r.decision->accepted &&
+                            r.decision->rejection == runner::PeerStartRejection::UnsupportedTarget,
+                        "Runner must reject " + label + " with UnsupportedTarget");
+                require(r.outcome && r.outcome->completion == runner::PeerStartCompletion::Rejected,
+                        label + " outcome must be Rejected");
+                require(tracker.count(name, "spawn") == 0, label + " must have 0 spawns");
+            };
+
+            // (a1) Old binary (test-ecu-old).
+            verify_unsupported(1, "OldEcu", "test-ecu-old");
+
+            // (a2) Non-late-join binary (test-ecu-describe-control silkit 2).
+            write_file_atomic(sub / "test-ecu-describe-control", "silkit 2\n");
+            try
+            {
+                verify_unsupported(2, "NoLjEcu", "non-late-join binary");
+            }
+            catch (...)
+            {
+                fs::remove(sub / "test-ecu-describe-control", ec);
+                throw;
+            }
+            fs::remove(sub / "test-ecu-describe-control", ec);
+
+            // (b1) exit-before-start 7 -> locally reaped, B unaffected.
+            {
+                write_file_atomic(sub / "Flaky.behaviour", "exit-before-start 7\npid\nstep-variables\n");
+                auto prep = prepare_registered_mid_run(fixed_cfg, sub, "Flaky", occ_b);
+                require(prep.ready() && prep.prepared.has_value(), "prepare Flaky exit-before-start failed");
+                const std::int64_t b_steps_0 = int_value_of(*h, "B", "step_count");
+                const SyncPeerStartResult r = sync_peer_start(
+                    dctx.controls, make_runner_start_req(std::move(*prep.prepared), fixed_cfg, sub, occ_b));
+                require(r.decision && r.decision->accepted, "exit-before-start should be accepted for spawn");
+                require(r.outcome && r.outcome->completion == runner::PeerStartCompletion::Failed,
+                        "exit-before-start must complete as Failed");
+                require(r.outcome->exit.has_value() && r.outcome->exit->code == 7,
+                        "exit-before-start must preserve exit code 7");
+                const auto spawns = tracker.matching("Flaky", "spawn");
+                require(spawns.size() == 1, "expected 1 Flaky spawn for exit-before-start");
+                eventually([&] { return !process_alive(spawns.back().pid); }, "reap of exit-before-start Flaky");
+                eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= b_steps_0 + 3; },
+                           "B unaffected by Flaky exit-before-start");
+            }
+
+            // (b2) wire VersionMismatch -> locally reaped, B unaffected.
+            {
+                write_file_atomic(sub / "Flaky.behaviour", "wrong-wire-version\npid\nstep-variables\n");
+                auto prep = prepare_registered_mid_run(fixed_cfg, sub, "Flaky", occ_b);
+                require(prep.ready() && prep.prepared.has_value(), "prepare Flaky wrong-wire-version failed");
+                const std::int64_t b_steps_0 = int_value_of(*h, "B", "step_count");
+                const SyncPeerStartResult r = sync_peer_start(
+                    dctx.controls, make_runner_start_req(std::move(*prep.prepared), fixed_cfg, sub, occ_b));
+                require(r.decision && r.decision->accepted, "wrong-wire-version should be accepted for spawn");
+                require(r.outcome && r.outcome->completion == runner::PeerStartCompletion::Failed,
+                        "wrong-wire-version must complete as Failed");
+                require(r.outcome->detail.find("version mismatch") != std::string::npos,
+                        "wrong-wire-version detail should mention version mismatch, got: " + r.outcome->detail);
+                const auto spawns = tracker.matching("Flaky", "spawn");
+                require(spawns.size() == 2, "expected 2 Flaky spawns after wrong-wire-version");
+                eventually([&] { return !process_alive(spawns.back().pid); }, "reap of wrong-wire-version Flaky");
+                eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= b_steps_0 + 3; },
+                           "B unaffected by Flaky wrong-wire-version");
+            }
+
+            // (b3) Retry Flaky with healthy behaviour -> succeeds cleanly alongside B.
+            {
+                write_file_atomic(sub / "Flaky.behaviour", "pid\nstep-variables\n");
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "Flaky", occ_b, "Flaky retry");
+                eventually([&] { return try_int_value(*h, "Flaky", "step_count").value_or(0) >= 3; },
+                           "Flaky retry stepping");
+                const control::PeerInfo b_now = connected_peer_of(*h, "B");
+                require(b_now.connection_id == init_b.connection_id && b_now.incarnation == init_b.incarnation &&
+                            process_alive(b_pid),
+                        "B must remain intact across all Flaky failures and retry");
+            }
+
+            dctx.stop();
+        });
+    }
+
+    // (b4) Fault-scoped start_timeout_ms: stall-in-comm-ready locally reaps without hurting B, then retry succeeds.
+    {
+        const TempDir sub_dir(dir, "stall_timeout_retry");
+        const fs::path& sub = sub_dir.path;
+        InvocationTracker tracker(sub / "invocations");
+        tracker.enable_in(sub);
+
+        write_file_atomic(sub / "B.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "Stall.behaviour", "stall-in-comm-ready\npid\nstep-variables\n");
+        write_sim_yaml(sub, ecu, {{"B"}, {"Stall", /*enabled=*/false}});
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const config::SimulationConfig& fixed_cfg = checked.config;
+
+        launch::RunRequest asked = sim_of(sub);
+        // Scoped exclusively to this timeout-fault test with headroom for loaded/MSYS2/TSan hosts.
+        asked.host.start_timeout_ms = scaled_timeout(5000ms).count();
+
+        run_file_with_driver(asked, "stall timeout/retry", [&](DriverContext& dctx) {
+            const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+            eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "stall test: B running");
+            const control::PeerInfo init_b = connected_peer_of(*h, "B");
+            const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
+
+            auto prep_stall = prepare_registered_mid_run(fixed_cfg, sub, "Stall", occ_b);
+            require(prep_stall.ready() && prep_stall.prepared.has_value(), "prepare Stall failed");
+            const SyncPeerStartResult r_stall = sync_peer_start(
+                dctx.controls, make_runner_start_req(std::move(*prep_stall.prepared), fixed_cfg, sub, occ_b));
+            require(r_stall.decision && r_stall.decision->accepted, "Stall should be accepted for spawn");
+            require(r_stall.outcome && r_stall.outcome->completion == runner::PeerStartCompletion::Failed,
+                    "stall-in-comm-ready must fail by start_timeout_ms");
+            const auto spawns = tracker.matching("Stall", "spawn");
+            require(spawns.size() == 1, "expected 1 Stall spawn");
+            eventually([&] { return !process_alive(spawns.back().pid); }, "OS reap of stalled Stall");
+
+            const std::int64_t b_steps_0 = int_value_of(*h, "B", "step_count");
+            eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= b_steps_0 + 3; },
+                       "B unaffected after Stall timeout reap");
+
+            write_file_atomic(sub / "Stall.behaviour", "pid\nstep-variables\n");
+            start_registered_peer(dctx.controls, fixed_cfg, sub, "Stall", occ_b, "Stall retry");
+            eventually([&] { return try_int_value(*h, "Stall", "step_count").value_or(0) >= 3; },
+                       "Stall retry stepping");
+            const control::PeerInfo b_now = connected_peer_of(*h, "B");
+            require(b_now.connection_id == init_b.connection_id && b_now.incarnation == init_b.incarnation,
+                    "B connection changed during Stall timeout/retry");
+
+            dctx.stop();
+        });
+    }
+
+    // (c) Paused AND 0-ECU Pause mid-run late-join + pre-first-step individual Stop WITHOUT forcing Resume.
+    {
+        const TempDir sub_dir(dir, "paused_and_zero_ecu_pause");
+        const fs::path& sub = sub_dir.path;
+        InvocationTracker tracker(sub / "invocations");
+        tracker.enable_in(sub);
+
+        write_file_atomic(sub / "B.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "Late.behaviour", "pid\nstep-variables\n");
+        write_sim_yaml(sub, ecu, {{"B"}, {"Late", /*enabled=*/false}}, {}, /*time_step_ms=*/10);
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const config::SimulationConfig& fixed_cfg = checked.config;
+
+        run_file_with_driver(sim_of(sub, /*start_paused=*/true), "paused/0-ECU pause", [&](DriverContext& dctx) {
+            struct PeerHoldGuard
+            {
+                std::atomic<bool> comm_ready{false};
+                std::optional<ParticipantRuntime> peer_hold;
+                std::thread hold_starter;
+
+                void release() noexcept
+                {
+                    if (peer_hold)
+                    {
+                        try
+                        {
+                            static_cast<void>(peer_hold->complete_communication_ready());
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
+                    if (hold_starter.joinable())
+                    {
+                        hold_starter.join();
+                    }
+                    if (peer_hold)
+                    {
+                        try
+                        {
+                            peer_hold->stop("release pre-first-step hold");
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
+                    peer_hold.reset();
+                }
+
+                ~PeerHoldGuard() noexcept { release(); }
+            } hold_guard;
+
+            const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+            require(dctx.controls.time().wait_paused(scaled_timeout(30s)) == std::optional<SimTime>(SimTime{}),
+                    "paused test: initial pause at 0");
+            run_until_and_wait_paused(dctx.controls, 50, "paused test: advance to 50ms");
+            eventually([&] { return try_int_value(*h, "B", "last_step_ms").value_or(-1) >= 50; },
+                       "paused test: B reached 50ms");
+
+            // Read the active run's registry URI from B's recorded spawn arguments so a test-only
+            // autonomous virtual-time participant held in CommunicationInitialized keeps SIL Kit
+            // from immediately granting Late's first step at 50ms while paused.
+            std::string run_registry_uri;
+            {
+                const auto spawns = tracker.matching("B", "spawn");
+                require(!spawns.empty(), "paused test: missing B spawn record");
+                const auto& args = spawns.front().args;
+                for (std::size_t i = 0; i + 1 < args.size(); ++i)
+                {
+                    if (args[i] == "--registry-uri")
+                    {
+                        run_registry_uri = args[i + 1];
+                        break;
+                    }
+                }
+                require(!run_registry_uri.empty(), "paused test: missing --registry-uri in B args");
+            }
+
+            {
+                ParticipantRuntimeOptions hold_opts;
+                hold_opts.participant_name = "PeerHold";
+                hold_opts.registry_uri = run_registry_uri;
+                hold_opts.lifecycle_mode = LifecycleMode::Autonomous;
+                hold_opts.virtual_time = VirtualTimeOptions{.step = 10ms};
+                hold_guard.peer_hold.emplace(std::move(hold_opts));
+                hold_guard.peer_hold->set_step_handler([](SimTime, SimDuration) {});
+                hold_guard.peer_hold->set_communication_ready_handler_async(
+                    [&] { hold_guard.comm_ready.store(true, std::memory_order_release); });
+                hold_guard.hold_starter = std::thread([&] {
+                    try
+                    {
+                        hold_guard.peer_hold->start(scaled_timeout(30s));
+                    }
+                    catch (...)
+                    {
+                    }
+                });
+                eventually([&] { return hold_guard.comm_ready.load(std::memory_order_acquire); },
+                           "paused test: PeerHold reached CommunicationInitialized");
+            }
+
+            // (c1) Paused (with B running) late-join Late + pre-first-step individual Stop without forcing Resume.
+            const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
+            {
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "Late", occ_b, "paused test");
+                const runner::RunState st = dctx.controls.state();
+                require(st.paused && st.paused_at_ns == std::optional<std::int64_t>(50'000'000),
+                        "paused test: mid-run late-join must not force Resume or advance now");
+
+                const control::PeerInfo late_info = connected_peer_of(*h, "Late");
+                require(late_info.first_step_origin == control::FirstStepOrigin::Unknown,
+                        "paused test: Late must have FirstStepOrigin::Unknown");
+                require(!late_info.first_step.has_value(),
+                        "paused test: Late first_step must remain unobserved while paused pre-first-step");
+
+                const SyncPeerStopResult stop_late =
+                    sync_peer_stop(dctx.controls, "Late", late_info.connection_id, late_info.incarnation);
+                require(stop_late.outcome && stop_late.outcome->completion == runner::PeerStopCompletion::Stopped,
+                        "paused test: pre-first-step Stop of Late failed");
+                const runner::RunState st_after = dctx.controls.state();
+                require(st_after.paused && st_after.paused_at_ns == std::optional<std::int64_t>(50'000'000),
+                        "paused test: pre-first-step Stop must keep paused at 50ms");
+            }
+
+            // (c2) Stop B -> 0-ECU Pause at 50ms -> late-join Late -> pre-first-step Stop -> restart Late & step.
+            {
+                const control::PeerInfo b_info = connected_peer_of(*h, "B");
+                const SyncPeerStopResult stop_b =
+                    sync_peer_stop(dctx.controls, "B", b_info.connection_id, b_info.incarnation);
+                require(stop_b.outcome && stop_b.outcome->completion == runner::PeerStopCompletion::Stopped,
+                        "0-ECU pause: stop B failed");
+
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "Late", {}, "0-ECU pause");
+                const runner::RunState st1 = dctx.controls.state();
+                require(st1.paused && st1.paused_at_ns == std::optional<std::int64_t>(50'000'000),
+                        "0-ECU pause: late-join must keep paused at 50ms");
+                const control::PeerInfo late1 = connected_peer_of(*h, "Late");
+                require(!late1.first_step.has_value(),
+                        "0-ECU pause: Late first_step must remain unobserved pre-first-step");
+
+                const SyncPeerStopResult stop1 =
+                    sync_peer_stop(dctx.controls, "Late", late1.connection_id, late1.incarnation);
+                require(stop1.outcome && stop1.outcome->completion == runner::PeerStopCompletion::Stopped,
+                        "0-ECU pause: pre-first-step Stop failed");
+
+                hold_guard.release();
+
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "Late", {}, "0-ECU pause #2");
+                step_and_wait_paused(dctx.controls, 10, 60, "0-ECU pause: step Late to 60ms");
+                eventually(
+                    [&] {
+                        const auto info = find_peer_info(*h, "Late");
+                        return info && info->first_step.has_value() &&
+                               try_int_value(*h, "Late", "last_step_ms") == std::optional<std::int64_t>(60);
+                    },
+                    "0-ECU pause: Late executes cleanly through 60ms");
+            }
+
+            hold_guard.release();
+            dctx.stop();
+        });
+    }
+
+    // (d1) Whole-run Stop race: in-flight mid-run start -> HandedOver; post-stop request -> NotRunning.
+    {
+        const TempDir sub_dir(dir, "whole_run_stop_race");
+        const fs::path& sub = sub_dir.path;
+
+        const fs::path gate_connect = sub / "never_released_connect.go";
+        write_file_atomic(sub / "B.behaviour", "pid\nstep-variables\n");
+        write_file_atomic(sub / "Late.behaviour",
+                          "wait-file-before-connect " + process::shown_path(gate_connect) + "\npid\nstep-variables\n");
+        write_sim_yaml(sub, ecu, {{"B"}, {"Late", /*enabled=*/false}});
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const config::SimulationConfig& fixed_cfg = checked.config;
+
+        run_file_with_driver(sim_of(sub), "whole-run stop race", [&](DriverContext& dctx) {
+            const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+            eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "stop race: B running");
+            const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
+            auto prep = prepare_registered_mid_run(fixed_cfg, sub, "Late", occ_b);
+            require(prep.ready() && prep.prepared.has_value(), "stop race: prepare Late failed");
+
+            auto dec_p = std::make_shared<std::promise<runner::PeerStartDecision>>();
+            auto dec_f = dec_p->get_future();
+            auto out_p = std::make_shared<std::promise<runner::PeerStartOutcome>>();
+            auto out_f = out_p->get_future();
+
+            runner::PeerStartRequest req = make_runner_start_req(std::move(*prep.prepared), fixed_cfg, sub, occ_b);
+            req.on_decision = [dec_p](const runner::PeerStartDecision& d) { dec_p->set_value(d); };
+            req.on_complete = [out_p](const runner::PeerStartOutcome& o) { out_p->set_value(o); };
+
+            const runner::PeerStartIntake intake = dctx.controls.request_peer_start(std::move(req));
+            require(intake.accepted_for_watch, "stop race: intake rejected");
+            require(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready,
+                    "stop race: timed out waiting for Late decision");
+            require(dec_f.get().accepted, "stop race: Late must be accepted before global stop");
+
+            dctx.stop();
+
+            require(out_f.wait_for(scaled_timeout(30s)) == std::future_status::ready,
+                    "stop race: timed out waiting for Late HandedOver outcome");
+            const runner::PeerStartOutcome outcome = out_f.get();
+            require(outcome.completion == runner::PeerStartCompletion::HandedOver,
+                    "stop race: in-flight start must complete as HandedOver");
+
+            runner::PeerStartRequest late_req;
+            late_req.participant = "Late";
+            const runner::PeerStartIntake after_stop = dctx.controls.request_peer_start(std::move(late_req));
+            require(!after_stop.accepted_for_watch && after_stop.rejection == runner::PeerStartRejection::NotRunning,
+                    "post-stop peer start must reject with NotRunning");
+        });
+    }
+
+    // (d2) Preceding required-ECU fault (exit-on-file) -> PrecedingFault, 0 spawns of Late, failed_participant preserved.
+    {
+        const TempDir sub_dir(dir, "preceding_required_fault");
+        const fs::path& sub = sub_dir.path;
+        InvocationTracker tracker(sub / "invocations");
+        tracker.enable_in(sub);
+
+        const fs::path crash_req = sub / "crash_req.go";
+        write_file_atomic(sub / "Req.behaviour",
+                          "pid\nstep-variables\nexit-on-file " + process::shown_path(crash_req) + " 42\n");
+        write_file_atomic(sub / "Late.behaviour", "pid\nstep-variables\n");
+        write_sim_yaml(sub, ecu, {{"Req", /*enabled=*/true, /*required=*/true}, {"Late", /*enabled=*/false}});
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const config::SimulationConfig& fixed_cfg = checked.config;
+
+        const launch::RunReport report = run_file_with_driver(
+            sim_of(sub), "preceding fault",
+            [&](DriverContext& dctx) {
+                const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
+                eventually([&] { return try_int_value(*h, "Req", "step_count").value_or(0) >= 3; },
+                           "preceding fault: Req running");
+
+                const auto occ_req = occupants_of(fixed_cfg, checked.results, {"Req"});
+                auto prep = prepare_registered_mid_run(fixed_cfg, sub, "Late", occ_req);
+                require(prep.ready() && prep.prepared.has_value(), "preceding fault: prepare Late failed");
+
+                runner::PeerStartRequest req =
+                    make_runner_start_req(std::move(*prep.prepared), fixed_cfg, sub, occ_req);
+                auto orig_before_spawn = std::move(req.before_spawn);
+                req.before_spawn = [orig_before_spawn = std::move(orig_before_spawn), crash_req,
+                                    h]() -> runner::PeerStartRevalidation {
+                    write_file_atomic(crash_req, "crash\n");
+                    eventually(
+                        [&] {
+                            const auto info = find_peer_info(*h, "Req");
+                            return !info || !info->connected;
+                        },
+                        "Hub observes Req disconnected");
+                    return orig_before_spawn ? orig_before_spawn() : runner::PeerStartRevalidation{.ok = true};
+                };
+
+                const SyncPeerStartResult r = sync_peer_start(dctx.controls, std::move(req));
+                require(r.intake.accepted_for_watch, "preceding fault: intake should accept for watch");
+                require(r.decision && !r.decision->accepted &&
+                            r.decision->rejection == runner::PeerStartRejection::PrecedingFault,
+                        "preceding fault must reject Late with PrecedingFault");
+                require(r.outcome && r.outcome->completion == runner::PeerStartCompletion::Rejected,
+                        "preceding fault outcome must be Rejected");
+                require(tracker.count("Late", "spawn") == 0, "Late must have 0 spawns on PrecedingFault");
+            },
+            /*expect_ok=*/false);
+        require(!report.ok() && report.run.has_value(), "preceding fault run must fail with RunOutcome");
+        require(report.run->end.failed_participant == "Req",
+                "preceding fault must preserve failed_participant == 'Req', got '" +
+                    report.run->end.failed_participant + "'");
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 5)
+    {
+        std::fprintf(stderr, "usage: %s <test ECU> <scratch dir> <process helper> <part>\n", argv[0]);
+        return 2;
+    }
+    const fs::path ecu = process::path_from_utf8(argv[1]);
+    const fs::path scratch = process::path_from_utf8(argv[2]);
+    const fs::path helper = process::path_from_utf8(argv[3]);
+    const std::string part = argv[4];
+    fs::create_directories(scratch);
+
+    try
+    {
+        if (part == "freerun_simple_can_stop_and_same_name_restart")
+        {
+            freerun_simple_can_stop_and_same_name_restart(ecu, helper, scratch);
+        }
+        else if (part == "standby_late_join_initial_individual_restart_and_fixed_config_rejection")
+        {
+            standby_late_join_initial_individual_restart_and_fixed_config_rejection(ecu, helper, scratch);
+        }
+        else if (part == "capability_retry_paused_and_lifecycle_races")
+        {
+            capability_retry_paused_and_lifecycle_races(ecu, helper, scratch);
+        }
+        else
+        {
+            std::fprintf(stderr, "unknown test part: %s\n", part.c_str());
+            return 2;
+        }
+        return 0;
+    }
+    catch (const std::exception& e)
+    {
+        std::fprintf(stderr, "FAIL [%s]: %s\n", part.c_str(), e.what());
+        return 1;
+    }
+}

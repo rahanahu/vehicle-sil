@@ -178,12 +178,6 @@ std::string detail::shell_command_line(const std::string& executable, const std:
 
 namespace detail {
 
-namespace {
-
-namespace orch = SilKit::Services::Orchestration;
-
-/// `path` without its "." parts ("dir/./engine" as "dir/engine"); ".." stays (it may cross a
-/// symbolic link).
 std::filesystem::path without_dots(const std::filesystem::path& path)
 {
     std::filesystem::path out;
@@ -197,6 +191,15 @@ std::filesystem::path without_dots(const std::filesystem::path& path)
     return out;
 }
 
+std::filesystem::path normalize_participant_executable(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+    return process::normalize_executable_path(path);
+#else
+    return without_dots(std::filesystem::absolute(path));
+#endif
+}
+
 std::string command_text(const std::filesystem::path& executable, const std::vector<std::string>& arguments)
 {
     std::string out = process::shown_path(executable);
@@ -208,6 +211,10 @@ std::string command_text(const std::filesystem::path& executable, const std::vec
     }
     return out;
 }
+
+namespace {
+
+namespace orch = SilKit::Services::Orchestration;
 
 std::string new_initial_inputs_nonce()
 {
@@ -497,8 +504,12 @@ std::vector<std::string> participant_arguments(const config::SimulationConfig& c
                                                const std::string& registry_uri, bool stands_still_before_start,
                                                bool sample_every_step, std::int64_t start_timeout_ms,
                                                std::int64_t stop_timeout_ms, std::int64_t ecu_start_margin_ms,
-                                               bool autonomous_batch_start)
+                                               bool autonomous_batch_start, bool autonomous_late_join)
 {
+    if (autonomous_batch_start && autonomous_late_join)
+    {
+        throw std::invalid_argument("participant_arguments: autonomous_batch_start and autonomous_late_join are mutually exclusive");
+    }
     const std::vector<std::string> rest(participant.command.begin() + (participant.command.empty() ? 0 : 1),
                                         participant.command.end());
     std::vector<std::string> arguments;
@@ -527,6 +538,11 @@ std::vector<std::string> participant_arguments(const config::SimulationConfig& c
         std::find(arguments.begin(), arguments.end(), ecu_executable::kAutonomousBatchStartArgument) == arguments.end())
     {
         arguments.emplace_back(ecu_executable::kAutonomousBatchStartArgument);
+    }
+    if (autonomous_late_join && participant.describe &&
+        std::find(arguments.begin(), arguments.end(), ecu_executable::kAutonomousLateJoinArgument) == arguments.end())
+    {
+        arguments.emplace_back(ecu_executable::kAutonomousLateJoinArgument);
     }
     return arguments;
 }
@@ -749,6 +765,8 @@ RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutco
     const std::size_t n = ctx.config.participants.size();
     initial_input_files_.resize(n);
     startup_incarnations_.resize(n);
+    uncommitted_mid_run_peer_.resize(n);
+    handed_over_start_prior_.resize(n);
     optional_reap_deadlines_.resize(n);
     gates_.resize(n);
     children_.resize(n);
@@ -771,6 +789,48 @@ void RunParticipants::cleanup_initial_input_file(std::size_t i) noexcept
             initial_input_files_[i].clear();
         }
     }
+}
+
+bool RunParticipants::stage_initial_inputs(std::size_t slot, const std::vector<control::Write>& writes,
+                                           const control::MappedSchema* mapped_schema, std::string& error_out)
+{
+    if (writes.empty() || slot >= initial_input_files_.size())
+    {
+        return true;
+    }
+    std::vector<control::Write> actual_writes;
+    actual_writes.reserve(writes.size());
+    for (control::Write w : writes)
+    {
+        if (mapped_schema != nullptr)
+        {
+            if (const auto conv_err = mapped_schema->to_actual(w))
+            {
+                error_out = "initial input '" + w.name + "': " + *conv_err;
+                return false;
+            }
+        }
+        actual_writes.push_back(std::move(w));
+    }
+    control::wire::Bytes encoded;
+    control::wire::CommandMessage msg;
+    msg.session = 0;
+    msg.command.seq = 0;
+    msg.command.writes = std::move(actual_writes);
+    msg.command.at = std::nullopt;
+    msg.command.late = control::LatePolicy::Reject;
+    if (!control::wire::encode_command(msg, encoded))
+    {
+        error_out = "encoded initial inputs exceed the wire message size limit";
+        return false;
+    }
+    cleanup_initial_input_file(slot);
+    if (!write_initial_inputs_temp_file(encoded, initial_input_files_[slot], error_out))
+    {
+        cleanup_initial_input_file(slot);
+        return false;
+    }
+    return true;
 }
 
 void RunParticipants::cleanup_all_initial_input_files() noexcept
@@ -906,6 +966,10 @@ bool RunParticipants::start_children_with(
         std::filesystem::path working_directory{};
     };
 
+    if (!uri.empty())
+    {
+        registry_uri_ = uri;
+    }
     const auto workDir = without_dots(std::filesystem::absolute(base_));
     const auto note_pre_spawn_interrupt = [this] {
         ctx_.note_interrupt(outcome_.end);
@@ -932,41 +996,10 @@ bool RunParticipants::start_children_with(
         }
         if (!ctx_.plan.initial_inputs.empty() && !outcome_.participants.empty())
         {
-            std::vector<control::Write> actual_writes;
-            actual_writes.reserve(ctx_.plan.initial_inputs.size());
             std::string stage_err;
-            for (control::Write w : ctx_.plan.initial_inputs)
-            {
-                if (ctx_.plan.initial_mapped_variables)
-                {
-                    if (const auto conv_err = ctx_.plan.initial_mapped_variables->to_actual(w))
-                    {
-                        stage_err = "initial input '" + w.name + "': " + *conv_err;
-                        break;
-                    }
-                }
-                actual_writes.push_back(std::move(w));
-            }
-            control::wire::Bytes encoded;
-            if (stage_err.empty())
-            {
-                control::wire::CommandMessage msg;
-                msg.session = 0;
-                msg.command.seq = 0;
-                msg.command.writes = std::move(actual_writes);
-                msg.command.at = std::nullopt;
-                msg.command.late = control::LatePolicy::Reject;
-                if (!control::wire::encode_command(msg, encoded))
-                {
-                    stage_err = "encoded initial inputs exceed the wire message size limit";
-                }
-            }
-            if (stage_err.empty())
-            {
-                cleanup_initial_input_file(0);
-                static_cast<void>(write_initial_inputs_temp_file(encoded, initial_input_files_[0], stage_err));
-            }
-            if (!stage_err.empty())
+            const control::MappedSchema* mapped =
+                ctx_.plan.initial_mapped_variables ? &*ctx_.plan.initial_mapped_variables : nullptr;
+            if (!stage_initial_inputs(0, ctx_.plan.initial_inputs, mapped, stage_err))
             {
                 ParticipantRun& run = outcome_.participants[0];
                 run.start_error = stage_err;
@@ -1000,13 +1033,6 @@ bool RunParticipants::start_children_with(
     }
 #endif
 
-    const auto normalize_participant_executable = [](const std::filesystem::path& path) {
-#ifdef _WIN32
-        return process::normalize_executable_path(path);
-#else
-        return without_dots(std::filesystem::absolute(path));
-#endif
-    };
     const std::string listen_value(config::listen_variable_value(ctx_.config));
 
     // Prepare (main thread, configuration order): classify participants and build StartTasks
@@ -1325,9 +1351,20 @@ std::optional<std::size_t> RunParticipants::find_participant_index(std::string_v
     return std::nullopt;
 }
 
+bool RunParticipants::is_slot_active(std::size_t i) const noexcept
+{
+    if (i >= children_.size())
+    {
+        return false;
+    }
+    return children_[i] != nullptr || optional_reap_deadlines_[i].has_value() ||
+           (active_op_ && active_op_->slot == i) || (active_start_op_ && active_start_op_->slot == i);
+}
+
 bool RunParticipants::can_individually_stop(std::size_t i) const
 {
-    if (!ctx_.plan.autonomous_batch_start || i >= children_.size() || !children_[i])
+    if (!ctx_.plan.autonomous_batch_start || i >= children_.size() || !children_[i] ||
+        (active_start_op_ && active_start_op_->slot == i))
     {
         return false;
     }
@@ -1339,7 +1376,8 @@ bool RunParticipants::can_individually_stop(std::size_t i) const
 bool RunParticipants::poll_child_exit_now(std::size_t i)
 {
     ParticipantRun& run = outcome_.participants[i];
-    if (!children_[i] || run.exit || run.ending == Ending::Killed || (active_op_ && active_op_->slot == i))
+    if (!children_[i] || run.exit || run.ending == Ending::Killed || (active_op_ && active_op_->slot == i) ||
+        (active_start_op_ && active_start_op_->slot == i))
     {
         return false;
     }
@@ -1418,6 +1456,10 @@ bool RunParticipants::has_post_start_virtual_ecu() const noexcept
 {
     for (std::size_t i = 0; i < children_.size() && i < outcome_.participants.size(); ++i)
     {
+        if (active_start_op_ && !active_start_op_->handed_over && active_start_op_->slot == i)
+        {
+            continue;
+        }
         const ParticipantRun& run = outcome_.participants[i];
         if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
         {
@@ -1440,7 +1482,8 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
     for (std::size_t i = 0; i < children_.size(); ++i)
     {
         ParticipantRun& run = outcome_.participants[i];
-        if (!children_[i] || run.required || stops_run(run) || (active_op_ && active_op_->slot == i))
+        if (!children_[i] || run.required || stops_run(run) || (active_op_ && active_op_->slot == i) ||
+            (active_start_op_ && active_start_op_->slot == i))
         {
             continue;
         }
@@ -1524,13 +1567,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
                                                 ? OptionalExitWarning::WithoutShutdown
                                                 : OptionalExitWarning::CleanShutdown;
             }
-            static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
-            children_[i].reset();
-            gates_[i].reset();
-            if (i < startup_incarnations_.size())
-            {
-                startup_incarnations_[i].clear();
-            }
+            release_reaped_child(i);
             cleanup_initial_input_file(i);
             optional_reap_deadlines_[i].reset();
             if (!exited_before_start &&
@@ -1546,30 +1583,50 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
             continue;
         }
         static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
-        std::string missing;
-        if (!exit_ok)
-        {
-            missing = "process exit";
-        }
-        else if (!tree_ok)
-        {
-            missing = "descendant reaping";
-        }
-        else if (!output_ok)
-        {
-            missing = "output stream closure";
-        }
-        else if (!hub_ok)
-        {
-            missing = "control hub disconnect";
-        }
-        else
-        {
-            missing = "SIL Kit monitor disconnect";
-        }
-        return fail_reap("could not confirm " + missing + " after participant exit");
+        return fail_reap("could not confirm " +
+                         std::string(missing_reap_reason(exit_ok, tree_ok, output_ok, hub_ok)) +
+                         " after participant exit");
     }
     return step;
+}
+
+void RunParticipants::release_reaped_child(std::size_t slot)
+{
+    if (slot < children_.size() && children_[slot])
+    {
+        static_cast<void>(children_[slot]->finish_output(std::chrono::milliseconds(0)));
+        children_[slot].reset();
+    }
+    if (slot < gates_.size())
+    {
+        gates_[slot].reset();
+    }
+    if (slot < startup_incarnations_.size())
+    {
+        startup_incarnations_[slot].clear();
+    }
+}
+
+std::string_view RunParticipants::missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
+                                                      bool hub_ok) noexcept
+{
+    if (!exit_ok)
+    {
+        return "process exit";
+    }
+    if (!tree_ok)
+    {
+        return "descendant reaping";
+    }
+    if (!output_ok)
+    {
+        return "output stream closure";
+    }
+    if (!hub_ok)
+    {
+        return "control hub disconnect";
+    }
+    return "SIL Kit monitor disconnect";
 }
 
 std::optional<std::chrono::steady_clock::time_point> RunParticipants::active_peer_stop_deadline() const noexcept
@@ -1680,13 +1737,7 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         {
             return ActiveStopStep{.failed_peer = commit.failed_peer};
         }
-        static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
-        children_[i].reset();
-        gates_[i].reset();
-        if (i < startup_incarnations_.size())
-        {
-            startup_incarnations_[i].clear();
-        }
+        release_reaped_child(i);
         close_on_sole_optional_exit_ = false;
         if (op.forced_requested)
         {
@@ -1796,20 +1847,12 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
                     return {};
                 }
                 static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
-                std::string reason = "forced individual stop could not confirm ";
-                if (reaped.status == process::TreeReapStatus::LeaderStillRunning || !forced_exit_confirmed)
-                {
-                    reason += "process exit";
-                }
-                else if (!tree_ok)
-                {
-                    reason += "descendant reaping";
-                }
-                else
-                {
-                    reason += "output stream closure";
-                }
-                return fail_op(std::move(reason), /*reap_unconfirmed=*/true);
+                const bool exit_confirmed =
+                    reaped.status != process::TreeReapStatus::LeaderStillRunning && forced_exit_confirmed;
+                return fail_op("forced individual stop could not confirm " +
+                                   std::string(missing_reap_reason(exit_confirmed, tree_ok, output_ok,
+                                                                   /*hub_ok=*/true)),
+                               /*reap_unconfirmed=*/true);
             }
             if (!hub_connection_gone() || !monitor_disconnected())
             {
@@ -1827,28 +1870,10 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
             }
             // Record bounded reap timeout so ~Process() will not block if unconfirmed.
             static_cast<void>(proc.wait_tree_reaped(std::chrono::milliseconds(1)));
-            std::string reason = "forced individual stop could not confirm ";
-            if (reaped.status == process::TreeReapStatus::LeaderStillRunning)
-            {
-                reason += "process exit";
-            }
-            else if (!tree_ok)
-            {
-                reason += "descendant reaping";
-            }
-            else if (!output_ok)
-            {
-                reason += "output stream closure";
-            }
-            else if (!hub_ok)
-            {
-                reason += "control hub disconnect";
-            }
-            else
-            {
-                reason += "SIL Kit monitor disconnect";
-            }
-            return fail_op(std::move(reason), /*reap_unconfirmed=*/true);
+            const bool exit_confirmed = reaped.status != process::TreeReapStatus::LeaderStillRunning;
+            return fail_op("forced individual stop could not confirm " +
+                               std::string(missing_reap_reason(exit_confirmed, tree_ok, output_ok, hub_ok)),
+                           /*reap_unconfirmed=*/true);
         }
     }
 
@@ -2042,6 +2067,11 @@ bool RunParticipants::required_running(std::exception_ptr& error)
                 continue;
             }
         }
+        if (active_start_op_ && active_start_op_->slot == i)
+        {
+            // A handed-over mid-run start never committed required-running obligation.
+            continue;
+        }
         running = running || run.required;
     }
     return running;
@@ -2087,6 +2117,9 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
     const auto is_handed_forced = [this](std::size_t i) {
         return active_op_ && active_op_->handed_over && active_op_->forced_requested && active_op_->slot == i;
     };
+    const auto is_handed_start = [this](std::size_t i) {
+        return active_start_op_ && active_start_op_->handed_over && active_start_op_->slot == i;
+    };
     std::vector<std::size_t> asked;
     for (std::size_t i = 0; i < children_.size(); ++i)
     {
@@ -2104,6 +2137,31 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
         {
             // The signal was already sent. Retry and confirm in the shared
             // tree-reap window below, without a blocking kill_tree() per child.
+            continue;
+        }
+        if (is_handed_start(i))
+        {
+            if (!active_start_op_->observed_exit)
+            {
+                if (auto st = children_[i]->poll())
+                {
+                    active_start_op_->observed_exit = *st;
+                }
+            }
+            if (active_start_op_->observed_exit)
+            {
+                continue;
+            }
+            static_cast<void>(children_[i]->close_input());
+            const bool sent = children_[i]->request_stop();
+            if (sent)
+            {
+                asked.push_back(i);
+            }
+            else if (!children_[i]->poll())
+            {
+                children_[i]->kill_tree();
+            }
             continue;
         }
         if (active_op_ && active_op_->handed_over && active_op_->slot == i)
@@ -2180,6 +2238,14 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
     for (const std::size_t i : asked)
     {
         ParticipantRun& run = outcome_.participants[i];
+        if (is_handed_start(i))
+        {
+            if (!children_[i]->poll())
+            {
+                children_[i]->kill_tree();
+            }
+            continue;
+        }
         if (auto status = children_[i]->poll())
         {
             run.exit = status;
@@ -2329,12 +2395,28 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
             }
             continue;
         }
+        if (is_handed_start(i))
+        {
+            const bool tree_ok = is_child_reaped(i);
+            if (!tree_ok && children_[i])
+            {
+                static_cast<void>(children_[i]->wait_tree_reaped(std::chrono::milliseconds(1)));
+            }
+            const bool output_ok = output_confirmed[i];
+            restore_transient_run_state(run, active_start_op_->saved_run);
+            if (!tree_ok || !output_ok)
+            {
+                run.reap_unconfirmed = true;
+            }
+            continue;
+        }
         if (!is_child_reaped(i) || !output_confirmed[i])
         {
             run.reap_unconfirmed = true;
         }
     }
     active_op_.reset();
+    active_start_op_.reset();
     finalize_initial_input_cleanup();
     if (fault_sim != nullptr && !fault_sim->finished_tree())
     {

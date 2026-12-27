@@ -15,18 +15,25 @@ const std::shared_ptr<control::Hub>& RunControl::shared_hub()
 {
     if (!maps_set_)
     {
-        // Before any agent connects: register every enabled participant for bounded
-        // incarnation-history retention and give the hub their variable maps so every client (the
-        // scenario, the control server) sees variables through those maps.
+        // Before any agent connects: register every non-bridge participant (including standby
+        // enabled: false ECUs, even with empty variable maps) for bounded incarnation-history
+        // retention, and give the hub the enabled participants' variable maps so every client
+        // sees variables through those maps.
         maps_set_ = true;
-        for (const config::ParticipantConfig& p : ctx_.config.participants)
+        for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
         {
-            if (!p.enabled)
+            const config::ParticipantConfig& p = ctx_.config.participants[i];
+            const bool is_connect_bridge =
+                i < ctx_.plan.members.size() && ctx_.plan.members[i].outside.has_value();
+            if (is_connect_bridge)
             {
                 continue;
             }
-            hub_->retain_incarnation_history(p.name);
-            if (!p.variables.empty())
+            if (p.role != config::ParticipantRole::Bridge || p.enabled)
+            {
+                hub_->retain_incarnation_history(p.name);
+            }
+            if (p.enabled && !p.variables.empty())
             {
                 hub_->set_variable_map(p.name, p.variables);
             }
@@ -283,15 +290,25 @@ ControlTransportStats snapshot_transport_stats(const control_silkit::HubTranspor
     return snapshot;
 }
 
-void RunControl::note_late_maps(RunOutcome& outcome) const
+void RunControl::note_late_maps(
+    RunOutcome& outcome,
+    const std::function<bool(std::size_t, control::ConnectionId, std::string_view)>& skip_peer) const
 {
     const std::vector<control::PeerInfo> peers = hub_->peers();
     for (std::size_t i = 0; i < outcome.participants.size(); ++i)
     {
         ParticipantRun& run = outcome.participants[i];
+        if (!run.enabled)
+        {
+            continue;
+        }
         const auto peer = std::find_if(peers.begin(), peers.end(),
                                        [&run](const control::PeerInfo& p) { return p.participant == run.name; });
         if (peer == peers.end())
+        {
+            continue;
+        }
+        if (skip_peer && skip_peer(i, peer->connection_id, peer->incarnation))
         {
             continue;
         }

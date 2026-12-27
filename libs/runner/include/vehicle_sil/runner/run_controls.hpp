@@ -5,6 +5,7 @@
 // the run (run.hpp: RunLent::controls). Internal.
 #pragma once
 
+#include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/process/process.hpp"
@@ -217,6 +218,94 @@ struct PeerStopIntake
     std::string detail{};
 };
 
+/// Why an internal mid-run individual peer-start request was rejected before spawning.
+enum class PeerStartRejection
+{
+    None,
+    NotRunning,         ///< run is not in Phase::Running, detached, or global stop arrived first
+    UnsupportedRun,     ///< run does not support mid-run individual peer start
+    Busy,               ///< another individual peer operation is already pending or in flight
+    InvalidRequest,     ///< empty participant name or invalid request payload
+    UnknownParticipant, ///< participant is not a defined slot of this run
+    AlreadyActive,      ///< participant slot already owns a running or unreaped child process
+    UnsupportedTarget,  ///< target is manual, bridge, non-described, or lacks autonomous-late-join capability
+    RevalidationFailed, ///< pre-spawn revalidation hook rejected the start
+    PrecedingFault,     ///< a required peer failed or departed before acceptance
+};
+
+/// Result of pre-spawn revalidation hook on a mid-run PeerStartRequest.
+struct PeerStartRevalidation
+{
+    bool ok = true;
+    std::string detail{};
+    std::vector<config::Finding> findings{};
+};
+
+/// Acceptance/rejection decision emitted once at the pre-spawn boundary of a mid-run peer start.
+struct PeerStartDecision
+{
+    bool accepted = false;
+    PeerStartRejection rejection = PeerStartRejection::None;
+    std::string participant{};
+    std::string detail{};
+    std::vector<config::Finding> findings{};
+};
+
+/// Terminal outcome of an individual mid-run peer-start operation.
+enum class PeerStartCompletion
+{
+    Rejected,   ///< refused before spawning (zero child spawns)
+    Started,    ///< spawned, connected on Hub/transport, Running in SIL Kit, obligation committed
+    HandedOver, ///< global shutdown or preceding required fault took over before confirmation
+    /// Mid-run start failed: with `reap_unconfirmed == false` the failed child was locally reaped
+    /// cleanly, surviving ECUs continue, and subsequent operations or retries remain valid; with
+    /// `reap_unconfirmed == true` forced stop failed or child/disconnect reaping timed out without
+    /// confirmation and the run itself is failing.
+    Failed,
+};
+
+struct PeerStartOutcome
+{
+    PeerStartCompletion completion = PeerStartCompletion::Rejected;
+    PeerStartDecision decision{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    std::optional<process::ExitStatus> exit{};
+    /// True iff `completion == PeerStartCompletion::Failed` and forced stop failed or
+    /// child/disconnect reaping timed out without confirmation (the run itself is failing).
+    /// False when a failed mid-run start was locally reaped cleanly (surviving ECUs continue and
+    /// subsequent operations or retries remain valid), and false for all non-Failed completions.
+    bool reap_unconfirmed = false;
+    std::string detail{};
+};
+
+/// Internal mid-run individual peer-start request for a Run-defined standby or reaped ECU slot.
+struct PeerStartRequest
+{
+    std::string participant{};
+    std::optional<config::ParticipantConfig> effective_participant{};
+    std::optional<config::ParticipantResult> result{};
+    std::string working_directory{};
+    std::optional<control::MappedSchema> mapped_variables{};
+    std::vector<control::Write> initial_inputs{};
+    std::optional<bool> sample_every_step{};
+    /// Optional pre-spawn revalidation hook invoked on the watch thread before mutating slot or
+    /// Hub state. Returning ok == false rejects with RevalidationFailed (zero spawns).
+    std::function<PeerStartRevalidation()> before_spawn{};
+    /// Invoked once at the acceptance/rejection boundary without holding intake/PeerRecord locks.
+    std::function<void(const PeerStartDecision&)> on_decision{};
+    /// Invoked once when the operation finishes or is rejected/handed over without holding locks.
+    std::function<void(const PeerStartOutcome&)> on_complete{};
+};
+
+/// Synchronous result of RunControls::request_peer_start() intake (before RunWatch arbitrates).
+struct PeerStartIntake
+{
+    bool accepted_for_watch = false;
+    PeerStartRejection rejection = PeerStartRejection::None;
+    std::string detail{};
+};
+
 /// The controls of one run: the stop requests (borrowed), the time commands and the phase.
 /// Whoever asks something of the run from outside (the reader of standard input, the threads of a
 /// control server) and the run itself meet here; nothing here knows the events or SIL Kit.
@@ -402,6 +491,11 @@ public:
     /// Never holds the intake lock during processing or callbacks. Thread safe.
     PeerStopIntake request_peer_stop(PeerStopRequest request);
 
+    /// Internal intake for 1 mid-run individual peer-start operation sharing single-op serialization
+    /// with request_peer_stop(). Rejects concurrent/late requests immediately (no queue) and closes
+    /// intake once global stop/end arrives. Never holds the intake lock during callbacks. Thread safe.
+    PeerStartIntake request_peer_start(PeerStartRequest request);
+
 private:
     friend struct detail::RunControlsAccess;
     /// The state of `facts`, the phase, the pacing and the stop requests, without `rev`. Under
@@ -434,11 +528,13 @@ private:
     int notified_stops_ = 0;
     /// Highest stops_.count() already woken for hold_before_start() in publish(). Under TimeCommands' mutex.
     int notified_hold_stops_ = 0;
-    /// Internal single-op individual peer-stop intake (under TimeCommands' mutex; zero extra locks).
-    bool peer_stop_intake_open_ = false;
-    bool peer_stop_busy_ = false;
+    /// Internal single-op individual peer Stop/Start intake (under TimeCommands' mutex; zero extra locks).
+    bool peer_op_intake_open_ = false;
+    bool peer_op_busy_ = false;
     std::optional<PeerStopRequest> pending_peer_stop_{};
+    std::optional<PeerStartRequest> pending_peer_start_{};
     std::atomic<bool> peer_stop_pending_{false};
+    std::atomic<bool> peer_start_pending_{false};
     /// Dynamic scenario submission and completion serialization (outer to TimeCommands' mutex).
     mutable std::mutex dynamic_mutex_;
     std::optional<DynamicScenarioHandler> dynamic_handler_{};

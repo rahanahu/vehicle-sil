@@ -24,6 +24,7 @@ add_library(vehicle_sil_runner STATIC
   src/run_output.cpp
   src/run_outside.cpp
   src/run_participants.cpp
+  src/run_peer_start.cpp
   src/run_plan.cpp
   src/run_recorder.cpp
   src/run_samples.cpp

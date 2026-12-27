@@ -1164,7 +1164,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     note_control(transport);
     if (ctx_.plan.autonomous_batch_start)
     {
-        RunControlsAccess::open_peer_stop_intake(ctx_.controls);
+        RunControlsAccess::open_peer_op_intake(ctx_.controls);
     }
     if (ctx_.plan.allow_scenarios)
     {

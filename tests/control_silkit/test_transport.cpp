@@ -30,6 +30,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -3034,6 +3035,97 @@ TEST_CASE(link_info_records_session_incarnation_across_reconnect)
 
     ecu2->end();
     ecu2.reset();
+    side.controller->stop("done");
+    a.end();
+}
+
+TEST_CASE(hub_transport_probe_recovers_unready_no_step_link)
+{
+    const InProcessRegistry registry;
+    HubSide side(registry.uri, {"A"}, 10ms, /*start_paused=*/true);
+    TestEcu a("A", registry.uri);
+
+    HelloReport start_hellos;
+    side.controller->set_start_window([&](const StartWindow& window) {
+        start_hellos = side.transport->wait_for_hellos(
+            {"A"}, std::min(window.deadline(), Wall::now() + scaled_timeout(30s)),
+            [&window] { return window.cancelled(); });
+    });
+    start_together(*side.controller, {a.peer.get()});
+    CHECK(start_hellos.connected == std::vector<std::string>{"A"});
+    CHECK(side.controller->wait_until_paused(scaled_timeout(20s)).has_value());
+
+    // Absent and already-ready participants must return false from probe().
+    CHECK(!side.transport->probe("AbsentPeer"));
+    CHECK(!side.transport->probe("A"));
+
+    // Create a raw SIL Kit participant that publishes Hello BEFORE subscribing to its command
+    // topic (guaranteeing the initial on_hello() Probe is dropped) and never emits Step messages
+    // (matching a paused or zero-ECU-paused late-joining peer).
+    constexpr std::uint64_t kSession = 0x123456789abcdef0ULL;
+    auto late = SilKit::CreateParticipant(
+        SilKit::Config::ParticipantConfigurationFromString(vehicle_sil::default_participant_configuration(registry.uri)),
+        "LatePaused", registry.uri);
+    auto* hello_pub = late->CreateDataPublisher(topics::kHelloTopic, topics::spec(topics::kHelloTopic), 1);
+    auto* submitted_pub = late->CreateDataPublisher(topics::kSubmittedTopic, topics::spec(topics::kSubmittedTopic), 0);
+
+    wire::Hello hello;
+    hello.participant = "LatePaused";
+    hello.session = kSession;
+    hello.virtual_time = false;
+    wire::Bytes hello_bytes;
+    std::string why;
+    CHECK(wire::encode_hello(hello, hello_bytes, why));
+    hello_pub->Publish(topics::span_of(hello_bytes));
+
+    CHECK(eventually(
+        [&] {
+            const auto l = side.transport->link("LatePaused");
+            return l && l->state == LinkState::Connected && !l->ready && l->connection_id != 0;
+        },
+        30s));
+
+    // Subscribe to the command topic AFTER on_hello() already ran and dropped its initial Probe.
+    auto probes_seen = std::make_shared<std::atomic<int>>(0);
+    late->CreateDataSubscriber(
+        topics::kCommandTopic, topics::command_spec(topics::command_group("LatePaused")),
+        [probes_seen, submitted_pub, session = kSession](pubsub::IDataSubscriber*,
+                                                         const pubsub::DataMessageEvent& event) {
+            const std::span<const std::uint8_t> span(event.data.data(), event.data.size());
+            const auto msg = wire::addressed(span);
+            if (msg && msg->kind == wire::Kind::Probe && msg->session == session)
+            {
+                probes_seen->fetch_add(1, std::memory_order_release);
+                wire::Bytes ready_bytes;
+                wire::encode_session(wire::Kind::Ready, session, ready_bytes);
+                submitted_pub->Publish(topics::span_of(ready_bytes));
+            }
+        });
+
+    bool probe_sent = false;
+    CHECK(eventually(
+        [&] {
+            if (side.transport->probe("LatePaused"))
+            {
+                probe_sent = true;
+            }
+            const auto l = side.transport->link("LatePaused");
+            return l && l->state == LinkState::Connected && l->ready;
+        },
+        30s));
+
+    CHECK(probe_sent);
+    CHECK(probes_seen->load(std::memory_order_acquire) >= 1);
+    CHECK(!side.transport->probe("LatePaused"));
+
+    // Next valid operation: with_ready_link() now succeeds on the recovered link.
+    bool saw_ready = false;
+    CHECK(side.transport->with_ready_link("LatePaused", 0, [&](ConnectionId conn, std::string_view inc) {
+        saw_ready = (conn != 0 && !inc.empty());
+    }));
+    CHECK(saw_ready);
+
+    late.reset();
     side.controller->stop("done");
     a.end();
 }

@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -95,6 +96,12 @@ public:
     /// participant starts: the files are only used under the lock from then on.
     [[nodiscard]] bool open_logs(RunOutcome& outcome);
 
+    /// --log-dir: ensures participant `slot` has an open log file for mid-run start.
+    /// Standby ECUs lazily open a unique file; restarted ECUs keep appending to their existing
+    /// open log file without truncating or reopening. Returns true if no log_dir is configured,
+    /// the slot already has an open log, or the new log file opened cleanly.
+    [[nodiscard]] bool ensure_log_open(std::size_t slot, ParticipantRun& run, std::string& error_out);
+
     /// A line that participant `index` wrote (its reader thread). Of a bridge of --connect, it is
     /// also kept for last_line(), and a statistics line with its counts is not shown (see above).
     void on_line(std::size_t index, std::string_view line);
@@ -165,10 +172,13 @@ private:
     /// "outside: CAN -> can0: also used by another vehicle-sil bridge (process 4321) at 3.10 s". Under the lock.
     void say_outside_shared(std::size_t index, const OutsideForeign& foreign, std::chrono::steady_clock::time_point now);
 
+    [[nodiscard]] std::string allocate_unique_log_name_locked(const std::string& participant_name);
+
     const RunContext& ctx_;
     std::mutex mutex_;
     std::exception_ptr reader_error_; ///< first undelivered reader exception, under mutex_
     std::condition_variable link_lines_cv_; ///< notified when a bridge's link line is recorded under mutex_
+    std::set<std::string> used_log_names_; ///< lowercased log stems already allocated; guarded by mutex_
     std::vector<std::unique_ptr<std::ofstream>> logs_; ///< per participant; guarded by mutex_ once the participants run
     std::vector<config::detail::LastLine> last_lines_;                 ///< per participant (only a bridge's is used); guarded by mutex_
     std::vector<OutsideNote> outside_; ///< per participant (only a bridge's is used); guarded by mutex_

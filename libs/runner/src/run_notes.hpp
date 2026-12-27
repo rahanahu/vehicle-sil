@@ -93,6 +93,10 @@ public:
     /// last look (also an optional one; not after its process has ended).
     void note_joined(SimulationController& controller, const RunOutcome& outcome);
 
+    /// Resets the "joined" latch for `slot` right before spawning a restarted generation (after
+    /// clearing stale disconnected SIL Kit status) so the new generation emits a fresh Joined note.
+    void reset_joined(std::size_t slot);
+
     /// The controller's virtual time and how it keeps up. At the start 0; then when it stands
     /// still at another time than the last one written, at once; when it has moved or is late, at
     /// most every 100 ms; at the end, if it has moved since. Then (but at the end, where the detach of the time commands

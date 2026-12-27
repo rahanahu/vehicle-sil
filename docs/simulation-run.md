@@ -120,6 +120,8 @@ Whether a participant has left the simulation is decided from the controller's v
 
 While the simulation is paused, participant failures, stop requests and `--timeout-ms` are handled the same way.
 
+In autonomous runs without an active scenario, individual mid-run start and restart target execution slots defined in the active run: standby slots configured with `enabled: false`, or same-name restarts of ECUs whose previous process has been reaped (including the initial slot of a single-ECU run). Surviving ECUs continue without pausing, and a participant that fails mid-run startup is reaped locally so the same slot can be retried. Requesting a participant that is not one of the active run's execution slots—such as another ECU defined only in the vehicle configuration during a single-ECU run—is rejected without spawning a process or disrupting running ECUs.
+
 A scenario with a scheduled stop uses samples and write application times strictly before the stop. An already-open check can decide at the stop if its deadline falls there. A scenario cut short is `incomplete` (`run` exit 5) and counts as a failed case in `test`.
 
 The host options `--participant-start-timeout-ms` (default 30000) and `--participant-stop-timeout-ms` (default 10000) set wall-clock waits.
