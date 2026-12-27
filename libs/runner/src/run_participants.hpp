@@ -251,6 +251,8 @@ public:
     [[nodiscard]] bool poll_child_exit_now(std::size_t i);
     void emit_child_exit(const ParticipantRun& run, std::exception_ptr& error);
     void record_startup_incarnation(std::size_t i, std::string incarnation);
+    /// Active incarnation bound to slot `i`'s current managed child, or empty if unknown/not active.
+    [[nodiscard]] std::string_view active_incarnation(std::size_t i) const noexcept;
     void begin_optional_reap(std::size_t i, std::chrono::steady_clock::time_point deadline);
 
     struct OptionalReapFailure

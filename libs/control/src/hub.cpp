@@ -578,6 +578,14 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
+    if (const auto history = incarnation_history_.find(hello.participant); history != incarnation_history_.end())
+    {
+        if (history->second.generation == 0 || history->second.last_incarnation != hello.incarnation)
+        {
+            ++history->second.generation;
+            history->second.last_incarnation = hello.incarnation;
+        }
+    }
     const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
@@ -860,6 +868,16 @@ void Hub::set_variable_map(const std::string& participant, VariableMap map)
     {
         variable_maps_[participant] = std::move(map);
     }
+}
+
+void Hub::retain_incarnation_history(std::string participant)
+{
+    if (participant.empty())
+    {
+        return;
+    }
+    const std::lock_guard lock(mutex_);
+    incarnation_history_.try_emplace(std::move(participant));
 }
 
 std::string Hub::reason_as_seen(const std::string& participant, const std::string& reason) const
@@ -1859,6 +1877,35 @@ bool Hub::with_live_connection(std::string_view participant, ConnectionId expect
     if (fn)
     {
         fn();
+    }
+    return true;
+}
+
+bool Hub::with_connected_peer(
+    std::string_view participant, ConnectionId expected_connection, std::string_view expected_incarnation,
+    const std::function<void(ConnectionId, std::string_view, std::uint64_t)>& fn) const
+{
+    if (participant.empty() || expected_connection == 0)
+    {
+        return false;
+    }
+    const std::lock_guard lock(mutex_);
+    const auto it = peers_.find(participant);
+    if (it == peers_.end())
+    {
+        return false;
+    }
+    const PeerEntry& entry = it->second;
+    if (!entry.info.connected || entry.connection != expected_connection || entry.link == nullptr ||
+        (!expected_incarnation.empty() && entry.info.incarnation != expected_incarnation))
+    {
+        return false;
+    }
+    if (fn)
+    {
+        const auto history = incarnation_history_.find(entry.info.participant);
+        const std::uint64_t generation = history != incarnation_history_.end() ? history->second.generation : 0;
+        fn(entry.connection, entry.info.incarnation, generation);
     }
     return true;
 }

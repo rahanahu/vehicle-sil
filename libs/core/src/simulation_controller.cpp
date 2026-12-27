@@ -1140,6 +1140,18 @@ PeerStopAcceptResult SimulationController::accept_individual_stop(
     return runtime_->accept_individual_stop(participant, options_.required_participants, global_stop_pending);
 }
 
+std::optional<PeerStopAcceptResult> SimulationController::accept_individual_stop_guarded(
+    const std::string& participant, const std::function<void(const std::function<void()>& commit)>& with_gate,
+    const std::function<bool()>& global_stop_pending)
+{
+    if (!options_.autonomous_participants)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    return runtime_->accept_individual_stop_guarded(participant, options_.required_participants, with_gate,
+                                                    global_stop_pending);
+}
+
 PeerStopAcceptResult SimulationController::check_individual_stop_commit(
     const std::function<bool()>& global_stop_pending) const
 {

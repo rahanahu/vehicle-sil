@@ -337,6 +337,7 @@ struct HubTransport::State
         try
         {
             // The hub closes the link of an earlier session of this participant (Link::close()).
+            link->info.incarnation = peer.incarnation;
             link->connection = hub->agent_connected(std::move(peer), link);
             link->info.connection_id = link->connection;
             link->info.has_map_problems = hub->connection_has_map_problems(link->connection);

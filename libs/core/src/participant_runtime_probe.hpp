@@ -25,6 +25,9 @@ enum class StartProbePoint
     AfterStartLifecycle,
     /// On the controller's SIL Kit thread after the final sync callback, before processing Stop.
     AfterStopSync,
+    /// On the caller thread at the start of accept_individual_stop_guarded(), before invoking
+    /// `with_gate` (outside all locks).
+    BeforeIndividualStopGate,
 };
 
 using StartProbe = std::function<void(StartProbePoint)>;

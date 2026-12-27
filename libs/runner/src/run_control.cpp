@@ -15,12 +15,18 @@ const std::shared_ptr<control::Hub>& RunControl::shared_hub()
 {
     if (!maps_set_)
     {
-        // Before any agent connects: the hub shows every client (the scenario, the control server)
-        // the variables through the participants' variable maps.
+        // Before any agent connects: register every enabled participant for bounded
+        // incarnation-history retention and give the hub their variable maps so every client (the
+        // scenario, the control server) sees variables through those maps.
         maps_set_ = true;
         for (const config::ParticipantConfig& p : ctx_.config.participants)
         {
-            if (p.enabled && !p.variables.empty())
+            if (!p.enabled)
+            {
+                continue;
+            }
+            hub_->retain_incarnation_history(p.name);
+            if (!p.variables.empty())
             {
                 hub_->set_variable_map(p.name, p.variables);
             }
