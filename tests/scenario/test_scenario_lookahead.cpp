@@ -2074,3 +2074,128 @@ TEST_CASE(scenario_mixed_settleable_and_unsettleable_watch_does_not_drop_settled
         CHECK(engine.run().steps[1].end == std::optional<SimTime>(at(7ms)));
     }
 }
+
+TEST_CASE(scenario_overlapping_mid_window_watch_settles_connected_peers_to_preserve_stop_on_failure)
+{
+    // When a failing due watch on Body at p = 5ms overlaps a mid-window within_ms watch
+    // referencing {Body, Door} while all peers are settleable (samples: every_step),
+    // collect_settle_request(5ms) must request BOTH Body and Door so stop-on-failure holds at 5ms
+    // and suppresses the 6ms dither write on EcuC (zero leaked post-failure writes).
+    const ScenarioCatalog cat{
+        CatalogParticipant{"EcuC", "", 1ms, model_variables()},
+        CatalogParticipant{"Body", "", 1ms, model_variables()},
+        CatalogParticipant{"Door", "", 1ms, model_variables()},
+    };
+    const Scenario s = read(
+        "vehicle_sil_scenario: 2\n"
+        "inputs:\n"
+        "  EcuC.level:\n"
+        "    dither: { triangle: { amplitude: 2, period_ms: 8 } }\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set:\n"
+        "      EcuC.level: 10\n"
+        "  - at_ms: 0\n"
+        "    hold_for_ms: 5\n"
+        "    expect:\n"
+        "      Body.level: 0\n"
+        "  - at_ms: 5\n"
+        "    within_ms: 10\n"
+        "    expect:\n"
+        "      Body.level: 1\n"
+        "      Door.level: 1\n",
+        cat);
+
+    struct CountingPort final : ScenarioPort
+    {
+        std::uint64_t next_ticket = 1;
+        std::vector<SimTime> write_times{};
+        std::map<std::uint64_t, std::pair<SimTime, std::vector<control::PeerWrite>>> saved{};
+        std::uint64_t write(std::vector<control::PeerWrite> writes_in, SimTime at_time) override
+        {
+            write_times.push_back(at_time);
+            const std::uint64_t ticket = next_ticket++;
+            saved[ticket] = {at_time, std::move(writes_in)};
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            control::OperationResult op;
+            op.seq = ticket;
+            if (const auto it = saved.find(ticket); it != saved.end())
+            {
+                op.request.at = it->second.first;
+                op.request.writes = it->second.second;
+                op.targets.push_back(control::TargetResult{"EcuC", control::TargetStatus::Applied, it->second.first,
+                                                           false, "",
+                                                           static_cast<std::uint32_t>(it->second.second.size())});
+            }
+            return op;
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+    } port;
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+
+    ScenarioEngine engine(s, 1ms, port);
+    EnginePeer peer;
+    peer.connected = true;
+    peer.schema = model_variables();
+    peer.first_step = at(0ms);
+    engine.begin({peer, peer, peer});
+
+    const auto idx_of = [&](std::string_view name) -> std::size_t {
+        for (std::size_t i = 0; i < s.participants.size(); ++i)
+        {
+            if (s.participants[i].name == name)
+            {
+                return i;
+            }
+        }
+        throw std::runtime_error("missing participant");
+    };
+    const std::size_t i_ecuc = idx_of("EcuC");
+    const std::size_t i_body = idx_of("Body");
+    const std::size_t i_door = idx_of("Door");
+
+    for (std::int64_t ms = 0; ms < 5; ++ms)
+    {
+        const auto t = SimTime{} + std::chrono::milliseconds(ms);
+        const auto seq = static_cast<std::uint64_t>(ms + 1);
+        engine.sample(i_ecuc, make_snap(t, 10, seq));
+        engine.sample(i_body, make_snap(t, 0, seq));
+        engine.sample(i_door, make_snap(t, 0, seq));
+        if (const auto req = engine.tick_begin(t); req.has_value())
+        {
+            CHECK(!engine.tick_after_settle(t));
+        }
+        CHECK(!engine.over());
+    }
+
+    // At p = 5ms: req must include BOTH Body and Door (connected via active within_ms watch).
+    const auto req5 = engine.tick_begin(at(5ms));
+    CHECK(req5.has_value());
+    CHECK(std::find(req5->participants.begin(), req5->participants.end(), i_body) != req5->participants.end());
+    CHECK(std::find(req5->participants.begin(), req5->participants.end(), i_door) != req5->participants.end());
+
+    // Body glitches to 99 at 5ms; both Body and Door settle -> fails at 5ms with ZERO 6ms write!
+    engine.sample(i_body, make_snap(at(5ms), 99, 6));
+    engine.sample(i_door, make_snap(at(5ms), 0, 6));
+    CHECK(engine.tick_after_settle(at(5ms)));
+    CHECK(engine.over());
+    CHECK(engine.run().status == ScenarioStatus::Failed);
+    CHECK(engine.run().over_at == std::optional<SimTime>(at(5ms)));
+    CHECK(engine.run().steps[1].status == StepStatus::Failed);
+    CHECK(engine.run().steps[1].at == std::optional<SimTime>(at(5ms)));
+    CHECK(std::none_of(port.write_times.begin(), port.write_times.end(),
+                       [](SimTime t) { return t >= at(6ms); }));
+}

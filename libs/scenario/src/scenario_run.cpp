@@ -1095,6 +1095,80 @@ ScenarioEngine::SettleRequest ScenarioEngine::collect_settle_request(SimTime p) 
             }
         }
     }
+    // Symmetric closure with consumable_participants_at(p): if an active undecided watch at p
+    // overlaps any participant already settled or being requested (and has no participant already
+    // marked unsettleable), request its remaining peers too so connected settleable components
+    // settle atomically (preserving stop-on-failure at p without dropping t == p samples).
+    bool expanded = true;
+    while (expanded)
+    {
+        expanded = false;
+        for (const Watch& w : watches_)
+        {
+            if (w.step >= run_.steps.size() || w.step >= scenario_.steps.size())
+            {
+                continue;
+            }
+            if (w.from > p || (w.until && p > *w.until))
+            {
+                continue;
+            }
+            const ScenarioStep& step = scenario_.steps[w.step];
+            bool overlaps = false;
+            bool has_unsettleable = false;
+            const auto inspect = [&](std::size_t participant) {
+                if (participant >= scenario_.participants.size())
+                {
+                    return;
+                }
+                if (participant < unsettleable_participants_at_p_.size() &&
+                    unsettleable_participants_at_p_[participant])
+                {
+                    has_unsettleable = true;
+                    return;
+                }
+                const bool already_settled =
+                    participant < settled_participants_at_p_.size() && settled_participants_at_p_[participant];
+                const bool already_requested =
+                    std::find(req.participants.begin(), req.participants.end(), participant) != req.participants.end();
+                if (already_settled || already_requested)
+                {
+                    overlaps = true;
+                }
+            };
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                inspect(scenario_.variables[cond.variable].participant);
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (comp.rhs_variable)
+                    {
+                        inspect(scenario_.variables[*comp.rhs_variable].participant);
+                    }
+                }
+            }
+            if (!overlaps || has_unsettleable)
+            {
+                continue;
+            }
+            const std::size_t before_size = req.participants.size();
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                add_participant(scenario_.variables[cond.variable].participant);
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (comp.rhs_variable)
+                    {
+                        add_participant(scenario_.variables[*comp.rhs_variable].participant);
+                    }
+                }
+            }
+            if (req.participants.size() != before_size)
+            {
+                expanded = true;
+            }
+        }
+    }
     for (const Write& w : sent_)
     {
         if (!w.writes.empty() && applied_step(w) <= p)
