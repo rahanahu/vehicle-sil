@@ -587,6 +587,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
                     "the peer restarted");
         entry.latest.reset();
         entry.has_live_sample = false;
+        entry.info.first_step.reset();
         entry.availability_time.reset();
         entry.has_live_availability = false;
         entry.last_availability_time.reset();
@@ -801,6 +802,7 @@ void Hub::mark_run_ending()
         {
             end.connection = entry.connection;
             end.snapshot = entry.has_live_sample ? entry.latest : nullptr;
+            end.first_step = entry.info.first_step;
             if (entry.reports_availability)
             {
                 end.availability = entry.availability;
@@ -829,6 +831,7 @@ void Hub::agent_ended(ConnectionId id, const std::string& reason, bool clean)
             {
                 it->second.run_end.connected = false;
                 it->second.run_end.snapshot.reset();
+                it->second.run_end.first_step.reset();
                 it->second.run_end.availability.clear();
                 it->second.run_end.availability_time.reset();
             }
@@ -980,9 +983,17 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
     }
     entry.latest = std::make_shared<const Snapshot>(std::move(snapshot));
     entry.has_live_sample = true;
+    if (!entry.info.first_step.has_value() && entry.latest->sequence == 1)
+    {
+        entry.info.first_step = entry.latest->time;
+    }
     if (run_ending_.load(std::memory_order_relaxed) && entry.run_end.connected && entry.run_end.connection == id)
     {
         entry.run_end.snapshot = entry.latest;
+        if (!entry.run_end.first_step.has_value() && entry.info.first_step.has_value())
+        {
+            entry.run_end.first_step = entry.info.first_step;
+        }
     }
     values_changed_.notify_all();
     if (values_tap_)
@@ -1217,7 +1228,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
                                            end.virtual_time, entry.info.connected, end.step, end.sample_period,
                                            end.connected ? end.availability : std::vector<Availability>{},
                                            end.connected ? end.availability_time : std::optional<SimTime>{},
-                                           end.connected, true, end.connection});
+                                           end.connected, true, end.connection,
+                                           end.connected ? end.first_step : std::optional<SimTime>{}});
                 continue;
             }
             const bool valid = entry.info.connected;
@@ -1231,7 +1243,8 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             }
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
                                        entry.info.step, entry.info.sample_period, std::move(availability), availability_time,
-                                       entry.run_end.connected, is_ending, entry.info.connection_id});
+                                       entry.run_end.connected, is_ending, entry.info.connection_id,
+                                       entry.info.first_step});
         }
         return out;
     }
@@ -1259,6 +1272,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             values.step = end.step;
             values.sample_period = end.sample_period;
             values.connection_id = end.connection;
+            values.first_step = end.connected ? end.first_step : std::nullopt;
             if (end.connected)
             {
                 values.availability = end.availability;
@@ -1275,6 +1289,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         values.step = entry.info.step;
         values.sample_period = entry.info.sample_period;
         values.connection_id = entry.info.connection_id;
+        values.first_step = entry.info.first_step;
         if (valid && entry.reports_availability)
         {
             values.availability = entry.availability;
@@ -1293,22 +1308,30 @@ bool none_after(const std::vector<LatestValues>& values, SimTime now) noexcept
     });
 }
 
-bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept
+bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period, SimTime first_step) noexcept
 {
     const std::int64_t p = to_ns(now);
+    const std::int64_t f = to_ns(first_step);
     const std::int64_t s = step.count();
     const std::int64_t sp = sample_period.count();
-    if (p < 0 || s <= 0 || (p % s) != 0)
+    if (p < 0 || f < 0 || s <= 0 || p < f || ((p - f) % s) != 0)
     {
         return false;
     }
-    if (p == 0 || sp <= 0)
+    if (p == f || sp <= 0)
     {
         return true;
     }
-    // Inductive invariant of Agent::on_step_end(): after step (p - s),
-    // next_sample_ == (floor((p - s) / sp) + 1) * sp, so step p samples iff floor(p / sp) > floor((p - s) / sp).
+    // Inductive invariant of Agent::on_step_end(): the actual first step at f always samples
+    // (setting next_sample_ = (floor(f / sp) + 1) * sp), and after every step q >= f,
+    // next_sample_ == (floor(q / sp) + 1) * sp. Thus step p = q + s samples iff
+    // floor(p / sp) > floor((p - s) / sp).
     return (p / sp) > ((p - s) / sp);
+}
+
+bool schedules_sample_at(SimTime now, SimDuration step, SimDuration sample_period) noexcept
+{
+    return schedules_sample_at(now, step, sample_period, SimTime{});
 }
 
 bool peer_settled_at(const LatestValues& v, SimTime now) noexcept
@@ -1317,7 +1340,10 @@ bool peer_settled_at(const LatestValues& v, SimTime now) noexcept
     {
         return true;
     }
-    if (!schedules_sample_at(now, v.step, v.sample_period))
+    const bool scheduled = v.first_step.has_value()
+                               ? schedules_sample_at(now, v.step, v.sample_period, *v.first_step)
+                               : schedules_sample_at(now, v.step, v.sample_period);
+    if (!scheduled)
     {
         return true;
     }
@@ -1337,7 +1363,11 @@ bool Hub::wait_settled(const std::vector<std::string>& peers, SimTime paused_at,
         {
             return true;
         }
-        if (!schedules_sample_at(paused_at, entry.info.step, entry.info.sample_period))
+        const bool scheduled =
+            entry.info.first_step.has_value()
+                ? schedules_sample_at(paused_at, entry.info.step, entry.info.sample_period, *entry.info.first_step)
+                : schedules_sample_at(paused_at, entry.info.step, entry.info.sample_period);
+        if (!scheduled)
         {
             return true;
         }
