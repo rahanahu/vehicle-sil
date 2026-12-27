@@ -717,7 +717,8 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 {
                     ran = true;
                     scenario_.start(*connection->controller, outcome_);
-                    const RunWatch::Watched watched = watch_.watch(*connection->controller);
+                    const RunWatch::Watched watched =
+                        watch_.watch(*connection->controller, connection->transport.get());
                     interrupts_at_end_ = watch_.settle(*connection->controller, watched);
                     if (outcome_.end.simulation != SimulationEnd::Aborted && outcome_.end.interrupted_by.empty())
                     {
@@ -743,7 +744,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         // window even if startup or watch setup threw. Already consumed requests stay consumed.
         if (run_exception || !ran)
         {
-            watch_.close_peer_stops(run_exception);
+            watch_.close_peer_ops(run_exception);
         }
     }
     // No time command from here on, also if the simulation did not start: a stop accepted from

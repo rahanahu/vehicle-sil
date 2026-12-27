@@ -95,6 +95,12 @@ struct TimeCommandsAccess
     static void set_gate_wake(TimeCommands& commands, std::function<void()> wake);
 };
 
+struct DroppedPeerOp
+{
+    std::optional<PeerStopRequest> stop{};
+    std::optional<PeerStartRequest> start{};
+};
+
 struct RunControlsAccess
 {
     /// Runs `emit_time` with one `controller.time_state()` snapshot under TimeCommands' mutex, then
@@ -103,10 +109,16 @@ struct RunControlsAccess
     /// concurrent commands and gate transitions.
     static void look_time(RunControls& controls, SimulationController& controller, bool publish_state,
                           const std::function<void(const TimeState& gate)>& emit_time);
+    static void open_peer_op_intake(RunControls& controls);
     static void open_peer_stop_intake(RunControls& controls);
+    static DroppedPeerOp close_peer_op_intake(RunControls& controls);
     static std::optional<PeerStopRequest> close_peer_stop_intake(RunControls& controls);
+    [[nodiscard]] static bool has_pending_peer_op(const RunControls& controls) noexcept;
     [[nodiscard]] static bool has_pending_peer_stop(const RunControls& controls) noexcept;
+    [[nodiscard]] static bool has_pending_peer_start(const RunControls& controls) noexcept;
     static std::optional<PeerStopRequest> take_pending_peer_stop(RunControls& controls);
+    static std::optional<PeerStartRequest> take_pending_peer_start(RunControls& controls);
+    static void finish_peer_op(RunControls& controls);
     static void finish_peer_stop(RunControls& controls);
 };
 
@@ -114,6 +126,12 @@ struct RunControlsAccess
 /// lock, each at most once. If `on_decision` throws, `on_complete` is still attempted once before
 /// rethrowing the first exception so neither callback nor cleanup is lost.
 void notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection code, std::string detail);
+
+/// Invokes a rejected PeerStartRequest's `on_decision` and `on_complete` callbacks outside any
+/// lock, each at most once. If `on_decision` throws, `on_complete` is still attempted once before
+/// rethrowing the first exception so neither callback nor cleanup is lost.
+void notify_peer_start_rejected(PeerStartRequest&& req, PeerStartRejection code, std::string detail,
+                                std::vector<config::Finding> findings = {});
 
 inline void attach_controller(TimeCommands& commands, SimulationController& controller, std::int64_t step_ms,
                               std::optional<double> speed)

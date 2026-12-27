@@ -125,6 +125,22 @@ void RunOutput::say_held(const std::string& text) const
     }
 }
 
+std::string RunOutput::allocate_unique_log_name_locked(const std::string& participant_name)
+{
+    const auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    const std::string base = log_name(participant_name);
+    std::string name = base;
+    for (int n = 2; !used_log_names_.insert(lower(name)).second; ++n)
+    {
+        name = base + "-" + std::to_string(n);
+    }
+    return name;
+}
+
 bool RunOutput::open_logs(RunOutcome& outcome)
 {
     if (ctx_.plan.log_dir.empty())
@@ -133,24 +149,14 @@ bool RunOutput::open_logs(RunOutcome& outcome)
     }
     std::error_code ec;
     std::filesystem::create_directories(ctx_.plan.log_dir, ec);
-    // Compared without case: on Windows and macOS "Engine.log" and "engine.log" are one file.
-    std::set<std::string> used;
-    const auto lower = [](std::string text) {
-        std::transform(text.begin(), text.end(), text.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return text;
-    };
+    const std::lock_guard lock(mutex_);
     for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
     {
         if (!ctx_.config.participants[i].enabled)
         {
-            continue; // not started: no log
+            continue; // not started: no log yet (standby ECUs open lazily in ensure_log_open())
         }
-        std::string name = log_name(ctx_.config.participants[i].name);
-        for (int n = 2; !used.insert(lower(name)).second; ++n)
-        {
-            name = log_name(ctx_.config.participants[i].name) + "-" + std::to_string(n);
-        }
+        const std::string name = allocate_unique_log_name_locked(ctx_.config.participants[i].name);
         const auto file = ctx_.plan.log_dir / process::path_from_utf8(name + ".log");
         outcome.participants[i].log = process::shown_path(file);
         logs_[i] = std::make_unique<std::ofstream>(file, std::ios::binary | std::ios::trunc);
@@ -161,6 +167,34 @@ bool RunOutput::open_logs(RunOutcome& outcome)
             return false;
         }
     }
+    return true;
+}
+
+bool RunOutput::ensure_log_open(std::size_t slot, ParticipantRun& run, std::string& error_out)
+{
+    if (ctx_.plan.log_dir.empty() || slot >= logs_.size())
+    {
+        return true;
+    }
+    const std::lock_guard lock(mutex_);
+    if (logs_[slot])
+    {
+        // Restarted ECU: keep appending to the existing open log file without truncating.
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(ctx_.plan.log_dir, ec);
+    const std::string name = allocate_unique_log_name_locked(run.name);
+    const auto file = ctx_.plan.log_dir / process::path_from_utf8(name + ".log");
+    auto stream = std::make_unique<std::ofstream>(file, std::ios::binary | std::ios::trunc);
+    if (!*stream)
+    {
+        error_out = "cannot write the log " + process::shown_path(file) +
+                    ": check that --log-dir names a directory you can write to";
+        return false;
+    }
+    logs_[slot] = std::move(stream);
+    run.log = process::shown_path(file);
     return true;
 }
 

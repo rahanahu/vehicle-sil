@@ -15,18 +15,25 @@ const std::shared_ptr<control::Hub>& RunControl::shared_hub()
 {
     if (!maps_set_)
     {
-        // Before any agent connects: register every enabled participant for bounded
-        // incarnation-history retention and give the hub their variable maps so every client (the
-        // scenario, the control server) sees variables through those maps.
+        // Before any agent connects: register every non-bridge participant (including standby
+        // enabled: false ECUs, even with empty variable maps) for bounded incarnation-history
+        // retention, and give the hub the enabled participants' variable maps so every client
+        // sees variables through those maps.
         maps_set_ = true;
-        for (const config::ParticipantConfig& p : ctx_.config.participants)
+        for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
         {
-            if (!p.enabled)
+            const config::ParticipantConfig& p = ctx_.config.participants[i];
+            const bool is_connect_bridge =
+                i < ctx_.plan.members.size() && ctx_.plan.members[i].outside.has_value();
+            if (is_connect_bridge)
             {
                 continue;
             }
-            hub_->retain_incarnation_history(p.name);
-            if (!p.variables.empty())
+            if (p.role != config::ParticipantRole::Bridge || p.enabled)
+            {
+                hub_->retain_incarnation_history(p.name);
+            }
+            if (p.enabled && !p.variables.empty())
             {
                 hub_->set_variable_map(p.name, p.variables);
             }

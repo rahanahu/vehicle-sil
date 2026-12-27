@@ -53,6 +53,14 @@ void RunNotes::note_failed(const RunOutcome& outcome, const std::string& name, s
     ctx_.events->participant_failed(name, reason, message);
 }
 
+void RunNotes::reset_joined(std::size_t slot)
+{
+    if (slot < joined_.size())
+    {
+        joined_[slot] = false;
+    }
+}
+
 void RunNotes::note_joined(SimulationController& controller, const RunOutcome& outcome)
 {
     if (ctx_.events == nullptr)
