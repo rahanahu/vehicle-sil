@@ -17,6 +17,7 @@ import type {
   FaultLayoutItem,
   HoldSegment,
   PointState,
+  RawSeriesGap,
   RawStep,
   RawVariable,
   ScalarValue,
@@ -423,6 +424,28 @@ export function keptValue(
 }
 
 /**
+ * Returns true when any unobserved gap in `gaps` blocks zero-order hold from `tPrev` to `atMs`.
+ * Real sample endpoints (`atMs === gap.after_ms` or `atMs === gap.before_ms`) are never blocked.
+ */
+function isBlockedBySeriesGaps(
+  gaps: readonly RawSeriesGap[] | null | undefined,
+  tPrev: number,
+  atMs: number,
+): boolean {
+  if (!Array.isArray(gaps) || gaps.length === 0) return false;
+  for (const g of gaps) {
+    if (atMs > g.after_ms) {
+      if (g.before_ms === null || g.before_ms > g.after_ms) {
+        if (tPrev <= g.after_ms) return true;
+      } else if (tPrev < g.after_ms) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * The segments of a series held from each point to the next: { from, to, v, base, state }.
  */
 export function holdSegments(
@@ -433,6 +456,7 @@ export function holdSegments(
   const segs: HoldSegment[] = [];
   const n = series.t.length;
   const naf = series.notAppliedFrom;
+  const unobservedGaps = Array.isArray(series.gaps) && series.gaps.length > 0 ? series.gaps : null;
   for (let i = 0; i < n; i++) {
     const from = series.t[i];
     let to = i + 1 < n ? series.t[i + 1] : Math.max(end ?? from, from);
@@ -443,6 +467,17 @@ export function holdSegments(
         if (!unapplied(state)) state = 'alone';
       } else if (from < gap.from && to > gap.from) {
         to = gap.from;
+      }
+    }
+    if (unobservedGaps) {
+      for (const ug of unobservedGaps) {
+        const matchesStart =
+          ug.before_ms === null || ug.before_ms > ug.after_ms
+            ? from <= ug.after_ms
+            : from < ug.after_ms;
+        if (matchesStart && to > ug.after_ms) {
+          to = ug.after_ms;
+        }
       }
     }
     if (naf !== null && i === naf - 1) to = Math.min(to, series.t[naf]);
@@ -494,7 +529,14 @@ export function decimate(segs: readonly HoldSegment[], scale: Scale): DecimatedS
   for (const s of visible) {
     const c = Math.floor(scale.x(s.from));
     const numeric = isNum(s.v);
-    if (cur && numeric && c === col && s.state === cur.state && isNum(cur.v)) {
+    if (
+      cur &&
+      numeric &&
+      c === col &&
+      s.state === cur.state &&
+      isNum(cur.v) &&
+      Math.abs(cur.to - s.from) <= 1e-9
+    ) {
       cur.to = s.to;
       cur.min = Math.min(cur.min as number, s.v as number);
       cur.max = Math.max(cur.max as number, s.v as number);
@@ -531,6 +573,7 @@ export function valueAt(
   const limit =
     series.source === 'sampled' ? (series.lastMs ?? end) : isNum(end) ? Math.max(end, last) : end;
   if (isNum(limit) && tVal > limit) return null;
+  if (isBlockedBySeriesGaps(series.gaps, series.t[lo], tVal)) return null;
   if (gap && tVal >= gap.from && tVal < gap.before && series.t[lo] !== tVal)
     return { missing: true };
   const state = pointState(series, lo);

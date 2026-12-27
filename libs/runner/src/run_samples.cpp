@@ -86,6 +86,25 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         {
             recorder_queue_.emplace_back(i, sample);
         }
+        if (sample && kept.rec_generation > 0 && kept.rec_incarnation == incarnation)
+        {
+            if (recording_generations_)
+            {
+                recorder_items_.push_back(RecorderItem{
+                    RecorderItemKind::Sample,
+                    i,
+                    kept.rec_generation,
+                    std::nullopt,
+                    control::FirstStepOrigin::Zero,
+                    nullptr,
+                    sample,
+                });
+            }
+            else if (kept.rec_pre_begin_samples.size() < kMaxPreBeginSamples)
+            {
+                kept.rec_pre_begin_samples.push_back(sample);
+            }
+        }
     });
     hub.set_availability_tap([this](const std::string& participant, const std::string& incarnation,
                                     const std::shared_ptr<const control::AvailabilitySnapshot>& snapshot) {
@@ -159,6 +178,26 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         {
             disconnect_queue_.push_back(DisconnectEvent{i, at});
         }
+        if (!hub_->is_run_ending())
+        {
+            Kept& kept = kept_[i];
+            if (kept.rec_generation > 0 && kept.rec_incarnation == incarnation)
+            {
+                kept.rec_connected = false;
+                if (recording_generations_)
+                {
+                    recorder_items_.push_back(RecorderItem{
+                        RecorderItemKind::Disconnected,
+                        i,
+                        kept.rec_generation,
+                    });
+                }
+            }
+            else if (kept.rec_generation == 0)
+            {
+                kept.rec_disconnected_before_seed = incarnation;
+            }
+        }
     });
     hub.set_reconnect_tap([this](const std::string& participant, const std::string& incarnation) {
         const auto name = std::find(names_.begin(), names_.end(), participant);
@@ -178,7 +217,129 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
                 kept_[i].avail_history.clear();
             }
         }
+        if (!hub_->is_run_ending() && kept_[i].rec_generation > 0 && kept_[i].rec_incarnation == incarnation)
+        {
+            kept_[i].rec_connected = true;
+            if (recording_generations_)
+            {
+                recorder_items_.push_back(RecorderItem{
+                    RecorderItemKind::Reconnected,
+                    i,
+                    kept_[i].rec_generation,
+                });
+            }
+            else
+            {
+                ++kept_[i].rec_reconnects;
+            }
+        }
     });
+    std::vector<control::PeerLifecycleEvent> initial_peers =
+        hub.set_lifecycle_tap([this](const control::PeerLifecycleEvent& ev) {
+            const auto name = std::find(names_.begin(), names_.end(), ev.participant);
+            if (name == names_.end())
+            {
+                return;
+            }
+            const auto i = static_cast<std::size_t>(name - names_.begin());
+            const bool ending = hub_->is_run_ending();
+            const std::lock_guard lock(mutex_);
+            Kept& kept = kept_[i];
+            if (ev.kind == control::PeerLifecycleKind::Connected)
+            {
+                if (ending)
+                {
+                    return;
+                }
+                kept.rec_connected = true;
+                kept.rec_generation = ev.generation;
+                kept.rec_incarnation = ev.incarnation;
+                kept.rec_first_step = ev.first_step;
+                kept.rec_first_step_origin = ev.first_step_origin;
+                kept.rec_schema = ev.schema;
+                kept.rec_reconnects = 0;
+                kept.rec_disconnected_before_seed.clear();
+                kept.rec_pre_begin_samples.clear();
+                if (recording_generations_)
+                {
+                    recorder_items_.push_back(RecorderItem{
+                        RecorderItemKind::Connected,
+                        i,
+                        ev.generation,
+                        ev.first_step,
+                        ev.first_step_origin,
+                        ev.schema,
+                        nullptr,
+                    });
+                }
+                return;
+            }
+            // FirstStep: still delivered while run is ending for in-flight samples on the live generation.
+            if (kept.rec_generation == 0 && !ending)
+            {
+                kept.rec_connected = true;
+                kept.rec_generation = ev.generation;
+                kept.rec_incarnation = ev.incarnation;
+                kept.rec_first_step = ev.first_step;
+                kept.rec_first_step_origin = ev.first_step_origin;
+                kept.rec_schema = ev.schema;
+            }
+            else if (kept.rec_generation == ev.generation)
+            {
+                kept.rec_first_step = ev.first_step;
+            }
+            else
+            {
+                return;
+            }
+            if (recording_generations_)
+            {
+                recorder_items_.push_back(RecorderItem{
+                    RecorderItemKind::FirstStep,
+                    i,
+                    ev.generation,
+                    ev.first_step,
+                    ev.first_step_origin,
+                    nullptr,
+                    nullptr,
+                });
+            }
+        });
+    if (!initial_peers.empty())
+    {
+        const std::lock_guard lock(mutex_);
+        for (const control::PeerLifecycleEvent& ev : initial_peers)
+        {
+            const auto name = std::find(names_.begin(), names_.end(), ev.participant);
+            if (name == names_.end())
+            {
+                continue;
+            }
+            const auto i = static_cast<std::size_t>(name - names_.begin());
+            Kept& kept = kept_[i];
+            if (kept.rec_generation == 0)
+            {
+                kept.rec_connected = kept.rec_disconnected_before_seed != ev.incarnation;
+                kept.rec_generation = ev.generation;
+                kept.rec_incarnation = ev.incarnation;
+                kept.rec_first_step = ev.first_step;
+                kept.rec_first_step_origin = ev.first_step_origin;
+                kept.rec_schema = ev.schema;
+                kept.rec_disconnected_before_seed.clear();
+            }
+            else if (kept.rec_generation == ev.generation)
+            {
+                if (!kept.rec_first_step && ev.first_step)
+                {
+                    kept.rec_first_step = ev.first_step;
+                }
+                if (!kept.rec_schema && ev.schema)
+                {
+                    kept.rec_schema = ev.schema;
+                }
+            }
+        }
+    }
     if (tap_events)
     {
         events_tapped_ = true;
@@ -203,6 +364,7 @@ void RunSamples::untap()
     if (tapped_)
     {
         tapped_ = false;
+        hub_->set_lifecycle_tap({});
         hub_->set_values_tap({});
         hub_->set_availability_tap({});
         hub_->set_disconnect_tap({});
@@ -308,11 +470,66 @@ void RunSamples::recording_begins(std::vector<std::string> incarnations)
     recorder_queue_.clear();
 }
 
+void RunSamples::recording_generations_begins()
+{
+    const std::lock_guard lock(mutex_);
+    recording_generations_ = true;
+    recorder_items_.clear();
+    for (std::size_t i = 0; i < kept_.size(); ++i)
+    {
+        Kept& kept = kept_[i];
+        if (kept.rec_generation == 0)
+        {
+            continue;
+        }
+        recorder_items_.push_back(RecorderItem{
+            RecorderItemKind::Connected,
+            i,
+            kept.rec_generation,
+            kept.rec_first_step,
+            kept.rec_first_step_origin,
+            kept.rec_schema,
+            nullptr,
+        });
+        for (std::uint64_t r = 0; r < kept.rec_reconnects; ++r)
+        {
+            recorder_items_.push_back(RecorderItem{
+                RecorderItemKind::Reconnected,
+                i,
+                kept.rec_generation,
+            });
+        }
+        for (auto& sample : kept.rec_pre_begin_samples)
+        {
+            recorder_items_.push_back(RecorderItem{
+                RecorderItemKind::Sample,
+                i,
+                kept.rec_generation,
+                std::nullopt,
+                control::FirstStepOrigin::Zero,
+                nullptr,
+                std::move(sample),
+            });
+        }
+        kept.rec_pre_begin_samples.clear();
+        if (!kept.rec_connected)
+        {
+            recorder_items_.push_back(RecorderItem{
+                RecorderItemKind::Disconnected,
+                i,
+                kept.rec_generation,
+            });
+        }
+    }
+}
+
 void RunSamples::recording_ends()
 {
     const std::lock_guard lock(mutex_);
     recorder_.clear();
     recorder_queue_.clear();
+    recording_generations_ = false;
+    recorder_items_.clear();
 }
 
 void RunSamples::events_begins()
@@ -377,6 +594,23 @@ std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> Ru
     const std::lock_guard lock(mutex_);
     taken.swap(recorder_queue_);
     recorder_.clear();
+    return taken;
+}
+
+std::vector<RunSamples::RecorderItem> RunSamples::take_recorded_items()
+{
+    std::vector<RecorderItem> taken;
+    const std::lock_guard lock(mutex_);
+    taken.swap(recorder_items_);
+    return taken;
+}
+
+std::vector<RunSamples::RecorderItem> RunSamples::take_recorded_items_and_end()
+{
+    std::vector<RecorderItem> taken;
+    const std::lock_guard lock(mutex_);
+    taken.swap(recorder_items_);
+    recording_generations_ = false;
     return taken;
 }
 

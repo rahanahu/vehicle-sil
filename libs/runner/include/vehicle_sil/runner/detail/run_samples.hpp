@@ -78,6 +78,28 @@ public:
         std::vector<DisconnectEvent> disconnects{};
     };
 
+    /// Ordered generation-aware recording stream item for RunRecorder (keyed by authoritative
+    /// Hub generation, immune to ABA incarnation reuse).
+    enum class RecorderItemKind : std::uint8_t
+    {
+        Connected,
+        FirstStep,
+        Reconnected,
+        Disconnected,
+        Sample,
+    };
+
+    struct RecorderItem
+    {
+        RecorderItemKind kind = RecorderItemKind::Sample;
+        std::size_t participant = 0; ///< index in `names_`
+        std::uint64_t generation = 0;
+        std::optional<SimTime> first_step{};
+        control::FirstStepOrigin first_step_origin = control::FirstStepOrigin::Zero;
+        control::Hub::SchemaPtr schema{};
+        std::shared_ptr<const control::Snapshot> sample{};
+    };
+
     /// `names`: the participants in the order of the configuration (the places the samples are
     /// given under). `plan`: who is counted where. `keep_history`: keep a 2-slot `(prev, curr)`
     /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
@@ -118,6 +140,10 @@ public:
     void scenario_ends();
     /// From here on the manual timeline recorder gets samples of `incarnations`.
     void recording_begins(std::vector<std::string> incarnations);
+    /// Starts generation-aware manual timeline recording: atomically seeds currently known
+    /// generations, any pre-begin samples on the live generation, and current disconnect state
+    /// under `mutex_` so no pre-begin `seq == 1` sample or generation transition is lost.
+    void recording_generations_begins();
     /// The manual timeline recorder gets no sample any more; what it has not taken is dropped.
     void recording_ends();
     /// From here on structured ECU events from all connected agents are queued for timeline recording.
@@ -138,6 +164,10 @@ public:
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
     /// Atomically returns all remaining queued recorder samples and stops queueing new ones.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded_and_end();
+    /// Drains the generation-aware recorder stream since the last call.
+    [[nodiscard]] std::vector<RecorderItem> take_recorded_items();
+    /// Atomically drains the remaining generation-aware recorder items and stops queueing new ones.
+    [[nodiscard]] std::vector<RecorderItem> take_recorded_items_and_end();
     /// Structured ECU event batches received since the last call, in arrival order.
     [[nodiscard]] std::vector<EventBatch> take_events();
     /// Atomically returns all remaining queued event batches and stops queueing new ones.
@@ -182,7 +212,19 @@ private:
         std::shared_ptr<const control::Snapshot> first_observed_sample{};
         /// Total live samples observed for this participant in this run (never erased on disconnect).
         std::uint64_t total_samples = 0;
+        // Generation-aware recording state (separate from traffic & scenario caches):
+        bool rec_connected = false;
+        std::uint64_t rec_generation = 0;
+        std::string rec_incarnation{};
+        std::optional<SimTime> rec_first_step{};
+        control::FirstStepOrigin rec_first_step_origin = control::FirstStepOrigin::Zero;
+        control::Hub::SchemaPtr rec_schema{};
+        std::uint64_t rec_reconnects = 0;
+        std::string rec_disconnected_before_seed{};
+        std::deque<std::shared_ptr<const control::Snapshot>> rec_pre_begin_samples{};
     };
+
+    static constexpr std::size_t kMaxPreBeginSamples = 16;
 
     static void switch_incarnation_locked(Kept& kept, const std::string& incarnation);
 
@@ -202,6 +244,8 @@ private:
     std::vector<DisconnectEvent> disconnect_queue_;
     std::vector<std::string> recorder_; ///< per participant: the agent whose samples RunRecorder gets; empty: not recording
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> recorder_queue_;
+    bool recording_generations_ = false;
+    std::vector<RecorderItem> recorder_items_;
     bool events_recording_ = false;
     std::vector<EventBatch> event_queue_;
     // The main thread's:

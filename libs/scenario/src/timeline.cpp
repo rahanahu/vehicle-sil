@@ -239,7 +239,7 @@ std::optional<std::size_t> TimelineRecord::point_of(std::size_t variable, std::u
     return it == points.rend() ? std::nullopt : std::optional<std::size_t>(points.rend() - it - 1);
 }
 
-void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Value& value)
+void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Value& value, bool break_hold)
 {
     if (closed_ || variable >= sampled_.size() || !sampled_[variable])
     {
@@ -253,7 +253,7 @@ void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Va
     }
     series.last_sample = at;
     bool repeats = false;
-    if (!series.samples.empty())
+    if (!break_hold && !series.samples.empty())
     {
         Sampled& back = series.samples.back();
         if (same_text(back.value, value))
@@ -277,6 +277,76 @@ void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Va
     if (series.droppable >= 2 * limits_.points_per_series || total_ >= 2 * limits_.points_total)
     {
         enforce(false);
+    }
+}
+
+void TimelineRecord::series_gap(std::size_t variable, SeriesGap gap)
+{
+    if (closed_ || variable >= sampled_.size() || !sampled_[variable])
+    {
+        return;
+    }
+    series_[*sampled_[variable]].gaps.push_back(std::move(gap));
+}
+
+void TimelineRecord::peer_generation(PeerGeneration gen)
+{
+    if (closed_ || gen.participant.empty() || gen.generation == 0)
+    {
+        return;
+    }
+    for (PeerGeneration& existing : peer_generations_)
+    {
+        if (existing.participant == gen.participant && existing.generation == gen.generation)
+        {
+            if (gen.first_step.has_value())
+            {
+                existing.first_step = gen.first_step;
+            }
+            if (!gen.first_step_origin.empty())
+            {
+                existing.first_step_origin = std::move(gen.first_step_origin);
+            }
+            existing.reconnects = std::max(existing.reconnects, gen.reconnects);
+            return;
+        }
+    }
+    peer_generations_.push_back(std::move(gen));
+}
+
+void TimelineRecord::update_peer_generation_first_step(std::string_view participant, std::uint64_t generation,
+                                                       SimTime first_step)
+{
+    if (closed_)
+    {
+        return;
+    }
+    for (PeerGeneration& existing : peer_generations_)
+    {
+        if (existing.participant == participant && existing.generation == generation)
+        {
+            if (!existing.first_step.has_value())
+            {
+                existing.first_step = first_step;
+            }
+            return;
+        }
+    }
+}
+
+void TimelineRecord::increment_peer_generation_reconnects(std::string_view participant, std::uint64_t generation)
+{
+    if (closed_)
+    {
+        return;
+    }
+    for (PeerGeneration& existing : peer_generations_)
+    {
+        if (existing.participant == participant && existing.generation == generation)
+        {
+            ++existing.reconnects;
+            return;
+        }
     }
 }
 
@@ -588,6 +658,7 @@ void TimelineRecord::close(std::optional<SimTime> to)
         {
             series.written.clear();
             series.samples.clear();
+            series.gaps.clear();
             series.availability.clear();
             if (series.availability_dropped > 0)
             {
@@ -598,6 +669,14 @@ void TimelineRecord::close(std::optional<SimTime> to)
             series.first_sample.reset();
             series.last_sample.reset();
         }
+        for (PeerGeneration& pg : peer_generations_)
+        {
+            pg.first_step.reset();
+        }
+        std::sort(peer_generations_.begin(), peer_generations_.end(),
+                  [](const PeerGeneration& a, const PeerGeneration& b) {
+                      return std::tie(a.participant, a.generation) < std::tie(b.participant, b.generation);
+                  });
         total_ = 0;
         availability_total_ = 0;
         events_.clear();
@@ -661,6 +740,14 @@ void TimelineRecord::close(std::optional<SimTime> to)
                 series.first_sample.reset();
             }
             series.last_sample = series.samples.empty() ? std::nullopt : std::optional<SimTime>(series.samples.back().last);
+            std::erase_if(series.gaps, [limit](const SeriesGap& gap) { return gap.after > limit; });
+            for (SeriesGap& gap : series.gaps)
+            {
+                if (gap.before && *gap.before > limit)
+                {
+                    gap.before.reset();
+                }
+            }
             while (!series.availability.empty() && series.availability.back().at > limit)
             {
                 series.availability.pop_back();
@@ -678,6 +765,17 @@ void TimelineRecord::close(std::optional<SimTime> to)
             }
         }
     }
+    for (PeerGeneration& pg : peer_generations_)
+    {
+        if (pg.first_step && *pg.first_step > limit)
+        {
+            pg.first_step.reset();
+        }
+    }
+    std::sort(peer_generations_.begin(), peer_generations_.end(),
+              [](const PeerGeneration& a, const PeerGeneration& b) {
+                  return std::tie(a.participant, a.generation) < std::tie(b.participant, b.generation);
+              });
     enforce(true);
     if (uses_availability_)
     {
@@ -878,7 +976,15 @@ void TimelineRecord::drop_oldest(Series& series, std::size_t keep)
                 series.samples.front().repeats = false;
                 --series.dropped;
             }
-            series.dropped_before = series.samples.front().first;
+            const SimTime oldest = series.samples.front().first;
+            series.dropped_before = oldest;
+            std::erase_if(series.gaps, [oldest](const SeriesGap& gap) {
+                return gap.before.has_value() && *gap.before <= oldest;
+            });
+        }
+        else
+        {
+            series.gaps.clear();
         }
         return;
     }

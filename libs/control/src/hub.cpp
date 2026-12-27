@@ -594,6 +594,10 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
             mapped = std::make_shared<const MappedSchema>(MappedSchema::make(hello.schema, map));
         }
     }
+    // Pre-build both the seen schema and its shared pointer outside the lock so no schema copy
+    // or allocation happens while holding `mutex_`.
+    std::vector<VariableInfo> seen_schema = mapped ? mapped->schema() : std::move(hello.schema);
+    SchemaPtr schema_ptr = std::make_shared<const std::vector<VariableInfo>>(seen_schema);
     std::shared_ptr<AgentLink> old_link; // released after the lock: its destructor may wait for a thread that calls the hub
     std::unique_lock lock(mutex_);
     const auto id = next_connection_++;
@@ -601,6 +605,8 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
+    const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
+    std::uint64_t peer_generation = 0;
     FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
     if (const auto history = incarnation_history_.find(hello.participant); history != incarnation_history_.end())
     {
@@ -609,13 +615,17 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
             ++history->second.generation;
             history->second.last_incarnation = hello.incarnation;
         }
+        peer_generation = history->second.generation;
         if (history->second.unknown_origin_after_generation.has_value()
             && history->second.generation > *history->second.unknown_origin_after_generation)
         {
             first_step_origin = FirstStepOrigin::Unknown;
         }
     }
-    const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
+    else
+    {
+        peer_generation = new_incarnation ? (entry.info.generation + 1) : entry.info.generation;
+    }
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
         const bool was_connected = entry.info.connected;
@@ -697,7 +707,9 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     old_link = std::exchange(entry.link, std::move(link));
     entry.info.participant = hello.participant;
     entry.info.incarnation = std::move(hello.incarnation);
-    entry.info.schema = mapped ? mapped->schema() : std::move(hello.schema);
+    entry.info.generation = peer_generation;
+    entry.info.schema = std::move(seen_schema);
+    entry.schema_ptr = std::move(schema_ptr);
     entry.info.sources = mapped ? mapped->sources() : std::vector<std::string>{};
     entry.info.map_problems.clear();
     if (mapped)
@@ -720,6 +732,18 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.last_availability_time.reset();
     entry.availability_since.assign(entry.info.schema.size(), std::nullopt);
     announce_peer(entry);
+    if (new_incarnation && lifecycle_tap_)
+    {
+        lifecycle_tap_(PeerLifecycleEvent{
+            PeerLifecycleKind::Connected,
+            entry.info.participant,
+            entry.info.incarnation,
+            entry.info.generation,
+            entry.info.first_step,
+            entry.info.first_step_origin,
+            entry.schema_ptr,
+        });
+    }
     if (new_incarnation || entry.availability.size() != entry.info.schema.size())
     {
         // Another process: its variables have the states their declarations give, whatever the
@@ -1048,7 +1072,8 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
     }
     entry.latest = std::make_shared<const Snapshot>(std::move(snapshot));
     entry.has_live_sample = true;
-    if (!entry.info.first_step.has_value() && entry.latest->sequence == 1)
+    const bool first_step_latched = !entry.info.first_step.has_value() && entry.latest->sequence == 1;
+    if (first_step_latched)
     {
         entry.info.first_step = entry.latest->time;
     }
@@ -1061,6 +1086,18 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
         }
     }
     values_changed_.notify_all();
+    if (first_step_latched && lifecycle_tap_)
+    {
+        lifecycle_tap_(PeerLifecycleEvent{
+            PeerLifecycleKind::FirstStep,
+            entry.info.participant,
+            entry.info.incarnation,
+            entry.info.generation,
+            entry.info.first_step,
+            entry.info.first_step_origin,
+            entry.schema_ptr,
+        });
+    }
     if (values_tap_)
     {
         values_tap_(entry.info.participant, entry.info.incarnation, entry.latest);
@@ -1175,6 +1212,33 @@ void Hub::set_reconnect_tap(ReconnectTap tap)
 {
     const std::lock_guard lock(mutex_);
     reconnect_tap_ = std::move(tap);
+}
+
+std::vector<PeerLifecycleEvent> Hub::set_lifecycle_tap(LifecycleTap tap)
+{
+    std::vector<PeerLifecycleEvent> initial;
+    const std::lock_guard lock(mutex_);
+    lifecycle_tap_ = std::move(tap);
+    if (lifecycle_tap_)
+    {
+        initial.reserve(peers_.size());
+        for (const auto& [name, entry] : peers_)
+        {
+            if (entry.info.connected)
+            {
+                initial.push_back(PeerLifecycleEvent{
+                    PeerLifecycleKind::Connected,
+                    entry.info.participant,
+                    entry.info.incarnation,
+                    entry.info.generation,
+                    entry.info.first_step,
+                    entry.info.first_step_origin,
+                    entry.schema_ptr,
+                });
+            }
+        }
+    }
+    return initial;
 }
 
 void Hub::agent_events(ConnectionId id, const std::vector<Event>& events, std::uint64_t agent_dropped)

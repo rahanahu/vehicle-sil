@@ -1038,7 +1038,7 @@ TEST_CASE(version_names_the_formats_and_the_features)
     "events": 4,
     "describe": 1,
     "test": 2,
-    "timeline": 3,
+    "timeline": 4,
     "connections": 1,
     "control_metrics": 1
   },

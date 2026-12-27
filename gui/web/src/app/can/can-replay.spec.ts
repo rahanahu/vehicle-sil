@@ -226,6 +226,10 @@ describe('can-replay', () => {
         ok: false,
         code: 'unsupported-format',
       });
+      expect(parseCanReplayTimeline(JSON.stringify({ vehicle_sil_timeline: 5 }))).toMatchObject({
+        ok: false,
+        code: 'unsupported-format',
+      });
       expect(
         parseCanReplayTimeline(JSON.stringify(baseTimeline({ can_frames: 'not-array' }))),
       ).toMatchObject({ ok: false, code: 'invalid-structure' });
@@ -246,6 +250,76 @@ describe('can-replay', () => {
       const res = parseCanReplayTimeline(pollutedJson);
       expect(res.ok).toBe(true);
       expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+
+      // Accepts format 4 timelines with peer_generations and series[].gaps while preserving CAN replay parsing.
+      const resV4 = parseCanReplayTimeline(
+        baseTimeline({
+          vehicle_sil_timeline: 4,
+          peer_generations: [
+            {
+              participant: 'Engine',
+              generation: 1,
+              first_step_ms: 0,
+              first_step_origin: 'zero',
+              reconnects: 0,
+            },
+            {
+              participant: 'Engine',
+              generation: 2,
+              first_step_ms: 80,
+              first_step_origin: 'unknown',
+              reconnects: 0,
+            },
+          ],
+          series: [
+            {
+              variable: 'Engine.speed',
+              source: 'sampled',
+              encoding: 'changes',
+              points: [
+                [0, 42],
+                [80, 42],
+              ],
+              gaps: [
+                {
+                  after_ms: 30,
+                  before_ms: 80,
+                  kind: 'generation_changed',
+                  from_generation: 1,
+                  to_generation: 2,
+                },
+              ],
+            },
+          ],
+          steps: [{ index: 1, status: 'failed', failure: { at_ms: 85, code: 'scenario-failed' } }],
+          can_frames: [
+            {
+              at_ms: 10,
+              network: 'J1939_CAN',
+              id: 0x18ef2100,
+              extended: true,
+              dlc: 4,
+              data: 'aa112233',
+            },
+            {
+              at_ms: 80,
+              network: 'J1939_CAN',
+              id: 0x18efff00,
+              extended: true,
+              dlc: 4,
+              data: 'bb445566',
+            },
+          ],
+        }),
+      );
+      expect(resV4.ok).toBe(true);
+      if (resV4.ok) {
+        expect(resV4.model.recordingState).toBe('recorded');
+        expect(resV4.model.failureAtMs).toBe(85);
+        expect(resV4.model.frames).toHaveLength(2);
+        expect(resV4.model.frames[1].deltaMs).toBe(70);
+        expect(resV4.model.networks).toEqual(['J1939_CAN']);
+      }
 
       // Accepts both v2 (failed) and v3 (failure) timeline formats for failureAtMs extraction.
       const resV3 = parseCanReplayTimeline(

@@ -17,7 +17,7 @@ import {
 import { Observable, catchError, map, of } from 'rxjs';
 
 const TIMELINE_API_PATH_RE = /^\/?api\/timeline\/([A-Za-z0-9_.-]+)$/;
-const SUPPORTED_TIMELINE_FORMATS = new Set<number>([2, 3]);
+const SUPPORTED_TIMELINE_FORMATS = new Set<number>([2, 3, 4]);
 const MAX_STD_CAN_ID = 0x7ff;
 const MAX_EXT_CAN_ID = 0x1fffffff;
 const MAX_CAN_DLC = 15;
@@ -398,7 +398,7 @@ function extractTitle(
 }
 
 /**
- * `vehicle_sil_timeline` (format 2 / 3) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
+ * `vehicle_sil_timeline` (format 2 / 3 / 4) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
  *
  * - `can_frames === undefined`（未記録）、`can_frames: []`（0 件記録）、欠落（`limits.can_dropped`）を
  *   厳密に区別する。

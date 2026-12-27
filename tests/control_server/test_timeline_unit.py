@@ -165,7 +165,7 @@ class TimelineValidationAndFixturesTest(unittest.TestCase):
             "not a dict",
             {},
             _minimal_timeline(vehicle_sil_timeline=1),
-            _minimal_timeline(vehicle_sil_timeline=4),
+            _minimal_timeline(vehicle_sil_timeline=5),
             _minimal_timeline(vehicle_sil_timeline=True),
             _minimal_timeline(vehicle_sil_timeline="2"),
             _minimal_timeline(recorded_to_ms=-1),
@@ -4017,6 +4017,369 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             big_payload = json.loads(r_big.stdout)
             self.assertFalse(big_payload["identical"])
             self.assertEqual(big_payload["variables"]["items"][0]["max_abs_diff"], 1.0)
+
+
+class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
+    """Tests for format 4, peer_generations[], series[].gaps[], and gap-aware ZOH."""
+
+    def test_format_versions_and_to_dict_roundtrip_without_downgrade(self) -> None:
+        # Formats 2, 3, and 4 are all accepted; 1 and 5 are rejected.
+        for fmt in (2, 3, 4):
+            tl = Timeline.from_dict(_minimal_timeline(vehicle_sil_timeline=fmt))
+            self.assertEqual(tl.source_format, fmt)
+            dumped = tl.to_dict()
+            self.assertEqual(dumped["vehicle_sil_timeline"], 4)
+            self.assertNotIn("peer_generations", dumped)
+
+        for bad_fmt in (0, 1, 5, 99, False, "4", 4.0):
+            with self.assertRaises(TimelineError):
+                Timeline.from_dict(_minimal_timeline(vehicle_sil_timeline=bad_fmt))
+
+        # v4 timeline with peer_generations and series[].gaps preserves everything on to_dict().
+        v4_raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=150.0,
+            variables=[
+                {"name": "Engine.rpm", "participant": "Engine", "type": "real", "watched": True},
+                {"name": "Engine.temp", "participant": "Engine", "type": "real", "watched": True},
+            ],
+            series=[
+                {
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 5,
+                    "first_ms": 0.0,
+                    "last_ms": 150.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 42], [80.0, 42]],
+                    "gaps": [
+                        {
+                            "after_ms": 30.0,
+                            "before_ms": 80.0,
+                            "kind": "generation_changed",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        }
+                    ],
+                },
+                {
+                    "variable": "Engine.temp",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 2,
+                    "first_ms": 0.0,
+                    "last_ms": 150.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 20]],
+                    "gaps": [],
+                },
+            ],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": -0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                },
+                {
+                    "participant": "Engine",
+                    "generation": 2,
+                    "first_step_ms": None,
+                    "first_step_origin": "unknown",
+                    "reconnects": 0,
+                },
+            ],
+        )
+        tl = Timeline.from_dict(v4_raw)
+        self.assertEqual(tl.source_format, 4)
+
+        # Defensive-copy query helpers.
+        pgs = tl.peer_generations()
+        self.assertEqual(len(pgs), 2)
+        self.assertEqual(pgs[0]["first_step_ms"], 0.0)
+        self.assertGreater(math.copysign(1.0, pgs[0]["first_step_ms"]), 0.0)
+        self.assertIsNone(pgs[1]["first_step_ms"])
+        pgs[0]["reconnects"] = 999
+        self.assertEqual(tl.peer_generations("Engine")[0]["reconnects"], 0)
+        self.assertEqual(tl.peer_generations("Other"), [])
+
+        gaps = tl.series_gaps("Engine.rpm")
+        self.assertEqual(len(gaps), 1)
+        gaps[0]["kind"] = "mutated"
+        self.assertEqual(tl.series_gaps("Engine.rpm")[0]["kind"], "generation_changed")
+        self.assertEqual(tl.series_gaps("Engine.rpm", source="written"), [])
+        self.assertEqual(tl.series_gaps("Engine.temp"), [])
+        self.assertEqual(tl.series_gaps("Missing.var"), [])
+
+        with self.assertRaises(TimelineError):
+            tl.peer_generations(123)  # type: ignore[arg-type]
+        with self.assertRaises(TimelineError):
+            tl.series_gaps("")
+        with self.assertRaises(TimelineError):
+            tl.series_gaps("Engine.rpm", source="")
+
+        # to_dict() preserves v4, peer_generations, non-empty gaps, and omits empty gaps.
+        dumped = tl.to_dict()
+        self.assertEqual(dumped["vehicle_sil_timeline"], 4)
+        self.assertEqual(len(dumped["peer_generations"]), 2)
+        self.assertEqual(dumped["series"][0]["gaps"], tl.series_gaps("Engine.rpm"))
+        self.assertNotIn("gaps", dumped["series"][1])
+        tl_rt = Timeline.from_dict(dumped)
+        self.assertTrue(tl.diff(tl_rt)["identical"])
+
+    def test_gap_aware_zoh_value_at_window_and_multiple_trailing_gaps(self) -> None:
+        raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=200.0,
+            variables=[
+                {"name": "Engine.rpm", "participant": "Engine", "type": "real", "watched": True},
+                {"name": "Engine.mode", "participant": "Engine", "type": "integer", "watched": True},
+            ],
+            series=[
+                {
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 10,
+                    "first_ms": 0.0,
+                    "last_ms": 200.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 42], [80.0, 42], [160.0, 42]],
+                    "gaps": [
+                        {
+                            "after_ms": 30.0,
+                            "before_ms": 80.0,
+                            "kind": "generation_changed",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        },
+                        {
+                            "after_ms": 120.0,
+                            "before_ms": 160.0,
+                            "kind": "disconnected",
+                            "from_generation": 2,
+                            "to_generation": 2,
+                        },
+                    ],
+                },
+                {
+                    "variable": "Engine.mode",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 4,
+                    "first_ms": 0.0,
+                    "last_ms": 200.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 7]],
+                    "gaps": [
+                        {
+                            "after_ms": 30.0,
+                            "before_ms": None,
+                            "kind": "schema_incompatible",
+                            "from_generation": 1,
+                            "to_generation": None,
+                        }
+                    ],
+                },
+            ],
+        )
+        tl = Timeline.from_dict(raw)
+
+        # Gap 1: (30, 80) — 30 ms returns Gen-1 value, 50 ms returns None (not 42, not 0), 80 ms returns Gen-2 value.
+        self.assertEqual(tl.value_at("Engine.rpm", 0.0), 42)
+        self.assertEqual(tl.value_at("Engine.rpm", 30.0), 42)
+        self.assertIsNone(tl.value_at("Engine.rpm", 30.001))
+        self.assertIsNone(tl.value_at("Engine.rpm", 50.0))
+        self.assertIsNone(tl.value_at("Engine.rpm", 79.999))
+        self.assertEqual(tl.value_at("Engine.rpm", 80.0), 42)
+        self.assertEqual(tl.value_at("Engine.rpm", 100.0), 42)
+
+        # Gap 2: (120, 160) — multiple gaps in one series.
+        self.assertEqual(tl.value_at("Engine.rpm", 120.0), 42)
+        self.assertIsNone(tl.value_at("Engine.rpm", 140.0))
+        self.assertEqual(tl.value_at("Engine.rpm", 160.0), 42)
+        self.assertEqual(tl.value_at("Engine.rpm", 200.0), 42)
+        self.assertIsNone(tl.value_at("Engine.rpm", 200.1))
+
+        # Trailing gap: (30, None) with schema_incompatible.
+        self.assertEqual(tl.value_at("Engine.mode", 30.0), 7)
+        self.assertIsNone(tl.value_at("Engine.mode", 30.1))
+        self.assertIsNone(tl.value_at("Engine.mode", 50.0))
+        self.assertIsNone(tl.value_at("Engine.mode", 200.0))
+
+        # window() does not leak stale initial value across an unobserved gap and keeps dropped_gaps empty.
+        w_in_gap = tl.window(from_ms=50.0, to_ms=100.0, variables=["Engine.rpm"])
+        s_in_gap = w_in_gap["series"][0]
+        self.assertIsNone(s_in_gap["initial"])
+        self.assertEqual(s_in_gap["points"], [{"at_ms": 80.0, "value": 42}])
+        self.assertEqual(s_in_gap["dropped_gaps"], [])
+        self.assertEqual(len(s_in_gap["gaps"]), 1)
+        self.assertEqual(s_in_gap["gaps"][0]["after_ms"], 30.0)
+
+        w_at_end = tl.window(from_ms=30.0, to_ms=100.0, variables=["Engine.rpm"])
+        self.assertEqual(w_at_end["series"][0]["initial"], {"at_ms": 0.0, "value": 42})
+
+        w_after_gap = tl.window(from_ms=80.0, to_ms=110.0, variables=["Engine.rpm"])
+        self.assertEqual(w_after_gap["series"][0]["initial"], {"at_ms": 80.0, "value": 42})
+        self.assertEqual(w_after_gap["series"][0]["gaps"], [])
+
+        # stats() inside a gap returns initial=None, final=None, points=0.
+        st_gap = tl.stats(variables=["Engine.rpm"], from_ms=40.0, to_ms=70.0)["items"][0]
+        self.assertIsNone(st_gap["initial"])
+        self.assertIsNone(st_gap["final"])
+        self.assertEqual(st_gap["points"], 0)
+        self.assertEqual(st_gap["dropped_gaps"], [])
+
+    def test_strict_validation_for_peer_generations_and_series_gaps(self) -> None:
+        valid_pg = {
+            "participant": "Engine",
+            "generation": 1,
+            "first_step_ms": 0.0,
+            "first_step_origin": "zero",
+            "reconnects": 0,
+        }
+        bad_pg_payloads = [
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations="bad"),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=None),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[123]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "participant": ""}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "generation": 0}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "generation": True}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "generation": 1.0}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "first_step_ms": -0.1}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "first_step_ms": float("nan")}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "first_step_ms": float("inf")}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "first_step_ms": True}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "first_step_origin": ""}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "reconnects": -1}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[{**valid_pg, "reconnects": True}]),
+            _minimal_timeline(vehicle_sil_timeline=4, peer_generations=[valid_pg, dict(valid_pg)]),
+            _minimal_timeline(
+                vehicle_sil_timeline=4,
+                peer_generations=[{k: v for k, v in valid_pg.items() if k != "reconnects"}],
+            ),
+        ]
+        for bad in bad_pg_payloads:
+            with self.assertRaises(TimelineError):
+                Timeline.from_dict(bad)
+
+        valid_gap = {
+            "after_ms": 30.0,
+            "before_ms": 80.0,
+            "kind": "generation_changed",
+            "from_generation": 1,
+            "to_generation": 2,
+        }
+        def _with_gaps(gaps: Any) -> dict[str, Any]:
+            return _minimal_timeline(
+                vehicle_sil_timeline=4,
+                variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real"}],
+                series=[{
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "points": [[0.0, 42], [80.0, 42]],
+                    "gaps": gaps,
+                }],
+            )
+
+        bad_gap_payloads = [
+            _with_gaps("bad"),
+            _with_gaps(None),
+            _with_gaps([123]),
+            _with_gaps([{**valid_gap, "after_ms": -1.0}]),
+            _with_gaps([{**valid_gap, "after_ms": float("nan")}]),
+            _with_gaps([{**valid_gap, "after_ms": True}]),
+            _with_gaps([{**valid_gap, "before_ms": 20.0}]),
+            _with_gaps([{**valid_gap, "before_ms": float("inf")}]),
+            _with_gaps([{**valid_gap, "before_ms": False}]),
+            _with_gaps([{**valid_gap, "kind": ""}]),
+            _with_gaps([{**valid_gap, "kind": 123}]),
+            _with_gaps([{**valid_gap, "from_generation": 0}]),
+            _with_gaps([{**valid_gap, "from_generation": True}]),
+            _with_gaps([{**valid_gap, "to_generation": 0}]),
+            _with_gaps([{**valid_gap, "to_generation": False}]),
+            _with_gaps([{k: v for k, v in valid_gap.items() if k != "kind"}]),
+        ]
+        for bad in bad_gap_payloads:
+            with self.assertRaises(TimelineError):
+                Timeline.from_dict(bad)
+
+        # v2 and v3 timelines MUST reject v4-only peer_generations and series[].gaps (even when empty).
+        for legacy_fmt in (2, 3):
+            for bad_legacy in (
+                _minimal_timeline(vehicle_sil_timeline=legacy_fmt, peer_generations=[valid_pg]),
+                _minimal_timeline(vehicle_sil_timeline=legacy_fmt, peer_generations=[]),
+                _minimal_timeline(
+                    vehicle_sil_timeline=legacy_fmt,
+                    variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real"}],
+                    series=[{
+                        "variable": "Engine.rpm",
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "points": [[0.0, 42], [80.0, 42]],
+                        "gaps": [valid_gap],
+                    }],
+                ),
+                _minimal_timeline(
+                    vehicle_sil_timeline=legacy_fmt,
+                    variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real"}],
+                    series=[{
+                        "variable": "Engine.rpm",
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "points": [[0.0, 42]],
+                        "gaps": [],
+                    }],
+                ),
+            ):
+                with self.subTest(legacy_fmt=legacy_fmt, keys=sorted(bad_legacy)):
+                    with self.assertRaises(TimelineError):
+                        Timeline.from_dict(bad_legacy)
+
+        # to_dict() never downgrades a v4 document or any timeline with peer_generations/gaps,
+        # even if a fault with network_kind=None is present internally.
+        tl_v4 = Timeline.from_dict(
+            _minimal_timeline(
+                vehicle_sil_timeline=4,
+                peer_generations=[valid_pg],
+                variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real"}],
+                series=[{
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "points": [[0.0, 42], [80.0, 42]],
+                    "gaps": [valid_gap],
+                }],
+            )
+        )
+        tl_v4._faults.append({
+            "index": 0,
+            "placement": "ecu_gate",
+            "network": "LIN_BODY",
+            "network_kind": None,
+            "participant": "Engine",
+            "controller": None,
+            "direction": "rx",
+            "requested_start_ms": 10,
+            "requested_end_ms": 20,
+            "effective_start_ms": 10.0,
+            "effective_end_ms": 20.0,
+            "end_reason": "cleared",
+            "drop_counts": {"tx_canceled": None, "rx_suppressed": None},
+            "matched_controllers": 1,
+            "applied": True,
+        })
+        dumped_v4 = tl_v4.to_dict()
+        self.assertEqual(dumped_v4["vehicle_sil_timeline"], 4)
+        self.assertEqual(dumped_v4["peer_generations"], [valid_pg])
+        self.assertEqual(dumped_v4["series"][0]["gaps"], [valid_gap])
 
 
 if __name__ == "__main__":

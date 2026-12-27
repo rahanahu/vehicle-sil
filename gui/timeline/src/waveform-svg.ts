@@ -1350,7 +1350,7 @@ function drawNumberSeries(
     'not-known': [],
     held: [],
   };
-  let prev: { key: string; x: number; y: number } | null = null;
+  let prev: { key: string; x: number; y: number; to: number } | null = null;
   for (const seg of shown) {
     const key = Object.prototype.hasOwnProperty.call(groups, seg.state) ? seg.state : 'main';
     if (!isNum(seg.v)) {
@@ -1360,13 +1360,18 @@ function drawNumberSeries(
     const x0 = scale.x(seg.from);
     const x1 = scale.x(seg.to);
     let d = '';
-    if (prev && prev.key === key && Math.abs(prev.x - x0) < 0.5)
+    if (
+      prev &&
+      prev.key === key &&
+      Math.abs(prev.to - seg.from) <= 1e-9 &&
+      Math.abs(prev.x - x0) < 0.5
+    )
       d += `M${x0} ${prev.y}L${x0} ${y(seg.v)}`;
     if (seg.min !== seg.max && isNum(seg.min) && isNum(seg.max))
       d += `M${x0} ${y(seg.min)}L${x0} ${y(seg.max)}`;
     d += `M${x0} ${y(seg.v)}L${Math.max(x1, x0 + 0.5)} ${y(seg.v)}`;
     groups[key].push(d);
-    prev = seg.state === 'alone' ? null : { key, x: x1, y: y(seg.v) };
+    prev = seg.state === 'alone' ? null : { key, x: x1, y: y(seg.v), to: seg.to };
     if (seg.state === 'alone' || unapplied(seg.state)) {
       const pt = s(
         'circle',

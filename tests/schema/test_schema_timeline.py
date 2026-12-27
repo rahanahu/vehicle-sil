@@ -50,6 +50,7 @@ class TimelineSchema(unittest.TestCase):
             ("", "recording"),
             ("", "can_log"),
             ("", "faults"),
+            ("", "peer_generations"),
             ("scenario.", "case"),
             ("scenario.", "failed_at_ms"),
             ("scenario.", "code"),
@@ -96,6 +97,7 @@ class TimelineSchema(unittest.TestCase):
             ("steps.failure.writes.", "expected_apply_ms"),
             ("steps.failure.writes.", "actual_apply_ms"),
             ("series.", "availability"),
+            ("series.", "gaps"),
             ("lines.", "file"),
             ("findings.", "call_stack"),
             ("can_frames.", "rtr"),
@@ -164,6 +166,8 @@ class TimelineSchema(unittest.TestCase):
 
         mistakes = {
             "another format version": lambda d: d.update(vehicle_sil_timeline=2),
+            "format version 1": lambda d: d.update(vehicle_sil_timeline=1),
+            "format version 5": lambda d: d.update(vehicle_sil_timeline=5),
             "no series": lambda d: d.pop("series"),
             "a point that is no pair": lambda d: d["series"][0]["points"].append([10]),
             "a time that is a text": lambda d: d["series"][0]["points"].append(["10", 1]),
@@ -310,6 +314,74 @@ class TimelineSchema(unittest.TestCase):
             "failed write actual_apply_ms as string": lambda d: failed_step(d)["failure"].update(
                 writes=[{"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "applied": True,
                          "reason": "apply time mismatch", "expected_apply_ms": 20, "actual_apply_ms": "16"}]),
+            "peer_generations on format 3 timeline": lambda d: d.update(
+                vehicle_sil_timeline=3,
+                peer_generations=[{"participant": "Body", "generation": 1, "first_step_ms": 0, "first_step_origin": "zero", "reconnects": 0}],
+            ),
+            "empty peer_generations on format 3 timeline": lambda d: d.update(
+                vehicle_sil_timeline=3,
+                peer_generations=[],
+            ),
+            "series gaps on format 3 timeline": lambda d: (
+                d.update(vehicle_sil_timeline=3),
+                d["series"][0].update(
+                    gaps=[{"after_ms": 30, "before_ms": 80, "kind": "disconnected", "from_generation": 1, "to_generation": 1}]
+                ),
+            ),
+            "empty series gaps on format 3 timeline": lambda d: (
+                d.update(vehicle_sil_timeline=3),
+                d["series"][0].update(gaps=[]),
+            ),
+            "peer_generations entry missing reconnects": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                peer_generations=[{"participant": "Body", "generation": 1, "first_step_ms": 0, "first_step_origin": "zero"}],
+            ),
+            "peer_generations entry with empty participant": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                peer_generations=[{"participant": "", "generation": 1, "first_step_ms": 0, "first_step_origin": "zero", "reconnects": 0}],
+            ),
+            "peer_generations entry with generation zero": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                peer_generations=[{"participant": "Body", "generation": 0, "first_step_ms": 0, "first_step_origin": "zero", "reconnects": 0}],
+            ),
+            "peer_generations entry with negative first_step_ms": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                peer_generations=[{"participant": "Body", "generation": 1, "first_step_ms": -1, "first_step_origin": "zero", "reconnects": 0}],
+            ),
+            "peer_generations entry with negative reconnects": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                peer_generations=[{"participant": "Body", "generation": 1, "first_step_ms": 0, "first_step_origin": "zero", "reconnects": -1}],
+            ),
+            "series gap missing kind": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[{"after_ms": 30, "before_ms": 80, "from_generation": 1, "to_generation": 2}]
+                ),
+            ),
+            "series gap with negative after_ms": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[{"after_ms": -1, "before_ms": 80, "kind": "disconnected", "from_generation": 1, "to_generation": 1}]
+                ),
+            ),
+            "series gap with empty kind": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[{"after_ms": 30, "before_ms": 80, "kind": "", "from_generation": 1, "to_generation": 2}]
+                ),
+            ),
+            "series gap with from_generation zero": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[{"after_ms": 30, "before_ms": 80, "kind": "generation_changed", "from_generation": 0, "to_generation": 2}]
+                ),
+            ),
+            "series gap with to_generation zero": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[{"after_ms": 30, "before_ms": 80, "kind": "generation_changed", "from_generation": 1, "to_generation": 0}]
+                ),
+            ),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
@@ -371,6 +443,45 @@ class TimelineSchema(unittest.TestCase):
         self.assertNotEqual(problems(TIMELINE, manual_bad_sc), [])
         # What a later version may add is no mistake: keys, and values of the open lists.
         additions = {
+            "format version 4 with peer_generations and series gaps": lambda d: (
+                d.update(
+                    vehicle_sil_timeline=4,
+                    peer_generations=[
+                        {
+                            "participant": "Body",
+                            "generation": 1,
+                            "first_step_ms": 0.0,
+                            "first_step_origin": "zero",
+                            "reconnects": 1,
+                        },
+                        {
+                            "participant": "Body",
+                            "generation": 2,
+                            "first_step_ms": None,
+                            "first_step_origin": "unknown",
+                            "reconnects": 0,
+                        },
+                    ],
+                ),
+                d["series"][0].update(
+                    gaps=[
+                        {
+                            "after_ms": 30.0,
+                            "before_ms": 80.0,
+                            "kind": "generation_changed",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        },
+                        {
+                            "after_ms": 120.0,
+                            "before_ms": None,
+                            "kind": "schema_incompatible",
+                            "from_generation": 2,
+                            "to_generation": None,
+                        },
+                    ]
+                ),
+            ),
             "a key it does not know": lambda d: d.update(notes=[]),
             "an extra recorded flag on a variable": lambda d: d["variables"][0].update(recorded=True),
             "scenario case and step/line provenance": lambda d: (
@@ -611,6 +722,56 @@ class TimelineSchema(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(cli.returncode, 0, f"timeline CLI failed:\n{cli.stdout}\n{cli.stderr}")
+
+    def test_python_timeline_loader_roundtrips_v4_gaps_and_generations(self):
+        good = json.loads((TIMELINE_REFERENCES / "fails_beside.timeline.json").read_text(encoding="utf-8"))
+        good["vehicle_sil_timeline"] = 4
+        good["peer_generations"] = [
+            {"participant": "Body", "generation": 1, "first_step_ms": 0.0, "first_step_origin": "zero", "reconnects": 1},
+            {"participant": "Body", "generation": 2, "first_step_ms": None, "first_step_origin": "unknown", "reconnects": 0},
+        ]
+        good["series"][0]["gaps"] = [
+            {
+                "after_ms": 30.0,
+                "before_ms": 80.0,
+                "kind": "generation_changed",
+                "from_generation": 1,
+                "to_generation": 2,
+            }
+        ]
+        self.assertEqual(problems(TIMELINE, good), [])
+
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-v4-tl-") as directory:
+            path = Path(directory) / "v4.timeline.json"
+            out_path = Path(directory) / "v4_rt.timeline.json"
+            path.write_text(json.dumps(good, indent=2) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import json, pathlib, sys; sys.path.insert(0, sys.argv[1]); "
+                    "from vehicle_sil_control import Timeline; "
+                    "tl = Timeline.load(sys.argv[2]); "
+                    "assert tl.source_format == 4; "
+                    "assert len(tl.peer_generations()) == 2; "
+                    "raw = tl.to_dict(); "
+                    "assert raw['vehicle_sil_timeline'] == 4; "
+                    "pathlib.Path(sys.argv[3]).write_text(json.dumps(raw), encoding='utf-8')",
+                    str(ROOT / "python"),
+                    str(path),
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"Timeline v4 roundtrip failed:\n{proc.stdout}\n{proc.stderr}")
+            roundtripped = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(problems(TIMELINE, roundtripped), [])
+        self.assertEqual(roundtripped["peer_generations"], good["peer_generations"])
+        self.assertEqual(roundtripped["series"][0]["gaps"], good["series"][0]["gaps"])
 
 
 @needs_launcher

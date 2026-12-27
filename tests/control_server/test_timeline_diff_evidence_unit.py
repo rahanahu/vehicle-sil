@@ -923,5 +923,263 @@ class TimelineDiffCliFormattingTest(unittest.TestCase):
             self.assertEqual(sd["after_text"], "set Ecu.y = 2")
 
 
+class TimelineV4GapAndGenerationDiffTest(unittest.TestCase):
+    """Tests for v4 gap-probing and peer_generations structural diffing."""
+
+    @staticmethod
+    def _v4_base(
+        *,
+        points: list[list[Any]],
+        gaps: list[dict[str, Any]] | None = None,
+        peer_generations: list[dict[str, Any]] | None = None,
+        recorded_to_ms: float = 100.0,
+        last_ms: float = 100.0,
+    ) -> dict[str, Any]:
+        series_entry: dict[str, Any] = {
+            "variable": "Engine.rpm",
+            "source": "sampled",
+            "encoding": "changes",
+            "columns": ["at_ms", "value"],
+            "samples": len(points),
+            "first_ms": 0.0,
+            "last_ms": last_ms,
+            "not_applied_from": None,
+            "points": points,
+        }
+        if gaps is not None:
+            series_entry["gaps"] = gaps
+        doc: dict[str, Any] = {
+            "vehicle_sil_timeline": 4,
+            "vehicle_sil": "0.14.0",
+            "file": "simulation.yaml",
+            "variant": None,
+            "params": [],
+            "time_step_ms": 10,
+            "scenario": {
+                "file": "scenario.yaml",
+                "name": "v4_diff",
+                "status": "passed",
+                "over_at_ms": recorded_to_ms,
+                "end_ms": None,
+            },
+            "recorded_to_ms": recorded_to_ms,
+            "variables": [
+                {"name": "Engine.rpm", "participant": "Engine", "type": "real", "watched": True},
+            ],
+            "steps": [],
+            "series": [series_entry],
+            "lines": [],
+            "findings": [],
+            "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+        }
+        if peer_generations is not None:
+            doc["peer_generations"] = peer_generations
+        return doc
+
+    def test_equal_value_restart_vs_continuous_run_reports_scalar_and_structural_diffs(self) -> None:
+        continuous = self._v4_base(
+            points=[[0.0, 42]],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                }
+            ],
+        )
+        restart = self._v4_base(
+            points=[[0.0, 42], [80.0, 42]],
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "generation_changed",
+                    "from_generation": 1,
+                    "to_generation": 2,
+                }
+            ],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                },
+                {
+                    "participant": "Engine",
+                    "generation": 2,
+                    "first_step_ms": 80.0,
+                    "first_step_origin": "unknown",
+                    "reconnects": 0,
+                },
+            ],
+        )
+
+        d = diff_timelines(continuous, restart)
+        self.assertFalse(d["identical"])
+        # Scalar divergence probed at interior midpoint (30 + 80) / 2 = 55 ms: 42 vs None.
+        self.assertEqual(d["variables"]["total"], 1)
+        v0 = d["variables"]["items"][0]
+        self.assertEqual(v0["variable"], "Engine.rpm")
+        self.assertEqual(v0["first_divergence_ms"], 55.0)
+        self.assertEqual(v0["before_at_first"], 42)
+        self.assertIsNone(v0["after_at_first"])
+        # Structural gap and peer_generations diffs also reported.
+        self.assertEqual(d["gaps"]["total"], 1)
+        self.assertEqual(d["gaps"]["items"][0]["before"], [])
+        self.assertEqual(len(d["gaps"]["items"][0]["after"]), 1)
+        self.assertEqual(d["peer_generations"]["total"], 1)
+        self.assertEqual(d["peer_generations"]["items"][0]["change"], "added")
+        self.assertEqual(d["peer_generations"]["items"][0]["generation"], 2)
+
+        # Identical v4 restart timelines compare identical.
+        d_same = diff_timelines(restart, copy.deepcopy(restart))
+        self.assertTrue(d_same["identical"])
+        self.assertEqual(d_same["variables"]["total"], 0)
+        self.assertEqual(d_same["gaps"]["total"], 0)
+        self.assertEqual(d_same["peer_generations"]["total"], 0)
+
+    def test_reconnect_vs_restart_distinguished_even_with_identical_samples_and_window(self) -> None:
+        reconnect = self._v4_base(
+            points=[[0.0, 42], [80.0, 42]],
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "disconnected",
+                    "from_generation": 1,
+                    "to_generation": 1,
+                }
+            ],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 1,
+                }
+            ],
+        )
+        restart = self._v4_base(
+            points=[[0.0, 42], [80.0, 42]],
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "generation_changed",
+                    "from_generation": 1,
+                    "to_generation": 2,
+                }
+            ],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                },
+                {
+                    "participant": "Engine",
+                    "generation": 2,
+                    "first_step_ms": 80.0,
+                    "first_step_origin": "unknown",
+                    "reconnects": 0,
+                },
+            ],
+        )
+
+        d = diff_timelines(reconnect, restart)
+        self.assertFalse(d["identical"])
+        self.assertEqual(d["variables"]["total"], 0)
+        self.assertEqual(d["gaps"]["total"], 1)
+        self.assertEqual(d["gaps"]["items"][0]["before"][0]["kind"], "disconnected")
+        self.assertEqual(d["gaps"]["items"][0]["after"][0]["kind"], "generation_changed")
+        self.assertEqual(d["peer_generations"]["total"], 2)
+        self.assertEqual([x["change"] for x in d["peer_generations"]["items"]], ["changed", "added"])
+
+        # Truncation with max_variables=0 still reports identical=False and truncated=True.
+        d_trunc = diff_timelines(reconnect, restart, max_variables=0)
+        self.assertFalse(d_trunc["identical"])
+        self.assertTrue(d_trunc["gaps"]["truncated"])
+        self.assertTrue(d_trunc["peer_generations"]["truncated"])
+
+        # Participant filter excludes unrelated participants cleanly.
+        d_other = diff_timelines(reconnect, restart, participants=["OtherEcu"])
+        self.assertTrue(d_other["identical"])
+
+    def test_trailing_gap_zero_sample_gen2_and_schema_incompatible_diff(self) -> None:
+        # 1. Trailing gap (30, None) vs continuous run reports scalar mismatch + gap diff.
+        cont = self._v4_base(points=[[0.0, 42]], last_ms=100.0)
+        trailing = self._v4_base(
+            points=[[0.0, 42]],
+            last_ms=100.0,
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": None,
+                    "kind": "disconnected",
+                    "from_generation": 1,
+                    "to_generation": None,
+                }
+            ],
+        )
+        d_trail = diff_timelines(cont, trailing)
+        self.assertFalse(d_trail["identical"])
+        self.assertEqual(d_trail["variables"]["total"], 1)
+        self.assertEqual(d_trail["variables"]["items"][0]["first_divergence_ms"], 65.0)
+        self.assertEqual(d_trail["variables"]["items"][0]["before_at_first"], 42)
+        self.assertIsNone(d_trail["variables"]["items"][0]["after_at_first"])
+        self.assertEqual(d_trail["gaps"]["total"], 1)
+
+        # 2. schema_incompatible gap vs disconnected gap differs.
+        incompat = copy.deepcopy(trailing)
+        incompat["series"][0]["gaps"][0]["kind"] = "schema_incompatible"
+        d_incompat = diff_timelines(trailing, incompat)
+        self.assertFalse(d_incompat["identical"])
+        self.assertEqual(d_incompat["gaps"]["total"], 1)
+
+        # 3. 0-sample Gen 2 (first_step_ms: None) vs observed first_step_ms: 0.0 differs.
+        gen2_unobserved = self._v4_base(
+            points=[[0.0, 42]],
+            peer_generations=[
+                {"participant": "Engine", "generation": 1, "first_step_ms": 0.0, "first_step_origin": "zero", "reconnects": 0},
+                {"participant": "Engine", "generation": 2, "first_step_ms": None, "first_step_origin": "unknown", "reconnects": 0},
+            ],
+        )
+        gen2_zero = copy.deepcopy(gen2_unobserved)
+        gen2_zero["peer_generations"][1]["first_step_ms"] = 0.0
+        d_gen2 = diff_timelines(gen2_unobserved, gen2_zero)
+        self.assertFalse(d_gen2["identical"])
+        self.assertEqual(d_gen2["peer_generations"]["total"], 1)
+        self.assertIsNone(d_gen2["peer_generations"]["items"][0]["before"]["first_step_ms"])
+        self.assertEqual(d_gen2["peer_generations"]["items"][0]["after"]["first_step_ms"], 0.0)
+
+        # 4. python -S CLI timeline diff --json works on v4 timelines with gaps.
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "cont.timeline.json"
+            pa = tmp_path / "trail.timeline.json"
+            pb.write_text(json.dumps(cont), encoding="utf-8")
+            pa.write_text(json.dumps(trailing), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertFalse(parsed["identical"])
+            self.assertEqual(parsed["gaps"]["total"], 1)
+            self.assertEqual(parsed["variables"]["items"][0]["first_divergence_ms"], 65.0)
+
+
 if __name__ == "__main__":
     unittest.main()
