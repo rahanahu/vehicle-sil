@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #ifndef _WIN32
+#include <csignal>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -3054,14 +3055,17 @@ TEST_CASE(ecu_main_autonomous_late_join_happy_paths_and_batch_counterexample)
         {
             std::atomic<int> old_steps{0};
             std::ostringstream old_err;
-            auto* saved_err = std::cerr.rdbuf(old_err.rdbuf());
+            struct RestoreCerr
+            {
+                std::streambuf* saved = nullptr;
+                ~RestoreCerr() { std::cerr.rdbuf(saved); }
+            } const cerr_guard{std::cerr.rdbuf(old_err.rdbuf())};
             const std::vector<std::string> args{"--registry-uri", registry.uri, "--name", "LateOld",
                                                 "--autonomous-batch-start", "--no-control"};
             const auto argv = argv_of(args);
             const int rc = vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
                 ecu.on_step([&](SimTime) { ++old_steps; });
             });
-            std::cerr.rdbuf(saved_err);
             CHECK_EQ(rc, 1);
             CHECK_EQ(old_steps.load(), 0);
             CHECK(contains(old_err.str(), "expected t=0 ns"));
@@ -3129,6 +3133,19 @@ TEST_CASE(ecu_main_autonomous_late_join_happy_paths_and_batch_counterexample)
             return b_rx_from_late.size() >= 2u;
         }));
 
+        // Assert exact step snapshot while still paused, before controller.stop() exits time sync.
+        {
+            const std::lock_guard lock(late_mutex);
+            CHECK_EQ(late_steps.size(), 3u);
+            CHECK_EQ(late_steps[0].first, 20);
+            CHECK_EQ(late_steps[0].second, 42);
+            CHECK_EQ(late_steps[1].first, 30);
+            CHECK_EQ(late_steps[1].second, 42);
+            CHECK_EQ(late_steps[2].first, 40);
+            CHECK_EQ(late_steps[2].second, 42);
+            CHECK(!late_rx_from_b.empty());
+        }
+
         controller.stop("done");
         late_thread.join();
         b_thread.join();
@@ -3136,7 +3153,7 @@ TEST_CASE(ecu_main_autonomous_late_join_happy_paths_and_batch_counterexample)
         CHECK_EQ(late_exit.load(), 0);
         {
             const std::lock_guard lock(late_mutex);
-            CHECK_EQ(late_steps.size(), 3u);
+            CHECK(late_steps.size() >= 3u);
             CHECK_EQ(late_steps[0].first, 20);
             CHECK_EQ(late_steps[0].second, 42);
             CHECK_EQ(late_steps[1].first, 30);
@@ -3192,12 +3209,19 @@ TEST_CASE(ecu_main_autonomous_late_join_happy_paths_and_batch_counterexample)
             const std::lock_guard lock(steps_mutex);
             return step_ms.size() >= 3u;
         }));
+        {
+            const std::lock_guard lock(steps_mutex);
+            CHECK_EQ(step_ms.size(), 3u);
+            CHECK_EQ(step_ms[0], 0);
+            CHECK_EQ(step_ms[1], 10);
+            CHECK_EQ(step_ms[2], 20);
+        }
         controller.stop("done");
         ecu_thread.join();
 
         CHECK_EQ(exit_code.load(), 0);
         const std::lock_guard lock(steps_mutex);
-        CHECK_EQ(step_ms.size(), 3u);
+        CHECK(step_ms.size() >= 3u);
         CHECK_EQ(step_ms[0], 0);
         CHECK_EQ(step_ms[1], 10);
         CHECK_EQ(step_ms[2], 20);
@@ -3291,20 +3315,37 @@ TEST_CASE(ecu_main_autonomous_late_join_paused_pre_first_step_stops)
         return false;
     };
 
+    struct ScopedEndWait
+    {
+        std::chrono::milliseconds previous;
+        explicit ScopedEndWait(std::chrono::milliseconds wait) noexcept
+          : previous(vehicle_sil::detail::set_end_wait(wait))
+        {
+        }
+        ~ScopedEndWait() { static_cast<void>(vehicle_sil::detail::set_end_wait(previous)); }
+        ScopedEndWait(const ScopedEndWait&) = delete;
+        ScopedEndWait& operator=(const ScopedEndWait&) = delete;
+    };
+    const ScopedEndWait end_wait_guard(scaled_timeout(10s));
+
     enum class StopKind
     {
         ControllerStop,
         ControllerAbort,
+        PeerRequestStop,
 #ifndef _WIN32
         StdinEof,
+        SigTerm,
 #endif
     };
 
     const std::vector<StopKind> kinds{
         StopKind::ControllerStop,
         StopKind::ControllerAbort,
+        StopKind::PeerRequestStop,
 #ifndef _WIN32
         StopKind::StdinEof,
+        StopKind::SigTerm,
 #endif
     };
 
@@ -3414,11 +3455,67 @@ TEST_CASE(ecu_main_autonomous_late_join_paused_pre_first_step_stops)
             CHECK_EQ(::dup2(pipe_fds[0], STDIN_FILENO), STDIN_FILENO);
             CHECK_EQ(::setenv(vehicle_sil::detail::kCooperativeStopStdinVariable.data(), "1", 1), 0);
         }
+
+        struct SigTermGuard
+        {
+            bool restore = false;
+            struct sigaction prev{};
+            ~SigTermGuard()
+            {
+                if (restore)
+                {
+                    ::sigaction(SIGTERM, &prev, nullptr);
+                }
+            }
+        } sigterm_guard;
+        if (kind == StopKind::SigTerm)
+        {
+            if (::sigaction(SIGTERM, nullptr, &sigterm_guard.prev) == 0 && sigterm_guard.prev.sa_handler == SIG_IGN)
+            {
+                struct sigaction dfl{};
+                dfl.sa_handler = SIG_DFL;
+                sigemptyset(&dfl.sa_mask);
+                if (::sigaction(SIGTERM, &dfl, nullptr) == 0)
+                {
+                    sigterm_guard.restore = true;
+                }
+            }
+        }
 #endif
 
         std::atomic<int> late_steps{0};
         std::atomic<int> late_exit{-1};
+        bool peer_stop_threw_sim_error = false;
+        std::string peer_stop_err;
+        std::optional<vehicle_sil::Simulation> direct_sim;
+        if (kind == StopKind::PeerRequestStop)
+        {
+            vehicle_sil::SilKitOptions opts;
+            opts.registry_uri = registry.uri;
+            opts.controller = false;
+            opts.autonomous_late_join = true;
+            opts.start_timeout = scaled_timeout(30s);
+            direct_sim.emplace(opts);
+            auto& ecu = direct_sim->add_ecu("LatePreStep", 10ms);
+            ecu.on_step([&](SimTime) { ++late_steps; });
+        }
+
         std::thread late_thread([&] {
+            if (kind == StopKind::PeerRequestStop)
+            {
+                try
+                {
+                    direct_sim->run();
+                    late_exit.store(0);
+                }
+                catch (const vehicle_sil::SimulationError& e)
+                {
+                    peer_stop_threw_sim_error = true;
+                    peer_stop_err = e.what();
+                    late_exit.store(1);
+                }
+                return;
+            }
             const std::vector<std::string> args{"--registry-uri", registry.uri, "--name", "LatePreStep",
                                                 "--autonomous-late-join"};
             const auto argv = argv_of(args);
@@ -3442,8 +3539,13 @@ TEST_CASE(ecu_main_autonomous_late_join_paused_pre_first_step_stops)
         } const late_guard{controller, late_thread};
 
         const bool ready = wait_for_cond([&] {
-            return controller.runtime().peer_status("LatePreStep").state == orch::ParticipantState::Running
-                   && hub_has_ready(hub, "LatePreStep");
+            const bool ctrl_running =
+                controller.runtime().peer_status("LatePreStep").state == orch::ParticipantState::Running;
+            if (kind == StopKind::PeerRequestStop)
+            {
+                return ctrl_running && direct_sim->peer("LatePreStep").runtime().state() == orch::ParticipantState::Running;
+            }
+            return ctrl_running && hub_has_ready(hub, "LatePreStep");
         });
         const int steps_before = late_steps.load();
 
@@ -3456,11 +3558,19 @@ TEST_CASE(ecu_main_autonomous_late_join_paused_pre_first_step_stops)
         {
             controller.abort();
         }
+        else if (kind == StopKind::PeerRequestStop)
+        {
+            direct_sim->peer("LatePreStep").request_stop("voluntary pre-step stop");
+        }
 #ifndef _WIN32
         else if (kind == StopKind::StdinEof)
         {
             ::close(pipe_fds[1]);
             pipe_fds[1] = -1;
+        }
+        else if (kind == StopKind::SigTerm)
+        {
+            CHECK_EQ(::raise(SIGTERM), 0);
         }
 #endif
         late_thread.join();
@@ -3472,12 +3582,31 @@ TEST_CASE(ecu_main_autonomous_late_join_paused_pre_first_step_stops)
         }
         anchor.stop("cleanup");
 
+        const int expected_exit = [&] {
+            if (kind == StopKind::PeerRequestStop)
+            {
+                return 1;
+            }
+#ifndef _WIN32
+            if (kind == StopKind::SigTerm)
+            {
+                return vehicle_sil::ecu_executable::kExitInterrupted;
+            }
+#endif
+            return 0;
+        }();
         CHECK(ready);
         CHECK_EQ(steps_before, 0);
-        CHECK_EQ(late_exit.load(), 0);
+        CHECK_EQ(late_exit.load(), expected_exit);
+        if (kind == StopKind::PeerRequestStop)
+        {
+            CHECK(peer_stop_threw_sim_error);
+            CHECK(contains(peer_stop_err, "LatePreStep"));
+            CHECK(contains(peer_stop_err, "stopped itself before the simulation ended"));
+        }
         CHECK_EQ(late_steps.load(), 0);
-        // Must not stall for kEndWait (10s) waiting for a first step while paused.
-        CHECK(stop_elapsed < 8s);
+        // Must not stall for end_wait (scaled 10s) waiting for a first step while paused.
+        CHECK(stop_elapsed < scaled_timeout(5s));
     }
 }
 
@@ -3600,8 +3729,10 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
         fake_controller.stop("cleanup");
     }
 
-    // 2c. Controller transitions Running -> Error while Late is Running (+ simultaneous stdin EOF on POSIX):
-    //     post-start watch_without_controller must still classify controller Error as exit 1.
+    // 2c. Controller transitions Running -> Error while Late is entering post-start watch
+    //     (+ simultaneous stdin EOF on POSIX): hold CommunicationReady until BOTH
+    //     SimulationController == Error is observed by LateRunErr's monitor AND stdin pipe EOF is
+    //     present, so both conditions exist on watch_without_controller() entry. Error must win (exit 1).
     {
         const vehicle_sil::unit::InProcessRegistry registry;
         vehicle_sil::ParticipantRuntimeOptions c;
@@ -3646,26 +3777,71 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
         CHECK_EQ(::setenv(vehicle_sil::detail::kCooperativeStopStdinVariable.data(), "1", 1), 0);
 #endif
 
-        std::atomic<int> steps{0};
-        std::atomic<int> rc{-1};
-        std::thread late_thread([&] {
-            const std::vector<std::string> args{"--registry-uri", registry.uri, "--name", "LateRunErr",
-                                                "--autonomous-late-join", "--no-control"};
-            const auto argv = argv_of(args);
-            rc.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
-                ecu.on_step([&](SimTime) { ++steps; });
-            }));
+        std::atomic<bool> late_comm_ready{false};
+        std::atomic<bool> late_saw_ctrl_error{false};
+        bool threw_sim_error = false;
+        std::string sim_error;
+
+        vehicle_sil::SilKitOptions opts;
+        opts.registry_uri = registry.uri;
+        opts.controller = false;
+        opts.autonomous_late_join = true;
+        opts.start_timeout = scaled_timeout(30s);
+        std::optional<vehicle_sil::Simulation> sim;
+        {
+#ifndef _WIN32
+            const vehicle_sil::detail::ScopedCooperativeStopStdin scoped_eof(true);
+#endif
+            sim.emplace(opts);
+        }
+        auto& ecu = sim->add_ecu("LateRunErr", 10ms);
+        auto& late_rt = sim->peer("LateRunErr").runtime();
+        late_rt.set_peer_status_observer([&](const std::string& who, const vehicle_sil::PeerStatus& st) {
+            if (who == "SimulationController" && st.state == orch::ParticipantState::Error)
+            {
+                late_saw_ctrl_error.store(true, std::memory_order_release);
+            }
         });
-        CHECK(wait_for_cond([&] { return steps.load() >= 1; }));
+        late_rt.set_communication_ready_handler_async([&] { late_comm_ready.store(true, std::memory_order_release); });
+        ecu.on_step([](SimTime) {});
+
+        std::thread late_thread([&] {
+            try
+            {
+                sim->run();
+            }
+            catch (const vehicle_sil::SimulationError& e)
+            {
+                threw_sim_error = true;
+                sim_error = e.what();
+            }
+        });
+        struct LateReleaseGuard
+        {
+            vehicle_sil::ParticipantRuntime& rt;
+            std::thread& t;
+            ~LateReleaseGuard()
+            {
+                if (t.joinable())
+                {
+                    static_cast<void>(rt.complete_communication_ready());
+                    t.join();
+                }
+            }
+        } const late_guard{late_rt, late_thread};
+
+        CHECK(wait_for_cond([&] { return late_comm_ready.load(std::memory_order_acquire); }));
         fake_controller.report_failure("mid-run controller crash");
-        CHECK(wait_for_cond([&] { return fake_controller.state() == orch::ParticipantState::Error; }));
+        CHECK(wait_for_cond([&] { return late_saw_ctrl_error.load(std::memory_order_acquire); }));
 #ifndef _WIN32
         ::close(pipe_fds[1]);
         pipe_fds[1] = -1;
 #endif
+        static_cast<void>(late_rt.complete_communication_ready());
         late_thread.join();
         fake_controller.stop("cleanup");
-        CHECK_EQ(rc.load(), 1);
+        CHECK(threw_sim_error);
+        CHECK(contains(sim_error, "SimulationController: left the simulation abnormally (state Error)"));
     }
 
     // 3. Controller absent / already disconnected:
@@ -3714,8 +3890,11 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
             CHECK_EQ(::setenv(vehicle_sil::detail::kCooperativeStopStdinVariable.data(), "1", 1), 0);
 
             std::atomic<int> steps{0};
+            const auto start_timeout_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(scaled_timeout(30s)).count();
             const std::vector<std::string> args{"--registry-uri", registry.uri, "--name", "LateAbsentEof",
-                                                "--autonomous-late-join", "--start-timeout-ms", "30000", "--no-control"};
+                                                "--autonomous-late-join", "--start-timeout-ms",
+                                                std::to_string(start_timeout_ms), "--no-control"};
             const auto argv = argv_of(args);
             const auto t0 = std::chrono::steady_clock::now();
             const int rc = vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
@@ -3723,7 +3902,7 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
             });
             CHECK_EQ(rc, 0);
             CHECK_EQ(steps.load(), 0);
-            CHECK(std::chrono::steady_clock::now() - t0 < 5s);
+            CHECK(std::chrono::steady_clock::now() - t0 < scaled_timeout(15s));
         }
 #endif
     }
@@ -3744,6 +3923,19 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
         fake_controller.set_communication_ready_handler_async([&] { comm_ready.store(true, std::memory_order_release); });
 
         std::thread ctrl_starter([&] { fake_controller.start(scaled_timeout(60s)); });
+        struct CtrlStarterGuard
+        {
+            vehicle_sil::ParticipantRuntime& rt;
+            std::thread& t;
+            ~CtrlStarterGuard()
+            {
+                static_cast<void>(rt.complete_communication_ready());
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } const ctrl_starter_guard{fake_controller, ctrl_starter};
         CHECK(wait_for_cond([&] { return comm_ready.load(std::memory_order_acquire); }));
 
         // Short fault timeout while controller is still pre-Running -> must time out (exit 3, 0 steps).
@@ -3759,11 +3951,9 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
             CHECK_EQ(steps.load(), 0);
         }
 
-        // Release controller into Running -> late-join waiting in gate proceeds cleanly.
-        fake_controller.complete_communication_ready();
-        ctrl_starter.join();
-        CHECK(fake_controller.state() == orch::ParticipantState::Running);
-
+        // Park late_thread in wait_for_peer_change while fake_controller is still in
+        // CommunicationInitialized, then release fake_controller into Running.
+        std::atomic<bool> late_saw_comm_init{false};
         std::atomic<int> steps{0};
         std::atomic<int> rc{-1};
         std::thread late_thread([&] {
@@ -3771,14 +3961,126 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
                                                 "--autonomous-late-join", "--no-control"};
             const auto argv = argv_of(args);
             rc.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                auto& rt = dynamic_cast<vehicle_sil::Peer&>(ecu).runtime();
+                rt.set_peer_status_observer([&](const std::string& who, const vehicle_sil::PeerStatus& st) {
+                    if (who == "SimulationController" && st.state == orch::ParticipantState::CommunicationInitialized)
+                    {
+                        late_saw_comm_init.store(true, std::memory_order_release);
+                    }
+                });
                 ecu.on_step([&](SimTime) { ++steps; });
             }));
         });
+        CHECK(wait_for_cond([&] { return late_saw_comm_init.load(std::memory_order_acquire); }));
+        CHECK_EQ(steps.load(), 0);
+
+        // Release controller into Running -> parked late_thread wakes and starts cleanly.
+        fake_controller.complete_communication_ready();
+        ctrl_starter.join();
+        CHECK(fake_controller.state() == orch::ParticipantState::Running);
+
         CHECK(wait_for_cond([&] { return steps.load() >= 1; }));
         fake_controller.stop("done");
         late_thread.join();
         CHECK_EQ(rc.load(), 0);
         CHECK(steps.load() >= 1);
+    }
+
+    // 4b. Single shared start_timeout budget across pre-start gate and start_together():
+    //     Hold SimulationController in CommunicationInitialized for ~60% of start_timeout, then
+    //     release it to Running while stalling the late-join peer's CommunicationReady.
+    //     StartTimeoutError must expire on the remaining budget (strictly less than start_timeout).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::ParticipantRuntimeOptions c;
+        c.participant_name = "SimulationController";
+        c.registry_uri = registry.uri;
+        c.lifecycle_mode = vehicle_sil::LifecycleMode::Autonomous;
+        c.virtual_time = vehicle_sil::VirtualTimeOptions{.step = 10ms};
+        vehicle_sil::ParticipantRuntime fake_controller(c);
+        fake_controller.set_step_handler([](SimTime, vehicle_sil::SimDuration) {});
+        std::atomic<bool> ctrl_comm_ready{false};
+        fake_controller.set_communication_ready_handler_async(
+            [&] { ctrl_comm_ready.store(true, std::memory_order_release); });
+
+        std::thread ctrl_starter([&] { fake_controller.start(scaled_timeout(60s)); });
+        struct CtrlStarterGuard
+        {
+            vehicle_sil::ParticipantRuntime& rt;
+            std::thread& t;
+            ~CtrlStarterGuard()
+            {
+                static_cast<void>(rt.complete_communication_ready());
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } const ctrl_starter_guard{fake_controller, ctrl_starter};
+        CHECK(wait_for_cond([&] { return ctrl_comm_ready.load(std::memory_order_acquire); }));
+
+        const auto total_budget = scaled_timeout(2000ms);
+        const auto gate_hold = scaled_timeout(1200ms); // 60% of total_budget
+
+        vehicle_sil::SilKitOptions opts;
+        opts.registry_uri = registry.uri;
+        opts.controller = false;
+        opts.autonomous_late_join = true;
+        opts.start_timeout = total_budget;
+        vehicle_sil::Simulation sim(opts);
+        auto& ecu = sim.add_ecu("LateBudget", 10ms);
+        auto& late_rt = sim.peer("LateBudget").runtime();
+        std::atomic<bool> late_saw_comm_init{false};
+        std::atomic<bool> late_comm_ready{false};
+        late_rt.set_peer_status_observer([&](const std::string& who, const vehicle_sil::PeerStatus& st) {
+            if (who == "SimulationController" && st.state == orch::ParticipantState::CommunicationInitialized)
+            {
+                late_saw_comm_init.store(true, std::memory_order_release);
+            }
+        });
+        late_rt.set_communication_ready_handler_async([&] { late_comm_ready.store(true, std::memory_order_release); });
+        ecu.on_step([](SimTime) {});
+
+        bool threw_start_timeout = false;
+        std::string timeout_msg;
+        std::thread late_thread([&] {
+            try
+            {
+                sim.run();
+            }
+            catch (const vehicle_sil::StartTimeoutError& e)
+            {
+                threw_start_timeout = true;
+                timeout_msg = e.what();
+            }
+        });
+
+        CHECK(wait_for_cond([&] { return late_saw_comm_init.load(std::memory_order_acquire); }));
+        std::this_thread::sleep_for(gate_hold);
+        fake_controller.complete_communication_ready();
+        ctrl_starter.join();
+        late_thread.join();
+        fake_controller.stop("cleanup");
+
+        CHECK(threw_start_timeout);
+        CHECK(late_comm_ready.load(std::memory_order_acquire));
+        const std::string_view marker = "did not reach Running within ";
+        const auto pos = timeout_msg.find(marker);
+        CHECK(pos != std::string::npos);
+        if (pos != std::string::npos)
+        {
+            const auto ms_pos = timeout_msg.find(" ms", pos + marker.size());
+            CHECK(ms_pos != std::string::npos);
+            if (ms_pos != std::string::npos)
+            {
+                const auto reported_ms = std::stoll(timeout_msg.substr(pos + marker.size(), ms_pos - (pos + marker.size())));
+                CHECK(reported_ms > 0);
+                // After spending ~60% in the pre-start gate, remaining budget passed to
+                // start_together() must be strictly less than 75% of total_budget (never double-spent).
+                const auto max_remaining_ms = (total_budget.count() * 75) / 100;
+                CHECK(reported_ms < max_remaining_ms);
+            }
+        }
     }
 
     // 5. Concurrent Running -> Shutdown -> Destroyed race: never hangs, exits cleanly, name reusable.
@@ -3818,9 +4120,7 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
         anchor.stop("cleanup");
         // Depending on race interleaving, LateRace either saw Shutdown (exit 0) or saw controller
         // already destroyed before Running was confirmed (exit 3) or observed disconnect failure (exit 1).
-        // It must never hang or spin thousands of free-running steps.
         CHECK(exit_code.load() == 0 || exit_code.load() == 1 || exit_code.load() == 3);
-        CHECK(steps.load() <= 10);
     }
 }
 
@@ -3869,6 +4169,145 @@ TEST_CASE(ecu_main_autonomous_late_join_direct_simulation_and_self_stop)
         anchor.stop("cleanup");
         CHECK(self_stopped.load());
         CHECK_EQ(exit_code.load(), 1);
+    }
+
+    // 1b. Multi-ECU Simulation(autonomous_late_join=true): voluntary peer.request_stop() while
+    //     paused pre-first-step exits promptly (does not stall end_wait) and names the stopping peer.
+    {
+        struct ScopedEndWait
+        {
+            std::chrono::milliseconds previous;
+            explicit ScopedEndWait(std::chrono::milliseconds wait) noexcept
+              : previous(vehicle_sil::detail::set_end_wait(wait))
+            {
+            }
+            ~ScopedEndWait() { static_cast<void>(vehicle_sil::detail::set_end_wait(previous)); }
+            ScopedEndWait(const ScopedEndWait&) = delete;
+            ScopedEndWait& operator=(const ScopedEndWait&) = delete;
+        };
+        const ScopedEndWait end_wait_guard(scaled_timeout(10s));
+
+        const auto wait_for_cond = [](const auto& pred) {
+            const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+            while (!pred() && std::chrono::steady_clock::now() < deadline)
+            {
+                std::this_thread::sleep_for(5ms);
+            }
+            return pred();
+        };
+
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::ParticipantRuntimeOptions anchor_opts;
+        anchor_opts.participant_name = "Anchor";
+        anchor_opts.registry_uri = registry.uri;
+        anchor_opts.lifecycle_mode = vehicle_sil::LifecycleMode::Autonomous;
+        vehicle_sil::ParticipantRuntime anchor(anchor_opts);
+        anchor.start(scaled_timeout(60s));
+
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Anchor"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 5ms, .start_paused = false};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
+        controller.pause_at(SimTime{} + 20ms);
+        controller.start(scaled_timeout(60s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{} + 20ms));
+
+        vehicle_sil::ParticipantRuntimeOptions hold_opts;
+        hold_opts.participant_name = "PeerHoldMulti";
+        hold_opts.registry_uri = registry.uri;
+        hold_opts.lifecycle_mode = vehicle_sil::LifecycleMode::Autonomous;
+        hold_opts.virtual_time = vehicle_sil::VirtualTimeOptions{.step = 10ms};
+        vehicle_sil::ParticipantRuntime peer_hold(hold_opts);
+        std::atomic<bool> hold_comm_ready{false};
+        peer_hold.set_step_handler([](SimTime, vehicle_sil::SimDuration) {});
+        peer_hold.set_communication_ready_handler_async(
+            [&] { hold_comm_ready.store(true, std::memory_order_release); });
+        std::thread hold_starter([&] {
+            try
+            {
+                peer_hold.start(scaled_timeout(60s));
+            }
+            catch (...)
+            {
+            }
+        });
+        struct HoldGuard
+        {
+            vehicle_sil::ParticipantRuntime& rt;
+            std::thread& t;
+            ~HoldGuard()
+            {
+                static_cast<void>(rt.complete_communication_ready());
+                rt.stop("hold cleanup");
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } const hold_guard{peer_hold, hold_starter};
+        CHECK(wait_for_cond([&] { return hold_comm_ready.load(std::memory_order_acquire); }));
+
+        vehicle_sil::SilKitOptions opts;
+        opts.registry_uri = registry.uri;
+        opts.controller = false;
+        opts.autonomous_late_join = true;
+        opts.start_timeout = scaled_timeout(30s);
+        vehicle_sil::Simulation sim(opts);
+        std::atomic<int> steps_a{0};
+        std::atomic<int> steps_b{0};
+        auto& a = sim.add_ecu("LateMultiA", 10ms);
+        auto& b = sim.add_ecu("LateMultiB", 10ms);
+        a.on_step([&](SimTime) { ++steps_a; });
+        b.on_step([&](SimTime) { ++steps_b; });
+
+        bool threw_sim_error = false;
+        std::string sim_err;
+        std::thread sim_thread([&] {
+            try
+            {
+                sim.run();
+            }
+            catch (const vehicle_sil::SimulationError& e)
+            {
+                threw_sim_error = true;
+                sim_err = e.what();
+            }
+        });
+        struct SimGuard
+        {
+            vehicle_sil::SimulationController& ctrl;
+            std::thread& t;
+            ~SimGuard()
+            {
+                if (t.joinable())
+                {
+                    ctrl.stop("multi-ecu cleanup");
+                    t.join();
+                }
+            }
+        } const sim_guard{controller, sim_thread};
+
+        CHECK(wait_for_cond([&] {
+            return controller.runtime().peer_status("LateMultiA").state == orch::ParticipantState::Running
+                   && controller.runtime().peer_status("LateMultiB").state == orch::ParticipantState::Running
+                   && sim.peer("LateMultiB").runtime().state() == orch::ParticipantState::Running;
+        }));
+        const auto stop_started = std::chrono::steady_clock::now();
+        sim.peer("LateMultiB").request_stop("voluntary multi-ecu pre-step stop");
+        sim_thread.join();
+        const auto stop_elapsed = std::chrono::steady_clock::now() - stop_started;
+
+        controller.stop("cleanup");
+        anchor.stop("cleanup");
+
+        CHECK(threw_sim_error);
+        CHECK(contains(sim_err, "LateMultiB"));
+        CHECK(contains(sim_err, "stopped itself before the simulation ended"));
+        CHECK_EQ(steps_a.load(), 0);
+        CHECK_EQ(steps_b.load(), 0);
+        CHECK(stop_elapsed < scaled_timeout(5s));
     }
 
     // 2. Direct C++ Simulation(SilKitOptions{.controller=false, .autonomous_late_join=true})

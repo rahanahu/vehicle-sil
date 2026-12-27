@@ -46,13 +46,19 @@ constexpr const char* kControllerName = "SimulationController";
 /// How often a run looks for a failed participant while it waits for the end.
 constexpr std::chrono::milliseconds kPoll{50};
 /// How long the participants of this process may take to end once the simulation ended.
-constexpr std::chrono::seconds kEndWait{10};
+/// Tests may scale it via detail::set_end_wait().
+std::atomic<std::chrono::milliseconds::rep> end_wait_ms{10000};
 /// After a failure under a controller elsewhere: how long the ECUs of this process wait for
 /// that controller to abort the simulation before they stop (see
 /// Simulation::SilKitRun::wait_for_the_abort()). The tools of this project look every 50 ms and
 /// abort when a participant is in Error. Tests shorten it (detail::set_abort_wait()).
 std::atomic<std::chrono::milliseconds::rep> abort_wait_ms{5000};
 thread_local bool g_scoped_cooperative_stop_stdin = false;
+
+std::chrono::milliseconds current_end_wait() noexcept
+{
+    return std::chrono::milliseconds(end_wait_ms.load(std::memory_order_relaxed));
+}
 
 std::string join(const std::vector<std::string>& parts)
 {
@@ -327,7 +333,7 @@ void Simulation::SilKitRun::run(std::optional<SimDuration> stop_at)
         if (!failure)
         {
             // The simulation ended: every participant is on its way out.
-            const auto deadline = std::chrono::steady_clock::now() + kEndWait;
+            const auto deadline = std::chrono::steady_clock::now() + current_end_wait();
             for (std::size_t i = 0; i < peers.size(); ++i)
             {
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -472,7 +478,26 @@ bool Simulation::SilKitRun::wait_for_late_join_controller(std::chrono::steady_cl
         }
         if (!saw_aborting && watch_stdin_eof && detail::poll_stdin_pipe_eof())
         {
-            return false;
+            bool latest_aborting = false;
+            for (auto& peer : peers)
+            {
+                ParticipantRuntime& rt = peer->runtime();
+                rt.refresh_peer_statuses();
+                const auto latest = rt.peer_status(kControllerName).state;
+                if (latest == orch::ParticipantState::Error)
+                {
+                    throw SimulationError(std::string(kControllerName) +
+                                          ": left the simulation abnormally (state Error)");
+                }
+                if (latest == orch::ParticipantState::Aborting)
+                {
+                    latest_aborting = true;
+                }
+            }
+            if (!latest_aborting)
+            {
+                return false;
+            }
         }
         if (all_running_connected)
         {
@@ -582,7 +607,7 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
             // repeating step 0 if it already ran or blocking indefinitely if initial sync stalled.
             if (wait_first_step && peerRt.uses_virtual_time() && peerRt.steps_completed() == 0)
             {
-                static_cast<void>(peerRt.wait_until_finished(kEndWait, [this, &peerRt] {
+                static_cast<void>(peerRt.wait_until_finished(current_end_wait(), [this, &peerRt] {
                     return peerRt.steps_completed() > 0 || any_peer_failed() || any_peer_stop_requested()
                            || peerRt.state() == orch::ParticipantState::Aborting
                            || peerRt.peer_status(kControllerName).state == orch::ParticipantState::Error;
@@ -595,7 +620,7 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
             }
             if (!peerRt.try_claim_stop(stop_reason))
             {
-                states[j] = peers[j]->wait(kEndWait);
+                states[j] = peers[j]->wait(current_end_wait());
                 record_unclaimed_end(j);
                 if (failure)
                 {
@@ -604,7 +629,7 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 continue;
             }
             peers[j]->stop(stop_reason);
-            states[j] = peers[j]->wait(kEndWait);
+            states[j] = peers[j]->wait(current_end_wait());
             ended[j] = true;
         }
     };
@@ -675,12 +700,6 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
             run_cooperative_shutdown("SimulationController ended", /*wait_first_step=*/!options.autonomous_late_join);
             return others;
         }
-        if (options.autonomous_late_join && !ctrlState.has_value() && rt.is_peer_disconnected_confirmed(kControllerName))
-        {
-            failure = true;
-            others.push_back(std::string(kControllerName) + ": disconnected before its final state was observed");
-            return others;
-        }
         // Voluntary stop request on any managed peer while Controller is still Running (e.g.
         // external SIGTERM via StopOnSignal or app-initiated request_stop): wait for it to finish
         // and classify as failure before checking cooperative stdin EOF.
@@ -688,7 +707,16 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         {
             if (!ended[j] && peers[j]->runtime().stop_requested())
             {
-                states[j] = peers[j]->wait(kEndWait);
+                // An autonomous late-join ECU paused before its first step has deferred
+                // request_stop() waiting for step_entered_, which will not happen while paused.
+                // Deliver stop immediately so SIGTERM / request_stop() exits promptly while
+                // keeping stop_requested() true for exact failure / exit 130 classification.
+                if (options.autonomous_late_join && !any_peer_failed() && peers[j]->runtime().uses_virtual_time()
+                    && peers[j]->runtime().steps_completed() == 0)
+                {
+                    peers[j]->stop("voluntary stop");
+                }
+                states[j] = peers[j]->wait(current_end_wait());
                 record_unclaimed_end(j);
                 return others;
             }
@@ -704,6 +732,10 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                     failure = true;
                     others.push_back(std::string(kControllerName) + ": left the simulation abnormally (state Error)");
                     return others;
+                }
+                if (latest == orch::ParticipantState::Aborting)
+                {
+                    continue;
                 }
                 if (is_controller_normal_end(latest))
                 {
@@ -760,6 +792,11 @@ namespace detail {
 void set_abort_wait(std::chrono::milliseconds wait) noexcept
 {
     abort_wait_ms.store(wait.count(), std::memory_order_relaxed);
+}
+
+std::chrono::milliseconds set_end_wait(std::chrono::milliseconds wait) noexcept
+{
+    return std::chrono::milliseconds(end_wait_ms.exchange(wait.count(), std::memory_order_relaxed));
 }
 
 bool cooperative_stop_stdin_from_environment() noexcept
