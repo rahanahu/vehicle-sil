@@ -341,6 +341,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
 
     notes.reset_joined(slot);
 
+    std::unique_ptr<process::Process> child;
     auto gate = std::make_shared<ChildOutputGate>([this, slot](std::string_view line) { out_.on_line(slot, line); });
     struct AbandonGateOnUnwind
     {
@@ -364,7 +365,6 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     proc_opts.environment.emplace_back(kSocketDirectoryVariable, socket_dir);
 #endif
 
-    std::unique_ptr<process::Process> child;
     std::string spawn_error;
     try
     {

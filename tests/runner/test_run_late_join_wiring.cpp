@@ -239,6 +239,7 @@ struct RecordingEvents final : NullRunEvents
     std::vector<std::string> started;
     std::vector<std::string> logs;
     std::atomic<int> findings_published{0};
+    std::atomic<int> time_events{0};
     std::function<void(const std::string&)> on_participant_started_hook;
     std::function<void(const std::string&, const std::string&)> on_log_hook;
 
@@ -286,6 +287,10 @@ struct RecordingEvents final : NullRunEvents
     void finding(const std::string&, const config::Finding&) override
     {
         findings_published.fetch_add(1, std::memory_order_release);
+    }
+    void time(const TimeEvent&) override
+    {
+        time_events.fetch_add(1, std::memory_order_release);
     }
 };
 
@@ -1344,13 +1349,25 @@ TEST_CASE(run_late_join_throw_safety_gate_abandon_callbacks_and_run_rollback)
     //    on_decision (accepted) and on_complete (HandedOver), and release peer_op_busy_.
     {
         const TempDir dir("vsil_late_join_throw_started_");
+        const std::filesystem::path burst_marker = dir.path / "burst_done.pid";
         std::string burst;
         for (int i = 0; i < 80; ++i)
         {
             burst += "line-" + std::to_string(i) + "\n";
         }
         const std::vector<std::string> burst_cmd = {
-            VEHICLE_SIL_PROCESS_HELPER, "--on-stop", "0", "--out", burst, "--read-stdin", "--exit", "0"};
+            VEHICLE_SIL_PROCESS_HELPER,
+            "--on-stop",
+            "0",
+            "--out",
+            burst,
+            "--close-output",
+            "--pid-file",
+            process::utf8_from_path(burst_marker),
+            "--read-stdin",
+            "--exit",
+            "0",
+        };
         WatchHarness h(make_base_standby_check(/*standby_required=*/false, burst_cmd), dir.path,
                        /*start_paused=*/false);
         auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
@@ -1358,9 +1375,12 @@ TEST_CASE(run_late_join_throw_safety_gate_abandon_callbacks_and_run_rollback)
 
         {
             const std::lock_guard lock(h.events.mutex);
-            h.events.on_participant_started_hook = [](const std::string& name) {
+            h.events.on_participant_started_hook = [burst_marker](const std::string& name) {
                 if (name == "Standby")
                 {
+                    // Synchronize until the child has written all 80 lines (> kMaxBufferedLines)
+                    // and closed stdout before injecting the throw.
+                    CHECK(vehicle_sil::test::read_pid(process::utf8_from_path(burst_marker), 20s) > 0);
                     throw std::runtime_error("injected participant_started failure");
                 }
             };
@@ -1386,6 +1406,7 @@ TEST_CASE(run_late_join_throw_safety_gate_abandon_callbacks_and_run_rollback)
 
         // end_children() must complete promptly without deadlocking on the buffered gate.
         h.shutdown_children();
+        CHECK(!h.outcome.participants[1].reap_unconfirmed);
         base->stop();
 
         // peer_op_busy_ must be released (re-opening intake accepts a request rather than Busy).
@@ -1900,6 +1921,12 @@ TEST_CASE(run_late_join_version_mismatch_retry_ignores_unrelated_undecodable_and
         const std::uint64_t undecodable_before = h.transport->stats().undecodable;
         publish_v1_hello("UnrelatedPeer", 9102);
         CHECK(eventually([&] { return h.transport->stats().undecodable > undecodable_before; }, 10s));
+
+        // Wait across multiple watch poll ticks after the unrelated undecodable frame arrives so
+        // step_active_peer_start() has definitively polled Standby while still VersionMismatch.
+        const int time_ticks_before = h.events.time_events.load(std::memory_order_acquire);
+        CHECK(eventually([&] { return h.events.time_events.load(std::memory_order_acquire) >= time_ticks_before + 2; },
+                         10s));
 
         // Standby must still be waiting (not falsely failed by unrelated undecodable traffic).
         CHECK(pending.done_f.wait_for(0ms) == std::future_status::timeout);
