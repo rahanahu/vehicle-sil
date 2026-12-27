@@ -1163,7 +1163,6 @@ TEST_CASE(time_epoch_increments_strictly_on_state_changing_transitions_only)
         peer->stop("done");
     }
 }
-
 TEST_CASE(pre_start_pause_states_and_competitions_are_consistent)
 {
     using namespace vehicle_sil;
@@ -2333,6 +2332,234 @@ TEST_CASE(pause_for_zero_ecus_transitions_unpaused_and_future_targets_only)
 
         controls.time().detach("done");
         controller.stop("done");
+        peer->stop("done");
+    }
+}
+
+TEST_CASE(run_controls_scenario_and_individual_peer_ops_are_mutually_exclusive_while_global_stop_remains_allowed)
+{
+    using vehicle_sil::runner::Command;
+    using vehicle_sil::runner::DynamicScenarioRequest;
+    using vehicle_sil::runner::PeerStartDecision;
+    using vehicle_sil::runner::PeerStartIntake;
+    using vehicle_sil::runner::PeerStartOutcome;
+    using vehicle_sil::runner::PeerStartRejection;
+    using vehicle_sil::runner::PeerStartRequest;
+    using vehicle_sil::runner::PeerStopDecision;
+    using vehicle_sil::runner::PeerStopIntake;
+    using vehicle_sil::runner::PeerStopOutcome;
+    using vehicle_sil::runner::PeerStopRejection;
+    using vehicle_sil::runner::PeerStopRequest;
+    using vehicle_sil::runner::PreparedDynamicScenario;
+    namespace reason = vehicle_sil::runner::reason;
+    using vehicle_sil::runner::detail::RunControlsAccess;
+    using vehicle_sil::runner::detail::TimeCommandsAccess;
+    using vehicle_sil::scenario::Scenario;
+    using vehicle_sil::scenario::ScenarioCheck;
+
+    auto make_controller_and_peer = []() {
+        auto registry = std::make_unique<vehicle_sil::unit::InProcessRegistry>();
+        vehicle_sil::SimulationControllerOptions options;
+        options.registry_uri = registry->uri;
+        options.required_participants = {"Member"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = false};
+        auto controller = std::make_unique<vehicle_sil::SimulationController>(options);
+        auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+            "Member", registry->uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+        vehicle_sil::unit::start_together(*controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
+        return std::tuple{std::move(registry), std::move(controller), std::move(peer)};
+    };
+
+    // 1. Static scenario running (not handed over): both individual stop and individual start
+    //    are rejected with ScenarioRunning, while global Stop remains accepted.
+    {
+        auto [registry, controller, peer] = make_controller_and_peer();
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/true,
+                             /*allow_scenarios=*/false);
+        controls.set_time_lock({});
+        vehicle_sil::runner::detail::attach_controller(controls.time(), *controller, 10, std::nullopt);
+        controls.set_phase(Phase::Running);
+
+        int stop_dec = 0, stop_done = 0;
+        PeerStopRequest sreq;
+        sreq.participant = "Member";
+        sreq.connection_id = 7;
+        sreq.on_decision = [&](const PeerStopDecision& d) {
+            ++stop_dec;
+            CHECK(!d.accepted && d.rejection == PeerStopRejection::ScenarioRunning);
+        };
+        sreq.on_complete = [&](const PeerStopOutcome& o) {
+            ++stop_done;
+            CHECK(o.completion == vehicle_sil::runner::PeerStopCompletion::Rejected);
+        };
+        const PeerStopIntake sr = controls.request_peer_stop(std::move(sreq));
+        CHECK(!sr.accepted_for_watch && sr.rejection == PeerStopRejection::ScenarioRunning);
+        CHECK_EQ(stop_dec, 1);
+        CHECK_EQ(stop_done, 1);
+
+        int start_dec = 0, start_done = 0;
+        PeerStartRequest breq;
+        breq.participant = "Standby";
+        breq.on_decision = [&](const PeerStartDecision& d) {
+            ++start_dec;
+            CHECK(!d.accepted && d.rejection == PeerStartRejection::ScenarioRunning);
+        };
+        breq.on_complete = [&](const PeerStartOutcome& o) {
+            ++start_done;
+            CHECK(o.completion == vehicle_sil::runner::PeerStartCompletion::Rejected);
+        };
+        const PeerStartIntake br = controls.request_peer_start(std::move(breq));
+        CHECK(!br.accepted_for_watch && br.rejection == PeerStartRejection::ScenarioRunning);
+        CHECK_EQ(start_dec, 1);
+        CHECK_EQ(start_done, 1);
+
+        // Global Stop remains accepted during static scenario.
+        const Command stop_cmd = controls.time().apply(Command::make("stop"), "stdin", [&] {
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+        });
+        CHECK(stop_cmd.accepted);
+
+        controls.time().detach("done");
+        controller->stop("done");
+        peer->stop("done");
+    }
+
+    // 2. Dynamic scenario <-> individual start/stop bidirectional mutual exclusion:
+    //    - While dynamic scenario runs: peer stop & start rejected with ScenarioRunning; global stop allowed.
+    //    - After complete_dynamic_scenario: peer stop & start accepted again.
+    //    - While peer stop or start is busy (including arriving mid-prepare): submit_dynamic_scenario
+    //      refused with reason::kScenarioBusy without advancing time_epoch or calling on_start/enqueue.
+    //    - After finish_peer_op: submit_dynamic_scenario accepted again.
+    {
+        auto [registry, controller, peer] = make_controller_and_peer();
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/false,
+                             /*allow_scenarios=*/true);
+        controls.set_time_lock({});
+        vehicle_sil::runner::detail::attach_controller(controls.time(), *controller, 10, std::nullopt);
+        controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(controls);
+
+        int prepare_calls = 0;
+        int on_start_calls = 0;
+        int enqueue_calls = 0;
+        std::function<void()> during_prepare;
+        RunControls::DynamicScenarioHandler handler;
+        handler.prepare = [&](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
+            ++prepare_calls;
+            if (during_prepare)
+            {
+                auto fn = std::move(during_prepare);
+                fn();
+            }
+            PreparedDynamicScenario p;
+            ScenarioCheck check;
+            check.file = "<inline>";
+            check.scenario = Scenario{};
+            p.check = std::move(check);
+            return p;
+        };
+        handler.on_start = [&](std::uint64_t, std::optional<std::int64_t>, const ScenarioCheck&,
+                               const std::vector<vehicle_sil::config::Finding>&) { ++on_start_calls; };
+        handler.enqueue = [&](std::uint64_t, ScenarioCheck) { ++enqueue_calls; };
+        controls.set_dynamic_scenario_handler(std::move(handler));
+
+        DynamicScenarioRequest dreq;
+        dreq.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
+
+        // 2a. Start dynamic scenario -> both individual stop & start rejected with ScenarioRunning.
+        const Command ok1 = controls.submit_dynamic_scenario(dreq, "api");
+        CHECK(ok1.accepted);
+        CHECK(TimeCommandsAccess::dynamic_scenario_running(controls.time()));
+        {
+            PeerStopRequest sreq;
+            sreq.participant = "Member";
+            sreq.connection_id = 7;
+            const PeerStopIntake sr = controls.request_peer_stop(std::move(sreq));
+            CHECK(!sr.accepted_for_watch && sr.rejection == PeerStopRejection::ScenarioRunning);
+
+            PeerStartRequest breq;
+            breq.participant = "Standby";
+            const PeerStartIntake br = controls.request_peer_start(std::move(breq));
+            CHECK(!br.accepted_for_watch && br.rejection == PeerStartRejection::ScenarioRunning);
+        }
+
+        // 2b. Complete dynamic scenario -> next individual stop & start succeed again.
+        controls.complete_dynamic_scenario({});
+        CHECK(!TimeCommandsAccess::dynamic_scenario_running(controls.time()));
+        {
+            PeerStopRequest sreq;
+            sreq.participant = "Member";
+            sreq.connection_id = 7;
+            CHECK(controls.request_peer_stop(std::move(sreq)).accepted_for_watch);
+
+            // While peer stop is pending/active -> submit_dynamic_scenario refused with kScenarioBusy
+            // without even invoking prepare().
+            const int prep_before = prepare_calls;
+            const std::uint64_t epoch_before = controls.time().time_epoch();
+            const Command busy1 = controls.submit_dynamic_scenario(dreq, "api");
+            CHECK(!busy1.accepted && busy1.reason == reason::kScenarioBusy);
+            CHECK_EQ(prepare_calls, prep_before);
+            CHECK_EQ(controls.time().time_epoch(), epoch_before);
+            CHECK(!TimeCommandsAccess::dynamic_scenario_running(controls.time()));
+
+            // Still refused after take_pending_peer_stop() until finish_peer_op().
+            CHECK(RunControlsAccess::take_pending_peer_stop(controls).has_value());
+            const Command busy2 = controls.submit_dynamic_scenario(dreq, "api");
+            CHECK(!busy2.accepted && busy2.reason == reason::kScenarioBusy);
+            CHECK_EQ(prepare_calls, prep_before);
+
+            RunControlsAccess::finish_peer_op(controls);
+        }
+
+        // 2c. Same for peer start busy -> refused, then accepted after finish_peer_op().
+        {
+            PeerStartRequest breq;
+            breq.participant = "Standby";
+            CHECK(controls.request_peer_start(std::move(breq)).accepted_for_watch);
+            CHECK(RunControlsAccess::take_pending_peer_start(controls).has_value());
+
+            const Command busy = controls.submit_dynamic_scenario(dreq, "api");
+            CHECK(!busy.accepted && busy.reason == reason::kScenarioBusy);
+            RunControlsAccess::finish_peer_op(controls);
+        }
+
+        // 2d. Race: peer start arrives DURING prepare() -> begin_dynamic_scenario atomically
+        //     refuses with kScenarioBusy without mutating time_epoch or calling on_start/enqueue.
+        {
+            const int starts_before = on_start_calls;
+            const int enqueues_before = enqueue_calls;
+            const std::uint64_t epoch_before = controls.time().time_epoch();
+            during_prepare = [&] {
+                PeerStartRequest race_req;
+                race_req.participant = "Standby";
+                CHECK(controls.request_peer_start(std::move(race_req)).accepted_for_watch);
+            };
+            const Command raced = controls.submit_dynamic_scenario(dreq, "api");
+            CHECK(!raced.accepted && raced.reason == reason::kScenarioBusy);
+            CHECK_EQ(on_start_calls, starts_before);
+            CHECK_EQ(enqueue_calls, enqueues_before);
+            CHECK_EQ(controls.time().time_epoch(), epoch_before);
+            CHECK(!TimeCommandsAccess::dynamic_scenario_running(controls.time()));
+            CHECK(RunControlsAccess::take_pending_peer_start(controls).has_value());
+            RunControlsAccess::finish_peer_op(controls);
+        }
+
+        // 2e. After peer op finishes, next submit_dynamic_scenario succeeds again, and global
+        //     Stop remains accepted while the dynamic scenario is running.
+        const Command ok2 = controls.submit_dynamic_scenario(dreq, "api");
+        CHECK(ok2.accepted);
+        CHECK(TimeCommandsAccess::dynamic_scenario_running(controls.time()));
+        const Command stop_cmd = controls.time().apply(Command::make("stop"), "stdin", [&] {
+            stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+        });
+        CHECK(stop_cmd.accepted);
+
+        controls.complete_dynamic_scenario({});
+        controls.time().detach("done");
+        controller->stop("done");
         peer->stop("done");
     }
 }

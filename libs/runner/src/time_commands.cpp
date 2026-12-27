@@ -644,7 +644,8 @@ void detail::TimeCommandsAccess::record_refused_command(TimeCommands& commands, 
 
 bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, Command& accepted_cmd,
                                                         std::string_view source,
-                                                        const std::function<void()>& on_accepted, Command& out_refused)
+                                                        const std::function<void()>& on_accepted, Command& out_refused,
+                                                        const std::function<bool()>& peer_op_busy)
 {
     TimeCommands::State& s = *commands.state_;
     const std::lock_guard lock(s.mutex);
@@ -660,6 +661,22 @@ bool detail::TimeCommandsAccess::begin_dynamic_scenario(TimeCommands& commands, 
                       (s.end.empty() ? std::string(" (it is over, or it did not start):") : ": " + s.end + ";") +
                       " run_scenario works while the simulation is running"
                 : std::string("the simulation is stopping: run_scenario is refused once a stop has been requested");
+        out_refused.time_epoch = s.time_epoch;
+        if (s.on_command)
+        {
+            s.on_command(out_refused, source);
+        }
+        return false;
+    }
+    if (peer_op_busy && peer_op_busy())
+    {
+        out_refused = accepted_cmd;
+        out_refused.accepted = false;
+        out_refused.pending = false;
+        out_refused.reason = reason::kScenarioBusy;
+        out_refused.message =
+            "an individual participant start/stop operation is currently in progress: wait for it to finish before "
+            "sending run_scenario";
         out_refused.time_epoch = s.time_epoch;
         if (s.on_command)
         {

@@ -841,6 +841,11 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         reject_and_release(PeerStopRejection::NotRunning,
                                            "global stop or run end arrived before individual stop acceptance");
                     }
+                    else if (ctx_.scenario != nullptr || TimeCommandsAccess::dynamic_scenario_running(ctx_.commands))
+                    {
+                        reject_and_release(PeerStopRejection::ScenarioRunning,
+                                           "cannot stop an individual participant while a scenario is running");
+                    }
                     else
                     {
                         const auto slot = participants_.find_participant_index(req->participant);
@@ -1032,8 +1037,12 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         reject_start(PeerStartRejection::NotRunning,
                                      "global stop or run end arrived before mid-run start acceptance");
                     }
-                    else if (transport == nullptr || ctx_.scenario != nullptr ||
-                             TimeCommandsAccess::dynamic_scenario_running(ctx_.commands))
+                    else if (ctx_.scenario != nullptr || TimeCommandsAccess::dynamic_scenario_running(ctx_.commands))
+                    {
+                        reject_start(PeerStartRejection::ScenarioRunning,
+                                     "cannot start an individual participant while a scenario is running");
+                    }
+                    else if (transport == nullptr)
                     {
                         reject_start(PeerStartRejection::UnsupportedRun,
                                      "this run does not currently support mid-run individual peer start");

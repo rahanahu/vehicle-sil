@@ -1199,7 +1199,7 @@ TEST_CASE(run_late_join_global_stop_handover_and_preceding_required_fault)
     }
 }
 
-TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_and_restarts_initial_slot)
+TEST_CASE(run_late_join_individual_initial_run_retains_fixed_config_standby_and_rejects_undefined_alias)
 {
     const TempDir dir("vsil_late_join_indiv_init_");
 
@@ -1211,9 +1211,9 @@ TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_an
     };
     const HelperParticipantSpec spec_b{
         .name = "B",
-        .command = helper_wait_stdin_cmd("b-never"),
-        .enabled = false,
-        .required = false,
+        .command = helper_wait_stdin_cmd("b-ready"),
+        .enabled = true,
+        .required = true,
     };
 
     SimulationConfig fixed_cfg;
@@ -1239,12 +1239,17 @@ TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_an
     CHECK(plan.individual_initial_start);
     CHECK(plan.autonomous_batch_start);
     CHECK_EQ(plan.run_fixed_config().participants.size(), std::size_t{2});
-    CHECK_EQ(plan.config().participants.size(), std::size_t{1});
-    CHECK(plan.config().participants[0].name == "A");
+    CHECK_EQ(plan.config().participants.size(), std::size_t{2});
+    CHECK(plan.config().participants[0].name == "A" && plan.config().participants[0].enabled);
+    CHECK(plan.config().participants[1].name == "B" && !plan.config().participants[1].enabled);
+    CHECK(plan.check.participants[1].status == ParticipantStatus::Disabled);
+    CHECK(!plan.check.participants[1].ecu.has_value());
 
     WatchHarness h(std::move(plan), dir.path, /*start_paused=*/false);
     auto ecu_a = std::make_unique<InProcessEcu>("A", h.registry.uri, /*wait_for_controller=*/true);
     h.start_initial_children_and_controller({ecu_a.get()});
+    CHECK(h.participants.is_slot_active(0));
+    CHECK(!h.participants.is_slot_active(1));
 
     const control::ConnectionId a_conn1 = h.outcome.participants[0].startup_connection_id;
     const std::string a_inc1 = std::string(h.participants.active_incarnation(0));
@@ -1254,25 +1259,67 @@ TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_an
     WatchThreadGuard watch_guard(h);
     const std::size_t started_before = h.started_event_count();
 
-    // Requesting mid-run start of B (defined only in fixed_config, not in execution slots) must
-    // reject cleanly with UnknownParticipant, 0 spawns, and running A completely unaffected.
+    // 1. Undefined alias C (not present in fixed_config) must reject with UnknownParticipant, 0 spawns.
+    {
+        PeerStartRequest req_c;
+        req_c.participant = "C";
+        const PeerStartOutcome out_c = h.run_rejected_start(std::move(req_c), PeerStartRejection::UnknownParticipant);
+        CHECK(out_c.decision.detail.find("not a defined slot") != std::string::npos);
+        CHECK_EQ(h.started_event_count(), started_before);
+        CHECK(h.participants.is_slot_active(0));
+        CHECK(!h.participants.is_slot_active(1));
+    }
+
+    // 2. Unprobed standby B without a prepared ParticipantResult rejects with UnsupportedTarget (0 spawns).
+    {
+        PeerStartRequest req_b_unprobed;
+        req_b_unprobed.participant = "B";
+        const PeerStartOutcome out_unprobed =
+            h.run_rejected_start(std::move(req_b_unprobed), PeerStartRejection::UnsupportedTarget);
+        CHECK_EQ(h.started_event_count(), started_before);
+        CHECK(!h.participants.is_slot_active(1));
+    }
+
+    // 3. Defined standby B with prepared ParticipantResult starts mid-run while A keeps running,
+    //    starts with FirstStepOrigin::Unknown (no 0-origin first_step before sample) and observes real first_step.
+    std::unique_ptr<InProcessEcu> ecu_b;
+    PeerStartOutcome out_b;
     {
         PeerStartRequest req_b;
         req_b.participant = "B";
         req_b.effective_participant = fixed_cfg.participants[1];
         req_b.result = make_helper_result(spec_b);
-        const PeerStartOutcome out_b = h.run_rejected_start(std::move(req_b), PeerStartRejection::UnknownParticipant);
-        CHECK(out_b.decision.detail.find("not a defined slot") != std::string::npos);
-        CHECK_EQ(h.started_event_count(), started_before);
-        CHECK(h.participants.is_slot_active(0));
-        CHECK(h.controller->runtime().state() == SilKit::Services::Orchestration::ParticipantState::Running);
+        auto pending_b = h.submit_start(std::move(req_b));
+        CHECK(pending_b.wait_decision().accepted);
+        ecu_b = std::make_unique<InProcessEcu>("B", h.registry.uri, /*wait_for_controller=*/false, 10ms,
+                                               /*emit_samples=*/true);
+        ecu_b->start_async();
+        ecu_b->join_start();
+        out_b = pending_b.wait_outcome();
+        CHECK(out_b.completion == PeerStartCompletion::Started);
+        CHECK(out_b.connection_id != 0 && !out_b.incarnation.empty());
+        CHECK(h.participants.is_slot_active(1));
     }
 
-    // Running A keeps advancing normally after the rejection.
-    const int steps_after_reject = ecu_a->steps.load();
-    CHECK(eventually([&] { return ecu_a->steps.load() > steps_after_reject; }, 10s));
+    // Duplicate start of active B rejects with AlreadyActive (0 extra spawns).
+    {
+        const std::size_t started_with_b = h.started_event_count();
+        PeerStartRequest dup_b;
+        dup_b.participant = "B";
+        dup_b.effective_participant = fixed_cfg.participants[1];
+        dup_b.result = make_helper_result(spec_b);
+        static_cast<void>(h.run_rejected_start(std::move(dup_b), PeerStartRejection::AlreadyActive));
+        CHECK_EQ(h.started_event_count(), started_with_b);
+    }
 
-    // Valid next operations on A: individual stop -> 0-ECU pause -> same-name mid-run restart.
+    // Running A keeps advancing normally alongside B.
+    const int steps_a_before = ecu_a->steps.load();
+    CHECK(eventually([&] { return ecu_a->steps.load() > steps_a_before && ecu_b->steps.load() >= 1; }, 10s));
+
+    // Stop B individually -> A keeps stepping; then stop A -> 0-ECU pause -> same-name restart A.
+    CHECK(h.stop_in_process_ecu(ecu_b, "B", out_b.connection_id, out_b.incarnation).completion ==
+          PeerStopCompletion::Stopped);
+    CHECK(!h.participants.is_slot_active(1));
     CHECK(h.stop_in_process_ecu(ecu_a, "A", a_conn1, a_inc1).completion == PeerStopCompletion::Stopped);
     const auto paused_at = h.controller->wait_until_paused(scaled_timeout(15s));
     CHECK(paused_at.has_value());
