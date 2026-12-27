@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -2169,8 +2170,8 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
             controller.set_start_window([&](const StartWindow&) {
                 // Simulate Stop arriving inside hold_before_start(): window wakes and returns
                 // immediately while give_up() reads stop_flag on the main thread (before any 5 ms
-                // poll calls cancel_window()). run_window() re-checks start()'s give_up predicate
-                // and skips complete_communication_ready().
+                // poll calls cancel_window()). The caller thread evaluates give_up() before
+                // committing complete_communication_ready() and skips it.
                 stop_flag.store(true, std::memory_order_release);
                 window_aborted.store(true, std::memory_order_release);
             });
@@ -2673,10 +2674,16 @@ TEST_CASE(autonomous_batch_start_serializes_stateful_give_up_under_tsan)
         });
         JoinOnExit join_releaser{&releaser};
 
-        // Plain unsynchronized state mutated on every give_up invocation.
+        // Plain unsynchronized state mutated on every give_up invocation, strictly on caller thread.
+        const auto caller_thread_id = std::this_thread::get_id();
+        std::atomic<std::size_t> off_caller_calls{0};
         std::size_t calls = 0;
         std::string last_note;
         controller.start(scaled_timeout(30s), [&]() -> std::string {
+            if (std::this_thread::get_id() != caller_thread_id)
+            {
+                off_caller_calls.fetch_add(1, std::memory_order_relaxed);
+            }
             ++calls;
             last_note = "call-" + std::to_string(calls);
             return {};
@@ -2684,9 +2691,364 @@ TEST_CASE(autonomous_batch_start_serializes_stateful_give_up_under_tsan)
         releaser.join();
         ta.join();
         CHECK(calls > 0);
+        CHECK_EQ(off_caller_calls.load(), 0u);
         CHECK(!last_note.empty());
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
         a.stop("done");
         controller.stop("done");
+    }
+}
+
+TEST_CASE(autonomous_batch_start_one_shot_give_up_runs_only_on_caller_thread)
+{
+    // A one-shot give_up predicate (returning a reason once via exchange(false)) must run
+    // exclusively on the calling thread of SimulationController::start() in both startup orders
+    // (A->B and B->A), with both a finite timeout and kNoStartLimit, preserving the exact reason
+    // (never falling through to StartTimeoutError or hanging) and leaving both peers at 0 steps,
+    // followed by a clean subsequent startup with the same participant names.
+    for (const bool no_limit : {false, true})
+    {
+        for (const bool reverse_order : {false, true})
+        {
+            const InProcessRegistry registry;
+            {
+                SimulationControllerOptions c;
+                c.registry_uri = registry.uri;
+                c.required_participants = {"A", "B"};
+                c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+                c.autonomous_participants = true;
+                SimulationController controller(c);
+
+                std::atomic<bool> stop_flag{false};
+                controller.set_start_window([&](const StartWindow&) {
+                    stop_flag.store(true, std::memory_order_release);
+                });
+
+                ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+                ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+                std::atomic<int> steps_a{0};
+                std::atomic<int> steps_b{0};
+                a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+                b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+
+                ParticipantRuntime* first = reverse_order ? &b : &a;
+                ParticipantRuntime* second = reverse_order ? &a : &b;
+                std::atomic<bool> cancel_peers{false};
+                std::thread tFirst([&] {
+                    try
+                    {
+                        first->start(scaled_timeout(30s), [&] {
+                            return cancel_peers.load(std::memory_order_acquire) ? std::string("cancelled")
+                                                                                : std::string{};
+                        });
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                });
+                CHECK(eventually([&] { return first->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
+                std::thread tSecond([&] {
+                    try
+                    {
+                        second->start(scaled_timeout(30s), [&] {
+                            return cancel_peers.load(std::memory_order_acquire) ? std::string("cancelled")
+                                                                                : std::string{};
+                        });
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                });
+                CHECK(eventually([&] { return second->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
+
+                std::atomic<std::size_t> caller_calls{0};
+                std::atomic<std::size_t> off_caller_calls{0};
+                std::atomic<bool> threw_timeout{false};
+                std::atomic<bool> threw_runtime{false};
+                std::string caught_message;
+
+                const auto run_start = [&] {
+                    const auto caller_thread_id = std::this_thread::get_id();
+                    try
+                    {
+                        controller.start(no_limit ? kNoStartLimit : scaled_timeout(15s), [&]() -> std::string {
+                            if (std::this_thread::get_id() == caller_thread_id)
+                            {
+                                caller_calls.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            else
+                            {
+                                off_caller_calls.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            if (!stop_flag.exchange(false, std::memory_order_acq_rel))
+                            {
+                                return {};
+                            }
+                            return "one-shot-stop";
+                        });
+                    }
+                    catch (const StartTimeoutError& ex)
+                    {
+                        threw_timeout.store(true, std::memory_order_release);
+                        caught_message = ex.what();
+                    }
+                    catch (const std::runtime_error& ex)
+                    {
+                        threw_runtime.store(true, std::memory_order_release);
+                        caught_message = ex.what();
+                    }
+                };
+
+                if (no_limit)
+                {
+                    // Guard kNoStartLimit with an outer future timeout so a regression fails fast.
+                    std::promise<void> done;
+                    auto future = done.get_future();
+                    std::thread starter([&] {
+                        run_start();
+                        done.set_value();
+                    });
+                    const bool finished = future.wait_for(scaled_timeout(15s)) == std::future_status::ready;
+                    if (!finished)
+                    {
+                        controller.runtime().request_stop("watchdog");
+                        controller.runtime().wake_waiters();
+                    }
+                    starter.join();
+                    CHECK(finished);
+                }
+                else
+                {
+                    run_start();
+                }
+
+                CHECK(caller_calls.load() > 0u);
+                CHECK_EQ(off_caller_calls.load(), 0u);
+                CHECK(!threw_timeout.load());
+                CHECK(threw_runtime.load());
+                CHECK(caught_message.find("one-shot-stop") != std::string::npos);
+                CHECK(controller.runtime().state() != orch::ParticipantState::Running);
+                CHECK_EQ(steps_a.load(), 0);
+                CHECK_EQ(steps_b.load(), 0);
+
+                cancel_peers.store(true, std::memory_order_release);
+                a.wake_waiters();
+                b.wake_waiters();
+                tFirst.join();
+                tSecond.join();
+                a.stop("cleanup");
+                b.stop("cleanup");
+                controller.stop("cleanup");
+                CHECK_EQ(steps_a.load(), 0);
+                CHECK_EQ(steps_b.load(), 0);
+            }
+
+            // Subsequent normal startup with the same participant names succeeds cleanly at 0 ms.
+            {
+                SimulationControllerOptions c;
+                c.registry_uri = registry.uri;
+                c.required_participants = {"A", "B"};
+                c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+                c.autonomous_participants = true;
+                SimulationController controller(c);
+                ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+                ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+                std::atomic<int> steps_a{0};
+                std::atomic<int> steps_b{0};
+                a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+                b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+                std::thread ta([&] { a.start(scaled_timeout(60s)); });
+                std::thread tb([&] { b.start(scaled_timeout(60s)); });
+                controller.start(scaled_timeout(60s));
+                ta.join();
+                tb.join();
+                CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+                CHECK(eventually([&] { return steps_a.load() == 1 && steps_b.load() == 1; }, 30s));
+                a.stop("done");
+                b.stop("done");
+                controller.stop("done");
+            }
+        }
+    }
+}
+
+TEST_CASE(autonomous_batch_start_give_up_exception_and_direct_stop_abort_cleanly)
+{
+    // 1. An exception thrown by give_up() propagates unchanged on the calling thread with 0 steps
+    //    executed on autonomous peers, and a subsequent normal startup succeeds cleanly at 0 ms.
+    {
+        const InProcessRegistry registry;
+        {
+            SimulationControllerOptions c;
+            c.registry_uri = registry.uri;
+            c.required_participants = {"A", "B"};
+            c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+            c.autonomous_participants = true;
+            SimulationController controller(c);
+
+            std::atomic<bool> throw_flag{false};
+            controller.set_start_window([&](const StartWindow&) {
+                throw_flag.store(true, std::memory_order_release);
+            });
+
+            ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+            ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+            std::atomic<int> steps_a{0};
+            std::atomic<int> steps_b{0};
+            a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+            b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+
+            std::atomic<bool> cancel_peers{false};
+            std::thread ta([&] {
+                try
+                {
+                    a.start(scaled_timeout(30s), [&] {
+                        return cancel_peers.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                    });
+                }
+                catch (const std::exception&)
+                {
+                }
+            });
+            std::thread tb([&] {
+                try
+                {
+                    b.start(scaled_timeout(30s), [&] {
+                        return cancel_peers.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                    });
+                }
+                catch (const std::exception&)
+                {
+                }
+            });
+            CHECK(eventually([&] {
+                return a.state() == orch::ParticipantState::CommunicationInitialized &&
+                       b.state() == orch::ParticipantState::CommunicationInitialized;
+            }, 30s));
+
+            const auto caller_thread_id = std::this_thread::get_id();
+            std::atomic<std::size_t> off_caller_calls{0};
+            std::string caught_message;
+            try
+            {
+                controller.start(scaled_timeout(30s), [&]() -> std::string {
+                    if (std::this_thread::get_id() != caller_thread_id)
+                    {
+                        off_caller_calls.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (throw_flag.load(std::memory_order_acquire))
+                    {
+                        throw std::runtime_error("boom");
+                    }
+                    return {};
+                });
+            }
+            catch (const std::runtime_error& ex)
+            {
+                caught_message = ex.what();
+            }
+
+            CHECK_EQ(off_caller_calls.load(), 0u);
+            CHECK(caught_message == "boom");
+            CHECK(controller.runtime().state() != orch::ParticipantState::Running);
+            CHECK_EQ(steps_a.load(), 0);
+            CHECK_EQ(steps_b.load(), 0);
+
+            cancel_peers.store(true, std::memory_order_release);
+            a.wake_waiters();
+            b.wake_waiters();
+            ta.join();
+            tb.join();
+            a.stop("cleanup");
+            b.stop("cleanup");
+            controller.stop("cleanup");
+            CHECK_EQ(steps_a.load(), 0);
+            CHECK_EQ(steps_b.load(), 0);
+        }
+
+        {
+            SimulationControllerOptions c;
+            c.registry_uri = registry.uri;
+            c.required_participants = {"A", "B"};
+            c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+            c.autonomous_participants = true;
+            SimulationController controller(c);
+            ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+            ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+            std::atomic<int> steps_a{0};
+            std::atomic<int> steps_b{0};
+            a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+            b.set_step_handler([&](SimTime, SimDuration) { ++steps_b; });
+            std::thread ta([&] { a.start(scaled_timeout(60s)); });
+            std::thread tb([&] { b.start(scaled_timeout(60s)); });
+            controller.start(scaled_timeout(60s));
+            ta.join();
+            tb.join();
+            CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+            CHECK(eventually([&] { return steps_a.load() == 1 && steps_b.load() == 1; }, 30s));
+            a.stop("done");
+            b.stop("done");
+            controller.stop("done");
+        }
+    }
+
+    // 2. Direct runtime().request_stop() during the start window with empty give_up aborts
+    //    immediately without completing CommunicationReady (0 steps on autonomous peers).
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        controller.set_start_window([&](const StartWindow&) {
+            controller.runtime().request_stop("direct stop in window");
+        });
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        std::atomic<int> steps_a{0};
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+        std::atomic<bool> cancel_peer{false};
+        std::thread ta([&] {
+            try
+            {
+                a.start(scaled_timeout(30s), [&] {
+                    return cancel_peer.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                });
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        CHECK(eventually([&] { return a.state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
+
+        bool threw_timeout = false;
+        std::string caught_message;
+        try
+        {
+            controller.start(scaled_timeout(15s));
+        }
+        catch (const StartTimeoutError& ex)
+        {
+            threw_timeout = true;
+            caught_message = ex.what();
+        }
+        catch (const std::runtime_error& ex)
+        {
+            caught_message = ex.what();
+        }
+        CHECK(!threw_timeout);
+        CHECK(caught_message.find("stop requested") != std::string::npos);
+        CHECK(controller.runtime().state() != orch::ParticipantState::Running);
+        CHECK_EQ(steps_a.load(), 0);
+
+        cancel_peer.store(true, std::memory_order_release);
+        a.wake_waiters();
+        ta.join();
+        a.stop("cleanup");
+        controller.stop("cleanup");
+        CHECK_EQ(steps_a.load(), 0);
     }
 }

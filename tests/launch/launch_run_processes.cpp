@@ -1532,8 +1532,8 @@ void autonomous_batch_start(const Options& o)
     // 2. Sequential multi-run `serve` series on one `serve` process (with `--control 127.0.0.1:0`
     //    when built with the control server):
     //    Run 1: A in CommunicationReady, B unconnected -> Stop cancels mid-prep (0 steps, cleanly reaped).
-    //    Run 2 (control-server builds): Pre-start hold (--control --start-paused) -> Stop executes
-    //           step 0 exactly once for A & B (contrasted with paused-after-0ms Stop below).
+    //    Run 2 (control-server builds): Pre-start hold (--control --start-paused) -> Stop ends before
+    //           step 0 (not_started, 0 steps, 0 samples, cleanly reaped; contrasted with paused-after-0ms Stop below).
     //    Run 3: Normal bounded Run succeeds (passed, both exited 0).
     {
         const fs::path dir = scenario_dir(
@@ -1577,27 +1577,34 @@ void autonomous_batch_start(const Options& o)
         write_file(dir / "B.series_go", "go\n");
         if (hasControlServer)
         {
-            // Run 2: Pre-start hold (--control --start-paused) -> Stop runs step 0 once for both A and B.
+            // Run 2: Pre-start hold (--control --start-paused) -> Stop ends before step 0 (0 steps, 0 samples).
             live.write("{\"command\":\"run\",\"id\":3,\"request\":\"r_hold.json\",\"timeline\":\"tl_hold.json\"}\n");
             const std::string run2Start = live.wait_for({"\"event\":\"run_start\"", "\"id\":3"});
             const std::string run2Id = value_of(run2Start, "run");
             require(!run2Id.empty(), "Run 2 id present:\n" + run2Start);
+            const auto parse_pid = [](const std::string& event) {
+                const auto at = event.find("\"pid\":");
+                require(at != std::string::npos, "no pid in " + event);
+                return std::stol(event.substr(at + 6));
+            };
+            const long pidA = parse_pid(live.wait_for(
+                {"\"event\":\"participant\"", "\"run\":\"" + run2Id + "\"", "\"name\":\"A\"", "\"state\":\"started\""}));
+            const long pidB = parse_pid(live.wait_for(
+                {"\"event\":\"participant\"", "\"run\":\"" + run2Id + "\"", "\"name\":\"B\"", "\"state\":\"started\""}));
             live.wait_for({"\"run\":\"" + run2Id + "\"", "standing still before the first step"});
             require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "0 steps while held before start");
             live.write("{\"command\":\"stop\",\"id\":4,\"run\":\"" + run2Id + "\"}\n");
             const std::string res2 = live.wait_for({"\"event\":\"result\"", "\"run\":\"" + run2Id + "\""});
-            require(contains(res2, "\"result\":\"stopped\"") && contains(res2, "\"simulation\":\"interrupted\""),
-                    "Run 2 stopped cleanly from pre-start hold:\n" + res2);
-            require(fs::exists(dir / "A.pid") && fs::exists(dir / "B.pid"), "Run 2 executed step 0 once for A and B");
+            require(contains(res2, "\"result\":\"stopped\"") && contains(res2, "\"simulation\":\"not_started\""),
+                    "Run 2 stopped cleanly from pre-start hold before step 0:\n" + res2);
+            require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "Run 2 executed 0 steps for A and B");
             const std::string tlHold = read_file_text(dir / "tl_hold.json");
-            const std::string holdA = timeline_series(tlHold, "A.step_count");
-            const std::string holdB = timeline_series(tlHold, "B.step_count");
-            require(contains(holdA, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
-                        contains(holdA, "[0, 1]") &&
-                        contains(holdB, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
-                        contains(holdB, "[0, 1]"),
-                    "Pre-start hold Stop executes exactly one 0 ms step per ECU:\n" + tlHold);
-            require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "Run 2 children reaped");
+            require(contains(tlHold, "\"recorded_to_ms\": null,") &&
+                        contains(tlHold, "\"steps\": [],") &&
+                        contains(tlHold, "\"series\": [],"),
+                    "Pre-start hold Stop records 0 steps and 0 series:\n" + tlHold);
+            require(wait_gone(pidA, 30s) && wait_gone(pidB, 30s) && all_gone(dir, {"A.pid", "B.pid"}, 30s),
+                    "Run 2 children reaped");
         }
 
         // Run 3: Normal Run passes on the same serve process.
