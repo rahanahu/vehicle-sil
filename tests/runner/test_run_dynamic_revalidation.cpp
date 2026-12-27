@@ -415,6 +415,16 @@ ScenarioCheck make_good_with_skipped_body_check(std::string file, SimDuration ec
     return chk;
 }
 
+bool wait_settled_pause(const SimulationController& controller, SimTime expected_now)
+{
+    return vehicle_sil::unit::eventually(
+        [&] {
+            const TimeState s = controller.time_state();
+            return s.now == expected_now && s.settled_paused() && (!s.pause_target || *s.pause_target <= s.now);
+        },
+        vehicle_sil::test::scaled_timeout(15s));
+}
+
 } // namespace
 
 TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_releases_exclusion)
@@ -700,12 +710,11 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(wait_body_ready(20ms, 0ms, "level"));
 
     scenario.start_dynamic(controller, transport);
+    CHECK(wait_settled_pause(controller, SimTime{}));
 
     // Advance to p = 5 ms so p + C = 10 ms (unaligned to 20 ms).
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 5ms && controller.time_state().paused; },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 5ms));
 
     // --- Case 1: Coarser sample_period reconnection during alignment wait -> scenario-not-observed ---
     prepared_kind.store(1);
@@ -717,9 +726,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     // Advance one controller step (5ms -> 10ms) to prove pre-alignment validation succeeded and
     // run_dynamic_job is parked inside the alignment-wait loop before mutating Body.
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 10ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 10ms));
 
     body_wire.reconnect(102, 20ms, 50ms, "level");
     CHECK(wait_body_ready(20ms, 50ms, "level"));
@@ -735,26 +742,20 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 15ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 15ms));
 
     // --- Case 2: Schema mismatch (dropped variable) during alignment wait -> scenario-peer-schema, 0 writes ---
     body_wire.reconnect(103, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 25ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 25ms));
 
     prepared_kind.store(2);
     DynamicScenarioRequest req2;
     req2.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req2, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 30ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 30ms));
 
     body_wire.reconnect(104, 20ms, 0ms, "other");
     CHECK(wait_body_ready(20ms, 0ms, "other"));
@@ -769,26 +770,20 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 35ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 35ms));
 
     // --- Case 3: Peer step drift during alignment wait (write-only) -> scenario-peer-step, 0 writes ---
     body_wire.reconnect(105, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 45ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 45ms));
 
     prepared_kind.store(3);
     DynamicScenarioRequest req3;
     req3.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req3, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 50ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 50ms));
 
     body_wire.reconnect(106, 40ms, 0ms, "level");
     CHECK(wait_body_ready(40ms, 0ms, "level"));
@@ -803,27 +798,21 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 55ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 55ms));
 
     // --- Case 4: Step-period drift (20ms -> 40ms, sample_period = 40ms) on EveryStep read scenario ---
     // MUST classify as scenario-peer-step (NOT scenario-not-observed), start_at == nullopt, 0 writes.
     body_wire.reconnect(107, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 65ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 65ms));
 
     prepared_kind.store(4);
     DynamicScenarioRequest req4;
     req4.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req4, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 70ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 70ms));
 
     body_wire.reconnect(108, 40ms, 40ms, "level");
     CHECK(wait_body_ready(40ms, 40ms, "level"));
@@ -839,27 +828,21 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 75ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 75ms));
 
     // --- Case 5: Causality drift (Input -> Output) on 2-peer parallel scenario during alignment wait ---
     // MUST reject pre-start with scenario-peer-schema, start_at == nullopt, 0 writes to BOTH Body and Good!
     body_wire.reconnect(109, 20ms, 0ms, "level", control::Causality::Input);
     CHECK(wait_body_ready(20ms, 0ms, "level", control::Causality::Input));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 85ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 85ms));
 
     prepared_kind.store(5);
     DynamicScenarioRequest req5;
     req5.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req5, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 90ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 90ms));
 
     body_wire.reconnect(110, 20ms, 0ms, "level", control::Causality::Output);
     CHECK(wait_body_ready(20ms, 0ms, "level", control::Causality::Output));
@@ -876,27 +859,21 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(good_writes.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 95ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 95ms));
 
     // --- Case 6: Peer disconnect during alignment wait on 2-peer parallel scenario ---
     // MUST reject pre-start with scenario-peer-disconnected, start_at == nullopt, 0 writes to Good and Body!
     body_wire.reconnect(111, 20ms, 0ms, "level", control::Causality::Input);
     CHECK(wait_body_ready(20ms, 0ms, "level", control::Causality::Input));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 105ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 105ms));
 
     prepared_kind.store(6);
     DynamicScenarioRequest req6;
     req6.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req6, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 110ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 110ms));
 
     body_wire.disconnect();
     CHECK(wait_body_disconnected());
@@ -913,16 +890,12 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(good_writes.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 115ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 115ms));
 
     // --- Case 7: Pre-alignment failure while paused at unaligned p (Body already disconnected) ---
     // MUST fail immediately without advancing virtual time, with start_at == nullopt (never candidate origin!).
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 125ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 125ms));
 
     prepared_kind.store(6);
     DynamicScenarioRequest req7;
@@ -966,9 +939,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     body_wire.reconnect(113, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(20ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 145ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 145ms));
 
     prepared_kind.store(8);
     DynamicScenarioRequest req9;
@@ -976,9 +947,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(controls.submit_dynamic_scenario(req9, "api").accepted);
     CHECK(controls.write_refusal().has_value());
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 150ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 150ms));
 
     body_wire.reconnect(114, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
@@ -995,18 +964,14 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(good_writes.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 155ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 155ms));
 
     // --- Case 10: Same-incarnation reconnect (only connection_id changes) during alignment wait ---
     // Multi-ECU parallel scenario (Body + Good): Body keeps the exact same incarnation & schema,
     // but Hub assigns a new connection_id -> MUST reject pre-start with scenario-peer-reconnected,
     // start_at == nullopt, over_at == nullopt, 0 writes to BOTH Body (old & new link) and Good.
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 165ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 165ms));
 
     control::PeerInfo body_before{};
     bool found_body_before = false;
@@ -1029,9 +994,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(controls.submit_dynamic_scenario(req10, "api").accepted);
     CHECK(controls.write_refusal().has_value());
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 170ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 170ms));
 
     auto same_inc_link = std::make_shared<CountingAgentLink>();
     {
@@ -1073,9 +1036,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(good_writes.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 175ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 175ms));
 
     // --- Case 11: Torn snapshot on aligned start (advanced == false, peer conn_id != link conn_id) ---
     // At p = 175 ms, p + C = 180 ms is ALREADY aligned (advanced == false). Body's Hub PeerInfo is on
@@ -1103,18 +1064,14 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     body_wire.reconnect(115, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 185ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 185ms));
 
     prepared_kind.store(9);
     DynamicScenarioRequest req12;
     req12.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req12, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 190ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 190ms));
 
     auto drifted_skew_link = std::make_shared<CountingAgentLink>();
     {
@@ -1147,9 +1104,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK_EQ(good_writes.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 195ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 195ms));
 
     // --- Case 13: Unused / skipped-only ECU reconnects with drifted step & dropped var -> NO false reject ---
     // Body is only referenced by a skipped step (inactive); Good is the sole active ECU and keeps its
@@ -1158,18 +1113,14 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     body_wire.reconnect(116, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 205ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 205ms));
 
     prepared_kind.store(10);
     DynamicScenarioRequest req13;
     req13.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req13, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 210ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 210ms));
 
     body_wire.reconnect(117, 40ms, 50ms, "other");
     CHECK(wait_body_ready(40ms, 50ms, "other"));
@@ -1185,16 +1136,12 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(good_writes.load() >= 1);
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 250ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 250ms));
 
     // --- Case 14: Unchanged connection generation across alignment wait succeeds after earlier failures ---
     // Submit at unaligned p = 265 ms (p + 5 ms = 270 ms -> aligns to 280 ms) with no reconnects.
     controller.step(15ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 265ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 265ms));
     const int writes_before_case14 = good_writes.load();
 
     prepared_kind.store(0);
@@ -1649,15 +1596,14 @@ TEST_CASE(runner_dynamic_first_step_propagation_non_coincident_unobserved_and_ov
         vehicle_sil::test::scaled_timeout(15s)));
 
     scenario.start_dynamic(controller, transport);
+    CHECK(wait_settled_pause(controller, SimTime{}));
 
     // Advance to p = 800 ms so EcuA has observed first_step = 0 ms, then attach autonomous late-join
     // EcuB with expect_late_join("EcuB") so Hub marks it FirstStepOrigin::Unknown (unobserved).
     // Creating AgentTransport before calling ecu_b->start() publishes Hello and completes the
     // Ready handshake while EcuB has not yet taken its first simulation step (guaranteed unobserved).
     controller.step(800ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 800ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 800ms));
     CHECK(vehicle_sil::unit::eventually(
         [&] {
             for (const auto& peer : control.hub().peers())
@@ -1758,9 +1704,7 @@ TEST_CASE(runner_dynamic_first_step_propagation_non_coincident_unobserved_and_ov
     req2.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req2, "api").accepted);
     controller.step(5ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 805ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 805ms));
 
     b_thread = std::thread([&] {
         try
@@ -1791,17 +1735,13 @@ TEST_CASE(runner_dynamic_first_step_propagation_non_coincident_unobserved_and_ov
     CHECK(res2->steps[0].at == std::optional<SimTime>(SimTime{} + 805ms));
     CHECK(!controls.write_refusal().has_value());
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 820ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 820ms));
 
     // --- Case 3: Non-coincident EcuA (0 + 10k) & EcuB (805 + 100k) at origin = 900 ms ---
     // Advance to p = 895 ms (p + 5 ms = 900 ms). Must start immediately at 900 ms without waiting
     // for an impossible common step, apply EcuA at 900 ms and EcuB at 905 ms, and pass 910 ms expect.
     controller.step(75ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 895ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 895ms));
 
     prepared_kind.store(3);
     DynamicScenarioRequest req3;
@@ -1825,17 +1765,13 @@ TEST_CASE(runner_dynamic_first_step_propagation_non_coincident_unobserved_and_ov
         CHECK_EQ(b_applies[0].second, std::int64_t{22});
     }
 
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 925ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 925ms));
 
     // --- Case 4: Offset first_step overflow control -> scenario-time-overflow, 0 writes ---
     // Advance to p = 995 ms (origin = 1000 ms). EcuB step at kMaxMillis - 5 ms reflects to
     // kMaxMillis + 5 ms on 805 + 100k -> must reject pre-start with 0 writes to BOTH ECUs.
     controller.step(70ms);
-    CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 995ms && controller.time_state().settled_paused(); },
-        vehicle_sil::test::scaled_timeout(15s)));
+    CHECK(wait_settled_pause(controller, SimTime{} + 995ms));
 
     prepared_kind.store(4);
     DynamicScenarioRequest req4;
