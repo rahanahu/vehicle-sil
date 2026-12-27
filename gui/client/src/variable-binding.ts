@@ -13,7 +13,12 @@ import {
   valueCondition,
   writeBlock,
 } from './variable-state';
-import { failedWriteError } from './variables-wire';
+import {
+  capturePeerTarget,
+  copyWriteTargetRef,
+  failedWriteError,
+  isValidWriteTargetRef,
+} from './variables-wire';
 import { settleItemPhase } from './write-outcome';
 import {
   InternalQueuedOperation,
@@ -25,6 +30,7 @@ import {
   VariablesState,
   WriteError,
   WriteOptions,
+  WriteTargetRef,
 } from './variables';
 import {
   BinderEnqueueOptions,
@@ -504,6 +510,13 @@ export class VariableBinder {
     const entry = this.entry(ref);
     if (!entry) return;
     if (pinnedTarget !== null && pinnedTarget.run_id !== entry.session) return;
+    const peerTarget =
+      options?.peerTarget !== undefined
+        ? isValidWriteTargetRef(options.peerTarget)
+          ? copyWriteTargetRef(options.peerTarget)
+          : null
+        : capturePeerTarget(this.sources.variables.state.get().peers, ref.peer);
+    if (peerTarget === null) return;
     const entrySeq = ++this.nextSeq;
     if (entry.sendingOwner !== null || entry.waitQueue.length > 0) {
       detachPendingLatestAbort(entry.pendingLatest);
@@ -511,6 +524,7 @@ export class VariableBinder {
         entrySeq,
         value,
         target: pinnedTarget,
+        peerTarget,
         atMs: options?.atMs,
         late: options?.late,
         signal: options?.signal,
@@ -553,6 +567,7 @@ export class VariableBinder {
       entry,
       value,
       entrySeq,
+      peerTarget,
       pinnedTarget,
       options?.atMs,
       options?.late,
@@ -673,6 +688,7 @@ export class VariableBinder {
           entry,
           nextLatest.value,
           nextLatest.entrySeq,
+          nextLatest.peerTarget,
           nextLatest.target,
           nextLatest.atMs,
           nextLatest.late,
@@ -1083,6 +1099,7 @@ export class VariableBinder {
     entry: Entry,
     value: WriteValue,
     ownerId: number,
+    peerTarget: WriteTargetRef,
     explicitTarget?: RunTarget | null,
     atMs?: number,
     late?: 'reject' | 'apply',
@@ -1615,34 +1632,31 @@ export class VariableBinder {
       }
     };
 
-    const lowOpts: WriteOptions = {};
-    let hasLowOpts = false;
+    const lowOpts: WriteOptions = {
+      targets: { [peer]: copyWriteTargetRef(peerTarget) },
+    };
     if (targetCopy) {
       lowOpts.instance = targetCopy.instance;
-      hasLowOpts = true;
     }
     if (atMs !== undefined) {
       lowOpts.atMs = atMs;
-      hasLowOpts = true;
     }
     if (late !== undefined) {
       lowOpts.late = late;
-      hasLowOpts = true;
     }
     if (signal !== undefined) {
       lowOpts.signal = signal;
-      hasLowOpts = true;
     }
     const requestPromise: Promise<InternalQueuedOperation> = this.sources.variables
       .enqueueWithSyncHook
       ? this.sources.variables.enqueueWithSyncHook(
           { [peer]: { [name]: value } },
-          hasLowOpts ? lowOpts : undefined,
+          lowOpts,
           onQueuedSync,
         )
       : (this.sources.variables.enqueue(
           { [peer]: { [name]: value } },
-          hasLowOpts ? lowOpts : undefined,
+          lowOpts,
         ) as Promise<InternalQueuedOperation>);
 
     requestPromise.then(

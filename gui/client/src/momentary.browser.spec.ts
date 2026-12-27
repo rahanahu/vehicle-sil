@@ -375,14 +375,14 @@ describe('bindMomentary (Chromium real DOM)', () => {
     await flushMicrotasks();
     expect(fake.enqueueBatch).toHaveBeenCalledWith(
       { Cab: { 'cab.horn': true } },
-      { instance: 'test' },
+      { instance: 'test', targets: { Cab: { incarnation: 'inc-Cab', connection_id: 1 } } },
     );
 
     fromString.release();
     await flushMicrotasks();
     expect(fake.enqueueBatch).toHaveBeenCalledWith(
       { Cab: { 'cab.horn': false } },
-      { instance: 'test' },
+      { instance: 'test', targets: { Cab: { incarnation: 'inc-Cab', connection_id: 1 } } },
     );
 
     fromObject.press();

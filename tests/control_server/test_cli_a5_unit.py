@@ -95,6 +95,7 @@ class _FakeStub:
         self.calls: list[tuple[str, Any, float | None, str | None]] = []
         self.last_write_request: Any = None
         self.ping_handler: Any = None
+        self.list_peers_handler: Any = None
         self.write_handler: Any = None
         self.wait_op_handler: Any = None
         self.get_op_handler: Any = None
@@ -117,10 +118,42 @@ class _FakeStub:
             server_version="vehicle-sil control v1",
             vehicle_sil=__version__,
             run=self.run,
+            features=["bound-write-v1"],
+        )
+
+    def ListPeers(self, request: Any, timeout: float | None = None) -> Any:
+        self.calls.append(("ListPeers", request, timeout, self._current_run_meta()))
+        if self.list_peers_handler is not None:
+            return self.list_peers_handler(request, timeout)
+        return pb.ListPeersReply(
+            peers=[
+                pb.PeerInfo(
+                    participant="Engine",
+                    incarnation="Engine-inc1",
+                    connected=True,
+                    has_agent=True,
+                    simulation_state="Running",
+                    virtual_time=True,
+                    step_ns=10_000_000,
+                    sample_period_ns=10_000_000,
+                    connection_id=1,
+                    schema=[
+                        pb.VariableInfo(name="v", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+                        pb.VariableInfo(name="v0", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+                    ],
+                )
+            ]
         )
 
     def Write(self, request: Any, timeout: float | None = None) -> Any:
         self.calls.append(("Write", request, timeout, self._current_run_meta()))
+        self.last_write_request = request
+        if self.write_handler is not None:
+            return self.write_handler(request, timeout)
+        return pb.WriteReply(seq=11)
+
+    def WriteBound(self, request: Any, timeout: float | None = None) -> Any:
+        self.calls.append(("WriteBound", request, timeout, self._current_run_meta()))
         self.last_write_request = request
         if self.write_handler is not None:
             return self.write_handler(request, timeout)
@@ -336,8 +369,8 @@ class CliA5UnitTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         data = json.loads(out)
         self.assertEqual((data["run"], data["seq"], data["targets"][0]["status"]), ("R-set", 11, "queued"))
-        self.assertEqual([c[0] for c in stub.calls], ["Ping", "Write", "WaitOperation"])
-        self.assertEqual(stub.calls[2][1].until, pb.WAIT_FOR_QUEUED)
+        self.assertEqual([c[0] for c in stub.calls], ["Ping", "ListPeers", "WriteBound", "WaitOperation"])
+        self.assertEqual(stub.calls[3][1].until, pb.WAIT_FOR_QUEUED)
 
         stub_done = _FakeStub(run="R-set")
         rc, out, err = self._run_cli(["set", "Engine", "v=1", "--wait", "done", "--apply-late", "--json"], stub_done)
@@ -345,7 +378,7 @@ class CliA5UnitTest(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual((data["run"], data["seq"], data["done"], data["targets"][0]["status"]), ("R-set", 11, True, "applied"))
         self.assertEqual(stub_done.last_write_request.late, pb.LATE_POLICY_APPLY_NEXT)
-        self.assertEqual(stub_done.calls[2][1].until, pb.WAIT_FOR_DONE)
+        self.assertEqual(stub_done.calls[3][1].until, pb.WAIT_FOR_DONE)
 
         # Cancelled applied_writes: None (unknown) vs 0 (explicit 0) vs 1 in JSON and text.
         for applied_writes, expect_json, expect_text in (
@@ -440,7 +473,12 @@ class CliA5UnitTest(unittest.TestCase):
 
         def ping_slow(req: Any, _to: Any) -> Any:
             clock.advance(9.0)
-            return pb.PingReply(server_version="vehicle-sil control v1", vehicle_sil=__version__, run="R-dl")
+            return pb.PingReply(
+                server_version="vehicle-sil control v1",
+                vehicle_sil=__version__,
+                run="R-dl",
+                features=["bound-write-v1"],
+            )
 
         def write_slow(req: Any, _to: Any) -> Any:
             clock.advance(9.0)
@@ -461,10 +499,11 @@ class CliA5UnitTest(unittest.TestCase):
         rc, out, err = self._run_cli(["set", "Engine", "v=1", "--wait", "done"], stub, clock=clock)
         self.assertEqual(rc, 0, err)
         self.assertIn("seq 37", out)
-        self.assertEqual([c[0] for c in stub.calls], ["Ping", "Write", "WaitOperation"])
+        self.assertEqual([c[0] for c in stub.calls], ["Ping", "ListPeers", "WriteBound", "WaitOperation"])
         self.assertAlmostEqual(stub.calls[0][2], 30.0, places=3)
         self.assertAlmostEqual(stub.calls[1][2], 21.0, places=3)
-        self.assertAlmostEqual(stub.calls[2][2], 12.0, places=3)
+        self.assertAlmostEqual(stub.calls[2][2], 21.0, places=3)
+        self.assertAlmostEqual(stub.calls[3][2], 12.0, places=3)
 
         # 2. Deadline expires right after Write -> 0 WaitOperation, preserves seq=37 in text & JSON.
         clock2 = _FakeClock(0.0)
@@ -477,7 +516,7 @@ class CliA5UnitTest(unittest.TestCase):
         stub2.write_handler = write_expires
         rc2, out2, err2 = self._run_cli(["set", "Engine", "v=1", "--wait", "done", "--json"], stub2, clock=clock2)
         self.assertEqual(rc2, 1)
-        self.assertEqual([c[0] for c in stub2.calls], ["Ping", "Write"])
+        self.assertEqual([c[0] for c in stub2.calls], ["Ping", "ListPeers", "WriteBound"])
         j2 = json.loads(out2)
         self.assertEqual((j2["run"], j2["seq"], j2["error"]["stage"], j2["error"]["outcome"]), ("R-dl2", 37, "submit", "unknown"))
         self.assertIn("seq=37", err2)
@@ -519,7 +558,7 @@ class CliA5UnitTest(unittest.TestCase):
         s_swap.write_handler = write_after_swap
         rc, _, err = self._run_cli(["set", "Engine", "v=1"], s_swap)
         self.assertEqual(rc, 1)
-        self.assertEqual([c[0] for c in s_swap.calls], ["Ping", "Write"])
+        self.assertEqual([c[0] for c in s_swap.calls], ["Ping", "ListPeers", "WriteBound"])
         self.assertIn("run=R-A", err)
 
         # 4. --run R1 operation SEQ distinguishes lookup success (exit 0 even when target failed) from lookup error (exit 1).
@@ -638,12 +677,9 @@ class CliA5UnitTest(unittest.TestCase):
             for wait_mode in ("done", "queued"):
                 s_set = _FakeStub(run="R-bad")
                 s_set.write_handler = lambda r, t: pb.WriteReply(seq=11)
-                s_set.wait_op_handler = lambda r, t, st=bad_raw: pb.Operation(
+                s_set.wait_op_handler = lambda r, t, st=bad_raw, s=s_set: pb.Operation(
                     seq=11,
-                    request=pb.WriteRequest(
-                        writes=[pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(i=1))],
-                        late=pb.LATE_POLICY_REJECT,
-                    ),
+                    request=s.last_write_request,
                     done=True,
                     targets=[pb.TargetResult(peer="Engine", status=st)],
                 )
@@ -690,6 +726,52 @@ class CliA5UnitTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2, f"stderr={proc.stderr!r}")
         self.assertIn("64-bit", proc.stderr)
+
+    def test_set_refuses_old_server_without_bound_write_before_sending_any_write(self) -> None:
+        """Simulated 0.14.0/v1 server (matching version, features=[], WriteBound UNIMPLEMENTED, legacy
+        Write name-only): CLI `set` refuses in preflight with 0 Write and 0 WriteBound RPCs."""
+        ecu_value = [20.0]
+
+        def old_ping(req: Any, _to: Any) -> Any:
+            return pb.PingReply(
+                text=req.text,
+                server_version="vehicle-sil control v1",
+                vehicle_sil=__version__,
+                run="R-old",
+                features=[],
+            )
+
+        def legacy_write(req: Any, _to: Any) -> Any:
+            ecu_value[0] = req.writes[0].value.d
+            return pb.WriteReply(seq=1)
+
+        def unimpl_write_bound(_req: Any, _to: Any) -> Any:
+            raise _FakeRpcError(grpc.StatusCode.UNIMPLEMENTED, "Method not implemented!")
+
+        for extra_args in ([], ["--json"]):
+            stub = _FakeStub(run="R-old")
+            stub.ping_handler = old_ping
+            stub.Write = lambda req, timeout=None, s=stub: (  # type: ignore[method-assign]
+                s.calls.append(("Write", req, timeout, s._current_run_meta())),
+                legacy_write(req, timeout),
+            )[1]
+            stub.WriteBound = lambda req, timeout=None, s=stub: (  # type: ignore[method-assign]
+                s.calls.append(("WriteBound", req, timeout, s._current_run_meta())),
+                unimpl_write_bound(req, timeout),
+            )[1]
+            rc, out, err = self._run_cli(["set", "Engine", "v0=66.0", *extra_args], stub)
+            self.assertEqual(rc, 1, (out, err))
+            self.assertIn("bound-write-v1", err)
+            self.assertIn("stage=preflight", err)
+            self.assertIn("outcome=not-sent", err)
+            if extra_args == ["--json"]:
+                payload = json.loads(out)
+                self.assertEqual(payload["error"]["stage"], "preflight")
+                self.assertEqual(payload["error"]["outcome"], "not-sent")
+                self.assertEqual(payload["error"]["code"], "UNIMPLEMENTED")
+                self.assertEqual(payload["error"]["reason"], "unsupported-server")
+            self.assertEqual([c[0] for c in stub.calls], ["Ping"])
+            self.assertEqual(ecu_value[0], 20.0)
 
 
 if __name__ == "__main__":

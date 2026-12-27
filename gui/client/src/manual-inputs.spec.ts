@@ -324,4 +324,189 @@ describe('screen manual inputs', () => {
     rig.http.verify();
     manual.close();
   });
+
+  it.each(['step', 'resume'] as const)(
+    'pins peer target identity at stage time and never rebinds if a peer restarts before %s',
+    async (op) => {
+      const rig = await start();
+      const manual = rig.front.createManualInputs();
+      expect(manual.stage(throttle, 80)).toBe('staged');
+      expect(manual.stage(brake, true)).toBe('staged');
+
+      // Brake restarts (new incarnation + connection_id) while paused; Engine stays on its original target.
+      const restartedVariables = makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine',
+          connection_id: 1,
+          variables: [
+            makeVarDef('input.throttle', { min: 0, max: 100 }),
+            makeVarDef('parameter.bias', { role: 'parameter' }),
+          ],
+        },
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake-restarted',
+          connection_id: 2,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]);
+      await rig.deliver({ type: 'variables', run_id: '1', variables: restartedVariables });
+
+      // Flush MUST send Brake's original stage-time target (inc-Brake, connection_id: 1), NEVER connection_id: 2!
+      const advance = op === 'step' ? manual.step(10) : manual.resume();
+      const write = rig.http.expectOne('api/write');
+      expect(write.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'input.throttle': 80 }, Brake: { 'input.on': true } },
+        targets: {
+          Engine: { incarnation: 'inc-Engine', connection_id: 1 },
+          Brake: { incarnation: 'inc-Brake', connection_id: 1 },
+        },
+      });
+
+      // Server reports Engine queued and stale Brake invalid (applied_writes: 0), all_queued: false.
+      write.flush({
+        run_id: '1',
+        operation: 12,
+        all_queued: false,
+        operation_record: {
+          seq: 12,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            Brake: {
+              state: 'invalid',
+              applied_at_ms: null,
+              late: false,
+              reason: 'stale target',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        },
+      });
+      await expect(advance).rejects.toMatchObject({
+        code: 'write-not-queued',
+        outcome: 'unknown',
+        operation: {
+          run_id: '1',
+          seq: 12,
+          peers: {
+            Engine: { state: 'queued' },
+            Brake: { state: 'invalid', applied_writes: 0 },
+          },
+        },
+      });
+      // Zero time command and zero auto-resend.
+      rig.http.verify();
+
+      // Next valid operation: freshly staged edit after restart captures the new target and succeeds.
+      expect(manual.stage(brake, false)).toBe('staged');
+      const nextAdvance = op === 'step' ? manual.step(10) : manual.resume();
+      const nextWrite = rig.http.expectOne('api/write');
+      expect(nextWrite.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { 'input.on': false } },
+        targets: { Brake: { incarnation: 'inc-Brake-restarted', connection_id: 2 } },
+      });
+      nextWrite.flush({ run_id: '1', operation: 13, all_queued: true });
+      await rig.turn();
+      rig.http.expectOne('api/time').flush(decision(op, 2, op === 'step' ? 110 : undefined));
+      await rig.deliver(
+        event(op === 'step' ? pausedAt(2, 2, 110) : stateEvent(2, { time_epoch: 2 })),
+      );
+      await nextAdvance;
+      rig.http.verify();
+      manual.close();
+    },
+  );
+
+  it('refuses staging when peer target identity is missing or conflicts with an earlier staged edit on the same peer', async () => {
+    const rig = await open();
+    const missingTargetVars = {
+      state: 'ready',
+      reason: null,
+      initial: { state: 'ready' },
+      peers: [
+        {
+          name: 'Engine',
+          connected: true,
+          step0_eligible: true,
+          variables: [
+            makeVarDef('input.throttle', { min: 0, max: 100 }),
+            makeVarDef('input.aux', { min: 0, max: 100 }),
+          ],
+        },
+      ],
+      peers_omitted: 0,
+      variables_omitted: 0,
+      operations: [],
+      operations_from_seq: 0,
+      operations_open_omitted: 0,
+    };
+    await rig.deliver(
+      helloMsg({ session: summary({ variables: missingTargetVars }) }),
+      event(pausedAt(1, 1)),
+      makeSynced(),
+    );
+    const manual = rig.front.createManualInputs();
+    expect(manual.stage(throttle, 40)).toBe('refused');
+    expect(manual.write(throttle, 40)).toBe(false);
+    rig.http.verify();
+
+    // Once valid target identity arrives, stage input.throttle under connection_id 1.
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine-1',
+          connection_id: 1,
+          variables: [
+            makeVarDef('input.throttle', { min: 0, max: 100 }),
+            makeVarDef('input.aux', { min: 0, max: 100 }),
+          ],
+        },
+      ]),
+    });
+    expect(manual.stage(throttle, 40)).toBe('staged');
+
+    // Engine reconnects with connection_id 2: staging a DIFFERENT variable on Engine is refused
+    // so it never silently upgrades input.throttle's pinned connection_id 1.
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine-1',
+          connection_id: 2,
+          variables: [
+            makeVarDef('input.throttle', { min: 0, max: 100 }),
+            makeVarDef('input.aux', { min: 0, max: 100 }),
+          ],
+        },
+      ]),
+    });
+    expect(manual.stage('Engine.input.aux', 5)).toBe('refused');
+    expect(manual.pending(throttle)).toBe(40);
+    rig.http.verify();
+    manual.close();
+  });
 });

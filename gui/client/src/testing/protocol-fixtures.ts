@@ -315,12 +315,16 @@ const makeVariablesReady = (
       name: 'Engine',
       connected: true,
       step0_eligible: true,
+      incarnation: 'inc-Engine',
+      connection_id: 1,
       variables: makeEngineVariables(availability),
     },
     {
       name: 'Dashboard',
       connected: true,
       step0_eligible: true,
+      incarnation: 'inc-Dashboard',
+      connection_id: 1,
       variables: makeDashboardVariables(),
     },
   ],
@@ -1730,6 +1734,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
         run_id: '1',
         instance: INSTANCE,
         writes: { Engine: { 'engine.demand': 40, 'engine.mode': 'on' } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       },
     ),
 
@@ -1836,7 +1841,12 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
         "Engine's engine.speed is an output: only inputs and parameters can be written",
         { peer: 'Engine', name: 'engine.speed' },
       ),
-      { run_id: '1', instance: INSTANCE, writes: { Engine: { 'engine.speed': 900 } } },
+      {
+        run_id: '1',
+        instance: INSTANCE,
+        writes: { Engine: { 'engine.speed': 900 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ),
 
   'error-scenario-not-listed': () =>
@@ -1859,7 +1869,12 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
         'scenario-running',
         'this run plays a scenario, and until it ends only the scenario writes variables',
       ),
-      { run_id: '1', instance: INSTANCE, writes: { Engine: { 'engine.demand': 40 } } },
+      {
+        run_id: '1',
+        instance: INSTANCE,
+        writes: { Engine: { 'engine.demand': 40 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ),
 
   'error-session-changed': () =>
@@ -1872,7 +1887,12 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
         'session-changed',
         'the write is meant for the run 2, but the run that is running is 1',
       ),
-      { run_id: '2', instance: INSTANCE, writes: { Engine: { 'engine.demand': 1 } } },
+      {
+        run_id: '2',
+        instance: INSTANCE,
+        writes: { Engine: { 'engine.demand': 1 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ),
 
   'error-target-not-listed': () =>

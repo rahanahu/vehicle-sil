@@ -60,6 +60,8 @@ function makePeer(
     name,
     connected: true,
     step0_eligible: true,
+    incarnation: `inc-${name}`,
+    connection_id: 1,
     variables,
     ...overrides,
   };

@@ -23,6 +23,7 @@ import type {
   VariablesState,
   WatchOptions,
   WriteOptions,
+  WriteTargetRef,
 } from './variables';
 
 /** Well-known symbol keys shared across `index` and `elements` bundles without adding public exports. */
@@ -308,6 +309,7 @@ export interface BinderEnqueueOptions {
 /** Options for single-slot fire-and-coalesce writes (`FrontVariable.writeLatest` / `VariableBinder.writeLatest`). */
 export interface BinderWriteLatestOptions {
   readonly target?: RunTarget | null;
+  readonly peerTarget?: WriteTargetRef;
   readonly atMs?: number;
   readonly late?: 'reject' | 'apply';
   readonly signal?: AbortSignalLike;
@@ -332,6 +334,7 @@ export interface PendingLatestSlot {
   readonly entrySeq: number;
   readonly value: WriteValue;
   readonly target: RunTarget | null;
+  readonly peerTarget: WriteTargetRef;
   readonly atMs: number | undefined;
   readonly late: 'reject' | 'apply' | undefined;
   readonly signal: AbortSignalLike | undefined;
@@ -346,6 +349,8 @@ export interface ExplicitAdmission {
   readonly refsByKey: ReadonlyMap<string, VariableRef>;
   readonly valuesByKey: ReadonlyMap<string, WriteValue>;
   readonly grouped: Record<string, Record<string, WriteValue>>;
+  /** Exact per-peer target bindings captured at operation-creation time (never rebound before POST). */
+  readonly targets: Readonly<Record<string, WriteTargetRef>>;
   /** Exact wire key order per peer (`Object.keys(grouped[peer])`), matching JSON serialization order. */
   readonly wirePeerKeys: ReadonlyMap<string, readonly string[]>;
   readonly session: string;

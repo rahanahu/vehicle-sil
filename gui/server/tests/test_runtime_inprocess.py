@@ -319,7 +319,7 @@ class _FakeSource:
     async def wait_queued(self, seq: int, timeout_s: float):
         return None
 
-    async def write(self, writes, at_ns, late, timeout_s: float) -> int:
+    async def write(self, writes, at_ns, late, timeout_s: float, *, targets=None) -> int:
         return 1
 
     async def close(self) -> None:

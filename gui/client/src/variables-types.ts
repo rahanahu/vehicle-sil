@@ -18,6 +18,7 @@ import type {
   VariablesState,
   VariablesStatus,
   WriteAppliedWaitOptions,
+  WriteTargetRef,
   WriteWaitOptions,
 } from './variable-data-types';
 
@@ -34,6 +35,7 @@ export type {
   VariablesState,
   VariablesStatus,
   WriteAppliedWaitOptions,
+  WriteTargetRef,
   WriteWaitOptions,
 };
 
@@ -119,6 +121,8 @@ export interface WriteOptions {
   [REQUIRE_ALL_QUEUED]?: true;
   /** Optional server instance identifier to reject stale writes across server restarts. */
   instance?: string;
+  /** Per-peer target identity captured at operation-creation time (keys must match `writes`). */
+  targets?: Readonly<Record<string, WriteTargetRef>>;
   /** Virtual time at which to apply it (ms). Omitted: the next step. */
   atMs?: number;
   /** If the requested time cannot be met: reject (default; not applied) or apply (applied in the next step). */

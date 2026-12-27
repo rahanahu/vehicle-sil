@@ -424,11 +424,16 @@ def test_input_compatibility_preserved() -> None:
     v.on_peers([PeerInfo("Engine", "inc1", True, [
         {"name": "throttle", "type": "real", "role": "input", "unit": "%", "min": 0.0, "max": 100.0,
          "step": None, "description": "", "enum": None, "availability": None},
-    ])], [])
+    ], connection_id=1)], [])
     v.on_synced()
     v.source = object()  # type: ignore[assignment]
-    writes, at_ns, late = v.check_write({"run_id": "r1", "writes": {"Engine": {"throttle": 50}}, "at_ms": None})
-    assert writes == [("Engine", "throttle", 50.0)] and at_ns is None and late == "reject"
+    writes, targets, at_ns, late = v.check_write({
+        "run_id": "r1",
+        "writes": {"Engine": {"throttle": 50}},
+        "targets": {"Engine": {"incarnation": "inc1", "connection_id": 1}},
+        "at_ms": None,
+    })
+    assert writes == [("Engine", "throttle", 50.0)] and targets == {"Engine": ("inc1", 1)} and at_ns is None and late == "reject"
 
     # WS watch ignores unknown extra top-level and variable-item keys (matching auth/unwatch)
     limits = VariableLimits()
@@ -1304,13 +1309,19 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/run"): [{"file": "simulation.yaml", "disable": [], "speed": "max", "start_paused": True}],
         ("POST", "/api/stop-session"): [{"run_id": "1", "instance": "0123456789abcdef", "force": False}],
         ("POST", "/api/time"): [{"command": "step", "ms": 25, "id": 1, "run_id": "1", "instance": "0123456789abcdef"}],
-        ("POST", "/api/write"): [{"run_id": "1", "instance": "0123456789abcdef", "writes": {"Engine": {"engine.demand": 40}}}],
+        ("POST", "/api/write"): [{
+            "run_id": "1",
+            "instance": "0123456789abcdef",
+            "writes": {"Engine": {"engine.demand": 40}},
+            "targets": {"Engine": {"incarnation": "1", "connection_id": 1}},
+        }],
         ("POST", "/api/runs/{run_id}/step-and-read"): [
             {"instance": "0123456789abcdef", "step_ms": 10},
             {
                 "instance": "0123456789abcdef",
                 "run_until_ms": 20,
                 "writes": {"Engine": {"engine.demand": 50}},
+                "targets": {"Engine": {"incarnation": "1", "connection_id": 1}},
                 "at_ms": 15,
                 "late": "apply",
                 "read": {"rpm": "Engine.engine.speed"},

@@ -90,7 +90,14 @@ import { createVariableGroup } from './watch-variables';
 import { sameOptionalRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, TIMER_MAX_MS, waitUntil } from './front-wait';
 import { Readable, Writable, derived, subscribeReadable } from './values';
-import { type VariablePeer, isAbortSignalLike } from './variables';
+import {
+  type VariablePeer,
+  type WriteTargetRef,
+  capturePeerTarget,
+  copyWriteTargets,
+  isAbortSignalLike,
+  validateWriteTargetsMap,
+} from './variables';
 
 export type { ConnectOptions, UntilOptions } from './front-types';
 export { until, watch } from './front-wait';
@@ -423,6 +430,66 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     return current ? { instance: current.instance, run_id: current.run_id } : null;
   };
 
+  /**
+   * Captures/validates per-peer target bindings once at invocation time so a reconnect (`connecting`
+   * -> `online`) never silently rebinds an already-observed peer to a newer generation/connection.
+   */
+  const pinWritePeerTargets = <O extends FrontWriteOptions>(
+    writePeers: readonly string[],
+    entryTarget: RunTarget | null,
+    writeOptions?: O,
+  ): { readonly resolve: () => O | undefined } | { readonly error: ActionError } => {
+    if (writeOptions?.targets !== undefined) {
+      const validated = validateWriteTargetsMap(writeOptions.targets, writePeers);
+      if ('error' in validated) {
+        return {
+          error: new ActionError(
+            validated.error.code ?? 'invalid-argument',
+            validated.error.message,
+            'refused',
+          ),
+        };
+      }
+      return {
+        resolve: () =>
+          preserveWriteInitiator(writeOptions, {
+            ...writeOptions,
+            targets: copyWriteTargets(validated.targets),
+          }),
+      };
+    }
+    if (entryTarget === null || linkOf(snapshot()) !== 'connecting') {
+      return { resolve: () => writeOptions };
+    }
+    const observed = low.variables.state.get().peers;
+    const preObserved = new Map<string, WriteTargetRef>();
+    for (const peerName of writePeers) {
+      const cap = capturePeerTarget(observed, peerName);
+      if (cap !== null) preObserved.set(peerName, cap);
+    }
+    if (preObserved.size === 0) return { resolve: () => writeOptions };
+    return {
+      resolve: () => {
+        const syncedPeers = low.variables.state.get().peers;
+        const merged: Record<string, WriteTargetRef> = {};
+        for (const peerName of writePeers) {
+          const targetRef = preObserved.get(peerName) ?? capturePeerTarget(syncedPeers, peerName);
+          if (targetRef === null) return writeOptions;
+          Object.defineProperty(merged, peerName, {
+            value: targetRef,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+        return preserveWriteInitiator(writeOptions, {
+          ...(writeOptions ?? ({} as O)),
+          targets: merged,
+        });
+      },
+    };
+  };
+
   const waitWriteSync = (
     entryTarget: RunTarget | null,
     signal?: AbortSignalLike,
@@ -721,6 +788,8 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
             refuseWriteForLink() ?? checkPauseIfNeeded();
           const explicitTarget = copyWriteTarget(writeOptions);
           const entryTarget = explicitTarget ?? snapshotWriteTarget();
+          const pinnedPeers = pinWritePeerTargets([named.peer], entryTarget, writeOptions);
+          if ('error' in pinnedPeers) return Promise.reject(pinnedPeers.error);
           retain();
           const send = (pinnedTarget: RunTarget | null) =>
             enqueueFrontSingleVariable(
@@ -728,7 +797,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
               named,
               value,
               refuseForWrite,
-              writeOptions,
+              pinnedPeers.resolve(),
               pinnedTarget,
               deadline,
             );
@@ -913,6 +982,8 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       const refuseForWrite = (): ActionError | null => refuseWriteForLink() ?? checkPauseIfNeeded();
       const explicitTarget = copyWriteTarget(writeOptions);
       const entryTarget = explicitTarget ?? snapshotWriteTarget();
+      const pinnedPeers = pinWritePeerTargets(Object.keys(grouped), entryTarget, writeOptions);
+      if ('error' in pinnedPeers) return Promise.reject(pinnedPeers.error);
       const send = (pin: WaitSyncResult) => {
         const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
         if ('error' in gate) return Promise.reject(gate.error);
@@ -927,7 +998,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
           low,
           grouped,
           refuseForWrite,
-          writeOptions,
+          pinnedPeers.resolve(),
           gate.target,
           deadline,
         );
@@ -1004,10 +1075,18 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     if (linkErr) return Promise.reject(linkErr);
     const explicitTarget = copyWriteTarget(writeOptions);
     const entryTarget = explicitTarget ?? snapshotWriteTarget();
+    const pinnedPeers = pinWritePeerTargets(Object.keys(grouped), entryTarget, writeOptions);
+    if ('error' in pinnedPeers) return Promise.reject(pinnedPeers.error);
     const send = (pin: WaitSyncResult) => {
       const gate = checkPostSyncWriteGate(pin, writeOptions?.signal);
       if ('error' in gate) return Promise.reject(gate.error);
-      return enqueueFrontVariables(low, grouped, refuseWriteForLink, writeOptions, gate.target);
+      return enqueueFrontVariables(
+        low,
+        grouped,
+        refuseWriteForLink,
+        pinnedPeers.resolve(),
+        gate.target,
+      );
     };
     if (linkOf(snapshot()) !== 'connecting') return send({ pinned: true, target: entryTarget });
     return waitWriteSync(entryTarget, writeOptions?.signal).then((sync) => send(sync));

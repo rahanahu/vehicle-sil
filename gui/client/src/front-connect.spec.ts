@@ -827,6 +827,8 @@ describe('the front door: connect, watch, until, and initial sync', () => {
                   name: 'Engine',
                   connected: true,
                   step0_eligible: true,
+                  incarnation: 'inc-Engine',
+                  connection_id: 1,
                   variables: [
                     {
                       name: 'engine.offset',
@@ -863,6 +865,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         run_id: '42',
         instance: 'inst-1',
         writes: { Engine: { 'engine.offset': 25 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       writeReq.flush({ run_id: '42', operation: 9 });
       rig3.socket.send({

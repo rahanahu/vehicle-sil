@@ -78,14 +78,15 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         assert first == {"type": "values", "watch_id": 1, "run_id": session["id"], "sim_ms": 0,
                          "sim_ns": 0, "time_epoch": 0, "paused": True, "peers": {}}
         # Required instance guard: missing, bad, or stale instance is refused before any write.
-        missing_inst = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}})
+        eng_t = await c.targets(["Engine"])
+        missing_inst = await c.post("api/write", {"run_id": session["id"], "writes": {"Engine": {"engine.demand": 1}}, "targets": eng_t})
         assert (missing_inst[0], missing_inst[1]["error"]["code"]) == (400, "invalid-field")
-        bad_inst = await c.post("api/write", {"run_id": session["id"], "instance": "", "writes": {"Engine": {"engine.demand": 1}}})
+        bad_inst = await c.post("api/write", {"run_id": session["id"], "instance": "", "writes": {"Engine": {"engine.demand": 1}}, "targets": eng_t})
         assert (bad_inst[0], bad_inst[1]["error"]["code"]) == (400, "invalid-field")
-        stale_inst = await c.post("api/write", {"run_id": session["id"], "instance": "stale-inst", "writes": {"Engine": {"engine.demand": 1}}})
+        stale_inst = await c.post("api/write", {"run_id": session["id"], "instance": "stale-inst", "writes": {"Engine": {"engine.demand": 1}}, "targets": eng_t})
         assert (stale_inst[0], stale_inst[1]["error"]["code"]) == (409, "session-changed")
         # A write before the start, a parameter too: queued, then applied in the first step.
-        status, body = await c.post("api/write", {"run_id": session["id"], "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}})
+        status, body = await c.post("api/write", {"run_id": session["id"], "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}, "targets": eng_t})
         assert status == 200 and body == {
             "run_id": session["id"],
             "operation": 1,
@@ -234,8 +235,9 @@ def test_trouble_with_the_control_server_leaves_the_run_alone(tmp_path: Path, co
         got = await ws.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == wait_for
                              and m["variables"]["reason"])
         assert gui.token not in got[-1]["variables"]["reason"]
+        syn_eng = {"Engine": {"incarnation": "1", "connection_id": 1}}
         if trouble != "closes":
-            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
+            status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}, "targets": syn_eng})
             assert (status, body["error"]["code"]) == (409, "variables-not-ready")
             await c.post("api/time", {"command": "resume", **target})
         # the run itself goes on as without variables
@@ -248,7 +250,7 @@ def test_trouble_with_the_control_server_leaves_the_run_alone(tmp_path: Path, co
         assert reason in told[-1]["reason"] and gui.token not in json.dumps(ws.received)
         if trouble != "closes":
             assert not [m for m in ws.received if m["type"] == "values"]
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}, "targets": syn_eng})
         assert (status, body["error"]["code"]) == (409, "not-running")
         _, app = await c.get("api/app")
         assert "variables" not in app
@@ -261,7 +263,7 @@ def test_a_write_while_the_variables_cannot_be_reached_is_refused_with_the_reaso
         ws, session = await start(c)
         target = {"run_id": session["id"], "instance": app["instance"]}
         await ws.until(lambda m: m["type"] == "variables" and m["variables"]["reason"])
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}, "targets": {"Engine": {"incarnation": "1", "connection_id": 1}}})
         assert (status, body["error"]["code"]) == (409, "variables-not-ready")
         assert "cannot be reached" in body["error"]["message"]
         await c.post("api/stop-session", {**target, "force": False})
@@ -275,7 +277,7 @@ def test_the_launcher_dying_ends_the_variables_and_the_open_operations(tmp_path:
         ws, session = await start(c, start_paused=True)
         target = {"run_id": session["id"], "instance": app["instance"]}
         await ws.until(is_variables("ready"))
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 5}}, "at_ms": 100000})
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 5}}, "targets": await c.targets(["Engine"]), "at_ms": 100000})
         assert status == 200
         await ws.until(is_operation(body["operation"], "queued"))
         await c.post("api/time", {"command": "resume", **target})
@@ -296,32 +298,37 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
         ws, session = await start(c, start_paused=True)
         await ws.until(is_variables("ready"))
         target = {"run_id": session["id"], "instance": app["instance"]}
+        eng_t = await c.targets(["Engine"])
+        t_eng_b = json.dumps(eng_t).encode("utf-8")
+        t_both_b = json.dumps({**eng_t, "Body": {"incarnation": "b", "connection_id": 1}}).encode("utf-8")
+        t_nobody_b = json.dumps({"Nobody": {"incarnation": "n", "connection_id": 1}}).encode("utf-8")
         sid = session["id"].encode("utf-8")
         inst = app["instance"].encode("utf-8")
-        for raw, code in ((b'{"writes": {"Engine": {"engine.demand": NaN}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.demand": Infinity}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.demand": 1e999}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.demand": 1' + b"0" * 400 + b'}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.demand": 100.01}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.speed": 1}}}', "not-writable"),
-                          (b'{"writes": {"Engine": {"engine.nothing": 1}}}', "unknown-variable"),
-                          (b'{"writes": {"Nobody": {"x": 1}}}', "unknown-variable"),
-                          (b'{"writes": {"Engine": {"engine.mode": "sideways"}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.mode": "sideways"}, "Body": {"body.demand": 5}}}', "invalid-field"),
-                          (b'{"writes": {"Engine": {"engine.demand": 1}}, "at_ms": -5}', "invalid-field"),
-                          (b'[1]', "invalid-json"), (b'{"writes"', "invalid-json")):
+        for raw, t_b, code in ((b'{"writes": {"Engine": {"engine.demand": NaN}}}', t_eng_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.demand": Infinity}}}', t_eng_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.demand": 1e999}}}', t_eng_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.demand": 1' + b"0" * 400 + b'}}}', t_eng_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.demand": 100.01}}}', t_eng_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.speed": 1}}}', t_eng_b, "not-writable"),
+                               (b'{"writes": {"Engine": {"engine.nothing": 1}}}', t_eng_b, "unknown-variable"),
+                               (b'{"writes": {"Nobody": {"x": 1}}}', t_nobody_b, "unknown-variable"),
+                               (b'{"writes": {"Engine": {"engine.mode": "sideways"}}}', t_eng_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.mode": "sideways"}, "Body": {"body.demand": 5}}}', t_both_b, "invalid-field"),
+                               (b'{"writes": {"Engine": {"engine.demand": 1}}, "at_ms": -5}', t_eng_b, "invalid-field"),
+                               (b'[1]', None, "invalid-json"), (b'{"writes"', None, "invalid-json")):
             # with the run's id and instance in front: the target is the right one, what follows is wrong
-            status, body = await c.post("api/write", raw=raw.replace(b'{"writes"', b'{"run_id": "%s", "instance": "%s", "writes"' % (sid, inst)))
+            payload = raw if t_b is None else raw.replace(b'{"writes"', b'{"run_id": "%s", "instance": "%s", "targets": %s, "writes"' % (sid, inst, t_b))
+            status, body = await c.post("api/write", raw=payload)
             assert (status, body["error"]["code"]) == (400, code), raw[:60]
             assert len(body["error"]["message"]) < 400
         # None of them became an operation (all-or-nothing across peers); and the checks of every API hold here too.
         _, body = await c.get("api/session")
         assert body["session"]["variables"]["operations"] == []
         # Valid enum item names pass pre-validation and forward as PeerWrite.item to the Hub.
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "on"}}})
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "on"}}, "targets": eng_t})
         assert status == 200
         await ws.until(is_operation(body["operation"], "queued"))
-        ok = {**target, "writes": {"Engine": {"engine.demand": 1}}}
+        ok = {**target, "writes": {"Engine": {"engine.demand": 1}}, "targets": eng_t}
         assert (await c.post("api/write", ok, token="wrong"))[0] == 401
         assert (await c.post("api/write", ok, origin="http://evil.example"))[0] == 403
         assert (await c.post("api/write", ok, origin=None))[0] == 403
@@ -335,7 +342,7 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
         await c.post("api/time", {"command": "step", "ms": 100, **target})
         await ws.until_stands(100)
         status, body = await c.post("api/write", {**target,
-                                                  "writes": {"Engine": {"engine.demand": 1, "engine.mode": 1}}})
+                                                  "writes": {"Engine": {"engine.demand": 1, "engine.mode": 1}}, "targets": eng_t})
         assert status == 200
         got = await ws.until(is_operation(body["operation"], "invalid"))
         refused = got[-1]["peers"]["Engine"]
@@ -344,10 +351,10 @@ def test_writes_that_are_wrong_are_refused_before_they_reach_the_launcher(tmp_pa
 
         # Standing still at 100, the step that begins at 100 has run: a write for 100 (or earlier) is too
         # late: at the next step it is refused, or made when asked so; a write for 101 is in time.
-        status, late = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 2}}, "at_ms": 100})
-        status, apply = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 3}}, "at_ms": 0,
+        status, late = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 2}}, "targets": eng_t, "at_ms": 100})
+        status, apply = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 3}}, "targets": eng_t, "at_ms": 0,
                                                    "late": "apply"})
-        status, timely = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 9}}, "at_ms": 101})
+        status, timely = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 9}}, "targets": eng_t, "at_ms": 101})
         await ws.until(is_operation(timely["operation"], "queued"))
         await c.post("api/time", {"command": "step", "ms": 100, **target})
         await ws.until(is_operation(timely["operation"], "applied"))
@@ -398,16 +405,19 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             run.emit("control_server", address=addr, tls=False, credentials=True)
             await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
 
+            all_t = await app.client.targets(["Engine", "Body"])
+            eng_t = {"Engine": all_t["Engine"]}
+            body_t = {"Body": all_t["Body"]}
             # Hold Engine in SENT so its WaitOperation(WAIT_FOR_QUEUED) hangs; Body must still succeed concurrently!
             grpc_server.hold_sent.add("Engine")
             slow_engine = asyncio.create_task(
-                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 25}}})
+                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 25}}, "targets": eng_t})
             )
             await asyncio.sleep(0.05)
             assert not slow_engine.done()
 
             b_status, b_body = await app.client.post(
-                "api/write", {**target, "writes": {"Body": {"body.demand": 60}}}
+                "api/write", {**target, "writes": {"Body": {"body.demand": 60}}, "targets": body_t}
             )
             assert (b_status, b_body) == (200, {
                 "run_id": run_id,
@@ -458,7 +468,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             try:
                 m_status, m_body = await app.client.post("api/write", {**target, "writes": {
                     "Engine": {"engine.demand": 35}, "Body": {"body.demand": 65},
-                }})
+                }, "targets": all_t})
                 assert m_status == 200
                 assert m_body["run_id"] == run_id and m_body["operation"] == 3 and m_body["all_queued"] is False
                 rec3 = m_body["operation_record"]
@@ -473,7 +483,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             grpc_server.hold_sent.add("Engine")
             grpc_server.wait_queued_error = (grpc_server.grpc.StatusCode.UNAVAILABLE, "control link lost")
             f_status, f_body = await app.client.post(
-                "api/write", {**target, "writes": {"Engine": {"engine.demand": 10}}}
+                "api/write", {**target, "writes": {"Engine": {"engine.demand": 10}}, "targets": eng_t}
             )
             assert f_status == 502
             assert f_body["error"]["code"] == "write-failed"
@@ -490,7 +500,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
 
             active_vars.source.close = slow_src_close  # type: ignore[method-assign]
             closing_write = asyncio.create_task(
-                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 15}}})
+                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 15}}, "targets": eng_t})
             )
             await asyncio.sleep(0.05)
             assert not closing_write.done()
@@ -575,7 +585,7 @@ def test_a_screen_that_does_not_read_gets_the_latest_values_when_it_reads_again(
         got = await slow.until(lambda m: m["type"] == "values" and m["peers"]["Engine"]["sample_ms"] >= newest)
         backlog = [m for m in got if m["type"] == "values"]
         assert len(backlog) < len(values), f"{len(backlog)} values messages had piled up"
-        status, body = await c.post("api/write", {"run_id": r1["run_id"], "instance": r1["instance"], "writes": {"Engine": {"engine.demand": 7}}})
+        status, body = await c.post("api/write", {"run_id": r1["run_id"], "instance": r1["instance"], "writes": {"Engine": {"engine.demand": 7}}, "targets": await c.targets(["Engine"])})
         assert status == 200
         for ws in (slow, fast):  # a result is never dropped, for either
             await ws.until(is_operation(body["operation"], "applied"))
@@ -966,10 +976,14 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
                 assert by_name[name]["writable"] is True
                 assert by_name[name]["builtin"] is True
 
+            eng_conn = v.peers["Engine"]
+            if eng_conn.connection_id == 0:
+                eng_conn.connection_id = 1
+            eng_target = {"Engine": {"incarnation": eng_conn.incarnation or "1", "connection_id": eng_conn.connection_id}}
             # Non-boolean values for bus gate variables are rejected before reaching the control server.
             for bad_val in (0, 1, "false", None):
                 with pytest.raises(Rejected) as exc:
-                    v.check_write({"writes": {"Engine": {"ecu.bus.CAN1.tx": bad_val}}})
+                    v.check_write({"writes": {"Engine": {"ecu.bus.CAN1.tx": bad_val}}, "targets": eng_target})
                 assert (exc.value.status, exc.value.code) == (400, "invalid-field")
 
             # Batched write sets connected, tx, and rx in one operation.
@@ -981,9 +995,10 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
                         "ecu.bus.CAN1.rx": True,
                         "ecu.bus.LIN1.connected": True,
                     }
-                }
+                },
+                "targets": eng_target,
             }
-            writes, at_ns, late = v.check_write(batch)
+            writes, targets, at_ns, late = v.check_write(batch)
             assert at_ns is None and late == "reject"
             assert writes == [
                 ("Engine", "ecu.bus.CAN1.connected", True),
@@ -991,7 +1006,7 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
                 ("Engine", "ecu.bus.CAN1.rx", True),
                 ("Engine", "ecu.bus.LIN1.connected", True),
             ]
-            op_seq = await v.write(writes, at_ns, late)
+            op_seq = await v.write(writes, at_ns, late, targets=targets)
             assert op_seq == 1
 
             grpc_server.step(10)
@@ -2827,16 +2842,16 @@ def test_write_variables_operation_record_diagnostics_and_eviction(tmp_path: Pat
                     "name": "engine.demand", "type": "real", "role": "input", "writable": True,
                     "unit": "%", "min": 0.0, "max": 100.0, "step": None, "description": "", "enum": None,
                     "availability": None,
-                }]),
+                }], connection_id=1),
                 PeerInfo("Receiver", "1", True, [{
                     "name": "receiver.flag", "type": "bool", "role": "parameter", "writable": True,
                     "unit": "", "min": None, "max": None, "step": None, "description": "", "enum": None,
                     "availability": None,
-                }]),
+                }], connection_id=2),
             ], [])
             sink.on_synced()
 
-        async def write(self, writes, at_ns, late, timeout):
+        async def write(self, writes, at_ns, late, timeout, *, targets=None):
             self._seq += 1
             return self._seq
 
@@ -2906,6 +2921,10 @@ def test_write_variables_operation_record_diagnostics_and_eviction(tmp_path: Pat
                 "instance": "inst-wd",
                 "run_id": started["run_id"],
                 "writes": {"Engine": {"engine.demand": 50}, "Receiver": {"receiver.flag": True}},
+                "targets": {
+                    "Engine": {"incarnation": "1", "connection_id": 1},
+                    "Receiver": {"incarnation": "1", "connection_id": 2},
+                },
             }
 
             # 1. Partial receipt: Engine=queued, Receiver=rejected(queue full, applied_writes=0, failed_write=0).
@@ -3059,12 +3078,12 @@ def test_api_write_real_integer_and_scientific_notation_parity(tmp_path: Path) -
 
         def start(self, sink) -> None:
             self.sink = sink
-            sink.on_peers([PeerInfo("Engine", "i1", True, self._schema)], [])
+            sink.on_peers([PeerInfo("Engine", "i1", True, self._schema, connection_id=1)], [])
             sink.on_time(TimeInfo(0, True, False, False, holding=True))
             sink.on_synced()
 
         async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
-            return [PeerInfo("Engine", "i1", True, self._schema)]
+            return [PeerInfo("Engine", "i1", True, self._schema, connection_id=1)]
 
         async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
             return SnapshotInfo(TimeInfo(0, True, False, False, holding=True), True, {p: None for p in peers})
@@ -3076,7 +3095,7 @@ def test_api_write_real_integer_and_scientific_notation_parity(tmp_path: Path) -
             return OperationInfo(seq, False, [TargetInfo("Engine", "queued")])
 
         async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
-                        timeout_s: float) -> int:
+                        timeout_s: float, *, targets=None) -> int:
             self._seq += 1
             self.written.append(list(writes))
             op = OperationInfo(self._seq, False, [TargetInfo("Engine", "queued")])
@@ -3101,7 +3120,8 @@ def test_api_write_real_integer_and_scientific_notation_parity(tmp_path: Path) -
         def _raw(var: str, literal: bytes) -> bytes:
             return (
                 b'{"run_id": "' + sid + b'", "instance": "' + inst
-                + b'", "writes": {"Engine": {"' + var.encode("utf-8") + b'": ' + literal + b'}}}'
+                + b'", "targets": {"Engine": {"incarnation": "i1", "connection_id": 1}}'
+                + b', "writes": {"Engine": {"' + var.encode("utf-8") + b'": ' + literal + b'}}}'
             )
 
         for ok_literal in (
@@ -3137,4 +3157,446 @@ def test_api_write_real_integer_and_scientific_notation_parity(tmp_path: Path) -
     run_stub_gui(talk, tmp_path, env={"REPLAY_CONTROL": "1"}, source=lambda address, token: source)
 
 
+def test_manual_write_acceptance_order_multi_actor_and_retained_gui_value(tmp_path: Path, control_env: dict) -> None:
+    """Screen A=40 (seq 1), Screen B=50 (seq 2), direct SDK=60 (seq 3) under inverted reply order,
+    plus trailing invalid seq 4: actual ECU value is 60, GUI retained recording value is 50."""
+    import yaml
+    from conftest import until_async
+    import fake_control
+    from fake_runtime import in_process_gui
+    from vehicle_sil_control.grpc_helpers import build_write_request
+    from vehicle_sil_gui import control
+    from vehicle_sil_gui.variables import Limits as VariableLimits
 
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simple.yaml").write_text(
+        "vehicle_sil_simulation: 1\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    grpc_server = fake_control.FakeControl({"Engine": fake_control.variables("Engine")})
+    addr = grpc_server.start()
+    lib = control.load()
+
+    async def main() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
+            assert status == 200, started
+            run_id, inst = started["run_id"], started["instance"]
+            target = {"run_id": run_id, "instance": inst}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+            eng_t = await app.client.targets(["Engine"])
+
+            # Hold Engine in SENT for Screen A (seq=1) so Screen B (seq=2) finishes its HTTP reply BEFORE Screen A.
+            grpc_server.hold_sent.add("Engine")
+
+            # Screen A writes 40 (accepted first -> seq=1), held in wait_queued until seq=2 & seq=3 return.
+            task_a = asyncio.create_task(
+                app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 40}}, "targets": eng_t})
+            )
+            assert await until_async(lambda: asyncio.sleep(0, result=1 in grpc_server.operations))
+            grpc_server.hold_sent.clear()
+
+            # Screen B writes 50 (accepted second -> seq=2) and gets its HTTP reply BEFORE Screen A!
+            st_b, body_b = await app.client.post(
+                "api/write", {**target, "writes": {"Engine": {"engine.demand": 50}}, "targets": eng_t}
+            )
+            assert st_b == 200 and body_b["operation"] == 2, body_b
+            assert not task_a.done()
+
+            # Direct SDK gRPC client writes 60 (accepted third -> seq=3) bypassing GUI.
+            direct_req = build_write_request(
+                [("Engine", "engine.demand", 60.0)],
+                lib.pb,
+                targets={"Engine": (eng_t["Engine"]["incarnation"], eng_t["Engine"]["connection_id"])},
+            )
+            with lib.grpc.insecure_channel(addr) as ch:
+                sdk_reply = await asyncio.to_thread(lib.rpc.ControlServiceStub(ch).Write, direct_req, timeout=5.0)
+            assert sdk_reply.seq == 3
+
+            # Release Screen A's HTTP reply AFTER Screen B and direct SDK have already completed!
+            grpc_server.release_sent("Engine")
+            st_a, body_a = await task_a
+            assert st_a == 200 and body_a["operation"] == 1, body_a
+
+            # Trailing invalid write (seq=4) with stale connection_id must NOT pollute actual or GUI retained value.
+            stale_t = {"Engine": {"incarnation": eng_t["Engine"]["incarnation"], "connection_id": 999}}
+            st_bad, body_bad = await app.client.post(
+                "api/write", {**target, "writes": {"Engine": {"engine.demand": 99}}, "targets": stale_t}
+            )
+            assert st_bad == 200 and body_bad["operation"] == 4 and body_bad["all_queued"] is False, body_bad
+            assert body_bad["operation_record"]["peers"]["Engine"]["state"] == "invalid"
+
+            # Step the simulation: actual value settles to 60 (seq 1->2->3), GUI retained recording settles to 50 (seq 1->2).
+            grpc_server.step(0)
+            while not all(
+                any(m["type"] == "operation" and m["seq"] == s and m["done"] for m in sock.received)
+                for s in (1, 2, 3, 4)
+            ):
+                await sock.until(lambda m: m["type"] == "operation" and m["done"])
+
+            eng_idx = [v["name"] for v in grpc_server.peers["Engine"]].index("engine.demand")
+            assert grpc_server.values["Engine"][eng_idx] == 60.0
+
+            _, rec_body = await app.client.get("api/recording")
+            rec = rec_body["recording"]
+            assert rec["steps"] == 1 and rec["writes"] == 1, rec
+            assert yaml.safe_load(rec["yaml"])["steps"] == [{"at_ms": 0, "set": {"Engine.engine.demand": 50.0}}]
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(main())
+    finally:
+        grpc_server.stop()
+
+
+def test_manual_write_target_binding_restart_reconnect_and_targetless_rejection(tmp_path: Path, control_env: dict) -> None:
+    """Target-less HTTP requests are rejected (zero fallback); restart and same-process reconnect
+    settle stale targets as invalid with zero delivery while valid sibling peers and new targets succeed."""
+    import fake_control
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui import control
+    from vehicle_sil_gui.variables import Limits as VariableLimits
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simple.yaml").write_text(
+        "vehicle_sil_simulation: 1\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n"
+        "  - name: Body\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    grpc_server = fake_control.FakeControl(
+        {"Engine": fake_control.variables("Engine"), "Body": fake_control.variables("Body")}
+    )
+    addr = grpc_server.start()
+    lib = control.load()
+
+    async def main() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
+            assert status == 200, started
+            run_id, inst = started["run_id"], started["instance"]
+            target = {"run_id": run_id, "instance": inst}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+
+            # 1. Target-less POST /api/write and write-bearing step-and-read rejected with 400 invalid-field (0 RPCs).
+            for path, payload in (
+                ("api/write", {**target, "writes": {"Engine": {"engine.demand": 10}}}),
+                (f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.demand": 10}}}),
+                (f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10, "targets": {"Engine": {"incarnation": "1", "connection_id": 1}}}),
+            ):
+                st_bad, err_bad = await app.client.post(path, payload)
+                assert (st_bad, err_bad["error"]["code"]) == (400, "invalid-field"), (path, st_bad, err_bad)
+            assert grpc_server.write_requests == []
+
+            # Capture live targets before Body restarts.
+            before_restart = await app.client.targets(["Engine", "Body"])
+
+            # 2. Restart Body (new incarnation + new connection_id): partial batch {Engine, old_Body}
+            #    delivers to Engine only; old_Body settles invalid with applied_writes=0 and 0 delivery to new Body.
+            new_inc, new_cid = grpc_server.restart_peer("Body", incarnation="inc-body-2")
+            await sock.until(
+                lambda m: m["type"] == "variables"
+                and any(
+                    p["name"] == "Body" and p["incarnation"] == new_inc and p["connection_id"] == new_cid
+                    for p in m["variables"]["peers"]
+                )
+            )
+            st_p, body_p = await app.client.post(
+                "api/write",
+                {
+                    **target,
+                    "writes": {"Engine": {"engine.demand": 30}, "Body": {"body.demand": 40}},
+                    "targets": before_restart,
+                },
+            )
+            assert st_p == 200 and body_p["all_queued"] is False, body_p
+            rec_p = body_p["operation_record"]
+            assert rec_p["peers"]["Engine"]["state"] == "queued"
+            assert rec_p["peers"]["Body"]["state"] == "invalid"
+            assert rec_p["peers"]["Body"]["applied_writes"] == 0
+            assert not any(d[1] == "Body" and d[2] == new_inc for d in grpc_server.delivered_targets)
+
+            # Writing to restarted Body with its new live target succeeds.
+            body_live_t = await app.client.targets(["Body"])
+            assert body_live_t["Body"] == {"incarnation": new_inc, "connection_id": new_cid}
+            st_ok1, body_ok1 = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Body": {"body.demand": 45}}, "targets": body_live_t},
+            )
+            assert st_ok1 == 200 and body_ok1["all_queued"] is True, body_ok1
+            assert (body_ok1["operation"], "Body", new_inc, new_cid) in grpc_server.delivered_targets
+
+            # 3. Same-process reconnect of Body (same incarnation, higher connection_id):
+            #    old connection_id is rejected with 0 delivery; new connection_id succeeds.
+            reconn_cid = grpc_server.replace_peer_connection("Body")
+            await sock.until(
+                lambda m: m["type"] == "variables"
+                and any(
+                    p["name"] == "Body" and p["incarnation"] == new_inc and p["connection_id"] == reconn_cid
+                    for p in m["variables"]["peers"]
+                )
+            )
+            st_stale_c, body_stale_c = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Body": {"body.demand": 77}}, "targets": body_live_t},
+            )
+            assert st_stale_c == 200 and body_stale_c["all_queued"] is False, body_stale_c
+            assert body_stale_c["operation_record"]["peers"]["Body"]["state"] == "invalid"
+            assert body_stale_c["operation_record"]["peers"]["Body"]["applied_writes"] == 0
+            assert not any(d[1] == "Body" and d[3] == reconn_cid for d in grpc_server.delivered_targets)
+
+            body_reconn_t = await app.client.targets(["Body"])
+            assert body_reconn_t["Body"] == {"incarnation": new_inc, "connection_id": reconn_cid}
+            st_ok2, body_ok2 = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Body": {"body.demand": 55}}, "targets": body_reconn_t},
+            )
+            assert st_ok2 == 200 and body_ok2["all_queued"] is True, body_ok2
+            assert (body_ok2["operation"], "Body", new_inc, reconn_cid) in grpc_server.delivered_targets
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(main())
+    finally:
+        grpc_server.stop()
+
+
+def test_manual_write_unknown_response_never_resends_and_marks_recording(tmp_path: Path, control_env: dict) -> None:
+    """Pre-seq write timeout/unavailable never auto-resends and surfaces unrecorded_unknown on Recording."""
+    import fake_control
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui import control
+    from vehicle_sil_gui.variables import Limits as VariableLimits
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "simple.yaml").write_text(
+        "vehicle_sil_simulation: 1\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    grpc_server = fake_control.FakeControl({"Engine": fake_control.variables("Engine")})
+    addr = grpc_server.start()
+    lib = control.load()
+
+    async def main() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
+            assert status == 200, started
+            run_id, inst = started["run_id"], started["instance"]
+            target = {"run_id": run_id, "instance": inst}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+            eng_t = await app.client.targets(["Engine"])
+
+            # 1. Pre-seq DEADLINE_EXCEEDED and UNAVAILABLE -> 504 / 502, exact 1 WriteBound RPC per HTTP call (0 Write).
+            for grpc_code, expected_http, expected_code in (
+                (grpc_server.grpc.StatusCode.DEADLINE_EXCEEDED, 504, "write-timeout"),
+                (grpc_server.grpc.StatusCode.UNAVAILABLE, 502, "write-failed"),
+            ):
+                grpc_server.write_error = (grpc_code, "simulated transport failure")
+                before_calls = grpc_server.calls.count("WriteBound")
+                st_u, err_u = await app.client.post(
+                    "api/write",
+                    {**target, "writes": {"Engine": {"engine.demand": 22}}, "targets": eng_t},
+                )
+                assert (st_u, err_u["error"]["code"], err_u["error"]["detail"]) == (expected_http, expected_code, None)
+                assert grpc_server.calls.count("WriteBound") - before_calls == 1
+                assert grpc_server.calls.count("Write") == 0
+            grpc_server.write_error = None
+
+            # Before any confirmed write applies, Recording explicitly surfaces unrecorded_unknown=2 and explains it.
+            _, rec0_body = await app.client.get("api/recording")
+            rec0 = rec0_body["recording"]
+            assert rec0["yaml"] is None and rec0["steps"] == 0 and rec0["unrecorded_unknown"] == 2, rec0
+            assert "unknown response" in (rec0["reason"] or "")
+
+            # After a confirmed write applies, Recording still surfaces unrecorded_unknown=2 and annotates YAML.
+            st_ok, body_ok = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Engine": {"engine.demand": 33}}, "targets": eng_t},
+            )
+            assert st_ok == 200, body_ok
+            grpc_server.step(0)
+            await sock.until(lambda m: m["type"] == "operation" and m["seq"] == body_ok["operation"] and m["done"])
+            _, rec1_body = await app.client.get("api/recording")
+            rec1 = rec1_body["recording"]
+            assert rec1["yaml"] is not None and rec1["steps"] == 1 and rec1["unrecorded_unknown"] == 2, rec1
+            assert "unknown response" in rec1["yaml"]
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(main())
+    finally:
+        grpc_server.stop()
+
+
+def test_old_server_bound_write_refused_before_send_and_new_server_partial_rejection(
+    tmp_path: Path, control_env: dict
+) -> None:
+    """Old 0.14.0/v1 servers (no bound-write-v1, WriteBound UNIMPLEMENTED, legacy Write name-only)
+    refuse POST /api/write BEFORE sending any write RPC (0 Write, 0 WriteBound, unrecorded_unknown=0);
+    new servers cache Ping once and apply valid targets while rejecting stale targets cleanly."""
+    import fake_control
+    from fake_runtime import in_process_gui
+    from vehicle_sil_gui import control
+    from vehicle_sil_gui.variables import Limits as VariableLimits
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "dual.yaml").write_text(
+        "vehicle_sil_simulation: 1\nparticipants:\n"
+        "  - name: Engine\n    command: [echo, ok]\n"
+        "  - name: Body\n    command: [echo, ok]\n",
+        encoding="utf-8",
+    )
+    lib = control.load()
+
+    # 1. Old server: Ping features=[], WriteBound UNIMPLEMENTED, legacy Write accepts name-only writes.
+    old_srv = fake_control.FakeControl(
+        {"Engine": fake_control.variables("Engine"), "Body": fake_control.variables("Body")},
+        features=(),
+        has_write_bound=False,
+        allow_legacy_targetless_write=True,
+    )
+    old_srv.values["Engine"][1] = 20.0
+    old_addr = old_srv.start()
+
+    async def run_old() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, old_addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "dual.yaml", "start_paused": True})
+            assert status == 200, started
+            target = {"run_id": started["run_id"], "instance": started["instance"]}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=old_addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+            eng_t = await app.client.targets(["Engine"])
+
+            st_old, body_old = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Engine": {"engine.demand": 66.0}}, "targets": eng_t},
+            )
+            assert st_old == 409 and body_old["error"]["code"] == "launcher-unsupported", (st_old, body_old)
+            assert old_srv.calls.count("Ping") == 1
+            assert old_srv.calls.count("Write") == 0
+            assert old_srv.calls.count("WriteBound") == 0
+            assert old_srv.values["Engine"][1] == 20.0
+
+            _, rec_body = await app.client.get("api/recording")
+            assert rec_body["recording"].get("unrecorded_unknown") in (None, 0), rec_body
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(run_old())
+    finally:
+        old_srv.stop()
+
+    # 2. New server: Ping once -> WriteBound happy control + partial rejection {Engine valid, Body stale}.
+    new_srv = fake_control.FakeControl(
+        {"Engine": fake_control.variables("Engine"), "Body": fake_control.variables("Body")},
+        features=("bound-write-v1",),
+        has_write_bound=True,
+    )
+    new_srv.values["Engine"][1] = 20.0
+    new_srv.values["Body"][1] = 10.0
+    new_addr = new_srv.start()
+
+    async def run_new() -> None:
+        async with in_process_gui(
+            root,
+            variable_limits=VariableLimits(write_timeout_s=5.0),
+            source=lambda _addr, _tok: control.GrpcSource(lib, new_addr, None),
+        ) as app:
+            sock = await app.client.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            status, started = await app.client.post("api/run", {"file": "dual.yaml", "start_paused": True})
+            assert status == 200, started
+            target = {"run_id": started["run_id"], "instance": started["instance"]}
+            run = app.runtime.runs[0]
+            run.emit("control_server", address=new_addr, tls=False, credentials=True)
+            await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
+            live_t = await app.client.targets(["Engine", "Body"])
+
+            # Happy control write.
+            st_ok, body_ok = await app.client.post(
+                "api/write",
+                {**target, "writes": {"Engine": {"engine.demand": 66.0}}, "targets": {"Engine": live_t["Engine"]}},
+            )
+            assert st_ok == 200 and body_ok["all_queued"] is True, (st_ok, body_ok)
+            new_srv.step(0)
+            await sock.until(lambda m: m["type"] == "operation" and m["seq"] == body_ok["operation"] and m["done"])
+            assert new_srv.values["Engine"][1] == 66.0
+
+            # Partial rejection: Engine valid, Body stale.
+            st_part, body_part = await app.client.post(
+                "api/write",
+                {
+                    **target,
+                    "writes": {"Engine": {"engine.demand": 42.0}, "Body": {"body.demand": 99.0}},
+                    "targets": {
+                        "Engine": live_t["Engine"],
+                        "Body": {"incarnation": "stale", "connection_id": live_t["Body"]["connection_id"] + 99},
+                    },
+                },
+            )
+            assert st_part == 200 and body_part["all_queued"] is False, (st_part, body_part)
+            assert body_part["operation_record"]["peers"]["Body"]["state"] == "invalid"
+            assert body_part["operation_record"]["peers"]["Body"]["applied_writes"] == 0
+            new_srv.step(10)
+            done_msg = (
+                await sock.until(lambda m: m["type"] == "operation" and m["seq"] == body_part["operation"] and m["done"])
+            )[-1]
+            assert done_msg["peers"]["Engine"]["state"] == "applied"
+            assert done_msg["peers"]["Body"]["state"] == "invalid"
+            assert new_srv.values["Engine"][1] == 42.0
+            assert new_srv.values["Body"][1] == 10.0
+
+            # Verified once on first write: exact 1 Ping, 0 legacy Write, 2 WriteBound.
+            assert new_srv.calls.count("Ping") == 1
+            assert new_srv.calls.count("Write") == 0
+            assert new_srv.calls.count("WriteBound") == 2
+
+            await app.client.post("api/stop-session", {**target, "force": False})
+            await run.finish()
+
+    try:
+        asyncio.run(run_new())
+    finally:
+        new_srv.stop()

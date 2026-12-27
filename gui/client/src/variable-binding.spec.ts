@@ -514,7 +514,12 @@ describe('client.variables.bind', () => {
     expect(mode.state.get().block).toBeNull();
     mode.write('on');
     expect(requests().map((r) => r.request.body)).toEqual([
-      { run_id: '2', instance: 'x', writes: { Engine: { 'engine.mode': 'on' } } },
+      {
+        run_id: '2',
+        instance: 'x',
+        writes: { Engine: { 'engine.mode': 'on' } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ]);
     mode.close();
   });
@@ -728,6 +733,7 @@ describe('client.variables.bind', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.enabled': true } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     expect(first.state.get().pending).toBe(false);
     first.close();
@@ -735,7 +741,12 @@ describe('client.variables.bind', () => {
     expect(again.state.get()).toMatchObject({ writeStatus: { kind: 'sending' }, pending: false });
     request.flush({ run_id: '1', operation: 4 });
     expect(requests().map((r) => r.request.body)).toEqual([
-      { run_id: '1', instance: 'x', writes: { Engine: { 'engine.enabled': false } } },
+      {
+        run_id: '1',
+        instance: 'x',
+        writes: { Engine: { 'engine.enabled': false } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     ]);
     // A bind of another variable does not see this write
     const other = client.variables.bind(ref('engine.offset'), { visible: false });
@@ -863,7 +874,12 @@ describe('client.variables.bind', () => {
 
       demand.write(40);
       expect(requests().map((r) => r.request.body)).toEqual([
-        { run_id: '1', instance: 'x', writes: { Engine: { 'engine.demand': 40 } } },
+        {
+          run_id: '1',
+          instance: 'x',
+          writes: { Engine: { 'engine.demand': 40 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+        },
       ]);
 
       // First post-reconnect values sample clears stale
@@ -1046,7 +1062,12 @@ describe('client.variables.bind', () => {
       expect(observedOnReady).toEqual([{ sessionId: '2', varSession: '2', block: null }]);
       expect(observedOnOnline).toEqual([{ run: 'running', varSession: '2' }]);
       expect(requests().map((r) => r.request.body)).toEqual([
-        { run_id: '2', instance: 'x', writes: { Engine: { 'engine.demand': 75 } } },
+        {
+          run_id: '2',
+          instance: 'x',
+          writes: { Engine: { 'engine.demand': 75 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+        },
       ]);
       demand.close();
     });
@@ -1237,7 +1258,12 @@ describe('client.variables.bind', () => {
           boundBlock: demand.state.get().block,
         });
         demand.write(55);
-        void client.variables.write({ Engine: { 'engine.demand': 77 } }).catch(() => undefined);
+        void client.variables
+          .write(
+            { Engine: { 'engine.demand': 77 } },
+            { targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } } },
+          )
+          .catch(() => undefined);
       });
 
       const seenOnStatus: {
@@ -1320,7 +1346,12 @@ describe('client.variables.bind', () => {
           frontCanWrite: view.can_write,
           boundBlock: demand.state.get().block,
         });
-        void client.variables.write({ Engine: { 'engine.demand': 44 } }).catch(() => undefined);
+        void client.variables
+          .write(
+            { Engine: { 'engine.demand': 44 } },
+            { targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } } },
+          )
+          .catch(() => undefined);
       });
 
       await deliver({ type: 'resync' }, hello('ready', 2));
@@ -1824,7 +1855,10 @@ describe('client.variables.bind', () => {
       expect(watch.value(ref('engine.demand'))?.value).toBe(25);
 
       const pendingOld = client.variables
-        .write({ Engine: { 'engine.demand': 30 } })
+        .write(
+          { Engine: { 'engine.demand': 30 } },
+          { targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } } },
+        )
         .catch((e: unknown) => e);
       http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
 
@@ -1932,7 +1966,9 @@ describe('client.variables.bind', () => {
         // A binding write while run 2's variables are still unknown is ignored cleanly
         demand.write(55);
         // A low/front write started on the session notification targets run 2, never run 1
-        void fvar.write(66);
+        void fvar.write(66, {
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+        });
       });
 
       await deliver(
@@ -1981,7 +2017,12 @@ describe('client.variables.bind', () => {
       ]);
       expect(seenFront.some((e) => e.value === 88)).toBe(false);
       expect(http.requests.map((r) => r.request.body)).toEqual([
-        { run_id: '2', instance: 'x', writes: { Engine: { 'engine.demand': 66 } } },
+        {
+          run_id: '2',
+          instance: 'x',
+          writes: { Engine: { 'engine.demand': 66 } },
+          targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+        },
       ]);
       http.requests[0]!.flush({ run_id: '2', operation: 1 });
       await deliver({ ...operation(1, 'applied', true), run_id: '2' });
@@ -2226,6 +2267,8 @@ describe('client.variables.bind', () => {
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) => ({ ...v })),
           },
         ],
@@ -2246,6 +2289,8 @@ describe('client.variables.bind', () => {
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),
@@ -3140,5 +3185,98 @@ describe('client.variables.bind', () => {
     await deliver(makeOperationMsg(54, 'applied', true, { applied_at_ms: 50 }));
     await expect(nextP).resolves.toMatchObject({ seq: 54, applied_at_ms: 50 });
     expect(vDemand.get().write_phase).toBe('applied');
+  });
+
+  it('pins peer target at writeLatest creation time and does not rebind buffered pendingLatest if peer restarts before flush', async () => {
+    await deliver(hello(), synced());
+    const demand = client.variables.bind(ref('engine.demand'));
+
+    // First write enters sending with (inc-Engine, 1).
+    demand.write(10);
+    const req1 = http.expectOne('api/write');
+    expect(req1.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Engine: { 'engine.demand': 10 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+    });
+
+    // Second write coalesces into pendingLatest while Engine is still (inc-Engine, 1).
+    demand.write(20);
+    http.expectNone('api/write');
+
+    // Engine restarts to (inc-Engine-2, 2) BEFORE req1 finishes.
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        ...variables('ready'),
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            incarnation: 'inc-Engine-2',
+            connection_id: 2,
+            variables: SCHEMA.map((v) => ({ ...v })),
+          },
+        ],
+      },
+    });
+
+    // req1 completes -> buffered pendingLatest (20) flushes with ORIGINAL (inc-Engine, 1), NOT (inc-Engine-2, 2)!
+    req1.flush({ run_id: '1', operation: 1 });
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Engine: { 'engine.demand': 20 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+    });
+    req2.flush({
+      run_id: '1',
+      operation: 2,
+      all_queued: false,
+      operation_record: {
+        seq: 2,
+        state: 'invalid',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'stale target',
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(demand.state.get().writeStatus).toMatchObject({
+      kind: 'failed',
+      code: 'invalid',
+      phase: 'not-applied',
+    });
+    http.expectNone('api/write'); // Zero auto-resend.
+
+    // Next valid write after restart captures (inc-Engine-2, 2) and succeeds.
+    demand.write(30);
+    const req3 = http.expectOne('api/write');
+    expect(req3.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Engine: { 'engine.demand': 30 } },
+      targets: { Engine: { incarnation: 'inc-Engine-2', connection_id: 2 } },
+    });
+    req3.flush({ run_id: '1', operation: 3 });
+    await deliver(makeOperationMsg(3, 'applied', true, { applied_at_ms: 40 }));
+    expect(demand.state.get().writeStatus).toMatchObject({
+      kind: 'applied',
+      seq: 3,
+      at_ms: 40,
+    });
+    demand.close();
   });
 });

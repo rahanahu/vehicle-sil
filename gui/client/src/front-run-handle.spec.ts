@@ -75,6 +75,8 @@ function varsMsg(
                 name: 'Engine',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-Engine',
+                connection_id: 1,
                 variables: vars.map((v) => ({
                   name: v.name,
                   type: 'real' as const,
@@ -667,6 +669,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         instance: 'x',
         run_id: '2',
         writes: { Engine: { throttle: 75 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       writeReq.flush({ run_id: '2', operation: 1 });
       await writeB;
@@ -1250,6 +1253,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         instance: 'inst-1',
         run_id: 'r-hold',
         writes: { Engine: { k_p: 2.5 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       writeReq.flush({ instance: 'inst-1', run_id: 'r-hold', operation: 1, all_queued: true });
       await rig.deliver({
@@ -1481,6 +1485,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         instance: 'inst-1',
         run_id: 'r-p1',
         writes: { Engine: { k_p: 2 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
 
       // Another actor resumes the run while POST api/write is still in flight!

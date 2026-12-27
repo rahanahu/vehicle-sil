@@ -185,6 +185,8 @@ export interface VariablesSummary {
     name: string;
     connected: boolean;
     step0_eligible: boolean;
+    incarnation?: string;
+    connection_id?: number;
     variables: VariableSummary[];
   }[];
   peers_omitted: number;
@@ -286,12 +288,27 @@ export const readVariablesReport = (
   const readPeer = (v: unknown, p: string) => {
     const peer = object(v, p);
     const step0Eligible = field(peer, p, 'step0_eligible', boolean);
+    const incarnation =
+      peer['incarnation'] === undefined
+        ? undefined
+        : field(peer, p, 'incarnation', u ? soft(string, undefined, u) : string);
+    const connectionId =
+      peer['connection_id'] === undefined
+        ? undefined
+        : field(
+            peer,
+            p,
+            'connection_id',
+            u ? soft(nonNegativeInteger, undefined, u) : nonNegativeInteger,
+          );
     return {
       name: field(peer, p, 'name', nonEmptyString),
       connected: u
         ? field(peer, p, 'connected', soft(boolean, false, u))
         : field(peer, p, 'connected', boolean),
       step0_eligible: step0Eligible,
+      ...(incarnation !== undefined ? { incarnation } : {}),
+      ...(connectionId !== undefined ? { connection_id: connectionId } : {}),
       variables: u
         ? field(
             peer,

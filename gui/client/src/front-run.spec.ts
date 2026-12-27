@@ -587,6 +587,8 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
                 name: 'Engine',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-Engine',
+                connection_id: 1,
                 variables: [
                   {
                     name: 'engine.offset',
@@ -672,6 +674,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         run_id: '1',
         instance: 'x',
         writes: { Engine: { 'engine.offset': 25 } },
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       });
       writeReq.flush({ run_id: '1', operation: 1 });
       await rig.deliver({

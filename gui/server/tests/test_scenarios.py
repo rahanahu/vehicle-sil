@@ -220,7 +220,8 @@ def test_with_scenario_control_variables_are_read_and_writes_refused(tmp_path: P
         await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
         await ws.until(lambda m: m["type"] == "values" and m["peers"])
         status, body = await c.post("api/write", {"run_id": run_id, "instance": started["instance"],
-                                                  "writes": {"Engine": {"engine.demand": 1}}})
+                                                  "writes": {"Engine": {"engine.demand": 1}},
+                                                  "targets": await c.targets(["Engine"])})
         assert (status, body["error"]["code"]) == (409, "scenario-running")
         assert "scenario" in body["error"]["message"]  # the launcher's own sentence (its allowed.write)
         await c.post("api/stop-session", {"run_id": run_id, "instance": started["instance"], "force": False})
@@ -270,19 +271,23 @@ def test_the_applied_writes_come_back_as_a_scenario(tmp_path: Path, control_env:
         assert (r["available"], r["writes"], r["yaml"]) == (True, 0, None) and "no write" in r["reason"]
         target = {"run_id": run_id, "instance": started["instance"]}
         # Before the first step: a parameter (an enum by its name) and an input, applied at 0
+        t_all = await c.targets(["Engine", "Dashboard"])
         status, body = await c.post("api/write", {**target, "writes": {
-            "Engine": {"engine.mode": "on", "engine.demand": 30}, "Dashboard": {"ecu.connected": False}}})
+            "Engine": {"engine.mode": "on", "engine.demand": 30}, "Dashboard": {"ecu.connected": False}},
+            "targets": t_all})
         assert status == 200, body
         first = body["operation"]
         await c.post("api/time", {"command": "resume", **target})
         await ws.until(lambda m: m["type"] == "operation" and m["seq"] == first and m["done"])
         status, body = await c.post("api/write", {**target,
-                                                  "writes": {"Engine": {"engine.demand": 62.5}}})
+                                                  "writes": {"Engine": {"engine.demand": 62.5}},
+                                                  "targets": {"Engine": t_all["Engine"]}})
         second = body["operation"]
         got = await ws.until(lambda m: m["type"] == "operation" and m["seq"] == second and m["done"])
         applied = got[-1]["peers"]["Engine"]["applied_at_ms"]
         # A write that is refused is not recorded
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "off"}}})
+        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.mode": "off"}},
+                                                  "targets": {"Engine": t_all["Engine"]}})
         assert status == 200, body
         refused = body["operation"]
         await ws.until(lambda m: m["type"] == "operation" and m["seq"] == refused and m["done"])
@@ -694,18 +699,19 @@ def test_recording_api_write_and_step_and_read_forward_requested_at_ms(tmp_path:
         await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "state"
                        and m["event"].get("paused") and m["event"].get("paused_at_ms") == 100)
         # Reversed requested times via POST /api/write: at_ms=190 (val=10.0) then at_ms=110 (val=20.0)
-        st1, w1 = await c.post("api/write", {**target, "at_ms": 190, "writes": {"Engine": {"engine.demand": 10}}})
-        st2, w2 = await c.post("api/write", {**target, "at_ms": 110, "writes": {"Engine": {"engine.demand": 20}}})
+        t_eng = await c.targets(["Engine"])
+        st1, w1 = await c.post("api/write", {**target, "at_ms": 190, "writes": {"Engine": {"engine.demand": 10}}, "targets": t_eng})
+        st2, w2 = await c.post("api/write", {**target, "at_ms": 110, "writes": {"Engine": {"engine.demand": 20}}, "targets": t_eng})
         assert (st1, st2) == (200, 200), (w1, w2)
         await c.post("api/time", {"command": "step", "ms": 100, **target})
         await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w1["operation"] and m["done"])
         if not any(m["type"] == "operation" and m["seq"] == w2["operation"] and m["done"] for m in ws.received):
             await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w2["operation"] and m["done"])
         # Now stage at_ms=290 (val=30.0) via POST /api/write and step-and-read with at_ms=210 (val=40.0)
-        st3, w3 = await c.post("api/write", {**target, "at_ms": 290, "writes": {"Engine": {"engine.demand": 30}}})
+        st3, w3 = await c.post("api/write", {**target, "at_ms": 290, "writes": {"Engine": {"engine.demand": 30}}, "targets": t_eng})
         assert st3 == 200, w3
         st4, sr = await c.post(f"api/runs/{run_id}/step-and-read", {
-            "instance": inst, "step_ms": 100, "at_ms": 210, "writes": {"Engine": {"engine.demand": 40}},
+            "instance": inst, "step_ms": 100, "at_ms": 210, "writes": {"Engine": {"engine.demand": 40}}, "targets": t_eng,
         })
         assert st4 == 200, sr
         _, rec_body = await c.get("api/recording")
@@ -733,7 +739,7 @@ def test_recording_large_result_preserves_end_ms_and_not_started_omits_it(tmp_pa
         run_id = started["run_id"]
         inst = started["instance"]
         await ws.until(is_variables("ready"))
-        status, w = await c.post("api/write", {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.demand": 25}}})
+        status, w = await c.post("api/write", {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.demand": 25}}, "targets": await c.targets(["Engine"])})
         assert status == 200, w
         await c.post("api/time", {"command": "resume", "run_id": run_id, "instance": inst})
         got = await ws.until(is_ended)
@@ -815,7 +821,7 @@ def test_after_scenario_validation_and_handover_lifecycle(tmp_path: Path, contro
 
         # Manual write + step while handed over
         before_step = len(ws.received)
-        st_w, w_body = await c.post("api/write", {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.demand": 75}}})
+        st_w, w_body = await c.post("api/write", {"run_id": sid, "instance": inst, "writes": {"Engine": {"engine.demand": 75}}, "targets": await c.targets(["Engine"])})
         assert st_w == 200, w_body
         queued_pred = lambda m: m["type"] == "operation" and m["seq"] == w_body["operation"] and m["state"] == "queued"
         if not any(queued_pred(m) for m in ws.received[before_step:]):

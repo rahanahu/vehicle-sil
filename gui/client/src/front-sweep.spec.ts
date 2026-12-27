@@ -68,6 +68,8 @@ function readyVariablesMsg(
           name: 'Engine',
           connected: true,
           step0_eligible: true,
+          incarnation: 'inc-Engine',
+          connection_id: 1,
           variables: variables.map((v) => ({
             name: v.name,
             type: v.type ?? 'real',

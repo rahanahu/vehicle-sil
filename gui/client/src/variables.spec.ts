@@ -509,7 +509,7 @@ describe('variables', () => {
     let written: Promise<unknown> | null = null;
     let started = false;
     const unsubscribe = client.variables.state.subscribe((state) => {
-      if (started || state.run_id !== '2') return;
+      if (started || state.run_id !== '2' || state.status !== 'ready') return;
       started = true;
       written = client.variables.write({ Engine: { 'engine.demand': 40 } });
       http.expectOne('api/write').flush({ run_id: '2', operation: 7 });
@@ -591,6 +591,7 @@ describe('variables', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.demand': 40 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
       at_ms: 100,
       late: 'apply',
     });
@@ -706,7 +707,10 @@ describe('variables', () => {
     const old = client.variables.write({ Engine: { 'engine.demand': 4 } });
     http.expectOne('api/write').flush({ run_id: '1', operation: 5 });
     const replaced = old.catch((e: unknown) => e);
-    await deliver({ type: 'session', session: summary(2) });
+    await deliver(
+      { type: 'session', session: summary(2) },
+      { type: 'variables', run_id: '2', variables: ready() },
+    );
     expect(await replaced).toMatchObject({ kind: 'no-answer' });
     const open = client.variables.write({ Engine: { 'engine.demand': 5 } });
     http.expectOne('api/write').flush({ run_id: '2', operation: 6 });
@@ -753,7 +757,10 @@ describe('variables', () => {
     const request = http.expectOne('api/write');
     expect(request.request.body).toMatchObject({ run_id: '1' });
     // The next run started before the answer
-    await deliver({ type: 'session', session: summary(2) });
+    await deliver(
+      { type: 'session', session: summary(2) },
+      { type: 'variables', run_id: '2', variables: ready() },
+    );
     expect(await enqueued).toMatchObject({ kind: 'no-answer' });
     // A late answer for the previous run: ignored
     request.flush({ run_id: '1', operation: 3 });
@@ -1171,6 +1178,7 @@ describe('variables: what the review found', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.demand': 10 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     req1.flush({ run_id: '1', operation: 1 });
     await deliver(operation(1, 'applied', true));
@@ -1186,6 +1194,7 @@ describe('variables: what the review found', () => {
       run_id: '1',
       instance: 'x',
       writes: { Engine: { 'engine.demand': 0 } },
+      targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
     });
     req2.flush({ run_id: '1', operation: 2 });
     await deliver(operation(2, 'applied', true));
@@ -1305,6 +1314,8 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         name: 'Engine',
         connected: engineConnected,
         step0_eligible: true,
+        incarnation: 'inc-Engine',
+        connection_id: engineConnected ? 1 : 0,
         variables: [
           {
             name: 'engine.demand',
@@ -1326,6 +1337,8 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         name: 'Dashboard',
         connected: dashConnected,
         step0_eligible: true,
+        incarnation: 'inc-Dashboard',
+        connection_id: dashConnected ? 1 : 0,
         variables: [
           {
             name: 'dash.brightness',
@@ -1569,6 +1582,8 @@ describe('four-stage write contract and virtual-time watchdog', () => {
           name: 'SlowECU',
           connected: true,
           step0_eligible: true,
+          incarnation: 'inc-SlowECU',
+          connection_id: 1,
           variables: [
             {
               name: 'slow.in',
@@ -2478,7 +2493,21 @@ describe('four-stage write contract and virtual-time watchdog', () => {
           throw err;
         },
         clock: undefined,
-        getState: () => ({ ...NO_VARIABLES, run_id: '1', status: 'ready' }),
+        getState: () => ({
+          ...NO_VARIABLES,
+          run_id: '1',
+          status: 'ready',
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              step0_eligible: true,
+              incarnation: 'inc-Engine',
+              connection_id: 1,
+              variables: [],
+            },
+          ],
+        }),
         getOperations: () => ops,
         getInstanceId: () => 'inst-1',
         getEpoch: () => 1,
@@ -2726,6 +2755,114 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       expect(await pNonHttp).toMatchObject({
         kind: 'no-answer',
       });
+    });
+
+    it('parses peer incarnation/connection_id strictly when present and refuses target-less or mismatched writes before transport', async () => {
+      const { client, http, deliver } = setup();
+      // Malformed incarnation / connection_id rejected strictly by readVariables.
+      expect(() =>
+        readVariables(
+          {
+            state: 'ready',
+            reason: null,
+            initial: { state: 'ready' },
+            peers: [
+              {
+                name: 'Engine',
+                connected: true,
+                step0_eligible: true,
+                incarnation: 42,
+                connection_id: 1,
+                variables: [],
+              },
+            ],
+            peers_omitted: 0,
+            variables_omitted: 0,
+            operations: [],
+            operations_from_seq: 0,
+            operations_open_omitted: 0,
+          },
+          '1',
+        ),
+      ).toThrow(/incarnation/);
+      expect(() =>
+        readVariables(
+          {
+            state: 'ready',
+            reason: null,
+            initial: { state: 'ready' },
+            peers: [
+              {
+                name: 'Engine',
+                connected: true,
+                step0_eligible: true,
+                incarnation: 'inc-Engine',
+                connection_id: -1,
+                variables: [],
+              },
+            ],
+            peers_omitted: 0,
+            variables_omitted: 0,
+            operations: [],
+            operations_from_seq: 0,
+            operations_open_omitted: 0,
+          },
+          '1',
+        ),
+      ).toThrow(/connection_id/);
+
+      // Disconnected peer with connection_id: 0 is valid to parse, but refused for writing.
+      await deliver(
+        hello(1, {
+          state: 'ready',
+          reason: null,
+          initial: { state: 'ready' },
+          peers: [
+            {
+              name: 'Engine',
+              connected: false,
+              step0_eligible: true,
+              incarnation: 'inc-Engine',
+              connection_id: 0,
+              variables: [],
+            },
+          ],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+          operations_open_omitted: 0,
+        }),
+      );
+      expect(client.variables.state.get().peers[0]).toMatchObject({
+        name: 'Engine',
+        incarnation: 'inc-Engine',
+        connection_id: 0,
+      });
+      await expect(
+        client.variables.enqueue({ Engine: { 'engine.demand': 10 } }),
+      ).rejects.toMatchObject({ kind: 'refused', code: 'missing-target' });
+
+      // Explicit target key mismatch or invalid values refused before transport.
+      await expect(
+        client.variables.enqueue(
+          { Engine: { 'engine.demand': 10 } },
+          { targets: { Other: { incarnation: 'inc-Other', connection_id: 1 } } },
+        ),
+      ).rejects.toMatchObject({ kind: 'refused', code: 'invalid-argument' });
+      await expect(
+        client.variables.enqueue(
+          { Engine: { 'engine.demand': 10 } },
+          { targets: { Engine: { incarnation: '', connection_id: 1 } } },
+        ),
+      ).rejects.toMatchObject({ kind: 'refused', code: 'invalid-argument' });
+      await expect(
+        client.variables.enqueue(
+          { Engine: { 'engine.demand': 10 } },
+          { targets: { Engine: { incarnation: 'inc-Engine', connection_id: 0 } } },
+        ),
+      ).rejects.toMatchObject({ kind: 'refused', code: 'invalid-argument' });
+      http.expectNone('api/write');
     });
   });
 });

@@ -445,6 +445,7 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
         try:
             ready_deadline = time.monotonic() + 60
             last_sess: dict | None = None
+            engine_target: dict[str, object] | None = None
             while True:
                 sess_resp = get_json_object("api/session")
                 sess = sess_resp.get("session")
@@ -465,19 +466,37 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                         )
                     lstate = last_sess.get("launcher_state") or {}
                     peers = variables.get("peers") or []
-                    engine_connected = any(
-                        isinstance(peer, dict)
-                        and peer.get("name") == "Engine"
-                        and peer.get("connected") is True
-                        and peer.get("step0_eligible") is True
-                        for peer in peers
+                    engine_peer = next(
+                        (
+                            peer
+                            for peer in peers
+                            if isinstance(peer, dict)
+                            and peer.get("name") == "Engine"
+                            and peer.get("connected") is True
+                            and peer.get("step0_eligible") is True
+                        ),
+                        None,
                     )
                     if (
                         vstate == "ready"
                         and initial_state == "ready"
                         and lstate.get("paused_at_ns") is not None
-                        and engine_connected
+                        and engine_peer is not None
                     ):
+                        incarnation = engine_peer.get("incarnation")
+                        connection_id = engine_peer.get("connection_id")
+                        if (
+                            not isinstance(incarnation, str)
+                            or not incarnation
+                            or isinstance(connection_id, bool)
+                            or not isinstance(connection_id, int)
+                            or connection_id < 1
+                            or connection_id > (1 << 64) - 1
+                        ):
+                            raise StepFailed(
+                                f"control smoke Engine peer missing valid target identity: {engine_peer}"
+                            )
+                        engine_target = {"incarnation": incarnation, "connection_id": connection_id}
                         break
                 if time.monotonic() >= ready_deadline:
                     raise StepFailed(
@@ -490,6 +509,7 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                     "instance": instance,
                     "step_ms": 500,
                     "writes": {"Engine": {"engine.throttle": 50}},
+                    "targets": {"Engine": engine_target},
                     "read": {
                         "throttle": "Engine.engine.throttle",
                         "speed": "Engine.engine.speed",

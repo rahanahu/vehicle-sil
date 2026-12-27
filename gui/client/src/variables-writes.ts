@@ -31,15 +31,18 @@ import {
   WriteClockSource,
   WriteError,
   WriteOptions,
+  WriteTargetRef,
   WriteWaitOptions,
   isObject,
   readWriteSendGate,
   runIdOf,
 } from './variables-types';
 import {
+  capturePeerTargets,
   failedWriteError,
   readOperation,
   validateWriteOptions,
+  validateWriteTargetsMap,
   validateWriteWaitOptions,
 } from './variables-wire';
 import {
@@ -856,7 +859,26 @@ export class WriteTracker {
     const simMsAtEnqueue = this.currentSimMs(session);
     const targetPeers = isObject(writes) ? Object.keys(writes) : [];
 
-    const body: Fields = { run_id: session, instance, writes };
+    let wireTargets: Record<string, WriteTargetRef>;
+    if (options?.targets !== undefined) {
+      const validated = validateWriteTargetsMap(options.targets, targetPeers);
+      if ('error' in validated) return Promise.reject(validated.error);
+      wireTargets = validated.targets;
+    } else {
+      const captured = capturePeerTargets(this.host.getState().peers, targetPeers);
+      if ('missingPeer' in captured) {
+        return Promise.reject(
+          new WriteError(
+            'refused',
+            `cannot write to peer '${captured.missingPeer}': missing target identity (incarnation/connection_id)`,
+            'missing-target',
+          ),
+        );
+      }
+      wireTargets = captured.targets;
+    }
+
+    const body: Fields = { run_id: session, instance, writes, targets: wireTargets };
     if (options?.atMs !== undefined) body['at_ms'] = options.atMs;
     if (options?.late !== undefined) body['late'] = options.late;
 

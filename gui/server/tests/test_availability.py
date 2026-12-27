@@ -61,7 +61,7 @@ class Source:
     async def read_snapshot(self, peers: list[str], timeout_s: float) -> SnapshotInfo:
         return SnapshotInfo(TimeInfo(30 * MS, True, True, False), {p: self.values.get(p) for p in peers}, True)
 
-    async def write(self, writes, at_ns, late, timeout_s: float) -> int:
+    async def write(self, writes, at_ns, late, timeout_s: float, *, targets=None) -> int:
         self.written.append(writes)
         return len(self.written)
 
@@ -286,10 +286,15 @@ def test_the_size_of_a_peer_of_300_variables() -> None:
 def test_a_variable_not_in_use_is_written_and_watched_as_any_other() -> None:
     async def main(loop: Clock) -> None:
         v, source, _ = make()
+        v.peers["Engine"].connection_id = 1
         v.on_availability("Engine", "a", DECIDED)
         await tick(loop, 1)
-        writes, at_ns, late = v.check_write({"run_id": 7, "writes": {"Engine": {"io.fog": 3}}})
-        await v.write(writes, at_ns, late)
+        writes, targets, at_ns, late = v.check_write({
+            "run_id": 7,
+            "writes": {"Engine": {"io.fog": 3}},
+            "targets": {"Engine": {"incarnation": "a", "connection_id": 1}},
+        })
+        await v.write(writes, at_ns, late, targets=targets)
         assert source.written == [[("Engine", "io.fog", 3)]]
         source.values["Engine"] = ListSample("a", 30 * MS, 3, [1, 1, 3, 6, 900])
         await v.refresh()

@@ -158,6 +158,8 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         return call(&v1::ControlService::Stub::ListPeers, v1::ListPeersRequest{}, peers).ok() && peers.peers_size() == 2
                && peers.peers(0).connected() && peers.peers(1).connected();
     }));
+    std::string engine_incarnation;
+    std::uint64_t engine_connection = 0;
     {
         v1::ListPeersReply peers;
         CHECK(call(&v1::ControlService::Stub::ListPeers, v1::ListPeersRequest{}, peers).ok());
@@ -166,6 +168,9 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
             CHECK(p.has_agent());
             if (p.participant() == "Engine")
             {
+                engine_incarnation = p.incarnation();
+                engine_connection = p.connection_id();
+                CHECK(!engine_incarnation.empty() && engine_connection != 0);
                 CHECK(p.schema(0).name() == "ecu.connected"); // every ECU has it, first
                 CHECK(p.schema(1).name() == "engine.level");
                 CHECK(p.schema(1).unit() == "%");
@@ -176,6 +181,12 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
             }
         }
     }
+    const auto bind_engine = [&](v1::WriteRequest& req) {
+        auto* t = req.add_targets();
+        t->set_peer("Engine");
+        t->set_incarnation(engine_incarnation);
+        t->set_connection_id(engine_connection);
+    };
 
     start_together(controller, {&engine, &body});
     CHECK((announced == std::vector<std::string>{"Engine", "Body"}));
@@ -196,8 +207,13 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
     wm->set_name("engine.mode");
     wm->mutable_value()->set_i(2);
     write.set_at_ns(ns(105ms));
+    bind_engine(write);
     v1::WriteReply written;
     CHECK(call(&v1::ControlService::Stub::Write, write, written).ok());
+    CHECK(written.has_accepted_at_ns() && written.accepted_at_ns() == 0);
+    CHECK(written.has_operation() && written.operation().seq() == written.seq());
+    CHECK(written.operation().targets(0).status() == v1::TARGET_STATUS_SENT
+          || written.operation().targets(0).status() == v1::TARGET_STATUS_QUEUED);
     v1::WaitOperationRequest wait_queued;
     wait_queued.set_seq(written.seq());
     wait_queued.set_until(v1::WAIT_FOR_QUEUED);
@@ -239,6 +255,7 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         request.set_peer("Engine");
         v1::GetValuesReply values;
         return call(&v1::ControlService::Stub::GetValues, request, values).ok() && values.has_values()
+               && values.connection_id() == engine_connection
                && values.snapshot().values(1).i() == 7 && values.snapshot().values(2).i() == 2
                && values.snapshot().time_ns() >= ns(290ms);
     }));
@@ -263,6 +280,7 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         pw->set_peer("Engine");
         pw->set_name("engine.mode");
         pw->set_item("eco");
+        bind_engine(by_item);
         v1::WriteReply item_reply;
         CHECK(call(&v1::ControlService::Stub::Write, by_item, item_reply).ok());
         CHECK(call(&v1::ControlService::Stub::Step, step, state).ok());
@@ -291,6 +309,7 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         b->set_peer("Engine");
         b->set_name("engine.mode");
         b->set_item("ec");
+        bind_engine(bad_item);
         v1::WriteReply refused;
         CHECK(call(&v1::ControlService::Stub::Write, bad_item, refused).ok());
         v1::WaitOperationRequest wait_refused;
@@ -310,6 +329,7 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         b->set_peer("Engine");
         b->set_name("engine.mode");
         b->mutable_value()->set_i(5);
+        bind_engine(bad_mode);
         v1::WriteReply refused;
         CHECK(call(&v1::ControlService::Stub::Write, bad_mode, refused).ok());
         v1::WaitOperationRequest wait_refused;
@@ -333,6 +353,7 @@ TEST_CASE(control_server_drives_a_simulation_end_to_end)
         second->set_peer("Engine");
         second->set_name("engine.fault");
         second->mutable_value()->set_b(true);
+        bind_engine(two);
         v1::WriteReply taken;
         CHECK(call(&v1::ControlService::Stub::Write, two, taken).ok());
         CHECK(call(&v1::ControlService::Stub::Step, step, state).ok());
@@ -477,6 +498,22 @@ TEST_CASE(control_server_applies_each_write_of_the_same_value)
     CHECK(call(&v1::ControlService::Stub::WaitPaused, wait_paused, state).ok());
     CHECK(state.paused() && state.now_ns() == 0);
 
+    std::string spy_incarnation;
+    std::uint64_t spy_connection = 0;
+    {
+        v1::ListPeersReply peers;
+        CHECK(call(&v1::ControlService::Stub::ListPeers, v1::ListPeersRequest{}, peers).ok());
+        for (const auto& p : peers.peers())
+        {
+            if (p.participant() == "Spy")
+            {
+                spy_incarnation = p.incarnation();
+                spy_connection = p.connection_id();
+            }
+        }
+        CHECK(!spy_incarnation.empty() && spy_connection != 0);
+    }
+
     const auto write = [&](std::chrono::milliseconds at) {
         v1::WriteRequest request;
         auto* w = request.add_writes();
@@ -484,6 +521,10 @@ TEST_CASE(control_server_applies_each_write_of_the_same_value)
         w->set_name("spy.request");
         w->mutable_value()->set_b(true);
         request.set_at_ns(ns(at));
+        auto* t = request.add_targets();
+        t->set_peer("Spy");
+        t->set_incarnation(spy_incarnation);
+        t->set_connection_id(spy_connection);
         v1::WriteReply reply;
         CHECK(call(&v1::ControlService::Stub::Write, request, reply).ok());
         return reply.seq();
@@ -1488,6 +1529,14 @@ TEST_CASE(control_server_cancelled_applied_writes_round_trips_zero_positive_and_
                 w->mutable_value()->set_d(std::get<double>(val));
             }
         }
+        auto* te = req.add_targets();
+        te->set_peer("Engine");
+        te->set_incarnation("e1");
+        te->set_connection_id(engine_conn);
+        auto* tb = req.add_targets();
+        tb->set_peer("Body");
+        tb->set_incarnation("b1");
+        tb->set_connection_id(body_conn);
         v1::WriteReply rep;
         CHECK(stub->Write(&ctx, req, &rep).ok());
         return rep.seq();

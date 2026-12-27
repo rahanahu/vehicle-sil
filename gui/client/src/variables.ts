@@ -72,13 +72,20 @@ export type {
   WriteAppliedWaitOptions,
   WriteClockSource,
   WriteOptions,
+  WriteTargetRef,
   WriteWaitOptions,
 } from './variables-types';
 export {
+  capturePeerTarget,
+  capturePeerTargets,
+  copyWriteTargetRef,
+  copyWriteTargets,
   isAbortSignalLike,
+  isValidWriteTargetRef,
   readOperation,
   readVariables,
   validateWriteOptions,
+  validateWriteTargetsMap,
   validateWriteWaitOptions,
 } from './variables-wire';
 

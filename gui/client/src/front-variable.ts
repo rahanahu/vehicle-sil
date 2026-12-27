@@ -61,8 +61,10 @@ import {
   WriteAppliedWaitOptions,
   WriteError,
   WriteOptions,
+  copyWriteTargets,
   isAbortSignalLike,
   validateWriteOptions,
+  validateWriteTargetsMap,
   validateWriteWaitOptions,
 } from './variables';
 import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variables-types';
@@ -71,6 +73,7 @@ import { failedOutcome } from './write-outcome';
 
 const FRONT_WRITE_OPTION_FIELDS = new Set([
   'target',
+  'targets',
   'atMs',
   'late',
   'timeoutMs',
@@ -760,6 +763,7 @@ function waitFrontApplied(
 export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOptions | undefined {
   if (!options) return undefined;
   const out: WriteOptions = {};
+  if (options.targets !== undefined) out.targets = copyWriteTargets(options.targets);
   if (options.atMs !== undefined) out.atMs = options.atMs;
   if (options.late !== undefined) out.late = options.late;
   if (options.timeoutMs !== undefined) out.timeoutMs = options.timeoutMs;
@@ -911,6 +915,18 @@ export function enqueueFrontVariables(
   }
   const own = refuse();
   if (own) return Promise.reject(own);
+  if (options?.targets !== undefined) {
+    const validatedTargets = validateWriteTargetsMap(options.targets, Object.keys(grouped));
+    if ('error' in validatedTargets) {
+      return Promise.reject(
+        new ActionError(
+          validatedTargets.error.code ?? 'invalid-argument',
+          validatedTargets.error.message,
+          'refused',
+        ),
+      );
+    }
+  }
 
   const binder = clientVariableBinder(low);
   const lowOptions = requireAllQueued
@@ -1005,6 +1021,18 @@ export function enqueueFrontSingleVariable(
   }
   const own = refuse();
   if (own) return Promise.reject(own);
+  if (options?.targets !== undefined) {
+    const validatedTargets = validateWriteTargetsMap(options.targets, [ref.peer]);
+    if ('error' in validatedTargets) {
+      return Promise.reject(
+        new ActionError(
+          validatedTargets.error.code ?? 'invalid-argument',
+          validatedTargets.error.message,
+          'refused',
+        ),
+      );
+    }
+  }
 
   const binder = clientVariableBinder(low);
   const { initiator, callId } = extractWriteInitiator(options);

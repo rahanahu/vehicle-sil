@@ -1470,7 +1470,8 @@ def test_variables_examples(tmp_path: Path, control_env: dict) -> None:
                          "variables": [{"peer": "Engine", "name": "engine.demand"},
                                        {"peer": "Engine", "name": "engine.speed"}]})
         await sock.until(lambda m: m["type"] == "values" and m["paused"])
-        req = {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}}
+        eng_targets = await c.targets(["Engine"])
+        req = {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}, "targets": eng_targets}
         status, body = await c.post("api/write", req)
         check_example("write", http("A write: checked against the schema, given to the run's control server, "
                                     "and answered once every target ECU has queued or settled it (its final "
@@ -1486,11 +1487,11 @@ def test_variables_examples(tmp_path: Path, control_env: dict) -> None:
                                         "server writes no file: the screen saves the text).", "GET",
                                         "api/recording", None, status, body), gui)
         for code, req, text in (
-                ("unknown-variable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.torque": 1}}},
+                ("unknown-variable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.torque": 1}}, "targets": eng_targets},
                  "A variable the run does not have."),
-                ("not-writable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.speed": 900}}},
+                ("not-writable", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.speed": 900}}, "targets": eng_targets},
                  "An output cannot be written."),
-                ("session-changed", {"run_id": f"{instance}-2", "instance": instance, "writes": {"Engine": {"engine.demand": 1}}},
+                ("session-changed", {"run_id": f"{instance}-2", "instance": instance, "writes": {"Engine": {"engine.demand": 1}}, "targets": eng_targets},
                  "A write meant for another run than the one that is running (it was sent while one run ended "
                  "and the next began): nothing is written.")):
             status, body = await c.post("api/write", req)
@@ -1528,7 +1529,7 @@ def test_availability_example(tmp_path: Path, control_env: dict) -> None:
         assert told[-1]["peers"]["Engine"] == {"engine.demand": "inactive", "engine.speed": "active"}
         await sock.until_stands(100)
         # A variable that is not in use is written as any other.
-        status, _ = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40}}})
+        status, _ = await c.post("api/write", {"run_id": sid, "instance": instance, "writes": {"Engine": {"engine.demand": 40}}, "targets": await c.targets(["Engine"])})
         assert status == 200
         await c.post("api/time", {"command": "step", "ms": 100, "run_id": sid, "instance": instance})
         done = await sock.until(lambda m: m["type"] == "operation" and m["done"])
@@ -1616,7 +1617,7 @@ def test_scenario_examples(tmp_path: Path, control_env: dict) -> None:
                                               "scenario": "scenarios/throttle.yaml", "speed": 0.001})
         await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
         req = {"run_id": started["run_id"], "instance": started["instance"],
-               "writes": {"Engine": {"engine.demand": 40}}}
+               "writes": {"Engine": {"engine.demand": 40}}, "targets": await c.targets(["Engine"])}
         status, body = await c.post("api/write", req)
         check_example("error-scenario-running", http("A write while the run plays a scenario (a launcher with "
                                                      "scenario-control reads the variables then, and nothing "
@@ -1635,7 +1636,7 @@ def test_variables_failed_examples(tmp_path: Path, control_env: dict) -> None:
         _, started = await c.post("api/run", {"file": "forever.yaml", "disable": ["Logger"]})
         await sock.until(lambda m: m["type"] == "variables" and m["variables"]["reason"])
         req = {"run_id": started["run_id"], "instance": started["instance"],
-               "writes": {"Engine": {"engine.demand": 40}}}
+               "writes": {"Engine": {"engine.demand": 40}}, "targets": {"Engine": {"incarnation": "1", "connection_id": 1}}}
         status, body = await c.post("api/write", req)
         check_example("error-variables-not-ready", http("A write while the variables cannot be read (the reason "
                                                         "is the summary's variables.reason).", "POST",

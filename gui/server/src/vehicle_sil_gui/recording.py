@@ -112,8 +112,18 @@ class Recording:
     available: bool = True
     reason: str | None = None
     omitted: int = 0
+    unknown_writes: int = 0
     _entries: dict[tuple[int, str, str], tuple[tuple[int, int, int], object]] = field(default_factory=dict)
     _open: dict[int, _Open] = field(default_factory=dict)
+
+    def record_unknown_write(self) -> None:
+        """Records that a write request had an unknown response (timeout/disconnect before confirmation).
+
+        The write is not resent automatically and cannot be included in the recorded scenario YAML.
+        """
+        if not self.available:
+            return
+        self.unknown_writes += 1
 
     @property
     def entries(self) -> list[tuple[int, tuple[int, int, int], str, str, object]]:
@@ -182,17 +192,26 @@ class Recording:
         if self.available:
             if self._entries:
                 text, steps, skipped, used_end_ms = _render_scenario_yaml(
-                    self._entries, f"recorded from {file} (run {run_id})", enums, self.omitted, final_end_ms)
+                    self._entries, f"recorded from {file} (run {run_id})", enums, self.omitted, final_end_ms,
+                    unknown_writes=self.unknown_writes)
                 if steps > 0:
                     final_end_ms = used_end_ms
             if steps == 0:
-                reason = ("no write made through this GUI server has been applied in this run yet: write variables "
-                          "(the variables screen, or POST api/write), then save again")
+                if self.unknown_writes > 0:
+                    reason = (
+                        f"no confirmed applied write is recorded ({self.unknown_writes} write(s) had an unknown "
+                        "response and were not resent or recorded)"
+                    )
+                else:
+                    reason = ("no write made through this GUI server has been applied in this run yet: write variables "
+                              "(the variables screen, or POST api/write), then save again")
         out: dict[str, object] = {
             "run_id": str(run_id), "file": file, "state": state, "available": self.available,
             "reason": reason if text is None else None, "writes": len(self._entries) - skipped,
             "omitted": self.omitted + skipped, "steps": steps, "end_ms": final_end_ms, "yaml": text,
         }
+        if self.unknown_writes > 0:
+            out["unrecorded_unknown"] = self.unknown_writes
         if directory is not None:
             out["directory"] = directory
         return out
@@ -277,6 +296,8 @@ def _render_scenario_yaml(
     enums: dict[tuple[str, str], list[dict]],
     omitted: int,
     end_ms: int | None = None,
+    *,
+    unknown_writes: int = 0,
 ) -> tuple[str | None, int, int, int | None]:
     by_time: dict[int, dict[str, str]] = {}
     skipped = 0
@@ -312,6 +333,11 @@ def _render_scenario_yaml(
     ])
     if omitted:
         lines.append(f"# {omitted} more applied writes are not here: the record keeps at most {MAX_WRITES}.")
+    if unknown_writes:
+        lines.append(
+            f"# {unknown_writes} write(s) had an unknown response (timeout or disconnect before confirmation) "
+            "and are not recorded here; they were not resent."
+        )
     if dotted:
         lines.append(f"# Left out: {len(dotted)} variables of participants whose name has a '.' (a scenario names a "
                      "variable <participant>.<name>, and the participant's name ends at the first '.'):")

@@ -2501,7 +2501,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
           const ws1 = sockets.at(-1)!;
           ws1.open();
           ws1.receive(makeRunningHello(1));
-          ws1.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          ws1.receive({
+            stream_seq: 2,
+            ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+          });
           ws1.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
           await vi.advanceTimersByTimeAsync(0);
 
