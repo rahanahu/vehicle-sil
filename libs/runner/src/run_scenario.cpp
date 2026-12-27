@@ -387,6 +387,58 @@ void RunScenario::drain(std::optional<SimTime> before)
     // time_step_ms > ecu_step_ms.
 }
 
+void RunScenario::drain_settled(SimTime p, const std::vector<std::size_t>& settled_participants)
+{
+    trace::Span traceDrain("scenario.drain_settled");
+    RunSamples::ScenarioEvents events = samples_.take_scenario_events();
+    traceDrain.set_arg(events.samples.size());
+    for (auto& [participant, sample] : events.samples)
+    {
+        if (places_[participant])
+        {
+            engine_->sample(*places_[participant], std::move(sample));
+        }
+        else if (participant < extra_places_.size() && extra_places_[participant])
+        {
+            engine_->extra_sample(*extra_places_[participant], std::move(sample));
+        }
+    }
+    if (uses_availability_)
+    {
+        for (auto& [participant, snapshot] : events.availability)
+        {
+            if (participant < places_.size() && places_[participant])
+            {
+                engine_->availability(*places_[participant], std::move(snapshot));
+            }
+        }
+    }
+    pending_disconnects_.insert(pending_disconnects_.end(), events.disconnects.begin(), events.disconnects.end());
+    std::vector<RunSamples::DisconnectEvent> remaining;
+    for (const RunSamples::DisconnectEvent& ev : pending_disconnects_)
+    {
+        const bool participant_settled =
+            ev.participant < places_.size() && places_[ev.participant].has_value() &&
+            std::find(settled_participants.begin(), settled_participants.end(), *places_[ev.participant]) !=
+                settled_participants.end();
+        if (ev.at < p || (ev.at == p && participant_settled))
+        {
+            if (ev.participant < places_.size() && places_[ev.participant])
+            {
+                engine_->peer_disconnected(*places_[ev.participant], ev.at);
+            }
+        }
+        else
+        {
+            remaining.push_back(ev);
+        }
+    }
+    pending_disconnects_ = std::move(remaining);
+    // Keep structured ECU events and CAN strictly `< p`: unsettled peers and non-control CAN
+    // senders may still be executing step `p` while `SimulationController` holds guard step `p`.
+    drain_events(p);
+}
+
 void RunScenario::begin(control_silkit::HubTransport& transport, const std::function<bool()>& cancelled)
 {
     const std::vector<control::PeerInfo> peers = control_.hub().peers();
@@ -1305,17 +1357,16 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             const SimTime cur_p = *waited.time;
             trace::instant("scenario.woken", to_ns(cur_p));
             const trace::Span traceTick("scenario.tick", to_ns(cur_p));
-            const TickResult tick_res = run_engine_tick(controller, sc, cur_p);
-            if (tick_res.outcome == TickOutcome::Aborted)
+            const TickOutcome tick_outcome = run_engine_tick(controller, sc, cur_p);
+            if (tick_outcome == TickOutcome::Aborted)
             {
                 return; // active_job_ and engine_ stay intact for finish_dynamic()
             }
-            const SimTime drain_before = tick_res.settled ? (cur_p + SimDuration(1)) : cur_p;
-            if (tick_res.outcome == TickOutcome::Over)
+            if (tick_outcome == TickOutcome::Over)
             {
                 if (can_recorder_.ring_log() != nullptr)
                 {
-                    can_recorder_.flush_ring_before(drain_before);
+                    can_recorder_.flush_ring_before(cur_p);
                 }
                 scenario::ScenarioRun run = engine_->run();
                 run.file = file;
@@ -1324,7 +1375,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             }
             if (can_recorder_.ring_log() != nullptr)
             {
-                can_recorder_.flush_ring_before(drain_before);
+                can_recorder_.flush_ring_before(cur_p);
             }
             controller.guard_from(cur_p + SimDuration(1));
         }
@@ -1488,37 +1539,48 @@ bool RunScenario::settle_for_tick(SimulationController& controller, const scenar
     return !aborted();
 }
 
-RunScenario::TickResult RunScenario::run_engine_tick(SimulationController& controller, const scenario::Scenario& sc,
-                                                     SimTime p)
+RunScenario::TickOutcome RunScenario::run_engine_tick(SimulationController& controller, const scenario::Scenario& sc,
+                                                      SimTime p)
 {
     drain(p);
-    std::optional<scenario::ScenarioEngine::SettleRequest> req = engine_->tick_begin(p);
+    // Live SIL Kit has no cross-service CAN step-completion barrier at `t == p` while
+    // `SimulationController` holds guard step `p`; settle only control-agent peers and write
+    // tickets at `p` while keeping CAN observation, watch closure, and CanRingLog strictly `< p`.
+    std::optional<scenario::ScenarioEngine::SettleRequest> req = engine_->tick_begin(p, /*allow_can_settle=*/false);
     if (!req)
     {
-        return TickResult{engine_->over() ? TickOutcome::Over : TickOutcome::Continue, /*settled=*/false};
+        return engine_->over() ? TickOutcome::Over : TickOutcome::Continue;
     }
 
+    std::vector<std::size_t> settled_in_tick;
     const std::size_t max_rounds = sc.participants.size() + 2;
     for (std::size_t round = 0; round < max_rounds; ++round)
     {
         if (!settle_for_tick(controller, sc, p, *req))
         {
-            return TickResult{TickOutcome::Aborted, /*settled=*/true};
+            return TickOutcome::Aborted;
         }
-        drain(p + SimDuration(1));
+        for (const std::size_t idx : req->participants)
+        {
+            if (std::find(settled_in_tick.begin(), settled_in_tick.end(), idx) == settled_in_tick.end())
+            {
+                settled_in_tick.push_back(idx);
+            }
+        }
+        drain_settled(p, settled_in_tick);
         scenario::ScenarioEngine::SettleRequest next_req;
         scenario::ScenarioEngine::SettleRequest* next_ptr = (round + 1 < max_rounds) ? &next_req : nullptr;
         if (engine_->tick_after_settle(p, next_ptr))
         {
-            return TickResult{TickOutcome::Over, /*settled=*/true};
+            return TickOutcome::Over;
         }
         if (next_ptr == nullptr || !next_req.needed())
         {
-            return TickResult{TickOutcome::Continue, /*settled=*/true};
+            return TickOutcome::Continue;
         }
         req = std::move(next_req);
     }
-    return TickResult{engine_->over() ? TickOutcome::Over : TickOutcome::Continue, /*settled=*/true};
+    return engine_->over() ? TickOutcome::Over : TickOutcome::Continue;
 }
 
 void RunScenario::loop(SimulationController& controller)
@@ -1540,15 +1602,14 @@ void RunScenario::loop(SimulationController& controller)
             const SimTime p = *waited.time;
             trace::instant("scenario.woken", to_ns(p));
             const trace::Span traceTick("scenario.tick", to_ns(p));
-            const TickResult tick_res = run_engine_tick(controller, *ctx_.scenario, p);
-            if (tick_res.outcome == TickOutcome::Aborted)
+            const TickOutcome tick_outcome = run_engine_tick(controller, *ctx_.scenario, p);
+            if (tick_outcome == TickOutcome::Aborted)
             {
                 return;
             }
-            const SimTime drain_before = tick_res.settled ? (p + SimDuration(1)) : p;
-            if (tick_res.outcome == TickOutcome::Over)
+            if (tick_outcome == TickOutcome::Over)
             {
-                SimTime effective_before = drain_before;
+                SimTime effective_before = p;
                 pending_disconnects_.clear();
                 std::optional<SimTime> terminal_to;
                 if (record_ != nullptr)
@@ -1577,7 +1638,7 @@ void RunScenario::loop(SimulationController& controller)
                             }
                         }
                     }
-                    cutoff.strict_before_ns = to_ns(drain_before);
+                    cutoff.strict_before_ns = to_ns(p);
                     can_cutoff_ = cutoff;
                 }
                 if (can_recorder_.ring_log() != nullptr)
@@ -1624,7 +1685,7 @@ void RunScenario::loop(SimulationController& controller)
             }
             if (can_recorder_.ring_log() != nullptr)
             {
-                can_recorder_.flush_ring_before(drain_before);
+                can_recorder_.flush_ring_before(p);
             }
             controller.guard_from(p + SimDuration(1));
         }

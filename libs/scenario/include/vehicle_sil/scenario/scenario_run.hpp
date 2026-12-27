@@ -548,7 +548,10 @@ public:
     /// `(p, p + tick]`, and an undecided check at `<= p` exists, returns a non-empty
     /// `SettleRequest` without calling `submit()`. Otherwise submits immediately and returns
     /// `std::nullopt` (zero extra waits; caller checks `over()`).
-    [[nodiscard]] std::optional<SettleRequest> tick_begin(SimTime p);
+    /// Pass `allow_can_settle = false` when the caller has no bus-level CAN step barrier at `p`
+    /// (keeping CAN observation/closure strictly `< p` while still settling control-agent peers
+    /// and write tickets at `p`).
+    [[nodiscard]] std::optional<SettleRequest> tick_begin(SimTime p, bool allow_can_settle = true);
     /// Phase 2 of targeted-settle tick at controller step `p`, called after `tick_begin(p)` (or a
     /// previous `tick_after_settle(p, &next_settle)`) returned a `SettleRequest` and the caller
     /// settled those peers/tickets and drained `<= p` samples and CAN observations.
@@ -782,6 +785,7 @@ private:
     SimTime now_{};                  ///< the tick being handled
     bool settled_at_now_ = false;
     bool pending_settle_ = false;
+    bool allow_can_settle_at_p_ = true;
     bool settled_can_at_p_ = false;
     std::vector<bool> settled_participants_at_p_;
     SettleRequest last_settle_req_{};

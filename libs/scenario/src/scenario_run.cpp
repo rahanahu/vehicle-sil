@@ -1058,7 +1058,7 @@ ScenarioEngine::SettleRequest ScenarioEngine::collect_settle_request(SimTime p) 
             }
         }
     }
-    if (!settled_can_at_p_)
+    if (allow_can_settle_at_p_ && !settled_can_at_p_)
     {
         for (const CanWatch& cw : can_watches_)
         {
@@ -1138,6 +1138,7 @@ bool ScenarioEngine::tick(SimTime p)
 {
     settled_at_now_ = false;
     pending_settle_ = false;
+    allow_can_settle_at_p_ = true;
     settled_can_at_p_ = false;
     settled_participants_at_p_.clear();
     last_settle_req_ = {};
@@ -1214,10 +1215,11 @@ bool ScenarioEngine::tick(SimTime p)
     return phase_ == Phase::Over;
 }
 
-std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime p)
+std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime p, bool allow_can_settle)
 {
     settled_at_now_ = false;
     pending_settle_ = false;
+    allow_can_settle_at_p_ = allow_can_settle;
     settled_can_at_p_ = false;
     settled_participants_at_p_.assign(scenario_.participants.size(), false);
     last_settle_req_ = {};
@@ -1405,7 +1407,9 @@ bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle)
     }
     if (phase_ == Phase::FailingTail)
     {
-        observe_tail(p + SimDuration(1), *tail_end_);
+        // Keep FailingTail draining strictly `< p` so unsettled peers' and extra participants'
+        // `t == p` samples are deferred until the next tick (`p + tick`) and recorded together.
+        observe_tail(p, *tail_end_);
         if (p > *tail_end_)
         {
             finish_failing_tail(*tail_end_);
@@ -1425,6 +1429,10 @@ void ScenarioEngine::stopped_at(SimTime p)
 {
     settled_at_now_ = false;
     pending_settle_ = false;
+    allow_can_settle_at_p_ = true;
+    settled_can_at_p_ = false;
+    settled_participants_at_p_.assign(scenario_.participants.size(), false);
+    last_settle_req_ = {};
     if (phase_ == Phase::Over || !begun_)
     {
         return;
@@ -1476,6 +1484,7 @@ void ScenarioEngine::stopped_at(SimTime p)
 void ScenarioEngine::cut_short()
 {
     pending_settle_ = false;
+    last_settle_req_ = {};
     if (!begun_ || phase_ == Phase::Over)
     {
         return;

@@ -1085,3 +1085,445 @@ TEST_CASE(scenario_real_hub_and_agent_receive_time_invalid_fails_without_retry)
     CHECK_EQ(agent.stats().invalid, std::uint64_t{1});
     CHECK_EQ(gain, std::int64_t{0});
 }
+
+TEST_CASE(scenario_close_record_excludes_unsettled_and_extra_samples_at_now_deterministically)
+{
+    // Two scenario participants (Body settled at 10ms, Door unsettled at 10ms) plus one extra
+    // recorded participant (Aux). Compare Run A (only < 10ms samples for Door/Aux) against Run B
+    // (Door@10ms and Aux@10ms raced into queues before tick_after_settle(10ms)): close_record()
+    // must keep Body@10ms while excluding unsettled Door@10ms and extra Aux@10ms identically.
+    const ScenarioCatalog cat{
+        CatalogParticipant{"Body", "", 1ms, model_variables()},
+        CatalogParticipant{"Door", "", 1ms, model_variables()},
+    };
+    const Scenario s = read(kHead + R"(
+  - at_ms: 10
+    expect:
+      Body.level: 1
+  - after_ms: 1
+    set:
+      Body.level: 80
+  - at_ms: 50
+    expect:
+      Door.level: 0
+)",
+                            cat);
+
+    const std::vector<RecordedVariable> extra_vars{
+        RecordedVariable{"Aux", "level", "Aux.level", control::ValueType::Integer, {}, 1ms},
+    };
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+
+    const auto run_once = [&](bool race_unsettled_at_10ms) {
+        TimelineRecord rec(s, {}, extra_vars);
+        struct StubPort final : ScenarioPort
+        {
+            std::size_t writes = 0;
+            std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override
+            {
+                ++writes;
+                return writes;
+            }
+            std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+        } port;
+
+        ScenarioEngine engine(s, 1ms, port, {}, &rec);
+        EnginePeer body_peer;
+        body_peer.connected = true;
+        body_peer.schema = model_variables();
+        body_peer.first_step = at(0ms);
+        EnginePeer door_peer = body_peer;
+        engine.begin({body_peer, door_peer});
+
+        EnginePeer aux_peer;
+        aux_peer.connected = true;
+        aux_peer.schema = model_variables();
+        aux_peer.first_step = at(0ms);
+        engine.begin_extra({aux_peer});
+
+        for (std::int64_t ms = 0; ms < 10; ++ms)
+        {
+            const auto t = SimTime{} + std::chrono::milliseconds(ms);
+            const auto seq = static_cast<std::uint64_t>(ms + 1);
+            engine.sample(0, make_snap(t, 0, seq));
+            engine.sample(1, make_snap(t, 0, seq));
+            engine.extra_sample(0, make_snap(t, 0, seq));
+            const auto req = engine.tick_begin(t);
+            CHECK(!req.has_value());
+            CHECK(!engine.over());
+        }
+
+        const auto req10 = engine.tick_begin(at(10ms));
+        CHECK(req10.has_value());
+        CHECK_EQ(req10->participants.size(), std::size_t{1});
+        CHECK_EQ(req10->participants[0], std::size_t{0}); // Body only, not Door
+
+        engine.sample(0, make_snap(at(10ms), 0, 11)); // Body fails at 10ms
+        if (race_unsettled_at_10ms)
+        {
+            engine.sample(1, make_snap(at(10ms), 55, 11));       // Unsettled Door@10ms
+            engine.extra_sample(0, make_snap(at(10ms), 99, 11)); // Extra Aux@10ms
+        }
+        CHECK(engine.tick_after_settle(at(10ms)));
+        CHECK(engine.run().status == ScenarioStatus::Failed);
+        CHECK(engine.run().steps[1].status == StepStatus::NotRun);
+        CHECK_EQ(port.writes, std::size_t{0});
+        return rec;
+    };
+
+    const TimelineRecord rec_a = run_once(/*race_unsettled_at_10ms=*/false);
+    const TimelineRecord rec_b = run_once(/*race_unsettled_at_10ms=*/true);
+
+    const auto find_sampled = [](const TimelineRecord& rec, std::size_t var_idx) -> const TimelineRecord::Series& {
+        for (const auto& ser : rec.series())
+        {
+            if (ser.sampled && ser.variable == var_idx)
+            {
+                return ser;
+            }
+        }
+        throw std::runtime_error("missing sampled series");
+    };
+
+    // Scenario::variables: 0 = Body.level, 1 = Door.level; extra_variables: 2 = Aux.level
+    const auto& body_a = find_sampled(rec_a, 0);
+    const auto& body_b = find_sampled(rec_b, 0);
+    const auto& door_a = find_sampled(rec_a, 1);
+    const auto& door_b = find_sampled(rec_b, 1);
+    const auto& aux_a = find_sampled(rec_a, 2);
+    const auto& aux_b = find_sampled(rec_b, 2);
+
+    CHECK(body_a.last_sample == std::optional<SimTime>(at(10ms)));
+    CHECK(body_b.last_sample == std::optional<SimTime>(at(10ms)));
+    CHECK_EQ(body_a.sample_count, std::uint64_t{11});
+    CHECK_EQ(body_b.sample_count, std::uint64_t{11});
+
+    CHECK(door_a.last_sample == std::optional<SimTime>(at(9ms)));
+    CHECK(door_b.last_sample == std::optional<SimTime>(at(9ms)));
+    CHECK_EQ(door_a.sample_count, std::uint64_t{10});
+    CHECK_EQ(door_b.sample_count, std::uint64_t{10});
+
+    CHECK(aux_a.last_sample == std::optional<SimTime>(at(9ms)));
+    CHECK(aux_b.last_sample == std::optional<SimTime>(at(9ms)));
+    CHECK_EQ(aux_a.sample_count, std::uint64_t{10});
+    CHECK_EQ(aux_b.sample_count, std::uint64_t{10});
+}
+
+TEST_CASE(scenario_close_record_preserves_settled_unconsumed_left_and_avail_while_excluding_unsettled)
+{
+    // When Body is settled at 10ms (both a write ticket due at 10ms and a condition at 10ms) and
+    // judge(10ms, inclusive=true) fails on the refused write BEFORE observe(10ms) runs, Body@10ms
+    // lands in left_ and avail_left_ alongside unsettled Door@10ms (left_/avail_left_/disconnect_left_)
+    // and extra Aux@10ms (extra_left_). close_record() must preserve Body@10ms (sample + availability)
+    // while excluding unsettled Door@10ms (sample + availability + disconnect) and extra Aux@10ms.
+    auto avail_vars = model_variables();
+    avail_vars[0].reports_availability = true;
+    const ScenarioCatalog cat{
+        CatalogParticipant{"Body", "", 1ms, avail_vars},
+        CatalogParticipant{"Door", "", 1ms, avail_vars},
+    };
+    const Scenario s = read(kHead + R"(
+  - at_ms: 10
+    set:
+      Body.level: 42
+  - after_ms: 0
+    expect:
+      Body.level: { availability: active, eq: 7 }
+  - at_ms: 11
+    set:
+      Body.level: 80
+  - at_ms: 50
+    expect:
+      Door.level: { availability: active, eq: 0 }
+)",
+                            cat);
+
+    const std::vector<RecordedVariable> extra_vars{
+        RecordedVariable{"Aux", "level", "Aux.level", control::ValueType::Integer, {}, 1ms},
+    };
+    TimelineRecord rec(s, {}, extra_vars);
+
+    struct RefusingPort final : ScenarioPort
+    {
+        std::uint64_t next_ticket = 1;
+        bool refuse_ticket_1 = false;
+        std::size_t write_calls = 0;
+
+        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override
+        {
+            ++write_calls;
+            return next_ticket++;
+        }
+
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            control::OperationResult op;
+            op.ticket = ticket;
+            control::TargetResult tr;
+            tr.peer = "Body";
+            if (ticket == 1 && refuse_ticket_1)
+            {
+                tr.status = control::TargetStatus::Refused;
+                tr.reason = "rejected at 10ms";
+            }
+            else
+            {
+                tr.status = control::TargetStatus::Sent;
+            }
+            op.targets.push_back(std::move(tr));
+            return op;
+        }
+    } port;
+
+    ScenarioEngine engine(s, 1ms, port, {}, &rec);
+    EnginePeer body_peer;
+    body_peer.connected = true;
+    body_peer.schema = avail_vars;
+    body_peer.first_step = at(0ms);
+    EnginePeer door_peer = body_peer;
+    engine.begin({body_peer, door_peer});
+
+    EnginePeer aux_peer;
+    aux_peer.connected = true;
+    aux_peer.schema = model_variables();
+    aux_peer.first_step = at(0ms);
+    engine.begin_extra({aux_peer});
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+    const auto make_avail = [](SimTime t, control::Availability st, std::uint64_t ver) {
+        auto a = std::make_shared<control::AvailabilitySnapshot>();
+        a->time = t;
+        a->version = ver;
+        a->states.assign(9, st);
+        a->since.assign(9, t);
+        return a;
+    };
+
+    for (std::int64_t ms = 0; ms < 10; ++ms)
+    {
+        const auto t = SimTime{} + std::chrono::milliseconds(ms);
+        const auto seq = static_cast<std::uint64_t>(ms + 1);
+        engine.sample(0, make_snap(t, 0, seq));
+        engine.sample(1, make_snap(t, 0, seq));
+        engine.extra_sample(0, make_snap(t, 0, seq));
+        if (ms == 0)
+        {
+            engine.availability(0, make_avail(t, control::Availability::Inactive, 1));
+            engine.availability(1, make_avail(t, control::Availability::Inactive, 1));
+        }
+        const auto req = engine.tick_begin(t);
+        CHECK(!req.has_value());
+        CHECK(!engine.over());
+    }
+
+    // Step 0 write (at 10ms) was sent at p = 9ms; now at p = 10ms both Body (Step 1) and ticket 1
+    // (Step 0) must be settled before Step 2's 11ms write.
+    CHECK_EQ(port.write_calls, std::size_t{1});
+    const auto req10 = engine.tick_begin(at(10ms));
+    CHECK(req10.has_value());
+    CHECK_EQ(req10->participants.size(), std::size_t{1});
+    CHECK_EQ(req10->participants[0], std::size_t{0});
+    CHECK_EQ(req10->write_tickets.size(), std::size_t{1});
+    CHECK_EQ(req10->write_tickets[0], std::uint64_t{1});
+
+    // Ticket 1 fails in judge(10ms, inclusive=true) BEFORE observe(10ms) consumes Body@10ms.
+    port.refuse_ticket_1 = true;
+    engine.sample(0, make_snap(at(10ms), 7, 11));
+    engine.availability(0, make_avail(at(10ms), control::Availability::Active, 2));
+    // Unsettled Door and extra Aux also race in at 10ms.
+    engine.sample(1, make_snap(at(10ms), 77, 11));
+    engine.availability(1, make_avail(at(10ms), control::Availability::Active, 2));
+    engine.peer_disconnected(1, at(10ms));
+    engine.extra_sample(0, make_snap(at(10ms), 88, 11));
+
+    CHECK(engine.tick_after_settle(at(10ms)));
+    CHECK(engine.run().status == ScenarioStatus::Failed);
+    CHECK(engine.run().steps[0].status == StepStatus::Failed);
+    CHECK(engine.run().steps[0].code == "scenario-write");
+    CHECK(engine.run().steps[2].status == StepStatus::NotRun);
+    CHECK(!engine.run().steps[2].issued);
+    CHECK_EQ(port.write_calls, std::size_t{1});
+
+    const auto find_sampled = [](const TimelineRecord& r, std::size_t var_idx) -> const TimelineRecord::Series& {
+        for (const auto& ser : r.series())
+        {
+            if (ser.sampled && ser.variable == var_idx)
+            {
+                return ser;
+            }
+        }
+        throw std::runtime_error("missing sampled series");
+    };
+
+    const auto& body_ser = find_sampled(rec, 0);
+    const auto& door_ser = find_sampled(rec, 1);
+    const auto& aux_ser = find_sampled(rec, 2);
+
+    // Settled Body@10ms unconsumed sample AND availability transition MUST be preserved by close_record().
+    CHECK(body_ser.last_sample == std::optional<SimTime>(at(10ms)));
+    CHECK_EQ(body_ser.sample_count, std::uint64_t{11});
+    CHECK_EQ(body_ser.availability.size(), std::size_t{2});
+    CHECK(body_ser.availability[1].at == at(10ms));
+    CHECK(body_ser.availability[1].state == std::optional<control::Availability>(control::Availability::Active));
+
+    // Unsettled Door@10ms sample, availability, and disconnect MUST be excluded.
+    CHECK(door_ser.last_sample == std::optional<SimTime>(at(9ms)));
+    CHECK_EQ(door_ser.sample_count, std::uint64_t{10});
+    CHECK_EQ(door_ser.availability.size(), std::size_t{1});
+    CHECK(door_ser.availability[0].at == at(0ms));
+    CHECK(door_ser.availability[0].state == std::optional<control::Availability>(control::Availability::Inactive));
+
+    // Extra Aux@10ms sample MUST be excluded.
+    CHECK(aux_ser.last_sample == std::optional<SimTime>(at(9ms)));
+    CHECK_EQ(aux_ser.sample_count, std::uint64_t{10});
+}
+
+TEST_CASE(scenario_tick_begin_disallow_can_settle_keeps_can_strictly_before_p)
+{
+    // When callers pass allow_can_settle = false (live SIL Kit RunScenario), tick_begin(p, false)
+    // must never request req.can or close a CanWatch at t == p even when another participant
+    // settles at p for a variable check.
+    constexpr const char* kRawCodecYaml = R"(
+vehicle_sil_codec: 1
+messages:
+  - name: RawStd11
+    can_id: 0x123
+    extended: false
+    length: 8
+    signals:
+      - name: Counter
+        start_bit: 0
+        length: 8
+        indicators: none
+)";
+    const ScenarioCatalog cat{CatalogParticipant{"Body", "", 1ms, model_variables()}};
+    ScenarioContext ctx;
+    ctx.can_networks = {"CAN1"};
+    ctx.read_codec = [&](const std::string& path, std::string&) -> std::optional<std::string> {
+        if (path == "raw.yaml")
+        {
+            return std::string(kRawCodecYaml);
+        }
+        return std::nullopt;
+    };
+
+    const std::string yaml = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: raw.yaml
+steps:
+  - parallel:
+      - - at_ms: 10
+          expect:
+            Body.level: 1
+        - after_ms: 1
+          set:
+            Body.level: 80
+      - - at_ms: 0
+          within_ms: 10
+          expect_can:
+            network: CAN1
+            raw:
+              message: RawStd11
+            match: any
+            expect:
+              Counter: 7
+)";
+    const ScenarioRead read_res = read_scenario(yaml, cat, ctx);
+    CHECK(read_res.findings.empty());
+    CHECK(read_res.scenario.has_value());
+
+    struct StubPort final : ScenarioPort
+    {
+        std::uint64_t next_ticket = 1;
+        std::size_t writes = 0;
+        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override
+        {
+            ++writes;
+            return next_ticket++;
+        }
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            control::OperationResult op;
+            op.ticket = ticket;
+            op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, at(11ms), true, ""});
+            return op;
+        }
+    } port;
+
+    ScenarioEngine engine(*read_res.scenario, 1ms, port);
+    EnginePeer body_peer;
+    body_peer.connected = true;
+    body_peer.schema = model_variables();
+    body_peer.first_step = at(0ms);
+    engine.begin({body_peer});
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+
+    for (std::int64_t ms = 0; ms < 10; ++ms)
+    {
+        const auto t = SimTime{} + std::chrono::milliseconds(ms);
+        engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+        const auto req = engine.tick_begin(t, /*allow_can_settle=*/false);
+        CHECK(!req.has_value());
+        CHECK(!engine.over());
+    }
+
+    // At p = 10ms: Body must settle (for Body.level == 1 gating 11ms write), but req.can MUST be false.
+    const auto req10 = engine.tick_begin(at(10ms), /*allow_can_settle=*/false);
+    CHECK(req10.has_value());
+    CHECK_EQ(req10->participants.size(), std::size_t{1});
+    CHECK_EQ(req10->participants[0], std::size_t{0});
+    CHECK(!req10->can);
+
+    // Feed Body@10ms == 1 WITHOUT the 10ms CAN frame yet: CanWatch (until=10ms) must stay open!
+    engine.sample(0, make_snap(at(10ms), 1, 11));
+    CHECK(!engine.tick_after_settle(at(10ms)));
+    CHECK(!engine.over());
+
+    // Now the 10ms CAN frame arrives before controller step 11ms -> observed cleanly at p = 11ms!
+    CanObservation obs;
+    obs.network = "CAN1";
+    obs.kind = can_codec::MatchKind::Raw;
+    obs.started_at = at(10ms);
+    obs.at = at(10ms);
+    obs.observable_at = at(10ms);
+    obs.can_id = 0x123u;
+    obs.payload = {7u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    engine.can_observation(std::move(obs));
+    engine.sample(0, make_snap(at(11ms), 80, 12));
+
+    const auto req11 = engine.tick_begin(at(11ms), /*allow_can_settle=*/false);
+    CHECK(!req11.has_value());
+    CHECK(!engine.over());
+    const auto req12 = engine.tick_begin(at(12ms), /*allow_can_settle=*/false);
+    CHECK(!req12.has_value());
+    CHECK(engine.over());
+    CHECK(engine.run().status == ScenarioStatus::Passed);
+}

@@ -373,18 +373,40 @@ public:
                 else
                 {
                     bool finished = false;
-                    while (req && req->needed())
+                    const std::size_t max_rounds = s.participants.size() + 2;
+                    for (std::size_t round = 0; round < max_rounds && req && req->needed(); ++round)
                     {
                         settled_ticks.push_back(p);
-                        run_steps([p](const ModelEcu& m) { return m.first_step.has_value() && m.next_step <= p; });
+                        const auto ecu_requested = [&](const ModelEcu& m) {
+                            for (const std::size_t idx : req->participants)
+                            {
+                                if (idx < s.participants.size() && s.participants[idx].name == m.name)
+                                {
+                                    return true;
+                                }
+                            }
+                            for (const std::uint64_t ticket : req->write_tickets)
+                            {
+                                if (std::any_of(m.queue.begin(), m.queue.end(),
+                                                [ticket](const ModelEcu::Command& c) { return c.ticket == ticket; }))
+                                {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+                        run_steps([p, &ecu_requested](const ModelEcu& m) {
+                            return m.first_step.has_value() && m.next_step <= p && ecu_requested(m);
+                        });
                         deliver([p](SimTime t) { return t <= p; });
                         ScenarioEngine::SettleRequest next_req;
-                        if (e.tick_after_settle(p, &next_req))
+                        ScenarioEngine::SettleRequest* next_ptr = (round + 1 < max_rounds) ? &next_req : nullptr;
+                        if (e.tick_after_settle(p, next_ptr))
                         {
                             finished = true;
                             break;
                         }
-                        if (!next_req.needed())
+                        if (next_ptr == nullptr || !next_req.needed())
                         {
                             break;
                         }
@@ -499,18 +521,40 @@ public:
                     else
                     {
                         bool finished = false;
-                        while (req && req->needed())
+                        const std::size_t max_rounds = s.participants.size() + 2;
+                        for (std::size_t round = 0; round < max_rounds && req && req->needed(); ++round)
                         {
                             settled_ticks.push_back(p);
-                            run_steps([p](const ModelEcu& m) { return m.first_step.has_value() && m.next_step <= p; });
+                            const auto ecu_requested = [&](const ModelEcu& m) {
+                                for (const std::size_t idx : req->participants)
+                                {
+                                    if (idx < s.participants.size() && s.participants[idx].name == m.name)
+                                    {
+                                        return true;
+                                    }
+                                }
+                                for (const std::uint64_t ticket : req->write_tickets)
+                                {
+                                    if (std::any_of(m.queue.begin(), m.queue.end(),
+                                                    [ticket](const ModelEcu::Command& c) { return c.ticket == ticket; }))
+                                    {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            };
+                            run_steps([p, &ecu_requested](const ModelEcu& m) {
+                                return m.first_step.has_value() && m.next_step <= p && ecu_requested(m);
+                            });
                             deliver([p](SimTime t) { return t <= p; });
                             ScenarioEngine::SettleRequest next_req;
-                            if (e.tick_after_settle(p, &next_req))
+                            ScenarioEngine::SettleRequest* next_ptr = (round + 1 < max_rounds) ? &next_req : nullptr;
+                            if (e.tick_after_settle(p, next_ptr))
                             {
                                 finished = true;
                                 break;
                             }
-                            if (!next_req.needed())
+                            if (next_ptr == nullptr || !next_req.needed())
                             {
                                 break;
                             }

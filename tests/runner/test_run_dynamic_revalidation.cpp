@@ -30,6 +30,7 @@
 
 #include <silkit/SilKit.hpp>
 #include <silkit/config/IParticipantConfiguration.hpp>
+#include <silkit/services/can/all.hpp>
 #include <silkit/services/pubsub/all.hpp>
 
 #include <atomic>
@@ -1991,7 +1992,7 @@ TEST_CASE(runner_scenario_lookahead_10ms_ng_suppresses_11ms_write_static_and_dyn
             agent.on_step_end(now);
         });
 
-        vehicle_sil::unit::start_together(controller, {&ecu}, 30s);
+        vehicle_sil::unit::start_together(controller, {&ecu}, vehicle_sil::test::scaled_timeout(30s));
         scenario.start(controller, outcome);
 
         std::uint64_t gen = 0;
@@ -2164,7 +2165,7 @@ TEST_CASE(runner_scenario_lookahead_10ms_ng_suppresses_11ms_write_static_and_dyn
             agent.on_step_end(now);
         });
 
-        vehicle_sil::unit::start_together(controller, {&ecu}, 30s);
+        vehicle_sil::unit::start_together(controller, {&ecu}, vehicle_sil::test::scaled_timeout(30s));
         CHECK(vehicle_sil::unit::eventually(
             [&] {
                 for (const auto& link : transport.links())
@@ -2368,7 +2369,7 @@ TEST_CASE(runner_scenario_settle_for_tick_unobserved_late_join_exits_without_han
         a_agent.on_step_end(now);
     });
 
-    vehicle_sil::unit::start_together(controller, {&ecu_a}, 30s);
+    vehicle_sil::unit::start_together(controller, {&ecu_a}, vehicle_sil::test::scaled_timeout(30s));
     CHECK(vehicle_sil::unit::eventually(
         [&] {
             for (const auto& link : transport.links())
@@ -2433,4 +2434,515 @@ TEST_CASE(runner_scenario_settle_for_tick_unobserved_late_join_exits_without_han
     watched.end = WatchEnd::Ended;
     scenario.finish(controller, watched, /*for_scenario=*/false, outcome);
     samples.untap();
+}
+
+TEST_CASE(runner_scenario_expect_can_at_boundary_passes_with_delayed_can_sender)
+{
+    // Real SIL Kit SimulationController + RunScenario + RunCanRecorder + Body (background dither
+    // at 1ms) + non-control CanSender sending RawStd11 Counter == 7 at 10ms after Body finishes
+    // step 10ms. Because RunScenario keeps CAN strictly < p (no bus-level barrier at t == p),
+    // expect_can within_ms: 10 (match: any) must wait until p = 11ms and PASS deterministically.
+    constexpr const char* kRawCodecYaml = R"(
+vehicle_sil_codec: 1
+messages:
+  - name: RawStd11
+    can_id: 0x123
+    extended: false
+    length: 8
+    signals:
+      - name: Counter
+        start_bit: 0
+        length: 8
+        indicators: none
+)";
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    NetworkConfig net;
+    net.name = "CAN1";
+    net.kind = NetworkKind::Can;
+    check.config->networks.push_back(net);
+    ParticipantConfig body_cfg;
+    body_cfg.name = "Body";
+    body_cfg.manual = true;
+    body_cfg.describe = true;
+    check.config->participants.push_back(body_cfg);
+    ParticipantResult body_res;
+    body_res.status = ParticipantStatus::Described;
+    body_res.ecu.emplace();
+    body_res.ecu->description.step = 1ms;
+    body_res.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion)};
+    control::VariableInfo level_var;
+    level_var.name = "level";
+    level_var.type = control::ValueType::Integer;
+    level_var.causality = control::Causality::Input;
+    body_res.ecu->description.variables.push_back(level_var);
+    check.participants.push_back(body_res);
+
+    ScenarioCatalog catalog = scenario_catalog(check);
+    ScenarioContext sctx;
+    sctx.can_networks = {"CAN1"};
+    sctx.read_codec = [&](const std::string& path, std::string&) -> std::optional<std::string> {
+        if (path == "raw.yaml")
+        {
+            return std::string(kRawCodecYaml);
+        }
+        return std::nullopt;
+    };
+    const std::string yaml = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: raw.yaml
+inputs:
+  Body.level:
+    dither: { triangle: { amplitude: 2, period_ms: 4 } }
+steps:
+  - at_ms: 0
+    set:
+      Body.level: 10
+  - at_ms: 0
+    within_ms: 10
+    expect_can:
+      network: CAN1
+      raw:
+        message: RawStd11
+      match: any
+      expect:
+        Counter: 7
+)";
+    const ScenarioRead read_res = read_scenario(yaml, catalog, sctx);
+    CHECK(read_res.findings.empty());
+    CHECK(read_res.scenario.has_value());
+
+    ScenarioCheck sc_check;
+    sc_check.file = "can_boundary.yaml";
+    sc_check.scenario = *read_res.scenario;
+    sc_check.steps = sc_check.scenario->steps.size();
+
+    RunChoices choices;
+    choices.record_can = true;
+    RunPlan plan = plan_run(check, &sc_check, ".", choices);
+    plan.timing.time_step_ms = 1;
+
+    RunObservers observers;
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/true);
+    controls.set_time_lock({});
+    controls.set_phase(Phase::Running);
+
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, plan.scenario(), controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({"Body"}, TrafficPlan{});
+    RunCanRecorder can_recorder;
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    scenario.prepare(1ms);
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = registry.uri;
+    ctrlOpts.required_participants = {"Body", "CanSender"};
+    ctrlOpts.time_control = TimeControlOptions{.step = 1ms, .speed = std::nullopt};
+    SimulationController controller(ctrlOpts);
+
+    auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN1"});
+    can_recorder.tap(controller.runtime(), {"CAN1"},
+                     CanTapOptions{.live = false, .scenario = true, .ring_log = ring});
+    samples.tap(control.hub(), 1ms, [&] { return controller.time_state().now; });
+    control_silkit::HubTransport transport(control.hub(), controller.runtime());
+    attach_controller(controls.time(), controller, 1, std::nullopt);
+    controller.guard_from(SimTime{});
+    controller.set_start_window([&](const StartWindow&) {
+        CHECK(vehicle_sil::unit::eventually(
+            [&] {
+                for (const auto& link : transport.links())
+                {
+                    if (link.participant == "Body" && link.state == control_silkit::LinkState::Connected && link.ready)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            },
+            vehicle_sil::test::scaled_timeout(10s)));
+        can_recorder.ring_begins(/*gated=*/true);
+        can_recorder.scenario_begins(/*gated=*/true);
+        scenario.begin(transport, [] { return false; });
+    });
+
+    std::mutex sync_mutex;
+    std::condition_variable sync_cv;
+    bool body_finished_10ms = false;
+    bool stopping = false;
+
+    ParticipantRuntime body_rt(
+        vehicle_sil::unit::coordinated_options("Body", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+    std::atomic<std::int64_t> level{0};
+    control::AgentOptions a_opts;
+    a_opts.sample_period = 0ms;
+    control::Agent agent(a_opts);
+    agent.input(
+        "level", [&level]() -> std::int64_t { return level.load(); }, [&](std::int64_t v) { level.store(v); });
+    control_silkit::AgentTransportOptions a_topts;
+    a_topts.step = 1ms;
+    control_silkit::AgentTransport a_transport(agent, body_rt, a_topts);
+    body_rt.set_step_handler([&](SimTime now, SimDuration) {
+        agent.on_step_begin(now);
+        agent.on_step_end(now);
+        if (now == SimTime{} + 10ms)
+        {
+            {
+                const std::lock_guard lock(sync_mutex);
+                body_finished_10ms = true;
+            }
+            sync_cv.notify_all();
+        }
+    });
+
+    ParticipantRuntime sender_rt(
+        vehicle_sil::unit::coordinated_options("CanSender", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+    auto* can_ctrl = sender_rt.participant().CreateCanController("CAN", "CAN1");
+    sender_rt.add_communication_ready_handler([can_ctrl] { can_ctrl->Start(); });
+    sender_rt.set_step_handler([&](SimTime now, SimDuration) {
+        if (now == SimTime{} + 10ms)
+        {
+            std::unique_lock lock(sync_mutex);
+            sync_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s),
+                             [&] { return body_finished_10ms || stopping; });
+            // Allow the controller's 10ms tick to run before transmitting at t == 10ms.
+            sync_cv.wait_for(lock, 40ms, [&] { return stopping; });
+            lock.unlock();
+            const std::array<std::uint8_t, 8> payload{7u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            SilKit::Services::Can::CanFrame frame{};
+            frame.canId = 0x123u;
+            frame.dlc = 8;
+            frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
+            can_ctrl->SendFrame(frame);
+        }
+    });
+
+    vehicle_sil::unit::start_together(controller, {&body_rt, &sender_rt}, vehicle_sil::test::scaled_timeout(30s));
+    scenario.start(controller, outcome);
+
+    std::uint64_t gen = 0;
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            if (scenario.over())
+            {
+                return true;
+            }
+            (void)scenario.wait_for_completion(gen, 50ms);
+            return scenario.over();
+        },
+        vehicle_sil::test::scaled_timeout(20s)));
+
+    {
+        const std::lock_guard lock(sync_mutex);
+        stopping = true;
+    }
+    sync_cv.notify_all();
+    controls.time().detach();
+    controller.stop("done");
+    static_cast<void>(controller.wait_until_finished(vehicle_sil::test::scaled_timeout(20s)));
+    body_rt.stop("done");
+    sender_rt.stop("done");
+
+    WatchResult watched;
+    watched.end = WatchEnd::Ended;
+    watched.state = SilKit::Services::Orchestration::ParticipantState::Shutdown;
+    scenario.finish(controller, watched, /*for_scenario=*/true, outcome);
+    can_recorder.untap();
+    samples.untap();
+
+    CHECK(outcome.scenario.result.has_value());
+    CHECK(outcome.scenario.result->status == ScenarioStatus::Passed);
+    CHECK(outcome.scenario.result->steps[0].status == StepStatus::Passed);
+    CHECK(outcome.scenario.result->steps[1].status == StepStatus::Passed);
+}
+
+TEST_CASE(runner_scenario_variable_settle_preserves_can_ring_log_arbitration_order_and_cutoff)
+{
+    // Real SIL Kit SimulationController + RunScenario + RunCanRecorder + CanRingLog:
+    // Body settles a variable check at 10ms (gating an 11ms write of 80) while CanLow transmits
+    // 0x200 immediately at 10ms and CanHigh transmits higher-priority 0x100 at 10ms after Body and
+    // CanLow have run step 10ms.
+    // - PASS control (Body.level == 1 at 10ms): CanRingLog must hold 10ms frames until p = 11ms
+    //   and commit 0x100 strictly BEFORE 0x200 in canonical arbitration order.
+    // - NG case (Body.level == 0 at 10ms): 11ms write is suppressed AND CanRingLog cutoff stays
+    //   strictly < 10ms (0 frames at t == 10ms; neither 0x200 nor 0x100 leaks).
+    for (const bool should_pass : {true, false})
+    {
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        NetworkConfig net;
+        net.name = "CAN1";
+        net.kind = NetworkKind::Can;
+        check.config->networks.push_back(net);
+        ParticipantConfig body_cfg;
+        body_cfg.name = "Body";
+        body_cfg.manual = true;
+        body_cfg.describe = true;
+        check.config->participants.push_back(body_cfg);
+        ParticipantResult body_res;
+        body_res.status = ParticipantStatus::Described;
+        body_res.ecu.emplace();
+        body_res.ecu->description.step = 1ms;
+        body_res.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion)};
+        check.participants.push_back(body_res);
+
+        Scenario sc;
+        sc.samples = ScenarioSamples::EveryStep;
+        sc.participants.push_back(ScenarioParticipant{"Body", 1ms});
+        ScenarioVariable lvl;
+        lvl.participant = 0;
+        lvl.name = "level";
+        lvl.source = "level";
+        lvl.type = control::ValueType::Integer;
+        lvl.text = "Body.level";
+        sc.variables.push_back(lvl);
+
+        ScenarioStep s0;
+        s0.kind = StepKind::Expect;
+        s0.line = 3;
+        s0.at_ms = 10;
+        s0.text = "expect Body.level == 1";
+        ScenarioCondition cond;
+        cond.variable = 0;
+        cond.text = "Body.level == 1";
+        cond.line = 3;
+        cond.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{1}}, 0.0, std::nullopt});
+        s0.conditions.push_back(cond);
+        sc.steps.push_back(s0);
+
+        ScenarioStep s1;
+        s1.kind = StepKind::Set;
+        s1.line = 4;
+        s1.after_ms = 1;
+        s1.text = "set Body.level = 80";
+        s1.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{80}}, "Body.level = 80", 4});
+        sc.steps.push_back(s1);
+
+        ScenarioStep s2;
+        s2.kind = StepKind::Expect;
+        s2.line = 5;
+        s2.at_ms = 12;
+        s2.text = "expect Body.level == 80";
+        ScenarioCondition cond2;
+        cond2.variable = 0;
+        cond2.text = "Body.level == 80";
+        cond2.line = 5;
+        cond2.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{80}}, 0.0, std::nullopt});
+        s2.conditions.push_back(cond2);
+        sc.steps.push_back(s2);
+
+        ScenarioCheck sc_check;
+        sc_check.file = should_pass ? "can_ring_pass.yaml" : "can_ring_ng.yaml";
+        sc_check.scenario = std::move(sc);
+        sc_check.steps = sc_check.scenario->steps.size();
+
+        RunChoices choices;
+        choices.record_can = true;
+        RunPlan plan = plan_run(check, &sc_check, ".", choices);
+        plan.timing.time_step_ms = 1;
+
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/false, RunControls::Observers{}, /*scenario=*/true);
+        controls.set_time_lock({});
+        controls.set_phase(Phase::Running);
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, plan.scenario(), controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({"Body"}, TrafficPlan{});
+        RunCanRecorder can_recorder;
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        scenario.prepare(1ms);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Body", "CanLow", "CanHigh"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 1ms, .speed = std::nullopt};
+        SimulationController controller(ctrlOpts);
+
+        auto ring = std::make_shared<can_log::CanRingLog>(std::vector<std::string>{"CAN1"});
+        can_recorder.tap(controller.runtime(), {"CAN1"},
+                         CanTapOptions{.live = false, .scenario = true, .ring_log = ring});
+        samples.tap(control.hub(), 1ms, [&] { return controller.time_state().now; });
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        attach_controller(controls.time(), controller, 1, std::nullopt);
+        controller.guard_from(SimTime{});
+        controller.set_start_window([&](const StartWindow&) {
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    for (const auto& link : transport.links())
+                    {
+                        if (link.participant == "Body" && link.state == control_silkit::LinkState::Connected &&
+                            link.ready)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                vehicle_sil::test::scaled_timeout(10s)));
+            can_recorder.ring_begins(/*gated=*/true);
+            can_recorder.scenario_begins(/*gated=*/true);
+            scenario.begin(transport, [] { return false; });
+        });
+
+        std::mutex sync_mutex;
+        std::condition_variable sync_cv;
+        bool body_done_10ms = false;
+        bool low_sent_10ms = false;
+        bool stopping = false;
+
+        ParticipantRuntime body_rt(
+            vehicle_sil::unit::coordinated_options("Body", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+        std::atomic<std::int64_t> level{0};
+        std::atomic<int> body_writes{0};
+        control::AgentOptions a_opts;
+        a_opts.sample_period = 0ms;
+        control::Agent agent(a_opts);
+        agent.input(
+            "level", [&level]() -> std::int64_t { return level.load(); },
+            [&](std::int64_t v) {
+                level.store(v);
+                body_writes.fetch_add(1, std::memory_order_acq_rel);
+            });
+        control_silkit::AgentTransportOptions a_topts;
+        a_topts.step = 1ms;
+        control_silkit::AgentTransport a_transport(agent, body_rt, a_topts);
+        body_rt.set_step_handler([&](SimTime now, SimDuration) {
+            agent.on_step_begin(now);
+            if (should_pass && now == SimTime{} + 10ms)
+            {
+                level.store(1);
+            }
+            agent.on_step_end(now);
+            if (now == SimTime{} + 10ms)
+            {
+                {
+                    const std::lock_guard lock(sync_mutex);
+                    body_done_10ms = true;
+                }
+                sync_cv.notify_all();
+            }
+        });
+
+        ParticipantRuntime low_rt(
+            vehicle_sil::unit::coordinated_options("CanLow", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+        auto* low_can = low_rt.participant().CreateCanController("CAN", "CAN1");
+        low_rt.add_communication_ready_handler([low_can] { low_can->Start(); });
+        low_rt.set_step_handler([&](SimTime now, SimDuration) {
+            if (now == SimTime{} + 10ms)
+            {
+                const std::array<std::uint8_t, 8> payload{0x20u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                SilKit::Services::Can::CanFrame frame{};
+                frame.canId = 0x200u;
+                frame.dlc = 8;
+                frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
+                low_can->SendFrame(frame);
+                {
+                    const std::lock_guard lock(sync_mutex);
+                    low_sent_10ms = true;
+                }
+                sync_cv.notify_all();
+            }
+        });
+
+        ParticipantRuntime high_rt(
+            vehicle_sil::unit::coordinated_options("CanHigh", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
+        auto* high_can = high_rt.participant().CreateCanController("CAN", "CAN1");
+        high_rt.add_communication_ready_handler([high_can] { high_can->Start(); });
+        high_rt.set_step_handler([&](SimTime now, SimDuration) {
+            if (now == SimTime{} + 10ms)
+            {
+                std::unique_lock lock(sync_mutex);
+                sync_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s),
+                                 [&] { return (body_done_10ms && low_sent_10ms) || stopping; });
+                // Give RunScenario time to settle Body at 10ms and flush_ring_before(10ms) before 0x100 sends.
+                sync_cv.wait_for(lock, 40ms, [&] { return stopping; });
+                lock.unlock();
+                const std::array<std::uint8_t, 8> payload{0x10u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                SilKit::Services::Can::CanFrame frame{};
+                frame.canId = 0x100u;
+                frame.dlc = 8;
+                frame.dataField = SilKit::Util::Span<const std::uint8_t>(payload.data(), payload.size());
+                high_can->SendFrame(frame);
+            }
+        });
+
+        vehicle_sil::unit::start_together(controller, {&body_rt, &low_rt, &high_rt},
+                                          vehicle_sil::test::scaled_timeout(30s));
+        scenario.start(controller, outcome);
+
+        std::uint64_t gen = 0;
+        CHECK(vehicle_sil::unit::eventually(
+            [&] {
+                if (scenario.over())
+                {
+                    return true;
+                }
+                (void)scenario.wait_for_completion(gen, 50ms);
+                return scenario.over();
+            },
+            vehicle_sil::test::scaled_timeout(20s)));
+
+        {
+            const std::lock_guard lock(sync_mutex);
+            stopping = true;
+        }
+        sync_cv.notify_all();
+        controls.time().detach();
+        controller.stop("done");
+        static_cast<void>(controller.wait_until_finished(vehicle_sil::test::scaled_timeout(20s)));
+        body_rt.stop("done");
+        low_rt.stop("done");
+        high_rt.stop("done");
+
+        WatchResult watched;
+        watched.end = WatchEnd::Ended;
+        watched.state = SilKit::Services::Orchestration::ParticipantState::Shutdown;
+        scenario.finish(controller, watched, /*for_scenario=*/true, outcome);
+        can_recorder.untap();
+        samples.untap();
+
+        CHECK(outcome.scenario.result.has_value());
+        can_log::CanQueryRequest q;
+        q.allow_unbounded = true;
+        const auto qr = ring->query(q);
+        std::vector<std::uint32_t> ids_at_10ms;
+        for (const auto& item : qr.items)
+        {
+            if (item.at_ns == to_ns(SimTime{} + 10ms))
+            {
+                ids_at_10ms.push_back(item.id);
+            }
+        }
+
+        if (should_pass)
+        {
+            CHECK(outcome.scenario.result->status == ScenarioStatus::Passed);
+            CHECK_EQ(body_writes.load(std::memory_order_acquire), 1);
+            CHECK_EQ(ids_at_10ms.size(), std::size_t{2});
+            CHECK_EQ(ids_at_10ms[0], std::uint32_t{0x100u});
+            CHECK_EQ(ids_at_10ms[1], std::uint32_t{0x200u});
+        }
+        else
+        {
+            CHECK(outcome.scenario.result->status == ScenarioStatus::Failed);
+            CHECK(outcome.scenario.result->steps[0].status == StepStatus::Failed);
+            CHECK(outcome.scenario.result->steps[1].status == StepStatus::NotRun);
+            CHECK(!outcome.scenario.result->steps[1].issued);
+            CHECK_EQ(body_writes.load(std::memory_order_acquire), 0);
+            CHECK(ids_at_10ms.empty());
+        }
+    }
 }

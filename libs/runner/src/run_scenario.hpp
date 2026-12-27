@@ -147,12 +147,6 @@ private:
         Aborted,
     };
 
-    struct TickResult
-    {
-        TickOutcome outcome = TickOutcome::Continue;
-        bool settled = false;
-    };
-
     void mark_over();
     void note_step(const scenario::ScenarioStepRun& step);
     void note_dynamic_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step);
@@ -161,10 +155,13 @@ private:
     [[nodiscard]] bool settle_for_tick(SimulationController& controller, const scenario::Scenario& sc, SimTime p,
                                        const scenario::ScenarioEngine::SettleRequest& req);
     /// Runs one controller step `p` through `ScenarioEngine`'s two-phase targeted-settle API.
-    [[nodiscard]] TickResult run_engine_tick(SimulationController& controller, const scenario::Scenario& sc, SimTime p);
+    [[nodiscard]] TickOutcome run_engine_tick(SimulationController& controller, const scenario::Scenario& sc, SimTime p);
     /// Gives the engine the samples and peer disconnects (and the record any ECU events strictly
     /// before `before`, or all if `before` is empty) that have arrived since the last call.
     void drain(std::optional<SimTime> before);
+    /// Drains post-settle control-agent samples/availability and settled participants' `<= p`
+    /// disconnects without advancing CAN or structured ECU events past `< p`.
+    void drain_settled(SimTime p, const std::vector<std::size_t>& settled_participants);
     /// Appends drained peer disconnects into pending_disconnects_ and delivers those with at < *before
     /// (or all pending disconnects if `before` is empty) to ScenarioEngine.
     void drain_disconnects(std::vector<RunSamples::DisconnectEvent> taken, std::optional<SimTime> before);
