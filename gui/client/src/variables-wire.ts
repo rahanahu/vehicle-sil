@@ -9,12 +9,14 @@ import {
   VariablePeer,
   VariablesState,
   WriteError,
+  WriteTargetRef,
   isObject,
 } from './variables-types';
 import { failedOutcome } from './write-outcome';
 
 const WRITE_OPTION_FIELDS = new Set([
   'instance',
+  'targets',
   'atMs',
   'late',
   'timeoutMs',
@@ -22,6 +24,165 @@ const WRITE_OPTION_FIELDS = new Set([
   'signal',
 ]);
 const WRITE_WAIT_OPTION_FIELDS = new Set(['timeoutMs', 'allowPausedWait', 'signal']);
+const FORBIDDEN_TARGET_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Returns true iff `value` is a valid `{ incarnation, connection_id }` write target reference. */
+export function isValidWriteTargetRef(value: unknown): value is WriteTargetRef {
+  if (!isObject(value)) return false;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== 2 ||
+    !Object.hasOwn(value, 'incarnation') ||
+    !Object.hasOwn(value, 'connection_id')
+  ) {
+    return false;
+  }
+  const incarnation = value['incarnation'];
+  const connectionId = value['connection_id'];
+  return (
+    typeof incarnation === 'string' &&
+    incarnation.length > 0 &&
+    typeof connectionId === 'number' &&
+    Number.isSafeInteger(connectionId) &&
+    connectionId >= 1
+  );
+}
+
+/** Value-copies a validated `WriteTargetRef`. */
+export function copyWriteTargetRef(target: WriteTargetRef): WriteTargetRef {
+  return { incarnation: target.incarnation, connection_id: target.connection_id };
+}
+
+/** Value-copies a validated per-peer `WriteTargetRef` map into a fresh plain object. */
+export function copyWriteTargets(
+  targets: Readonly<Record<string, WriteTargetRef>>,
+): Record<string, WriteTargetRef> {
+  const out: Record<string, WriteTargetRef> = {};
+  for (const [peer, ref] of Object.entries(targets)) {
+    Object.defineProperty(out, peer, {
+      value: copyWriteTargetRef(ref),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Validates an explicit `targets` map (and optional exact peer-key match against `expectedPeers`),
+ * returning a value-copied map or a `WriteError('refused', ..., 'invalid-argument')`.
+ */
+export function validateWriteTargetsMap(
+  targets: unknown,
+  expectedPeers?: readonly string[],
+): { readonly targets: Record<string, WriteTargetRef> } | { readonly error: WriteError } {
+  if (!isObject(targets)) {
+    return {
+      error: new WriteError(
+        'refused',
+        'options.targets must be an object mapping peer names to { incarnation, connection_id }',
+        'invalid-argument',
+      ),
+    };
+  }
+  const out: Record<string, WriteTargetRef> = {};
+  const providedPeers = Object.keys(targets);
+  for (const peer of providedPeers) {
+    if (peer.length === 0 || FORBIDDEN_TARGET_KEYS.has(peer)) {
+      return {
+        error: new WriteError(
+          'refused',
+          `options.targets contains an invalid peer name '${peer}'`,
+          'invalid-argument',
+        ),
+      };
+    }
+    const rawTarget = targets[peer];
+    if (!isValidWriteTargetRef(rawTarget)) {
+      return {
+        error: new WriteError(
+          'refused',
+          `options.targets['${peer}'] must have non-empty string incarnation and integer connection_id >= 1`,
+          'invalid-argument',
+        ),
+      };
+    }
+    Object.defineProperty(out, peer, {
+      value: copyWriteTargetRef(rawTarget),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  if (expectedPeers !== undefined) {
+    const expectedSet = new Set(expectedPeers);
+    for (const peer of expectedSet) {
+      if (!Object.hasOwn(out, peer)) {
+        return {
+          error: new WriteError(
+            'refused',
+            `options.targets is missing target identity for peer '${peer}'`,
+            'invalid-argument',
+          ),
+        };
+      }
+    }
+    for (const peer of providedPeers) {
+      if (!expectedSet.has(peer)) {
+        return {
+          error: new WriteError(
+            'refused',
+            `options.targets contains peer '${peer}' which is not present in writes`,
+            'invalid-argument',
+          ),
+        };
+      }
+    }
+  }
+  return { targets: out };
+}
+
+/** Captures `{ incarnation, connection_id }` for one peer from observed `VariablePeer[]`, or `null` if unavailable. */
+export function capturePeerTarget(
+  peers: readonly VariablePeer[],
+  peerName: string,
+): WriteTargetRef | null {
+  const peer = peers.find((p) => p.name === peerName);
+  if (!peer) return null;
+  if (
+    typeof peer.incarnation !== 'string' ||
+    peer.incarnation.length === 0 ||
+    typeof peer.connection_id !== 'number' ||
+    !Number.isSafeInteger(peer.connection_id) ||
+    peer.connection_id < 1
+  ) {
+    return null;
+  }
+  return { incarnation: peer.incarnation, connection_id: peer.connection_id };
+}
+
+/** Captures `{ incarnation, connection_id }` for every peer in `peerNames` from observed `VariablePeer[]`. */
+export function capturePeerTargets(
+  peers: readonly VariablePeer[],
+  peerNames: readonly string[],
+): { readonly targets: Record<string, WriteTargetRef> } | { readonly missingPeer: string } {
+  const out: Record<string, WriteTargetRef> = {};
+  for (const peerName of peerNames) {
+    if (Object.hasOwn(out, peerName)) continue;
+    const captured = capturePeerTarget(peers, peerName);
+    if (captured === null) {
+      return { missingPeer: peerName };
+    }
+    Object.defineProperty(out, peerName, {
+      value: captured,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return { targets: out };
+}
 
 export function isAbortSignalLike(value: unknown): value is AbortSignalLike {
   return (
@@ -45,6 +206,10 @@ export function validateWriteOptions(options: unknown): WriteError | null {
       `the options of write have ${unknown.join(', ')}, which write does not know: the fields are ${[...WRITE_OPTION_FIELDS].join(', ')}`,
       'unknown-field',
     );
+  }
+  if (options['targets'] !== undefined) {
+    const validatedTargets = validateWriteTargetsMap(options['targets']);
+    if ('error' in validatedTargets) return validatedTargets.error;
   }
   const atMs = options['atMs'];
   if (atMs !== undefined && (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs < 0)) {
@@ -196,6 +361,8 @@ export function readVariables(value: unknown, runId: string | null): VariablesSt
       name: p.name,
       connected: p.connected,
       step0_eligible: p.step0_eligible,
+      ...(p.incarnation !== undefined ? { incarnation: p.incarnation } : {}),
+      ...(p.connection_id !== undefined ? { connection_id: p.connection_id } : {}),
       variables,
     });
   }

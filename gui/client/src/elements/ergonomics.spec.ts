@@ -87,7 +87,10 @@ describe('<vsil-momentary>', () => {
     expect(btn.getAttribute('aria-pressed')).toBe('true');
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': true } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
 
     // Pointerup releases -> writes false
@@ -98,7 +101,10 @@ describe('<vsil-momentary>', () => {
     expect(el.dataset['pressed']).toBe('false');
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': false } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
     setCap.mockRestore();
   });
@@ -120,7 +126,10 @@ describe('<vsil-momentary>', () => {
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': 1 } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
 
     // Button blur releases and writes 0
@@ -128,7 +137,10 @@ describe('<vsil-momentary>', () => {
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': 0 } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
 
     // Enter + keyup
@@ -138,13 +150,19 @@ describe('<vsil-momentary>', () => {
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': 1 } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
     btn.dispatchEvent(new KeyboardEvent('keyup', { code: 'Enter', bubbles: true }));
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': 0 } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
   });
 
@@ -159,7 +177,10 @@ describe('<vsil-momentary>', () => {
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': true } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
 
     // pagehide triggers keepalive: true off write
@@ -167,7 +188,11 @@ describe('<vsil-momentary>', () => {
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': false } },
-      { keepalive: true, instance: 'test' },
+      {
+        keepalive: true,
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
 
     // Disconnect while pressed sends off write
@@ -177,13 +202,19 @@ describe('<vsil-momentary>', () => {
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': true } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
     el.remove();
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': false } },
-      { instance: 'test' },
+      {
+        instance: 'test',
+        targets: { Engine: { incarnation: 'inc-Engine', connection_id: 1 } },
+      },
     );
 
     // Paused without allow-while-paused disables control; with allow-while-paused enables it

@@ -409,6 +409,8 @@ export function createSmokeFront(smoke: SmokeState): Front {
                 name: 'E',
                 connected: true,
                 step0_eligible: true,
+                incarnation: 'inc-E',
+                connection_id: 1,
                 variables: variableInfos.map((v) => ({ ...v, availability: 'active' })),
               },
             ],

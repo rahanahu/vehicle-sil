@@ -64,6 +64,8 @@ function makeBusGateHello(runId: string, streamSeq = 1) {
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: [
               makeVariable('ecu.connected'),
               makeVariable('ecu.bus.CAN1.connected'),

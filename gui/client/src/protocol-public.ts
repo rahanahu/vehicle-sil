@@ -296,4 +296,5 @@ export type {
   WatchMessage,
   WriteAnswer,
   WriteScalarValue,
+  WriteTargetRef,
 } from './protocol';

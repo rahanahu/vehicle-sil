@@ -43,6 +43,7 @@ from .base import (
     StampStr,
     StepMs,
     TIME_COMMANDS,
+    UINT64_MAX,
     UniqueNameList,
     Utf8Str,
     _check_unique_names,
@@ -282,10 +283,17 @@ class StopSessionRequest(ContractModel):
 
 
 PeerWritesMap = Annotated[dict[StrictStr, Any], Field(json_schema_extra={"minProperties": 1})]
+WriteConnectionId = Annotated[StrictInt, Field(ge=1, le=UINT64_MAX)]
+
+
+class WriteTargetRef(ContractModel):
+    incarnation: NonEmptyStr
+    connection_id: WriteConnectionId
 
 
 class WritePayload(ContractModel):
     writes: Annotated[dict[StrictStr, PeerWritesMap], Field(json_schema_extra={"minProperties": 1})]
+    targets: Annotated[dict[StrictStr, WriteTargetRef], Field(json_schema_extra={"minProperties": 1})]
     at_ms: AtMs | None = None
     late: Annotated[LatePolicy, OmitOnly] = "reject"
 
@@ -309,6 +317,12 @@ class WritePayload(ContractModel):
             )
         return value
 
+    @model_validator(mode="after")
+    def _check_targets_match_writes(self) -> WritePayload:
+        if set(self.targets.keys()) != set(self.writes.keys()):
+            raise ValueError("targets must provide an incarnation and connection_id for every peer in writes")
+        return self
+
 
 class WriteRequest(WritePayload):
     run_id: NonEmptyStr
@@ -330,6 +344,7 @@ class StepAndReadRequest(ContractModel):
     step_ms: StepMs | None = None
     run_until_ms: AtMs | None = None
     writes: dict[StrictStr, dict[StrictStr, Any]] | None = None
+    targets: dict[StrictStr, WriteTargetRef] | None = None
     at_ms: AtMs | None = None
     late: Annotated[LatePolicy, OmitOnly] = "reject"
     read: dict[NonEmptyStr, NonEmptyStr | VariableRefInput] | None = None
@@ -383,6 +398,11 @@ class StepAndReadRequest(ContractModel):
             raise ValueError("specify exactly one of 'step_ms' or 'run_until_ms'")
         if self.at_ms is not None and not self.writes:
             raise ValueError("at_ms requires non-empty writes")
+        if self.writes:
+            if not self.targets or set(self.targets.keys()) != set(self.writes.keys()):
+                raise ValueError("targets must provide an incarnation and connection_id for every peer in writes")
+        elif self.targets is not None:
+            raise ValueError("targets requires non-empty writes")
         return self
 
 

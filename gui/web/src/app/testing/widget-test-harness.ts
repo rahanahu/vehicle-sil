@@ -88,7 +88,16 @@ export function engineProtocol(schema: object[]) {
         : state === 'failed'
           ? { state: 'failed', code: 'ended', peer: null, reason: null }
           : { state: 'ready' },
-    peers: [{ name: 'Engine', connected, step0_eligible: true, variables: schema }],
+    peers: [
+      {
+        name: 'Engine',
+        connected,
+        step0_eligible: true,
+        incarnation: 'inc-Engine',
+        connection_id: connected ? 1 : 0,
+        variables: schema,
+      },
+    ],
     peers_omitted: 0,
     variables_omitted: 0,
     operations: [],

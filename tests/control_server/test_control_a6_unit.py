@@ -753,6 +753,7 @@ class _A6MockServer:
                     server_version="vehicle-sil control v1",
                     vehicle_sil=vehicle_sil_control.__version__,
                     run=outer.run_id,
+                    features=["bound-write-v1"],
                 )
 
             def ListPeers(self, request: Any, context: Any) -> Any:
@@ -873,6 +874,21 @@ class _A6MockServer:
                 copied.CopyFrom(request)
                 with outer._lock:
                     outer.calls.append(("Write", copied, meta))
+                    seq = outer.next_write_seq
+                    outer.next_write_seq += 1
+                    outer.sent_writes[seq] = copied
+                if outer.on_write is not None:
+                    res = outer.on_write(request, context, outer)
+                    if res is not None:
+                        return res
+                return pb.WriteReply(seq=seq)
+
+            def WriteBound(self, request: Any, context: Any) -> Any:
+                meta = outer._check_run(context)
+                copied = pb.WriteRequest()
+                copied.CopyFrom(request)
+                with outer._lock:
+                    outer.calls.append(("WriteBound", copied, meta))
                     seq = outer.next_write_seq
                     outer.next_write_seq += 1
                     outer.sent_writes[seq] = copied
@@ -3342,7 +3358,7 @@ class Group6WaitUntilContractTest(_A6BaseTestCase):
         c = self._prepare_control(srv)
         got = c.wait_until("Engine", lambda v: True, timeout=scaled(2.0))
         self.assertEqual(got.peer, "Engine")
-        forbidden = {"GetTime", "Step", "RunUntil", "Pause", "Resume", "WaitPaused", "Watch", "Write"}
+        forbidden = {"GetTime", "Step", "RunUntil", "Pause", "Resume", "WaitPaused", "Watch", "Write", "WriteBound"}
         self.assertEqual(set(srv.rpc_names()) & forbidden, set())
         count_after_return = len(srv.rpc_names())
         # Verify zero background threads / subscriptions issuing extra RPCs after return.
@@ -3378,13 +3394,13 @@ class Group7RpcCountsExportsAndValidationTest(_A6BaseTestCase):
         self.assertTrue(op.ok)
         self.assertEqual(
             srv.rpc_names(),
-            ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+            ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
         )
         s_after_w = c.sample("Engine", at=ms(110))
         self.assertEqual(s_after_w.time, ms(110))
         self.assertEqual(
             srv.rpc_names(),
-            ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation", "GetSnapshot"],
+            ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation", "GetSnapshot"],
         )
 
         # 7c. Prepared `step_until` for n=3 steps: exact `S + 3 * (Step, WaitPaused, S)` (0 GetTime, 0 ListPeers)!

@@ -528,10 +528,10 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
                 "name": "engine.demand", "type": "real", "role": "input", "writable": True,
                 "unit": "%", "min": 0.0, "max": 100.0, "step": None, "description": "", "enum": None,
                 "availability": None,
-            }])], [])
+            }], connection_id=1)], [])
             sink.on_synced()
 
-        async def write(self, writes, at_ns, late, timeout):
+        async def write(self, writes, at_ns, late, timeout, *, targets=None):
             from vehicle_sil_gui.source import OperationInfo, TargetInfo
             self._last_peers = list(dict.fromkeys(w[0] for w in writes))
             return 1
@@ -597,8 +597,12 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
             }, 600)
             assert run.session.scenario_handed_over is True
             assert run.session.launcher_state["rev"] == 1
-            wrote = await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
-                                                "writes": {"Engine": {"engine.demand": 25}}})
+            wrote = await runs.write_variables({
+                "instance": "inst-1",
+                "run_id": started["run_id"],
+                "writes": {"Engine": {"engine.demand": 25}},
+                "targets": {"Engine": {"incarnation": "1", "connection_id": 1}},
+            })
             assert wrote == {
                 "run_id": started["run_id"],
                 "operation": 1,
@@ -1097,17 +1101,17 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
                     gate("ecu.bus.CAN1.connected"),
                     gate("ecu.bus.CAN1.tx"),
                     gate("ecu.bus.CAN1.rx"),
-                ]),
+                ], connection_id=1),
                 PeerInfo("Gateway", "1", True, [
                     gate("ecu.connected"),
                     gate("ecu.bus.ETH1.connected"),
                     gate("ecu.bus.ETH1.tx"),
                     gate("ecu.bus.ETH1.rx"),
-                ]),
+                ], connection_id=2),
             ], [])
             sink.on_synced()
 
-        async def write(self, writes, at_ns, late, timeout):
+        async def write(self, writes, at_ns, late, timeout, *, targets=None):
             self.recorded_writes.append(list(writes))
             seq = len(self.recorded_writes)
             counts: dict[str, int] = {}
@@ -1177,6 +1181,10 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
                             "ecu.bus.ETH1.tx": False,
                         },
                     },
+                    "targets": {
+                        "Engine": {"incarnation": "1", "connection_id": 1},
+                        "Gateway": {"incarnation": "1", "connection_id": 2},
+                    },
                 }
                 async with http.post(ts.make_url("/api/write"), headers=headers, json=payload) as r:
                     assert r.status == 200
@@ -1222,6 +1230,7 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
                     "instance": started["instance"],
                     "run_id": started["run_id"],
                     "writes": {"Engine": {"ecu.bus.CAN1.connected": False, "ecu.bus.CAN1.rx": "yes"}},
+                    "targets": {"Engine": {"incarnation": "1", "connection_id": 1}},
                 }
                 async with http.post(ts.make_url("/api/write"), headers=headers, json=bad_payload) as r:
                     assert r.status == 400

@@ -66,7 +66,7 @@ class _SnapshotSource:
     async def wait_queued(self, seq: int, timeout_s: float):
         return None
 
-    async def write(self, writes, at_ns, late, timeout_s):
+    async def write(self, writes, at_ns, late, timeout_s, *, targets=None):
         return 1
 
     async def close(self) -> None:

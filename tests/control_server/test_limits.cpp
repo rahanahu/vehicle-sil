@@ -167,6 +167,53 @@ TEST_CASE(control_server_bounds_writes_and_waiting_calls)
     CHECK(write(4) == grpc::StatusCode::OK);
     CHECK(write(5) == grpc::StatusCode::INVALID_ARGUMENT);
 
+    // WriteRequest.targets count and string lengths are bounded too.
+    {
+        grpc::ClientContext context;
+        v1::WriteRequest request;
+        auto* w = request.add_writes();
+        w->set_peer("P0");
+        w->set_name("x");
+        w->mutable_value()->set_d(1.0);
+        for (int i = 0; i < 5; ++i)
+        {
+            auto* t = request.add_targets();
+            t->set_peer("P" + std::to_string(i));
+            t->set_incarnation("inc");
+            t->set_connection_id(1);
+        }
+        v1::WriteReply reply;
+        CHECK(stub->Write(&context, request, &reply).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext context;
+        v1::WriteRequest request;
+        auto* w = request.add_writes();
+        w->set_peer("P0");
+        w->set_name("x");
+        w->mutable_value()->set_d(1.0);
+        auto* t = request.add_targets();
+        t->set_peer(std::string(257, 'P'));
+        t->set_incarnation("inc");
+        t->set_connection_id(1);
+        v1::WriteReply reply;
+        CHECK(stub->Write(&context, request, &reply).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+        grpc::ClientContext context;
+        v1::WriteRequest request;
+        auto* w = request.add_writes();
+        w->set_peer("P0");
+        w->set_name("x");
+        w->mutable_value()->set_d(1.0);
+        auto* t = request.add_targets();
+        t->set_peer("P0");
+        t->set_incarnation(std::string(257, 'i'));
+        t->set_connection_id(1);
+        v1::WriteReply reply;
+        CHECK(stub->Write(&context, request, &reply).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+
     // Two watches hold the two places for calls that wait.
     const auto watch = [&](grpc::ClientContext& context) {
         v1::WatchRequest request;
@@ -364,6 +411,10 @@ TEST_CASE(control_server_wait_operation_paused_timeout_diagnostic)
     w->set_peer("Engine");
     w->set_name("engine.throttle");
     w->mutable_value()->set_d(50.0);
+    auto* wt = write_req.add_targets();
+    wt->set_peer("Engine");
+    wt->set_incarnation("e1");
+    wt->set_connection_id(conn);
     v1::WriteReply write_reply;
     {
         grpc::ClientContext ctx;
@@ -471,7 +522,8 @@ TEST_CASE(control_server_wait_operation_paused_timeout_diagnostic)
         h.participant = "Engine";
         h.incarnation = "e1";
         h.schema.push_back(make_throttle_info());
-        no_time_server.hub().agent_connected(std::move(h), std::make_shared<HoldingLink>());
+        const auto no_time_conn = no_time_server.hub().agent_connected(std::move(h), std::make_shared<HoldingLink>());
+        write_req.mutable_targets(0)->set_connection_id(no_time_conn);
         v1::WriteReply wr;
         {
             grpc::ClientContext ctx;

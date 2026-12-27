@@ -898,7 +898,7 @@ class LaunchedTest(unittest.TestCase):
 
                 self.assertEqual(
                     write_rpcs,
-                    ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                    ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
                 )
                 self.assertEqual(sample_rpcs, ["GetSnapshot"])
                 self.assertEqual(s40.time, ms(40))
@@ -1273,6 +1273,118 @@ class LaunchedTest(unittest.TestCase):
             bk = reader.buckets(bucket_count=10)
             self.assertEqual(sum(b["count"] for b in bk["buckets"]), ret["retained_frames"])
 
+    def test_z_target_binding_and_acceptance_order(self):
+        """Real C++ control server: enforces target binding with zero fallback and applies
+        same-opportunity writes in acceptance order without trailing invalid pollution."""
+        from vehicle_sil_control._stubs import pb
+
+        c = self.c
+        t = c.low.wait_paused(timeout=60)
+        self.assertTrue(t.paused)
+        if t.holding:
+            t = c.sim.step(ms(10))
+        peers = {p.participant: p for p in c.peers()}
+        eng = peers["Engine"]
+        dash = peers["Dashboard"]
+        self.assertTrue(eng.incarnation and eng.connection_id >= 1)
+        self.assertTrue(dash.incarnation and dash.connection_id >= 1)
+        eng_live = (eng.incarnation, eng.connection_id)
+        dash_live = (dash.incarnation, dash.connection_id)
+
+        # 1. Exact stale-target repro (paused -> holding step(10ms) -> observe Engine -> stale target
+        #    ("stale", connection_id + 999) -> wait queued -> step(10ms) -> stays 20 -> 20 invalid).
+        before_sample = c.values("Engine")
+        self.assertIsNotNone(before_sample)
+        before_throttle = before_sample.values["engine.throttle"]
+        seq_stale_repro = c.low.submit_write(
+            {"Engine": {"engine.throttle": 66.0}},
+            targets={"Engine": ("stale", eng.connection_id + 999)},
+        )
+        op_stale_repro_q = c.low.wait(seq_stale_repro, until="queued")
+        self.assertEqual(op_stale_repro_q.targets[0].status, "invalid")
+        self.assertEqual(op_stale_repro_q.targets[0].applied_writes, 0)
+        c.sim.step(ms(10))
+        op_stale_repro_done = c.low.wait(seq_stale_repro)
+        self.assertEqual(op_stale_repro_done.targets[0].status, "invalid")
+        self.assertEqual(op_stale_repro_done.targets[0].applied_writes, 0)
+        self.assertEqual(c.values("Engine").values["engine.throttle"], before_throttle)
+
+        # 1b. Raw target-less WriteBound and Write both settle invalid with applied_writes=0 and zero fallback.
+        for raw_method in (c._stub.WriteBound, c._stub.Write):
+            raw_reply = raw_method(
+                pb.WriteRequest(
+                    writes=[pb.PeerWrite(peer="Engine", name="engine.throttle", value=pb.Value(d=88.0))],
+                ),
+                timeout=10.0,
+            )
+            raw_op = c.low.wait(raw_reply.seq)
+            self.assertTrue(raw_op.done)
+            self.assertEqual(raw_op.targets[0].status, "invalid")
+            self.assertEqual(raw_op.targets[0].applied_writes, 0)
+
+        # 1c. Happy-path valid target applies cleanly (throttle -> 66.0).
+        seq_happy = c.low.submit_write(
+            {"Engine": {"engine.throttle": 66.0}},
+            targets={"Engine": eng_live},
+        )
+        self.assertIn(c.low.wait(seq_happy, until="queued").targets[0].status, ("queued", "applied"))
+        c.sim.step(ms(10))
+        op_happy = c.low.wait(seq_happy)
+        self.assertEqual(op_happy.targets[0].status, "applied")
+        self.assertEqual(c.values("Engine").values["engine.throttle"], 66.0)
+
+        # 2. Partial batch {Dashboard: live, Engine: wrong incarnation} applies Dashboard and rejects Engine (stays 66.0).
+        seq_partial = c.low.submit_write(
+            {"Dashboard": {"ecu.connected": True}, "Engine": {"engine.throttle": 77.0}},
+            targets={"Dashboard": dash_live, "Engine": ("stale-incarnation", eng.connection_id)},
+        )
+        op_q = c.low.wait(seq_partial, until="queued")
+        q_by_peer = {tr.peer: tr for tr in op_q.targets}
+        self.assertEqual(q_by_peer["Engine"].status, "invalid")
+        self.assertEqual(q_by_peer["Engine"].applied_writes, 0)
+        self.assertIn(q_by_peer["Dashboard"].status, ("queued", "applied"))
+
+        # 3. Stale connection_id on live incarnation also settles invalid with applied_writes=0.
+        seq_stale_cid = c.low.submit_write(
+            {"Engine": {"engine.throttle": 55.0}},
+            targets={"Engine": (eng.incarnation, eng.connection_id + 999)},
+        )
+        op_stale_cid = c.low.wait(seq_stale_cid)
+        self.assertEqual(op_stale_cid.targets[0].status, "invalid")
+        self.assertEqual(op_stale_cid.targets[0].applied_writes, 0)
+
+        # Step once to settle Dashboard; Engine throttle must stay at 66.0 untouched by rejected writes.
+        t_after_partial = c.sim.step(ms(10))
+        op_partial_done = c.low.wait(seq_partial)
+        self.assertEqual({tr.peer: tr.status for tr in op_partial_done.targets}["Dashboard"], "applied")
+        self.assertEqual(c.values("Engine").values["engine.throttle"], 66.0)
+
+        # 4. Acceptance order at the same apply opportunity: 40 then 50, plus trailing invalid op (99) -> 50.
+        target_at = t_after_partial.now + ms(5)
+        seq_40 = c.low.submit_write({"Engine": {"engine.throttle": 40.0}}, at=target_at, targets={"Engine": eng_live})
+        seq_50 = c.low.submit_write({"Engine": {"engine.throttle": 50.0}}, at=target_at, targets={"Engine": eng_live})
+        seq_bad = c.low.submit_write(
+            {"Engine": {"engine.throttle": 99.0}},
+            at=target_at,
+            targets={"Engine": ("stale-trailing", eng.connection_id)},
+        )
+        self.assertLess(seq_40, seq_50)
+        self.assertLess(seq_50, seq_bad)
+        self.assertEqual(c.low.wait(seq_bad).targets[0].status, "invalid")
+        t_after_4 = c.sim.step(ms(10))
+        self.assertEqual(c.low.wait(seq_40).targets[0].status, "applied")
+        self.assertEqual(c.low.wait(seq_50).targets[0].status, "applied")
+        self.assertEqual(c.values("Engine").values["engine.throttle"], 50.0)
+
+        # 5. Reverse acceptance order at the next opportunity: 50 then 40 -> 40.
+        target_at2 = t_after_4.now + ms(5)
+        seq_r50 = c.low.submit_write({"Engine": {"engine.throttle": 50.0}}, at=target_at2, targets={"Engine": eng_live})
+        seq_r40 = c.low.submit_write({"Engine": {"engine.throttle": 40.0}}, at=target_at2, targets={"Engine": eng_live})
+        c.sim.step(ms(10))
+        self.assertEqual(c.low.wait(seq_r50).targets[0].status, "applied")
+        self.assertEqual(c.low.wait(seq_r40).targets[0].status, "applied")
+        self.assertEqual(c.values("Engine").values["engine.throttle"], 40.0)
+
 
 class ConversionTest(unittest.TestCase):
     """What the client makes of the server's messages, without a server."""
@@ -1526,9 +1638,44 @@ class ConversionTest(unittest.TestCase):
                     server_version="vehicle-sil control v1",
                     vehicle_sil=__version__,
                     run="r-enum",
+                    features=["bound-write-v1"],
+                )
+
+            def ListPeers(self, request, context):
+                return pb.ListPeersReply(
+                    peers=[
+                        pb.PeerInfo(
+                            participant="Vcu",
+                            incarnation="vcu-inc1",
+                            connected=True,
+                            has_agent=True,
+                            simulation_state="Running",
+                            virtual_time=True,
+                            step_ns=10_000_000,
+                            sample_period_ns=10_000_000,
+                            connection_id=1,
+                            schema=[
+                                pb.VariableInfo(
+                                    name="vcu.gear",
+                                    type=pb.VALUE_TYPE_ENUM,
+                                    causality=pb.CAUSALITY_INPUT,
+                                    items=[pb.EnumItem(name="P", value=0), pb.EnumItem(name="D", value=1)],
+                                ),
+                                pb.VariableInfo(name="vcu.speed", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+                                pb.VariableInfo(name="vcu.ok", type=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_INPUT),
+                                pb.VariableInfo(name="vcu.gain", type=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_INPUT),
+                                pb.VariableInfo(name="vcu.flag", type=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_INPUT),
+                                pb.VariableInfo(name="vcu.count", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+                            ],
+                        )
+                    ]
                 )
 
             def Write(self, request, context):
+                received.append(request)
+                return pb.WriteReply(seq=len(received))
+
+            def WriteBound(self, request, context):
                 received.append(request)
                 return pb.WriteReply(seq=len(received))
 
@@ -2351,13 +2498,38 @@ class ClientSdkUnitTest(unittest.TestCase):
                     server_version="vehicle-sil control v1",
                     vehicle_sil=vehicle_sil_control.__version__,
                     run="r-val",
+                    features=["bound-write-v1"],
                 )
 
             def GetTime(self, request, context):
                 time_requests.append(request)
                 return pb.TimeState(available=True, now_ns=ms(100).ns, paused=True, running=True, time_step_ns=ms(10).ns)
 
+            def ListPeers(self, request, context):
+                return pb.ListPeersReply(
+                    peers=[
+                        pb.PeerInfo(
+                            participant="Engine",
+                            incarnation="engine-inc1",
+                            connected=True,
+                            has_agent=True,
+                            simulation_state="Running",
+                            virtual_time=True,
+                            step_ns=10_000_000,
+                            sample_period_ns=10_000_000,
+                            connection_id=1,
+                            schema=[
+                                pb.VariableInfo(name="engine.throttle", type=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_INPUT),
+                            ],
+                        )
+                    ]
+                )
+
             def Write(self, request, context):
+                write_requests.append(request)
+                return pb.WriteReply(seq=len(write_requests))
+
+            def WriteBound(self, request, context):
                 write_requests.append(request)
                 return pb.WriteReply(seq=len(write_requests))
 
@@ -2449,6 +2621,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                     server_version="vehicle-sil control v1",
                     vehicle_sil=vehicle_sil_control.__version__,
                     run="r-wa",
+                    features=["bound-write-v1"],
                 )
 
             def ListPeers(self, request, context):
@@ -2500,6 +2673,14 @@ class ClientSdkUnitTest(unittest.TestCase):
                 copied.CopyFrom(request)
                 sent_requests[seq] = copied
                 calls.append(("Write", (request.at_ns if request.HasField("at_ns") else None, request.late)))
+                return pb.WriteReply(seq=seq)
+
+            def WriteBound(self, request, context):
+                seq = len(sent_requests) + 1
+                copied = pb.WriteRequest()
+                copied.CopyFrom(request)
+                sent_requests[seq] = copied
+                calls.append(("WriteBound", (request.at_ns if request.HasField("at_ns") else None, request.late)))
                 return pb.WriteReply(seq=seq)
 
             def RunUntil(self, request, context):
@@ -2590,14 +2771,14 @@ class ClientSdkUnitTest(unittest.TestCase):
             op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(1))
             self.assertTrue(op.ok)
             self.assertEqual(state_box["now_ns"], ms(10).ns)
-            self.assertIn(("Write", (1, pb.LATE_POLICY_REJECT)), calls)
+            self.assertIn(("WriteBound", (1, pb.LATE_POLICY_REJECT)), calls)
 
             # Second steady-state write makes 0 ListPeers and exactly 6 RPCs.
             calls.clear()
             op2 = c.write(updates={"Engine": {"engine.throttle": 55.0}}, step=ms(10))
             self.assertTrue(op2.ok)
-            self.assertEqual([n for n, _ in calls], ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"])
-            self.assertEqual(calls[1], ("Write", (ms(10).ns + 1, pb.LATE_POLICY_REJECT)))
+            self.assertEqual([n for n, _ in calls], ["GetTime", "WriteBound", "WaitOperation", "Step", "WaitPaused", "WaitOperation"])
+            self.assertEqual(calls[1], ("WriteBound", (ms(10).ns + 1, pb.LATE_POLICY_REJECT)))
 
             # Missing controller time_step fails preflight with no-time-step (0 Write).
             state_box["time_step_ns"] = 0
@@ -2619,8 +2800,8 @@ class ClientSdkUnitTest(unittest.TestCase):
             calls.clear()
             op_run = c.write(updates={"Engine": {"engine.throttle": 25.0}})
             self.assertTrue(op_run.ok)
-            self.assertEqual([n for n, _ in calls], ["GetTime", "Write", "WaitOperation"])
-            self.assertEqual(calls[1], ("Write", (None, pb.LATE_POLICY_APPLY_NEXT)))
+            self.assertEqual([n for n, _ in calls], ["GetTime", "WriteBound", "WaitOperation"])
+            self.assertEqual(calls[1], ("WriteBound", (None, pb.LATE_POLICY_APPLY_NEXT)))
             state_box["paused"] = True
 
             # Unavailable time control / ended simulation fail preflight before Write.
@@ -2650,8 +2831,8 @@ class ClientSdkUnitTest(unittest.TestCase):
             calls.clear()
             op0 = c.write(updates={"Engine": {"engine.throttle": 12.0}}, until=ms(0))
             self.assertTrue(op0.ok)
-            self.assertEqual([n for n, _ in calls], ["GetTime", "Write", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
-            self.assertEqual(calls[1], ("Write", (None, pb.LATE_POLICY_APPLY_NEXT)))
+            self.assertEqual([n for n, _ in calls], ["GetTime", "WriteBound", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
+            self.assertEqual(calls[1], ("WriteBound", (None, pb.LATE_POLICY_APPLY_NEXT)))
             self.assertTrue(state_box["running"] and not state_box["holding"])
 
             calls.clear()
@@ -2673,7 +2854,7 @@ class ClientSdkUnitTest(unittest.TestCase):
             op_u = c.write(updates={"Engine": {"engine.throttle": 16.0}}, until=ms(101))
             self.assertTrue(op_u.ok)
             self.assertEqual(state_box["now_ns"], ms(110).ns)
-            self.assertEqual(calls[1], ("Write", (ms(100).ns + 1, pb.LATE_POLICY_REJECT)))
+            self.assertEqual(calls[1], ("WriteBound", (ms(100).ns + 1, pb.LATE_POLICY_REJECT)))
 
     def test_snapshot_and_step_until_server_settle_contract(self):
         from concurrent import futures

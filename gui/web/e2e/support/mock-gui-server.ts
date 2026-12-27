@@ -47,6 +47,8 @@ export interface MockPeer {
   name: string;
   connected: boolean;
   step0Eligible?: boolean;
+  incarnation?: string;
+  connectionId?: number;
   variables: MockVarDef[];
 }
 
@@ -429,6 +431,8 @@ export class MockGuiServer {
         name: p.name,
         connected: p.connected,
         step0_eligible: p.step0Eligible ?? true,
+        incarnation: p.incarnation ?? `inc-${p.name}`,
+        connection_id: p.connectionId ?? (p.connected ? 1 : 0),
         variables: p.variables.map(fullVarDef),
       })),
       peers_omitted: 0,

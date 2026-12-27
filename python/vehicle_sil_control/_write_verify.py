@@ -118,6 +118,23 @@ def requests_match(sent_request: Any, reply_request: Any) -> Optional[str]:
                 return f"Operation.request write[{idx}] returned non-finite float value {rv!r}"
             if sv != rv:
                 return f"Operation.request write[{idx}] value {rv!r} does not match sent {sv!r}"
+    sent_targets = tuple(getattr(sent_request, "targets", ()))
+    reply_targets = tuple(getattr(reply_request, "targets", ()))
+    if len(sent_targets) != len(reply_targets):
+        return (
+            f"Operation.request target count {len(reply_targets)} does not match "
+            f"sent count {len(sent_targets)}"
+        )
+    for idx, (st, rt) in enumerate(zip(sent_targets, reply_targets)):
+        if (
+            st.peer != rt.peer
+            or st.incarnation != rt.incarnation
+            or int(st.connection_id) != int(rt.connection_id)
+        ):
+            return (
+                f"Operation.request target[{idx}] ({rt.peer!r}, {rt.incarnation!r}, {int(rt.connection_id)}) "
+                f"does not match sent ({st.peer!r}, {st.incarnation!r}, {int(st.connection_id)})"
+            )
     return None
 
 
@@ -473,6 +490,15 @@ def verify_low_operation_reply(
     req_late = int(raw_reply.request.late)
     if req_late not in (0, 1, 2):
         return f"operation {expected_seq} request has invalid late policy {req_late}"
+    seen_target_peers: set[str] = set()
+    for idx, rt in enumerate(getattr(raw_reply.request, "targets", ())):
+        if not rt.peer:
+            return f"operation {expected_seq} request target[{idx}] has empty peer name"
+        if rt.peer in seen_target_peers:
+            return f"operation {expected_seq} request contains duplicate target peer {rt.peer!r}"
+        seen_target_peers.add(rt.peer)
+        if int(rt.connection_id) < 0:
+            return f"operation {expected_seq} request target[{idx}] has negative connection_id {rt.connection_id}"
     req_at_ns = int(raw_reply.request.at_ns) if raw_reply.request.HasField("at_ns") else None
     req_late_is_reject = req_late != 2
 

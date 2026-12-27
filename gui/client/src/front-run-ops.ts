@@ -48,6 +48,7 @@ import {
   type StepAndReadResponse,
   type StepWriteOutcomeWire,
   type VariableRefInput,
+  type WriteTargetRef,
   buildRunSnapshotPath,
   buildStepAndReadPath,
   readRunSnapshotResponse,
@@ -55,7 +56,12 @@ import {
 } from './protocol';
 import { sameRunTarget, type RunTarget } from './session';
 import type { WriteValue } from './variable-state';
-import { type VariableRef, isAbortSignalLike } from './variables';
+import {
+  type VariableRef,
+  capturePeerTargets,
+  isAbortSignalLike,
+  validateWriteTargetsMap,
+} from './variables';
 import { normalizeOperationDetail } from './write-outcome';
 
 /** Default server timeout budget for `run.stepAndRead()` in milliseconds. */
@@ -75,6 +81,7 @@ const STEP_AND_READ_OPTION_FIELDS: ReadonlySet<string> = new Set([
   'stepMs',
   'runUntilMs',
   'writes',
+  'targets',
   'atMs',
   'late',
   'read',
@@ -995,6 +1002,27 @@ export function runStepAndRead<const O extends StepAndReadInput>(
     }
   }
 
+  const rawTargets = rawOptions['targets'];
+  let wireTargets: Record<string, WriteTargetRef> | undefined;
+  if (rawTargets !== undefined) {
+    if (wireWrites === undefined) {
+      return Promise.reject(
+        new ActionError('invalid-argument', 'options.targets requires non-empty writes', 'refused'),
+      );
+    }
+    const validatedTargets = validateWriteTargetsMap(rawTargets, Object.keys(wireWrites));
+    if ('error' in validatedTargets) {
+      return Promise.reject(
+        new ActionError(
+          validatedTargets.error.code ?? 'invalid-argument',
+          validatedTargets.error.message,
+          'refused',
+        ),
+      );
+    }
+    wireTargets = validatedTargets.targets;
+  }
+
   const atMs = rawOptions['atMs'];
   if (atMs !== undefined) {
     if (typeof atMs !== 'number' || !Number.isSafeInteger(atMs) || atMs < 0) {
@@ -1068,6 +1096,25 @@ export function runStepAndRead<const O extends StepAndReadInput>(
   const preCheckErr = checkStepPreSend();
   if (preCheckErr) return Promise.reject(preCheckErr);
 
+  // Capture per-peer target identity ONCE at invocation time (before acquiring compound lock /
+  // notifying subscribers, so a peer restart during lock acquisition cannot silently rebind).
+  if (wireWrites !== undefined && wireTargets === undefined) {
+    const captured = capturePeerTargets(
+      ctx.low.variables.state.get().peers,
+      Object.keys(wireWrites),
+    );
+    if ('missingPeer' in captured) {
+      return Promise.reject(
+        new ActionError(
+          'missing-target',
+          `cannot write to peer '${captured.missingPeer}': missing target identity (incarnation/connection_id)`,
+          'refused',
+        ),
+      );
+    }
+    wireTargets = captured.targets;
+  }
+
   const binder = clientVariableBinder(ctx.low);
   const compoundToken = binder ? binder.beginCompoundStep(ctx.target) : Symbol('compound-step');
   if (compoundToken === null) {
@@ -1107,7 +1154,7 @@ export function runStepAndRead<const O extends StepAndReadInput>(
   const body: StepAndReadRequest = {
     instance: ctx.target.instance,
     ...(hasStepMs ? { step_ms: stepMs as number } : { run_until_ms: runUntilMs as number }),
-    ...(wireWrites !== undefined ? { writes: wireWrites } : {}),
+    ...(wireWrites !== undefined ? { writes: wireWrites, targets: wireTargets! } : {}),
     ...(atMs !== undefined ? { at_ms: atMs as number } : {}),
     ...(late !== undefined ? { late: late as 'reject' | 'apply' } : {}),
     ...(wireRead !== undefined ? { read: wireRead } : {}),

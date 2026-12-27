@@ -79,7 +79,16 @@ export const makeVariablesSummary = (
     state,
     reason: null,
     initial: defaultInitial,
-    peers: peers.map((p) => ('step0_eligible' in p ? p : { step0_eligible: true, ...p })),
+    peers: peers.map((p) => {
+      const peerName = typeof p['name'] === 'string' && p['name'].length > 0 ? p['name'] : 'peer';
+      const connected = typeof p['connected'] === 'boolean' ? p['connected'] : true;
+      return {
+        step0_eligible: true,
+        incarnation: `inc-${peerName}`,
+        connection_id: connected ? 1 : 0,
+        ...p,
+      };
+    }),
     peers_omitted: 0,
     variables_omitted: 0,
     operations: [],

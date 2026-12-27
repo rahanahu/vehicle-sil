@@ -3503,3 +3503,225 @@ TEST_CASE(control_hub_bound_write_never_falls_back)
     CHECK_EQ(peer_b.level, 25.0);
     CHECK(peer_b.lamp);
 }
+
+TEST_CASE(control_hub_bound_write_peer_target_validates_incarnation_and_connection)
+{
+    Hub hub;
+    FakePeer peer_a("A", "a1", hub);
+    FakePeer peer_b("B", "b1", hub);
+    peer_a.level = 1.0;
+    peer_b.level = 7.0;
+    peer_a.connect();
+    peer_b.connect();
+    const ConnectionId conn_a = peer_a.connection;
+    const ConnectionId old_conn_b = peer_b.connection;
+
+    // Missing target, zero connection_id, empty incarnation, and wrong incarnation all settle as Invalid.
+    const auto check_rejected = [&](const std::map<std::string, PeerTarget>& expected) {
+        const auto seq = hub.write_bound_targets(req({{"B", "level", 99.0}}), expected);
+        const auto op = *hub.operation(seq);
+        CHECK(op.done());
+        const auto tb = target(op, "B");
+        CHECK(tb.status == TargetStatus::Invalid);
+        CHECK(!tb.reason.empty());
+        CHECK(tb.applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(!tb.failed_write.has_value());
+        {
+            const std::lock_guard lock(peer_b.link->mutex);
+            CHECK(peer_b.link->queue.empty());
+        }
+        CHECK_EQ(peer_b.level, 7.0);
+    };
+    check_rejected({});
+    check_rejected({{"B", PeerTarget{ConnectionId{0}, "b1"}}});
+    check_rejected({{"B", PeerTarget{old_conn_b, ""}}});
+    check_rejected({{"B", PeerTarget{old_conn_b, "b-other"}}});
+
+    // Reconnect same incarnation: old connection_id fails even with matching incarnation;
+    // sibling peer A in the same write proceeds and applies normally.
+    peer_b.connect();
+    const ConnectionId new_conn_b = peer_b.connection;
+    CHECK(new_conn_b != old_conn_b);
+    {
+        const auto seq = hub.write_bound_targets(
+            req({{"A", "level", 20.0}, {"B", "level", 88.0}}),
+            {{"A", PeerTarget{conn_a, "a1"}}, {"B", PeerTarget{old_conn_b, "b1"}}});
+        auto op = *hub.operation(seq);
+        CHECK(target(op, "A").status == TargetStatus::Sent);
+        CHECK(target(op, "B").status == TargetStatus::Invalid);
+        CHECK(target(op, "B").applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(!target(op, "B").failed_write.has_value());
+        {
+            const std::lock_guard lock(peer_b.link->mutex);
+            CHECK(peer_b.link->queue.empty());
+        }
+        peer_a.step(at(10ms));
+        peer_b.step(at(10ms));
+        op = *hub.operation(seq);
+        CHECK(op.done());
+        CHECK(target(op, "A").status == TargetStatus::Applied);
+        CHECK_EQ(peer_a.level, 20.0);
+        CHECK_EQ(peer_b.level, 7.0);
+    }
+
+    // Matching (incarnation, new_conn_b) succeeds.
+    {
+        const auto seq = hub.write_bound_targets(
+            req({{"B", "level", 33.0}}),
+            {{"B", PeerTarget{new_conn_b, "b1"}}});
+        CHECK(status_of(hub, seq, "B") == TargetStatus::Sent);
+        peer_b.step(at(20ms));
+        CHECK(status_of(hub, seq, "B") == TargetStatus::Applied);
+        CHECK_EQ(peer_b.level, 33.0);
+    }
+
+    // Bound command queued in outbox while an earlier send is in flight must be rejected as Invalid
+    // (never sent on the replacement link) if the same incarnation reconnects before flush pops it.
+    {
+        struct BlockingLink final : AgentLink
+        {
+            std::mutex m;
+            std::condition_variable cv;
+            bool entered = false;
+            bool release = false;
+            std::vector<Command> sent;
+            bool send(const Command& c) override
+            {
+                std::unique_lock lk(m);
+                sent.push_back(c);
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+                return true;
+            }
+        };
+        Hub race_hub;
+        Agent agent;
+        double level = 5.0;
+        agent.input("level", &level);
+        auto link1 = std::make_shared<BlockingLink>();
+        auto link2 = std::make_shared<BlockingLink>();
+        const ConnectionId c1 = race_hub.agent_connected(PeerHello{"B", "b1", agent.schema(), 16}, link1);
+
+        // Thread 1 starts send() on c1 and blocks inside link1->send().
+        std::uint64_t seq1 = 0;
+        std::thread t1([&] {
+            seq1 = race_hub.write_bound_targets(req({{"B", "level", 10.0}}), {{"B", PeerTarget{c1, "b1"}}});
+        });
+        {
+            std::unique_lock lk(link1->m);
+            CHECK(link1->cv.wait_for(lk, 5s, [&] { return link1->entered; }));
+        }
+
+        // Thread 2 queues a second bound write for c1 while entry.sending == true (stays in outbox).
+        const auto seq2 = race_hub.write_bound_targets(req({{"B", "level", 20.0}}), {{"B", PeerTarget{c1, "b1"}}});
+        CHECK(status_of(race_hub, seq2, "B") == TargetStatus::Sent);
+
+        // Same incarnation reconnects on link2 (new ConnectionId c2) before seq2 leaves outbox.
+        const ConnectionId c2 = race_hub.agent_connected(PeerHello{"B", "b1", agent.schema(), 16}, link2);
+        CHECK(c2 != c1);
+        {
+            const std::lock_guard lk(link1->m);
+            link1->release = true;
+            link1->cv.notify_all();
+        }
+        t1.join();
+        CHECK(seq1 != 0);
+
+        const auto op2 = *race_hub.operation(seq2);
+        CHECK(op2.done());
+        CHECK(target(op2, "B").status == TargetStatus::Invalid);
+        CHECK(target(op2, "B").applied_writes == std::optional<std::uint32_t>{0});
+        CHECK(!target(op2, "B").failed_write.has_value());
+        {
+            const std::lock_guard lk(link2->m);
+            CHECK(link2->sent.empty());
+        }
+    }
+}
+
+TEST_CASE(control_hub_write_bound_empty_braces_unambiguous_in_cpp20)
+{
+    Hub hub;
+    FakePeer peer_a("A", "a1", hub);
+    FakePeer peer_b("B", "b1", hub);
+    peer_a.level = 3.0;
+    peer_b.level = 4.0;
+    peer_a.connect();
+    peer_b.connect();
+
+    // Passing `{}` directly must compile unambiguously in C++20 for both write_bound and
+    // write_bound_targets, rejecting all targets as Invalid with applied_writes = 0 and 0 sends.
+    const auto seq1 = hub.write_bound(req({{"A", "level", 11.0}, {"B", "level", 22.0}}), {});
+    const auto seq2 = hub.write_bound_targets(req({{"A", "level", 33.0}, {"B", "level", 44.0}}), {});
+    CHECK(seq1 < seq2);
+    for (const auto seq : {seq1, seq2})
+    {
+        const auto op = *hub.operation(seq);
+        CHECK(op.done());
+        for (const char* name : {"A", "B"})
+        {
+            const auto t = target(op, name);
+            CHECK(t.status == TargetStatus::Invalid);
+            CHECK(!t.reason.empty());
+            CHECK(t.applied_writes == std::optional<std::uint32_t>{0});
+            CHECK(!t.failed_write.has_value());
+        }
+    }
+    {
+        const std::lock_guard lock_a(peer_a.link->mutex);
+        CHECK(peer_a.link->queue.empty());
+    }
+    {
+        const std::lock_guard lock_b(peer_b.link->mutex);
+        CHECK(peer_b.link->queue.empty());
+    }
+    CHECK_EQ(peer_a.level, 3.0);
+    CHECK_EQ(peer_b.level, 4.0);
+}
+
+TEST_CASE(control_hub_admit_bound_targets_splits_admission_from_flush)
+{
+    HubOptions opts;
+    opts.max_operations = 1;
+    Hub hub(opts);
+    FakePeer peer_a("A", "a1", hub);
+    peer_a.level = 1.0;
+    peer_a.connect();
+
+    // admit_bound_targets() allocates seq and captures snapshot without invoking AgentLink::send().
+    const auto admitted = hub.admit_bound_targets(
+        req({{"A", "level", 42.0}}),
+        {{"A", PeerTarget{peer_a.connection, "a1"}}});
+    CHECK(admitted.seq != 0);
+    CHECK_EQ(admitted.to_flush.size(), std::size_t{1});
+    CHECK(admitted.snapshot.has_value());
+    CHECK_EQ(admitted.snapshot->seq, admitted.seq);
+    CHECK(target(*admitted.snapshot, "A").status == TargetStatus::Sent);
+    {
+        const std::lock_guard lock(peer_a.link->mutex);
+        CHECK(peer_a.link->queue.empty());
+    }
+
+    hub.flush_admitted(admitted);
+    {
+        const std::lock_guard lock(peer_a.link->mutex);
+        CHECK_EQ(peer_a.link->queue.size(), std::size_t{1});
+    }
+    peer_a.step(at(10ms));
+    CHECK_EQ(peer_a.level, 42.0);
+    CHECK(status_of(hub, admitted.seq, "A") == TargetStatus::Applied);
+
+    // An immediate-invalid admitted write retains its snapshot even if evicted from operations_.
+    const auto bad1 = hub.admit_bound_targets(req({{"A", "level", 99.0}}), {});
+    const auto bad2 = hub.admit_bound_targets(req({{"A", "level", 98.0}}), {});
+    CHECK(!hub.operation(bad1.seq).has_value()); // evicted because max_operations == 1
+    CHECK(bad1.snapshot.has_value());
+    CHECK(bad1.snapshot->done());
+    CHECK(target(*bad1.snapshot, "A").status == TargetStatus::Invalid);
+    CHECK(target(*bad1.snapshot, "A").applied_writes == std::optional<std::uint32_t>{0});
+    CHECK(bad1.to_flush.empty());
+    CHECK(bad2.to_flush.empty());
+    hub.flush_admitted(bad1);
+    hub.flush_admitted(bad2);
+}

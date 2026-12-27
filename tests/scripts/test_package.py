@@ -990,10 +990,13 @@ class PackageModularizationTest(unittest.TestCase):
         omitted: set[str] = set()
         expose_manifest = False
         smoke_calls: list[str] = []
+        step_and_read_bodies: list[dict[str, object]] = []
         smoke_state: dict[str, object] = {
             "variables_state": "ready",
             "all_writes_applied": True,
             "speed_val": 1800,
+            "engine_incarnation": "inc-eng-1",
+            "engine_connection_id": 7,
         }
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1051,7 +1054,13 @@ class PackageModularizationTest(unittest.TestCase):
                             "variables": {
                                 "state": smoke_state["variables_state"],
                                 "initial": {"state": "ready"},
-                                "peers": [{"name": "Engine", "connected": True, "step0_eligible": True}],
+                                "peers": [{
+                                    "name": "Engine",
+                                    "incarnation": smoke_state["engine_incarnation"],
+                                    "connection_id": smoke_state["engine_connection_id"],
+                                    "connected": True,
+                                    "step0_eligible": True,
+                                }],
                             },
                         },
                     }
@@ -1064,8 +1073,7 @@ class PackageModularizationTest(unittest.TestCase):
 
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
-                if length:
-                    self.rfile.read(length)
+                raw_body = self.rfile.read(length) if length else b""
                 if self.path.startswith("/api/check"):
                     self.send_response(200)
                     self.end_headers()
@@ -1077,6 +1085,19 @@ class PackageModularizationTest(unittest.TestCase):
                     self.wfile.write(json.dumps({"run_id": "inst-1-1", "instance": "inst-1"}).encode())
                 elif self.path == "/api/runs/inst-1-1/step-and-read":
                     smoke_calls.append("step-and-read")
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    step_and_read_bodies.append(body)
+                    expected_targets = {
+                        "Engine": {
+                            "incarnation": smoke_state["engine_incarnation"],
+                            "connection_id": smoke_state["engine_connection_id"],
+                        }
+                    }
+                    if body.get("targets") != expected_targets:
+                        self.send_response(400)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"error": {"code": "invalid-field", "message": "targets mismatch"}}).encode())
+                        return
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(json.dumps({
@@ -1132,11 +1153,19 @@ class PackageModularizationTest(unittest.TestCase):
                 [*pkg_common.CLIENT_BUNDLES, chunk_rel, pkg_common.CLIENT_MANIFEST, "chunks/chunk-deadbeef.mjs"],
             )
             self.assertEqual(smoke_calls, ["run", "session", "step-and-read", "stop-session"])
+            self.assertEqual(len(step_and_read_bodies), 1)
+            self.assertEqual(
+                step_and_read_bodies[0].get("targets"),
+                {"Engine": {"incarnation": "inc-eng-1", "connection_id": 7}},
+            )
 
             # Control smoke failure cases must fail and still attempt stop-session cleanup.
             for label, override in (
                 ("variables_off", {"variables_state": "off"}),
                 ("variables_failed", {"variables_state": "failed"}),
+                ("missing_incarnation", {"engine_incarnation": ""}),
+                ("invalid_connection_id", {"engine_connection_id": 0}),
+                ("bool_connection_id", {"engine_connection_id": True}),
                 ("write_not_applied", {"all_writes_applied": False}),
                 ("speed_too_low", {"speed_val": 800}),
             ):

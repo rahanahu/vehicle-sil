@@ -20,7 +20,8 @@ import {
   validateVariableNumber,
   type WriteValue,
 } from './variable-state';
-import type { VariableInfo, VariableRef } from './variable-data-types';
+import type { VariableInfo, VariableRef, WriteTargetRef } from './variable-data-types';
+import { capturePeerTarget, copyWriteTargetRef } from './variables';
 import { Writable, type Readable } from './values';
 
 type InputRef = string | VariableRef;
@@ -53,6 +54,7 @@ interface Edit {
   readonly ref: VariableRef;
   readonly info: VariableInfo;
   readonly value: WriteValue;
+  readonly target: WriteTargetRef;
 }
 
 interface Draft {
@@ -148,11 +150,30 @@ export function ownedManualInputs(front: Front): ManualInputs {
     ) {
       return 'refused';
     }
-    if (typeof state !== 'object')
-      state = { pin, pausedAtNs: now.pausedAtNs, timeEpoch: now.timeEpoch, edits: new Map() };
+    const peerTarget = capturePeerTarget(low.variables.state.get().peers, ref.peer);
+    if (peerTarget === null) return 'refused';
     const key = keyOf(ref);
-    if (state.edits.get(key)?.value !== value) {
-      state.edits.set(key, { ref, info, value });
+    if (typeof state === 'object') {
+      for (const [existingKey, existingEdit] of state.edits) {
+        if (
+          existingKey !== key &&
+          existingEdit.ref.peer === ref.peer &&
+          (existingEdit.target.incarnation !== peerTarget.incarnation ||
+            existingEdit.target.connection_id !== peerTarget.connection_id)
+        ) {
+          return 'refused';
+        }
+      }
+    } else {
+      state = { pin, pausedAtNs: now.pausedAtNs, timeEpoch: now.timeEpoch, edits: new Map() };
+    }
+    const existing = state.edits.get(key);
+    if (
+      existing?.value !== value ||
+      existing.target.incarnation !== peerTarget.incarnation ||
+      existing.target.connection_id !== peerTarget.connection_id
+    ) {
+      state.edits.set(key, { ref, info, value, target: peerTarget });
       notify();
     }
     return 'staged';
@@ -238,15 +259,24 @@ export function ownedManualInputs(front: Front): ManualInputs {
       notify();
       if (batch !== null) {
         const writes: Record<string, Record<string, WriteValue>> = Object.create(null);
-        for (const { ref, value } of batch.edits.values()) {
+        const targets: Record<string, WriteTargetRef> = {};
+        for (const { ref, value, target: peerTarget } of batch.edits.values()) {
           writes[ref.peer] ??= Object.create(null) as Record<string, WriteValue>;
           writes[ref.peer]![ref.name] = value;
+          if (!Object.hasOwn(targets, ref.peer)) {
+            Object.defineProperty(targets, ref.peer, {
+              value: copyWriteTargetRef(peerTarget),
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+          }
         }
         queued = await enqueueFrontVariables(
           low,
           writes,
           checkBatch,
-          undefined,
+          { targets },
           target,
           undefined,
           true,
@@ -299,6 +329,9 @@ export function ownedManualInputs(front: Front): ManualInputs {
         const variable = front.variable(resolved);
         const { info, can_write: canWrite } = variable.get();
         if (!canWrite || !info || !acceptsValue(info, value)) return false;
+        if (capturePeerTarget(low.variables.state.get().peers, resolved.peer) === null) {
+          return false;
+        }
         variable.writeLatest(value, { target: pin.target, signal: scope.signal });
       }
       return true;

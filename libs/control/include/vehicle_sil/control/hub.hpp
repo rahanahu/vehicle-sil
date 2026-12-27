@@ -123,12 +123,36 @@ struct PeerWrite
     std::optional<std::string> item{};
 };
 
+/// Target identity carried on OperationRequest::targets (echoed in OperationResult::request).
+struct WriteTarget
+{
+    std::string peer;
+    std::string incarnation{};
+    ConnectionId connection_id = 0;
+
+    friend bool operator==(const WriteTarget&, const WriteTarget&) = default;
+};
+
+/// Expected live peer identity for Hub::write_bound_targets() and Hub::admit_bound_targets()
+/// (both boot generation and connection ID).
+struct PeerTarget
+{
+    ConnectionId connection_id = 0;
+    std::string incarnation{};
+
+    PeerTarget() = default;
+    PeerTarget(ConnectionId conn, std::string inc) : connection_id(conn), incarnation(std::move(inc)) {}
+
+    friend bool operator==(const PeerTarget&, const PeerTarget&) = default;
+};
+
 struct OperationRequest
 {
     std::vector<PeerWrite> writes;
     std::optional<SimTime> at{};
     LatePolicy late = LatePolicy::Reject;
     std::string client{}; ///< who asked (for the record)
+    std::vector<WriteTarget> targets{}; ///< per-peer target bindings supplied with the request
 };
 
 /// Where the part of an operation for one peer stands.
@@ -199,6 +223,15 @@ struct OperationResult
     OperationRequest request;
     std::vector<TargetResult> targets; ///< one per peer, in the order the peers first appear
     [[nodiscard]] bool done() const noexcept;
+};
+
+/// Result of Hub::admit_bound_targets(): the operation is admitted under Hub::mutex_ without
+/// calling AgentLink::send() yet; pass to Hub::flush_admitted() outside any caller lock.
+struct AdmittedWrite
+{
+    std::uint64_t seq = 0;
+    std::vector<std::string> to_flush;
+    std::optional<OperationResult> snapshot;
 };
 
 /// What a subscriber receives. Peers, operations, values and the availability are kept as the
@@ -518,6 +551,16 @@ public:
     /// failed_write empty) without sending to its link, while other target peers proceed normally.
     /// `expected` is borrowed only for the duration of this call and is never stored.
     std::uint64_t write_bound(OperationRequest request, const std::map<std::string, ConnectionId>& expected);
+    /// Same as write_bound() above, additionally requiring a non-empty `incarnation` matching the
+    /// peer's live boot generation alongside its non-zero `connection_id` under the hub's lock.
+    std::uint64_t write_bound_targets(OperationRequest request, const std::map<std::string, PeerTarget>& expected);
+    /// Admits a target-bound write under Hub::mutex_ (allocates seq, validates targets, enqueues
+    /// into outboxes, records the operation, and captures an immediate post-intake snapshot)
+    /// without calling flush() / AgentLink::send(). Call flush_admitted() outside caller locks.
+    AdmittedWrite admit_bound_targets(OperationRequest request, const std::map<std::string, PeerTarget>& expected);
+    /// Flushes outboxes for the peers returned by admit_bound_targets(), releasing Hub::mutex_
+    /// around AgentLink::send().
+    void flush_admitted(const AdmittedWrite& admitted);
     [[nodiscard]] std::optional<OperationResult> operation(std::uint64_t seq) const;
     /// Waits until no target of `seq` is Sent any more, e.g. before resuming a paused simulation.
     /// @returns the operation then (check that every target is Queued or final as wanted), or
@@ -647,6 +690,7 @@ private:
         Command command;         ///< kept until it is sent
         std::uint32_t writes = 0;      ///< of the command (which is not kept)
         bool writes_parameter = false; ///< one of them is for a parameter
+        ConnectionId bound_connection = 0; ///< non-zero for write_bound(): send only on this exact connection
         ConnectionId handed_to = 0; ///< the connection whose link took it
     };
     struct Operation
@@ -684,8 +728,12 @@ private:
     void disconnect_locked(ConnectionId id, std::shared_ptr<AgentLink>& old_link);
     /// Commands still in the outbox (never handed to the link) become Invalid.
     void drop_outbox(PeerEntry& entry, const std::string& reason);
-    /// Shared implementation of write() (expected == nullptr) and write_bound() (expected != nullptr).
-    std::uint64_t write_impl(OperationRequest request, const std::map<std::string, ConnectionId>* expected);
+    /// Drops only bound outbox commands whose `bound_connection` differs from `live_connection`.
+    void drop_mismatched_bound_outbox(PeerEntry& entry, ConnectionId live_connection, const std::string& reason);
+    /// Shared admission implementation of write(), write_bound(), write_bound_targets(), and
+    /// admit_bound_targets() (never calls flush() / AgentLink::send()).
+    AdmittedWrite admit_impl(OperationRequest request, const std::map<std::string, ConnectionId>* expected_connections,
+                             const std::map<std::string, PeerTarget>* expected_targets);
     /// Sends what the peer's outbox holds, one command at a time, releasing `lock` around send().
     void flush(const std::string& participant, std::unique_lock<std::mutex>& lock);
 

@@ -139,6 +139,7 @@ export type {
   VariableRefInput,
   WriteAnswer,
   WriteScalarValue,
+  WriteTargetRef,
 } from './server-http';
 
 export {

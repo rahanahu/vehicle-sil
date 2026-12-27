@@ -93,6 +93,7 @@ const std::vector<RpcRule>& rpc_rules()
         {kControlService, "ListPeers", Role::Viewer, Effect::Read, false, "list peers"},
         {kControlService, "GetValues", Role::Viewer, Effect::Read, false, "read values"},
         {kControlService, "Write", Role::Operator, Effect::Write, true, "write"},
+        {kControlService, "WriteBound", Role::Operator, Effect::Write, true, "write"},
         {kControlService, "GetOperation", Role::Viewer, Effect::Read, false, "read operations"},
         {kControlService, "WaitOperation", Role::Viewer, Effect::Read, false, "wait for operations"},
         {kControlService, "Watch", Role::Viewer, Effect::Read, false, "watch"},

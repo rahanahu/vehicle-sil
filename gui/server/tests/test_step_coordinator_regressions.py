@@ -128,6 +128,8 @@ class _RegressionSource:
         at_ns: int | None,
         late: str,
         timeout_s: float,
+        *,
+        targets=None,
     ) -> int:
         self.write_calls.append((list(writes), at_ns, late, timeout_s))
         if self.write_entered is not None:
@@ -340,7 +342,7 @@ async def _setup_run(
             virtual_time=True,
             step_ns=10 * MS,
             sample_period_ns=10 * MS,
-        ),
+         connection_id=1,),
         *(extra_peers or ()),
     ]
     src.sink.on_peers(peers, [])
@@ -430,7 +432,7 @@ def test_null_start_point_and_missing_epoch_refused_while_zero_is_valid() -> Non
                 {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 20}},
+                    "writes": {"Engine": {"engine.throttle": 20}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "timeout_ms": 150,
                 },
             )
@@ -514,7 +516,7 @@ def test_stop_requested_and_stopping_phase_refuse_step_with_latest_epoch() -> No
                 {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 30}},
+                    "writes": {"Engine": {"engine.throttle": 30}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "timeout_ms": 150,
                 },
             )
@@ -544,7 +546,7 @@ def test_stop_requested_and_stopping_phase_refuse_step_with_latest_epoch() -> No
                 {
                     "instance": inst2,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 30}},
+                    "writes": {"Engine": {"engine.throttle": 30}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "timeout_ms": 150,
                 },
             )
@@ -584,7 +586,7 @@ def test_observed_future_pause_reservation_refused_before_write_and_runner_refus
                 {
                     "instance": inst,
                     "step_ms": 1,
-                    "writes": {"Engine": {"engine.throttle": 42}},
+                    "writes": {"Engine": {"engine.throttle": 42}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "timeout_ms": 150,
                 },
             )
@@ -648,7 +650,7 @@ def test_observed_future_pause_reservation_refused_before_write_and_runner_refus
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 55}},
+                        "writes": {"Engine": {"engine.throttle": 55}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     },
                 )
             )
@@ -987,11 +989,11 @@ def test_pre_step_baseline_diff_semantics_and_no_cross_tab_history_leak() -> Non
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
             src.sink.on_peers(
-                [PeerInfo("Engine", "e1", False, _ENGINE_SCHEMA, virtual_time=True, step_ns=10 * MS, sample_period_ns=10 * MS)],
+                [PeerInfo("Engine", "e1", False, _ENGINE_SCHEMA, virtual_time=True, step_ns=10 * MS, sample_period_ns=10 * MS, connection_id=1)],
                 [],
             )
             src.sink.on_peers(
-                [PeerInfo("Engine", "e1", True, _ENGINE_SCHEMA, virtual_time=True, step_ns=10 * MS, sample_period_ns=10 * MS)],
+                [PeerInfo("Engine", "e1", True, _ENGINE_SCHEMA, virtual_time=True, step_ns=10 * MS, sample_period_ns=10 * MS, connection_id=1)],
                 [],
             )
             src.samples["Engine"] = ListSample("e1", 60 * MS, 12, [0.0, 960.0])
@@ -1034,7 +1036,7 @@ def test_pre_step_read_does_not_increment_quarantine_and_zero_rpc_for_empty_or_u
                 virtual_time=True,
                 step_ns=10 * MS,
                 sample_period_ns=10 * MS,
-            )
+             connection_id=1,)
             run_id, inst, fake_run, src = await _setup_run(
                 env, sources, paused_at_ms=0, holding=False, time_epoch=1, extra_peers=[slow_peer]
             )
@@ -1203,7 +1205,7 @@ def test_stage7_repause_epoch_divergence_rejected_and_post_freeze_immutable() ->
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 40}},
+                        "writes": {"Engine": {"engine.throttle": 40}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "read": {"rpm": "Engine.engine.speed"},
                     },
                 )
@@ -1266,7 +1268,7 @@ def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> 
                 virtual_time=True,
                 step_ns=10 * MS,
                 sample_period_ns=10 * MS,
-            )
+             connection_id=1,)
             run_id, inst, fake_run, src = await _setup_run(
                 env, sources, paused_at_ms=0, holding=False, time_epoch=1, extra_peers=[dash_peer]
             )
@@ -1277,7 +1279,7 @@ def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> 
             normal_write = asyncio.create_task(
                 env.client.post(
                     "api/write",
-                    {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 25}}},
+                    {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 25}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                 )
             )
             try:
@@ -1300,7 +1302,7 @@ def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> 
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Dashboard": {"dash.mode": 2}},
+                        "writes": {"Dashboard": {"dash.mode": 2}}, "targets": {"Dashboard": {"incarnation": "d1", "connection_id": 1}},
                         "timeout_ms": 150,
                     },
                 )
@@ -1357,7 +1359,7 @@ def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> 
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
             cw_fwd, ew_fwd = await env.client.post(
                 "api/write",
-                {"run_id": run_id, "instance": inst, "writes": {"Dashboard": {"dash.mode": 3}}},
+                {"run_id": run_id, "instance": inst, "writes": {"Dashboard": {"dash.mode": 3}}, "targets": {"Dashboard": {"incarnation": "d1", "connection_id": 1}}},
             )
             assert cw_fwd == 409 and ew_fwd["error"]["code"] == "step-in-progress"
             cs_dup, es_dup = await env.client.post(
@@ -1382,7 +1384,7 @@ def test_reverse_order_write_conflict_blocks_step_while_queued_allows_step() -> 
             src.write_error = SourceError("refused", "rejected by hub")
             cf, _ = await env.client.post(
                 "api/write",
-                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 15}}},
+                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 15}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
             )
             assert cf == 400
             src.write_error = None
@@ -1429,7 +1431,7 @@ def test_real_tcp_disconnect_blocks_stage4_launch_records_once_and_preserves_nex
                 {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 45}},
+                    "writes": {"Engine": {"engine.throttle": 45}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "timeout_ms": 200,
                 },
             )
@@ -1459,7 +1461,7 @@ def test_real_tcp_disconnect_blocks_stage4_launch_records_once_and_preserves_nex
                 {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 55}},
+                    "writes": {"Engine": {"engine.throttle": 55}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "timeout_ms": 200,
                 },
             )
@@ -1489,7 +1491,7 @@ def test_real_tcp_disconnect_blocks_stage4_launch_records_once_and_preserves_nex
                 {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 65}},
+                    "writes": {"Engine": {"engine.throttle": 65}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "read": {"rpm": "Engine.engine.speed"},
                     "timeout_ms": 200,
                 },
@@ -1550,7 +1552,7 @@ def test_single_owner_task_skips_stage7_on_tcp_disconnect_and_bounds_write_deadl
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 20}},
+                        "writes": {"Engine": {"engine.throttle": 20}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "timeout_ms": 250,
                     },
                 )
@@ -1850,7 +1852,7 @@ def test_five_fault_injection_outcomes_unknown_detail_and_stage8_partial() -> No
             t3 = asyncio.create_task(
                 env.client.post(
                     f"api/runs/{run_id}/step-and-read",
-                    {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 20}}},
+                    {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 20}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                 )
             )
             await _wait_for(lambda: len(fake_run.time_commands) == 1)
@@ -1874,7 +1876,7 @@ def test_five_fault_injection_outcomes_unknown_detail_and_stage8_partial() -> No
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 30}},
+                        "writes": {"Engine": {"engine.throttle": 30}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "read": {"rpm": "Engine.engine.speed"},
                     },
                 )
@@ -1921,7 +1923,7 @@ def test_five_fault_injection_outcomes_unknown_detail_and_stage8_partial() -> No
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 40}},
+                        "writes": {"Engine": {"engine.throttle": 40}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "read": {"rpm": "Engine.engine.speed"},
                     },
                 )
@@ -2343,7 +2345,7 @@ def test_stage8_individual_read_operation_timeout_returns_partial_while_deadline
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 40}},
+                        "writes": {"Engine": {"engine.throttle": 40}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "read": {"rpm": "Engine.engine.speed"},
                         "timeout_ms": 10_000,
                     },
@@ -2384,7 +2386,7 @@ def test_stage8_individual_read_operation_timeout_returns_partial_while_deadline
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 50}},
+                        "writes": {"Engine": {"engine.throttle": 50}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "timeout_ms": 120,
                     },
                 )
@@ -2476,7 +2478,7 @@ def test_step_and_read_write_outcome_key_collision_peer_nested() -> None:
             virtual_time=True,
             step_ns=10 * MS,
             sample_period_ns=10 * MS,
-        )
+         connection_id=1,)
         async with _tcp_gui(sources=sources) as env:
             run_id, inst, fake_run, src = await _setup_run(
                 env,
@@ -2534,7 +2536,7 @@ def test_step_and_read_write_outcome_key_collision_peer_nested() -> None:
                         "writes": {
                             "Engine": {"engine.throttle": 10},
                             "Engine.engine": {"throttle": 20},
-                        },
+                        }, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}, "Engine.engine": {"incarnation": "ee1", "connection_id": 1}},
                     },
                 )
             )
@@ -2572,7 +2574,7 @@ def test_step_and_read_write_outcome_key_collision_peer_nested() -> None:
                         "writes": {
                             "Engine.engine": {"throttle": 20},
                             "Engine": {"engine.throttle": 10},
-                        },
+                        }, "targets": {"Engine.engine": {"incarnation": "ee1", "connection_id": 1}, "Engine": {"incarnation": "e1", "connection_id": 1}},
                     },
                 )
             )
@@ -2608,7 +2610,7 @@ def test_step_and_read_write_outcome_key_collision_peer_nested() -> None:
                     "writes": {
                         "Engine": {"engine.throttle": 10},
                         "Engine.engine": {"throttle": 20},
-                    },
+                    }, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}, "Engine.engine": {"incarnation": "ee1", "connection_id": 1}},
                 },
             )
             assert cw3 == 200, (cw3, bw3)
@@ -2651,7 +2653,7 @@ def test_step_and_read_write_outcome_key_collision_peer_nested() -> None:
                     "writes": {
                         "Engine.engine": {"throttle": 20},
                         "Engine": {"engine.throttle": 10},
-                    },
+                    }, "targets": {"Engine.engine": {"incarnation": "ee1", "connection_id": 1}, "Engine": {"incarnation": "e1", "connection_id": 1}},
                 },
             )
             assert cw4 == 200, (cw4, bw4)
@@ -2755,7 +2757,7 @@ def test_step_and_read_staged_operation_seq_overflow_rejected_before_side_effect
                 {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 55}},
+                    "writes": {"Engine": {"engine.throttle": 55}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     "staged_operation_seq": 18_446_744_073_709_551_616,
                     "timeout_ms": 250,
                 },
@@ -2816,7 +2818,7 @@ def test_step_and_read_sent_write_projected_as_unknown_not_queued() -> None:
             src.wait_queued_error = SourceError("timeout", "DEADLINE_EXCEEDED: wait for queued timed out")
             cw, bw = await env.client.post(
                 "api/write",
-                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 45}}},
+                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 45}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
             )
             src.wait_queued_error = None
             assert cw == 504, (cw, bw)
@@ -2876,7 +2878,7 @@ def test_step_and_read_sent_write_projected_as_unknown_not_queued() -> None:
             # 3. Control: genuine queued write (done=False, target.status="queued") remains ok / queued.
             cw_ok, bw_ok = await env.client.post(
                 "api/write",
-                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 60}}, "at_ms": 100},
+                {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 60}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}, "at_ms": 100},
             )
             assert cw_ok == 200, (cw_ok, bw_ok)
             queued_seq = bw_ok["operation"]
@@ -2990,7 +2992,7 @@ def test_stage3_create_task_window_interrupts_block_write_and_report_unmutated()
                     body: dict[str, Any] = {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 25}},
+                        "writes": {"Engine": {"engine.throttle": 25}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                     }
                     if with_read:
                         body["read"] = {"rpm": "Engine.engine.speed"}
@@ -3086,7 +3088,7 @@ def test_stage3_writing_lock_wait_interrupts_block_write_and_report_unmutated() 
                                 {
                                     "instance": inst,
                                     "step_ms": 10,
-                                    "writes": {"Engine": {"engine.throttle": 35}},
+                                    "writes": {"Engine": {"engine.throttle": 35}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                                 },
                             )
                         )
@@ -3176,7 +3178,7 @@ def test_stage3_pre_dispatch_real_tcp_disconnect_blocks_write_and_releases_slot(
                 body: dict[str, Any] = {
                     "instance": inst,
                     "step_ms": 10,
-                    "writes": {"Engine": {"engine.throttle": 40}},
+                    "writes": {"Engine": {"engine.throttle": 40}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                 }
                 if with_read:
                     body["read"] = {"rpm": "Engine.engine.speed"}
@@ -3211,7 +3213,7 @@ def test_stage3_pre_dispatch_real_tcp_disconnect_blocks_write_and_releases_slot(
                 _reader, writer, conns = await _open_raw_step_post(
                     env,
                     run_id,
-                    {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 42}}},
+                    {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 42}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                 )
                 await _wait_for(
                     lambda: env.server.runs.step_coord.active_step is not None
@@ -3257,7 +3259,7 @@ def test_stage3_pre_dispatch_deadline_expiry_blocks_write_and_reports_unmutated(
                         {
                             "instance": inst,
                             "step_ms": 10,
-                            "writes": {"Engine": {"engine.throttle": 12}},
+                            "writes": {"Engine": {"engine.throttle": 12}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                             "timeout_ms": 5000,
                         },
                     )
@@ -3290,7 +3292,7 @@ def test_stage3_pre_dispatch_deadline_expiry_blocks_write_and_reports_unmutated(
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 13}},
+                        "writes": {"Engine": {"engine.throttle": 13}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "timeout_ms": 60,
                     },
                 )
@@ -3319,7 +3321,7 @@ def test_stage3_pre_dispatch_deadline_expiry_blocks_write_and_reports_unmutated(
                         {
                             "instance": inst,
                             "step_ms": 10,
-                            "writes": {"Engine": {"engine.throttle": 14}},
+                            "writes": {"Engine": {"engine.throttle": 14}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                             "timeout_ms": 5000,
                         },
                     )
@@ -3373,7 +3375,7 @@ def test_stage3_post_dispatch_interrupts_preserve_mutated_true_and_single_record
                 req = asyncio.create_task(
                     env.client.post(
                         f"api/runs/{run_id}/step-and-read",
-                        {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 50}}},
+                        {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 50}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                     )
                 )
                 await asyncio.wait_for(src.write_entered.wait(), timeout=2.0)
@@ -3415,7 +3417,7 @@ def test_stage3_post_dispatch_interrupts_preserve_mutated_true_and_single_record
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 51}},
+                        "writes": {"Engine": {"engine.throttle": 51}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "timeout_ms": 80,
                     },
                 )
@@ -3452,7 +3454,7 @@ def test_stage3_post_dispatch_interrupts_preserve_mutated_true_and_single_record
                 req = asyncio.create_task(
                     env.client.post(
                         f"api/runs/{run_id}/step-and-read",
-                        {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 52}}},
+                        {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 52}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                     )
                 )
                 await asyncio.wait_for(src.wait_queued_entered.wait(), timeout=2.0)
@@ -3498,7 +3500,7 @@ def test_stage3_post_dispatch_interrupts_preserve_mutated_true_and_single_record
                     {
                         "instance": inst,
                         "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 53}},
+                        "writes": {"Engine": {"engine.throttle": 53}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                         "timeout_ms": 80,
                     },
                 )
@@ -3547,7 +3549,7 @@ def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusio
                     req_int = asyncio.create_task(
                         env.client.post(
                             f"api/runs/{run_id}/step-and-read",
-                            {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 10}}},
+                            {"instance": inst, "step_ms": 10, "writes": {"Engine": {"engine.throttle": 10}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                         )
                     )
                     await _wait_for(
@@ -3576,7 +3578,7 @@ def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusio
                         {
                             "instance": inst,
                             "step_ms": 10,
-                            "writes": {"Engine": {"engine.throttle": 25}},
+                            "writes": {"Engine": {"engine.throttle": 25}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
                             "read": {"rpm": "Engine.engine.speed"},
                         },
                     )
@@ -3584,7 +3586,7 @@ def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusio
                 await asyncio.wait_for(src.snapshot_entered.wait(), timeout=2.0)
                 c_excl1, b_excl1 = await peer_client.post(
                     "api/write",
-                    {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 99}}},
+                    {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 99}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                 )
                 assert c_excl1 == 409 and b_excl1["error"]["code"] == "step-in-progress", (c_excl1, b_excl1)
                 src.snapshot_gate.set()
@@ -3624,7 +3626,7 @@ def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusio
                 req_w = asyncio.create_task(
                     env.client.post(
                         "api/write",
-                        {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 30}}},
+                        {"run_id": run_id, "instance": inst, "writes": {"Engine": {"engine.throttle": 30}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}}},
                     )
                 )
                 await asyncio.wait_for(src.write_entered.wait(), timeout=2.0)
@@ -3685,7 +3687,7 @@ def test_parse_read_refs_dual_format_and_known_dotted_peer_omission_not_missing(
             )
             assert src.sink is not None
             src.sink.on_peers([
-                PeerInfo("ecu.left", "l1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
+                PeerInfo("ecu.left", "l1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True, connection_id=1),
             ], [])
             src.samples["ecu.left"] = ListSample("l1", 0, 1, [800])
 
