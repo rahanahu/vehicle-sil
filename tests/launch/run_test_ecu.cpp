@@ -125,6 +125,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -662,18 +663,28 @@ public:
                 ++step_count_;
             });
         }
-        if (for_run && !exit_before_start_file_.empty())
-        {
-            pre_start_exit_watcher_ = std::thread([this] {
-                if (wait_for_file(exit_before_start_file_, &stop_watchers_))
-                {
-                    std::_Exit(exit_before_start_file_code_);
-                }
-            });
-        }
         if (for_run && exit_before_start_)
         {
             std::_Exit(*exit_before_start_);
+        }
+        if (for_run && (!exit_before_start_file_.empty() || !exit_on_file_.empty() ||
+                        !drop_control_on_file_.empty() || !clean_stop_on_file_.empty()))
+        {
+            // Peer destroys step callbacks after Peer::stop() and before runtime_ and agent_,
+            // whereas emplaced objects (TestEcu) are destroyed last. Anchoring watcher teardown
+            // here joins all watcher threads and releases own_control while ParticipantRuntime
+            // and EcuAgent are still alive.
+            ecu.on_step([shutdown = std::make_shared<WatcherShutdown>(watchers_)](vehicle_sil::SimTime) {});
+        }
+        if (for_run && !exit_before_start_file_.empty())
+        {
+            watchers_->pre_start_exit_watcher = std::thread(
+                [file = exit_before_start_file_, code = exit_before_start_file_code_, watchers = watchers_] {
+                    if (wait_for_file(file, &watchers->stop_watchers))
+                    {
+                        std::_Exit(code);
+                    }
+                });
         }
         if (for_run && !drop_control_on_file_.empty() && peer_ != nullptr)
         {
@@ -682,7 +693,7 @@ public:
             {
                 vehicle_sil::control_silkit::AgentTransportOptions transport_opts;
                 transport_opts.step = peer_->runtime().virtual_time_step();
-                own_control_.emplace(*agent, peer_->runtime(), transport_opts);
+                watchers_->own_control.emplace(*agent, peer_->runtime(), transport_opts);
             }
         }
         if (for_run && exit_on_stop_ && peer_ != nullptr)
@@ -756,42 +767,45 @@ public:
             }
             if (!exit_on_file_.empty())
             {
-                exit_watcher_ = std::thread([this] {
-                    if (wait_for_file(exit_on_file_, &stop_watchers_))
-                    {
-                        std::_Exit(exit_on_file_code_);
-                    }
-                });
+                watchers_->exit_watcher =
+                    std::thread([file = exit_on_file_, code = exit_on_file_code_, watchers = watchers_] {
+                        if (wait_for_file(file, &watchers->stop_watchers))
+                        {
+                            std::_Exit(code);
+                        }
+                    });
             }
-            if (!drop_control_on_file_.empty() && own_control_.has_value())
+            if (!drop_control_on_file_.empty() && watchers_->own_control.has_value())
             {
-                control_drop_watcher_ = std::thread([this] {
-                    if (wait_for_file(drop_control_on_file_, &stop_watchers_))
-                    {
+                watchers_->control_drop_watcher = std::thread(
+                    [file = drop_control_on_file_, done_file = drop_control_done_file_, watchers = watchers_] {
+                        if (wait_for_file(file, &watchers->stop_watchers))
                         {
-                            const std::lock_guard lock(own_control_mu_);
-                            own_control_.reset();
+                            {
+                                const std::lock_guard lock(watchers->own_control_mu);
+                                watchers->own_control.reset();
+                            }
+                            if (!done_file.empty())
+                            {
+                                write_path_atomic(vehicle_sil::process::path_from_utf8(done_file), "dropped\n");
+                            }
                         }
-                        if (!drop_control_done_file_.empty())
-                        {
-                            write_path_atomic(vehicle_sil::process::path_from_utf8(drop_control_done_file_),
-                                              "dropped\n");
-                        }
-                    }
-                });
+                    });
             }
             if (!clean_stop_on_file_.empty() && peer_ != nullptr)
             {
-                clean_stop_watcher_ = std::thread([this] {
-                    if (wait_for_file(clean_stop_on_file_, &stop_watchers_))
-                    {
-                        if (clean_stop_exit_zero_)
+                vehicle_sil::ParticipantRuntime* const runtime = &peer_->runtime();
+                watchers_->clean_stop_watcher = std::thread(
+                    [file = clean_stop_on_file_, exit_zero = clean_stop_exit_zero_, runtime, watchers = watchers_] {
+                        if (wait_for_file(file, &watchers->stop_watchers))
                         {
-                            g_clean_stop_exit_zero.store(true, std::memory_order_release);
+                            if (exit_zero)
+                            {
+                                g_clean_stop_exit_zero.store(true, std::memory_order_release);
+                            }
+                            runtime->request_stop("test clean stop");
                         }
-                        peer_->request_stop("test clean stop");
-                    }
-                });
+                    });
             }
         });
         ecu.every(10ms, [this](vehicle_sil::SimTime now) {
@@ -855,27 +869,7 @@ public:
 
     ~TestEcu()
     {
-        stop_watchers_.store(true, std::memory_order_release);
-        if (pre_start_exit_watcher_.joinable())
-        {
-            pre_start_exit_watcher_.join();
-        }
-        if (exit_watcher_.joinable())
-        {
-            exit_watcher_.join();
-        }
-        if (control_drop_watcher_.joinable())
-        {
-            control_drop_watcher_.join();
-        }
-        if (clean_stop_watcher_.joinable())
-        {
-            clean_stop_watcher_.join();
-        }
-        {
-            const std::lock_guard lock(own_control_mu_);
-            own_control_.reset();
-        }
+        watchers_->shutdown();
         if (ran_ && linger_ > 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(linger_));
@@ -974,6 +968,58 @@ private:
         pending_writes_.clear();
     }
 
+    struct WatcherResources
+    {
+        std::atomic<bool> stop_watchers{false};
+        std::thread pre_start_exit_watcher;
+        std::thread exit_watcher;
+        std::thread control_drop_watcher;
+        std::thread clean_stop_watcher;
+        std::mutex own_control_mu;
+        std::optional<vehicle_sil::control_silkit::AgentTransport> own_control;
+
+        void shutdown() noexcept
+        {
+            stop_watchers.store(true, std::memory_order_release);
+            if (pre_start_exit_watcher.joinable())
+            {
+                pre_start_exit_watcher.join();
+            }
+            if (exit_watcher.joinable())
+            {
+                exit_watcher.join();
+            }
+            if (control_drop_watcher.joinable())
+            {
+                control_drop_watcher.join();
+            }
+            if (clean_stop_watcher.joinable())
+            {
+                clean_stop_watcher.join();
+            }
+            const std::lock_guard lock(own_control_mu);
+            own_control.reset();
+        }
+
+        ~WatcherResources()
+        {
+            shutdown();
+        }
+    };
+
+    struct WatcherShutdown
+    {
+        std::shared_ptr<WatcherResources> resources;
+
+        ~WatcherShutdown()
+        {
+            if (resources)
+            {
+                resources->shutdown();
+            }
+        }
+    };
+
     std::string name_;
     vehicle_sil::Peer* peer_ = nullptr;
     bool pid_ = false;
@@ -994,13 +1040,7 @@ private:
     std::string drop_control_done_file_;
     std::string clean_stop_on_file_;
     bool clean_stop_exit_zero_ = false;
-    std::atomic<bool> stop_watchers_{false};
-    std::thread pre_start_exit_watcher_;
-    std::thread exit_watcher_;
-    std::thread control_drop_watcher_;
-    std::thread clean_stop_watcher_;
-    std::mutex own_control_mu_;
-    std::optional<vehicle_sil::control_silkit::AgentTransport> own_control_;
+    std::shared_ptr<WatcherResources> watchers_ = std::make_shared<WatcherResources>();
     std::string grandchild_;
     std::string detached_stdout_holder_;
     long long exit_at_ = -1;
