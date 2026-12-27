@@ -58,6 +58,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <sys/types.h>
 #endif
@@ -1320,6 +1321,24 @@ void terminate_helper_process(long pid, [[maybe_unused]] unsigned code = 7)
 #endif
 }
 
+void wait_helper_exit_before_release(long pid)
+{
+    CHECK(pid > 0);
+#ifdef _WIN32
+    CHECK(eventually([pid] { return !vehicle_sil::test::process_alive(pid); }, 15s));
+#else
+    // On POSIX, kill(pid, 0) still succeeds while an exited child remains a zombie; waiting for
+    // ESRCH confirms RunWatch's proc.poll() has already reaped the child and entered
+    // ReapingFailed before HeldUnconfirmedPeer::stop() completes communication ready.
+    CHECK(eventually(
+        [pid] {
+            errno = 0;
+            return ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH;
+        },
+        15s));
+#endif
+}
+
 struct HeldUnconfirmedPeer
 {
     std::atomic<bool> comm_ready{false};
@@ -1838,11 +1857,13 @@ TEST_CASE(run_late_join_failed_start_note_late_maps_and_stopped_slot_rollback)
                 }
                 return false;
             }, 15s));
+            terminate_helper_process(standby_pid, 3);
+            wait_helper_exit_before_release(standby_pid);
             held_standby.stop();
         }
-        terminate_helper_process(standby_pid, 3);
         const PeerStartOutcome start_out = pending.wait_outcome(15s);
         CHECK(start_out.completion == PeerStartCompletion::Failed);
+        CHECK(!start_out.reap_unconfirmed);
     }
 
     // 2. Stop Base cooperatively (enabled: true, Ending::Stopped, stopped_cooperatively == true,
@@ -1878,11 +1899,13 @@ TEST_CASE(run_late_join_failed_start_note_late_maps_and_stopped_slot_rollback)
                 }
                 return false;
             }, 15s));
+            terminate_helper_process(restart_pid, 4);
+            wait_helper_exit_before_release(restart_pid);
             held_base.stop();
         }
-        terminate_helper_process(restart_pid, 4);
         const PeerStartOutcome restart_out = pending.wait_outcome(15s);
         CHECK(restart_out.completion == PeerStartCompletion::Failed);
+        CHECK(!restart_out.reap_unconfirmed);
     }
 
     finish_operator_stop_with_no_errors(h, watch_guard);
@@ -2210,9 +2233,10 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
                 }
                 return false;
             }, 15s));
+            terminate_helper_process(pid, static_cast<unsigned>(exit_code));
+            wait_helper_exit_before_release(pid);
             held.stop();
         }
-        terminate_helper_process(pid, static_cast<unsigned>(exit_code));
         const PeerStartOutcome out = pending.wait_outcome(15s);
         CHECK(out.completion == PeerStartCompletion::Failed);
         CHECK(!out.reap_unconfirmed);
