@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -50,14 +51,44 @@ constexpr std::int64_t kNanosPerMilli = 1'000'000;
     return SimTime{} + std::chrono::milliseconds(ms);
 }
 
-[[nodiscard]] inline bool applies_before_stop(SimTime at, SimDuration step, const std::optional<SimTime>& stop) noexcept
+/// Smallest `first_step_ns + n * period_ns` (`n >= 0`) strictly greater than `from_exclusive_ns`,
+/// checked against `cap` (`first_step_ns >= 0`, `period_ns > 0`, `cap >= 0`).
+/// `from_exclusive_ns` may be negative (e.g. -1 at start), returning `first_step_ns` if `<= cap`.
+[[nodiscard]] inline std::optional<std::int64_t> checked_first_step_after_ns(
+    std::int64_t from_exclusive_ns, std::int64_t first_step_ns, std::int64_t period_ns,
+    std::int64_t cap = std::numeric_limits<std::int64_t>::max()) noexcept
+{
+    if (first_step_ns < 0 || period_ns <= 0 || cap < 0)
+    {
+        return std::nullopt;
+    }
+    if (from_exclusive_ns < first_step_ns)
+    {
+        return first_step_ns <= cap ? std::optional<std::int64_t>(first_step_ns) : std::nullopt;
+    }
+    const std::int64_t rem = (from_exclusive_ns - first_step_ns) % period_ns;
+    const std::int64_t add = period_ns - rem;
+    return parallel_conflict::checked_add(from_exclusive_ns, add, cap);
+}
+
+/// True when `t_ns` falls on the ECU step grid `first_step_ns + n * period_ns` (`n >= 0`).
+[[nodiscard]] inline bool is_on_step_grid_ns(std::int64_t t_ns, std::int64_t first_step_ns,
+                                             std::int64_t period_ns) noexcept
+{
+    return first_step_ns >= 0 && period_ns > 0 && t_ns >= first_step_ns &&
+           (t_ns - first_step_ns) % period_ns == 0;
+}
+
+[[nodiscard]] inline bool applies_before_stop(SimTime at, SimDuration step, SimTime first_step,
+                                              const std::optional<SimTime>& stop) noexcept
 {
     if (!stop)
     {
         return true;
     }
-    const auto remainder = to_ns(at) % step.count();
-    return at + SimDuration(remainder == 0 ? 0 : step.count() - remainder) < *stop;
+    const auto applied = parallel_conflict::checked_step_at_or_after(
+        to_ns(at), to_ns(first_step), step.count(), std::numeric_limits<std::int64_t>::max());
+    return applied.has_value() && *applied < to_ns(*stop);
 }
 
 /// Marks in-flight steps Unfinished and clears nominal start/end on NotRun steps when the
@@ -135,11 +166,50 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
     return 0;
 }
 
+/// Non-owning view of optional per-participant actual first step times for `noexcept` upper-bound checks.
+struct FirstStepLookup
+{
+    const std::vector<EnginePeer>* peers = nullptr;
+    const std::vector<std::optional<SimTime>>* steps = nullptr;
+
+    [[nodiscard]] bool has_source() const noexcept { return peers != nullptr || steps != nullptr; }
+
+    [[nodiscard]] std::optional<std::int64_t> first_step_ns(const Scenario& scenario,
+                                                            std::size_t var_index) const noexcept
+    {
+        if (var_index >= scenario.variables.size())
+        {
+            return std::nullopt;
+        }
+        const std::size_t participant = scenario.variables[var_index].participant;
+        if (peers != nullptr)
+        {
+            if (participant >= peers->size() || !(*peers)[participant].first_step.has_value())
+            {
+                return std::nullopt;
+            }
+            const std::int64_t ns = to_ns(*(*peers)[participant].first_step);
+            return ns >= 0 ? std::optional<std::int64_t>(ns) : std::nullopt;
+        }
+        if (steps != nullptr)
+        {
+            if (participant >= steps->size() || !(*steps)[participant].has_value())
+            {
+                return std::nullopt;
+            }
+            const std::int64_t ns = to_ns(*(*steps)[participant]);
+            return ns >= 0 ? std::optional<std::int64_t>(ns) : std::nullopt;
+        }
+        return std::int64_t{0};
+    }
+};
+
 /// True when `step` anchored at `abs_start_ns` keeps its nominal end and every active
 /// write/overlay/motion's reflected ECU apply time within `parallel_conflict::kMaxNanos`.
-[[nodiscard]] inline bool step_fits_within_max_time(const Scenario& scenario, const ScenarioStep& step,
-                                                    std::int64_t abs_start_ns,
-                                                    std::optional<SimDuration> fallback_tick = std::nullopt) noexcept
+[[nodiscard]] inline bool step_fits_within_max_time(
+    const Scenario& scenario, const ScenarioStep& step, std::int64_t abs_start_ns,
+    std::optional<SimDuration> fallback_tick = std::nullopt, FirstStepLookup first_steps = {},
+    bool require_observed_first_step = true, std::optional<SimTime> stop_at = std::nullopt) noexcept
 {
     if (abs_start_ns < 0 || abs_start_ns > parallel_conflict::kMaxNanos)
     {
@@ -150,18 +220,34 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
         const auto len_ns = parallel_conflict::checked_mul(step.skipped_ms, kNanosPerMilli);
         return len_ns && parallel_conflict::checked_add(abs_start_ns, *len_ns).has_value();
     }
+    const auto check_target_at = [&](std::size_t var_index, std::int64_t req_ns) noexcept -> bool {
+        const auto first_ns = first_steps.first_step_ns(scenario, var_index);
+        if (!first_ns)
+        {
+            return !require_observed_first_step;
+        }
+        const std::int64_t period = participant_effective_step_ns(scenario, var_index, fallback_tick);
+        if (period <= 0)
+        {
+            return !first_steps.has_source() || *first_ns <= parallel_conflict::kMaxNanos;
+        }
+        if (stop_at && !applies_before_stop(SimTime{SimDuration{req_ns}}, SimDuration{period},
+                                            SimTime{SimDuration{*first_ns}}, stop_at))
+        {
+            return true;
+        }
+        return parallel_conflict::checked_step_at_or_after(req_ns, *first_ns, period).has_value();
+    };
     for (const ScenarioWrite& w : step.writes)
     {
-        const std::int64_t period = participant_effective_step_ns(scenario, w.variable, fallback_tick);
-        if (period > 0 && !parallel_conflict::checked_reflect(abs_start_ns, period))
+        if (!check_target_at(w.variable, abs_start_ns))
         {
             return false;
         }
     }
     for (const ScenarioOverlay& ov : step.overlays)
     {
-        const std::int64_t period = participant_effective_step_ns(scenario, ov.variable, fallback_tick);
-        if (period > 0 && !parallel_conflict::checked_reflect(abs_start_ns, period))
+        if (!check_target_at(ov.variable, abs_start_ns))
         {
             return false;
         }
@@ -178,10 +264,7 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
         {
             return false;
         }
-        const std::int64_t period = participant_effective_step_ns(scenario, m.variable, fallback_tick);
-        if (period > 0 &&
-            (!parallel_conflict::checked_reflect(abs_start_ns, period) ||
-             !parallel_conflict::checked_reflect(*end_ns, period)))
+        if (!check_target_at(m.variable, abs_start_ns) || !check_target_at(m.variable, *end_ns))
         {
             return false;
         }
@@ -209,7 +292,8 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
 /// leaf write/motion's reflected ECU apply time within `parallel_conflict::kMaxNanos`.
 [[nodiscard]] inline bool parallel_group_fits_within_max_time(
     const Scenario& scenario, const ScenarioParallelGroup& grp, std::int64_t group_start_ns,
-    std::optional<SimDuration> fallback_tick = std::nullopt) noexcept
+    std::optional<SimDuration> fallback_tick = std::nullopt, FirstStepLookup first_steps = {},
+    bool require_observed_first_step = true, std::optional<SimTime> stop_at = std::nullopt) noexcept
 {
     if (group_start_ns < 0 || group_start_ns > parallel_conflict::kMaxNanos)
     {
@@ -232,7 +316,8 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
             return false;
         }
         const auto leaf_ns = parallel_conflict::checked_add(group_start_ns, *off_ns);
-        if (!leaf_ns || !step_fits_within_max_time(scenario, scenario.steps[entry.leaf_index], *leaf_ns, fallback_tick))
+        if (!leaf_ns || !step_fits_within_max_time(scenario, scenario.steps[entry.leaf_index], *leaf_ns, fallback_tick,
+                                                   first_steps, require_observed_first_step, stop_at))
         {
             return false;
         }

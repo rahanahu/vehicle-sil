@@ -270,10 +270,18 @@ struct ScenarioRun
 /// past `config::kMaxMillis` or invalid arguments.
 [[nodiscard]] std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept;
 
+struct EnginePeer;
+
 /// True when anchoring `scenario` at `origin` keeps every nominal time (end_ms, steps, parallel
 /// groups) AND every active write/motion's reflected ECU apply time within `config::kMaxMillis`.
 /// Shared by static/dynamic preparation, dynamic post-alignment origin checks, and post-wait checks.
 [[nodiscard]] bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept;
+
+/// Same check using each participant's observed actual first step from `peers` (in the order of
+/// `Scenario::participants`). Returns false if any active write, overlay, or motion targets a
+/// participant whose `first_step` is unobserved or invalid (< 0 or > `config::kMaxMillis`).
+[[nodiscard]] bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin,
+                                                 const std::vector<EnginePeer>& peers) noexcept;
 
 /// What the engine writes through (the run: the hub; a test: a model).
 class ScenarioPort
@@ -302,6 +310,11 @@ struct EnginePeer
     bool connected = false;
     /// The variables its agent offers, in the order of its samples' values.
     std::vector<control::VariableInfo> schema{};
+    /// Observed virtual time of this participant's actual first simulation step, or empty if not
+    /// observed yet. Defaults to known 0 for participants starting at virtual time 0; callers
+    /// handling late-joining or restarted participants supply the observed first step for the
+    /// current generation, or `std::nullopt` when unobserved (never silently replaced with 0).
+    std::optional<SimTime> first_step = SimTime{};
 };
 
 /// Runs one scenario. Not thread safe: one caller at a time.
@@ -628,6 +641,13 @@ private:
     void fail_grid_write(SimTime at, std::string message, TimelineFailure failure, const ScenarioOverlay* dither);
     /// The step of the variable's ECU (the controller's, if that is not known).
     [[nodiscard]] SimDuration step_of(std::size_t variable) const;
+    /// Valid non-negative first step time in nanoseconds for `variable`'s participant, or empty
+    /// if unobserved or negative.
+    [[nodiscard]] std::optional<std::int64_t> variable_first_step_ns(std::size_t variable) const noexcept;
+    /// True if a write to `variable` at `at` applies before `stop_at_` (or no `stop_at_` is set).
+    [[nodiscard]] bool applies_before_stop(SimTime at, std::size_t variable) const noexcept;
+    /// True if `t` falls on `variable`'s ECU step grid (`first_step + n * step`, `n >= 0`).
+    [[nodiscard]] bool is_on_variable_step(SimTime t, std::size_t variable) const noexcept;
     /// The ECU step that applies a write targeting `variable` at virtual time `at` (`at` itself
     /// when the participant has no declared step).
     [[nodiscard]] SimTime variable_applied_step(SimTime at, std::size_t variable) const;
@@ -711,6 +731,7 @@ private:
     std::vector<bool> participants_read_; ///< participants whose samples scenario conditions or motions read
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
+    std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<Variable> variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> samples_; ///< per participant, not looked at yet
     std::vector<std::deque<std::shared_ptr<const control::AvailabilitySnapshot>>> availabilities_; ///< per participant

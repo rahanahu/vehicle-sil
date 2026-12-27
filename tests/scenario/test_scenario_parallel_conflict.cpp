@@ -695,3 +695,156 @@ TEST_CASE(scenario_parallel_conflict_invalid_and_overflow)
         CHECK_EQ(r2.error_item, std::size_t{89});
     }
 }
+
+TEST_CASE(scenario_parallel_conflict_first_step_reflection)
+{
+    // Independent brute-force oracle for f + n * P (n >= 0).
+    const auto oracle_step = [](std::int64_t t, std::int64_t f, std::int64_t p) {
+        if (t <= f)
+        {
+            return f;
+        }
+        std::int64_t cur = f;
+        while (cur < t)
+        {
+            cur += p;
+        }
+        return cur;
+    };
+
+    // 1. Offset first_step=805ms, P=100ms, G=900ms: 0ms (900->905) vs 5ms (905->905) -> Certain!
+    {
+        const std::vector<Span> spans{
+            {0, 0, 0, 0, 100 * kMs, 1, 805 * kMs},
+            {0, 1, 5 * kMs, 5 * kMs, 100 * kMs, 2, 805 * kMs},
+        };
+        const ScanResult r = scan_parent_conflicts(spans, 900 * kMs, 0);
+        CHECK(r.error == ScanResult::Error::None);
+        CHECK_EQ(r.hits.size(), std::size_t{1});
+        CHECK(r.hits[0].verdict == Verdict::Certain);
+        CHECK_EQ(r.hits[0].first_item, std::size_t{1});
+        CHECK_EQ(r.hits[0].second_item, std::size_t{2});
+        CHECK(r.hits[0].common_apply_ns == 905 * kMs);
+        CHECK(r.hits[0].suggested_next_start_ns == 6 * kMs);
+    }
+
+    // 2. Non-conflicting with first_step=805ms: 0ms (900->905) vs 6ms (906->1005) -> Safe.
+    {
+        const std::vector<Span> spans{
+            {0, 0, 0, 0, 100 * kMs, 1, 805 * kMs},
+            {0, 1, 6 * kMs, 6 * kMs, 100 * kMs, 2, 805 * kMs},
+        };
+        const ScanResult r = scan_parent_conflicts(spans, 900 * kMs, 0);
+        CHECK(r.error == ScanResult::Error::None);
+        CHECK(r.hits.empty());
+    }
+
+    // 3. t < f collision: G=100ms, f=805ms, P=100ms, 0ms (100->805) vs 500ms (600->805) -> Certain.
+    {
+        const std::vector<Span> spans{
+            {0, 0, 0, 0, 100 * kMs, 1, 805 * kMs},
+            {0, 1, 500 * kMs, 500 * kMs, 100 * kMs, 2, 805 * kMs},
+        };
+        const ScanResult r = scan_parent_conflicts(spans, 100 * kMs, 0);
+        CHECK(r.error == ScanResult::Error::None);
+        CHECK_EQ(r.hits.size(), std::size_t{1});
+        CHECK(r.hits[0].verdict == Verdict::Certain);
+        CHECK(r.hits[0].common_apply_ns == 805 * kMs);
+        CHECK(r.hits[0].suggested_next_start_ns == 706 * kMs);
+    }
+
+    // 4. t < f vs t = f + 1: G=100ms, f=805ms, P=100ms, 0ms (100->805) vs 706ms (806->905) -> Safe.
+    {
+        const std::vector<Span> spans{
+            {0, 0, 0, 0, 100 * kMs, 1, 805 * kMs},
+            {0, 1, 706 * kMs, 706 * kMs, 100 * kMs, 2, 805 * kMs},
+        };
+        const ScanResult r = scan_parent_conflicts(spans, 100 * kMs, 0);
+        CHECK(r.error == ScanResult::Error::None);
+        CHECK(r.hits.empty());
+    }
+
+    // 5. Validation errors and overflow with first_step_ns.
+    {
+        CHECK(scan_parent_conflicts({{0, 0, 0, 0, 10, 1, -1}}, 0, 0).error == ScanResult::Error::InvalidInput);
+        CHECK(scan_parent_conflicts({{0, 0, 0, 0, 10, 2, 5}}, 0, 1).error == ScanResult::Error::InvalidInput);
+        const std::vector<Span> mismatch{
+            {0, 0, 0, 0, 10, 1, 5},
+            {0, 1, 20, 20, 10, 2, 6},
+        };
+        CHECK(scan_parent_conflicts(mismatch, 0, 0).error == ScanResult::Error::InvalidInput);
+        CHECK(scan_parent_conflicts({{0, 0, 0, 0, 100 * kMs, 3, 805 * kMs}}, kMaxNanos - 5 * kMs, 0, kMaxNanos).error ==
+              ScanResult::Error::Overflow);
+        CHECK(scan_parent_conflicts({{0, 0, 0, 0, 10, 4, 101}}, 0, 0, 100).error == ScanResult::Error::Overflow);
+    }
+
+    // 6. Randomized brute-force oracle across multiple I/Os with distinct first_step_ns values.
+    std::mt19937_64 rng(20261227);
+    for (int trial = 0; trial < 5000; ++trial)
+    {
+        const std::size_t n = 2 + static_cast<std::size_t>(rng() % 6);
+        const std::size_t n_branches = 1 + static_cast<std::size_t>(rng() % 4);
+        const std::int64_t p0 = 1 + static_cast<std::int64_t>(rng() % 12);
+        const std::int64_t p1 = 1 + static_cast<std::int64_t>(rng() % 12);
+        const std::int64_t f0 = static_cast<std::int64_t>(rng() % 25);
+        const std::int64_t f1 = static_cast<std::int64_t>(rng() % 25);
+        const std::int64_t o = static_cast<std::int64_t>(rng() % 25);
+
+        std::vector<Span> v;
+        v.reserve(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const std::size_t io = static_cast<std::size_t>(rng() % 2);
+            const std::size_t branch = static_cast<std::size_t>(rng() % n_branches);
+            const std::int64_t s = static_cast<std::int64_t>(rng() % 25);
+            const std::int64_t e = s + static_cast<std::int64_t>(rng() % 15);
+            v.push_back({io, branch, s, e, io == 0 ? p0 : p1, i, io == 0 ? f0 : f1});
+        }
+
+        const auto pair_collides = [&](const Span& a, const Span& b) {
+            if (a.canonical_io != b.canonical_io || a.branch == b.branch)
+            {
+                return false;
+            }
+            const std::int64_t a_lo = oracle_step(o + a.start_ns, a.first_step_ns, a.period_ns);
+            const std::int64_t a_hi = oracle_step(o + a.end_ns, a.first_step_ns, a.period_ns);
+            const std::int64_t b_lo = oracle_step(o + b.start_ns, b.first_step_ns, b.period_ns);
+            const std::int64_t b_hi = oracle_step(o + b.end_ns, b.first_step_ns, b.period_ns);
+            return std::max(a_lo, b_lo) <= std::min(a_hi, b_hi);
+        };
+
+        bool any_conflict = false;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            for (std::size_t j = 0; j < i; ++j)
+            {
+                if (pair_collides(v[i], v[j]))
+                {
+                    any_conflict = true;
+                }
+            }
+        }
+        const ScanResult res = scan_parent_conflicts(v, o, 0);
+        CHECK(res.error == ScanResult::Error::None);
+        CHECK((!res.hits.empty()) == any_conflict);
+        for (const ConflictHit& h : res.hits)
+        {
+            const Span& s1 = v.at(h.first_item);
+            const Span& s2 = v.at(h.second_item);
+            CHECK(h.verdict == Verdict::Certain);
+            CHECK(pair_collides(s1, s2));
+            CHECK(h.common_apply_ns.has_value());
+            const std::int64_t lo1 = oracle_step(o + s1.start_ns, s1.first_step_ns, s1.period_ns);
+            const std::int64_t hi1 = oracle_step(o + s1.end_ns, s1.first_step_ns, s1.period_ns);
+            const std::int64_t lo2 = oracle_step(o + s2.start_ns, s2.first_step_ns, s2.period_ns);
+            const std::int64_t hi2 = oracle_step(o + s2.end_ns, s2.first_step_ns, s2.period_ns);
+            CHECK(*h.common_apply_ns == std::max(lo1, lo2));
+            CHECK(*h.common_apply_ns <= std::min(hi1, hi2));
+            if (h.suggested_next_start_ns.has_value())
+            {
+                CHECK(*h.suggested_next_start_ns % kMs == 0);
+                CHECK(oracle_step(o + *h.suggested_next_start_ns, s1.first_step_ns, s1.period_ns) > hi1);
+            }
+        }
+    }
+}

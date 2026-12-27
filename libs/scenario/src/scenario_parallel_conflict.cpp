@@ -70,14 +70,24 @@ std::optional<std::int64_t> checked_mul(std::int64_t a, std::int64_t b, std::int
     return a * b;
 }
 
-std::optional<std::int64_t> checked_reflect(std::int64_t t, std::int64_t period, std::int64_t cap) noexcept
+std::optional<std::int64_t> checked_step_at_or_after(std::int64_t t, std::int64_t first_step, std::int64_t period,
+                                                     std::int64_t cap) noexcept
 {
-    if (t < 0 || period <= 0 || cap < 0)
+    if (t < 0 || first_step < 0 || period <= 0 || cap < 0)
     {
         return std::nullopt;
     }
-    const std::int64_t rem = t % period;
+    if (t <= first_step)
+    {
+        return first_step <= cap ? std::optional<std::int64_t>(first_step) : std::nullopt;
+    }
+    const std::int64_t rem = (t - first_step) % period;
     return checked_add(t, rem == 0 ? 0 : period - rem, cap);
+}
+
+std::optional<std::int64_t> checked_reflect(std::int64_t t, std::int64_t period, std::int64_t cap) noexcept
+{
+    return checked_step_at_or_after(t, 0, period, cap);
 }
 
 std::int64_t phase_slack(std::int64_t g, std::int64_t o, std::int64_t b) noexcept
@@ -135,20 +145,23 @@ ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_of
     const Span* last = nullptr;
     for (const Span& span : spans)
     {
-        if (span.start_ns < 0 || span.start_ns > span.end_ns || span.period_ns <= 0)
+        if (span.start_ns < 0 || span.start_ns > span.end_ns || span.period_ns <= 0 || span.first_step_ns < 0 ||
+            (phase_step_ns > 0 && span.first_step_ns > 0))
         {
             result.error = ScanResult::Error::InvalidInput;
             result.error_item = span.item_id;
             return result;
         }
-        if (last != nullptr && last->canonical_io == span.canonical_io && last->period_ns != span.period_ns)
+        if (last != nullptr && last->canonical_io == span.canonical_io &&
+            (last->period_ns != span.period_ns || last->first_step_ns != span.first_step_ns))
         {
             result.error = ScanResult::Error::InvalidInput;
             result.error_item = span.item_id;
             return result;
         }
         const std::optional<std::int64_t> abs_end = checked_add(origin_offset_ns, span.end_ns, cap_ns);
-        if (!abs_end.has_value() || !checked_reflect(*abs_end, span.period_ns, cap_ns).has_value())
+        if (!abs_end.has_value() ||
+            !checked_step_at_or_after(*abs_end, span.first_step_ns, span.period_ns, cap_ns).has_value())
         {
             result.error = ScanResult::Error::Overflow;
             result.error_item = span.item_id;
@@ -166,8 +179,23 @@ ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_of
         }
         if (const Span* prev = top.other(span.branch))
         {
-            const std::optional<Verdict> verdict =
-                classify_pair(span.period_ns, origin_offset_ns, phase_step_ns, prev->end_ns, span.start_ns);
+            std::optional<Verdict> verdict;
+            if (span.first_step_ns == 0)
+            {
+                verdict = classify_pair(span.period_ns, origin_offset_ns, phase_step_ns, prev->end_ns, span.start_ns);
+            }
+            else
+            {
+                // Fixed origin (phase_step_ns == 0): A_{f,P}(t) == f + A_{0,P}(max(t - f, 0)) for all t >= 0,
+                // so clamping shifted request times at 0 handles both t <= f and t > f uniformly.
+                const std::int64_t prev_abs_end = origin_offset_ns + prev->end_ns;
+                const std::int64_t span_abs_start = origin_offset_ns + span.start_ns;
+                const std::int64_t prev_shifted_end =
+                    prev_abs_end > span.first_step_ns ? prev_abs_end - span.first_step_ns : 0;
+                const std::int64_t span_shifted_start =
+                    span_abs_start > span.first_step_ns ? span_abs_start - span.first_step_ns : 0;
+                verdict = classify_pair(span.period_ns, 0, 0, prev_shifted_end, span_shifted_start);
+            }
             if (!verdict.has_value())
             {
                 result.error = ScanResult::Error::InvalidInput;
@@ -186,12 +214,13 @@ ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_of
                 {
                     // Because spans are sorted by start_ns, prev->start_ns <= span.start_ns.
                     // If span.start_ns <= prev->end_ns, A(o + span.start_ns) lies in both reflected
-                    // intervals; if span.start_ns > prev->end_ns with d <= r, A(o + prev->end_ns) ==
+                    // intervals; if span.start_ns > prev->end_ns with overlap, A(o + prev->end_ns) ==
                     // A(o + span.start_ns). In both cases it is the earliest common apply time.
                     if (const std::optional<std::int64_t> abs_start =
                             checked_add(origin_offset_ns, span.start_ns, cap_ns))
                     {
-                        hit.common_apply_ns = checked_reflect(*abs_start, span.period_ns, cap_ns);
+                        hit.common_apply_ns =
+                            checked_step_at_or_after(*abs_start, span.first_step_ns, span.period_ns, cap_ns);
                     }
 
                     // Suggest the first whole-ms relative offset strictly after A(o + prev->end_ns) - o,
@@ -200,7 +229,7 @@ ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_of
                             checked_add(origin_offset_ns, prev->end_ns, cap_ns))
                     {
                         if (const std::optional<std::int64_t> end_apply =
-                                checked_reflect(*prev_abs_end, span.period_ns, cap_ns))
+                                checked_step_at_or_after(*prev_abs_end, span.first_step_ns, span.period_ns, cap_ns))
                         {
                             const std::int64_t rel_end_apply = *end_apply - origin_offset_ns; // >= 0
                             const std::int64_t next_ms_index = rel_end_apply / kNanosPerMs;
@@ -212,7 +241,9 @@ ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_of
                                     if (const std::optional<std::int64_t> sug_abs =
                                             checked_add(origin_offset_ns, *sug_rel, cap_ns))
                                     {
-                                        if (checked_reflect(*sug_abs, span.period_ns, cap_ns).has_value())
+                                        if (checked_step_at_or_after(*sug_abs, span.first_step_ns, span.period_ns,
+                                                                     cap_ns)
+                                                .has_value())
                                         {
                                             hit.suggested_next_start_ns = *sug_rel;
                                         }
