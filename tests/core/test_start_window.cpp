@@ -2158,22 +2158,33 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
     for (const bool reverse_order : {false, true})
     {
         const InProcessRegistry registry;
+        for (const bool wait_for_cancel : {false, true})
         {
             SimulationControllerOptions c;
             c.registry_uri = registry.uri;
             c.required_participants = {"A", "B"};
             c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
             c.autonomous_participants = true;
+            std::atomic<bool> saw_ready{false};
             SimulationController controller(c);
+            controller.runtime().set_peer_status_observer([&](const std::string& name, const PeerStatus& status) {
+                if (name == "SimulationController" && status.state == orch::ParticipantState::ReadyToRun)
+                {
+                    saw_ready.store(true);
+                }
+            });
 
             std::atomic<bool> stop_flag{false};
             std::atomic<bool> window_aborted{false};
-            controller.set_start_window([&](const StartWindow&) {
-                // Simulate Stop arriving inside hold_before_start(): window wakes and returns
-                // immediately while give_up() reads stop_flag on the main thread (before any 5 ms
-                // poll calls cancel_window()). The caller thread evaluates give_up() before
-                // committing complete_communication_ready() and skips it.
+            controller.set_start_window([&](const StartWindow& window) {
+                // Either return immediately or keep the window open until give_up wins.
+                // In the latter case no release can have been committed before cancellation.
                 stop_flag.store(true, std::memory_order_release);
+                if (wait_for_cancel)
+                {
+                    controller.runtime().wake_waiters();
+                    CHECK(eventually([&] { return window.cancelled(); }, 30s));
+                }
                 window_aborted.store(true, std::memory_order_release);
             });
 
@@ -2232,12 +2243,20 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
             CancelJoinPeer join_second{cancel_peers, second, &tSecond};
             CHECK(eventually([&] { return second->state() == orch::ParticipantState::CommunicationInitialized; }, 30s));
 
-            CHECK(throws<std::runtime_error>([&] {
+            std::string error;
+            try
+            {
                 controller.start(scaled_timeout(30s), [&] {
                     return stop_flag.load(std::memory_order_acquire) ? std::string("stopped while holding")
                                                                      : std::string{};
                 });
-            }));
+            }
+            catch (const std::runtime_error& e)
+            {
+                error = e.what();
+            }
+            CHECK(error.find("the start was given up, state: ") != std::string::npos);
+            CHECK(error.ends_with(": stopped while holding"));
             CHECK(window_aborted.load(std::memory_order_acquire));
             CHECK(controller.runtime().state() != orch::ParticipantState::Running);
             CHECK_EQ(steps_a.load(), 0);
@@ -2251,6 +2270,7 @@ TEST_CASE(autonomous_batch_start_window_abort_skips_first_step_without_poll_race
             a.stop("cleanup");
             b.stop("cleanup");
             controller.stop("cleanup");
+            CHECK(!saw_ready.load());
             CHECK_EQ(steps_a.load(), 0);
             CHECK_EQ(steps_b.load(), 0);
         }
