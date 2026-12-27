@@ -14,8 +14,10 @@ import type {
   RawFailedCondition,
   RawFailedWrite,
   RawLimits,
+  RawPeerGeneration,
   RawScenario,
   RawSeries,
+  RawSeriesGap,
   RawStep,
   RawTimeline,
   RawWatch,
@@ -596,6 +598,7 @@ function normalizeTimelineDocument(
   for (let sidx = 0; sidx < rawSeriesList.length; sidx++) {
     const rs = rawSeriesList[sidx];
     const sPath = `series[${sidx}]`;
+    const seriesCopy: Record<string, unknown> = { ...rs };
     if (hasOwn(rs, 'availability') && rs['availability'] !== undefined) {
       const rawAvail = rs['availability'];
       const avPath = fieldPath(sPath, 'availability');
@@ -623,10 +626,135 @@ function normalizeTimelineDocument(
         }
         normAvail.push({ at_ms: atVal, state: stVal as TimelineAvailabilityState | null });
       }
-      normalizedSeries.push({ ...(rs as unknown as RawSeries), availability: normAvail });
-    } else {
-      normalizedSeries.push({ ...(rs as unknown as RawSeries) });
+      seriesCopy['availability'] = normAvail;
     }
+    if (hasOwn(rs, 'gaps') && rs['gaps'] !== undefined) {
+      const rawGaps = rs['gaps'];
+      const gapsPath = fieldPath(sPath, 'gaps');
+      if (fmt < 4) return { errorField: gapsPath };
+      if (!Array.isArray(rawGaps)) return { errorField: gapsPath };
+      const normGaps: RawSeriesGap[] = [];
+      for (let gidx = 0; gidx < rawGaps.length; gidx++) {
+        const rawGap = rawGaps[gidx];
+        const gPath = `${gapsPath}[${gidx}]`;
+        if (!isObject(rawGap)) return { errorField: gPath };
+        if (!hasOwn(rawGap, 'after_ms')) return { errorField: fieldPath(gPath, 'after_ms') };
+        const afterMs = validateNonNegFiniteNumber(rawGap['after_ms']);
+        if (afterMs === null) return { errorField: fieldPath(gPath, 'after_ms') };
+        if (!hasOwn(rawGap, 'before_ms')) return { errorField: fieldPath(gPath, 'before_ms') };
+        let beforeMs: number | null;
+        if (rawGap['before_ms'] === null) {
+          beforeMs = null;
+        } else {
+          const parsedBefore = validateNonNegFiniteNumber(rawGap['before_ms']);
+          if (parsedBefore === null || parsedBefore < afterMs) {
+            return { errorField: fieldPath(gPath, 'before_ms') };
+          }
+          beforeMs = parsedBefore;
+        }
+        if (
+          !hasOwn(rawGap, 'kind') ||
+          typeof rawGap['kind'] !== 'string' ||
+          rawGap['kind'].length === 0
+        ) {
+          return { errorField: fieldPath(gPath, 'kind') };
+        }
+        if (
+          !hasOwn(rawGap, 'from_generation') ||
+          !isStrictInt(rawGap['from_generation']) ||
+          rawGap['from_generation'] < 1
+        ) {
+          return { errorField: fieldPath(gPath, 'from_generation') };
+        }
+        if (!hasOwn(rawGap, 'to_generation')) {
+          return { errorField: fieldPath(gPath, 'to_generation') };
+        }
+        let toGen: number | null;
+        if (rawGap['to_generation'] === null) {
+          toGen = null;
+        } else if (!isStrictInt(rawGap['to_generation']) || rawGap['to_generation'] < 1) {
+          return { errorField: fieldPath(gPath, 'to_generation') };
+        } else {
+          toGen = rawGap['to_generation'];
+        }
+        normGaps.push({
+          ...rawGap,
+          after_ms: afterMs,
+          before_ms: beforeMs,
+          kind: rawGap['kind'],
+          from_generation: rawGap['from_generation'],
+          to_generation: toGen,
+        });
+      }
+      seriesCopy['gaps'] = normGaps;
+    }
+    normalizedSeries.push(seriesCopy as unknown as RawSeries);
+  }
+
+  let normalizedPeerGenerations: RawPeerGeneration[] | undefined;
+  if (hasOwn(raw, 'peer_generations') && raw['peer_generations'] !== undefined) {
+    if (fmt < 4) return { errorField: 'peer_generations' };
+    const rawPg = raw['peer_generations'];
+    if (!Array.isArray(rawPg)) return { errorField: 'peer_generations' };
+    const normPg: RawPeerGeneration[] = [];
+    const seenPg = new Set<string>();
+    for (let pidx = 0; pidx < rawPg.length; pidx++) {
+      const rawEntry = rawPg[pidx];
+      const pgPath = `peer_generations[${pidx}]`;
+      if (!isObject(rawEntry)) return { errorField: pgPath };
+      if (
+        !hasOwn(rawEntry, 'participant') ||
+        typeof rawEntry['participant'] !== 'string' ||
+        rawEntry['participant'].length === 0
+      ) {
+        return { errorField: fieldPath(pgPath, 'participant') };
+      }
+      if (
+        !hasOwn(rawEntry, 'generation') ||
+        !isStrictInt(rawEntry['generation']) ||
+        rawEntry['generation'] < 1
+      ) {
+        return { errorField: fieldPath(pgPath, 'generation') };
+      }
+      const pgKey = JSON.stringify([rawEntry['participant'], rawEntry['generation']]);
+      if (seenPg.has(pgKey)) return { errorField: pgPath };
+      seenPg.add(pgKey);
+      if (!hasOwn(rawEntry, 'first_step_ms')) {
+        return { errorField: fieldPath(pgPath, 'first_step_ms') };
+      }
+      let firstStepMs: number | null;
+      if (rawEntry['first_step_ms'] === null) {
+        firstStepMs = null;
+      } else {
+        const parsedFirst = validateNonNegFiniteNumber(rawEntry['first_step_ms']);
+        if (parsedFirst === null) return { errorField: fieldPath(pgPath, 'first_step_ms') };
+        firstStepMs = parsedFirst;
+      }
+      if (
+        !hasOwn(rawEntry, 'first_step_origin') ||
+        typeof rawEntry['first_step_origin'] !== 'string' ||
+        rawEntry['first_step_origin'].length === 0
+      ) {
+        return { errorField: fieldPath(pgPath, 'first_step_origin') };
+      }
+      if (
+        !hasOwn(rawEntry, 'reconnects') ||
+        !isStrictInt(rawEntry['reconnects']) ||
+        rawEntry['reconnects'] < 0
+      ) {
+        return { errorField: fieldPath(pgPath, 'reconnects') };
+      }
+      const reconnects = rawEntry['reconnects'] === 0 ? 0 : rawEntry['reconnects'];
+      normPg.push({
+        ...rawEntry,
+        participant: rawEntry['participant'],
+        generation: rawEntry['generation'],
+        first_step_ms: firstStepMs,
+        first_step_origin: rawEntry['first_step_origin'],
+        reconnects,
+      });
+    }
+    normalizedPeerGenerations = normPg;
   }
 
   let normalizedLimits: RawLimits | undefined = raw['limits'] as RawLimits | undefined;
@@ -711,12 +839,15 @@ function normalizeTimelineDocument(
   if (normalizedLimits !== undefined) {
     normalizedDoc.limits = normalizedLimits;
   }
+  if (normalizedPeerGenerations !== undefined) {
+    normalizedDoc.peer_generations = normalizedPeerGenerations;
+  }
   return { value: normalizedDoc };
 }
 
 /**
- * Reads the text (or the parsed JSON) of a timeline file (format 2 or 3).
- * Returns { timeline } (normalized to canonical format 3 without mutating input) or { error }.
+ * Reads the text (or the parsed JSON) of a timeline file (format 2, 3, or 4).
+ * Returns { timeline } (normalized to canonical format 4 without mutating input) or { error }.
  */
 export function readTimeline(
   input: unknown,
@@ -869,6 +1000,7 @@ export function readSeries(s: RawSeries, type: string, tr: Translator = t): Read
       lastMs: isNum(s.last_ms) ? s.last_ms : null,
       samples: Number.isInteger(s.samples) ? (s.samples as number) : null,
       availability: Array.isArray(s.availability) ? s.availability : null,
+      gaps: Array.isArray(s.gaps) ? s.gaps.map((g) => ({ ...g })) : [],
     },
   };
 }

@@ -266,7 +266,7 @@ void timeline(const Options& o)
             "the line that says where the timeline is:\n" + lf(first.standard_error));
     const std::string file = read_text(dir / "out" / "first.json");
     require(!contains(file, "\r"), "the timeline has LF line ends on every system");
-    require(contains(file, "{\n  \"vehicle_sil_timeline\": 3,\n") && !contains(file, "\"stage\"") &&
+    require(contains(file, "{\n  \"vehicle_sil_timeline\": 4,\n") && !contains(file, "\"stage\"") &&
                 contains(file, "  \"file\": \"sim.yaml\",\n") &&
                 contains(file, "  \"variant\": null,\n  \"params\": [],\n  \"time_step_ms\": 10,\n") &&
                 contains(file, "    \"file\": \"s.yaml\",\n    \"name\": \"square wave\",\n    \"status\": \"passed\",\n"),
@@ -921,7 +921,7 @@ void timeline_record(const Options& o)
                     "manual run --json has top-level timeline and no scenario:\n" + lf(manualRun.standard_output));
 
             const auto checkManualTimeline = [&](const std::string& tl, const std::string& label) {
-                require(contains(tl, "{\n  \"vehicle_sil_timeline\": 3,\n") &&
+                require(contains(tl, "{\n  \"vehicle_sil_timeline\": 4,\n") &&
                             !contains(tl, "\"stage\"") &&
                             contains(tl, "  \"params\": [],\n") &&
                             contains(tl, "  \"scenario\": null,\n  \"recorded_to_ms\": 200,\n") &&

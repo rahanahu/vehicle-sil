@@ -23,6 +23,7 @@ export interface RhsSampleSegment {
   to: number;
   value: number | boolean;
   atEnd: boolean;
+  closedEnd?: boolean;
 }
 
 /**
@@ -42,6 +43,7 @@ export function rhsSampleSegments(
     rhsVar.gaps && rhsVar.gaps.sampled && rhsVar.gaps.sampled.before > rhsVar.gaps.sampled.from
       ? rhsVar.gaps.sampled
       : null;
+  const unobservedGaps = Array.isArray(s.gaps) && s.gaps.length > 0 ? s.gaps : null;
   const n = s.t.length;
   const instant = to === from;
   const segs: RhsSampleSegment[] = [];
@@ -54,19 +56,55 @@ export function rhsSampleSegments(
     if (gap && tStart >= gap.from && tStart < gap.before) continue;
     let rawEnd = tNext !== null ? tNext : Math.max(to, s.lastMs ?? tStart, tStart);
     if (gap && tStart < gap.from && rawEnd > gap.from) rawEnd = gap.from;
+    let gapClamped = false;
+    if (unobservedGaps) {
+      for (const ug of unobservedGaps) {
+        const matchesStart =
+          ug.before_ms === null || ug.before_ms > ug.after_ms
+            ? tStart <= ug.after_ms
+            : tStart < ug.after_ms;
+        if (matchesStart && rawEnd > ug.after_ms) {
+          rawEnd = ug.after_ms;
+          gapClamped = true;
+        }
+      }
+    }
+    const isBlockedAt = (atMs: number): boolean =>
+      unobservedGaps !== null &&
+      unobservedGaps.some(
+        (ug) =>
+          atMs > ug.after_ms &&
+          (ug.before_ms === null || ug.before_ms > ug.after_ms
+            ? tStart <= ug.after_ms
+            : tStart < ug.after_ms),
+      );
     if (instant) {
       if (gap && from >= gap.from && from < gap.before) continue;
-      const active = tStart <= from && (tNext === null ? from <= rawEnd : from < rawEnd);
+      if (isBlockedAt(from)) continue;
+      const active =
+        tStart <= from && (tNext === null || gapClamped ? from <= rawEnd : from < rawEnd);
       if (active) segs.push({ from, to, value: val, atEnd: true });
     } else {
       const coversTo =
         !(gap && to >= gap.from && to < gap.before) &&
+        !isBlockedAt(to) &&
         tStart <= to &&
-        (tNext === null ? to <= rawEnd : to < rawEnd);
+        (tNext === null || gapClamped ? to <= rawEnd : to < rawEnd);
       const a = Math.max(tStart, from);
       const b = Math.min(rawEnd, to);
-      if (b > a) segs.push({ from: a, to: b, value: val, atEnd: coversTo });
-      else if (tStart === to && coversTo) segs.push({ from: to, to, value: val, atEnd: true });
+      const closedEnd =
+        gapClamped && rawEnd === b && !(gap && b >= gap.from && b < gap.before) && !isBlockedAt(b);
+      if (b > a) {
+        segs.push(
+          closedEnd
+            ? { from: a, to: b, value: val, atEnd: coversTo, closedEnd: true }
+            : { from: a, to: b, value: val, atEnd: coversTo },
+        );
+      } else if (closedEnd && a === b && a >= from && a <= to) {
+        segs.push({ from: a, to: a, value: val, atEnd: coversTo, closedEnd: true });
+      } else if (tStart === to && coversTo) {
+        segs.push({ from: to, to, value: val, atEnd: true });
+      }
     }
   }
   return segs;
@@ -258,21 +296,24 @@ export function resolveBandSlices(
     intervals.push([from, to]);
   } else {
     const pts = new Set<number>([from, to]);
+    const pointTs = new Set<number>();
     for (const src of sources) {
       if (!src.segs) continue;
       for (const seg of src.segs) {
         pts.add(seg.from);
         pts.add(seg.to);
+        if (seg.from === seg.to) pointTs.add(seg.from);
+        else if (seg.closedEnd) pointTs.add(seg.to);
       }
     }
     const ts = [...pts].sort((a, b) => a - b);
+    if (ts.length > 0 && pointTs.has(ts[0])) intervals.push([ts[0], ts[0]]);
     for (let i = 0; i + 1 < ts.length; i++) {
-      if (ts[i + 1] > ts[i]) intervals.push([ts[i], ts[i + 1]]);
+      if (ts[i + 1] > ts[i]) {
+        intervals.push([ts[i], ts[i + 1]]);
+        if (pointTs.has(ts[i + 1])) intervals.push([ts[i + 1], ts[i + 1]]);
+      }
     }
-    const hasTerminalPoint = sources.some(
-      (src) => src.segs && src.segs.some((sg) => sg.from === to && sg.to === to),
-    );
-    if (hasTerminalPoint) intervals.push([to, to]);
   }
 
   const slices: BandSlice[] = [];
@@ -288,12 +329,15 @@ export function resolveBandSlices(
         const seg =
           b > a
             ? src.segs.find((sg) => sg.from <= a && sg.to >= b)
-            : src.segs.find((sg) => sg.atEnd && sg.from <= a && sg.to >= b);
+            : (src.segs.find((sg) => sg.from === a && sg.to === a && (sg.closedEnd || sg.atEnd)) ??
+              src.segs.find(
+                (sg) => sg.from <= a && (a < sg.to || (a === sg.to && (sg.closedEnd || sg.atEnd))),
+              ));
         if (!seg) {
           missing = true;
           break;
         }
-        if (b !== to || !seg.atEnd) atEnd = false;
+        if (b > a && (b !== to || !seg.atEnd)) atEnd = false;
         val = seg.value;
       }
       resolved.push({
@@ -432,6 +476,10 @@ export function activeBandSlice(band: WatchBand, at: number): BandSlice | null {
   }
   for (const sl of slices) {
     if (sl.from <= at + TIME_EPS && at < sl.to) return sl;
+  }
+  for (let i = slices.length - 1; i >= 0; i--) {
+    const sl = slices[i];
+    if (sl.atEnd === true && Math.abs(at - sl.to) <= TIME_EPS) return sl;
   }
   if (Math.abs(at - band.to) <= TIME_EPS) {
     for (let i = slices.length - 1; i >= 0; i--) {

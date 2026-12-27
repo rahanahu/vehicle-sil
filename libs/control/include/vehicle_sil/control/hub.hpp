@@ -109,6 +109,11 @@ struct PeerInfo
     /// reconnect, including same-incarnation reconnects). Retained across disconnect alongside
     /// `incarnation` while `connected` becomes false.
     ConnectionId connection_id = 0;
+    /// Authoritative 1-based monotonic incarnation generation of this peer (always >= 1 once
+    /// connected; increments on each different-incarnation replacement, unchanged on
+    /// same-incarnation reconnect, and preserved across `forget_peer()` for participants
+    /// registered via `Hub::retain_incarnation_history()`).
+    std::uint64_t generation = 0;
     /// Observed virtual time of this incarnation's actual first step (latched only when the
     /// authoritative first sample `sequence == 1` is accepted by the hub), or empty if not yet
     /// observed (never substituted with 0, and never guessed from a later sample `sequence > 1`).
@@ -463,6 +468,29 @@ struct HubOptions
     std::optional<std::uint64_t> first_seq{};
 };
 
+/// Shared immutable view of a peer's seen schema, built outside `Hub::mutex_` in
+/// `Hub::agent_connected()` so lifecycle taps and recorders can share it without copying under lock.
+using SchemaPtr = std::shared_ptr<const std::vector<VariableInfo>>;
+
+/// Authoritative peer lifecycle transitions emitted via `Hub::set_lifecycle_tap()`.
+enum class PeerLifecycleKind : std::uint8_t
+{
+    Connected, ///< a new generation connected (fires once per generation in `agent_connected()`)
+    FirstStep, ///< `first_step` was latched by Hub on `sequence == 1` (fires once per generation)
+};
+
+/// One authoritative peer lifecycle event emitted under `Hub::mutex_` via `Hub::set_lifecycle_tap()`.
+struct PeerLifecycleEvent
+{
+    PeerLifecycleKind kind = PeerLifecycleKind::Connected;
+    std::string participant;
+    std::string incarnation;
+    std::uint64_t generation = 0;
+    std::optional<SimTime> first_step{};
+    FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
+    SchemaPtr schema{};
+};
+
 /// The core of a control server. Thread safe: transports call the agent side, clients the client
 /// side, from any threads. The hub never calls a link while it holds its own lock.
 ///
@@ -715,6 +743,18 @@ public:
     /// returns, the tap set before is not running and is not called again.
     void set_reconnect_tap(ReconnectTap tap);
 
+    using SchemaPtr = vehicle_sil::control::SchemaPtr;
+    /// Called under the hub's lock on authoritative generation-level lifecycle transitions:
+    /// `Connected` (once per new generation in `agent_connected()`) and `FirstStep` (once per
+    /// generation in `agent_values()` when Hub latches `PeerInfo::first_step` on `sequence == 1`).
+    using LifecycleTap = std::function<void(const PeerLifecycleEvent& event)>;
+    /// Sets the one lifecycle tap of the hub (empty: none). When installing a non-empty tap,
+    /// atomically returns an initial `Connected` snapshot of all currently connected peers
+    /// (including their current `generation`, `first_step`, `first_step_origin`, and `schema`)
+    /// captured under `Hub::mutex_`. The tap must be short, must not wait, and must not call back
+    /// into the hub. Once this returns, the tap set before is not running and is not called again.
+    std::vector<PeerLifecycleEvent> set_lifecycle_tap(LifecycleTap tap);
+
 private:
     struct PeerEntry
     {
@@ -747,6 +787,7 @@ private:
         };
         RunEndState run_end;
         std::shared_ptr<const MappedSchema> mapped; ///< of its incarnation; nullptr: no variable map
+        SchemaPtr schema_ptr;                       ///< shared copy of `info.schema`, built outside `mutex_`
         /// Of its incarnation, one per variable: what the schema declares until the agent says
         /// otherwise (agent_availability()).
         std::vector<Availability> availability;
@@ -773,6 +814,7 @@ private:
         std::string last_incarnation{};
         std::uint64_t generation = 0;
         std::optional<std::uint64_t> unknown_origin_after_generation{};
+        FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
     };
     struct Target
     {
@@ -851,6 +893,7 @@ private:
     EventsTap events_tap_;
     DisconnectTap disconnect_tap_;
     ReconnectTap reconnect_tap_;
+    LifecycleTap lifecycle_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
     /// Per-registered-participant distinct-incarnation generation history under `mutex_`,
     /// populated only via `retain_incarnation_history()` and preserved across `forget_peer()` so

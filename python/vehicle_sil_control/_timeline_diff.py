@@ -259,6 +259,91 @@ def _diff_fault_lists(
     return only_before, only_after
 
 
+def _series_gap_sort_key(gap: Any) -> tuple[Any, ...]:
+    return (
+        gap.after_ms,
+        math.inf if gap.before_ms is None else gap.before_ms,
+        gap.from_generation,
+        -1 if gap.to_generation is None else gap.to_generation,
+        gap.kind,
+    )
+
+
+def _series_gaps_equal(
+    gaps_a: Sequence[Any],
+    gaps_b: Sequence[Any],
+    *,
+    atol: float,
+    rtol: float,
+) -> bool:
+    if len(gaps_a) != len(gaps_b):
+        return False
+    for ga, gb in zip(gaps_a, gaps_b):
+        after_ok, _, _ = _values_close(ga.after_ms, gb.after_ms, atol=atol, rtol=rtol)
+        if not after_ok:
+            return False
+        before_ok, _, _ = _values_close(ga.before_ms, gb.before_ms, atol=atol, rtol=rtol)
+        if not before_ok:
+            return False
+        if ga.kind != gb.kind:
+            return False
+        if ga.from_generation != gb.from_generation:
+            return False
+        if ga.to_generation != gb.to_generation:
+            return False
+    return True
+
+
+def _diff_peer_generations(
+    pg_a_list: Sequence[Mapping[str, Any]],
+    pg_b_list: Sequence[Mapping[str, Any]],
+    *,
+    atol: float,
+    rtol: float,
+) -> list[dict[str, Any]]:
+    map_a = {(pg["participant"], pg["generation"]): pg for pg in pg_a_list}
+    map_b = {(pg["participant"], pg["generation"]): pg for pg in pg_b_list}
+    diffs: list[dict[str, Any]] = []
+    for key in sorted(set(map_a) | set(map_b)):
+        participant, generation = key
+        ga = map_a.get(key)
+        gb = map_b.get(key)
+        if ga is None:
+            assert gb is not None
+            diffs.append({
+                "participant": participant,
+                "generation": generation,
+                "change": "added",
+                "before": None,
+                "after": dict(gb),
+            })
+        elif gb is None:
+            diffs.append({
+                "participant": participant,
+                "generation": generation,
+                "change": "removed",
+                "before": dict(ga),
+                "after": None,
+            })
+        else:
+            step_ok, _, _ = _values_close(
+                ga["first_step_ms"], gb["first_step_ms"], atol=atol, rtol=rtol
+            )
+            if (
+                not step_ok
+                or ga["first_step_origin"] != gb["first_step_origin"]
+                or ga["reconnects"] != gb["reconnects"]
+            ):
+                diffs.append({
+                    "participant": participant,
+                    "generation": generation,
+                    "change": "changed",
+                    "before": dict(ga),
+                    "after": dict(gb),
+                })
+    return diffs
+
+
 def _clone_json(val: Any) -> Any:
     if isinstance(val, Mapping):
         return {k: _clone_json(v) for k, v in val.items()}
@@ -1003,6 +1088,7 @@ def _diff_timeline_pair_with_reasons(
         sources_by_var[var_name] = present_sources
 
     diverged: list[dict[str, Any]] = []
+    gap_diffs: list[dict[str, Any]] = []
     for var_name in common_variables:
         for source_label in sources_by_var[var_name]:
             series_a = before._series_map.get((var_name, source_label))
@@ -1015,6 +1101,31 @@ def _diff_timeline_pair_with_reasons(
 
             ts_set: set[float] = set()
             has_early_horizon = False
+
+            def _add_unobserved_gap_probes(series: Any) -> None:
+                if series is None or not series.unobserved_gaps:
+                    return
+                for ug in series.unobserved_gaps:
+                    if 0.0 <= ug.after_ms <= common_end_ms:
+                        ts_set.add(ug.after_ms)
+                        upper = (
+                            min(ug.before_ms, common_end_ms)
+                            if ug.before_ms is not None
+                            else common_end_ms
+                        )
+                        if ug.before_ms is not None and 0.0 <= ug.before_ms <= common_end_ms:
+                            ts_set.add(ug.before_ms)
+                        if upper > ug.after_ms:
+                            mid = (ug.after_ms + upper) / 2.0
+                            if ug.after_ms < mid < upper:
+                                ts_set.add(mid)
+                            else:
+                                cand = math.nextafter(ug.after_ms, math.inf)
+                                if cand < upper:
+                                    ts_set.add(cand)
+                            if ug.before_ms is None:
+                                ts_set.add(common_end_ms)
+
             if series_a is not None:
                 for i in range(hi_a):
                     ts_set.add(series_a.times[i])
@@ -1023,6 +1134,7 @@ def _diff_timeline_pair_with_reasons(
                         ts_set.add(g.from_ms)
                     if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
                         ts_set.add(g.before_ms)
+                _add_unobserved_gap_probes(series_a)
                 if series_a.source == "sampled" and series_a.last_ms is not None:
                     if 0.0 <= series_a.last_ms <= common_end_ms:
                         ts_set.add(series_a.last_ms)
@@ -1036,6 +1148,7 @@ def _diff_timeline_pair_with_reasons(
                         ts_set.add(g.from_ms)
                     if g.before_ms is not None and 0.0 <= g.before_ms <= common_end_ms:
                         ts_set.add(g.before_ms)
+                _add_unobserved_gap_probes(series_b)
                 if series_b.source == "sampled" and series_b.last_ms is not None:
                     if 0.0 <= series_b.last_ms <= common_end_ms:
                         ts_set.add(series_b.last_ms)
@@ -1043,6 +1156,22 @@ def _diff_timeline_pair_with_reasons(
                         has_early_horizon = True
             if has_early_horizon:
                 ts_set.add(common_end_ms)
+
+            ug_a = sorted(
+                (ug for ug in (series_a.unobserved_gaps if series_a is not None else ()) if ug.after_ms <= common_end_ms),
+                key=_series_gap_sort_key,
+            )
+            ug_b = sorted(
+                (ug for ug in (series_b.unobserved_gaps if series_b is not None else ()) if ug.after_ms <= common_end_ms),
+                key=_series_gap_sort_key,
+            )
+            if not _series_gaps_equal(ug_a, ug_b, atol=atol, rtol=rtol):
+                gap_diffs.append({
+                    "variable": var_name,
+                    "source": source_label,
+                    "before": [ug.to_dict() for ug in ug_a],
+                    "after": [ug.to_dict() for ug in ug_b],
+                })
 
             times_union = sorted(ts_set)
             first_div_ms: float | None = None
@@ -1118,6 +1247,7 @@ def _diff_timeline_pair_with_reasons(
                 })
 
     diverged.sort(key=lambda d: (d["first_divergence_ms"], d["variable"], d["source"]))
+    gap_diffs.sort(key=lambda d: (d["variable"], d["source"]))
 
     # I/O availability history comparison over [0, common_end_ms] (symmetric with variable selection).
     avail_diverged: list[dict[str, Any]] = []
@@ -1346,6 +1476,15 @@ def _diff_timeline_pair_with_reasons(
     faults_only_before, faults_only_after = _diff_fault_lists(faults_a_list, faults_b_list)
     faults_diff_total = len(faults_only_before) + len(faults_only_after)
 
+    # Participant generation differences (filtered by participants when given).
+    pg_a_list = [
+        pg for pg in before._peer_generations if part_filter is None or pg["participant"] in part_filter
+    ]
+    pg_b_list = [
+        pg for pg in after._peer_generations if part_filter is None or pg["participant"] in part_filter
+    ]
+    peer_gen_diffs = _diff_peer_generations(pg_a_list, pg_b_list, atol=atol, rtol=rtol)
+
     end_close, _, _ = _values_close(end_a, end_b, atol=atol, rtol=rtol)
     end_equal = end_close and (
         (before._recorded_to_ms is None) == (after._recorded_to_ms is None)
@@ -1359,6 +1498,8 @@ def _diff_timeline_pair_with_reasons(
         and not removed_variables
         and not diverged
         and not avail_diverged
+        and not gap_diffs
+        and not peer_gen_diffs
         and ev_diff_total == 0
         and can_diff_total == 0
         and not can_scan_limited
@@ -1390,6 +1531,18 @@ def _diff_timeline_pair_with_reasons(
             "total": len(avail_diverged),
             "limit": max_variables,
             "truncated": len(avail_diverged) > max_variables,
+        },
+        "gaps": {
+            "items": gap_diffs[:max_variables],
+            "total": len(gap_diffs),
+            "limit": max_variables,
+            "truncated": len(gap_diffs) > max_variables,
+        },
+        "peer_generations": {
+            "items": peer_gen_diffs[:max_variables],
+            "total": len(peer_gen_diffs),
+            "limit": max_variables,
+            "truncated": len(peer_gen_diffs) > max_variables,
         },
         "events": {
             "only_before": ev_only_before[:max_events],

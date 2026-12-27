@@ -51,7 +51,7 @@ class FakeLauncher(Launcher):
             "vehicle_sil_launch": 1,
             "vehicle_sil": __version__,
             "formats": {"check": 2, "run": 3, "events": 4, "describe": 1, "test": 2,
-                        "timeline": 3, "connections": 1, "control_metrics": 1},
+                        "timeline": 4, "connections": 1, "control_metrics": 1},
             "features": list(features),
         }
 
@@ -94,7 +94,7 @@ _VERSION_FORMATS = {
     "events": 4,
     "describe": 1,
     "test": 2,
-    "timeline": 3,
+    "timeline": 4,
     "connections": 1,
     "control_metrics": 1,
 }

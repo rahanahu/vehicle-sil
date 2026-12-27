@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Standard-library-only analyzer for vehicle-sil timeline files (format 2 and 3).
+"""Standard-library-only analyzer for vehicle-sil timeline files (format 2, 3, and 4).
 
 Loads ``*.timeline.json`` written by ``vehicle_sil_launch run --timeline`` and provides
 bounded, JSON-serializable progressive drill-down queries (``summary``, ``window``,
@@ -39,8 +39,8 @@ from .can_log import (
     validate_can_log_metadata,
 )
 
-TIMELINE_FORMAT = 3
-SUPPORTED_TIMELINE_FORMATS = (2, 3)
+TIMELINE_FORMAT = 4
+SUPPORTED_TIMELINE_FORMATS = (2, 3, 4)
 _VALID_FAULT_DIRECTIONS = frozenset({"tx", "rx", "both"})
 _VALID_FAULT_NETWORK_KINDS = frozenset({"can", "lin", "ethernet"})
 _VALID_AVAILABILITY_STATES = frozenset({"active", "inactive", "unknown"})
@@ -72,6 +72,7 @@ _KNOWN_TOP_KEYS = frozenset({
     "limits",
     "recording",
     "can_log",
+    "peer_generations",
 })
 
 # Built-in per-participant wall-clock metrics excluded during determinism comparisons.
@@ -582,6 +583,40 @@ class _DroppedGap:
 
 
 @dataclasses.dataclass(frozen=True)
+class _SeriesGap:
+    """Authoritative unobserved interval ``(after_ms, before_ms)`` from ``series[].gaps``."""
+
+    after_ms: float
+    before_ms: float | None
+    kind: str
+    from_generation: int
+    to_generation: int | None
+
+    def blocks_hold(self, prev_ms: float, at_ms: float) -> bool:
+        """Return True if this gap blocks zero-order hold from ``prev_ms`` across to ``at_ms``."""
+        if self.before_ms is not None and self.before_ms == self.after_ms:
+            return prev_ms < self.after_ms and at_ms > self.after_ms
+        return prev_ms <= self.after_ms and at_ms > self.after_ms
+
+    def overlaps(self, start_ms: float, end_ms: float) -> bool:
+        """Return True if this unobserved interval intersects closed ``[start_ms, end_ms]``."""
+        if self.before_ms is not None and self.before_ms == self.after_ms:
+            return start_ms <= self.after_ms <= end_ms
+        if self.after_ms >= end_ms:
+            return False
+        return self.before_ms is None or self.before_ms > start_ms
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "after_ms": self.after_ms,
+            "before_ms": self.before_ms,
+            "kind": self.kind,
+            "from_generation": self.from_generation,
+            "to_generation": self.to_generation,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
 class _VariableInfo:
     """Parsed variable metadata."""
 
@@ -631,6 +666,7 @@ class _ParsedSeries:
     last_ms: float | None
     samples: int | None
     dropped_gaps: tuple[_DroppedGap, ...] = ()
+    unobserved_gaps: tuple[_SeriesGap, ...] = ()
     applied_overrides: Mapping[int, bool | None] | None = None
     availability_times: tuple[float, ...] | None = None
     availability_states: tuple[str | None, ...] | None = None
@@ -650,7 +686,7 @@ class _ParsedSeries:
         return len(self.times) if include_not_applied else self.applied_len
 
     def hold_index(self, at_ms: float, *, include_not_applied: bool = False) -> int:
-        """Return index of zero-order hold point at ``at_ms``, or -1 if absent, past ``last_ms``, or blocked by a dropped gap."""
+        """Return index of zero-order hold point at ``at_ms``, or -1 if absent, past ``last_ms``, or blocked by a dropped or unobserved gap."""
         if self.source == "sampled" and self.last_ms is not None and at_ms > self.last_ms:
             return -1
         n = self.effective_len(include_not_applied=include_not_applied)
@@ -663,10 +699,16 @@ class _ParsedSeries:
         for gap in self.dropped_gaps:
             if gap.blocks_hold(t_prev, at_ms):
                 return -1
+        for ugap in self.unobserved_gaps:
+            if ugap.blocks_hold(t_prev, at_ms):
+                return -1
         return idx
 
     def overlapping_gaps(self, start_ms: float, end_ms: float) -> list[dict[str, Any]]:
         return [g.to_dict() for g in self.dropped_gaps if g.overlaps(start_ms, end_ms)]
+
+    def overlapping_unobserved_gaps(self, start_ms: float, end_ms: float) -> list[dict[str, Any]]:
+        return [g.to_dict() for g in self.unobserved_gaps if g.overlaps(start_ms, end_ms)]
 
     def point_dict(self, index: int, *, include_applied_flag: bool = False) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -824,7 +866,7 @@ def _compute_series_stats(
 
 
 class Timeline:
-    """Parsed vehicle-sil timeline (format 2 or 3) supporting progressive drill-down queries."""
+    """Parsed vehicle-sil timeline (format 2, 3, or 4) supporting progressive drill-down queries."""
 
     def __init__(
         self,
@@ -840,6 +882,7 @@ class Timeline:
         limits: dict[str, Any],
         faults: list[dict[str, Any]] | None = None,
         lines: list[dict[str, Any]] | None = None,
+        peer_generations: list[dict[str, Any]] | None = None,
         source_path: pathlib.Path | None = None,
         recording: Mapping[str, Any] | None = None,
         events_recording: str | None = None,
@@ -864,6 +907,9 @@ class Timeline:
         self._events = events
         self._can_frames = can_frames
         self._faults: list[dict[str, Any]] = list(faults) if faults is not None else []
+        self._peer_generations: list[dict[str, Any]] = (
+            [dict(pg) for pg in peer_generations] if peer_generations is not None else []
+        )
         self._findings = findings
         self._limits = limits
         self._recording: dict[str, Any] | None = (
@@ -1018,10 +1064,10 @@ class Timeline:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
-        """Validate and construct a ``Timeline`` from a parsed JSON mapping (format 2 or 3).
+        """Validate and construct a ``Timeline`` from a parsed JSON mapping (format 2, 3, or 4).
 
         Unknown keys are ignored for forward compatibility, and format-2 step failures
-        (``steps[].failed`` / ``conditions[].value``) are normalized to format-3
+        (``steps[].failed`` / ``conditions[].value``) are normalized to format-3/4
         (``steps[].failure`` / ``conditions[].actual``) without mutating ``data``. Raises
         ``TimelineError`` if ``vehicle_sil_timeline`` is not in ``SUPPORTED_TIMELINE_FORMATS``
         or required structural fields are missing or malformed.
@@ -1043,7 +1089,7 @@ class Timeline:
         fmt = data["vehicle_sil_timeline"]
         if not (_is_strict_int(fmt) and fmt in SUPPORTED_TIMELINE_FORMATS):
             raise TimelineError(
-                f"unsupported vehicle_sil_timeline format {fmt!r}: expected 2 or 3"
+                f"unsupported vehicle_sil_timeline format {fmt!r}: expected 2, 3, or 4"
             )
 
         scenario = data.get("scenario")
@@ -1484,6 +1530,69 @@ class Timeline:
                 avail_times = tuple(av_t)
                 avail_states = tuple(av_s)
 
+            unobserved_gaps_list: list[_SeriesGap] = []
+            if "gaps" in rs:
+                if fmt < 4:
+                    raise TimelineError(
+                        f"timeline 'series[{idx}].gaps' requires vehicle_sil_timeline >= 4, got {fmt}"
+                    )
+                raw_gaps = rs["gaps"]
+                if not isinstance(raw_gaps, list):
+                    raise TimelineError(f"timeline 'series[{idx}].gaps' must be a list")
+                for gidx, raw_g in enumerate(raw_gaps):
+                    if not isinstance(raw_g, Mapping):
+                        raise TimelineError(f"timeline 'series[{idx}].gaps[{gidx}]' must be an object")
+                    for req_gk in ("after_ms", "before_ms", "kind", "from_generation", "to_generation"):
+                        if req_gk not in raw_g:
+                            raise TimelineError(
+                                f"timeline 'series[{idx}].gaps[{gidx}]' missing required key {req_gk!r}"
+                            )
+                    g_after = _validate_non_negative_float(
+                        raw_g["after_ms"], f"timeline 'series[{idx}].gaps[{gidx}].after_ms'"
+                    )
+                    g_before_raw = raw_g["before_ms"]
+                    if g_before_raw is None:
+                        g_before: float | None = None
+                    else:
+                        g_before = _validate_non_negative_float(
+                            g_before_raw, f"timeline 'series[{idx}].gaps[{gidx}].before_ms'"
+                        )
+                        if g_before < g_after:
+                            raise TimelineError(
+                                f"timeline 'series[{idx}].gaps[{gidx}].before_ms' ({g_before}) "
+                                f"< after_ms ({g_after})"
+                            )
+                    g_kind = raw_g["kind"]
+                    if not isinstance(g_kind, str) or not g_kind:
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].gaps[{gidx}].kind' must be a non-empty string, got {g_kind!r}"
+                        )
+                    g_from_gen = raw_g["from_generation"]
+                    if not _is_strict_int(g_from_gen) or g_from_gen < 1:
+                        raise TimelineError(
+                            f"timeline 'series[{idx}].gaps[{gidx}].from_generation' "
+                            f"must be an integer >= 1, got {g_from_gen!r}"
+                        )
+                    g_to_gen_raw = raw_g["to_generation"]
+                    if g_to_gen_raw is None:
+                        g_to_gen: int | None = None
+                    else:
+                        if not _is_strict_int(g_to_gen_raw) or g_to_gen_raw < 1:
+                            raise TimelineError(
+                                f"timeline 'series[{idx}].gaps[{gidx}].to_generation' "
+                                f"must be an integer >= 1 or null, got {g_to_gen_raw!r}"
+                            )
+                        g_to_gen = g_to_gen_raw
+                    unobserved_gaps_list.append(
+                        _SeriesGap(
+                            after_ms=g_after,
+                            before_ms=g_before,
+                            kind=g_kind,
+                            from_generation=g_from_gen,
+                            to_generation=g_to_gen,
+                        )
+                    )
+
             key = (var_name, source)
             if key not in series_map:
                 series_gaps = tuple(sorted(gaps_by_series.get(key, ()), key=lambda g: g.from_ms))
@@ -1505,6 +1614,7 @@ class Timeline:
                     last_ms=last_ms,
                     samples=samples,
                     dropped_gaps=series_gaps,
+                    unobserved_gaps=tuple(unobserved_gaps_list),
                     applied_overrides=app_ov,
                     availability_times=avail_times,
                     availability_states=avail_states,
@@ -1743,6 +1853,66 @@ class Timeline:
                 "applied": applied,
             })
 
+        # Parse optional peer_generations strictly per schema/timeline.schema.json.
+        peer_generations: list[dict[str, Any]] = []
+        if "peer_generations" in data:
+            if fmt < 4:
+                raise TimelineError(
+                    f"timeline 'peer_generations' requires vehicle_sil_timeline >= 4, got {fmt}"
+                )
+            raw_pgs = data["peer_generations"]
+            if not isinstance(raw_pgs, list):
+                raise TimelineError("timeline 'peer_generations' must be a list")
+            seen_peer_gens: set[tuple[str, int]] = set()
+            for idx, raw_pg in enumerate(raw_pgs):
+                if not isinstance(raw_pg, Mapping):
+                    raise TimelineError(f"timeline 'peer_generations[{idx}]' must be an object")
+                for req_pgk in ("participant", "generation", "first_step_ms", "first_step_origin", "reconnects"):
+                    if req_pgk not in raw_pg:
+                        raise TimelineError(
+                            f"timeline 'peer_generations[{idx}]' missing required key {req_pgk!r}"
+                        )
+                pg_part = raw_pg["participant"]
+                if not isinstance(pg_part, str) or not pg_part:
+                    raise TimelineError(
+                        f"timeline 'peer_generations[{idx}].participant' must be a non-empty string, got {pg_part!r}"
+                    )
+                pg_gen = raw_pg["generation"]
+                if not _is_strict_int(pg_gen) or pg_gen < 1:
+                    raise TimelineError(
+                        f"timeline 'peer_generations[{idx}].generation' must be an integer >= 1, got {pg_gen!r}"
+                    )
+                pg_key = (pg_part, pg_gen)
+                if pg_key in seen_peer_gens:
+                    raise TimelineError(
+                        f"timeline 'peer_generations' has duplicate entry for ({pg_part!r}, {pg_gen})"
+                    )
+                seen_peer_gens.add(pg_key)
+                pg_first_raw = raw_pg["first_step_ms"]
+                pg_first: float | None = (
+                    None
+                    if pg_first_raw is None
+                    else _validate_non_negative_float(
+                        pg_first_raw, f"timeline 'peer_generations[{idx}].first_step_ms'"
+                    )
+                )
+                pg_origin = raw_pg["first_step_origin"]
+                if not isinstance(pg_origin, str) or not pg_origin:
+                    raise TimelineError(
+                        f"timeline 'peer_generations[{idx}].first_step_origin' "
+                        f"must be a non-empty string, got {pg_origin!r}"
+                    )
+                pg_reconn = _validate_non_negative_int(
+                    raw_pg["reconnects"], f"timeline 'peer_generations[{idx}].reconnects'"
+                )
+                peer_generations.append({
+                    "participant": pg_part,
+                    "generation": pg_gen,
+                    "first_step_ms": pg_first,
+                    "first_step_origin": pg_origin,
+                    "reconnects": pg_reconn,
+                })
+
         return cls(
             data,
             variables=variables,
@@ -1755,6 +1925,7 @@ class Timeline:
             limits=limits,
             faults=faults,
             lines=lines,
+            peer_generations=peer_generations,
             source_path=source_path,
             recording=recording_meta,
             events_recording=events_recording,
@@ -1780,8 +1951,27 @@ class Timeline:
 
     @property
     def source_format(self) -> int:
-        """Original ``vehicle_sil_timeline`` format version read from input (2 or 3)."""
+        """Original ``vehicle_sil_timeline`` format version read from input (2, 3, or 4)."""
         return self._source_format
+
+    def peer_generations(self, participant: str | None = None) -> list[dict[str, Any]]:
+        """Return defensive copies of participant generation records, optionally filtered by ``participant``."""
+        if participant is not None and not isinstance(participant, str):
+            raise TimelineError(f"participant must be a string or None, got {type(participant).__name__}")
+        if participant is None:
+            return [dict(pg) for pg in self._peer_generations]
+        return [dict(pg) for pg in self._peer_generations if pg["participant"] == participant]
+
+    def series_gaps(self, variable: str, *, source: str = "sampled") -> list[dict[str, Any]]:
+        """Return defensive copies of authoritative unobserved gap intervals for ``(variable, source)``."""
+        if not isinstance(variable, str) or not variable:
+            raise TimelineError(f"variable must be a non-empty string, got {variable!r}")
+        if not isinstance(source, str) or not source:
+            raise TimelineError(f"source must be a non-empty string, got {source!r}")
+        series = self._series_map.get((variable, source))
+        if series is None:
+            return []
+        return [g.to_dict() for g in series.unobserved_gaps]
 
     @property
     def source_path(self) -> pathlib.Path | None:
@@ -1839,6 +2029,10 @@ class Timeline:
                 end = max(end, s.times[-1])
             if s.availability_times:
                 end = max(end, s.availability_times[-1])
+            for g in s.unobserved_gaps:
+                end = max(end, g.after_ms)
+                if g.before_ms is not None:
+                    end = max(end, g.before_ms)
         for ev in self._events:
             end = max(end, ev["at_ms"])
         for fr in self._can_frames:
@@ -1868,10 +2062,17 @@ class Timeline:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        """Reconstruct a JSON-serializable normalized format-3 timeline dictionary."""
+        """Reconstruct a JSON-serializable normalized format-4 timeline dictionary."""
         has_unknown_fault_kind = any(f.get("network_kind") is None for f in self._faults)
+        has_v4_metadata = bool(self._peer_generations) or any(
+            s.unobserved_gaps for s in self._series_map.values()
+        )
         out: dict[str, Any] = {
-            "vehicle_sil_timeline": 2 if has_unknown_fault_kind else TIMELINE_FORMAT,
+            "vehicle_sil_timeline": (
+                2
+                if (has_unknown_fault_kind and self._source_format < 3 and not has_v4_metadata)
+                else TIMELINE_FORMAT
+            ),
         }
         if self._vehicle_sil is not None or "vehicle_sil" in self._present_optional_keys:
             out["vehicle_sil"] = self._vehicle_sil
@@ -1932,6 +2133,8 @@ class Timeline:
                     {"at_ms": t, "state": st}
                     for t, st in zip(s.availability_times, s.availability_states)
                 ]
+            if s.unobserved_gaps:
+                s_entry["gaps"] = [g.to_dict() for g in s.unobserved_gaps]
             series_out.append(s_entry)
         out["series"] = series_out
 
@@ -2007,6 +2210,8 @@ class Timeline:
             out["recording"] = _clone_json(self._recording)
         if self._can_log is not None or "can_log" in self._present_optional_keys:
             out["can_log"] = _clone_json(self._can_log)
+        if self._peer_generations:
+            out["peer_generations"] = [dict(pg) for pg in self._peer_generations]
         for k, v in self._extra_top_keys.items():
             out[k] = _clone_json(v)
         return out
@@ -2823,6 +3028,8 @@ class Timeline:
                     "not_applied_omitted": not_applied_omitted,
                     "dropped_gaps": s.overlapping_gaps(start, end),
                 }
+                if s.unobserved_gaps:
+                    win_entry["gaps"] = s.overlapping_unobserved_gaps(start, end)
                 if s.availability_times is not None and s.availability_states is not None:
                     av_lo = bisect.bisect_left(s.availability_times, start)
                     av_hi = bisect.bisect_right(s.availability_times, end)

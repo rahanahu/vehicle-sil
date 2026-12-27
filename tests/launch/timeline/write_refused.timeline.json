@@ -1,6 +1,6 @@
 {
-  "vehicle_sil_timeline": 3,
-  "vehicle_sil": "0.12.0-rc.1",
+  "vehicle_sil_timeline": 4,
+  "vehicle_sil": "0.14.0",
   "file": "simulation.yaml",
   "variant": null,
   "params": [],

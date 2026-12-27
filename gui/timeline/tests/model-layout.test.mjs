@@ -111,7 +111,7 @@ test('the fixtures say only what the launcher writes: points within the record, 
   }
 });
 
-test('a file that is not a timeline of format 2 or 3 is refused with what to do', () => {
+test('a file that is not a timeline of format 2, 3, or 4 is refused with what to do', () => {
   const good = reference('waits');
   const v1 = {
     ...good,
@@ -123,8 +123,8 @@ test('a file that is not a timeline of format 2 or 3 is refused with what to do'
   const cases = [
     ['{', /is not JSON/],
     [[], /no "vehicle_sil_timeline" key/],
-    [v1, /format 1 .*reads format 2 \/ 3 only/],
-    [{ ...good, vehicle_sil_timeline: 4 }, /format 4 .*reads format 2 \/ 3 only/],
+    [v1, /format 1 .*reads format 2 \/ 3 \/ 4 only/],
+    [{ ...good, vehicle_sil_timeline: 5 }, /format 5 .*reads format 2 \/ 3 \/ 4 only/],
     [{ ...good, steps: undefined }, /no "steps" array/],
     [{ ...good, series: [1] }, /series\[0\] is not an object/],
     [{ ...good, scenario: undefined }, /no "scenario" object/],
@@ -138,13 +138,14 @@ test('a file that is not a timeline of format 2 or 3 is refused with what to do'
   assert.match(readTimeline(v1).error, /written by vehicle-sil/);
   assert.match(
     readTimeline(v1, 'old.json', (key, args) => i18nText('ja', key, args)).error,
-    /版 1.*版 2 \/ 3 だけ/,
+    /版 1.*版 2 \/ 3 \/ 4 だけ/,
   );
-  assert.match(readTimeline({ ...good, vehicle_sil_timeline: 4 }).error, /written by vehicle-sil/);
+  assert.match(readTimeline({ ...good, vehicle_sil_timeline: 5 }).error, /written by vehicle-sil/);
   assert.equal(readTimeline({ ...good, vehicle_sil_timeline: 2 }).error, undefined);
   assert.equal(readTimeline({ ...good, vehicle_sil_timeline: 3 }).error, undefined);
+  assert.equal(readTimeline({ ...good, vehicle_sil_timeline: 4 }).error, undefined);
 
-  // Dual v2/v3 normalization: frozen v2 input normalizes without mutation to canonical v3 failure structure.
+  // Dual v2/v3/v4 normalization: frozen v2 input normalizes without mutation to canonical v4 failure structure.
   const frozenV2 = Object.freeze({
     ...good,
     vehicle_sil_timeline: 2,
@@ -156,7 +157,7 @@ test('a file that is not a timeline of format 2 or 3 is refused with what to do'
   });
   const resV2 = readTimeline(frozenV2);
   assert.equal(resV2.error, undefined);
-  assert.equal(resV2.timeline.vehicle_sil_timeline, 3);
+  assert.equal(resV2.timeline.vehicle_sil_timeline, 4);
   assert.equal(frozenV2.vehicle_sil_timeline, 2);
   assert.equal('failed' in resV2.timeline.steps[0], false);
   assert.equal(readTimeline({ ...good, stage: 'ignored-extra' }).error, undefined);

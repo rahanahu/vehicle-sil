@@ -180,7 +180,7 @@ def write_manual_timeline(
             "not_applied_from": None, "points": pts,
         })
     tl_doc: dict = {
-        "vehicle_sil_timeline": 3,
+        "vehicle_sil_timeline": 4,
         "vehicle_sil": version(),
         "file": cfg,
         "variant": req_dict.get("variant"),
@@ -322,7 +322,7 @@ def write_scenario_timeline(
         if fail_recorded_to > mid_t:
             speed_points.append([fail_recorded_to, 890])
     tl_doc: dict = {
-        "vehicle_sil_timeline": 3,
+        "vehicle_sil_timeline": 4,
         "vehicle_sil": version(),
         "file": cfg,
         "variant": req_dict.get("variant"),

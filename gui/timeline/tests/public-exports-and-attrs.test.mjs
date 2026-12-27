@@ -428,11 +428,15 @@ import type {
   TimelineDocument,
   TimelineDocumentCanEvidence,
   TimelineDocumentCanEvidenceSignal,
+  TimelineDocumentPeerGeneration,
+  TimelineDocumentSeriesGap,
   TimelineEcuEvent,
   TimelineModel,
+  TimelinePeerGenerationDiff,
   TimelineScenarioFailureDiff,
   TimelineSeries,
   TimelineSeriesGap,
+  TimelineSeriesGapDiff,
   TimelineStepCanEvidenceDiff,
   TimelineStepCanSignalDiff,
   TimelineStepConditionDiff,
@@ -541,6 +545,12 @@ if (parsed.timeline) {
 
   const diffOpts: TimelineDiffOptions = { atol: 1e-9, rtol: 0, excludeWallClock: true };
   const diffRes: TimelineDiffResult = diffTimelines(doc, doc, diffOpts);
+  const docPeerGens: TimelineDocumentPeerGeneration[] | undefined = doc.peer_generations;
+  const modelPeerGens: TimelineDocumentPeerGeneration[] | undefined = model.peerGenerations;
+  const seriesUnobsGaps: TimelineDocumentSeriesGap[] | null | undefined = series?.gaps;
+  const seriesGapDiffs: TimelineSeriesGapDiff[] | undefined = diffRes.seriesGapDiffs;
+  const peerGenDiffs: TimelinePeerGenerationDiff[] | undefined = diffRes.peerGenerationDiffs;
+  void [docPeerGens, modelPeerGens, seriesUnobsGaps, seriesGapDiffs, peerGenDiffs];
   const divOpts: EarliestDivergenceOptions = { atol: 1e-9, rtol: 0 };
   const firstDiv: number | null = earliestDivergenceMs(diffRes, divOpts);
   const scFailDiff: TimelineScenarioFailureDiff | null = diffRes.scenarioFailureDiff;

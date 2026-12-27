@@ -37,8 +37,8 @@ import type {
   VehicleSilTimelineFault,
 } from '../vehicle-sil-timeline.d.ts';
 
-export const FORMAT = 3;
-export const SUPPORTED_FORMATS = [2, 3] as const;
+export const FORMAT = 4;
+export const SUPPORTED_FORMATS = [2, 3, 4] as const;
 
 /** Returns the step failure object normalized on v3 (`failure`) with fallback for legacy v2 objects (`failed`). */
 export function stepFailureOf(step: RawStep | null | undefined): RawFailed | null {
@@ -309,6 +309,24 @@ export interface RawAvailabilityEntry {
   state: TimelineAvailabilityState | null;
 }
 
+export interface RawPeerGeneration {
+  participant: string;
+  generation: number;
+  first_step_ms: number | null;
+  first_step_origin: string;
+  reconnects: number;
+  [key: string]: unknown;
+}
+
+export interface RawSeriesGap {
+  after_ms: number;
+  before_ms: number | null;
+  kind: string;
+  from_generation: number;
+  to_generation: number | null;
+  [key: string]: unknown;
+}
+
 export interface RawSeries {
   variable: string;
   source: string;
@@ -320,6 +338,7 @@ export interface RawSeries {
   last_ms?: number | null;
   samples?: number | null;
   availability?: RawAvailabilityEntry[];
+  gaps?: RawSeriesGap[];
   [key: string]: unknown;
 }
 
@@ -458,6 +477,7 @@ export interface RawTimeline {
   can_frames?: RawCanFrame[];
   can_log?: Record<string, unknown> | null;
   faults?: RawFault[];
+  peer_generations?: RawPeerGeneration[];
   [key: string]: unknown;
 }
 
@@ -486,6 +506,7 @@ export interface SeriesModel {
   lastMs: number | null;
   samples: number | null;
   availability?: RawAvailabilityEntry[] | null;
+  gaps?: RawSeriesGap[] | null;
 }
 
 export interface ResolvedComparison {
@@ -696,6 +717,7 @@ export interface TimelineModel {
   canDropped: RawCanDropped[];
   canLog: VehicleSilTimelineCanLogMeta | null;
   faults: VehicleSilTimelineFault[];
+  peerGenerations?: RawPeerGeneration[];
   late: boolean;
   domain: TimelineView;
 }

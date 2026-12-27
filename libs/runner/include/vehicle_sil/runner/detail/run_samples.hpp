@@ -78,6 +78,28 @@ public:
         std::vector<DisconnectEvent> disconnects{};
     };
 
+    /// Ordered generation-aware recording stream item for RunRecorder (keyed by authoritative
+    /// Hub generation, immune to ABA incarnation reuse).
+    enum class RecorderItemKind : std::uint8_t
+    {
+        Connected,
+        FirstStep,
+        Reconnected,
+        Disconnected,
+        Sample,
+    };
+
+    struct RecorderItem
+    {
+        RecorderItemKind kind = RecorderItemKind::Sample;
+        std::size_t participant = 0; ///< index in `names_`
+        std::uint64_t generation = 0;
+        std::optional<SimTime> first_step{};
+        control::FirstStepOrigin first_step_origin = control::FirstStepOrigin::Zero;
+        control::Hub::SchemaPtr schema{};
+        std::shared_ptr<const control::Snapshot> sample{};
+    };
+
     /// `names`: the participants in the order of the configuration (the places the samples are
     /// given under). `plan`: who is counted where. `keep_history`: keep a 2-slot `(prev, curr)`
     /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
@@ -87,15 +109,16 @@ public:
     RunSamples& operator=(const RunSamples&) = delete;
 
     /// Sets the tap on `hub`. `step`: the controller's step (> 0). `tap_events`: also attach
-    /// Hub::set_events_tap() for opt-in virtual-time ECU event recording. Main thread, in the setup
-    /// (before the hub's transport brings anything). The hub and what `now` reads must live
-    /// until untap().
-    void tap(control::Hub& hub, SimDuration step, Now now, bool tap_events = false);
+    /// Hub::set_events_tap() for opt-in virtual-time ECU event recording. `tap_generations`: also
+    /// attach Hub::set_lifecycle_tap() and buffer generation-aware timeline recording state (for
+    /// manual runs with RunRecorder::active()). Main thread, in the setup (before the hub's
+    /// transport brings anything). The hub and what `now` reads must live until untap().
+    void tap(control::Hub& hub, SimDuration step, Now now, bool tap_events = false, bool tap_generations = false);
     /// Takes the tap(s) off (once it returns, no tap is running or called again). Main
     /// thread; before the hub's transport and the controller go. Does nothing without a tap.
     void untap();
     /// A tap is set (between tap() and untap()). Main thread.
-    [[nodiscard]] bool tapped() const { return tapped_ || events_tapped_; }
+    [[nodiscard]] bool tapped() const { return tapped_ || events_tapped_ || lifecycle_tapped_; }
 
     /// From here on the scenario gets samples (and, when `capture_availability` is true,
     /// availability snapshots): those the tap takes after this call, of the control agents
@@ -118,6 +141,10 @@ public:
     void scenario_ends();
     /// From here on the manual timeline recorder gets samples of `incarnations`.
     void recording_begins(std::vector<std::string> incarnations);
+    /// Starts generation-aware manual timeline recording: atomically seeds currently known
+    /// generations, any pre-begin samples on the live generation, and current disconnect state
+    /// under `mutex_` so no pre-begin `seq == 1` sample or generation transition is lost.
+    void recording_generations_begins();
     /// The manual timeline recorder gets no sample any more; what it has not taken is dropped.
     void recording_ends();
     /// From here on structured ECU events from all connected agents are queued for timeline recording.
@@ -138,6 +165,10 @@ public:
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
     /// Atomically returns all remaining queued recorder samples and stops queueing new ones.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded_and_end();
+    /// Drains the generation-aware recorder stream since the last call.
+    [[nodiscard]] std::vector<RecorderItem> take_recorded_items();
+    /// Atomically drains the remaining generation-aware recorder items and stops queueing new ones.
+    [[nodiscard]] std::vector<RecorderItem> take_recorded_items_and_end();
     /// Structured ECU event batches received since the last call, in arrival order.
     [[nodiscard]] std::vector<EventBatch> take_events();
     /// Atomically returns all remaining queued event batches and stops queueing new ones.
@@ -182,9 +213,32 @@ private:
         std::shared_ptr<const control::Snapshot> first_observed_sample{};
         /// Total live samples observed for this participant in this run (never erased on disconnect).
         std::uint64_t total_samples = 0;
+        // Generation-aware recording state (separate from traffic & scenario caches):
+        bool rec_connected = false;
+        bool rec_closed_at_end = false;
+        std::uint64_t rec_generation = 0;
+        std::string rec_incarnation{};
+        std::optional<SimTime> rec_first_step{};
+        control::FirstStepOrigin rec_first_step_origin = control::FirstStepOrigin::Zero;
+        control::Hub::SchemaPtr rec_schema{};
+        std::string rec_disconnected_before_seed{};
+        std::uint64_t rec_reconnects_before_seed = 0;
+        std::deque<RecorderItem> rec_pre_begin_items{};
+        std::uint64_t rec_pre_begin_overflow_reconnects = 0;
+        bool rec_pre_begin_overflow_disconnected = false;
     };
 
+    enum class GenerationRecordingPhase : std::uint8_t
+    {
+        Inactive,     ///< not recording (tap_generations == false, or after end/untap): never buffers
+        PendingBegin, ///< tap_generations == true, before recording_generations_begins()
+        Active,       ///< recording_generations_begins() ran; streaming into recorder_items_
+    };
+
+    static constexpr std::size_t kMaxPreBeginItems = 64;
+
     static void switch_incarnation_locked(Kept& kept, const std::string& incarnation);
+    void stop_generation_recording_locked();
 
     const std::vector<std::string> names_;
     const TrafficPlan plan_;
@@ -202,11 +256,14 @@ private:
     std::vector<DisconnectEvent> disconnect_queue_;
     std::vector<std::string> recorder_; ///< per participant: the agent whose samples RunRecorder gets; empty: not recording
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> recorder_queue_;
+    GenerationRecordingPhase generation_phase_ = GenerationRecordingPhase::Inactive;
+    std::vector<RecorderItem> recorder_items_;
     bool events_recording_ = false;
     std::vector<EventBatch> event_queue_;
     // The main thread's:
     bool tapped_ = false;
     bool events_tapped_ = false;
+    bool lifecycle_tapped_ = false;
 };
 
 } // namespace vehicle_sil::runner::detail

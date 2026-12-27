@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "vehicle-sil timeline (vehicle_sil_launch run --timeline), format 3",
-  "description": "What a scenario run or manual recorded run did over the virtual time of one run: its steps (empty for manual runs), the values it wrote and the values it saw. Written by vehicle_sil_launch, read by tools that draw or compare a run. Every time is in milliseconds of virtual time and may have a fraction. A variable is named \"<participant>.<name>\" everywhere. A reader ignores keys it does not know, and does not draw (but names) a series, a watch or a step whose source, encoding, mode, op, kind or status it does not know: this schema therefore lists the values written today in the descriptions and does not close them, and allows more keys everywhere. Every key this schema lists is in every file (all are required, except conditional keys such as variables[].recorded, opt-in events/can_frames, and provenance/expect_skipped fields); a key that does not apply has the value null. The manual is docs/simulation-run.md of vehicle-sil.",
+  "title": "vehicle-sil timeline (vehicle_sil_launch run --timeline), format 3 and 4",
+  "description": "What a scenario run or manual recorded run did over the virtual time of one run: its steps (empty for manual runs), the values it wrote and the values it saw. Written by vehicle_sil_launch, read by tools that draw or compare a run. Every time is in milliseconds of virtual time and may have a fraction. A variable is named \"<participant>.<name>\" everywhere. A reader ignores keys it does not know, and does not draw (but names) a series, a watch or a step whose source, encoding, mode, op, kind or status it does not know: this schema therefore lists the values written today in the descriptions and does not close them, and allows more keys everywhere. Every key this schema lists is in every file (all are required, except conditional keys such as variables[].recorded, opt-in events/can_frames, peer_generations, series[].gaps, and provenance/expect_skipped fields); a key that does not apply has the value null. The manual is docs/simulation-run.md of vehicle-sil.",
   "type": "object",
   "required": [
     "vehicle_sil_timeline",
@@ -21,8 +21,11 @@
   ],
   "properties": {
     "vehicle_sil_timeline": {
-      "const": 3,
-      "description": "The format version. Always 3."
+      "enum": [
+        3,
+        4
+      ],
+      "description": "The format version. 3 for legacy timelines without participant generation/gap metadata; 4 for timelines supporting optional peer_generations[] and series[].gaps[]."
     },
     "vehicle_sil": {
       "type": "string",
@@ -1168,6 +1171,53 @@
                 }
               }
             }
+          },
+          "gaps": {
+            "type": "array",
+            "description": "Authoritative unobserved/missing value intervals for this series (for example due to disconnect, participant generation restart, or schema incompatibility), distinct from capacity eviction in limits.dropped; omitted when empty.",
+            "items": {
+              "type": "object",
+              "required": [
+                "after_ms",
+                "before_ms",
+                "kind",
+                "from_generation",
+                "to_generation"
+              ],
+              "properties": {
+                "after_ms": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Virtual time in milliseconds of the last real sample strictly before the unobserved gap."
+                },
+                "before_ms": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "Virtual time in milliseconds of the first real sample after the unobserved gap; null for a trailing unobserved interval after after_ms."
+                },
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Factual reason for the unobserved interval (for example \"disconnected\", \"generation_changed\", or \"schema_incompatible\"; open enum)."
+                },
+                "from_generation": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "1-based participant generation active before the gap."
+                },
+                "to_generation": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1,
+                  "description": "1-based participant generation active after the gap; null for a trailing gap or when no subsequent generation was observed."
+                }
+              }
+            }
           }
         }
       }
@@ -1883,6 +1933,85 @@
           "description": "Lowercase 64-character hexadecimal FIPS 180-4 SHA-256 digest of the sibling .canlog file written for this run; verified from the pinned file handle to bind sidecar ownership deterministically."
         }
       }
+    },
+    "peer_generations": {
+      "type": "array",
+      "description": "Optional per-participant incarnation (generation) records observed during the run; omitted when empty.",
+      "items": {
+        "type": "object",
+        "required": [
+          "participant",
+          "generation",
+          "first_step_ms",
+          "first_step_origin",
+          "reconnects"
+        ],
+        "properties": {
+          "participant": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The SIL Kit participant name."
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based monotonic incarnation number of this participant within the run (increments on restart/new incarnation, unchanged on same-incarnation reconnect)."
+          },
+          "first_step_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Authoritative virtual time in milliseconds of the first observed simulation step of this generation; null when unobserved (never assumed to be 0)."
+          },
+          "first_step_origin": {
+            "type": "string",
+            "minLength": 1,
+            "description": "How first_step_ms was established: \"zero\" or \"unknown\" (open enum)."
+          },
+          "reconnects": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Count of same-incarnation control-link reconnects observed for this participant generation (0 when none occurred)."
+          }
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "vehicle_sil_timeline": {
+            "const": 3
+          }
+        },
+        "required": [
+          "vehicle_sil_timeline"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "peer_generations"
+          ]
+        },
+        "required": [
+          "series"
+        ],
+        "properties": {
+          "series": {
+            "items": {
+              "not": {
+                "required": [
+                  "gaps"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

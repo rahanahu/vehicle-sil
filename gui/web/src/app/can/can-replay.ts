@@ -17,7 +17,7 @@ import {
 import { Observable, catchError, map, of } from 'rxjs';
 
 const TIMELINE_API_PATH_RE = /^\/?api\/timeline\/([A-Za-z0-9_.-]+)$/;
-const SUPPORTED_TIMELINE_FORMATS = new Set<number>([2, 3]);
+const SUPPORTED_TIMELINE_FORMATS = new Set<number>([2, 3, 4]);
 const MAX_STD_CAN_ID = 0x7ff;
 const MAX_EXT_CAN_ID = 0x1fffffff;
 const MAX_CAN_DLC = 15;
@@ -398,7 +398,7 @@ function extractTitle(
 }
 
 /**
- * `vehicle_sil_timeline` (format 2 / 3) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
+ * `vehicle_sil_timeline` (format 2 / 3 / 4) の JSON 文字列またはオブジェクトを検証し、`CanReplayModel` へ変換する。
  *
  * - `can_frames === undefined`（未記録）、`can_frames: []`（0 件記録）、欠落（`limits.can_dropped`）を
  *   厳密に区別する。
@@ -449,6 +449,23 @@ export function parseCanReplayTimeline(
     !isPlainObject(doc['limits'])
   ) {
     return { ok: false, code: 'invalid-structure', detail: 'limits' };
+  }
+  if (hasOwn(doc, 'series') && doc['series'] !== undefined && !Array.isArray(doc['series'])) {
+    return { ok: false, code: 'invalid-structure', detail: 'series' };
+  }
+  if (formatVersion < 4) {
+    if (hasOwn(doc, 'peer_generations') && doc['peer_generations'] !== undefined) {
+      return { ok: false, code: 'invalid-structure', detail: 'peer_generations' };
+    }
+    if (hasOwn(doc, 'series') && Array.isArray(doc['series'])) {
+      const rawSeries = doc['series'] as unknown[];
+      for (let i = 0; i < rawSeries.length; i++) {
+        const entry = rawSeries[i];
+        if (isPlainObject(entry) && hasOwn(entry, 'gaps') && entry['gaps'] !== undefined) {
+          return { ok: false, code: 'invalid-structure', detail: `series[${i}].gaps` };
+        }
+      }
+    }
   }
 
   const hasCanFramesProp = hasOwn(doc, 'can_frames') && doc['can_frames'] !== undefined;
