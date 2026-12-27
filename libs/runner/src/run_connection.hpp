@@ -19,16 +19,23 @@
 
 namespace vehicle_sil::runner::detail {
 
-/// The hub of a run and the three SIL Kit objects that the run makes for it, in the order of their
-/// making: the registry, the controller (the launcher's participant) and the hub's transport on
-/// that participant. They go in the reverse order (close(), and the destructor): the transport
-/// first (it tells the hub that every link has ended, and it uses the controller's participant),
-/// then the controller, then the registry; the hub last, when its last holder lets go of it.
+/// Default placeholder when a ConnectionOf instantiation does not host an in-process CAN simulator.
+struct NoCanSimulator
+{
+};
+
+/// The hub of a run and the SIL Kit objects that the run makes for it, in the order of their
+/// making: the registry, the controller (the launcher's participant), the optional in-process CAN
+/// simulator, and the hub's transport on the controller's participant. They go in the reverse
+/// order (close(), and the destructor): the transport first (it tells the hub that every link has
+/// ended, and it uses the controller's participant), then the CAN simulator (stops stepping and
+/// disconnects before controller and registry teardown), then the controller, then the registry;
+/// the hub last, when its last holder lets go of it.
 ///
 /// Lifetime: Runner::run() makes one and is its only holder while the run lasts. At the end it
 /// gives it to the closing thread (close_connection_within()), and touches it no more. If that
-/// thread is left at its limit, it alone keeps the three and its share of the hub, for as long as
-/// it takes.
+/// thread is left at its limit, it alone keeps these objects and its share of the hub, for as long
+/// as it takes.
 ///
 /// The hub is shared (not a member by value) because others hold it too, each for itself: the
 /// Runner, whose parts use it until they are destroyed (the scenario's port, the samples' tap),
@@ -37,7 +44,7 @@ namespace vehicle_sil::runner::detail {
 ///
 /// Threads: no lock. One thread at a time: the main thread until the hand-over, then the closing
 /// thread.
-template <class Hub, class Registry, class Controller, class Transport>
+template <class Hub, class Registry, class Controller, class Transport, class CanSimulator = NoCanSimulator>
 struct ConnectionOf
 {
     explicit ConnectionOf(std::shared_ptr<Hub> served) : hub(std::move(served)) {}
@@ -45,11 +52,13 @@ struct ConnectionOf
     ConnectionOf(const ConnectionOf&) = delete;
     ConnectionOf& operator=(const ConnectionOf&) = delete;
 
-    /// Destroys the transport, the controller and the registry, in this order; the hub stays.
-    /// Each may wait (SIL Kit joins the thread of its connections). Idempotent.
+    /// Destroys the transport, the optional CAN simulator, the controller and the registry, in
+    /// this order; the hub stays. Each may wait (SIL Kit joins the thread of its connections).
+    /// Idempotent.
     void close() noexcept
     {
         transport.reset();
+        can_simulator.reset();
         controller.reset();
         registry.reset();
     }
@@ -59,6 +68,7 @@ struct ConnectionOf
     const std::shared_ptr<Hub> hub;
     std::unique_ptr<Registry> registry;
     std::unique_ptr<Controller> controller;
+    std::unique_ptr<CanSimulator> can_simulator;
     std::unique_ptr<Transport> transport;
 };
 

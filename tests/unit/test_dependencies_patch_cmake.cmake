@@ -178,4 +178,174 @@ if(WIN32)
   endif()
 endif()
 
+# Helper to build a minimal fake external/sil-kit tree sufficient for _vehicle_sil_add_silkit().
+function(_write_silkit_stub case_dir include_patch_0012)
+  set(_ext "${case_dir}/external/sil-kit")
+  set(_pat "${case_dir}/patches/sil-kit")
+  set(_src "${case_dir}/src")
+  file(MAKE_DIRECTORY "${_ext}/ThirdParty/asio/asio/include" "${_ext}/ThirdParty/fmt" "${_ext}/ThirdParty/spdlog"
+                      "${_pat}" "${_src}")
+  file(WRITE "${_ext}/CMakeLists.txt"
+"cmake_minimum_required(VERSION 3.21)\n"
+"if(NOT TARGET SilKit::SilKit)\n"
+"  add_library(SilKit::SilKit INTERFACE IMPORTED GLOBAL)\n"
+"endif()\n")
+  file(WRITE "${_ext}/ThirdParty/asio/asio/include/asio.hpp" "// stub\n")
+  file(WRITE "${_ext}/ThirdParty/fmt/CMakeLists.txt" "# stub\n")
+  file(WRITE "${_ext}/ThirdParty/spdlog/CMakeLists.txt" "# stub\n")
+  file(WRITE "${_ext}/hello.txt" "before\n")
+  if(include_patch_0012)
+    file(WRITE "${_pat}/0012-netsim-vasio-fix-target-endpoint-uaf-on-disconnect.patch"
+"diff --git a/hello.txt b/hello.txt\n"
+"--- a/hello.txt\n"
+"+++ b/hello.txt\n"
+"@@ -1 +1 @@\n"
+"-before\n"
+"+after\n")
+  else()
+    file(WRITE "${_pat}/0001-other.patch"
+"diff --git a/hello.txt b/hello.txt\n"
+"--- a/hello.txt\n"
+"+++ b/hello.txt\n"
+"@@ -1 +1 @@\n"
+"-before\n"
+"+after\n")
+  endif()
+endfunction()
+
+# Case 4: Pre-defined external SilKit::SilKit -> VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX is OFF
+# (and overwrites any stale cached ON value).
+set(_ext_silkit_case "${WORK_DIR}/case_external_silkit")
+file(MAKE_DIRECTORY "${_ext_silkit_case}/src")
+file(WRITE "${_ext_silkit_case}/src/CMakeLists.txt"
+"cmake_minimum_required(VERSION 3.21)\n"
+"project(test_external_silkit LANGUAGES NONE)\n"
+"set(VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX ON CACHE INTERNAL \"stale\" FORCE)\n"
+"add_library(SilKit::SilKit INTERFACE IMPORTED)\n"
+"include(\"\${DEPS}\")\n"
+"file(WRITE \"\${CMAKE_CURRENT_BINARY_DIR}/flag.txt\" \"\${VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX}\")\n")
+execute_process(
+  COMMAND ${CMAKE_COMMAND} ${_gen_args}
+          -S "${_ext_silkit_case}/src"
+          -B "${_ext_silkit_case}/build"
+          "-DDEPS=${DEPS}"
+  RESULT_VARIABLE _rc
+  OUTPUT_VARIABLE _out
+  ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "External SilKit configure failed (rc=${_rc}):\n${_out}\n${_err}")
+endif()
+file(READ "${_ext_silkit_case}/build/flag.txt" _ext_flag)
+if(NOT _ext_flag STREQUAL "OFF")
+  message(FATAL_ERROR "Expected VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX=OFF for external SilKit, got: '${_ext_flag}'")
+endif()
+
+# Case 5: Submodule SIL Kit with patch 0012 -> ON on fresh configure AND on stamp-unchanged reconfigure.
+set(_patched_0012_case "${WORK_DIR}/case_patched_0012")
+_write_silkit_stub("${_patched_0012_case}" ON)
+set(_patched_0012_log "${_patched_0012_case}/git.log")
+set(ENV{FAKE_GIT_LOG} "${_patched_0012_log}")
+file(WRITE "${_patched_0012_case}/src/CMakeLists.txt"
+"cmake_minimum_required(VERSION 3.21)\n"
+"project(test_patched_0012 LANGUAGES NONE)\n"
+"add_library(SilKit::SilKit INTERFACE IMPORTED)\n"
+"include(\"\${DEPS}\")\n"
+"set(VEHICLE_SIL_EXTERNAL_DIR \"\${CASE_DIR}/external\")\n"
+"set(VEHICLE_SIL_PATCH_DIR \"\${CASE_DIR}/patches\")\n"
+"_vehicle_sil_add_silkit()\n"
+"file(WRITE \"\${CMAKE_CURRENT_BINARY_DIR}/flag.txt\" \"\${VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX}\")\n")
+execute_process(
+  COMMAND ${CMAKE_COMMAND} ${_gen_args}
+          -S "${_patched_0012_case}/src"
+          -B "${_patched_0012_case}/build"
+          "-DDEPS=${DEPS}"
+          "-DCASE_DIR=${_patched_0012_case}"
+          "-DGIT_EXECUTABLE=${_fake_git}"
+  RESULT_VARIABLE _rc
+  OUTPUT_VARIABLE _out
+  ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "Patched 0012 configure #1 failed (rc=${_rc}):\n${_out}\n${_err}")
+endif()
+file(READ "${_patched_0012_case}/build/flag.txt" _flag_1)
+if(NOT _flag_1 STREQUAL "ON")
+  message(FATAL_ERROR "Expected VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX=ON with patch 0012, got: '${_flag_1}'")
+endif()
+# Reconfigure (stamp unchanged path) must keep ON.
+execute_process(
+  COMMAND ${CMAKE_COMMAND} ${_gen_args}
+          -S "${_patched_0012_case}/src"
+          -B "${_patched_0012_case}/build"
+          "-DDEPS=${DEPS}"
+          "-DCASE_DIR=${_patched_0012_case}"
+          "-DGIT_EXECUTABLE=${_fake_git}"
+  RESULT_VARIABLE _rc
+  OUTPUT_VARIABLE _out
+  ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "Patched 0012 configure #2 (unchanged stamp) failed (rc=${_rc}):\n${_out}\n${_err}")
+endif()
+file(READ "${_patched_0012_case}/build/flag.txt" _flag_2)
+if(NOT _flag_2 STREQUAL "ON")
+  message(FATAL_ERROR "Expected VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX=ON on unchanged-stamp reconfigure, got: '${_flag_2}'")
+endif()
+
+# Case 6: Removing patch 0012 in the same build directory flips the flag back to OFF (no stale cache).
+file(REMOVE "${_patched_0012_case}/patches/sil-kit/0012-netsim-vasio-fix-target-endpoint-uaf-on-disconnect.patch")
+file(WRITE "${_patched_0012_case}/patches/sil-kit/0001-other.patch"
+"diff --git a/hello.txt b/hello.txt\n"
+"--- a/hello.txt\n"
+"+++ b/hello.txt\n"
+"@@ -1 +1 @@\n"
+"-before\n"
+"+after\n")
+execute_process(
+  COMMAND ${CMAKE_COMMAND} ${_gen_args}
+          -S "${_patched_0012_case}/src"
+          -B "${_patched_0012_case}/build"
+          "-DDEPS=${DEPS}"
+          "-DCASE_DIR=${_patched_0012_case}"
+          "-DGIT_EXECUTABLE=${_fake_git}"
+  RESULT_VARIABLE _rc
+  OUTPUT_VARIABLE _out
+  ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "Missing 0012 reconfigure failed (rc=${_rc}):\n${_out}\n${_err}")
+endif()
+file(READ "${_patched_0012_case}/build/flag.txt" _flag_3)
+if(NOT _flag_3 STREQUAL "OFF")
+  message(FATAL_ERROR "Expected VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX=OFF without patch 0012, got: '${_flag_3}'")
+endif()
+
+# Case 7: Submodule SIL Kit with 0 patches at all -> OFF.
+set(_no_patch_case "${WORK_DIR}/case_no_patches")
+_write_silkit_stub("${_no_patch_case}" OFF)
+file(REMOVE "${_no_patch_case}/patches/sil-kit/0001-other.patch")
+file(WRITE "${_no_patch_case}/src/CMakeLists.txt"
+"cmake_minimum_required(VERSION 3.21)\n"
+"project(test_no_patches LANGUAGES NONE)\n"
+"add_library(SilKit::SilKit INTERFACE IMPORTED)\n"
+"include(\"\${DEPS}\")\n"
+"set(VEHICLE_SIL_EXTERNAL_DIR \"\${CASE_DIR}/external\")\n"
+"set(VEHICLE_SIL_PATCH_DIR \"\${CASE_DIR}/patches\")\n"
+"_vehicle_sil_add_silkit()\n"
+"file(WRITE \"\${CMAKE_CURRENT_BINARY_DIR}/flag.txt\" \"\${VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX}\")\n")
+execute_process(
+  COMMAND ${CMAKE_COMMAND} ${_gen_args}
+          -S "${_no_patch_case}/src"
+          -B "${_no_patch_case}/build"
+          "-DDEPS=${DEPS}"
+          "-DCASE_DIR=${_no_patch_case}"
+          "-DGIT_EXECUTABLE=${_fake_git}"
+  RESULT_VARIABLE _rc
+  OUTPUT_VARIABLE _out
+  ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "No-patches configure failed (rc=${_rc}):\n${_out}\n${_err}")
+endif()
+file(READ "${_no_patch_case}/build/flag.txt" _flag_4)
+if(NOT _flag_4 STREQUAL "OFF")
+  message(FATAL_ERROR "Expected VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX=OFF with 0 patches, got: '${_flag_4}'")
+endif()
+
 file(REMOVE_RECURSE "${WORK_DIR}")

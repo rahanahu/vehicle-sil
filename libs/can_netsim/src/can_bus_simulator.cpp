@@ -1117,6 +1117,15 @@ private:
 
 } // namespace
 
+bool silkit_supports_netsim_departure() noexcept
+{
+#if defined(VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX) && VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX
+    return true;
+#else
+    return false;
+#endif
+}
+
 void CanBusSimulator::validate_fault_rules(const std::vector<std::string>& networks,
                                            const std::vector<CanFaultRule>& faults)
 {
@@ -1166,6 +1175,21 @@ CanBusSimulator::CanBusSimulator(SilKit::IParticipant& participant, const std::v
         if (name.empty() || !names.insert(name).second)
         {
             throw std::invalid_argument("vehicle_sil::can::CanBusSimulator: network names must be non-empty and unique");
+        }
+    }
+    if (options.allow_dynamic_departure)
+    {
+        if (!silkit_supports_netsim_departure())
+        {
+            throw std::logic_error(
+                "vehicle_sil::can::CanBusSimulator: allow_dynamic_departure requires patched SIL Kit with "
+                "NetSim controller departure support");
+        }
+        if (!options.faults.empty())
+        {
+            throw std::invalid_argument(
+                "vehicle_sil::can::CanBusSimulator: selective CAN fault rules cannot be combined with "
+                "allow_dynamic_departure (fault rules match physical participant names without generation awareness)");
         }
     }
     validate_fault_rules(networks, options.faults);

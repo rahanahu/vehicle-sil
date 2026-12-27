@@ -57,6 +57,8 @@ using vehicle_sil::SimTime;
 using vehicle_sil::VirtualTimeOptions;
 using vehicle_sil::can::CanBusSimulator;
 using vehicle_sil::can::CanBusSimulatorOptions;
+using vehicle_sil::can::CanFaultDirection;
+using vehicle_sil::can::CanFaultRule;
 using vehicle_sil::can::Frame;
 using vehicle_sil::can::IdFormat;
 using vehicle_sil::can::SendResult;
@@ -591,6 +593,7 @@ TEST_CASE(can_bus_simulator_survives_mid_run_autonomous_departure)
 
     CanBusSimulatorOptions options;
     options.default_bitrate = kBitrate;
+    options.allow_dynamic_departure = true;
     simulator = std::make_unique<CanBusSimulator>(sim_runtime->participant(), std::vector<std::string>{kNetwork}, options);
     sim_runtime->set_step_handler([&simulator](SimTime now, SimDuration step) { simulator->step(now, step); });
     sim_runtime->start(scaled_timeout(30s));
@@ -655,5 +658,60 @@ TEST_CASE(can_bus_simulator_survives_mid_run_autonomous_departure)
         std::ostringstream msg;
         msg << "unexpected SIL Kit error log lines (" << errors.size() << "): " << errors.front();
         throw std::runtime_error(msg.str());
+    }
+}
+
+TEST_CASE(can_bus_simulator_dynamic_departure_guards_and_fault_rejection)
+{
+    CHECK(vehicle_sil::can::silkit_supports_netsim_departure());
+
+    InProcessRegistry registry;
+    CanFaultRule rule;
+    rule.network = kNetwork;
+    rule.participant = "SteadyECU";
+    rule.direction = CanFaultDirection::Tx;
+    rule.from = SimTime{0ms};
+    rule.until = SimTime{100ms};
+
+    // Dynamic departure + selective CAN fault rule must be rejected before creating the simulator,
+    // leaving the participant clean for a subsequent valid construction.
+    {
+        ParticipantRuntime runtime(autonomous_options("NetSimGuard", registry.uri, 1ms));
+        CanBusSimulatorOptions invalid_opts;
+        invalid_opts.allow_dynamic_departure = true;
+        invalid_opts.faults.push_back(rule);
+        bool threw_invalid = false;
+        try
+        {
+            CanBusSimulator sim(runtime.participant(), std::vector<std::string>{kNetwork}, invalid_opts);
+        }
+        catch (const std::invalid_argument&)
+        {
+            threw_invalid = true;
+        }
+        CHECK(threw_invalid);
+
+        // Next valid operation on the same participant: dynamic departure without faults succeeds.
+        CanBusSimulatorOptions valid_dynamic_opts;
+        valid_dynamic_opts.allow_dynamic_departure = true;
+        CanBusSimulator valid_sim(runtime.participant(), std::vector<std::string>{kNetwork}, valid_dynamic_opts);
+        CHECK(valid_sim.networks() == std::vector<std::string>{kNetwork});
+    }
+
+    // Adjacent static coordinated control: default allow_dynamic_departure == false + faults still works.
+    {
+        ParticipantRuntimeOptions static_opts;
+        static_opts.participant_name = "NetSimStaticFaults";
+        static_opts.registry_uri = registry.uri;
+        static_opts.lifecycle_mode = LifecycleMode::Coordinated;
+        static_opts.virtual_time = VirtualTimeOptions{1ms, std::nullopt};
+        ParticipantRuntime runtime(static_opts);
+
+        CanBusSimulatorOptions fault_opts;
+        CHECK(!fault_opts.allow_dynamic_departure);
+        fault_opts.faults.push_back(rule);
+        CanBusSimulator static_sim(runtime.participant(), std::vector<std::string>{kNetwork}, fault_opts);
+        CHECK(static_sim.networks() == std::vector<std::string>{kNetwork});
+        CHECK(static_sim.fault_reports().size() == 1u);
     }
 }

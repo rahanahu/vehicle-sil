@@ -17,4 +17,6 @@ target_link_libraries(vehicle_sil_can_netsim PUBLIC vehicle_sil::can vehicle_sil
 # The public headers do not include vehicle_sil::can_silkit; only the sources use it.
 # The YAML/JSON parser that SIL Kit builds from its ThirdParty directory (rapidyaml, MIT).
 target_link_libraries(vehicle_sil_can_netsim PRIVATE vehicle_sil::can_silkit rapidyaml)
+target_compile_definitions(vehicle_sil_can_netsim
+  PRIVATE VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX=$<BOOL:${VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX}>)
 vehicle_sil_target_defaults(vehicle_sil_can_netsim)

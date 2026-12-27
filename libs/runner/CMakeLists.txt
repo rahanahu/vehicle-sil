@@ -15,6 +15,7 @@ add_library(vehicle_sil_runner STATIC
   src/run.cpp
   src/run_assess.cpp
   src/run_can_recorder.cpp
+  src/run_can_simulator.cpp
   src/run_connect.cpp
   src/run_control.cpp
   src/run_controls.cpp
@@ -49,7 +50,7 @@ target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::ecu)
 # The registry and the controller of the run, and the hub's end of the ECUs' control agents on the
 # controller's participant. Only the .cpp files and the private headers (src/) include them; the
 # public headers keep them behind RunnerImpl (runner/detail/runner.hpp).
-target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::core vehicle_sil::control_silkit vehicle_sil::can vehicle_sil::can_log_j1939)
+target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::core vehicle_sil::control_silkit vehicle_sil::can vehicle_sil::can_netsim vehicle_sil::can_log_j1939)
 # The scenario's ticks and writes record into the profiling trace (docs/internals/trace.md).
 target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::trace rapidyaml)
 # This computer's addresses (host_addresses.cpp): GetAdaptersAddresses on Windows.

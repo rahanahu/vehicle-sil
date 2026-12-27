@@ -69,9 +69,11 @@ struct UnconfirmedShutdownCandidate
     const std::vector<ParticipantRun>& participants, std::chrono::steady_clock::time_point stop_deadline,
     const UnconfirmedShutdownCheck& ops);
 
+class RunCanSimulator;
+
 /// What a run has of SIL Kit, with its hub (run_connection.hpp).
 using RunConnection = ConnectionOf<control::Hub, SilKit::Vendor::Vector::ISilKitRegistry, SimulationController,
-                                   control_silkit::HubTransport>;
+                                   control_silkit::HubTransport, RunCanSimulator>;
 
 /// The body of a Runner: its parts, and the order of the run's phases. Each member function of
 /// the same name as one of Runner does what Runner's says (detail/runner.hpp). Made by Runner

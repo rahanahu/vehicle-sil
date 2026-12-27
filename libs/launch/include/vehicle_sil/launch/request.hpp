@@ -104,6 +104,8 @@ struct RunIntent
     SamplesSelection samples{};
     /// Selective CAN communication fault rules declared in the run request ("faults").
     std::vector<config::CanFaultConfig> faults{};
+    /// Run the in-process detailed CAN network simulator (CanBusSimulator) for this run.
+    bool detailed_can = false;
 };
 
 /// run --control: where the run's control server listens and the files it reads, as the caller

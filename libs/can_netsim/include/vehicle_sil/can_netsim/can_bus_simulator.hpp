@@ -23,6 +23,10 @@ class IParticipant;
 
 namespace vehicle_sil::can {
 
+/// Returns true iff this build links vehicle-sil's patched SIL Kit with the NetSim controller
+/// departure fix (target endpoint lifetime + removed-receiver tracking).
+[[nodiscard]] bool silkit_supports_netsim_departure() noexcept;
+
 /// Direction of a selective CAN communication fault rule.
 enum class CanFaultDirection : std::uint8_t
 {
@@ -96,6 +100,10 @@ struct CanBusSimulatorOptions
     SimDuration future_limit{std::chrono::seconds(1)};
     /// Selective [from, until) wire-time communication fault rules evaluated in step().
     std::vector<CanFaultRule> faults = {};
+    /// Opt-in for dynamic participant departure, autonomous late-join, and same-name restart.
+    /// Requires silkit_supports_netsim_departure() == true and an empty `faults` list (selective
+    /// CAN fault rules match physical participant names without generation awareness).
+    bool allow_dynamic_departure = false;
 };
 
 /// What the simulator has done on one network. Counters only grow.
