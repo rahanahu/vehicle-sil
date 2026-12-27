@@ -1135,7 +1135,9 @@ TEST_CASE(scenario_close_record_excludes_unsettled_and_extra_samples_at_now_dete
                 ++writes;
                 return writes;
             }
+            void settle() override {}
             std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+            std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
         } port;
 
         ScenarioEngine engine(s, 1ms, port, {}, &rec);
@@ -1229,6 +1231,7 @@ TEST_CASE(scenario_close_record_preserves_settled_unconsumed_left_and_avail_whil
     // while excluding unsettled Door@10ms (sample + availability + disconnect) and extra Aux@10ms.
     auto avail_vars = model_variables();
     avail_vars[0].reports_availability = true;
+    avail_vars[0].availability = control::Availability::Inactive;
     const ScenarioCatalog cat{
         CatalogParticipant{"Body", "", 1ms, avail_vars},
         CatalogParticipant{"Door", "", 1ms, avail_vars},
@@ -1259,22 +1262,32 @@ TEST_CASE(scenario_close_record_preserves_settled_unconsumed_left_and_avail_whil
         std::uint64_t next_ticket = 1;
         bool refuse_ticket_1 = false;
         std::size_t write_calls = 0;
+        std::map<std::uint64_t, std::pair<SimTime, std::vector<control::PeerWrite>>> saved{};
 
-        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override
+        std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at_time) override
         {
             ++write_calls;
-            return next_ticket++;
+            const std::uint64_t ticket = next_ticket++;
+            saved[ticket] = {at_time, std::move(writes)};
+            return ticket;
         }
+
+        void settle() override {}
 
         std::optional<control::OperationResult> result(std::uint64_t ticket) override
         {
             control::OperationResult op;
-            op.ticket = ticket;
+            op.seq = ticket;
+            if (const auto it = saved.find(ticket); it != saved.end())
+            {
+                op.request.at = it->second.first;
+                op.request.writes = it->second.second;
+            }
             control::TargetResult tr;
             tr.peer = "Body";
             if (ticket == 1 && refuse_ticket_1)
             {
-                tr.status = control::TargetStatus::Refused;
+                tr.status = control::TargetStatus::Invalid;
                 tr.reason = "rejected at 10ms";
             }
             else
@@ -1284,6 +1297,8 @@ TEST_CASE(scenario_close_record_preserves_settled_unconsumed_left_and_avail_whil
             op.targets.push_back(std::move(tr));
             return op;
         }
+
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
     } port;
 
     ScenarioEngine engine(s, 1ms, port, {}, &rec);
@@ -1431,44 +1446,58 @@ vehicle_sil_scenario: 2
 codecs:
   - network: CAN1
     file: raw.yaml
+inputs:
+  Body.level:
+    dither: { triangle: { amplitude: 2, period_ms: 8 } }
 steps:
-  - parallel:
-      - - at_ms: 10
-          expect:
-            Body.level: 1
-        - after_ms: 1
-          set:
-            Body.level: 80
-      - - at_ms: 0
-          within_ms: 10
-          expect_can:
-            network: CAN1
-            raw:
-              message: RawStd11
-            match: any
-            expect:
-              Counter: 7
+  - at_ms: 0
+    set:
+      Body.level: 10
+  - at_ms: 0
+    within_ms: 10
+    expect_can:
+      network: CAN1
+      raw:
+        message: RawStd11
+      match: any
+      expect:
+        Counter: 7
 )";
     const ScenarioRead read_res = read_scenario(yaml, cat, ctx);
-    CHECK(read_res.findings.empty());
+    if (!read_res.findings.empty())
+    {
+        throw std::runtime_error("unexpected findings:\n" + config::test::lines(read_res.findings));
+    }
     CHECK(read_res.scenario.has_value());
 
     struct StubPort final : ScenarioPort
     {
         std::uint64_t next_ticket = 1;
         std::size_t writes = 0;
-        std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override
+        std::map<std::uint64_t, std::pair<SimTime, std::vector<control::PeerWrite>>> saved{};
+        std::uint64_t write(std::vector<control::PeerWrite> writes_in, SimTime at_time) override
         {
             ++writes;
-            return next_ticket++;
+            const std::uint64_t ticket = next_ticket++;
+            saved[ticket] = {at_time, std::move(writes_in)};
+            return ticket;
         }
+        void settle() override {}
         std::optional<control::OperationResult> result(std::uint64_t ticket) override
         {
             control::OperationResult op;
-            op.ticket = ticket;
-            op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, at(11ms), true, ""});
+            op.seq = ticket;
+            if (const auto it = saved.find(ticket); it != saved.end())
+            {
+                op.request.at = it->second.first;
+                op.request.writes = it->second.second;
+                op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, it->second.first,
+                                                           false, "",
+                                                           static_cast<std::uint32_t>(it->second.second.size())});
+            }
             return op;
         }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
     } port;
 
     ScenarioEngine engine(*read_res.scenario, 1ms, port);
@@ -1491,20 +1520,24 @@ steps:
     for (std::int64_t ms = 0; ms < 10; ++ms)
     {
         const auto t = SimTime{} + std::chrono::milliseconds(ms);
-        engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+        engine.sample(0, make_snap(t, 1, static_cast<std::uint64_t>(ms + 1)));
         const auto req = engine.tick_begin(t, /*allow_can_settle=*/false);
-        CHECK(!req.has_value());
+        if (req.has_value())
+        {
+            CHECK(!req->can);
+            CHECK(!engine.tick_after_settle(t));
+        }
         CHECK(!engine.over());
     }
 
-    // At p = 10ms: Body must settle (for Body.level == 1 gating 11ms write), but req.can MUST be false.
+    // At p = 10ms: the 10ms dither write ticket must settle before the 11ms dither write,
+    // while req.can MUST stay false and CanWatch (until=10ms) must NOT close at t == 10ms.
     const auto req10 = engine.tick_begin(at(10ms), /*allow_can_settle=*/false);
     CHECK(req10.has_value());
-    CHECK_EQ(req10->participants.size(), std::size_t{1});
-    CHECK_EQ(req10->participants[0], std::size_t{0});
+    CHECK(!req10->write_tickets.empty());
     CHECK(!req10->can);
 
-    // Feed Body@10ms == 1 WITHOUT the 10ms CAN frame yet: CanWatch (until=10ms) must stay open!
+    // Settle the 10ms write ticket WITHOUT the 10ms CAN frame yet: CanWatch (until=10ms) stays open!
     engine.sample(0, make_snap(at(10ms), 1, 11));
     CHECK(!engine.tick_after_settle(at(10ms)));
     CHECK(!engine.over());
@@ -1519,13 +1552,195 @@ steps:
     obs.can_id = 0x123u;
     obs.payload = {7u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     engine.can_observation(std::move(obs));
-    engine.sample(0, make_snap(at(11ms), 80, 12));
+    engine.sample(0, make_snap(at(11ms), 1, 12));
 
     const auto req11 = engine.tick_begin(at(11ms), /*allow_can_settle=*/false);
-    CHECK(!req11.has_value());
-    CHECK(!engine.over());
-    const auto req12 = engine.tick_begin(at(12ms), /*allow_can_settle=*/false);
-    CHECK(!req12.has_value());
+    if (req11.has_value())
+    {
+        CHECK(!req11->can);
+        (void)engine.tick_after_settle(at(11ms));
+    }
     CHECK(engine.over());
     CHECK(engine.run().status == ScenarioStatus::Passed);
+}
+
+TEST_CASE(scenario_lookahead_every_step_missing_sample_and_restart_gap_suppress_11ms_write)
+{
+    // Combined every_step completeness + two-phase lookahead suppression:
+    // - Missing 10ms sample -> Incomplete (scenario-missing-sample) at 10ms, suppresses 11ms write.
+    // - Pre-disconnect missing 5ms sample followed by clean seq=1 restart at 10ms (matching value 1)
+    //   -> Incomplete (scenario-missing-sample) at 10ms, suppresses 11ms write.
+    // - Normal observed anomaly at 10ms -> Failed (scenario-failed) at 10ms, suppresses 11ms write.
+    // - Clean passing control -> Passed, 11ms write IS issued.
+    const ScenarioCatalog cat{CatalogParticipant{"Body", "", 1ms, model_variables()}};
+    const Scenario s = read(
+        "vehicle_sil_scenario: 2\n"
+        "inputs:\n"
+        "  Body.level:\n"
+        "    dither: { triangle: { amplitude: 2, period_ms: 8 } }\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set:\n"
+        "      Body.level: 10\n"
+        "  - at_ms: 0\n"
+        "    within_ms: 10\n"
+        "    expect:\n"
+        "      Body.level: 1\n"
+        "  - after_ms: 1\n"
+        "    set:\n"
+        "      Body.level: 80\n",
+        cat);
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+
+    enum class Mode
+    {
+        Missing10ms,
+        PreDisconnectGapThenRestartMatch,
+        ObservedAnomaly,
+        PassingControl,
+    };
+
+    for (const Mode mode :
+         {Mode::Missing10ms, Mode::PreDisconnectGapThenRestartMatch, Mode::ObservedAnomaly, Mode::PassingControl})
+    {
+        struct CountingPort final : ScenarioPort
+        {
+            std::uint64_t next_ticket = 1;
+            std::vector<SimTime> write_times{};
+            std::map<std::uint64_t, std::pair<SimTime, std::vector<control::PeerWrite>>> saved{};
+            std::uint64_t write(std::vector<control::PeerWrite> writes_in, SimTime at_time) override
+            {
+                write_times.push_back(at_time);
+                const std::uint64_t ticket = next_ticket++;
+                saved[ticket] = {at_time, std::move(writes_in)};
+                return ticket;
+            }
+            void settle() override {}
+            std::optional<control::OperationResult> result(std::uint64_t ticket) override
+            {
+                control::OperationResult op;
+                op.seq = ticket;
+                if (const auto it = saved.find(ticket); it != saved.end())
+                {
+                    op.request.at = it->second.first;
+                    op.request.writes = it->second.second;
+                    op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, it->second.first,
+                                                               false, "",
+                                                               static_cast<std::uint32_t>(it->second.second.size())});
+                }
+                return op;
+            }
+            std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+        } port;
+
+        ScenarioEngine engine(s, 1ms, port);
+        EnginePeer peer;
+        peer.connected = true;
+        peer.schema = model_variables();
+        peer.first_step = at(0ms);
+        engine.begin({peer});
+
+        for (std::int64_t ms = 0; ms < 10; ++ms)
+        {
+            const auto t = SimTime{} + std::chrono::milliseconds(ms);
+            if (mode == Mode::PreDisconnectGapThenRestartMatch)
+            {
+                if (ms < 5)
+                {
+                    engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+                }
+                else if (ms == 6)
+                {
+                    // 5ms (seq 6) dropped; 6ms arrives with seq 7.
+                    engine.sample(0, make_snap(t, 0, 7));
+                }
+                else if (ms == 7)
+                {
+                    engine.peer_disconnected(0, t);
+                }
+            }
+            else
+            {
+                engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+            }
+            const auto req = engine.tick_begin(t);
+            if (req.has_value())
+            {
+                CHECK(!engine.tick_after_settle(t));
+            }
+            CHECK(!engine.over());
+        }
+
+        const auto req10 = engine.tick_begin(at(10ms));
+        CHECK(req10.has_value());
+        CHECK_EQ(req10->participants.size(), std::size_t{1});
+        CHECK_EQ(req10->participants[0], std::size_t{0});
+
+        if (mode == Mode::PreDisconnectGapThenRestartMatch)
+        {
+            engine.sample(0, make_snap(at(10ms), 1, 1)); // Clean restart matching value 1
+        }
+        else if (mode == Mode::ObservedAnomaly)
+        {
+            engine.sample(0, make_snap(at(10ms), 0, 11)); // All samples present, never matched 1
+        }
+        else if (mode == Mode::PassingControl)
+        {
+            engine.sample(0, make_snap(at(10ms), 1, 11)); // All samples present, matches 1 at 10ms
+        }
+        // Mode::Missing10ms intentionally omits Body@10ms.
+
+        const bool over_at_10 = engine.tick_after_settle(at(10ms));
+        const bool wrote_11ms =
+            std::any_of(port.write_times.begin(), port.write_times.end(), [](SimTime t) { return t >= at(11ms); });
+        if (mode == Mode::PassingControl)
+        {
+            CHECK(!over_at_10);
+            CHECK(wrote_11ms);
+            engine.sample(0, make_snap(at(11ms), 80, 12));
+            if (const auto req11 = engine.tick_begin(at(11ms)); req11.has_value())
+            {
+                (void)engine.tick_after_settle(at(11ms));
+            }
+            if (!engine.over())
+            {
+                if (const auto req12 = engine.tick_begin(at(12ms)); req12.has_value())
+                {
+                    (void)engine.tick_after_settle(at(12ms));
+                }
+            }
+            CHECK(engine.over());
+            CHECK(engine.run().status == ScenarioStatus::Passed);
+            CHECK(engine.run().steps[1].status == StepStatus::Passed);
+            CHECK(engine.run().steps[2].status == StepStatus::Passed);
+        }
+        else if (mode == Mode::ObservedAnomaly)
+        {
+            CHECK(over_at_10);
+            CHECK(engine.run().status == ScenarioStatus::Failed);
+            CHECK(engine.run().steps[1].status == StepStatus::Failed);
+            CHECK(engine.run().steps[2].status == StepStatus::NotRun);
+            CHECK(!engine.run().steps[2].issued);
+            CHECK(!wrote_11ms);
+        }
+        else
+        {
+            CHECK(over_at_10);
+            CHECK(engine.run().status == ScenarioStatus::Incomplete);
+            CHECK(engine.run().steps[1].status == StepStatus::Unfinished);
+            CHECK(engine.run().steps[1].code == "scenario-missing-sample");
+            CHECK(engine.run().steps[2].status == StepStatus::NotRun);
+            CHECK(!engine.run().steps[2].issued);
+            CHECK(!wrote_11ms);
+        }
+    }
 }

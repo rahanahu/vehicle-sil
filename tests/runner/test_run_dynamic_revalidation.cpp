@@ -2497,7 +2497,7 @@ codecs:
     file: raw.yaml
 inputs:
   Body.level:
-    dither: { triangle: { amplitude: 2, period_ms: 4 } }
+    dither: { triangle: { amplitude: 2, period_ms: 8 } }
 steps:
   - at_ms: 0
     set:
@@ -2513,7 +2513,15 @@ steps:
         Counter: 7
 )";
     const ScenarioRead read_res = read_scenario(yaml, catalog, sctx);
-    CHECK(read_res.findings.empty());
+    if (!read_res.findings.empty())
+    {
+        std::string msg = "unexpected findings:";
+        for (const auto& f : read_res.findings)
+        {
+            msg += " [" + f.code + "] " + f.message + ";";
+        }
+        throw std::runtime_error(msg);
+    }
     CHECK(read_res.scenario.has_value());
 
     ScenarioCheck sc_check;
