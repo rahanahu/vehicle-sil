@@ -52,6 +52,10 @@ struct LinkInfo
     bool has_map_problems = false;
     /// Session incarnation string passed to the hub when this link's hello was accepted.
     std::string incarnation{};
+    /// Number of version-mismatched hellos observed for this participant while no compatible
+    /// connection was active. Monotonic per participant so callers can distinguish a new
+    /// mismatch on a retry from a prior attempt's mismatch without inspecting global counters.
+    std::uint64_t version_mismatches = 0;
 };
 
 struct HubTransportStats

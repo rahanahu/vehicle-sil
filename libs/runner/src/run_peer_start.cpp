@@ -91,14 +91,12 @@ std::optional<std::chrono::steady_clock::time_point> RunParticipants::active_pee
 }
 
 RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
-    PeerStartRequest request, SimulationController& controller, control::Hub& hub,
+    PeerStartRequest& request, SimulationController& controller, control::Hub& hub,
     control_silkit::HubTransport& transport, RunNotes& notes, std::chrono::steady_clock::time_point now,
     const std::function<bool()>& global_stop_pending)
 {
     BeginStartResult out;
     out.participant = request.participant;
-    out.on_decision = std::move(request.on_decision);
-    out.on_complete = std::move(request.on_complete);
 
     const auto reject = [&](PeerStartRejection code, std::string detail,
                             std::vector<config::Finding> findings = {}) -> BeginStartResult {
@@ -221,6 +219,23 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     }
 
     // Stage single-use --initial-inputs before mutating slot or Hub state.
+    bool staged_initial_inputs = false;
+    struct StagedInitialInputsGuard
+    {
+        RunParticipants& owner;
+        std::size_t slot = 0;
+        bool& staged;
+        bool disarmed = false;
+
+        ~StagedInitialInputsGuard() noexcept
+        {
+            if (staged && !disarmed)
+            {
+                owner.cleanup_initial_input_file(slot);
+            }
+        }
+    } staged_inputs_guard{*this, slot, staged_initial_inputs};
+
     if (!request.initial_inputs.empty())
     {
         const control::MappedSchema fallback_schema = seen.variables();
@@ -232,12 +247,12 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
             cleanup_initial_input_file(slot);
             return reject(PeerStartRejection::InvalidRequest, std::move(stage_err));
         }
+        staged_initial_inputs = true;
     }
 
     // Verify disconnected SIL Kit state and clear stale terminal status strictly before spawning.
     if (!controller.runtime().clear_disconnected_peer_status(request.participant))
     {
-        cleanup_initial_input_file(slot);
         if (!controller_running() || (global_stop_pending && global_stop_pending()))
         {
             return reject(PeerStartRejection::NotRunning,
@@ -257,32 +272,32 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     std::string log_err;
     if (!out_.ensure_log_open(slot, run, log_err))
     {
-        cleanup_initial_input_file(slot);
         return reject(PeerStartRejection::RevalidationFailed, std::move(log_err));
     }
 
-    // Capture any prior transport link identity so WaitingConfirm only accepts the new generation
-    // and never mistakes a prior failed attempt's VersionMismatch for the retry generation.
+    // Capture any prior transport link and Hub peer identities so WaitingConfirm only accepts the
+    // new generation, per-participant VersionMismatch retries are isolated from unrelated frames,
+    // and failed/handed-over attempts can be excluded from RunControl::note_late_maps().
     control::ConnectionId prior_connection_id = 0;
     std::string prior_incarnation;
-    bool prior_link_was_mismatch = false;
-    const std::uint64_t prior_undecodable = transport.stats().undecodable;
+    std::uint64_t prior_version_mismatches = 0;
     if (const auto prior_link = transport.link(request.participant))
     {
         prior_connection_id = prior_link->connection_id;
         prior_incarnation = prior_link->incarnation;
-        prior_link_was_mismatch = prior_link->state == control_silkit::LinkState::VersionMismatch;
+        prior_version_mismatches = prior_link->version_mismatches;
     }
-
-    // Authoritative Hub pre-spawn sequence (mid-run start only).
-    hub.retain_incarnation_history(request.participant);
-    hub.set_variable_map(request.participant, effective_p.variables);
-    static_cast<void>(hub.expect_late_join(request.participant));
-
-    notes.reset_joined(slot);
-
-    const ParticipantRun saved_run = run;
-    reset_transient_run_state_for_start(run);
+    control::ConnectionId prior_hub_connection_id = 0;
+    std::string prior_hub_incarnation;
+    for (const control::PeerInfo& info : hub.peers())
+    {
+        if (info.participant == request.participant)
+        {
+            prior_hub_connection_id = info.connection_id;
+            prior_hub_incarnation = info.incarnation;
+            break;
+        }
+    }
 
     const bool sample_every_step =
         request.sample_every_step.value_or(slot < ctx_.plan.members.size() ? ctx_.plan.members[slot].sample_every_step
@@ -291,7 +306,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         ctx_.config, effective_p, uri, /*stands_still_before_start=*/false, sample_every_step,
         ctx_.plan.start_timeout_ms, ctx_.plan.stop_timeout_ms, ctx_.plan.ecu_start_margin.count(),
         /*autonomous_batch_start=*/false, /*autonomous_late_join=*/true);
-    if (slot < initial_input_files_.size() && !initial_input_files_[slot].empty())
+    if (staged_initial_inputs && slot < initial_input_files_.size() && !initial_input_files_[slot].empty())
     {
         arguments.emplace_back(ecu_executable::kInitialInputsArgument);
         arguments.push_back(process::utf8_from_path(initial_input_files_[slot]));
@@ -314,7 +329,30 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
 
     const std::string listen_value(config::listen_variable_value(ctx_.config));
     const std::string socket_dir = ensure_socket_dir();
+
+    // Emit the pre-spawn log line before mutating Hub, notes, or ParticipantRun so a throwing
+    // observer leaves slot and Hub state untouched.
+    out_.say("starting " + request.participant + " (mid-run): " + command_text(executable, arguments));
+
+    // Authoritative Hub pre-spawn sequence (mid-run start only).
+    hub.retain_incarnation_history(request.participant);
+    hub.set_variable_map(request.participant, effective_p.variables);
+    static_cast<void>(hub.expect_late_join(request.participant));
+
+    notes.reset_joined(slot);
+
     auto gate = std::make_shared<ChildOutputGate>([this, slot](std::string_view line) { out_.on_line(slot, line); });
+    struct AbandonGateOnUnwind
+    {
+        std::shared_ptr<ChildOutputGate> gate;
+        ~AbandonGateOnUnwind() noexcept
+        {
+            if (gate)
+            {
+                gate->abandon();
+            }
+        }
+    } gate_guard{gate};
 
     process::ProcessOptions proc_opts;
     proc_opts.working_directory = work_dir;
@@ -325,8 +363,6 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
 #ifndef _WIN32
     proc_opts.environment.emplace_back(kSocketDirectoryVariable, socket_dir);
 #endif
-
-    out_.say("starting " + request.participant + " (mid-run): " + command_text(executable, arguments));
 
     std::unique_ptr<process::Process> child;
     std::string spawn_error;
@@ -345,10 +381,6 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
 
     if (!child)
     {
-        gate->abandon();
-        cleanup_initial_input_file(slot);
-        restore_transient_run_state(run, saved_run);
-        out_.say(request.participant + " could not be started (mid-run): " + spawn_error);
         PeerStartOutcome failed;
         failed.completion = PeerStartCompletion::Failed;
         failed.decision.accepted = true;
@@ -359,23 +391,9 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         return out;
     }
 
-    const long pid = child->id();
-    {
-        const auto held = out_.hold();
-        gates_[slot] = gate;
-        children_[slot] = std::move(child);
-        out_.event([&](RunEvents& e) {
-            std::vector<std::string> command{process::shown_path(executable)};
-            command.insert(command.end(), arguments.begin(), arguments.end());
-            e.participant_started(request.participant, pid, command, run.log);
-        });
-        const std::vector<std::string> early_lines = gate->release();
-        for (const std::string& line : early_lines)
-        {
-            held.on_line(slot, line);
-        }
-    }
-
+    // Prepare ActivePeerStartOp before mutating run or transferring callback ownership, then
+    // commit slot ownership and active_start_op_ before invoking potentially throwing observers
+    // (participant_started / held.on_line) so teardown always hands over and reaps cleanly.
     ActivePeerStartOp op;
     op.slot = slot;
     op.phase = PeerStartPhase::WaitingConfirm;
@@ -386,14 +404,36 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     op.sample_every_step = sample_every_step;
     op.prior_connection_id = prior_connection_id;
     op.prior_incarnation = std::move(prior_incarnation);
-    op.prior_link_was_mismatch = prior_link_was_mismatch;
-    op.prior_undecodable = prior_undecodable;
-    op.saved_run = saved_run;
+    op.prior_version_mismatches = prior_version_mismatches;
+    op.prior_hub_connection_id = prior_hub_connection_id;
+    op.prior_hub_incarnation = std::move(prior_hub_incarnation);
+    op.saved_run = run;
     op.decision.accepted = true;
     op.decision.rejection = PeerStartRejection::None;
     op.decision.participant = request.participant;
-    op.on_complete = std::move(out.on_complete);
-    active_start_op_ = std::move(op);
+
+    const long pid = child->id();
+    op.on_complete = std::move(request.on_complete);
+    reset_transient_run_state_for_start(run);
+    gates_[slot] = gate;
+    children_[slot] = std::move(child);
+    active_start_op_.emplace(std::move(op));
+    staged_inputs_guard.disarmed = true;
+
+    {
+        const auto held = out_.hold();
+        out_.event([&](RunEvents& e) {
+            std::vector<std::string> command{process::shown_path(executable)};
+            command.insert(command.end(), arguments.begin(), arguments.end());
+            e.participant_started(request.participant, pid, command, run.log);
+        });
+        const std::vector<std::string> early_lines = gate->release();
+        gate_guard.gate.reset();
+        for (const std::string& line : early_lines)
+        {
+            held.on_line(slot, line);
+        }
+    }
 
     out.started_waiting = true;
     out.accepted_decision = &active_start_op_->decision;
@@ -480,6 +520,15 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
         res.exit = op.observed_exit;
         res.detail = std::move(detail);
         step.on_complete = std::move(op.on_complete);
+        for (const control::PeerInfo& info : hub.peers())
+        {
+            if (info.participant == run.name &&
+                (info.connection_id != op.prior_hub_connection_id || info.incarnation != op.prior_hub_incarnation))
+            {
+                record_rolled_back_start_peer(slot, info.connection_id, info.incarnation);
+                break;
+            }
+        }
         cleanup_initial_input_file(slot);
         if (!reap_unconfirmed)
         {
@@ -506,7 +555,7 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
             const std::optional<control_silkit::LinkInfo> link = transport.link(run.name);
             const bool new_version_mismatch =
                 link && link->state == control_silkit::LinkState::VersionMismatch &&
-                (!op.prior_link_was_mismatch || transport.stats().undecodable > op.prior_undecodable);
+                link->version_mismatches > op.prior_version_mismatches;
             if (new_version_mismatch)
             {
                 enter_reaping_failed("participant '" + run.name + "' control wire version mismatch (version " +
@@ -788,6 +837,11 @@ RunParticipants::hand_over_active_peer_start()
     }
     ActivePeerStartOp& op = *active_start_op_;
     op.handed_over = true;
+    if (op.slot < handed_over_start_prior_.size())
+    {
+        handed_over_start_prior_[op.slot] =
+            FailedStartPeerIdentity{op.prior_hub_connection_id, op.prior_hub_incarnation};
+    }
     if (!op.observed_exit && op.slot < children_.size() && children_[op.slot])
     {
         if (auto st = children_[op.slot]->poll())
@@ -803,6 +857,47 @@ RunParticipants::hand_over_active_peer_start()
     auto cb = std::move(op.on_complete);
     op.on_complete = nullptr;
     return std::pair{std::move(out), std::move(cb)};
+}
+
+void RunParticipants::record_rolled_back_start_peer(std::size_t slot, control::ConnectionId connection_id,
+                                                    std::string incarnation)
+{
+    if (slot >= rolled_back_start_peers_.size())
+    {
+        return;
+    }
+    auto& entries = rolled_back_start_peers_[slot];
+    const bool known = std::any_of(entries.begin(), entries.end(), [&](const FailedStartPeerIdentity& entry) {
+        return entry.connection_id == connection_id && entry.incarnation == incarnation;
+    });
+    if (!known)
+    {
+        entries.push_back(FailedStartPeerIdentity{connection_id, std::move(incarnation)});
+    }
+}
+
+bool RunParticipants::is_uncommitted_mid_run_peer(std::size_t i, control::ConnectionId connection_id,
+                                                  std::string_view incarnation) const noexcept
+{
+    if (i < rolled_back_start_peers_.size())
+    {
+        for (const FailedStartPeerIdentity& entry : rolled_back_start_peers_[i])
+        {
+            if (entry.connection_id == connection_id && entry.incarnation == incarnation)
+            {
+                return true;
+            }
+        }
+    }
+    if (i < handed_over_start_prior_.size() && handed_over_start_prior_[i].has_value())
+    {
+        const FailedStartPeerIdentity& prior = *handed_over_start_prior_[i];
+        if (connection_id != prior.connection_id || incarnation != prior.incarnation)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 RunParticipants::HandedOverPeerOp RunParticipants::hand_over_active_peer_op()

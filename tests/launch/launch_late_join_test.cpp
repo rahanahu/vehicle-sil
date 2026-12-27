@@ -734,6 +734,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
         run_file_with_driver(sim_of(sub, /*start_paused=*/true), "paused/0-ECU pause", [&](DriverContext& dctx) {
             struct PeerHoldGuard
             {
+                std::atomic<bool> comm_ready{false};
                 std::optional<ParticipantRuntime> peer_hold;
                 std::thread hold_starter;
 
@@ -744,7 +745,6 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
                         try
                         {
                             static_cast<void>(peer_hold->complete_communication_ready());
-                            peer_hold->stop("release pre-first-step hold");
                         }
                         catch (...)
                         {
@@ -753,6 +753,16 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
                     if (hold_starter.joinable())
                     {
                         hold_starter.join();
+                    }
+                    if (peer_hold)
+                    {
+                        try
+                        {
+                            peer_hold->stop("release pre-first-step hold");
+                        }
+                        catch (...)
+                        {
+                        }
                     }
                     peer_hold.reset();
                 }
@@ -786,7 +796,6 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
                 require(!run_registry_uri.empty(), "paused test: missing --registry-uri in B args");
             }
 
-            std::atomic<bool> hold_comm_ready{false};
             {
                 ParticipantRuntimeOptions hold_opts;
                 hold_opts.participant_name = "PeerHold";
@@ -796,7 +805,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
                 hold_guard.peer_hold.emplace(std::move(hold_opts));
                 hold_guard.peer_hold->set_step_handler([](SimTime, SimDuration) {});
                 hold_guard.peer_hold->set_communication_ready_handler_async(
-                    [&] { hold_comm_ready.store(true, std::memory_order_release); });
+                    [&] { hold_guard.comm_ready.store(true, std::memory_order_release); });
                 hold_guard.hold_starter = std::thread([&] {
                     try
                     {
@@ -806,7 +815,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
                     {
                     }
                 });
-                eventually([&] { return hold_comm_ready.load(std::memory_order_acquire); },
+                eventually([&] { return hold_guard.comm_ready.load(std::memory_order_acquire); },
                            "paused test: PeerHold reached CommunicationInitialized");
             }
 
@@ -892,14 +901,14 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
             auto prep = prepare_registered_mid_run(fixed_cfg, sub, "Late", occ_b);
             require(prep.ready() && prep.prepared.has_value(), "stop race: prepare Late failed");
 
-            std::promise<runner::PeerStartDecision> dec_p;
-            auto dec_f = dec_p.get_future();
-            std::promise<runner::PeerStartOutcome> out_p;
-            auto out_f = out_p.get_future();
+            auto dec_p = std::make_shared<std::promise<runner::PeerStartDecision>>();
+            auto dec_f = dec_p->get_future();
+            auto out_p = std::make_shared<std::promise<runner::PeerStartOutcome>>();
+            auto out_f = out_p->get_future();
 
             runner::PeerStartRequest req = make_runner_start_req(std::move(*prep.prepared), fixed_cfg, sub, occ_b);
-            req.on_decision = [&](const runner::PeerStartDecision& d) { dec_p.set_value(d); };
-            req.on_complete = [&](const runner::PeerStartOutcome& o) { out_p.set_value(o); };
+            req.on_decision = [dec_p](const runner::PeerStartDecision& d) { dec_p->set_value(d); };
+            req.on_complete = [out_p](const runner::PeerStartOutcome& o) { out_p->set_value(o); };
 
             const runner::PeerStartIntake intake = dctx.controls.request_peer_start(std::move(req));
             require(intake.accepted_for_watch, "stop race: intake rejected");

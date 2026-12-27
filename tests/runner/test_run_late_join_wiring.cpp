@@ -5,6 +5,7 @@
 #include "launch_test_util.hpp"
 #include "run_support.hpp"
 #include "silkit_test_util.hpp"
+#include "spawn_sleeper.hpp"
 
 #include "run_can_recorder.hpp"
 #include "run_control.hpp"
@@ -39,6 +40,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -48,6 +50,13 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <csignal>
+#include <sys/types.h>
+#endif
 
 namespace {
 
@@ -229,6 +238,9 @@ struct RecordingEvents final : NullRunEvents
     std::vector<std::pair<std::string, std::string>> control_links;
     std::vector<std::string> started;
     std::vector<std::string> logs;
+    std::atomic<int> findings_published{0};
+    std::function<void(const std::string&)> on_participant_started_hook;
+    std::function<void(const std::string&, const std::string&)> on_log_hook;
 
     void participant(const std::string& name, ParticipantState state) override
     {
@@ -241,8 +253,16 @@ struct RecordingEvents final : NullRunEvents
     void participant_started(const std::string& name, long, const std::vector<std::string>&,
                              const std::string&) override
     {
-        const std::lock_guard lock(mutex);
-        started.push_back(name);
+        std::function<void(const std::string&)> hook;
+        {
+            const std::lock_guard lock(mutex);
+            started.push_back(name);
+            hook = on_participant_started_hook;
+        }
+        if (hook)
+        {
+            hook(name);
+        }
     }
     void control_link(const std::string& name, std::string_view state, std::optional<std::size_t>,
                       std::optional<int>) override
@@ -252,8 +272,20 @@ struct RecordingEvents final : NullRunEvents
     }
     void log(const std::string& source, const std::string& text) override
     {
-        const std::lock_guard lock(mutex);
-        logs.push_back(source + ": " + text);
+        std::function<void(const std::string&, const std::string&)> hook;
+        {
+            const std::lock_guard lock(mutex);
+            logs.push_back(source + ": " + text);
+            hook = on_log_hook;
+        }
+        if (hook)
+        {
+            hook(source, text);
+        }
+    }
+    void finding(const std::string&, const config::Finding&) override
+    {
+        findings_published.fetch_add(1, std::memory_order_release);
     }
 };
 
@@ -430,11 +462,11 @@ struct WatchHarness
     PeerStartOutcome run_rejected_start(PeerStartRequest req, PeerStartRejection expected)
     {
         auto pending = submit_start(std::move(req));
-        const PeerStartOutcome out = pending.wait_outcome(10s);
-        CHECK(out.completion == PeerStartCompletion::Rejected);
-        CHECK(!out.decision.accepted);
-        CHECK(out.decision.rejection == expected);
-        return out;
+        const PeerStartOutcome result = pending.wait_outcome(10s);
+        CHECK(result.completion == PeerStartCompletion::Rejected);
+        CHECK(!result.decision.accepted);
+        CHECK(result.decision.rejection == expected);
+        return result;
     }
 
     PeerStartOutcome start_in_process_late_join(std::string name, std::unique_ptr<InProcessEcu>& ecu_out,
@@ -450,8 +482,8 @@ struct WatchHarness
                                                  emit_samples);
         ecu_out->start_async();
         ecu_out->join_start();
-        PeerStartOutcome out = pending.wait_outcome();
-        if (!ready_tag.empty() && out.completion == PeerStartCompletion::Started)
+        PeerStartOutcome result = pending.wait_outcome();
+        if (!ready_tag.empty() && result.completion == PeerStartCompletion::Started)
         {
             CHECK(eventually([&] {
                 const std::lock_guard lock(events.mutex);
@@ -465,7 +497,14 @@ struct WatchHarness
                 return false;
             }, 10s));
         }
-        return out;
+        return result;
+    }
+
+    void note_late_maps()
+    {
+        control.note_late_maps(outcome, [this](std::size_t i, control::ConnectionId conn, std::string_view inc) {
+            return participants.is_uncommitted_mid_run_peer(i, conn, inc);
+        });
     }
 
     PeerStopOutcome stop_in_process_ecu(std::unique_ptr<InProcessEcu>& ecu, const std::string& name,
@@ -1180,5 +1219,715 @@ TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_an
 
     finish_operator_stop_with_no_errors(h, watch_guard);
     ecu_a2->stop();
+    check_no_error_findings(h.outcome);
+}
+
+namespace {
+
+void terminate_helper_process(long pid, [[maybe_unused]] unsigned code = 7)
+{
+    CHECK(pid > 0);
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    CHECK(h != nullptr);
+    CHECK(TerminateProcess(h, code) != 0);
+    CHECK(WaitForSingleObject(h, static_cast<DWORD>(scaled_timeout(30s).count())) == WAIT_OBJECT_0);
+    CloseHandle(h);
+#else
+    CHECK(::kill(static_cast<pid_t>(pid), SIGTERM) == 0);
+    CHECK(eventually(
+        [pid] {
+            std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+            if (!stat.is_open())
+            {
+                return ::kill(static_cast<pid_t>(pid), 0) != 0;
+            }
+            std::string content;
+            std::getline(stat, content);
+            const std::size_t rparen = content.rfind(')');
+            return rparen != std::string::npos && rparen + 2 < content.size() && content[rparen + 2] == 'Z';
+        },
+        30s));
+#endif
+}
+
+struct HeldUnconfirmedPeer
+{
+    std::atomic<bool> comm_ready{false};
+    std::unique_ptr<ParticipantRuntime> runtime;
+    std::unique_ptr<control::Agent> agent;
+    std::unique_ptr<control_silkit::AgentTransport> transport;
+    std::thread starter;
+
+    HeldUnconfirmedPeer(std::string name, const std::string& registry_uri)
+    {
+        ParticipantRuntimeOptions opts;
+        opts.participant_name = std::move(name);
+        opts.registry_uri = registry_uri;
+        opts.lifecycle_mode = LifecycleMode::Autonomous;
+        opts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        runtime = std::make_unique<ParticipantRuntime>(std::move(opts));
+        agent = std::make_unique<control::Agent>();
+        agent->output("v", [] { return std::int64_t{42}; });
+        agent->complete_schema();
+        runtime->set_step_handler([](SimTime, SimDuration) {});
+        runtime->set_communication_ready_handler_async([this] { comm_ready.store(true, std::memory_order_release); });
+        control_silkit::AgentTransportOptions tx_opts;
+        tx_opts.step = 10ms;
+        transport = std::make_unique<control_silkit::AgentTransport>(*agent, *runtime, tx_opts);
+        starter = std::thread([this] {
+            try
+            {
+                runtime->start(scaled_timeout(30s));
+            }
+            catch (...)
+            {
+            }
+        });
+    }
+
+    void stop() noexcept
+    {
+        if (runtime)
+        {
+            try
+            {
+                static_cast<void>(runtime->complete_communication_ready());
+            }
+            catch (...)
+            {
+            }
+        }
+        if (starter.joinable())
+        {
+            starter.join();
+        }
+        if (runtime)
+        {
+            try
+            {
+                runtime->stop("test cleanup");
+            }
+            catch (...)
+            {
+            }
+        }
+        transport.reset();
+        agent.reset();
+        runtime.reset();
+    }
+
+    ~HeldUnconfirmedPeer() noexcept { stop(); }
+};
+
+std::vector<std::string> helper_pid_wait_stdin_cmd(const std::filesystem::path& pid_file, std::string tag,
+                                                   int stop_code = 7)
+{
+    return {VEHICLE_SIL_PROCESS_HELPER,
+            "--pid-file",
+            process::utf8_from_path(pid_file),
+            "--on-stop",
+            std::to_string(stop_code),
+            "--out",
+            std::move(tag) + "\n",
+            "--read-stdin",
+            "--exit",
+            std::to_string(stop_code)};
+}
+
+} // namespace
+
+TEST_CASE(run_late_join_throw_safety_gate_abandon_callbacks_and_run_rollback)
+{
+    // 1. Throwing RunEvents::participant_started while the spawned child writes >64 lines
+    //    must abandon the ChildOutputGate (preventing deadlock in end_children()), deliver
+    //    on_decision (accepted) and on_complete (HandedOver), and release peer_op_busy_.
+    {
+        const TempDir dir("vsil_late_join_throw_started_");
+        std::string burst;
+        for (int i = 0; i < 80; ++i)
+        {
+            burst += "line-" + std::to_string(i) + "\n";
+        }
+        const std::vector<std::string> burst_cmd = {
+            VEHICLE_SIL_PROCESS_HELPER, "--on-stop", "0", "--out", burst, "--read-stdin", "--exit", "0"};
+        WatchHarness h(make_base_standby_check(/*standby_required=*/false, burst_cmd), dir.path,
+                       /*start_paused=*/false);
+        auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base.get()});
+
+        {
+            const std::lock_guard lock(h.events.mutex);
+            h.events.on_participant_started_hook = [](const std::string& name) {
+                if (name == "Standby")
+                {
+                    throw std::runtime_error("injected participant_started failure");
+                }
+            };
+        }
+
+        auto pending = h.submit_start({.participant = "Standby"});
+
+        std::string caught;
+        try
+        {
+            static_cast<void>(h.watch.watch(*h.controller, h.transport.get()));
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = e.what();
+        }
+        CHECK(caught == "injected participant_started failure");
+
+        const PeerStartDecision dec = pending.wait_decision(10s);
+        CHECK(dec.accepted);
+        const PeerStartOutcome outcome = pending.wait_outcome(10s);
+        CHECK(outcome.completion == PeerStartCompletion::HandedOver);
+
+        // end_children() must complete promptly without deadlocking on the buffered gate.
+        h.shutdown_children();
+        base->stop();
+
+        // peer_op_busy_ must be released (re-opening intake accepts a request rather than Busy).
+        RunControlsAccess::open_peer_op_intake(h.controls);
+        PeerStartRequest probe;
+        probe.participant = "Standby";
+        const PeerStartIntake intake = h.controls.request_peer_start(std::move(probe));
+        CHECK(intake.accepted_for_watch);
+        CHECK(intake.rejection == PeerStartRejection::None);
+        std::exception_ptr close_err;
+        h.watch.close_peer_ops(close_err);
+        CHECK(!close_err);
+    }
+
+    // 2. Throwing before_spawn() (mode 0) and throwing out_.say() (mode 1) on a previously-stopped
+    //    slot must propagate the exception, deliver rejection callbacks, release peer_op_busy_,
+    //    preserve prior ParticipantRun state, and clean up any staged --initial-inputs file.
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        const TempDir dir(mode == 0 ? "vsil_late_join_throw_reval_" : "vsil_late_join_throw_say_");
+        CheckReport check = make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby-ready"));
+        check.participants[0].ecu->description.features.emplace_back(ecu_executable::kFeatureInitialInputs);
+        WatchHarness h(std::move(check), dir.path, /*start_paused=*/false);
+        auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base.get()});
+
+        const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+        const std::string base_inc = std::string(h.participants.active_incarnation(0));
+
+        std::exception_ptr watch_err;
+        struct CatchingWatchGuard
+        {
+            WatchHarness& h;
+            std::exception_ptr& err;
+            std::thread thread;
+            CatchingWatchGuard(WatchHarness& harness, std::exception_ptr& err_out) :
+              h(harness),
+              err(err_out),
+              thread([this] {
+                  try
+                  {
+                      static_cast<void>(h.watch.watch(*h.controller, h.transport.get()));
+                  }
+                  catch (...)
+                  {
+                      err = std::current_exception();
+                  }
+                  h.shutdown_children();
+              })
+            {
+            }
+            void join()
+            {
+                if (thread.joinable())
+                {
+                    thread.join();
+                }
+            }
+            ~CatchingWatchGuard()
+            {
+                if (thread.joinable())
+                {
+                    h.stops.request(stop_source::kStopCommand);
+                    h.controls.publish();
+                    thread.join();
+                }
+            }
+        } watch_guard(h, watch_err);
+
+        CHECK(h.stop_in_process_ecu(base, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
+        CHECK(h.controller->wait_until_paused(scaled_timeout(15s)).has_value());
+        CHECK(h.outcome.participants[0].ending == Ending::Stopped);
+        CHECK(h.outcome.participants[0].stopped_cooperatively);
+        CHECK(h.outcome.participants[0].exit.has_value());
+        CHECK_EQ(h.outcome.participants[0].exit->code, 0);
+
+        PeerStartRequest req;
+        req.participant = "Base";
+        if (mode == 0)
+        {
+            req.before_spawn = []() -> PeerStartRevalidation {
+                throw std::runtime_error("injected before_spawn failure");
+            };
+        }
+        else
+        {
+            control::Write w;
+            w.name = "v";
+            w.value = std::int64_t{7};
+            req.initial_inputs.push_back(w);
+            control::VariableInfo var;
+            var.name = "v";
+            var.type = control::ValueType::Integer;
+            var.causality = control::Causality::Input;
+            req.mapped_variables = control::MappedSchema::make({std::move(var)}, {});
+            const std::lock_guard lock(h.events.mutex);
+            h.events.on_log_hook = [](const std::string&, const std::string& text) {
+                if (text.find("starting Base (mid-run)") != std::string::npos)
+                {
+                    throw std::runtime_error("injected say failure");
+                }
+            };
+        }
+
+        auto pending = h.submit_start(std::move(req));
+        watch_guard.join();
+
+        CHECK(watch_err != nullptr);
+        std::string caught;
+        try
+        {
+            std::rethrow_exception(watch_err);
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = e.what();
+        }
+        CHECK(caught == (mode == 0 ? "injected before_spawn failure" : "injected say failure"));
+
+        const PeerStartDecision dec = pending.wait_decision(10s);
+        CHECK(!dec.accepted);
+        const PeerStartOutcome result = pending.wait_outcome(10s);
+        CHECK(result.completion == PeerStartCompletion::Rejected);
+
+        // Prior ParticipantRun state must remain intact (not wiped to NotStarted/false).
+        CHECK(h.outcome.participants[0].ending == Ending::Stopped);
+        CHECK(h.outcome.participants[0].stopped_cooperatively);
+        CHECK(h.outcome.participants[0].exit.has_value());
+        CHECK_EQ(h.outcome.participants[0].exit->code, 0);
+        CHECK(!h.participants.is_slot_active(0));
+
+        // Staged --initial-inputs file must have been cleaned up on unwind.
+        h.participants.finalize_initial_input_cleanup();
+        CHECK(!h.outcome.participants[0].initial_inputs_cleanup_unconfirmed);
+
+        // peer_op_busy_ must have been released (re-opening intake accepts, not Busy).
+        RunControlsAccess::open_peer_op_intake(h.controls);
+        PeerStartRequest followup;
+        followup.participant = "Standby";
+        const PeerStartIntake intake = h.controls.request_peer_start(std::move(followup));
+        CHECK(intake.accepted_for_watch);
+        CHECK(intake.rejection == PeerStartRejection::None);
+        std::exception_ptr close_err;
+        h.watch.close_peer_ops(close_err);
+        CHECK(!close_err);
+    }
+}
+
+TEST_CASE(run_late_join_sole_optional_exit_during_unconfirmed_start)
+{
+    // Subcase A: sole optional ECU exits abnormally and is reaped while a mid-run start is
+    // unconfirmed; when the mid-run start then fails and is locally reaped, watch() must close
+    // promptly with for_optional_exit == true instead of spinning with 0 ECUs.
+    {
+        const TempDir dir("vsil_late_join_sole_opt_fail_");
+        const std::filesystem::path opt_pid_file = dir.path / "opt.pid";
+        const std::filesystem::path standby_pid_file = dir.path / "standby.pid";
+
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        add_helper_slot(check, HelperParticipantSpec{
+                                   .name = "Base",
+                                   .command = helper_wait_stdin_cmd("base-ready"),
+                                   .enabled = true,
+                                   .required = true,
+                               });
+        add_helper_slot(check, HelperParticipantSpec{
+                                   .name = "Opt",
+                                   .command = helper_pid_wait_stdin_cmd(opt_pid_file, "opt-ready", 7),
+                                   .enabled = true,
+                                   .required = false,
+                               });
+        add_helper_slot(check, HelperParticipantSpec{
+                                   .name = "Standby",
+                                   .command = helper_pid_wait_stdin_cmd(standby_pid_file, "standby-ready", 5),
+                                   .enabled = false,
+                                   .required = false,
+                               });
+
+        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                       static_cast<int>(scaled_timeout(15s).count()),
+                       static_cast<int>(scaled_timeout(15s).count()));
+        auto base_ecu = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        auto opt_ecu = std::make_unique<InProcessEcu>("Opt", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base_ecu.get(), opt_ecu.get()});
+        const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+        const std::string base_inc = std::string(h.participants.active_incarnation(0));
+        const long opt_pid = vehicle_sil::test::read_pid(process::utf8_from_path(opt_pid_file), 20s);
+
+        WatchThreadGuard watch_guard(h);
+
+        // Stop required Base first so optional Opt becomes the sole surviving virtual ECU.
+        CHECK(h.stop_in_process_ecu(base_ecu, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
+
+        // Start Standby mid-run and hold it unconfirmed (never connect a SIL Kit Standby peer).
+        auto pending = h.submit_start({.participant = "Standby"});
+        CHECK(pending.wait_decision(10s).accepted);
+        const long standby_pid = vehicle_sil::test::read_pid(process::utf8_from_path(standby_pid_file), 20s);
+
+        // Kill sole optional ECU while Standby is unconfirmed -> Opt reaps while Standby waits.
+        const int findings_before = h.events.findings_published.load(std::memory_order_acquire);
+        opt_ecu->stop();
+        opt_ecu.reset();
+        terminate_helper_process(opt_pid, 7);
+        CHECK(eventually(
+            [&] { return h.events.findings_published.load(std::memory_order_acquire) > findings_before; }, 15s));
+        CHECK(pending.done_f.wait_for(0ms) == std::future_status::timeout);
+
+        // Now fail Standby's unconfirmed child -> local reap completes -> 0-ECU run closes cleanly.
+        terminate_helper_process(standby_pid, 5);
+        const PeerStartOutcome start_out = pending.wait_outcome(15s);
+        CHECK(start_out.completion == PeerStartCompletion::Failed);
+
+        watch_guard.join();
+        CHECK(watch_guard.watched.for_optional_exit);
+        static_cast<void>(h.watch.settle(*h.controller, watch_guard.watched));
+        CHECK(h.outcome.end.simulation == SimulationEnd::Ended);
+        CHECK(h.outcome.end.ended_without_virtual_ecus);
+    }
+
+    // Subcase B: sole optional ECU exits abnormally and is reaped while a mid-run start is
+    // unconfirmed; when the mid-run start COMMITS, close_on_sole_optional_exit_ must be cleared
+    // so the simulation stays alive and a later intentional individual stop enters 0-ECU Pause.
+    {
+        const TempDir dir("vsil_late_join_sole_opt_commit_");
+        const std::filesystem::path opt_pid_file = dir.path / "opt.pid";
+
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        add_helper_slot(check, HelperParticipantSpec{
+                                   .name = "Base",
+                                   .command = helper_wait_stdin_cmd("base-ready"),
+                                   .enabled = true,
+                                   .required = true,
+                               });
+        add_helper_slot(check, HelperParticipantSpec{
+                                   .name = "Opt",
+                                   .command = helper_pid_wait_stdin_cmd(opt_pid_file, "opt-ready", 7),
+                                   .enabled = true,
+                                   .required = false,
+                               });
+        add_helper_slot(check, HelperParticipantSpec{
+                                   .name = "Standby",
+                                   .command = helper_wait_stdin_cmd("standby-ready"),
+                                   .enabled = false,
+                                   .required = false,
+                               });
+
+        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                       static_cast<int>(scaled_timeout(15s).count()),
+                       static_cast<int>(scaled_timeout(15s).count()));
+        auto base_ecu = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        auto opt_ecu = std::make_unique<InProcessEcu>("Opt", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base_ecu.get(), opt_ecu.get()});
+        const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+        const std::string base_inc = std::string(h.participants.active_incarnation(0));
+        const long opt_pid = vehicle_sil::test::read_pid(process::utf8_from_path(opt_pid_file), 20s);
+
+        WatchThreadGuard watch_guard(h);
+
+        CHECK(h.stop_in_process_ecu(base_ecu, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
+
+        auto pending = h.submit_start({.participant = "Standby"});
+        CHECK(pending.wait_decision(10s).accepted);
+
+        const int findings_before = h.events.findings_published.load(std::memory_order_acquire);
+        opt_ecu->stop();
+        opt_ecu.reset();
+        terminate_helper_process(opt_pid, 7);
+        CHECK(eventually(
+            [&] { return h.events.findings_published.load(std::memory_order_acquire) > findings_before; }, 15s));
+        CHECK(pending.done_f.wait_for(0ms) == std::future_status::timeout);
+
+        // Now bring Standby online so the mid-run start commits.
+        auto standby = std::make_unique<InProcessEcu>("Standby", h.registry.uri, /*wait_for_controller=*/false);
+        standby->start_async();
+        standby->join_start();
+        const PeerStartOutcome start_out = pending.wait_outcome(15s);
+        CHECK(start_out.completion == PeerStartCompletion::Started);
+        CHECK(eventually([&] { return standby->steps.load() >= 2; }, 15s));
+
+        // Stopping Standby intentionally must pause for 0 ECUs rather than closing the run,
+        // proving close_on_sole_optional_exit_ was cleared on mid-run start commit.
+        CHECK(h.stop_in_process_ecu(standby, "Standby", start_out.connection_id, start_out.incarnation).completion ==
+              PeerStopCompletion::Stopped);
+        CHECK(h.controller->wait_until_paused(scaled_timeout(15s)).has_value());
+
+        h.stops.request(stop_source::kStopCommand);
+        h.controls.publish();
+        watch_guard.join();
+        CHECK(!h.participants.should_close_for_optional_exit());
+        CHECK(!watch_guard.watched.for_optional_exit);
+    }
+}
+
+TEST_CASE(run_late_join_failed_start_note_late_maps_and_stopped_slot_rollback)
+{
+    const TempDir dir("vsil_late_join_note_late_maps_");
+    const std::filesystem::path standby_pid_file = dir.path / "standby.pid";
+    const std::filesystem::path restart_pid_file = dir.path / "restart.pid";
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "Base",
+                               .command = helper_wait_stdin_cmd("base-ready"),
+                               .enabled = true,
+                               .required = true,
+                           });
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "Standby",
+                               .command = helper_pid_wait_stdin_cmd(standby_pid_file, "standby-bad-map", 3),
+                               .enabled = false,
+                               .required = false,
+                           });
+    check.config->participants[1].variables.push_back(control::VariableMapping{
+        .name = "bad_standby_alias",
+        .from = "nonexistent_var",
+    });
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "LateEnabled",
+                               .command = helper_wait_stdin_cmd("late-enabled-ready"),
+                               .enabled = true,
+                               .required = false,
+                           });
+    check.config->participants[2].variables.push_back(control::VariableMapping{
+        .name = "bad_enabled_alias",
+        .from = "nonexistent_var",
+    });
+
+    WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                   static_cast<int>(scaled_timeout(15s).count()),
+                   static_cast<int>(scaled_timeout(15s).count()));
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()});
+    const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+    const std::string base_inc = std::string(h.participants.active_incarnation(0));
+
+    WatchThreadGuard watch_guard(h);
+
+    // 1. Standby (enabled: false) mid-run start connects to Hub with variable_map_problems,
+    //    never reaches Running, and fails early -> locally reaped.
+    {
+        auto pending = h.submit_start({.participant = "Standby"});
+        CHECK(pending.wait_decision(10s).accepted);
+        const long standby_pid = vehicle_sil::test::read_pid(process::utf8_from_path(standby_pid_file), 20s);
+
+        {
+            HeldUnconfirmedPeer held_standby("Standby", h.registry.uri);
+            CHECK(eventually([&] { return held_standby.comm_ready.load(std::memory_order_acquire); }, 15s));
+            CHECK(eventually([&] {
+                for (const control::PeerInfo& p : h.control.hub().peers())
+                {
+                    if (p.participant == "Standby" && !p.map_problems.empty())
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }, 15s));
+            held_standby.stop();
+        }
+        terminate_helper_process(standby_pid, 3);
+        const PeerStartOutcome start_out = pending.wait_outcome(15s);
+        CHECK(start_out.completion == PeerStartCompletion::Failed);
+    }
+
+    // 2. Stop Base cooperatively (enabled: true, Ending::Stopped, stopped_cooperatively == true,
+    //    exit == 0), then fail a mid-run restart of Base that connects to Hub with a broken
+    //    variable map -> locally reaped. Verify both ParticipantRun rollback AND zero map leak.
+    CHECK(h.stop_in_process_ecu(base, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
+
+    {
+        PeerStartRequest restart_req;
+        restart_req.participant = "Base";
+        ParticipantConfig bad_base = check.config->participants[0];
+        bad_base.command = helper_pid_wait_stdin_cmd(restart_pid_file, "base-bad-map", 4);
+        bad_base.variables.push_back(control::VariableMapping{
+            .name = "bad_restart_alias",
+            .from = "nonexistent_var",
+        });
+        restart_req.effective_participant = std::move(bad_base);
+
+        auto pending = h.submit_start(std::move(restart_req));
+        CHECK(pending.wait_decision(10s).accepted);
+        const long restart_pid = vehicle_sil::test::read_pid(process::utf8_from_path(restart_pid_file), 20s);
+
+        {
+            HeldUnconfirmedPeer held_base("Base", h.registry.uri);
+            CHECK(eventually([&] { return held_base.comm_ready.load(std::memory_order_acquire); }, 15s));
+            CHECK(eventually([&] {
+                for (const control::PeerInfo& p : h.control.hub().peers())
+                {
+                    if (p.participant == "Base" && p.connection_id != base_conn && !p.map_problems.empty())
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }, 15s));
+            held_base.stop();
+        }
+        terminate_helper_process(restart_pid, 4);
+        const PeerStartOutcome restart_out = pending.wait_outcome(15s);
+        CHECK(restart_out.completion == PeerStartCompletion::Failed);
+    }
+
+    finish_operator_stop_with_no_errors(h, watch_guard);
+
+    // After watch_guard joins, inspect outcome on the main thread without data races.
+    CHECK(!h.participants.is_slot_active(0));
+    CHECK(!h.participants.is_slot_active(1));
+    CHECK(!h.outcome.participants[1].enabled);
+    CHECK(h.outcome.participants[1].variable_map_problems.empty());
+    // Transient ParticipantRun state must be restored to prior Stopped state.
+    CHECK(h.outcome.participants[0].enabled);
+    CHECK(h.outcome.participants[0].ending == Ending::Stopped);
+    CHECK(h.outcome.participants[0].stopped_cooperatively);
+    CHECK(h.outcome.participants[0].exit.has_value());
+    CHECK_EQ(h.outcome.participants[0].exit->code, 0);
+    CHECK(h.outcome.participants[0].variable_map_problems.empty());
+
+    // 1-arg note_late_maps still skips disabled Standby; production note_late_maps skips BOTH
+    // disabled Standby and rolled-back enabled Base.
+    h.note_late_maps();
+    CHECK(h.outcome.participants[0].variable_map_problems.empty());
+    CHECK(h.outcome.participants[1].variable_map_problems.empty());
+    check_no_error_findings(h.outcome);
+
+    // Verify normal late-connecting enabled slot still imports map_problems via note_late_maps().
+    {
+        auto late_enabled = std::make_unique<InProcessEcu>("LateEnabled", h.registry.uri, /*wait_for_controller=*/false);
+        late_enabled->start_async();
+        CHECK(eventually([&] {
+            for (const control::PeerInfo& p : h.control.hub().peers())
+            {
+                if (p.participant == "LateEnabled" && !p.map_problems.empty())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }, 15s));
+        late_enabled->stop();
+        h.note_late_maps();
+        CHECK(!h.outcome.participants[2].variable_map_problems.empty());
+    }
+}
+
+TEST_CASE(run_late_join_version_mismatch_retry_ignores_unrelated_undecodable_and_no_stale_initial_inputs)
+{
+    const TempDir dir("vsil_late_join_mismatch_retry_");
+    const std::filesystem::path log_dir = dir.path / "logs";
+    const CheckReport check =
+        make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby-ready", /*echo_args=*/true));
+    WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                   static_cast<int>(scaled_timeout(15s).count()),
+                   static_cast<int>(scaled_timeout(15s).count()), log_dir);
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()});
+    WatchThreadGuard watch_guard(h);
+
+    const auto publish_v1_hello = [&](const std::string& participant_name, std::uint64_t session_id) {
+        auto bad_part = SilKit::CreateParticipant(
+            SilKit::Config::ParticipantConfigurationFromString(
+                vehicle_sil::default_participant_configuration(h.registry.uri)),
+            participant_name + "_v1_" + std::to_string(session_id), h.registry.uri);
+        auto* pub = bad_part->CreateDataPublisher(
+            "vehicle_sil.control.hello",
+            SilKit::Services::PubSub::PubSubSpec("vehicle_sil.control.hello",
+                                                 "application/vnd.vehicle-sil.control"),
+            1);
+        control::wire::Hello hello;
+        hello.participant = participant_name;
+        hello.session = session_id;
+        control::wire::Bytes bytes;
+        std::string why;
+        CHECK(control::wire::encode_hello(hello, bytes, why));
+        bytes[4] = static_cast<std::uint8_t>(control::wire::kVersion - 1);
+        bytes.push_back(0x55);
+        pub->Publish(SilKit::Util::Span<const std::uint8_t>(bytes.data(), bytes.size()));
+        const std::uint64_t before = h.transport->link(participant_name)
+                                         ? h.transport->link(participant_name)->version_mismatches
+                                         : 0;
+        CHECK(eventually([&] {
+            const auto l = h.transport->link(participant_name);
+            return l && l->version_mismatches > before;
+        }, 15s));
+    };
+
+    // 1. First Standby attempt hits wire VersionMismatch and is locally reaped.
+    {
+        auto pending = h.submit_start({.participant = "Standby"});
+        CHECK(pending.wait_decision(10s).accepted);
+        publish_v1_hello("Standby", 9101);
+        const PeerStartOutcome out = pending.wait_outcome(15s);
+        CHECK(out.completion == PeerStartCompletion::Failed);
+        CHECK(out.detail.find("version mismatch") != std::string::npos);
+    }
+
+    // 2. Retry on Standby: while Standby is in WaitingConfirm, an unrelated peer publishes a
+    //    version-mismatched / undecodable frame (incrementing global transport.stats().undecodable).
+    //    Standby's healthy retry must NOT falsely fail, and must not receive a stale --initial-inputs flag.
+    std::unique_ptr<InProcessEcu> standby_ok;
+    {
+        auto pending = h.submit_start({.participant = "Standby"});
+        CHECK(pending.wait_decision(10s).accepted);
+
+        const std::uint64_t undecodable_before = h.transport->stats().undecodable;
+        publish_v1_hello("UnrelatedPeer", 9102);
+        CHECK(eventually([&] { return h.transport->stats().undecodable > undecodable_before; }, 10s));
+
+        // Standby must still be waiting (not falsely failed by unrelated undecodable traffic).
+        CHECK(pending.done_f.wait_for(0ms) == std::future_status::timeout);
+
+        standby_ok = std::make_unique<InProcessEcu>("Standby", h.registry.uri, /*wait_for_controller=*/false);
+        standby_ok->start_async();
+        standby_ok->join_start();
+        const PeerStartOutcome out = pending.wait_outcome(15s);
+        CHECK(out.completion == PeerStartCompletion::Started);
+        CHECK(out.connection_id != 0);
+
+        // Stop Standby cleanly, then verify a genuine second VersionMismatch on Standby still fails.
+        CHECK(h.stop_in_process_ecu(standby_ok, "Standby", out.connection_id, out.incarnation).completion ==
+              PeerStopCompletion::Stopped);
+    }
+
+    {
+        auto pending = h.submit_start({.participant = "Standby"});
+        CHECK(pending.wait_decision(10s).accepted);
+        publish_v1_hello("Standby", 9103);
+        const PeerStartOutcome out = pending.wait_outcome(15s);
+        CHECK(out.completion == PeerStartCompletion::Failed);
+        CHECK(out.detail.find("version mismatch") != std::string::npos);
+    }
+
+    finish_operator_stop_with_no_errors(h, watch_guard);
+    CHECK(read_file_text(h.outcome.participants[1].log).find("--initial-inputs") == std::string::npos);
+    base->stop();
+    h.note_late_maps();
     check_no_error_findings(h.outcome);
 }

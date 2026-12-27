@@ -80,7 +80,11 @@ public:
     /// After the simulation: what does not fit of the variable map of a participant whose agent
     /// connected after note_links() had looked (one that joined during the run, or whose hello
     /// came late), so that the result has it whenever the hello came; a line of the run too.
-    void note_late_maps(RunOutcome& outcome) const;
+    /// Skips disabled slots and any `(connection_id, incarnation)` identified by `skip_peer` as
+    /// belonging to a rolled-back or uncommitted mid-run start attempt.
+    void note_late_maps(
+        RunOutcome& outcome,
+        const std::function<bool(std::size_t, control::ConnectionId, std::string_view)>& skip_peer = {}) const;
 
 private:
     /// The line of the run about `run.variable_map_problems`; `late`: said after the simulation.

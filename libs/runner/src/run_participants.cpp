@@ -765,6 +765,8 @@ RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutco
     const std::size_t n = ctx.config.participants.size();
     initial_input_files_.resize(n);
     startup_incarnations_.resize(n);
+    rolled_back_start_peers_.resize(n);
+    handed_over_start_prior_.resize(n);
     optional_reap_deadlines_.resize(n);
     gates_.resize(n);
     children_.resize(n);
@@ -1454,6 +1456,10 @@ bool RunParticipants::has_post_start_virtual_ecu() const noexcept
 {
     for (std::size_t i = 0; i < children_.size() && i < outcome_.participants.size(); ++i)
     {
+        if (active_start_op_ && !active_start_op_->handed_over && active_start_op_->slot == i)
+        {
+            continue;
+        }
         const ParticipantRun& run = outcome_.participants[i];
         if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
         {

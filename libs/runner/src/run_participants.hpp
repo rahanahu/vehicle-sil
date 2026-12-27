@@ -339,6 +339,11 @@ public:
                                                  std::chrono::steady_clock::time_point deadline,
                                                  std::function<void(const PeerStopOutcome&)> on_complete);
 
+    /// Whether a Hub PeerInfo `(connection_id, incarnation)` on slot `i` belongs to a rolled-back
+    /// or handed-over uncommitted mid-run start attempt and must not be imported by note_late_maps().
+    [[nodiscard]] bool is_uncommitted_mid_run_peer(std::size_t i, control::ConnectionId connection_id,
+                                                   std::string_view incarnation) const noexcept;
+
     struct BeginStartResult
     {
         bool started_waiting = false;
@@ -352,16 +357,16 @@ public:
         std::optional<PeerStartOutcome> immediate_outcome{};
         /// Borrowed decision when `started_waiting` is true (owned by `active_start_op_`).
         const PeerStartDecision* accepted_decision = nullptr;
-        /// Returned on rejection / immediate failure so caller can notify outside locks.
-        std::function<void(const PeerStartDecision&)> on_decision{};
-        std::function<void(const PeerStartOutcome&)> on_complete{};
         std::string participant{};
     };
 
     /// Validates, prepares, and spawns a single mid-run peer start on a defined standby or reaped
     /// slot without pausing surviving participants. Precondition: no active peer op.
+    /// Leaves `request.on_decision` untouched and moves `request.on_complete` into
+    /// `active_start_op_` only once the child is spawned and committed, so callers can recover
+    /// callbacks cleanly on any pre-commit exception.
     [[nodiscard]] BeginStartResult begin_individual_start(
-        PeerStartRequest request, SimulationController& controller, control::Hub& hub,
+        PeerStartRequest& request, SimulationController& controller, control::Hub& hub,
         control_silkit::HubTransport& transport, RunNotes& notes, std::chrono::steady_clock::time_point now,
         const std::function<bool()>& global_stop_pending = {});
 
@@ -490,6 +495,12 @@ private:
         ReapingFailed,
     };
 
+    struct FailedStartPeerIdentity
+    {
+        control::ConnectionId connection_id = 0;
+        std::string incarnation{};
+    };
+
     struct ActivePeerStartOp
     {
         std::size_t slot = 0;
@@ -505,8 +516,9 @@ private:
         bool sample_every_step = false;
         control::ConnectionId prior_connection_id = 0;
         std::string prior_incarnation{};
-        bool prior_link_was_mismatch = false;
-        std::uint64_t prior_undecodable = 0;
+        std::uint64_t prior_version_mismatches = 0;
+        control::ConnectionId prior_hub_connection_id = 0;
+        std::string prior_hub_incarnation{};
         std::optional<process::ExitStatus> observed_exit{};
         std::string failure_detail{};
         ParticipantRun saved_run{};
@@ -514,6 +526,7 @@ private:
         std::function<void(const PeerStartOutcome&)> on_complete{};
     };
 
+    void record_rolled_back_start_peer(std::size_t slot, control::ConnectionId connection_id, std::string incarnation);
     void release_reaped_child(std::size_t slot);
     [[nodiscard]] static std::string_view missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
                                                               bool hub_ok) noexcept;
@@ -528,6 +541,8 @@ private:
     RunSocketDir socket_dir_; ///< before children_: destroyed after children_ are killed and reaped
     std::vector<std::filesystem::path> initial_input_files_;
     std::vector<std::string> startup_incarnations_;
+    std::vector<std::vector<FailedStartPeerIdentity>> rolled_back_start_peers_;
+    std::vector<std::optional<FailedStartPeerIdentity>> handed_over_start_prior_;
     std::vector<std::optional<std::chrono::steady_clock::time_point>> optional_reap_deadlines_;
     bool close_on_sole_optional_exit_ = false;
     std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads

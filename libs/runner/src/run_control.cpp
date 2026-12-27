@@ -290,15 +290,25 @@ ControlTransportStats snapshot_transport_stats(const control_silkit::HubTranspor
     return snapshot;
 }
 
-void RunControl::note_late_maps(RunOutcome& outcome) const
+void RunControl::note_late_maps(
+    RunOutcome& outcome,
+    const std::function<bool(std::size_t, control::ConnectionId, std::string_view)>& skip_peer) const
 {
     const std::vector<control::PeerInfo> peers = hub_->peers();
     for (std::size_t i = 0; i < outcome.participants.size(); ++i)
     {
         ParticipantRun& run = outcome.participants[i];
+        if (!run.enabled)
+        {
+            continue;
+        }
         const auto peer = std::find_if(peers.begin(), peers.end(),
                                        [&run](const control::PeerInfo& p) { return p.participant == run.name; });
         if (peer == peers.end())
+        {
+            continue;
+        }
+        if (skip_peer && skip_peer(i, peer->connection_id, peer->incarnation))
         {
             continue;
         }

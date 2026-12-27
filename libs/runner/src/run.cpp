@@ -725,7 +725,10 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                         participants_.note_bridges_ended_with_run();
                     }
                     control_.note_late_values(outcome_, *connection->transport);
-                    control_.note_late_maps(outcome_);
+                    control_.note_late_maps(
+                        outcome_, [this](std::size_t i, control::ConnectionId conn, std::string_view inc) {
+                            return participants_.is_uncommitted_mid_run_peer(i, conn, inc);
+                        });
                 }
             }
         }
