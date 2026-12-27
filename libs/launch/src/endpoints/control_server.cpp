@@ -696,6 +696,84 @@ private:
     mutable can_log::J1939IndexCache j1939_cache_{};
 };
 
+/// Thin adapter translating control_grpc::PeerControl calls onto launch::PeerControlOps.
+class LaunchPeerControl final : public control_grpc::PeerControl
+{
+public:
+    explicit LaunchPeerControl(std::shared_ptr<PeerControlOps> ops) : ops_(std::move(ops)) {}
+
+    control_grpc::StartPeerResult start_peer(const control_grpc::StartPeerRequest& req,
+                                             const control_grpc::PeerOpContext& ctx) override
+    {
+        if (!ops_)
+        {
+            throw control_grpc::Refused("not-running", "individual peer control is not attached");
+        }
+        PeerControlStartRequest lreq;
+        lreq.peer = req.peer;
+        lreq.initial_inputs.reserve(req.initial_inputs.size());
+        for (const auto& input : req.initial_inputs)
+        {
+            lreq.initial_inputs.push_back(control::Write{input.name, input.value});
+        }
+        const PeerControlCallContext lctx{ctx.deadline, ctx.is_cancelled};
+        const PeerControlStartOutcome out = ops_->start_peer(lreq, lctx);
+        switch (out.status)
+        {
+        case PeerControlStatus::Ok:
+            return control_grpc::StartPeerResult{
+                control_grpc::PeerOpStatus::Ok, out.peer, out.connection_id, out.incarnation, {}};
+        case PeerControlStatus::TimedOut:
+            return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::TimedOut, {}, 0, {}, out.message};
+        case PeerControlStatus::Cancelled:
+            return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::Cancelled, {}, 0, {}, out.message};
+        case PeerControlStatus::InvalidArgument:
+            throw std::invalid_argument(out.message);
+        case PeerControlStatus::PermissionDenied:
+            throw control_grpc::PermissionDenied(out.reason, out.message);
+        case PeerControlStatus::Refused:
+            throw control_grpc::Refused(out.reason, out.message);
+        }
+        throw control_grpc::Refused("peer-start-failed", out.message);
+    }
+
+    control_grpc::StopPeerResult stop_peer(const control_grpc::StopPeerRequest& req,
+                                           const control_grpc::PeerOpContext& ctx) override
+    {
+        if (!ops_)
+        {
+            throw control_grpc::Refused("not-running", "individual peer control is not attached");
+        }
+        PeerControlStopRequest lreq;
+        lreq.peer = req.peer;
+        lreq.connection_id = req.connection_id;
+        lreq.incarnation = req.incarnation;
+        lreq.allow_run_end = req.allow_run_end;
+        const PeerControlCallContext lctx{ctx.deadline, ctx.is_cancelled};
+        const PeerControlStopOutcome out = ops_->stop_peer(lreq, lctx);
+        switch (out.status)
+        {
+        case PeerControlStatus::Ok:
+            return control_grpc::StopPeerResult{
+                control_grpc::PeerOpStatus::Ok, out.peer, out.connection_id, out.incarnation, out.forced, {}};
+        case PeerControlStatus::TimedOut:
+            return control_grpc::StopPeerResult{control_grpc::PeerOpStatus::TimedOut, {}, 0, {}, false, out.message};
+        case PeerControlStatus::Cancelled:
+            return control_grpc::StopPeerResult{control_grpc::PeerOpStatus::Cancelled, {}, 0, {}, false, out.message};
+        case PeerControlStatus::InvalidArgument:
+            throw std::invalid_argument(out.message);
+        case PeerControlStatus::PermissionDenied:
+            throw control_grpc::PermissionDenied(out.reason, out.message);
+        case PeerControlStatus::Refused:
+            throw control_grpc::Refused(out.reason, out.message);
+        }
+        throw control_grpc::Refused("peer-stop-failed", out.message);
+    }
+
+private:
+    std::shared_ptr<PeerControlOps> ops_;
+};
+
 class Server final : public ControlEndpoint
 {
 public:
@@ -710,6 +788,25 @@ public:
         can_log_ = std::move(can_log);
     }
 
+    void set_peer_control(std::shared_ptr<PeerControlOps> peer_control) override
+    {
+        const std::lock_guard lock(end_mutex_);
+        peer_control_ = std::move(peer_control);
+    }
+
+    void clear_peer_control() override
+    {
+        std::shared_ptr<PeerControlOps> ops;
+        {
+            const std::lock_guard lock(end_mutex_);
+            ops = peer_control_;
+        }
+        if (ops)
+        {
+            ops->detach();
+        }
+    }
+
     runner::ControlServerInfo start(std::shared_ptr<control::Hub> hub) override
     {
         hub_ = std::move(hub);
@@ -719,6 +816,10 @@ public:
         if (can_log_)
         {
             o.can_query = std::make_shared<LaunchCanQuerySource>(can_log_);
+        }
+        if (peer_control_)
+        {
+            o.peer_control = std::make_shared<LaunchPeerControl>(peer_control_);
         }
         server_ = std::make_unique<control_grpc::ControlServer>(std::move(o));
         runner::ControlServerInfo info;
@@ -746,6 +847,10 @@ public:
     void end() override
     {
         const std::lock_guard lock(end_mutex_);
+        if (peer_control_)
+        {
+            peer_control_->detach();
+        }
         if (server_)
         {
             server_->shutdown();
@@ -763,6 +868,7 @@ private:
     control_grpc::ServerOptions options_;
     std::unique_ptr<LaunchTimeControl> time_; ///< outlives the server
     std::shared_ptr<can_log::CanRingLog> can_log_;
+    std::shared_ptr<PeerControlOps> peer_control_;
     std::shared_ptr<control::Hub> hub_; ///< the run's, from start(); before server_, which serves it: it goes after it
     std::unique_ptr<control_grpc::ControlServer> server_;
 };

@@ -18,14 +18,19 @@
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/run.hpp"
+#include "vehicle_sil/runner/detail/runner.hpp"
+#include "vehicle_sil/scenario/scenario.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vehicle_sil::launch::detail {
@@ -323,5 +328,43 @@ struct IndividualInitialRunResult
     std::function<IndividualRevalidationContext()> context_provider,
     std::function<void(const runner::PeerStartDecision&)> on_decision = {},
     std::function<void(const runner::PeerStartOutcome&)> on_complete = {});
+
+/// Immutable value snapshot copied from RunPlan before Runner::run() so mid-run --describe and
+/// pre-spawn revalidation never reference RunPlan or Runner after teardown.
+struct MidRunPeerContext
+{
+    config::SimulationConfig run_fixed_config{};
+    std::filesystem::path run_participant_base{};
+    std::string run_id{"run"};
+    std::vector<std::string> outside{};
+    bool has_fixed_scenario = false;
+    bool has_external_registry = false;
+    bool has_faults = false;
+    bool allow_scenarios = false;
+    bool sample_every_step_all = false;
+    std::map<std::string, bool> member_sample_every_step{};
+    std::vector<scenario::RecordedVariable> recorded_variables{};
+    bool has_timeline = false;
+    bool strict = false;
+    std::chrono::milliseconds describe_timeout{5000};
+};
+
+/// Captures an immutable MidRunPeerContext from `plan` (never retaining references to `plan`).
+[[nodiscard]] MidRunPeerContext make_mid_run_peer_context(const runner::RunPlan& plan, std::string run_id = {});
+
+/// Computes whether a mid-run peer start must pass `--sample-every-step` from the run's immutable
+/// RunPlan settings (allow_scenarios, sample_every_step_all, member flag, or recorded timeline var).
+[[nodiscard]] bool should_sample_every_step_for_peer(const MidRunPeerContext& ctx, std::string_view peer_name);
+
+/// Builds thread-safe PeerControlOps bridging ControlEndpoint StartPeer/StopPeer RPCs to
+/// prepare_mid_run_individual_start(), RunControls::request_peer_start()/request_peer_stop(),
+/// and ActiveOccupantsTable. Holds `context` and `occupants` via shared_ptr and gates every
+/// short RunControls access behind an `active_controls_calls` counter so detach() completes
+/// without waiting on `--describe` or `on_complete`.
+[[nodiscard]] std::shared_ptr<PeerControlOps> make_launch_peer_control_ops(
+    MidRunPeerContext context,
+    runner::RunControls& controls,
+    std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants,
+    IndividualStartOptions prepare_options = {});
 
 } // namespace vehicle_sil::launch::detail

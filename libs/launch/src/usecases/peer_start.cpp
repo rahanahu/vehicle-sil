@@ -12,7 +12,10 @@
 #include "vehicle_sil/process/paths.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -988,6 +991,683 @@ runner::PeerStartRequest make_mid_run_peer_start_request(
     req.on_decision = std::move(on_decision);
     req.on_complete = std::move(on_complete);
     return req;
+}
+
+MidRunPeerContext make_mid_run_peer_context(const runner::RunPlan& plan, std::string run_id)
+{
+    MidRunPeerContext ctx;
+    ctx.run_fixed_config = plan.run_fixed_config();
+    ctx.run_participant_base = plan.base;
+    ctx.run_id = run_id.empty() ? std::string("run") : std::move(run_id);
+    ctx.outside.reserve(plan.check.outside.size());
+    for (const config::NetworkOutside& o : plan.check.outside)
+    {
+        ctx.outside.push_back(o.network);
+    }
+    ctx.has_fixed_scenario = plan.scenario() != nullptr;
+    ctx.has_external_registry = !plan.external_registry_uri.empty();
+    ctx.has_faults = !plan.faults.empty();
+    ctx.allow_scenarios = plan.allow_scenarios;
+    ctx.sample_every_step_all = plan.sample_every_step_all;
+    const auto& participants = plan.config().participants;
+    for (std::size_t i = 0; i < participants.size() && i < plan.members.size(); ++i)
+    {
+        ctx.member_sample_every_step[participants[i].name] = plan.members[i].sample_every_step;
+    }
+    ctx.recorded_variables = plan.recorded_variables;
+    ctx.has_timeline = !plan.timeline.empty();
+    ctx.strict = plan.strict;
+    return ctx;
+}
+
+bool should_sample_every_step_for_peer(const MidRunPeerContext& ctx, std::string_view peer_name)
+{
+    if (ctx.allow_scenarios || ctx.sample_every_step_all)
+    {
+        return true;
+    }
+    if (const auto it = ctx.member_sample_every_step.find(std::string(peer_name));
+        it != ctx.member_sample_every_step.end() && it->second)
+    {
+        return true;
+    }
+    if (ctx.has_timeline)
+    {
+        return std::any_of(ctx.recorded_variables.begin(), ctx.recorded_variables.end(),
+                           [peer_name](const scenario::RecordedVariable& rv) { return rv.participant == peer_name; });
+    }
+    return false;
+}
+
+namespace {
+
+constexpr auto kPeerOpWaitSlice = std::chrono::milliseconds(200);
+
+struct WaitSignal
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool woken_by_detach = false;
+};
+
+template <typename Outcome>
+struct PendingPeerOp
+{
+    std::shared_ptr<WaitSignal> signal = std::make_shared<WaitSignal>();
+    bool done = false;
+    Outcome outcome{};
+};
+
+/// Leaf-locked shared state gating short RunControls accesses behind active_controls_calls_ so
+/// detach() completes without blocking on `--describe` or `on_complete` waits.
+class PeerControlState
+{
+public:
+    explicit PeerControlState(runner::RunControls& controls) : controls_(&controls) {}
+
+    struct ControlsLease
+    {
+        PeerControlState* state = nullptr;
+        runner::RunControls* controls = nullptr;
+
+        ControlsLease() = default;
+        ControlsLease(PeerControlState* s, runner::RunControls* c) : state(s), controls(c) {}
+        ControlsLease(const ControlsLease&) = delete;
+        ControlsLease& operator=(const ControlsLease&) = delete;
+        ControlsLease(ControlsLease&& other) noexcept :
+          state(std::exchange(other.state, nullptr)), controls(std::exchange(other.controls, nullptr))
+        {
+        }
+        ControlsLease& operator=(ControlsLease&& other) noexcept
+        {
+            if (this != &other)
+            {
+                release();
+                state = std::exchange(other.state, nullptr);
+                controls = std::exchange(other.controls, nullptr);
+            }
+            return *this;
+        }
+        ~ControlsLease() { release(); }
+
+        explicit operator bool() const noexcept { return controls != nullptr; }
+
+        void release() noexcept
+        {
+            if (state != nullptr)
+            {
+                state->release_controls();
+                state = nullptr;
+                controls = nullptr;
+            }
+        }
+    };
+
+    [[nodiscard]] ControlsLease acquire_controls()
+    {
+        const std::lock_guard lock(mutex_);
+        if (detached_ || controls_ == nullptr)
+        {
+            return {};
+        }
+        ++active_controls_calls_;
+        return ControlsLease{this, controls_};
+    }
+
+    [[nodiscard]] bool register_waiter(const std::shared_ptr<WaitSignal>& sig)
+    {
+        const std::lock_guard lock(mutex_);
+        waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(),
+                                      [](const std::weak_ptr<WaitSignal>& w) { return w.expired(); }),
+                       waiters_.end());
+        if (detached_)
+        {
+            return false;
+        }
+        waiters_.push_back(sig);
+        return true;
+    }
+
+    [[nodiscard]] bool is_detached() const noexcept
+    {
+        return detached_atomic_.load(std::memory_order_acquire);
+    }
+
+    void detach()
+    {
+        std::vector<std::weak_ptr<WaitSignal>> to_wake;
+        {
+            std::unique_lock lock(mutex_);
+            detached_ = true;
+            detached_atomic_.store(true, std::memory_order_release);
+            controls_ = nullptr;
+            detach_cv_.wait(lock, [this] { return active_controls_calls_ == 0; });
+            to_wake = std::move(waiters_);
+            waiters_.clear();
+        }
+        // Wake all waiting RPCs strictly outside PeerControlState::mutex_ to keep every lock leaf-only.
+        for (const auto& weak : to_wake)
+        {
+            if (auto sig = weak.lock())
+            {
+                {
+                    const std::lock_guard sig_lock(sig->mutex);
+                    sig->woken_by_detach = true;
+                }
+                sig->cv.notify_all();
+            }
+        }
+    }
+
+private:
+    void release_controls() noexcept
+    {
+        const std::lock_guard lock(mutex_);
+        if (active_controls_calls_ > 0)
+        {
+            --active_controls_calls_;
+        }
+        if (active_controls_calls_ == 0 && detached_)
+        {
+            detach_cv_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable detach_cv_;
+    bool detached_ = false;
+    std::atomic<bool> detached_atomic_{false};
+    runner::RunControls* controls_ = nullptr;
+    std::size_t active_controls_calls_ = 0;
+    std::vector<std::weak_ptr<WaitSignal>> waiters_{};
+};
+
+std::string first_finding_code(const std::vector<config::Finding>& findings, bool strict, const char* fallback)
+{
+    for (const config::Finding& f : findings)
+    {
+        if (f.severity == config::Severity::Error || (strict && f.severity == config::Severity::Warning))
+        {
+            return f.code.empty() ? std::string(fallback) : f.code;
+        }
+    }
+    return std::string(fallback);
+}
+
+std::string first_finding_message(const std::vector<config::Finding>& findings, bool strict, const std::string& fallback)
+{
+    for (const config::Finding& f : findings)
+    {
+        if (f.severity == config::Severity::Error || (strict && f.severity == config::Severity::Warning))
+        {
+            if (!f.message.empty())
+            {
+                return f.message;
+            }
+        }
+    }
+    return fallback;
+}
+
+bool is_invalid_argument_finding_code(std::string_view code) noexcept
+{
+    return code == "usage" || code.rfind("initial-input-", 0) == 0;
+}
+
+PeerControlStartOutcome map_start_outcome(const runner::PeerStartOutcome& out, bool strict)
+{
+    PeerControlStartOutcome res;
+    switch (out.completion)
+    {
+    case runner::PeerStartCompletion::Started:
+        res.status = PeerControlStatus::Ok;
+        res.peer = out.decision.participant;
+        res.connection_id = out.connection_id;
+        res.incarnation = out.incarnation;
+        return res;
+    case runner::PeerStartCompletion::HandedOver:
+        res.status = PeerControlStatus::Refused;
+        res.reason = "handed-over";
+        res.message = out.detail.empty() ? std::string("global shutdown took over mid-run peer start") : out.detail;
+        return res;
+    case runner::PeerStartCompletion::Failed:
+        res.status = PeerControlStatus::Refused;
+        res.reason = out.reap_unconfirmed ? "peer-start-reap-unconfirmed" : "peer-start-failed";
+        res.message = out.detail.empty() ? std::string("mid-run peer start failed") : out.detail;
+        return res;
+    case runner::PeerStartCompletion::Rejected:
+        break;
+    }
+
+    const std::string detail = !out.detail.empty()
+                                   ? out.detail
+                                   : (!out.decision.detail.empty() ? out.decision.detail
+                                                                   : std::string("mid-run peer start was rejected"));
+    switch (out.decision.rejection)
+    {
+    case runner::PeerStartRejection::NotRunning:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "not-running", detail, {}, 0, {}};
+    case runner::PeerStartRejection::UnsupportedRun:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "unsupported-run", detail, {}, 0, {}};
+    case runner::PeerStartRejection::Busy:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "peer-op-busy", detail, {}, 0, {}};
+    case runner::PeerStartRejection::ScenarioRunning:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "scenario-running", detail, {}, 0, {}};
+    case runner::PeerStartRejection::InvalidRequest:
+        return PeerControlStartOutcome{PeerControlStatus::InvalidArgument, {}, detail, {}, 0, {}};
+    case runner::PeerStartRejection::UnknownParticipant:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "unknown-participant", detail, {}, 0, {}};
+    case runner::PeerStartRejection::AlreadyActive:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "already-active", detail, {}, 0, {}};
+    case runner::PeerStartRejection::UnsupportedTarget:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "unsupported-target", detail, {}, 0, {}};
+    case runner::PeerStartRejection::RevalidationFailed:
+        return PeerControlStartOutcome{
+            PeerControlStatus::Refused,
+            first_finding_code(out.decision.findings, strict, "revalidation-failed"),
+            first_finding_message(out.decision.findings, strict, detail),
+            {},
+            0,
+            {}};
+    case runner::PeerStartRejection::PrecedingFault:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "preceding-fault", detail, {}, 0, {}};
+    case runner::PeerStartRejection::None:
+        return PeerControlStartOutcome{PeerControlStatus::Refused, "peer-start-rejected", detail, {}, 0, {}};
+    }
+    return PeerControlStartOutcome{PeerControlStatus::Refused, "peer-start-rejected", detail, {}, 0, {}};
+}
+
+PeerControlStopOutcome map_stop_outcome(const runner::PeerStopOutcome& out)
+{
+    PeerControlStopOutcome res;
+    switch (out.completion)
+    {
+    case runner::PeerStopCompletion::Stopped:
+    case runner::PeerStopCompletion::ForcedStop:
+        res.status = PeerControlStatus::Ok;
+        res.peer = out.decision.participant;
+        res.connection_id = out.decision.connection_id;
+        res.incarnation = out.decision.incarnation;
+        res.forced = out.forced || out.completion == runner::PeerStopCompletion::ForcedStop;
+        return res;
+    case runner::PeerStopCompletion::HandedOver:
+        res.status = PeerControlStatus::Refused;
+        res.reason = "handed-over";
+        res.message = out.detail.empty() ? std::string("global shutdown took over individual peer stop") : out.detail;
+        return res;
+    case runner::PeerStopCompletion::Failed:
+        res.status = PeerControlStatus::Refused;
+        res.reason = "peer-stop-failed";
+        res.message = out.detail.empty() ? std::string("individual peer stop failed") : out.detail;
+        return res;
+    case runner::PeerStopCompletion::Rejected:
+        break;
+    }
+
+    const std::string detail = !out.detail.empty()
+                                   ? out.detail
+                                   : (!out.decision.detail.empty() ? out.decision.detail
+                                                                   : std::string("individual peer stop was rejected"));
+    switch (out.decision.rejection)
+    {
+    case runner::PeerStopRejection::PermissionDenied:
+        return PeerControlStopOutcome{PeerControlStatus::PermissionDenied, "admin-required", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::NotRunning:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "not-running", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::UnsupportedRun:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "unsupported-run", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::Busy:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "peer-op-busy", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::ScenarioRunning:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "scenario-running", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::InvalidRequest:
+        return PeerControlStopOutcome{PeerControlStatus::InvalidArgument, {}, detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::UnknownParticipant:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "unknown-participant", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::ConnectionMismatch:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "connection-mismatch", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::PrecedingFault:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "preceding-fault", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::TargetNotRunning:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "target-not-running", detail, {}, 0, {}, false};
+    case runner::PeerStopRejection::None:
+        return PeerControlStopOutcome{PeerControlStatus::Refused, "peer-stop-rejected", detail, {}, 0, {}, false};
+    }
+    return PeerControlStopOutcome{PeerControlStatus::Refused, "peer-stop-rejected", detail, {}, 0, {}, false};
+}
+
+class LaunchPeerControlOps final : public PeerControlOps
+{
+public:
+    LaunchPeerControlOps(std::shared_ptr<const MidRunPeerContext> context,
+                         std::shared_ptr<PeerControlState> state,
+                         std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants,
+                         IndividualStartOptions prepare_options) :
+      context_(std::move(context)), state_(std::move(state)), occupants_(std::move(occupants)),
+      prepare_options_(std::move(prepare_options))
+    {
+    }
+
+    ~LaunchPeerControlOps() override { detach(); }
+
+    PeerControlStartOutcome start_peer(const PeerControlStartRequest& request,
+                                       const PeerControlCallContext& ctx) override
+    {
+        const auto cancelled = []() {
+            return PeerControlStartOutcome{PeerControlStatus::Cancelled, {}, "peer start was cancelled", {}, 0, {}};
+        };
+        const auto timed_out = []() {
+            return PeerControlStartOutcome{
+                PeerControlStatus::TimedOut, {}, "peer start did not finish in time", {}, 0, {}};
+        };
+        const auto refused = [](std::string reason, std::string message) {
+            return PeerControlStartOutcome{
+                PeerControlStatus::Refused, std::move(reason), std::move(message), {}, 0, {}};
+        };
+
+        if (ctx.cancelled())
+        {
+            return cancelled();
+        }
+        if (std::chrono::steady_clock::now() >= ctx.deadline)
+        {
+            return timed_out();
+        }
+
+        // Fast pre-describe checks under a short ControlsLease (never held across --describe).
+        bool scenario_running = false;
+        {
+            auto lease = state_->acquire_controls();
+            if (!lease)
+            {
+                return refused("not-running", "the simulation is no longer active");
+            }
+            if (lease.controls->stops().requested() || lease.controls->phase() != runner::Phase::Running)
+            {
+                return refused("not-running", "the simulation is not running or a global stop has been requested");
+            }
+            if (const auto wr = lease.controls->write_refusal())
+            {
+                return refused(wr->reason.empty() ? std::string("scenario-running") : wr->reason, wr->message);
+            }
+            if (lease.controls->peer_op_busy())
+            {
+                return refused("peer-op-busy", "another individual peer operation is already in progress");
+            }
+            scenario_running = lease.controls->write_refusal().has_value();
+        }
+
+        // Snapshot occupants outside any RunControls access.
+        const std::vector<config::detail::ActiveOccupant> initial_occupants =
+            occupants_ ? occupants_->snapshot() : std::vector<config::detail::ActiveOccupant>{};
+
+        const auto before_describe = std::chrono::steady_clock::now();
+        if (ctx.cancelled())
+        {
+            return cancelled();
+        }
+        if (state_->is_detached())
+        {
+            return refused("not-running", "the simulation is no longer active");
+        }
+        if (before_describe >= ctx.deadline)
+        {
+            return timed_out();
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - before_describe);
+
+        IndividualStartRequest prep_req;
+        prep_req.expected_run_id = context_->run_id;
+        prep_req.current_run_id = context_->run_id;
+        prep_req.run_config = &context_->run_fixed_config;
+        prep_req.run_participant_base = context_->run_participant_base;
+        prep_req.occupants = initial_occupants;
+        prep_req.outside = context_->outside;
+        prep_req.has_fixed_scenario = context_->has_fixed_scenario;
+        prep_req.scenario_running = scenario_running;
+        prep_req.has_external_registry = context_->has_external_registry;
+        prep_req.has_faults = context_->has_faults;
+        prep_req.registered_name = request.peer;
+        prep_req.initial_inputs = request.initial_inputs;
+        prep_req.sample_every_step = should_sample_every_step_for_peer(*context_, request.peer);
+        prep_req.strict = context_->strict;
+        prep_req.describe_timeout =
+            std::min(context_->describe_timeout, std::max(remaining, std::chrono::milliseconds(1)));
+
+        IndividualStartPreparation prep = prepare_mid_run_individual_start(std::move(prep_req), prepare_options_);
+
+        // Re-check cancellation, detach, and deadline right after --describe before submitting
+        // anything to RunControls (guarantees 0 spawns on timeout, cancel, or shutdown).
+        if (ctx.cancelled())
+        {
+            return cancelled();
+        }
+        if (state_->is_detached())
+        {
+            return refused("not-running", "the simulation is no longer active");
+        }
+        if (std::chrono::steady_clock::now() >= ctx.deadline)
+        {
+            return timed_out();
+        }
+
+        if (!prep.ready())
+        {
+            const char* fallback_code =
+                prep.status == config::detail::IndividualStartStatus::SelectionRequired ? "selection-required"
+                                                                                        : "peer-start-rejected";
+            const std::string code = first_finding_code(prep.findings, context_->strict, fallback_code);
+            const std::string msg = first_finding_message(
+                prep.findings, context_->strict,
+                prep.status == config::detail::IndividualStartStatus::SelectionRequired
+                    ? std::string("mid-run start requires explicit bus selection for peer '") + request.peer + "'"
+                    : std::string("mid-run start rejected for peer '") + request.peer + "'");
+            if (is_invalid_argument_finding_code(code))
+            {
+                return PeerControlStartOutcome{PeerControlStatus::InvalidArgument, {}, msg, {}, 0, {}};
+            }
+            return refused(code, msg);
+        }
+
+        auto op = std::make_shared<PendingPeerOp<runner::PeerStartOutcome>>();
+        if (!state_->register_waiter(op->signal))
+        {
+            return refused("not-running", "the simulation is no longer active");
+        }
+
+        // Capture a heap-owned occupant snapshot buffer inside context_provider so the non-owning
+        // std::span<const ActiveOccupant> returned in IndividualRevalidationContext stays valid
+        // across revalidate_prepared_individual_start().
+        auto held_occupants = std::make_shared<std::vector<config::detail::ActiveOccupant>>();
+        auto state_ptr = state_;
+        auto ctx_ptr = context_;
+        auto occ_table = occupants_;
+        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants]() -> IndividualRevalidationContext {
+            *held_occupants = occ_table ? occ_table->snapshot() : std::vector<config::detail::ActiveOccupant>{};
+            IndividualRevalidationContext rctx;
+            rctx.expected_run_id = ctx_ptr->run_id;
+            rctx.current_run_id = ctx_ptr->run_id;
+            if (auto lease = state_ptr->acquire_controls())
+            {
+                rctx.run_stopping = lease.controls->stops().requested() ||
+                                    lease.controls->phase() != runner::Phase::Running;
+                rctx.scenario_running = lease.controls->write_refusal().has_value();
+            }
+            else
+            {
+                rctx.run_stopping = true;
+            }
+            rctx.has_fixed_scenario = ctx_ptr->has_fixed_scenario;
+            rctx.has_external_registry = ctx_ptr->has_external_registry;
+            rctx.has_faults = ctx_ptr->has_faults;
+            rctx.vehicle_config = &ctx_ptr->run_fixed_config;
+            rctx.default_base = ctx_ptr->run_participant_base;
+            rctx.occupants = *held_occupants;
+            rctx.outside = ctx_ptr->outside;
+            return rctx;
+        };
+
+        auto on_complete = [op](const runner::PeerStartOutcome& outcome) {
+            {
+                const std::lock_guard lock(op->signal->mutex);
+                op->outcome = outcome;
+                op->done = true;
+            }
+            op->signal->cv.notify_all();
+        };
+
+        runner::PeerStartRequest runner_req = make_mid_run_peer_start_request(
+            std::move(*prep.prepared), std::move(context_provider), {}, std::move(on_complete));
+
+        {
+            auto lease = state_->acquire_controls();
+            if (!lease)
+            {
+                return refused("not-running", "the simulation is no longer active");
+            }
+            if (ctx.cancelled())
+            {
+                return cancelled();
+            }
+            if (std::chrono::steady_clock::now() >= ctx.deadline)
+            {
+                return timed_out();
+            }
+            if (lease.controls->stops().requested())
+            {
+                return refused("not-running", "the simulation is stopping");
+            }
+            static_cast<void>(lease.controls->request_peer_start(std::move(runner_req)));
+        } // Release ControlsLease immediately before waiting on op->signal->cv.
+
+        std::unique_lock lock(op->signal->mutex);
+        while (!op->done)
+        {
+            if (ctx.cancelled())
+            {
+                return cancelled();
+            }
+            if (op->signal->woken_by_detach || state_->is_detached())
+            {
+                return refused("not-running", "the simulation is no longer active");
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= ctx.deadline)
+            {
+                return timed_out();
+            }
+            const auto slice = std::min<std::chrono::steady_clock::duration>(kPeerOpWaitSlice, ctx.deadline - now);
+            op->signal->cv.wait_for(lock, slice);
+        }
+        return map_start_outcome(op->outcome, context_->strict);
+    }
+
+    PeerControlStopOutcome stop_peer(const PeerControlStopRequest& request,
+                                     const PeerControlCallContext& ctx) override
+    {
+        const auto cancelled = []() {
+            return PeerControlStopOutcome{
+                PeerControlStatus::Cancelled, {}, "peer stop was cancelled", {}, 0, {}, false};
+        };
+        const auto timed_out = []() {
+            return PeerControlStopOutcome{
+                PeerControlStatus::TimedOut, {}, "peer stop did not finish in time", {}, 0, {}, false};
+        };
+        const auto refused = [](std::string reason, std::string message) {
+            return PeerControlStopOutcome{
+                PeerControlStatus::Refused, std::move(reason), std::move(message), {}, 0, {}, false};
+        };
+
+        if (ctx.cancelled())
+        {
+            return cancelled();
+        }
+        if (std::chrono::steady_clock::now() >= ctx.deadline)
+        {
+            return timed_out();
+        }
+
+        auto op = std::make_shared<PendingPeerOp<runner::PeerStopOutcome>>();
+        if (!state_->register_waiter(op->signal))
+        {
+            return refused("not-running", "the simulation is no longer active");
+        }
+
+        runner::PeerStopRequest runner_req;
+        runner_req.participant = request.peer;
+        runner_req.connection_id = request.connection_id;
+        runner_req.incarnation = request.incarnation;
+        runner_req.allow_run_end = request.allow_run_end;
+        runner_req.on_complete = [op](const runner::PeerStopOutcome& outcome) {
+            {
+                const std::lock_guard lock(op->signal->mutex);
+                op->outcome = outcome;
+                op->done = true;
+            }
+            op->signal->cv.notify_all();
+        };
+
+        {
+            auto lease = state_->acquire_controls();
+            if (!lease)
+            {
+                return refused("not-running", "the simulation is no longer active");
+            }
+            if (ctx.cancelled())
+            {
+                return cancelled();
+            }
+            if (std::chrono::steady_clock::now() >= ctx.deadline)
+            {
+                return timed_out();
+            }
+            static_cast<void>(lease.controls->request_peer_stop(std::move(runner_req)));
+        } // Release ControlsLease immediately before waiting on op->signal->cv.
+
+        std::unique_lock lock(op->signal->mutex);
+        while (!op->done)
+        {
+            if (ctx.cancelled())
+            {
+                return cancelled();
+            }
+            if (op->signal->woken_by_detach || state_->is_detached())
+            {
+                return refused("not-running", "the simulation is no longer active");
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= ctx.deadline)
+            {
+                return timed_out();
+            }
+            const auto slice = std::min<std::chrono::steady_clock::duration>(kPeerOpWaitSlice, ctx.deadline - now);
+            op->signal->cv.wait_for(lock, slice);
+        }
+        return map_stop_outcome(op->outcome);
+    }
+
+    void detach() override { state_->detach(); }
+
+private:
+    std::shared_ptr<const MidRunPeerContext> context_;
+    std::shared_ptr<PeerControlState> state_;
+    std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants_;
+    IndividualStartOptions prepare_options_;
+};
+
+} // namespace
+
+std::shared_ptr<PeerControlOps> make_launch_peer_control_ops(
+    MidRunPeerContext context,
+    runner::RunControls& controls,
+    std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants,
+    IndividualStartOptions prepare_options)
+{
+    return std::make_shared<LaunchPeerControlOps>(
+        std::make_shared<const MidRunPeerContext>(std::move(context)),
+        std::make_shared<PeerControlState>(controls),
+        std::move(occupants),
+        std::move(prepare_options));
 }
 
 } // namespace vehicle_sil::launch::detail
