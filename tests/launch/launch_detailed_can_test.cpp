@@ -560,7 +560,10 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
                        {{"A", true, true}, {"B", true, true}, {"C", true, true}, {"D", true, true}},
                        {"CAN0"}, static_cast<int>(kSimStepMs));
 
-        const launch::RunRequest req = detailed_can_request(sub);
+        // The controller waits only for required participants. Keep time at step 0
+        // until optional D has run its first step, as autonomous batch startup requires.
+        launch::RunRequest req = detailed_can_request(sub);
+        req.intent.start_paused = true;
         launch::Checked checked = launch::check_file(req);
         require(checked.passed() && checked.config.has_value(),
                 "Subcase 2a check_file failed: " + launch::format_text(checked));
@@ -580,7 +583,7 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
         std::int64_t slot_after_d_kill = -1;
 
         const launch::RunReport report = run_with_driver(
-            /*start_paused=*/false, /*control_server=*/false,
+            req.intent.start_paused, /*control_server=*/false,
             [&](runner::RunObservers& obs, launch::RunLent& lent) {
                 lent.controls->set_phase(runner::Phase::Checking);
                 lent.controls->set_time_lock(checked.time_lock);
@@ -596,6 +599,15 @@ void detailed_can_sudden_death_optional_and_required(const fs::path& ecu, const 
             [&](DriverContext& dctx) {
                 const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
                 wait_for_intake_ready(dctx.controls, "optional sudden death");
+                require(dctx.controls.time().wait_paused(scaled_timeout(30s)) == SimTime{},
+                        "optional sudden death: expected initial pause at 0");
+                eventually(
+                    [&] {
+                        const auto d = find_peer_info(*h, "D");
+                        return d && d->connected && d->first_step == SimTime{};
+                    },
+                    "optional D's first step at 0");
+                apply_time_cmd(dctx.controls, runner::Command::make("resume"), "resume after D's first step");
 
                 eventually(
                     [&] {
