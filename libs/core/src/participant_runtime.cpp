@@ -1776,6 +1776,40 @@ bool ParticipantRuntime::is_peer_disconnected_confirmed(const std::string& parti
     return !is_running(peer_status(participant_name));
 }
 
+bool ParticipantRuntime::clear_disconnected_peer_status(const std::string& participant_name)
+{
+    if (participant_name.empty() || participant_name == options_.participant_name)
+    {
+        return false;
+    }
+    // Never invoke SIL Kit monitor queries while holding peers_mutex_.
+    if (!is_peer_disconnected_confirmed(participant_name))
+    {
+        return false;
+    }
+    {
+        const std::lock_guard lock(peers_mutex_);
+        const auto it = peers_.find(participant_name);
+        if (it == peers_.end())
+        {
+            return true;
+        }
+        if (it->second.must_stay_running || is_running(it->second.status))
+        {
+            return false;
+        }
+        if (!it->second.status.state.has_value() && it->second.enter_time == std::chrono::system_clock::time_point{})
+        {
+            return true;
+        }
+        it->second.status = PeerStatus{};
+        it->second.enter_time = {};
+        ++peer_generation_;
+    }
+    peers_cv_.notify_all();
+    return true;
+}
+
 void ParticipantRuntime::set_peer_must_stay_running(const std::string& participant_name, bool required)
 {
     const std::lock_guard lock(peers_mutex_);
@@ -2016,6 +2050,31 @@ PeerStopAcceptResult ParticipantRuntime::commit_startup_peer_obligation(
     }
     target_it->second.must_stay_running = must_stay_running;
     return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
+}
+
+std::optional<PeerStopAcceptResult> ParticipantRuntime::commit_startup_peer_obligation_guarded(
+    const std::string& target, bool must_stay_running, const std::vector<std::string>& preferred_order,
+    const std::function<void(const std::function<void()>& commit)>& with_gate,
+    const std::function<bool()>& global_stop_pending)
+{
+    if (lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    if (!with_gate)
+    {
+        return std::nullopt;
+    }
+    std::optional<PeerStopAcceptResult> result;
+    const std::function<void()> commit = [&] {
+        if (!result)
+        {
+            result = commit_startup_peer_obligation(target, must_stay_running, preferred_order, global_stop_pending,
+                                                    /*check_lifecycle_state=*/false);
+        }
+    };
+    with_gate(commit);
+    return result;
 }
 
 std::vector<std::string> ParticipantRuntime::peer_names() const

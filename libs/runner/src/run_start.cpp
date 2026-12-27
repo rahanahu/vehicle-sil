@@ -564,15 +564,6 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         participants_.emit_child_exit(run, err);
         return fail_startup(err, "ended_before_start");
     }
-    // Sample SIL Kit controller lifecycle state before acquiring any transport, Hub, or Core lock
-    // so zero SIL Kit API calls, blocking waits, file I/O, or user callbacks run under locks.
-    if (controller.runtime().state() != orch::ParticipantState::Running)
-    {
-        std::exception_ptr err;
-        static_cast<void>(participants_.gone_process(true, err));
-        return fail_startup(err, run.exit ? "ended_before_start" : "left_simulation",
-                            "left the simulation before startup confirmation completed");
-    }
 
     enum class StartupCommitState
     {
@@ -583,52 +574,77 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
         Committed,
     };
     StartupCommitState commit_state = StartupCommitState::ConnectionInvalidated;
+    bool gate_entered = false;
+    bool stopped_in_core = false;
+    control::ConnectionId committed_h = 0;
+    std::string committed_incarnation;
+    std::shared_ptr<const control::Snapshot> committed_first;
     // Totally order transport/hub termination against startup obligation commit under
     // HubTransport::handler_mutex -> State::mutex (released) -> Hub::mutex_ ->
     // (RunSamples::mutex_ released, non-blocking poll_child_exit_now,
-    // ParticipantRuntime::(control_mutex_, peers_mutex_)), with zero SIL Kit calls, zero blocking
-    // waits or file I/O, and zero user callbacks inside locks.
-    static_cast<void>(transport.with_ready_link(
-        run.name, confirmed_h, [&](control::ConnectionId live_h, std::string_view live_incarnation) {
-            if (live_incarnation != confirmed_incarnation)
-            {
-                commit_state = StartupCommitState::ConnectionInvalidated;
-                return;
-            }
-            static_cast<void>(control_.hub().with_live_connection(run.name, live_h, live_incarnation, [&] {
-                const auto first2 = samples_ != nullptr
-                                        ? samples_->current_connection_first_sample(0, live_incarnation)
-                                        : nullptr;
-                if (first2 == nullptr || first2->time != SimTime{} || first2->sequence != 1)
-                {
-                    commit_state = StartupCommitState::ConnectionInvalidated;
-                    return;
-                }
-                if (participants_.poll_child_exit_now(0))
-                {
-                    commit_state = StartupCommitState::ChildExited;
-                    return;
-                }
-                bool stopped_in_core = false;
-                const PeerStopAcceptResult committed = controller.commit_startup_peer_obligation(
-                    run.name, p.required,
-                    [&] {
-                        stopped_in_core = global_stop_claimed();
-                        return stopped_in_core;
-                    },
-                    /*check_lifecycle_state=*/false);
-                if (committed.status != PeerStopAcceptStatus::Accepted)
-                {
-                    commit_state =
-                        stopped_in_core ? StartupCommitState::GlobalStop : StartupCommitState::ObligationRejected;
-                    return;
-                }
-                run.startup_connection_id = live_h;
-                run.initial_sample = *first2;
-                participants_.record_startup_incarnation(0, std::string(live_incarnation));
-                commit_state = StartupCommitState::Committed;
-            }));
-        }));
+    // ParticipantRuntime::(control_mutex_, peers_mutex_)), checking lifecycle_->State() outside
+    // all locks and performing zero SIL Kit calls, blocking waits, file I/O, or user callbacks
+    // inside locks.
+    const std::optional<PeerStopAcceptResult> maybe_commit = controller.commit_startup_peer_obligation_guarded(
+        run.name, p.required,
+        [&](const std::function<void()>& commit) {
+            gate_entered = true;
+            static_cast<void>(transport.with_ready_link(
+                run.name, confirmed_h, [&](control::ConnectionId live_h, std::string_view live_incarnation) {
+                    if (live_incarnation != confirmed_incarnation)
+                    {
+                        commit_state = StartupCommitState::ConnectionInvalidated;
+                        return;
+                    }
+                    static_cast<void>(control_.hub().with_live_connection(run.name, live_h, live_incarnation, [&] {
+                        const auto first2 = samples_ != nullptr
+                                                ? samples_->current_connection_first_sample(0, live_incarnation)
+                                                : nullptr;
+                        if (first2 == nullptr || first2->time != SimTime{} || first2->sequence != 1)
+                        {
+                            commit_state = StartupCommitState::ConnectionInvalidated;
+                            return;
+                        }
+                        if (participants_.poll_child_exit_now(0))
+                        {
+                            commit_state = StartupCommitState::ChildExited;
+                            return;
+                        }
+                        committed_h = live_h;
+                        committed_incarnation.assign(live_incarnation);
+                        committed_first = first2;
+                        commit();
+                    }));
+                }));
+        },
+        [&] {
+            stopped_in_core = global_stop_claimed();
+            return stopped_in_core;
+        });
+    if (maybe_commit)
+    {
+        if (maybe_commit->status == PeerStopAcceptStatus::Accepted)
+        {
+            run.startup_connection_id = committed_h;
+            run.initial_sample = *committed_first;
+            participants_.record_startup_incarnation(0, std::move(committed_incarnation));
+            commit_state = StartupCommitState::Committed;
+        }
+        else if (!gate_entered)
+        {
+            // Controller lifecycle left Running before entering with_gate: preserve startup
+            // failure instead of consulting global_stop_claimed().
+            commit_state = StartupCommitState::ObligationRejected;
+        }
+        else
+        {
+            // commit() ran inside with_gate: classify as GlobalStop only when global_stop_pending
+            // rejected commit() under (control_mutex_, peers_mutex_). A Core failure, direct
+            // runtime stop, or peer departure remains ObligationRejected even if a global stop
+            // arrives immediately afterward.
+            commit_state = stopped_in_core ? StartupCommitState::GlobalStop : StartupCommitState::ObligationRejected;
+        }
+    }
 
     switch (commit_state)
     {

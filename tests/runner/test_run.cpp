@@ -7663,7 +7663,12 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
         //  5: Genuine global Stop arrives while RunStart blocks on peers_mutex_ with
         //     Diag still live & Running -> Stopped (0 errors, failed_participant empty).
         //  6: Next fresh Run recovery -> succeeds cleanly at (0 ns, seq 1).
-        for (const int mode : {0, 1, 2, 3, 4, 5, 6})
+        //  7: Controller Core failure before entering with_gate (!gate_entered) followed by global
+        //     Stop -> Failed ("Diag", participant-failed), never misclassified as Stopped.
+        //  8: Controller Core failure after entering with_gate (while RunStart blocks on Hub::mutex_)
+        //     followed by global Stop -> Failed ("Diag", participant-failed), never misclassified as
+        //     Stopped.
+        for (const int mode : {0, 1, 2, 3, 4, 5, 6, 7, 8})
         {
             const bool spawns_helper = (mode == 2 || mode == 3);
             StartBoundaryDirectory dir;
@@ -7785,7 +7790,16 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
                     hook_leaving.store(true, std::memory_order_release);
                     return;
                 }
-                if (mode == 3 || mode == 4)
+                if (mode == 7)
+                {
+                    controller_ptr->runtime().report_failure("injected controller failure before gate");
+                    CHECK(vehicle_sil::unit::eventually(
+                        [&] { return controller_ptr->runtime().state() != orch::ParticipantState::Running; },
+                        vehicle_sil::test::scaled_timeout(5s)));
+                    stops.request(stop_source::kStopCommand);
+                    return;
+                }
+                if (mode == 3 || mode == 4 || mode == 8)
                 {
                     const auto latest = hub_ptr->latest_of({"Diag"});
                     CHECK(!latest.empty() && latest.front().connection_id != 0);
@@ -7822,6 +7836,10 @@ TEST_CASE(individual_initial_start_post_stage_revalidation_control_requirement_a
                         if (mode == 3)
                         {
                             terminate_child_exit7();
+                        }
+                        else if (mode == 8)
+                        {
+                            controller_ptr->runtime().report_failure("injected controller failure inside gate");
                         }
                         stops.request(stop_source::kStopCommand);
                         {

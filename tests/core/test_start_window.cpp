@@ -3801,3 +3801,373 @@ TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_no_limit_gi
     a.stop("cleanup");
     controller.stop("cleanup");
 }
+
+TEST_CASE(clear_disconnected_peer_status_respects_preconditions_and_preserves_other_peers)
+{
+    // Verify clear_disconnected_peer_status():
+    // 1. Refuses empty name, self name, active/running peer, still-required peer, and
+    //    monitor-reported still-connected peer without mutating status or peer_generation().
+    // 2. Returns true for an absent standby peer without bumping peer_generation().
+    // 3. Clears stale terminal status and enter_time, removes the name from peer_names(), bumps
+    //    peer_generation(), wakes wait_for_peer_change(), is idempotent on repeat clear without
+    //    another generation bump, and is not resurrected by refresh_peer_statuses().
+    // 4. Preserves both another peer's preceding fault (failed_participant()) and another active
+    //    peer's must_stay_running obligation.
+    // 5. Works independently across a separate ParticipantRuntime observing the same registry and
+    //    accepts subsequent live/replayed statuses when a same-name generation reconnects.
+    const InProcessRegistry registry;
+    SimulationControllerOptions c;
+    c.registry_uri = registry.uri;
+    c.required_participants = {"A", "B", "C"};
+    c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    c.autonomous_participants = true;
+    SimulationController controller(c);
+
+    ParticipantRuntimeOptions obs_opts;
+    obs_opts.participant_name = "Observer";
+    obs_opts.registry_uri = registry.uri;
+    obs_opts.lifecycle_mode = LifecycleMode::Autonomous;
+    ParticipantRuntime observer(obs_opts);
+    observer.start(scaled_timeout(60s));
+
+    auto a = std::make_unique<ParticipantRuntime>(autonomous_batch_options("A", registry.uri, 10ms));
+    auto b = std::make_unique<ParticipantRuntime>(autonomous_batch_options("B", registry.uri, 10ms));
+    auto c_peer = std::make_unique<ParticipantRuntime>(autonomous_batch_options("C", registry.uri, 10ms));
+    a->set_step_handler([](SimTime, SimDuration) {});
+    b->set_step_handler([](SimTime, SimDuration) {});
+    c_peer->set_step_handler([](SimTime, SimDuration) {});
+
+    std::thread ta([&] { a->start(scaled_timeout(60s)); });
+    std::thread tb([&] { b->start(scaled_timeout(60s)); });
+    std::thread tc([&] { c_peer->start(scaled_timeout(60s)); });
+    controller.start(scaled_timeout(60s));
+    ta.join();
+    tb.join();
+    tc.join();
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+    CHECK(eventually([&] {
+        observer.refresh_peer_statuses();
+        return is_running(observer.peer_status("A"));
+    }, 30s));
+
+    // Empty name and self name are refused without mutating peer_generation().
+    const std::uint64_t gen_initial = controller.runtime().peer_generation();
+    CHECK(!controller.runtime().clear_disconnected_peer_status(""));
+    CHECK(!controller.runtime().clear_disconnected_peer_status("SimulationController"));
+    CHECK_EQ(controller.runtime().peer_generation(), gen_initial);
+
+    // Absent standby peer returns true without bumping peer_generation().
+    CHECK(controller.runtime().clear_disconnected_peer_status("Standby"));
+    CHECK_EQ(controller.runtime().peer_generation(), gen_initial);
+
+    // Active running peer A is refused and keeps Running status + required obligation.
+    const std::uint64_t gen_active = controller.runtime().peer_generation();
+    CHECK(!controller.runtime().clear_disconnected_peer_status("A"));
+    CHECK(is_running(controller.runtime().peer_status("A")));
+    CHECK(controller.is_peer_required_running("A"));
+    CHECK_EQ(controller.runtime().peer_generation(), gen_active);
+
+    // Stop A individually (clearing its required obligation), shut it down, and destroy it.
+    CHECK(controller.accept_individual_stop("A").status == PeerStopAcceptStatus::Accepted);
+    CHECK(!controller.is_peer_required_running("A"));
+    a->stop("individual stop");
+    a.reset();
+    CHECK(eventually([&] {
+        controller.runtime().refresh_peer_statuses();
+        observer.refresh_peer_statuses();
+        return controller.runtime().is_peer_disconnected_confirmed("A") &&
+               observer.is_peer_disconnected_confirmed("A");
+    }, 30s));
+    CHECK(has_finished(controller.runtime().peer_status("A")));
+    CHECK(has_finished(observer.peer_status("A")));
+
+    // While monitor reports A still connected, clear_disconnected_peer_status("A") refuses.
+    {
+        const detail::MonitorConnectedProbe connected_probe = [](const std::string& name, bool connected) {
+            return name == "A" ? true : connected;
+        };
+        struct ProbeReset
+        {
+            ~ProbeReset() { detail::set_monitor_connected_probe(nullptr); }
+        } reset;
+        detail::set_monitor_connected_probe(&connected_probe);
+        const std::uint64_t gen_probe = controller.runtime().peer_generation();
+        CHECK(!controller.runtime().clear_disconnected_peer_status("A"));
+        CHECK(has_finished(controller.runtime().peer_status("A")));
+        CHECK_EQ(controller.runtime().peer_generation(), gen_probe);
+    }
+
+    // B fails (leaves while still required) while C stays Running & required.
+    b->stop("unexpected departure");
+    b.reset();
+    CHECK(eventually([&] {
+        controller.runtime().refresh_peer_statuses();
+        return controller.failed_participant() == std::optional<std::string>("B") &&
+               controller.runtime().is_peer_disconnected_confirmed("B");
+    }, 30s));
+
+    // Refuses clearing B because B still has must_stay_running == true.
+    const std::uint64_t gen_before_b = controller.runtime().peer_generation();
+    CHECK(controller.is_peer_required_running("B"));
+    CHECK(!controller.runtime().clear_disconnected_peer_status("B"));
+    CHECK(has_finished(controller.runtime().peer_status("B")));
+    CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+    CHECK_EQ(controller.runtime().peer_generation(), gen_before_b);
+
+    // Clearing disconnected, non-required A wakes a waiter in wait_for_peer_change(), bumps
+    // peer_generation(), clears ONLY A, and preserves B's fault and C's obligation.
+    const std::uint64_t gen_before_clear = controller.runtime().peer_generation();
+    std::atomic<bool> waiter_woke{false};
+    std::thread waiter([&] {
+        waiter_woke.store(
+            controller.runtime().wait_for_peer_change(
+                gen_before_clear, std::chrono::steady_clock::now() + scaled_timeout(15s)),
+            std::memory_order_release);
+    });
+    CHECK(controller.runtime().clear_disconnected_peer_status("A"));
+    waiter.join();
+    CHECK(waiter_woke.load(std::memory_order_acquire));
+
+    const std::uint64_t gen_after_clear = controller.runtime().peer_generation();
+    CHECK(gen_after_clear > gen_before_clear);
+    CHECK(!controller.runtime().peer_status("A").state.has_value());
+    const auto names_after_clear = controller.runtime().peer_names();
+    CHECK(std::find(names_after_clear.begin(), names_after_clear.end(), "A") == names_after_clear.end());
+    CHECK(controller.is_peer_required_running("B"));
+    CHECK(has_finished(controller.runtime().peer_status("B")));
+    CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+    CHECK(controller.is_peer_required_running("C"));
+    CHECK(is_running(controller.runtime().peer_status("C")));
+
+    // Repeat clear on already-cleared A returns true without bumping peer_generation().
+    CHECK(controller.runtime().clear_disconnected_peer_status("A"));
+    CHECK_EQ(controller.runtime().peer_generation(), gen_after_clear);
+
+    // Resync after clear must not resurrect stale disconnected status for A on controller.
+    controller.runtime().refresh_peer_statuses();
+    CHECK(!controller.runtime().peer_status("A").state.has_value());
+
+    // Separate runtime (observer) still holds its own stale terminal status until cleared itself.
+    CHECK(has_finished(observer.peer_status("A")));
+    const std::uint64_t obs_gen_before = observer.peer_generation();
+    CHECK(observer.clear_disconnected_peer_status("A"));
+    CHECK(!observer.peer_status("A").state.has_value());
+    CHECK(observer.peer_generation() > obs_gen_before);
+    observer.refresh_peer_statuses();
+    CHECK(!observer.peer_status("A").state.has_value());
+
+    // Genuine post-reap, post-disconnect reconnect of same-name A is observed cleanly on both
+    // controller and separate observer (live status and resync replay both accept new status,
+    // and subsequent departure status is also recorded cleanly).
+    ParticipantRuntimeOptions late_a_opts;
+    late_a_opts.participant_name = "A";
+    late_a_opts.registry_uri = registry.uri;
+    late_a_opts.lifecycle_mode = LifecycleMode::Autonomous;
+    late_a_opts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+    auto a2 = std::make_unique<ParticipantRuntime>(late_a_opts);
+    a2->set_step_handler([](SimTime, SimDuration) {});
+    a2->start(scaled_timeout(60s));
+    CHECK(eventually([&] {
+        controller.runtime().refresh_peer_statuses();
+        observer.refresh_peer_statuses();
+        return is_running(controller.runtime().peer_status("A")) && is_running(observer.peer_status("A"));
+    }, 30s));
+    CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+    CHECK(controller.is_peer_required_running("C"));
+
+    a2->stop("done");
+    a2.reset();
+    CHECK(eventually([&] {
+        controller.runtime().refresh_peer_statuses();
+        observer.refresh_peer_statuses();
+        return has_finished(controller.runtime().peer_status("A")) && has_finished(observer.peer_status("A"));
+    }, 30s));
+
+    c_peer->stop("done");
+    c_peer.reset();
+    observer.stop("done");
+    controller.stop("done");
+}
+
+TEST_CASE(commit_startup_peer_obligation_guarded_checks_lifecycle_outside_gate_and_enforces_invariants)
+{
+    // 1. Non-autonomous controller rejects with ControllerNotRunning without calling with_gate.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = false;
+        SimulationController controller(c);
+
+        int gate_calls = 0;
+        const auto res = controller.commit_startup_peer_obligation_guarded(
+            "A", true, [&](const std::function<void()>& commit) {
+                ++gate_calls;
+                commit();
+            });
+        CHECK(res.has_value());
+        CHECK(res->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK_EQ(gate_calls, 0);
+
+        // Existing 4-arg API also rejects non-autonomous controllers identically.
+        CHECK(controller.commit_startup_peer_obligation("A", true).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.commit_startup_peer_obligation("A", true, {}, /*check_lifecycle_state=*/false).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+    }
+
+    // 2. Autonomous controller: pre-start lifecycle check runs OUTSIDE with_gate; Running covers
+    //    empty with_gate, gate skipping, double commit() no-op (both accept and reject), existing
+    //    4-arg API compatibility (check_lifecycle_state = true and false), global stop pending,
+    //    disconnected target, happy-path commit, preceding required-peer fault, and post-stop
+    //    lifecycle check OUTSIDE with_gate.
+    {
+        const InProcessRegistry registry;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Base"};
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        // Before start(): lifecycle is not Running -> ControllerNotRunning with 0 gate calls.
+        int pre_gate_calls = 0;
+        const auto pre = controller.commit_startup_peer_obligation_guarded(
+            "Late", true, [&](const std::function<void()>& commit) {
+                ++pre_gate_calls;
+                commit();
+            });
+        CHECK(pre.has_value());
+        CHECK(pre->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK_EQ(pre_gate_calls, 0);
+        // Existing 4-arg API with default check_lifecycle_state = true rejects pre-start as well.
+        CHECK(controller.commit_startup_peer_obligation("Late", true).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+
+        auto base = std::make_unique<ParticipantRuntime>(autonomous_batch_options("Base", registry.uri, 10ms));
+        base->set_step_handler([](SimTime, SimDuration) {});
+        std::thread tbase([&] { base->start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        tbase.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        // Empty with_gate -> std::nullopt, 0 state mutation.
+        const auto empty_gate = controller.commit_startup_peer_obligation_guarded("Late", true, {});
+        CHECK(!empty_gate.has_value());
+        CHECK(!controller.is_peer_required_running("Late"));
+
+        // Gate skips commit() -> std::nullopt, 0 state mutation.
+        int skipped_calls = 0;
+        const auto skipped = controller.commit_startup_peer_obligation_guarded(
+            "Late", true, [&](const std::function<void()>&) { ++skipped_calls; });
+        CHECK(!skipped.has_value());
+        CHECK_EQ(skipped_calls, 1);
+        CHECK(!controller.is_peer_required_running("Late"));
+
+        // Target not connected/Running -> TargetNotRunning.
+        const auto missing = controller.commit_startup_peer_obligation_guarded(
+            "Late", true, [](const std::function<void()>& commit) { commit(); });
+        CHECK(missing.has_value());
+        CHECK(missing->status == PeerStopAcceptStatus::TargetNotRunning);
+        CHECK(!controller.is_peer_required_running("Late"));
+
+        // Start Late peer (autonomous without batch hold) while controller is paused.
+        ParticipantRuntimeOptions late_opts;
+        late_opts.participant_name = "Late";
+        late_opts.registry_uri = registry.uri;
+        late_opts.lifecycle_mode = LifecycleMode::Autonomous;
+        late_opts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        auto late = std::make_unique<ParticipantRuntime>(late_opts);
+        late->set_step_handler([](SimTime, SimDuration) {});
+        late->start(scaled_timeout(60s));
+        CHECK(eventually([&] {
+            controller.runtime().refresh_peer_statuses();
+            return is_running(controller.runtime().peer_status("Late"));
+        }, 30s));
+
+        // Double commit() after reject: second commit() is a strict no-op (does not re-run
+        // global_stop_pending or alter result/obligation even if global stop clears before 2nd call).
+        bool stop_flag = true;
+        int stop_checks = 0;
+        const auto double_reject = controller.commit_startup_peer_obligation_guarded(
+            "Late", true,
+            [&](const std::function<void()>& commit) {
+                commit();
+                stop_flag = false;
+                commit();
+            },
+            [&] {
+                ++stop_checks;
+                return stop_flag;
+            });
+        CHECK(double_reject.has_value());
+        CHECK(double_reject->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK_EQ(stop_checks, 1);
+        CHECK(!controller.is_peer_required_running("Late"));
+
+        // Double commit() after accept: second commit() is a strict no-op (does not re-run
+        // global_stop_pending or alter first Accepted result even if global stop flips true).
+        stop_flag = false;
+        stop_checks = 0;
+        const auto double_accept = controller.commit_startup_peer_obligation_guarded(
+            "Late", true,
+            [&](const std::function<void()>& commit) {
+                commit();
+                stop_flag = true;
+                commit();
+            },
+            [&] {
+                ++stop_checks;
+                return stop_flag;
+            });
+        CHECK(double_accept.has_value());
+        CHECK(double_accept->status == PeerStopAcceptStatus::Accepted);
+        CHECK_EQ(stop_checks, 1);
+        CHECK(controller.is_peer_required_running("Late"));
+
+        // Existing 4-arg commit_startup_peer_obligation keeps working identically for both
+        // check_lifecycle_state = false and default check_lifecycle_state = true.
+        const auto legacy_false = controller.commit_startup_peer_obligation(
+            "Late", false, [] { return false; }, /*check_lifecycle_state=*/false);
+        CHECK(legacy_false.status == PeerStopAcceptStatus::Accepted);
+        CHECK(!controller.is_peer_required_running("Late"));
+        const auto legacy_true = controller.commit_startup_peer_obligation("Late", true, [] { return false; });
+        CHECK(legacy_true.status == PeerStopAcceptStatus::Accepted);
+        CHECK(controller.is_peer_required_running("Late"));
+
+        // Preceding required-peer fault (Base leaves) rejects subsequent guarded commits with OtherRequiredFailed.
+        base->stop("fault");
+        base.reset();
+        CHECK(eventually([&] {
+            controller.runtime().refresh_peer_statuses();
+            return controller.failed_participant() == std::optional<std::string>("Base");
+        }, 30s));
+        const auto faulted = controller.commit_startup_peer_obligation_guarded(
+            "Late", false, [](const std::function<void()>& commit) { commit(); });
+        CHECK(faulted.has_value());
+        CHECK(faulted->status == PeerStopAcceptStatus::OtherRequiredFailed);
+        CHECK(faulted->failed_peer == "Base");
+        CHECK(controller.is_peer_required_running("Late"));
+
+        // After controller stops: lifecycle check fails outside with_gate (0 gate calls), and
+        // 4-arg API rejects with both check_lifecycle_state = true and false.
+        late->stop("done");
+        late.reset();
+        controller.stop("done");
+        int post_gate_calls = 0;
+        const auto post = controller.commit_startup_peer_obligation_guarded(
+            "Late", true, [&](const std::function<void()>& commit) {
+                ++post_gate_calls;
+                commit();
+            });
+        CHECK(post.has_value());
+        CHECK(post->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK_EQ(post_gate_calls, 0);
+        CHECK(controller.commit_startup_peer_obligation("Late", true).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.commit_startup_peer_obligation("Late", true, {}, /*check_lifecycle_state=*/false).status ==
+              PeerStopAcceptStatus::ControllerNotRunning);
+    }
+}
