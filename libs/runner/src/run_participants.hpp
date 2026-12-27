@@ -11,6 +11,7 @@
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/process/child_process.hpp"
+#include "vehicle_sil/runner/detail/runner.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -289,6 +290,14 @@ public:
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> earliest_optional_reap_deadline() const noexcept;
     [[nodiscard]] bool has_active_virtual_ecu() const noexcept;
     [[nodiscard]] bool has_post_start_virtual_ecu() const noexcept;
+    /// True iff any virtual ECU other than `excluding_slot` is currently live (excluding
+    /// uncommitted mid-run starts and optional ECUs already exited / pending reap).
+    [[nodiscard]] bool has_other_live_virtual_ecu(std::size_t excluding_slot) const noexcept;
+    /// Thread-safe snapshot table of active occupants managed by this RunParticipants.
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> active_occupants() const noexcept
+    {
+        return active_occupants_;
+    }
     [[nodiscard]] bool should_close_for_optional_exit() const noexcept
     {
         return close_on_sole_optional_exit_ && !has_active_virtual_ecu();
@@ -551,6 +560,7 @@ private:
     bool close_on_sole_optional_exit_ = false;
     std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads
     std::vector<std::unique_ptr<process::Process>> children_;
+    std::shared_ptr<ActiveOccupantsTable> active_occupants_;
     std::optional<ActivePeerOp> active_op_{};             ///< at most 1 in-flight individual stop
     std::optional<ActivePeerStartOp> active_start_op_{};  ///< at most 1 in-flight individual start
 };

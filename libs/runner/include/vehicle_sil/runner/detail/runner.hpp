@@ -9,14 +9,18 @@
 // the comment at the top of run.cpp.
 #pragma once
 
+#include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/runner/run_outcome.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 
+#include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace vehicle_sil::control {
 class Hub;
@@ -30,6 +34,64 @@ struct ControlServerStart
 {
     std::optional<ControlServerInfo> listening; ///< the server listens there
     std::optional<std::string> error;           ///< it could not be started: why (what its start threw)
+};
+
+/// Thread-safe leaf-locked table of active run occupants (running, starting, or stopping) keyed
+/// by fixed participant slot index. Owned via shared_ptr by RunParticipants so mid-run preparation
+/// and pre-spawn revalidation can snapshot occupants safely even after Runner destruction.
+class ActiveOccupantsTable
+{
+public:
+    explicit ActiveOccupantsTable(std::size_t slot_count = 0) : slots_(slot_count) {}
+    ActiveOccupantsTable(const ActiveOccupantsTable&) = delete;
+    ActiveOccupantsTable& operator=(const ActiveOccupantsTable&) = delete;
+
+    void set(std::size_t slot, config::detail::ActiveOccupant occupant)
+    {
+        const std::lock_guard lock(mutex_);
+        if (slot >= slots_.size())
+        {
+            slots_.resize(slot + 1);
+        }
+        slots_[slot] = std::move(occupant);
+    }
+
+    void clear(std::size_t slot)
+    {
+        const std::lock_guard lock(mutex_);
+        if (slot < slots_.size())
+        {
+            slots_[slot].reset();
+        }
+    }
+
+    void clear_all()
+    {
+        const std::lock_guard lock(mutex_);
+        for (auto& s : slots_)
+        {
+            s.reset();
+        }
+    }
+
+    [[nodiscard]] std::vector<config::detail::ActiveOccupant> snapshot() const
+    {
+        const std::lock_guard lock(mutex_);
+        std::vector<config::detail::ActiveOccupant> out;
+        out.reserve(slots_.size());
+        for (const auto& s : slots_)
+        {
+            if (s)
+            {
+                out.push_back(*s);
+            }
+        }
+        return out;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::optional<config::detail::ActiveOccupant>> slots_;
 };
 
 class RunnerImpl; // the parts of the run and the order of its phases
@@ -83,6 +145,9 @@ public:
 
     /// Binary chunked CAN ring buffer of this run (valid after prepare() when plan().record_can is true; else null).
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const;
+
+    /// Thread-safe snapshot table of active occupants managed by this run's RunParticipants.
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> active_occupants() const;
 
     /// run --timeline: writes `text` (the timeline of the run that is over, as the caller made
     /// it) to the timeline file, and says where it is. Nothing if the file was not opened (no

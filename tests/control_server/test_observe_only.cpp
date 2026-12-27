@@ -91,11 +91,41 @@ struct CountingLink final : control::AgentLink
     }
 };
 
+struct CountingPeerControl final : control_grpc::PeerControl
+{
+    std::atomic<int> starts{0};
+    std::atomic<int> stops{0};
+
+    control_grpc::StartPeerResult start_peer(const control_grpc::StartPeerRequest& req,
+                                             const control_grpc::PeerOpContext&) override
+    {
+        ++starts;
+        control_grpc::StartPeerResult res;
+        res.peer = req.peer;
+        res.connection_id = 42;
+        res.incarnation = "started-1";
+        return res;
+    }
+
+    control_grpc::StopPeerResult stop_peer(const control_grpc::StopPeerRequest& req,
+                                           const control_grpc::PeerOpContext&) override
+    {
+        ++stops;
+        control_grpc::StopPeerResult res;
+        res.peer = req.peer;
+        res.connection_id = req.connection_id;
+        res.incarnation = req.incarnation.empty() ? "stopped-1" : req.incarnation;
+        res.forced = false;
+        return res;
+    }
+};
+
 struct Server
 {
     control::Hub hub;
     CountingTime time;
     std::shared_ptr<CountingLink> link = std::make_shared<CountingLink>();
+    std::shared_ptr<CountingPeerControl> peer_control = std::make_shared<CountingPeerControl>();
     std::mutex mutex;
     std::vector<std::string> audit;
     std::unique_ptr<control_grpc::ControlServer> server;
@@ -116,6 +146,7 @@ struct Server
         control_grpc::ServerOptions o;
         o.external_hub = &hub;
         o.time = &time;
+        o.peer_control = peer_control;
         o.monitor_period = 0ms;
         if (observe_only)
         {
@@ -216,6 +247,13 @@ std::map<std::string, Call> calls()
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation);
     m["ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer, [](v1::ForgetPeerRequest& r) { r.set_peer("Gone"); });
+    m["StartPeer"] = unary<v1::StartPeerRequest, v1::StartPeerReply>(&S::StartPeer, [](v1::StartPeerRequest& r) { r.set_peer("Aux"); });
+    m["StopPeer"] = unary<v1::StopPeerRequest, v1::StopPeerReply>(&S::StopPeer, [](v1::StopPeerRequest& r) {
+        auto* t = r.mutable_target();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(1);
+    });
     m["GetTime"] = unary<v1::GetTimeRequest, v1::TimeState>(&S::GetTime);
     m["GetSnapshot"] = unary<v1::GetSnapshotRequest, v1::GetSnapshotReply>(&S::GetSnapshot);
     m["Pause"] = unary<v1::PauseRequest, v1::TimeState>(&S::Pause);
@@ -258,7 +296,7 @@ std::map<std::string, Call> calls()
 const std::vector<std::string>& changing()
 {
     static const std::vector<std::string> names = {
-        "Write", "WriteBound", "ForgetPeer", "Pause", "Resume", "RunUntil", "Step", "SetSpeed"};
+        "Write", "WriteBound", "ForgetPeer", "StartPeer", "StopPeer", "Pause", "Resume", "RunUntil", "Step", "SetSpeed"};
     return names;
 }
 
@@ -271,7 +309,8 @@ bool changes(const std::string& method)
 /// alone (ObserveOnly::Refuses::Writes) refuses exactly these, and takes the time operations.
 bool writes(const std::string& method)
 {
-    return method == "Write" || method == "WriteBound" || method == "ForgetPeer";
+    return method == "Write" || method == "WriteBound" || method == "ForgetPeer" || method == "StartPeer" ||
+           method == "StopPeer";
 }
 
 } // namespace
@@ -334,6 +373,8 @@ TEST_CASE(control_server_that_only_observes_refuses_every_change_and_serves_the_
     // Nothing of the refused calls got through: no command to the agent, no operation, the peer
     // that is gone still there, the time untouched. The stop did.
     CHECK_EQ(server.link->sent.load(), 0);
+    CHECK_EQ(server.peer_control->starts.load(), 0);
+    CHECK_EQ(server.peer_control->stops.load(), 0);
     CHECK_EQ(server.time.changes.load(), 0);
     CHECK_EQ(server.time.stops.load(), 1);
     CHECK_EQ(server.hub.peers().size(), std::size_t{2});
@@ -366,6 +407,8 @@ TEST_CASE(control_server_that_does_not_only_observe_takes_the_same_calls)
         CHECK(a.reason.empty());
     }
     CHECK_EQ(server.link->sent.load(), 2);
+    CHECK_EQ(server.peer_control->starts.load(), 1);
+    CHECK_EQ(server.peer_control->stops.load(), 1);
     CHECK_EQ(server.time.changes.load(), 5);
     CHECK_EQ(server.time.stops.load(), 1);
     CHECK_EQ(server.hub.peers().size(), std::size_t{1}); // "Gone" was forgotten
@@ -403,6 +446,8 @@ TEST_CASE(control_server_that_refuses_writes_alone_takes_the_time_operations)
     // The writes did not get through (no command to the agent, the peer that is gone still
     // there); each time operation and the stop did.
     CHECK_EQ(server.link->sent.load(), 0);
+    CHECK_EQ(server.peer_control->starts.load(), 0);
+    CHECK_EQ(server.peer_control->stops.load(), 0);
     CHECK_EQ(server.hub.peers().size(), std::size_t{2});
     CHECK_EQ(server.time.changes.load(), 5);
     CHECK_EQ(server.time.stops.load(), 1);
@@ -411,7 +456,7 @@ TEST_CASE(control_server_that_refuses_writes_alone_takes_the_time_operations)
     {
         refused += line.find("refused (scenario-running)") != std::string::npos ? 1 : 0;
     }
-    CHECK_EQ(refused, std::size_t{3});
+    CHECK_EQ(refused, std::size_t{5});
 }
 
 TEST_CASE(control_server_that_refuses_writes_alone_refuses_them_whatever_the_role)
@@ -507,6 +552,7 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     control::Hub hub;
     CountingTime time;
     auto link = std::make_shared<CountingLink>();
+    auto peer_control = std::make_shared<CountingPeerControl>();
     control::VariableInfo level;
     level.name = "level";
     level.type = control::ValueType::Real;
@@ -519,6 +565,7 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     control_grpc::ServerOptions o;
     o.external_hub = &hub;
     o.time = &time;
+    o.peer_control = peer_control;
     o.monitor_period = 0ms;
     o.write_refusal = [&refuse]() -> std::optional<control_grpc::WriteRefusal> {
         if (!refuse.load(std::memory_order_acquire))
@@ -531,8 +578,8 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
     const auto table = calls();
 
-    // While refuse == true: Write, WriteBound and ForgetPeer fail with FAILED_PRECONDITION + reason; time operations and Stop pass.
-    for (const char* method : {"Write", "WriteBound", "ForgetPeer"})
+    // While refuse == true: Effect::Write RPCs fail with FAILED_PRECONDITION + reason; time operations and Stop pass.
+    for (const char* method : {"Write", "WriteBound", "ForgetPeer", "StartPeer", "StopPeer"})
     {
         const Answer a = table.at(method)(*channel, nullptr);
         CHECK(a.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
@@ -542,13 +589,19 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     CHECK(table.at("Stop")(*channel, nullptr).status.ok());
     CHECK_EQ(time.stops.load(), 1);
     CHECK_EQ(link->sent.load(), 0);
+    CHECK_EQ(peer_control->starts.load(), 0);
+    CHECK_EQ(peer_control->stops.load(), 0);
     CHECK_EQ(hub.peers().size(), std::size_t{2});
 
-    // Clear write_refusal (simulating handover): Write, WriteBound and ForgetPeer succeed without restarting server.
+    // Clear write_refusal (simulating handover): Effect::Write RPCs succeed without restarting server.
     refuse.store(false, std::memory_order_release);
     CHECK(table.at("Write")(*channel, nullptr).status.ok());
     CHECK(table.at("WriteBound")(*channel, nullptr).status.ok());
     CHECK(table.at("ForgetPeer")(*channel, nullptr).status.ok());
+    CHECK(table.at("StartPeer")(*channel, nullptr).status.ok());
+    CHECK(table.at("StopPeer")(*channel, nullptr).status.ok());
     CHECK_EQ(link->sent.load(), 2);
+    CHECK_EQ(peer_control->starts.load(), 1);
+    CHECK_EQ(peer_control->stops.load(), 1);
     CHECK_EQ(hub.peers().size(), std::size_t{1});
 }

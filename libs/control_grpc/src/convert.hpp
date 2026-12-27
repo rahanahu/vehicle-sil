@@ -894,4 +894,140 @@ inline void to_proto(const control_grpc::CanJ1939MessageDetailResult& in, v1::Ge
     }
 }
 
+inline bool from_proto(const v1::StartPeerRequest& in, control_grpc::StartPeerRequest& out,
+                       std::size_t max_initial_inputs, std::size_t max_string_bytes, std::string* error = nullptr)
+{
+    if (in.peer().empty())
+    {
+        if (error != nullptr)
+        {
+            *error = "peer must not be empty";
+        }
+        return false;
+    }
+    if (in.peer().size() > max_string_bytes)
+    {
+        if (error != nullptr)
+        {
+            *error = "peer exceeds " + std::to_string(max_string_bytes) + " bytes";
+        }
+        return false;
+    }
+    if (static_cast<std::size_t>(in.initial_inputs_size()) > max_initial_inputs)
+    {
+        if (error != nullptr)
+        {
+            *error = "at most " + std::to_string(max_initial_inputs) + " initial inputs in one request";
+        }
+        return false;
+    }
+    out.peer = in.peer();
+    out.initial_inputs.clear();
+    out.initial_inputs.reserve(static_cast<std::size_t>(in.initial_inputs_size()));
+    std::set<std::string_view> seen_names;
+    for (const auto& input : in.initial_inputs())
+    {
+        if (input.name().empty())
+        {
+            if (error != nullptr)
+            {
+                *error = "initial input name must not be empty";
+            }
+            return false;
+        }
+        if (input.name().size() > max_string_bytes)
+        {
+            if (error != nullptr)
+            {
+                *error = "initial input name exceeds " + std::to_string(max_string_bytes) + " bytes";
+            }
+            return false;
+        }
+        if (!seen_names.insert(input.name()).second)
+        {
+            if (error != nullptr)
+            {
+                *error = "duplicate initial input '" + input.name() + "'";
+            }
+            return false;
+        }
+        Value val;
+        if (!input.has_value() || !from_proto(input.value(), val))
+        {
+            if (error != nullptr)
+            {
+                *error = "initial input '" + input.name() + "' must have a value";
+            }
+            return false;
+        }
+        out.initial_inputs.push_back(control_grpc::PeerInputValue{input.name(), val});
+    }
+    return true;
+}
+
+inline void to_proto(const control_grpc::StartPeerResult& in, v1::StartPeerReply& out)
+{
+    out.set_peer(in.peer);
+    out.set_connection_id(in.connection_id);
+    out.set_incarnation(in.incarnation);
+}
+
+inline bool from_proto(const v1::StopPeerRequest& in, control_grpc::StopPeerRequest& out,
+                       std::size_t max_string_bytes, std::string* error = nullptr)
+{
+    if (!in.has_target())
+    {
+        if (error != nullptr)
+        {
+            *error = "stop target is required";
+        }
+        return false;
+    }
+    const auto& t = in.target();
+    if (t.peer().empty())
+    {
+        if (error != nullptr)
+        {
+            *error = "stop target peer must not be empty";
+        }
+        return false;
+    }
+    if (t.peer().size() > max_string_bytes)
+    {
+        if (error != nullptr)
+        {
+            *error = "stop target peer exceeds " + std::to_string(max_string_bytes) + " bytes";
+        }
+        return false;
+    }
+    if (t.incarnation().size() > max_string_bytes)
+    {
+        if (error != nullptr)
+        {
+            *error = "stop target incarnation exceeds " + std::to_string(max_string_bytes) + " bytes";
+        }
+        return false;
+    }
+    if (t.connection_id() == 0)
+    {
+        if (error != nullptr)
+        {
+            *error = "stop target connection_id must be non-zero";
+        }
+        return false;
+    }
+    out.peer = t.peer();
+    out.connection_id = t.connection_id();
+    out.incarnation = t.incarnation();
+    return true;
+}
+
+inline void to_proto(const control_grpc::StopPeerResult& in, v1::StopPeerReply& out)
+{
+    out.set_peer(in.peer);
+    out.set_connection_id(in.connection_id);
+    out.set_incarnation(in.incarnation);
+    out.set_forced(in.forced);
+}
+
 } // namespace vehicle_sil::control_grpc::detail

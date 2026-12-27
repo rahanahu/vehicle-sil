@@ -1174,6 +1174,8 @@ bool Runner::timeline_direct() const { return impl_->timeline_direct(); }
 
 std::shared_ptr<can_log::CanRingLog> Runner::can_log() const { return impl_->can_log(); }
 
+std::shared_ptr<ActiveOccupantsTable> Runner::active_occupants() const { return impl_->active_occupants(); }
+
 std::string Runner::write_timeline(const std::string& text) { return impl_->write_timeline(text); }
 
 can_log::CanLogWriteResult Runner::write_can_log() { return impl_->write_can_log(); }

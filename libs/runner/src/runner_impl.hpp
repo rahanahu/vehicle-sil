@@ -88,6 +88,10 @@ public:
     [[nodiscard]] bool timeline_open() const { return timeline_file_.is_open(); }
     [[nodiscard]] bool timeline_direct() const { return timeline_direct_; }
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const { return can_log_; }
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> active_occupants() const
+    {
+        return participants_.active_occupants();
+    }
     std::string write_timeline(const std::string& text);
     [[nodiscard]] can_log::CanLogWriteResult write_can_log();
     void discard_timeline();

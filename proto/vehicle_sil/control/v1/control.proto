@@ -514,6 +514,37 @@ message ForgetPeerRequest {
 }
 message ForgetPeerReply {}
 
+// ---- individual peer lifecycle control (when the server advertises "peer-control-v1") -------
+
+message PeerInput {
+  string name = 1;
+  Value value = 2;
+}
+
+message StartPeerRequest {
+  string peer = 1;
+  repeated PeerInput initial_inputs = 2;
+  uint32 timeout_ms = 3;
+}
+
+message StartPeerReply {
+  string peer = 1;
+  uint64 connection_id = 2;
+  string incarnation = 3;
+}
+
+message StopPeerRequest {
+  WriteTarget target = 1;
+  uint32 timeout_ms = 2;
+}
+
+message StopPeerReply {
+  string peer = 1;
+  uint64 connection_id = 2;
+  string incarnation = 3;
+  bool forced = 4;
+}
+
 // ---- CAN recording queries (when --record-can is enabled on the run) ------------------------
 
 enum CanScanDirection {
@@ -781,12 +812,12 @@ message GetCanJ1939MessageDetailReply {
 
 // Clients (GUI, CLI, Python) talk to the control server through this service.
 //
-// A server may refuse the calls that change the simulation (Write, WriteBound, ForgetPeer, Pause,
-// Resume, RunUntil, Step, SetSpeed), or Write, WriteBound and ForgetPeer alone, with
-// FAILED_PRECONDITION, whatever the caller's role; it says why in the trailing metadata
-// "vehicle-sil-reason". vehicle_sil_launch refuses Write, WriteBound and ForgetPeer while it plays
-// a scenario ("scenario-running"), and serves the time operations. The other calls, Stop among
-// them, are always served.
+// A server may refuse the calls that change the simulation (Write, WriteBound, ForgetPeer,
+// StartPeer, StopPeer, Pause, Resume, RunUntil, Step, SetSpeed), or Write, WriteBound, ForgetPeer,
+// StartPeer and StopPeer alone, with FAILED_PRECONDITION, whatever the caller's role; it says why
+// in the trailing metadata "vehicle-sil-reason". vehicle_sil_launch refuses Write, WriteBound,
+// ForgetPeer, StartPeer and StopPeer while it plays a scenario ("scenario-running"), and serves
+// the time operations. The other calls, Stop among them, are always served.
 service ControlService {
   rpc Ping(PingRequest) returns (PingReply);
   rpc ListPeers(ListPeersRequest) returns (ListPeersReply);
@@ -800,6 +831,11 @@ service ControlService {
   rpc Watch(WatchRequest) returns (stream Update);
   // Removes a disconnected peer (operator): its open operations become UNKNOWN.
   rpc ForgetPeer(ForgetPeerRequest) returns (ForgetPeerReply);
+  // Starts a defined standby or stopped managed ECU peer mid-run (operator).
+  rpc StartPeer(StartPeerRequest) returns (StartPeerReply);
+  // Stops a single running managed ECU peer bound to target (operator; stopping the last live
+  // virtual ECU when the run cannot pause at zero ECUs requires admin).
+  rpc StopPeer(StopPeerRequest) returns (StopPeerReply);
 
   rpc GetTime(GetTimeRequest) returns (TimeState);
   // The time and the peers' latest values of one moment (see GetSnapshotReply.consistent).

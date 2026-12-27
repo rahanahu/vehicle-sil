@@ -760,7 +760,8 @@ std::vector<StartSlot> run_start_tasks(const std::vector<StartTask>& tasks, cons
 }
 
 RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutcome& outcome, std::filesystem::path base) :
-  ctx_(ctx), out_(out), outcome_(outcome), base_(std::move(base))
+  ctx_(ctx), out_(out), outcome_(outcome), base_(std::move(base)),
+  active_occupants_(std::make_shared<ActiveOccupantsTable>(ctx.config.participants.size()))
 {
     const std::size_t n = ctx.config.participants.size();
     initial_input_files_.resize(n);
@@ -1176,6 +1177,11 @@ bool RunParticipants::start_children_with(
         case EntryKind::Manual:
             if (i < first_fatal_index)
             {
+                const config::ParticipantConfig& effective_p =
+                    run.effective_participant ? *run.effective_participant : p;
+                const config::ParticipantResult res =
+                    i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
+                active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
                 show_manual(p, entries[i].executable, entries[i].written_executable, entries[i].arguments,
                             entries[i].working_directory);
             }
@@ -1192,6 +1198,11 @@ bool RunParticipants::start_children_with(
             out_.say("starting " + p.name + ": " + command_text(task.executable, task.arguments));
             if (slot.started)
             {
+                const config::ParticipantConfig& effective_p =
+                    run.effective_participant ? *run.effective_participant : p;
+                const config::ParticipantResult res =
+                    i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
+                active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
                 const auto held = out_.hold();
                 gates_[i] = task.gate;
                 claim(t, i);
@@ -1474,6 +1485,33 @@ bool RunParticipants::has_post_start_virtual_ecu() const noexcept
     return false;
 }
 
+bool RunParticipants::has_other_live_virtual_ecu(std::size_t excluding_slot) const noexcept
+{
+    for (std::size_t i = 0; i < children_.size() && i < outcome_.participants.size(); ++i)
+    {
+        if (i == excluding_slot)
+        {
+            continue;
+        }
+        if (active_start_op_ && !active_start_op_->handed_over && active_start_op_->slot == i)
+        {
+            continue;
+        }
+        const ParticipantRun& run = outcome_.participants[i];
+        if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
+        {
+            continue;
+        }
+        if ((children_[i] != nullptr && run.ending != Ending::ExitedBeforeStart && !run.exit &&
+             !optional_reap_deadlines_[i]) ||
+            (run.enabled && run.manual))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
     SimulationController& controller, control::Hub& hub, std::chrono::steady_clock::time_point now,
     std::exception_ptr& error)
@@ -1605,6 +1643,7 @@ void RunParticipants::release_reaped_child(std::size_t slot)
     {
         startup_incarnations_[slot].clear();
     }
+    active_occupants_->clear(slot);
 }
 
 std::string_view RunParticipants::missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
@@ -2417,6 +2456,7 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
     }
     active_op_.reset();
     active_start_op_.reset();
+    active_occupants_->clear_all();
     finalize_initial_input_cleanup();
     if (fault_sim != nullptr && !fault_sim->finished_tree())
     {
