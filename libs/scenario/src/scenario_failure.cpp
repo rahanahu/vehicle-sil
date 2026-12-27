@@ -8,6 +8,7 @@
 #include "vehicle_sil/scenario/scenario_run.hpp"
 
 #include "scenario_failure.hpp"
+#include "scenario_run_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -263,6 +264,226 @@ std::vector<std::size_t> failed_rhs_variables(const ScenarioCondition& condition
 
 } // namespace
 
+bool ScenarioEngine::is_participant_fresh_at(std::size_t participant, SimTime t) const noexcept
+{
+    if (scenario_.samples != ScenarioSamples::EveryStep || participant >= sampling_.size())
+    {
+        return true;
+    }
+    if (sampling_[participant].disconnected_at.has_value())
+    {
+        return false;
+    }
+    const auto first_ns = observed_first_step_ns(participant);
+    if (!first_ns)
+    {
+        return false;
+    }
+    const std::int64_t period_ns = scenario_.participants[participant].step.count();
+    if (period_ns <= 0)
+    {
+        return true;
+    }
+    const auto expected_ns = detail::step_at_or_before_ns(to_ns(t), *first_ns, period_ns);
+    if (!expected_ns)
+    {
+        return true;
+    }
+    return sampling_[participant].last_grid_sample_time.has_value() &&
+           to_ns(*sampling_[participant].last_grid_sample_time) == *expected_ns;
+}
+
+bool ScenarioEngine::is_participant_fresh_for_anomaly_at(std::size_t participant, SimTime t) const noexcept
+{
+    if (is_participant_fresh_at(participant, t))
+    {
+        return true;
+    }
+    return participant < sampling_.size() && !sampling_[participant].disconnected_at.has_value() &&
+           sampling_[participant].last_sample_time == std::optional<SimTime>(t);
+}
+
+bool ScenarioEngine::is_condition_authoritatively_unmet_at(const ScenarioCondition& condition,
+                                                           std::optional<SimTime> since, SimTime t) const noexcept
+{
+    bool judged = false;
+    if (!is_unmet(condition, since, judged))
+    {
+        return false;
+    }
+    if (scenario_.samples != ScenarioSamples::EveryStep || condition.all.empty())
+    {
+        return true;
+    }
+    const Variable& lhs = variables_[condition.variable];
+    const bool lhs_fresh = is_participant_fresh_for_anomaly_at(scenario_.variables[condition.variable].participant, t);
+    if (condition.availability.has_value())
+    {
+        const AvailabilityEval av = evaluate_availability(condition, lhs, since);
+        if (av.has_requirement && !av.ok)
+        {
+            return av.reason != AvailabilityReason::NoValueSinceAvailability || lhs_fresh;
+        }
+    }
+    if (lhs.disconnected_at.has_value())
+    {
+        return true;
+    }
+    for (const ScenarioComparison& comp : condition.all)
+    {
+        if (comp.rhs_variable)
+        {
+            const Variable& rhs = variables_[*comp.rhs_variable];
+            if (rhs.disconnected_at.has_value())
+            {
+                return true;
+            }
+            if (has_sample_since(rhs, since) && is_non_finite(*rhs.value) &&
+                is_participant_fresh_for_anomaly_at(scenario_.variables[*comp.rhs_variable].participant, t))
+            {
+                return true;
+            }
+        }
+    }
+    const bool hasLhs = has_sample_since(lhs, since);
+    if (!hasLhs)
+    {
+        return !since && lhs_fresh;
+    }
+    if (!lhs_fresh)
+    {
+        return false;
+    }
+    if (is_non_finite(*lhs.value))
+    {
+        return true;
+    }
+    for (const ScenarioComparison& comp : condition.all)
+    {
+        if (!comp.rhs_variable)
+        {
+            if (!holds(comp, *lhs.value))
+            {
+                return true;
+            }
+            continue;
+        }
+        const Variable& rhs = variables_[*comp.rhs_variable];
+        if (!is_participant_fresh_for_anomaly_at(scenario_.variables[*comp.rhs_variable].participant, t))
+        {
+            continue;
+        }
+        if (since && (!rhs.value_time || *rhs.value_time < *since))
+        {
+            continue;
+        }
+        if (!rhs.value || !holds(comp.op, *lhs.value, *rhs.value, comp.tolerance))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const TimelineFailure& failure,
+                                                std::optional<SimTime> since,
+                                                std::optional<SimTime> authoritative_at) const noexcept
+{
+    if (failure.conditions.empty())
+    {
+        return false;
+    }
+    const bool every_step = (scenario_.samples == ScenarioSamples::EveryStep);
+    for (const TimelineFailedCondition& fc : failure.conditions)
+    {
+        if (fc.condition >= step.conditions.size())
+        {
+            return false;
+        }
+        if (fc.availability_reason.has_value())
+        {
+            if (*fc.availability_reason != AvailabilityReason::Disconnected)
+            {
+                return false;
+            }
+            continue;
+        }
+        const ScenarioCondition& cond = step.conditions[fc.condition];
+        const Variable& lhs = variables_[cond.variable];
+        if (lhs.disconnected_at.has_value())
+        {
+            continue;
+        }
+        if (cond.all.empty())
+        {
+            return false;
+        }
+        const bool hasLhs = has_sample_since(lhs, since);
+        const bool lhs_fresh = !every_step || !authoritative_at ||
+                               is_participant_fresh_for_anomaly_at(scenario_.variables[cond.variable].participant,
+                                                                   *authoritative_at);
+        if (hasLhs)
+        {
+            if (lhs_fresh)
+            {
+                if (is_non_finite(*lhs.value))
+                {
+                    return false;
+                }
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (!comp.rhs_variable && !holds(comp, *lhs.value))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        else if (!since && (!every_step || lhs_fresh))
+        {
+            return false;
+        }
+        bool any_rhs_disc = false;
+        for (const ScenarioComparison& comp : cond.all)
+        {
+            if (!comp.rhs_variable)
+            {
+                continue;
+            }
+            const Variable& rhs = variables_[*comp.rhs_variable];
+            if (rhs.disconnected_at.has_value())
+            {
+                any_rhs_disc = true;
+                continue;
+            }
+            const bool rhs_fresh = !every_step || !authoritative_at ||
+                                   is_participant_fresh_for_anomaly_at(
+                                       scenario_.variables[*comp.rhs_variable].participant, *authoritative_at);
+            if (!rhs_fresh)
+            {
+                continue;
+            }
+            const bool hasRhs = has_sample_since(rhs, since);
+            if (hasRhs && is_non_finite(*rhs.value))
+            {
+                return false;
+            }
+            if (hasLhs && lhs_fresh && (!since || hasRhs))
+            {
+                if (!rhs.value || !holds(comp.op, *lhs.value, *rhs.value, comp.tolerance))
+                {
+                    return false;
+                }
+            }
+        }
+        if (!any_rhs_disc)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged) const
 {
     const Variable& lhs = variables_[condition.variable];
@@ -346,14 +567,17 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
     return false;
 }
 
-TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::optional<SimTime> since) const
+TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::optional<SimTime> since,
+                                             std::optional<SimTime> authoritative_at) const
 {
     TimelineFailure out;
     for (std::size_t i = 0; i < step.conditions.size(); ++i)
     {
         bool judged = false;
         const ScenarioCondition& condition = step.conditions[i];
-        if (is_unmet(condition, since, judged))
+        const bool isFailed = authoritative_at ? is_condition_authoritatively_unmet_at(condition, since, *authoritative_at)
+                                               : is_unmet(condition, since, judged);
+        if (isFailed)
         {
             const Variable& lhs = variables_[condition.variable];
             const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, since);
@@ -377,6 +601,12 @@ TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::opti
                 for (const std::size_t rhsIdx : failed_rhs_variables(condition, variables_, since))
                 {
                     const Variable& rhs = variables_[rhsIdx];
+                    if (authoritative_at && scenario_.samples == ScenarioSamples::EveryStep &&
+                        !rhs.disconnected_at.has_value() &&
+                        !is_participant_fresh_for_anomaly_at(scenario_.variables[rhsIdx].participant, *authoritative_at))
+                    {
+                        continue;
+                    }
                     const bool hasRhs = has_sample_since(rhs, since);
                     const std::optional<control::Value> rhsVal = hasRhs ? finite_or_empty(rhs.value) : std::nullopt;
                     failed.compared.push_back(TimelineComparedValue{
@@ -435,7 +665,8 @@ std::string ScenarioEngine::unmet_not_reported(const ScenarioStep& step) const
     return out;
 }
 
-std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTime> since) const
+std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTime> since,
+                                  std::optional<SimTime> authoritative_at) const
 {
     std::string out;
     const bool distinctClauseLines = detail::has_distinct_lines(step.conditions);
@@ -444,7 +675,9 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         const Variable& lhs = variables_[condition.variable];
         const ScenarioVariable& v = scenario_.variables[condition.variable];
         bool judged = false;
-        if (!is_unmet(condition, since, judged))
+        const bool isFailed = authoritative_at ? is_condition_authoritatively_unmet_at(condition, since, *authoritative_at)
+                                               : is_unmet(condition, since, judged);
+        if (!isFailed)
         {
             continue;
         }
@@ -517,7 +750,17 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         }
         if (!condition.all.empty() && (!av.has_requirement || !av.reason.has_value()))
         {
-            const std::vector<std::size_t> rhsVars = failed_rhs_variables(condition, variables_, since);
+            std::vector<std::size_t> rhsVars = failed_rhs_variables(condition, variables_, since);
+            if (authoritative_at && scenario_.samples == ScenarioSamples::EveryStep)
+            {
+                rhsVars.erase(std::remove_if(rhsVars.begin(), rhsVars.end(),
+                                             [&](std::size_t rhsIdx) {
+                                                 return !variables_[rhsIdx].disconnected_at.has_value() &&
+                                                        !is_participant_fresh_for_anomaly_at(
+                                                            scenario_.variables[rhsIdx].participant, *authoritative_at);
+                                             }),
+                              rhsVars.end());
+            }
             if (!rhsVars.empty())
             {
                 entry += " while ";
