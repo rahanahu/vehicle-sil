@@ -487,6 +487,9 @@ jobs:
             extra+=(--cmake-arg="-DFETCHCONTENT_SOURCE_DIR_GRPC=${{ github.workspace }}/build/linux-gcc-control/_deps/grpc-src")
           fi
           python3 scripts/verify.py ${{ matrix.preset }} --tag ci "${extra[@]}"
+      - name: Profile Release header rebuild
+        if: matrix.preset == 'linux-gcc-release' && github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
+        run: python3 -u .github/profile_release.py linux-gcc-release
       - name: Populate gRPC source cache
         if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request' && steps.grpc-src.outputs.cache-hit != 'true'
         run: |
@@ -947,6 +950,9 @@ jobs:
             extra+=(--no-build)
           fi
           python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}"
+      - name: Profile Release header rebuild
+        if: github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
+        run: python -u .github/profile_release.py windows-mingw-release
       - name: Standalone MinGW runtime DLL proof (verbose log)
         if: needs.changes.outputs.ctest_filter == ''
         run: |
