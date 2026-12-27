@@ -862,6 +862,7 @@ public:
             std::vector<LatestValues> values;
             bool consistent = false;
             bool settled = false;
+            bool has_waiting = false;
             bool include_ended = false;
             const auto read_time = [&](TimeView& out) -> grpc::Status {
                 out = TimeView{};
@@ -906,6 +907,7 @@ public:
                 }
                 consistent = time.available && time.paused && !time.ended && none_after(values, time.now);
                 settled = consistent && (!time.running || all_settled_at(values, time.now));
+                has_waiting = consistent && time.running && any_waiting_at(values, time.now);
                 return grpc::Status::OK;
             };
             if (const auto status = read_once(); !status.ok())
@@ -913,11 +915,11 @@ public:
                 return status;
             }
             // Slow path only when the caller asked to settle AND the simulation is paused+running
-            // with at least one scheduled connected virtual-time peer not yet at time.now.
-            // Non-blocking, non-paused, pre-start hold, or already-settled reads take zero
+            // with at least one peer classified as SettleState::Waiting at time.now. Non-blocking,
+            // non-paused, pre-start hold, already-settled, or undetermined-only reads take zero
             // WaitingCall slots and return immediately.
             if (request->settle_timeout_ms() > 0 && time.available && time.paused && time.running && !time.ended && consistent
-                && !settled)
+                && has_waiting)
             {
                 const SimTime target_now = time.now;
                 constexpr auto kSettleSlice = std::chrono::milliseconds(20);
@@ -929,7 +931,7 @@ public:
                                        {
                                            return status;
                                        }
-                                       if (settled || !consistent || !time.available || !time.paused || !time.running || time.ended
+                                       if (!has_waiting || !consistent || !time.available || !time.paused || !time.running || time.ended
                                            || time.now != target_now)
                                        {
                                            return grpc::Status::OK;

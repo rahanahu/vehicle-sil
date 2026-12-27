@@ -2342,3 +2342,311 @@ TEST_CASE(control_server_snapshot_stable_stop_verification_and_error_translation
         CHECK_EQ(no_time_reply.values(0).connection_id(), solo.connection);
     }
 }
+
+TEST_CASE(control_server_snapshot_late_join_unobserved_counterexamples_and_happy_control)
+{
+    SetTime time;
+    std::mutex state_mu;
+    std::condition_variable state_cv;
+    std::size_t state_calls = 0;
+    time.on_state = [&] {
+        {
+            const std::lock_guard lock(state_mu);
+            ++state_calls;
+        }
+        state_cv.notify_all();
+    };
+    time.set(at(805ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    control_grpc::ServerOptions opts;
+    opts.listen = "127.0.0.1:0";
+    opts.time = &time;
+    opts.monitor_period = 0ms;
+    opts.max_waiting_calls = 1;
+    control_grpc::ControlServer server(std::move(opts));
+    server.hub().retain_incarnation_history("Late");
+    CHECK(server.hub().expect_late_join("Late"));
+    FedPeer late(server.hub(), "Late", "l1", /*virtual_time=*/true, {}, 100ms, 100ms);
+    const Client client(server);
+
+    // Hold the sole WaitingCall slot with a Watch to prove Unknown-only fast paths consume 0 slots.
+    grpc::ClientContext watch_ctx;
+    v1::WatchRequest wreq;
+    wreq.set_values(true);
+    auto watch_reader = client.stub->Watch(&watch_ctx, wreq);
+    v1::Update initial_upd;
+    CHECK(watch_reader->Read(&initial_upd));
+
+    const auto check_unsettled_fast = [&](SimTime pause_at) {
+        time.set(pause_at, /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        for (const std::vector<std::string>& peers : {std::vector<std::string>{}, std::vector<std::string>{"Late"}})
+        {
+            v1::GetSnapshotReply reply;
+            const auto st = client.snapshot(peers, reply, /*settle_timeout_ms=*/500);
+            CHECK(st.ok());
+            CHECK(reply.consistent());
+            CHECK(!reply.settled());
+            CHECK_EQ(reply.values_size(), 1);
+            CHECK(reply.values(0).peer() == "Late");
+            CHECK(!reply.values(0).settled());
+        }
+    };
+
+    // Counterexamples 1 & 2 (pre-seq=1, F=805ms, step=sample_period=100ms):
+    // P=805ms and P=900ms both return OK, settled=false, 0 wait slots (never RESOURCE_EXHAUSTED, never timeout).
+    check_unsettled_fast(at(805ms));
+    check_unsettled_fast(at(900ms));
+
+    // Counterexamples 3 & 4 (dropped seq=1 + seq=2 @ 905ms arrived):
+    // P=905ms -> OK, settled=true (0 wait slots); P=1000ms and P=1005ms -> OK, settled=false (0 wait slots).
+    server.hub().agent_values(late.connection, control::Snapshot{at(905ms), 2, {control::Value{2.0}}});
+    {
+        time.set(at(905ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        for (const std::vector<std::string>& peers : {std::vector<std::string>{}, std::vector<std::string>{"Late"}})
+        {
+            v1::GetSnapshotReply reply;
+            const auto st = client.snapshot(peers, reply, /*settle_timeout_ms=*/500);
+            CHECK(st.ok());
+            CHECK(reply.consistent());
+            CHECK(reply.settled());
+            CHECK_EQ(reply.values_size(), 1);
+            CHECK(reply.values(0).settled());
+            CHECK(reply.values(0).has_snapshot() && reply.values(0).snapshot().time_ns() == ns(905ms));
+        }
+    }
+    check_unsettled_fast(at(1000ms));
+    check_unsettled_fast(at(1005ms));
+
+    // Pre-start hold (!time.running) with an unobserved Unknown peer returns OK, settled == consistent, 0 wait slots.
+    {
+        FedPeer late_v2(server.hub(), "Late", "l2", /*virtual_time=*/true, {}, 100ms, 100ms);
+        time.set(at(0ms), /*paused=*/true, /*ended=*/false, /*running=*/false, 5ms);
+        for (const std::vector<std::string>& peers : {std::vector<std::string>{}, std::vector<std::string>{"Late"}})
+        {
+            v1::GetSnapshotReply reply;
+            CHECK(client.snapshot(peers, reply, /*settle_timeout_ms=*/500).ok());
+            CHECK(reply.consistent());
+            CHECK(reply.settled());
+            CHECK_EQ(reply.values_size(), 1);
+            CHECK(reply.values(0).settled());
+        }
+
+        // Happy control after seq=1 @ 805ms observed:
+        // - P=900ms (off 805 + 100k) -> OK, settled=true, 0 wait slots (Watch still holds the sole slot).
+        late_v2.sample(at(805ms), 1.0);
+        time.set(at(900ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        {
+            v1::GetSnapshotReply reply;
+            CHECK(client.snapshot({"Late"}, reply, /*settle_timeout_ms=*/500).ok());
+            CHECK(reply.consistent());
+            CHECK(reply.settled());
+            CHECK(reply.values(0).settled());
+        }
+
+        // - P=905ms (on 805 + 100k) pre-arrival: non-blocking -> settled=false; blocking with slot held -> RESOURCE_EXHAUSTED.
+        time.set(at(905ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        {
+            v1::GetSnapshotReply reply;
+            CHECK(client.snapshot({"Late"}, reply, /*settle_timeout_ms=*/0).ok());
+            CHECK(reply.consistent() && !reply.settled() && !reply.values(0).settled());
+            const auto full = client.snapshot({"Late"}, reply, /*settle_timeout_ms=*/500);
+            CHECK_EQ(full.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+        }
+
+        // Release Watch slot and confirm the server handler released the sole WaitingCall slot.
+        watch_ctx.TryCancel();
+        static_cast<void>(watch_reader->Finish());
+        {
+            const auto release_deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(10s);
+            bool slot_free = false;
+            while (std::chrono::steady_clock::now() < release_deadline)
+            {
+                v1::GetSnapshotReply probe;
+                const auto st = client.snapshot({"Late"}, probe, /*settle_timeout_ms=*/1);
+                if (st.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED)
+                {
+                    slot_free = true;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            CHECK(slot_free);
+        }
+
+        // Prove P=905ms waits event-driven until 905ms arrives -> OK, settled=true.
+        {
+            const std::lock_guard lock(state_mu);
+            state_calls = 0;
+        }
+        v1::GetSnapshotReply waited_reply;
+        grpc::Status waited_status;
+        const auto wait_ms = static_cast<std::uint32_t>(vehicle_sil::test::scaled_timeout(5000ms).count());
+        std::thread waiter([&] { waited_status = client.snapshot({"Late"}, waited_reply, wait_ms); });
+
+        // Wait until waiter has completed initial read_once() + first settle slice (inside wait_in_slices).
+        bool entered_wait = false;
+        {
+            std::unique_lock lock(state_mu);
+            entered_wait = state_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s),
+                                             [&] { return state_calls >= std::size_t{2}; });
+        }
+        grpc::Status probe_st;
+        if (entered_wait)
+        {
+            v1::GetSnapshotReply probe;
+            probe_st = client.snapshot({"Late"}, probe, /*settle_timeout_ms=*/500);
+        }
+        late_v2.sample(at(905ms), 2.0);
+        waiter.join();
+        CHECK(entered_wait);
+        CHECK_EQ(probe_st.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+        CHECK(waited_status.ok());
+        CHECK(waited_reply.consistent() && waited_reply.settled());
+        CHECK_EQ(waited_reply.values_size(), 1);
+        CHECK(waited_reply.values(0).settled());
+        CHECK(waited_reply.values(0).has_snapshot() && waited_reply.values(0).snapshot().time_ns() == ns(905ms));
+    }
+
+    // Compatibility contrast: undeclared peer keeps 0-origin settling and waiting behavior.
+    {
+        FedPeer undeclared(server.hub(), "Undeclared", "u1", /*virtual_time=*/true, {}, 100ms, 100ms);
+        time.set(at(900ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        v1::GetSnapshotReply reply;
+        CHECK(client.snapshot({"Undeclared"}, reply, /*settle_timeout_ms=*/0).ok());
+        CHECK(reply.consistent() && !reply.settled() && !reply.values(0).settled());
+        const auto timed_out = client.snapshot({"Undeclared"}, reply, /*settle_timeout_ms=*/50);
+        CHECK_EQ(timed_out.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+
+        // Off-grid pause (950ms) settles immediately on 0-origin grid.
+        time.set(at(950ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        CHECK(client.snapshot({"Undeclared"}, reply, /*settle_timeout_ms=*/500).ok());
+        CHECK(reply.consistent() && reply.settled() && reply.values(0).settled());
+        static_cast<void>(undeclared);
+    }
+}
+
+TEST_CASE(control_server_snapshot_mixed_unknown_and_waiting_peers_both_orderings)
+{
+    SetTime time;
+    std::mutex state_mu;
+    std::condition_variable state_cv;
+    std::size_t round_reads = 0;
+    std::atomic<std::size_t> time_reads{0};
+    std::atomic<bool> b_delivered{false};
+    std::atomic<std::size_t> post_delivery_reads{0};
+    time.on_state = [&] {
+        time_reads.fetch_add(1, std::memory_order_relaxed);
+        if (b_delivered.load(std::memory_order_acquire))
+        {
+            post_delivery_reads.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            const std::lock_guard lock(state_mu);
+            ++round_reads;
+        }
+        state_cv.notify_all();
+    };
+
+    control_grpc::ServerOptions opts;
+    opts.listen = "127.0.0.1:0";
+    opts.time = &time;
+    opts.monitor_period = 0ms;
+    opts.max_waiting_calls = 1;
+    control_grpc::ControlServer server(std::move(opts));
+    server.hub().retain_incarnation_history("A_unknown");
+    CHECK(server.hub().expect_late_join("A_unknown"));
+    FedPeer a_unknown(server.hub(), "A_unknown", "a1", /*virtual_time=*/true, {}, 100ms, 100ms);
+    FedPeer b_waiting(server.hub(), "B_waiting", "b1", /*virtual_time=*/true, {}, 100ms, 100ms);
+    b_waiting.sample(at(800ms), 1.0);
+    const Client client(server);
+
+    const auto wait_ms = static_cast<std::uint32_t>(vehicle_sil::test::scaled_timeout(5000ms).count());
+    const std::vector<std::pair<std::vector<std::string>, SimTime>> shapes{
+        {{"A_unknown", "B_waiting"}, at(900ms)},
+        {{"B_waiting", "A_unknown"}, at(1000ms)},
+        {{}, at(1100ms)},
+    };
+
+    for (const auto& [requested, pause_at] : shapes)
+    {
+        time.set(pause_at, /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+        b_delivered.store(false, std::memory_order_release);
+        post_delivery_reads.store(0, std::memory_order_release);
+        {
+            const std::lock_guard lock(state_mu);
+            round_reads = 0;
+        }
+
+        v1::GetSnapshotReply reply;
+        grpc::Status status;
+        std::thread mixed_rpc([&] { status = client.snapshot(requested, reply, wait_ms); });
+
+        // Wait until mixed_rpc has completed initial read_once() and entered wait_in_slices (2nd state() read).
+        bool entered_wait = false;
+        {
+            std::unique_lock lock(state_mu);
+            entered_wait = state_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s),
+                                             [&] { return round_reads >= std::size_t{2}; });
+        }
+        // Deterministically confirm the mixed RPC holds the sole WaitingCall slot.
+        grpc::Status probe_st;
+        if (entered_wait)
+        {
+            v1::GetSnapshotReply probe;
+            probe_st = client.snapshot({"B_waiting"}, probe, /*settle_timeout_ms=*/500);
+        }
+
+        const auto reads_while_waiting = time_reads.load(std::memory_order_acquire);
+        b_delivered.store(true, std::memory_order_release);
+        b_waiting.sample(pause_at, 10.0);
+        mixed_rpc.join();
+
+        CHECK(entered_wait);
+        CHECK_EQ(probe_st.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+        CHECK(status.ok());
+        CHECK(reply.consistent());
+        CHECK(!reply.settled());
+        CHECK_EQ(reply.values_size(), 2);
+
+        const v1::PeerValues* a_val = nullptr;
+        const v1::PeerValues* b_val = nullptr;
+        for (const auto& pv : reply.values())
+        {
+            if (pv.peer() == "A_unknown")
+            {
+                a_val = &pv;
+            }
+            else if (pv.peer() == "B_waiting")
+            {
+                b_val = &pv;
+            }
+        }
+        CHECK(a_val != nullptr && b_val != nullptr);
+        CHECK(!a_val->settled());
+        CHECK(b_val->settled());
+        CHECK(b_val->has_snapshot() && b_val->snapshot().time_ns() == to_ns(pause_at));
+
+        // Prove zero busy-loop spin once only A_unknown remains after B_waiting wakes the RPC.
+        const auto total_after = time_reads.load(std::memory_order_acquire);
+        CHECK(total_after >= reads_while_waiting + 1);
+        CHECK(post_delivery_reads.load(std::memory_order_acquire) <= std::size_t{2});
+
+        // Per-peer GetSnapshot({"B_waiting"}) reports settled=true.
+        v1::GetSnapshotReply b_only;
+        CHECK(client.snapshot({"B_waiting"}, b_only, /*settle_timeout_ms=*/500).ok());
+        CHECK(b_only.consistent() && b_only.settled());
+        CHECK_EQ(b_only.values_size(), 1);
+        CHECK(b_only.values(0).settled());
+    }
+
+    // When B_waiting never arrives, mixed GetSnapshot legitimately returns DEADLINE_EXCEEDED in all shapes.
+    time.set(at(1200ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 5ms);
+    for (const std::vector<std::string>& requested :
+         {std::vector<std::string>{"A_unknown", "B_waiting"}, std::vector<std::string>{"B_waiting", "A_unknown"},
+          std::vector<std::string>{}})
+    {
+        v1::GetSnapshotReply reply;
+        const auto timed_out = client.snapshot(requested, reply, /*settle_timeout_ms=*/60);
+        CHECK_EQ(timed_out.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    }
+    static_cast<void>(a_unknown);
+}

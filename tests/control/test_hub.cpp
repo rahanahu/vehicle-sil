@@ -4708,3 +4708,445 @@ TEST_CASE(control_hub_unregistered_peers_report_unknown_generation_and_retain_no
     managed2.connect();
     CHECK_EQ(read_gen("Managed", managed2.connection).first, std::uint64_t{2});
 }
+
+TEST_CASE(control_hub_expect_late_join_and_first_step_origin_lifecycle)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+
+    Agent schema_agent;
+    schema_agent.output("x", [] { return 1.0; });
+    schema_agent.complete_schema();
+    const auto make_hello = [&](std::string name, std::string inc, SimDuration step = 100ms, SimDuration sp = 100ms) {
+        PeerHello h;
+        h.participant = std::move(name);
+        h.incarnation = std::move(inc);
+        h.schema = schema_agent.schema();
+        h.max_pending = 4;
+        h.virtual_time = true;
+        h.step = step;
+        h.sample_period = sp;
+        return h;
+    };
+
+    Hub hub;
+    auto sub = hub.subscribe(SubscriptionOptions{.values = false, .events = false, .operations = false});
+
+    const auto find_peer_info = [&](std::string_view name) -> PeerInfo {
+        for (const auto& info : hub.peers())
+        {
+            if (info.participant == name)
+            {
+                return info;
+            }
+        }
+        throw vehicle_sil::unit::Failure("peer not found: " + std::string(name));
+    };
+
+    // 1. Unregistered participant: expect_late_join returns false and allocates zero history.
+    CHECK(!hub.expect_late_join(""));
+    CHECK(!hub.expect_late_join("Unreg"));
+    {
+        const auto c1 = hub.agent_connected(make_hello("Unreg", "u1"), std::make_shared<NoopLink>());
+        std::uint64_t gen = 99;
+        CHECK(hub.with_connected_peer("Unreg", c1, "u1", [&](ConnectionId, std::string_view, std::uint64_t g) { gen = g; }));
+        CHECK_EQ(gen, std::uint64_t{0});
+        CHECK(find_peer_info("Unreg").first_step_origin == FirstStepOrigin::Zero);
+        CHECK(hub.latest_of({"Unreg"}).front().first_step_origin == FirstStepOrigin::Zero);
+        hub.agent_disconnected(c1);
+        CHECK(hub.forget_peer("Unreg"));
+        const auto c2 = hub.agent_connected(make_hello("Unreg", "u2"), std::make_shared<NoopLink>());
+        CHECK(hub.with_connected_peer("Unreg", c2, "u2", [&](ConnectionId, std::string_view, std::uint64_t g) { gen = g; }));
+        CHECK_EQ(gen, std::uint64_t{0});
+        CHECK(find_peer_info("Unreg").first_step_origin == FirstStepOrigin::Zero);
+        hub.agent_disconnected(c2);
+        CHECK(hub.forget_peer("Unreg"));
+    }
+
+    // 2. Standby registered participant (gen == 0): expect_late_join latches after == 0 once.
+    hub.retain_incarnation_history("Standby");
+    CHECK(hub.expect_late_join("Standby"));
+    CHECK(hub.expect_late_join("Standby")); // idempotent before first connect
+    {
+        const auto c1 = hub.agent_connected(make_hello("Standby", "s1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Standby").first_step_origin == FirstStepOrigin::Unknown);
+        CHECK(hub.latest_of({"Standby"}).front().first_step_origin == FirstStepOrigin::Unknown);
+
+        // Same-gen reconnect without forget_peer keeps Unknown.
+        hub.agent_disconnected(c1);
+        const auto c2 = hub.agent_connected(make_hello("Standby", "s1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Standby").first_step_origin == FirstStepOrigin::Unknown);
+        static_cast<void>(sub->poll(0, 0ms));
+
+        // Disconnect + forget_peer + same-gen reconnect preserves PeerUpdate{removed=true}, clears
+        // first_step, and keeps Unknown.
+        hub.agent_values(c2, Snapshot{at(805ms), 1, {Value{1.0}}});
+        CHECK(find_peer_info("Standby").first_step == std::optional<SimTime>(at(805ms)));
+        hub.agent_disconnected(c2);
+        CHECK(hub.forget_peer("Standby"));
+        {
+            const auto updates = sub->poll(0, 0ms);
+            bool saw_removed = false;
+            for (const auto& u : updates)
+            {
+                if (const auto* pu = std::get_if<PeerUpdate>(&u); pu != nullptr && pu->peer.participant == "Standby")
+                {
+                    saw_removed = pu->removed;
+                }
+            }
+            CHECK(saw_removed);
+        }
+        const auto c3 = hub.agent_connected(make_hello("Standby", "s1"), std::make_shared<NoopLink>());
+        CHECK(!find_peer_info("Standby").first_step.has_value());
+        CHECK(find_peer_info("Standby").first_step_origin == FirstStepOrigin::Unknown);
+
+        // New incarnation s2 (gen == 2) and ABA back to s1 (gen == 3) both stay Unknown.
+        const auto c4 = hub.agent_connected(make_hello("Standby", "s2"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Standby").first_step_origin == FirstStepOrigin::Unknown);
+        const auto c5 = hub.agent_connected(make_hello("Standby", "s1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Standby").first_step_origin == FirstStepOrigin::Unknown);
+        static_cast<void>(c3);
+        static_cast<void>(c4);
+        hub.agent_disconnected(c5);
+        CHECK(hub.forget_peer("Standby"));
+    }
+
+    // 3. Active initial peer A_old (gen == 1) -> expect_late_join -> A_old stays Zero across
+    //    same-gen reconnect & forget_peer; A_new (gen == 2), retries, and ABA (gen == 3) are Unknown.
+    hub.retain_incarnation_history("Alpha");
+    {
+        const auto old1 = hub.agent_connected(make_hello("Alpha", "a1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Zero);
+
+        // Latches boundary = 1; does NOT alter live A_old.
+        CHECK(hub.expect_late_join("Alpha"));
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Zero);
+        CHECK(hub.latest_of({"Alpha"}).front().first_step_origin == FirstStepOrigin::Zero);
+
+        // Failed retry before A_new connects is idempotent (boundary stays 1).
+        CHECK(hub.expect_late_join("Alpha"));
+
+        // A_old same-gen reconnect without forget_peer stays Zero.
+        hub.agent_disconnected(old1);
+        const auto old2 = hub.agent_connected(make_hello("Alpha", "a1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Zero);
+
+        // A_old same-gen reconnect WITH forget_peer stays Zero.
+        hub.agent_disconnected(old2);
+        CHECK(hub.forget_peer("Alpha"));
+        const auto old3 = hub.agent_connected(make_hello("Alpha", "a1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Zero);
+
+        // A_new (gen == 2 > 1) gets Unknown.
+        hub.agent_disconnected(old3);
+        const auto new1 = hub.agent_connected(make_hello("Alpha", "a2"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Unknown);
+        CHECK(hub.latest_of({"Alpha"}).front().first_step_origin == FirstStepOrigin::Unknown);
+
+        // Failed retry after A_new connects is idempotent (boundary stays 1, does not bump to 2).
+        CHECK(hub.expect_late_join("Alpha"));
+
+        // Same-gen reconnect of A_new (without and with forget_peer) stays Unknown.
+        hub.agent_disconnected(new1);
+        const auto new2 = hub.agent_connected(make_hello("Alpha", "a2"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Unknown);
+        hub.agent_disconnected(new2);
+        CHECK(hub.forget_peer("Alpha"));
+        const auto new3 = hub.agent_connected(make_hello("Alpha", "a2"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Unknown);
+
+        // ABA back to "a1" (gen == 3 > 1) stays Unknown.
+        hub.agent_disconnected(new3);
+        const auto aba = hub.agent_connected(make_hello("Alpha", "a1"), std::make_shared<NoopLink>());
+        std::uint64_t gen = 0;
+        CHECK(hub.with_connected_peer("Alpha", aba, "a1", [&](ConnectionId, std::string_view, std::uint64_t g) { gen = g; }));
+        CHECK_EQ(gen, std::uint64_t{3});
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Unknown);
+
+        // Subsequent restart "a3" (gen == 4 > 1) also stays Unknown.
+        const auto v3 = hub.agent_connected(make_hello("Alpha", "a3"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Alpha").first_step_origin == FirstStepOrigin::Unknown);
+        hub.agent_disconnected(v3);
+        CHECK(hub.forget_peer("Alpha"));
+    }
+
+    // 4. Stopped initial peer (disconnected before expect_late_join): same-gen stays Zero, new gen is Unknown.
+    hub.retain_incarnation_history("Stopped");
+    {
+        const auto c1 = hub.agent_connected(make_hello("Stopped", "p1"), std::make_shared<NoopLink>());
+        hub.agent_disconnected(c1);
+        CHECK(hub.expect_late_join("Stopped"));
+        const auto c2 = hub.agent_connected(make_hello("Stopped", "p1"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Stopped").first_step_origin == FirstStepOrigin::Zero);
+        const auto c3 = hub.agent_connected(make_hello("Stopped", "p2"), std::make_shared<NoopLink>());
+        CHECK(find_peer_info("Stopped").first_step_origin == FirstStepOrigin::Unknown);
+        static_cast<void>(c2);
+        hub.agent_disconnected(c3);
+        CHECK(hub.forget_peer("Stopped"));
+    }
+
+    // 5. Missing seq == 1 never flips a Zero-origin peer to Unknown, and leaves Unknown-origin
+    //    unobserved; observed seq == 1 overrides Unknown; same-gen reconnect clears has_live_sample
+    //    while preserving first_step and first_step_origin.
+    hub.retain_incarnation_history("ZeroMissed");
+    hub.retain_incarnation_history("LateObs");
+    hub.retain_incarnation_history("LateMissed");
+    CHECK(hub.expect_late_join("LateObs"));
+    CHECK(hub.expect_late_join("LateMissed"));
+    {
+        const auto zc = hub.agent_connected(make_hello("ZeroMissed", "z1"), std::make_shared<NoopLink>());
+        hub.agent_values(zc, Snapshot{at(905ms), 2, {Value{1.0}}});
+        {
+            const auto v = hub.latest_of({"ZeroMissed"}).front();
+            CHECK(!v.first_step.has_value());
+            CHECK(v.first_step_origin == FirstStepOrigin::Zero);
+            CHECK(peer_settle_state(v, at(1000ms)) == SettleState::Waiting);
+            CHECK(peer_settle_state(v, at(1005ms)) == SettleState::Settled);
+        }
+
+        const auto lmc = hub.agent_connected(make_hello("LateMissed", "lm1"), std::make_shared<NoopLink>());
+        hub.agent_values(lmc, Snapshot{at(905ms), 2, {Value{2.0}}});
+        {
+            const auto v = hub.latest_of({"LateMissed"}).front();
+            CHECK(!v.first_step.has_value());
+            CHECK(v.first_step_origin == FirstStepOrigin::Unknown);
+            CHECK(peer_settle_state(v, at(905ms)) == SettleState::Settled);
+            CHECK(peer_settle_state(v, at(1000ms)) == SettleState::Undetermined);
+            CHECK(peer_settle_state(v, at(1005ms)) == SettleState::Undetermined);
+        }
+        // Same-gen reconnect clears has_live_sample so stale 905ms sample is NOT treated as live.
+        hub.agent_disconnected(lmc);
+        const auto lmc2 = hub.agent_connected(make_hello("LateMissed", "lm1"), std::make_shared<NoopLink>());
+        {
+            const auto v = hub.latest_of({"LateMissed"}).front();
+            CHECK(v.snapshot == nullptr);
+            CHECK(!v.first_step.has_value());
+            CHECK(v.first_step_origin == FirstStepOrigin::Unknown);
+            CHECK(peer_settle_state(v, at(905ms)) == SettleState::Undetermined);
+            CHECK(!hub.wait_settled({"LateMissed"}, at(905ms), 0ms));
+        }
+
+        const auto loc = hub.agent_connected(make_hello("LateObs", "lo1"), std::make_shared<NoopLink>());
+        CHECK(peer_settle_state(hub.latest_of({"LateObs"}).front(), at(805ms)) == SettleState::Undetermined);
+        hub.agent_values(loc, Snapshot{at(805ms), 1, {Value{3.0}}});
+        {
+            const auto v = hub.latest_of({"LateObs"}).front();
+            CHECK(v.first_step == std::optional<SimTime>(at(805ms)));
+            CHECK(v.first_step_origin == FirstStepOrigin::Unknown);
+            // Observed first_step takes precedence over Unknown.
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+            CHECK(peer_settle_state(v, at(905ms)) == SettleState::Waiting);
+        }
+        hub.agent_values(loc, Snapshot{at(905ms), 2, {Value{4.0}}});
+        CHECK(peer_settle_state(hub.latest_of({"LateObs"}).front(), at(905ms)) == SettleState::Settled);
+
+        // Same-gen reconnect clears has_live_sample while keeping first_step (805ms) and Unknown origin.
+        hub.agent_disconnected(loc);
+        const auto loc2 = hub.agent_connected(make_hello("LateObs", "lo1"), std::make_shared<NoopLink>());
+        {
+            const auto v = hub.latest_of({"LateObs"}).front();
+            CHECK(v.snapshot == nullptr);
+            CHECK(v.first_step == std::optional<SimTime>(at(805ms)));
+            CHECK(v.first_step_origin == FirstStepOrigin::Unknown);
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+            CHECK(peer_settle_state(v, at(905ms)) == SettleState::Waiting);
+            // Stale entry.latest (905ms) must not make wait_settled treat 905ms as live.
+            CHECK(!hub.wait_settled({"LateObs"}, at(905ms), 0ms));
+            CHECK(hub.wait_settled({"LateObs"}, at(900ms), 0ms));
+        }
+
+        // 6. RunEndState latches first_step_origin on mark_run_ending() and clears on fault disconnect.
+        hub.retain_incarnation_history("LateFault");
+        CHECK(hub.expect_late_join("LateFault"));
+        const auto lfc = hub.agent_connected(make_hello("LateFault", "lf1"), std::make_shared<NoopLink>());
+        hub.retain_incarnation_history("LatePreDrop");
+        CHECK(hub.expect_late_join("LatePreDrop"));
+        const auto lpdc = hub.agent_connected(make_hello("LatePreDrop", "lp1"), std::make_shared<NoopLink>());
+        hub.agent_disconnected(lpdc);
+
+        hub.mark_run_ending();
+        hub.agent_ended(zc, "normal exit");
+        hub.agent_ended(lmc2, "normal exit");
+        hub.agent_ended(loc2, "normal exit");
+        hub.agent_ended(lfc, "lifecycle Error", /*clean=*/false);
+
+        const auto ended_named =
+            hub.latest_of({"ZeroMissed", "LateMissed", "LateObs", "LateFault", "LatePreDrop"}, /*include_ended=*/true);
+        CHECK_EQ(ended_named.size(), std::size_t{5});
+        CHECK(ended_named[0].first_step_origin == FirstStepOrigin::Zero);
+        CHECK(ended_named[1].first_step_origin == FirstStepOrigin::Unknown);
+        CHECK(ended_named[2].first_step_origin == FirstStepOrigin::Unknown);
+        CHECK(ended_named[2].first_step == std::optional<SimTime>(at(805ms)));
+        CHECK(ended_named[3].first_step_origin == FirstStepOrigin::Zero);
+        CHECK(!ended_named[3].first_step.has_value());
+        CHECK(ended_named[4].first_step_origin == FirstStepOrigin::Zero);
+
+        const auto ended_all = hub.latest_of({}, /*include_ended=*/true);
+        for (const auto& v : ended_all)
+        {
+            if (v.participant == "LateMissed" || v.participant == "LateObs")
+            {
+                CHECK(v.first_step_origin == FirstStepOrigin::Unknown);
+            }
+            else
+            {
+                CHECK(v.first_step_origin == FirstStepOrigin::Zero);
+            }
+        }
+    }
+}
+
+TEST_CASE(control_hub_settle_state_classifier_and_wait_settled_mixed_orderings)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+
+    // 1. Direct unit checks for peer_settle_state / peer_settled_at / all_settled_at / any_waiting_at.
+    {
+        auto base = [&] {
+            LatestValues v;
+            v.participant = "P";
+            v.connected = true;
+            v.virtual_time = true;
+            v.step = 100ms;
+            v.sample_period = 100ms;
+            v.first_step_origin = FirstStepOrigin::Unknown;
+            return v;
+        };
+
+        // Branch 1: disconnected / real-time / step <= 0 / now < 0 -> Settled even with Unknown.
+        {
+            auto v = base();
+            v.connected = false;
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+        }
+        {
+            auto v = base();
+            v.virtual_time = false;
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+        }
+        {
+            auto v = base();
+            v.step = 0ms;
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+        }
+        {
+            auto v = base();
+            CHECK(peer_settle_state(v, SimTime{} - 1ms) == SettleState::Settled);
+        }
+
+        // Branch 2: live snapshot >= now -> Settled even with Unknown and unobserved first_step.
+        {
+            auto v = base();
+            v.snapshot = std::make_shared<const Snapshot>(Snapshot{at(905ms), 2, {}});
+            CHECK(peer_settle_state(v, at(905ms)) == SettleState::Settled);
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+            CHECK(peer_settle_state(v, at(1000ms)) == SettleState::Undetermined);
+        }
+
+        // Branch 3: observed first_step takes precedence over Unknown.
+        {
+            auto v = base();
+            v.first_step = at(805ms);
+            CHECK(peer_settle_state(v, at(900ms)) == SettleState::Settled);
+            CHECK(peer_settle_state(v, at(905ms)) == SettleState::Waiting);
+        }
+
+        // Branch 4 & 5: unobserved Unknown -> Undetermined; unobserved Zero -> Waiting/Settled.
+        {
+            const auto u = base();
+            auto z = base();
+            z.first_step_origin = FirstStepOrigin::Zero;
+            CHECK(peer_settle_state(u, at(900ms)) == SettleState::Undetermined);
+            CHECK(!peer_settled_at(u, at(900ms)));
+            CHECK(peer_settle_state(z, at(900ms)) == SettleState::Waiting);
+            CHECK(!peer_settled_at(z, at(900ms)));
+            CHECK(peer_settle_state(z, at(905ms)) == SettleState::Settled);
+            CHECK(peer_settled_at(z, at(905ms)));
+
+            CHECK(!all_settled_at({u}, at(900ms)));
+            CHECK(!any_waiting_at({u}, at(900ms)));
+            CHECK(!all_settled_at({u, z}, at(900ms)));
+            CHECK(any_waiting_at({u, z}, at(900ms)));
+            CHECK(any_waiting_at({z, u}, at(900ms)));
+            CHECK(!all_settled_at({u, z}, at(905ms)));
+            CHECK(!any_waiting_at({u, z}, at(905ms)));
+        }
+    }
+
+    // 2. Hub::wait_settled with Unknown-only, Waiting-only, Settled-only, and mixed peers in BOTH orderings.
+    Agent schema_agent;
+    schema_agent.output("x", [] { return 1.0; });
+    schema_agent.complete_schema();
+    const auto make_hello = [&](std::string name, std::string inc) {
+        PeerHello h;
+        h.participant = std::move(name);
+        h.incarnation = std::move(inc);
+        h.schema = schema_agent.schema();
+        h.max_pending = 4;
+        h.virtual_time = true;
+        h.step = 100ms;
+        h.sample_period = 100ms;
+        return h;
+    };
+
+    Hub hub;
+    hub.retain_incarnation_history("U");
+    CHECK(hub.expect_late_join("U"));
+    const auto uc = hub.agent_connected(make_hello("U", "u1"), std::make_shared<NoopLink>());
+    const auto wc = hub.agent_connected(make_hello("W", "w1"), std::make_shared<NoopLink>());
+    const auto sc = hub.agent_connected(make_hello("S", "s1"), std::make_shared<NoopLink>());
+    hub.agent_values(sc, Snapshot{at(1200ms), 1, {Value{1.0}}});
+
+    // Unknown-only returns false without blocking; Settled-only returns true.
+    CHECK(!hub.wait_settled({"U"}, at(900ms), 200ms));
+    CHECK(hub.wait_settled({"S"}, at(900ms), 200ms));
+    CHECK(!hub.wait_settled({"U", "S"}, at(900ms), 200ms));
+    CHECK(!hub.wait_settled({"S", "U"}, at(900ms), 200ms));
+
+    // Mixed {U, W}, {W, U}, and {} (all): waits ONLY for W, wakes immediately when W arrives,
+    // and returns false because U remains Undetermined.
+    const std::vector<std::pair<std::vector<std::string>, SimTime>> mixed_cases{
+        {{"U", "W"}, at(900ms)},
+        {{"W", "U"}, at(1000ms)},
+        {{}, at(1100ms)},
+    };
+    std::uint64_t w_seq = 0;
+    for (const auto& [order, target] : mixed_cases)
+    {
+        CHECK(!hub.wait_settled(order, target, 0ms));
+        CHECK(any_waiting_at(hub.latest_of(order), target));
+        CHECK(!all_settled_at(hub.latest_of(order), target));
+
+        std::thread deliver([&, seq = ++w_seq, target] {
+            std::this_thread::sleep_for(15ms);
+            hub.agent_values(wc, Snapshot{target, seq, {Value{2.0}}});
+        });
+        const bool settled = hub.wait_settled(order, target, scaled_timeout(2000ms));
+        deliver.join();
+        CHECK(!settled);
+        const auto after = hub.latest_of(order);
+        CHECK(!any_waiting_at(after, target));
+        CHECK(!all_settled_at(after, target));
+        CHECK(peer_settled_at(hub.latest_of({"W"}).front(), target));
+        CHECK(peer_settle_state(hub.latest_of({"U"}).front(), target) == SettleState::Undetermined);
+    }
+
+    // If U observes seq == 1 at 805ms (so U is Settled at 1200ms) while W is still Waiting at 1200ms,
+    // wait_settled keeps waiting for W and then returns true once W arrives.
+    {
+        std::thread deliver([&, seq = ++w_seq] {
+            std::this_thread::sleep_for(10ms);
+            hub.agent_values(uc, Snapshot{at(805ms), 1, {Value{3.0}}});
+            std::this_thread::sleep_for(15ms);
+            hub.agent_values(wc, Snapshot{at(1200ms), seq, {Value{4.0}}});
+        });
+        CHECK(hub.wait_settled({"U", "W"}, at(1200ms), scaled_timeout(2000ms)));
+        deliver.join();
+        CHECK(all_settled_at(hub.latest_of({"U", "W"}), at(1200ms)));
+    }
+}
