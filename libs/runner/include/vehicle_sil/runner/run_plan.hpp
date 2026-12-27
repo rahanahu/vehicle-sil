@@ -119,6 +119,9 @@ struct RunChoices
     std::string intent_faults_file{};
     /// Resolved executable path for vehicle_sil_can_bus_simulator (used only when merged faults are non-empty).
     std::filesystem::path can_bus_simulator_executable{};
+    /// Opt-in in-process detailed CAN bus simulation (arbitration & transmission time via CanBusSimulator).
+    /// Mutually exclusive with selective CAN `faults`.
+    bool detailed_can = false;
 };
 
 /// What the plan knows of one participant of the run beside its entry in the configuration: what
@@ -206,6 +209,8 @@ struct RunPlan
     std::vector<config::FaultEntry> faults{};
     /// Resolved executable path of vehicle_sil_can_bus_simulator (empty when `faults` is empty).
     std::filesystem::path can_bus_simulator_executable{};
+    /// Opt-in in-process detailed CAN bus simulation (RunChoices::detailed_can).
+    bool detailed_can = false;
 
     /// True only for a managed single-peer initial Run created by plan_individual_initial_run().
     bool individual_initial_start = false;

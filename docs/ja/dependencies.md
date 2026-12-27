@@ -235,7 +235,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | 0009 | `sil-kit-system-controller`（`launch_can_monitor.coordinated_sync` が起動する） | AddressSanitizer 有効時に、`WaitForFinalState()` が戻った直後に coordinated の peer が切断されると、`sil-kit-system-controller` が終了時に `stack-use-after-scope` で異常終了することがある |
 | 0010 | 仮想時間の同期をする participant（launcher のコントローラーと実行の ECU） | 同期している participant が抜けるのと同時に lifecycle を始めると、SIL Kit の時間同期のポリシーを共通のロックなしに読み書きする（データ競合。ThreadSanitizer が報告する） |
 | 0011 | 仮想時間の同期をして実行中シミュレーションへ途中参加する participant（および別参加者の参加時に初報済み・未実行のステップを保持している既存 participant） | 既存の peer が最初の正の 1 周期（`timePoint == duration`、例: 5 ms）を保持中に autonomous の participant が途中参加すると、その peer が除外されて 0 ms から開始し過去タイムスタンプのフレームを送るか、別 peer の後続提案（例: 10 ms）へ飛び越す。また、初報済み・未実行の peer を後から発見した参加者へ初報が再送されない |
-| 0012 | ネットワークシミュレーターをホストする participant（`vehicle_sil_can_bus_simulator` や任意の `INetworkSimulator` ホスト）、および peer の離脱と並行して宛先指定送信を行う participant | 別スレッドが `SimulatedNetworkRouter` 経由で送信している最中に模擬コントローラーを削除すると、宛先エンドポイントの解放後使用（use-after-free）が起きうる。`VAsioTransmitter` でも、切断したばかりの peer への宛先指定送信が安全に破棄されず `SilKitError` を投げる。そのため、模擬ネットワークの稼働中に動的な離脱を行うには、シミュレーターホストにパッチ適用済みの SIL Kit が必要 |
+| 0012 | ネットワークシミュレーターをホストする participant（`vehicle_sil_can_bus_simulator` や任意の `INetworkSimulator` ホスト）、および peer の離脱と並行して宛先指定送信を行う participant | 別スレッドが `SimulatedNetworkRouter` 経由で送信している最中に模擬コントローラーを削除すると、宛先エンドポイントの解放後使用（use-after-free）が起きうる。`VAsioTransmitter` でも、切断したばかりの peer への宛先指定送信が安全に破棄されず `SilKitError` を投げる。そのため、プロセス内 `detailed_can`（および模擬ネットワーク稼働中の動的な離脱）には、シミュレーターホストにパッチ適用済みの SIL Kit が必要 |
 
 `vehicle_sil_launch run` が立てる registry と、vehicle-sil のビルドで作った実行ファイルには、全部のパッチが適用されています。
 
@@ -671,7 +671,7 @@ required でない coordinated の participant が、この順になります。
 
 **vehicle-sil が必要とする理由**: ネットワークシミュレーターのワーカースレッド（非同期ステップハンドラーから `IEventProducer::Produce()` を呼ぶ場合など）がフレームを送っている最中に CAN participant が切断すると、上流の SIL Kit ではキュー済み I/O 送信が読む前に宛先エンドポイントが解放され、切断済み受信先に対して `SilKitError` が投げられ得ます。キュー済み送信が終わるまでエンドポイントを保持し、その送信器で一度登録されて削除された受信先だけを許容することで、無関係な不正な宛先を隠さずに動的離脱と同名再接続を扱えます。
 
-**未修正の外部シミュレーターの制限**: この修正は送信側およびシミュレーターホスト上で動作します。未修正の SIL Kit ビルドや未修正の外部ネットワークシミュレーターのバイナリでは、並行離脱時に元の解放後使用や例外送出が引き続き起こり得ます。
+**未修正の外部シミュレーターの制限**: この修正は送信側およびシミュレーターホスト上で動作します。未修正の SIL Kit ビルドや未修正の外部ネットワークシミュレーターのバイナリでは、並行離脱時に元の解放後使用や例外送出が引き続き起こり得ます。`vehicle-sil` はビルド時フラグ `VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX`（実行時は `can::silkit_supports_netsim_departure()`）を提供しており、プロセス内 `detailed_can` は自律モード・協調モードを問わず SIL Kit にこの修正がない場合にフェイルクローズで拒否されます。また、`CanBusSimulatorOptions::allow_dynamic_departure`（既定 `false`）はパッチ適用済みのプロセス内 `CanBusSimulator` でのみ許可され、未修正の SIL Kit や外部シミュレーターバイナリでは拒否され、世代を意識しない選択的 CAN 障害ルール（`CanFaultRule` / `faults`）との併用も明示的に拒否されます。従来の外部 `vehicle_sil_can_bus_simulator` 実行（`!faults.empty()`、`detailed_can == false`）は変更されません。
 
 **上流の再現テスト**: パッチ内の `Test_VAsioTransmitter`（有効な宛先、履歴あり・なしメッセージでの未登録宛先、ロガーあり・なしの切断済み宛先、同名再接続および重複再接続、送信器間の分離）と `Test_SimulatedNetworkRouter`（削除をまたぐキュー済み送信の生存期間、削除後の有効な操作、デストラクターで遅延解放をスキップする並行送信・追加・削除）。
 

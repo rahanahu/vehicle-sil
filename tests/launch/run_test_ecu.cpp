@@ -82,10 +82,21 @@
 //                           (Ecu::set_agent_options(); the first word of the behaviour)
 //   talk <network>          has the raw CAN network <network> (the name in its code) and sends one frame
 //                           there in every 10 ms step (may be given for several networks)
+//   talk-id <network> <hex_id> [std|ext] [len]
+//                           has the raw CAN network <network> and sends one frame with <hex_id>
+//                           (optional 0x prefix), format std|ext (default std if <= 0x7FF else ext),
+//                           and payload length 0..8 (default 8) carrying a monotonic 1-based
+//                           little-endian sequence number in every 10 ms step
+//   can-bitrate <network> <bps>
+//                           sets RawChannelOptions::port_bitrate to <bps> (> 0) for <network>
+//                           (calls SetBaudRate() at CommunicationReady)
 //   hear <network>          has the raw CAN network <network> and writes "<name>.heard" in its working
 //                           directory when the first frame arrives there
 //   hear-count <network>    has the raw CAN network <network> and exposes output "heard_frames" counting
 //                           each received CAN frame
+//   hear-log <network> <file>
+//                           has the raw CAN network <network> and atomically writes received frames as
+//                           "<timestamp_ns>,0x<hex_id>,<std|ext>,<len>,<seq>" lines to <file>
 //   j1939 <network> <address>  has the J1939 network <network> (the name in its code) with one node at
 //                           <address> (decimal, no NAME), which sends one message (PGN 0xFF20, to all)
 //                           in every 10 ms step (may be given for several networks)
@@ -121,6 +132,7 @@
 #include <shellapi.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -170,29 +182,98 @@ void vehicle_sil_test_ecu_step_entry(std::int64_t now_ms, std::int64_t u_value, 
 
 namespace {
 
+bool try_write_path_atomic(const std::filesystem::path& path, const std::string& content,
+                           std::string* error_out = nullptr) noexcept
+{
+    try
+    {
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+        static std::atomic<std::uint64_t> seq{0};
+        std::filesystem::path tmp = path;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(++seq);
+        bool wrote_ok = false;
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (out)
+            {
+                out.write(content.data(), static_cast<std::streamsize>(content.size()));
+                out.flush();
+                wrote_ok = static_cast<bool>(out);
+            }
+        }
+        if (!wrote_ok)
+        {
+            std::error_code remove_ec;
+            std::filesystem::remove(tmp, remove_ec);
+            if (error_out != nullptr)
+            {
+                *error_out = "failed to write temp file for " + vehicle_sil::process::utf8_from_path(path);
+            }
+            return false;
+        }
+#ifdef _WIN32
+        if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        {
+            const DWORD err = ::GetLastError();
+            std::error_code remove_ec;
+            std::filesystem::remove(tmp, remove_ec);
+            if (error_out != nullptr)
+            {
+                *error_out = "MoveFileExW failed (err=" + std::to_string(err) + ") for " +
+                             vehicle_sil::process::utf8_from_path(path);
+            }
+            return false;
+        }
+#else
+        std::error_code rename_ec;
+        std::filesystem::rename(tmp, path, rename_ec);
+        if (rename_ec)
+        {
+            std::error_code remove_ec;
+            std::filesystem::remove(tmp, remove_ec);
+            if (error_out != nullptr)
+            {
+                *error_out = "rename failed (" + rename_ec.message() + ") for " +
+                             vehicle_sil::process::utf8_from_path(path);
+            }
+            return false;
+        }
+#endif
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        if (error_out != nullptr)
+        {
+            try
+            {
+                *error_out = e.what();
+            }
+            catch (...)
+            {
+            }
+        }
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 void write_path_atomic(const std::filesystem::path& path, const std::string& content)
 {
-#ifdef _WIN32
-    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-    static std::atomic<std::uint64_t> seq{0};
-    std::filesystem::path tmp = path;
-    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(++seq);
+    std::string err;
+    if (!try_write_path_atomic(path, content, &err))
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.flush();
+        throw std::runtime_error(err.empty()
+                                     ? ("write_path_atomic failed for " + vehicle_sil::process::utf8_from_path(path))
+                                     : err);
     }
-#ifdef _WIN32
-    if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
-    {
-        throw std::runtime_error("MoveFileExW failed for " + vehicle_sil::process::utf8_from_path(path));
-    }
-#else
-    std::filesystem::rename(tmp, path);
-#endif
 }
 
 std::vector<std::string> utf8_command_line_args(int argc, char** argv)
@@ -542,8 +623,80 @@ public:
       name_(ecu.describe().name), peer_(dynamic_cast<vehicle_sil::Peer*>(&ecu))
     {
         std::ifstream in(name_ + ".behaviour");
+        std::string pending_word;
+        auto read_word = [&](std::string& out) -> bool {
+            if (!pending_word.empty())
+            {
+                out = std::move(pending_word);
+                pending_word.clear();
+                return true;
+            }
+            return static_cast<bool>(in >> out);
+        };
+        auto parse_hex_id = [](const std::string& text) -> std::uint64_t {
+            std::size_t pos = 0;
+            if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+            {
+                pos = 2;
+            }
+            if (pos >= text.size())
+            {
+                throw std::invalid_argument("talk-id: invalid hex CAN id \"" + text + "\"");
+            }
+            std::uint64_t value = 0;
+            for (; pos < text.size(); ++pos)
+            {
+                const char c = text[pos];
+                std::uint64_t digit = 0;
+                if (c >= '0' && c <= '9')
+                {
+                    digit = static_cast<std::uint64_t>(c - '0');
+                }
+                else if (c >= 'a' && c <= 'f')
+                {
+                    digit = static_cast<std::uint64_t>(10 + (c - 'a'));
+                }
+                else if (c >= 'A' && c <= 'F')
+                {
+                    digit = static_cast<std::uint64_t>(10 + (c - 'A'));
+                }
+                else
+                {
+                    throw std::invalid_argument("talk-id: invalid hex CAN id \"" + text + "\"");
+                }
+                if (value > (std::uint64_t{0xFFFF'FFFF'FFFF'FFFFULL} >> 4u))
+                {
+                    throw std::invalid_argument("talk-id: CAN id out of range \"" + text + "\"");
+                }
+                value = (value << 4u) | digit;
+            }
+            return value;
+        };
+        auto parse_u32_decimal = [](const std::string& text, const char* flag) -> std::uint32_t {
+            if (text.empty())
+            {
+                throw std::invalid_argument(std::string(flag) + ": missing unsigned integer");
+            }
+            std::uint64_t value = 0;
+            for (const char c : text)
+            {
+                if (c < '0' || c > '9')
+                {
+                    throw std::invalid_argument(std::string(flag) + ": invalid integer \"" + text + "\"");
+                }
+                value = value * 10u + static_cast<std::uint64_t>(c - '0');
+                if (value > 0xFFFF'FFFFULL)
+                {
+                    throw std::invalid_argument(std::string(flag) + ": integer out of range \"" + text + "\"");
+                }
+            }
+            return static_cast<std::uint32_t>(value);
+        };
+        std::vector<std::string> talk_nets;
+        std::vector<std::string> hear_nets;
+        std::vector<std::string> hear_count_nets;
         std::string word;
-        while (in >> word)
+        while (read_word(word))
         {
             if (word == "pid")
             {
@@ -685,7 +838,82 @@ public:
             {
                 std::string network;
                 in >> network;
-                talk_.push_back(can_channel(ecu, network));
+                talk_nets.push_back(std::move(network));
+            }
+            else if (word == "talk-id")
+            {
+                std::string network;
+                std::string id_text;
+                if (!(in >> network >> id_text))
+                {
+                    throw std::invalid_argument("talk-id: expected <network> <hex_id> [std|ext] [len]");
+                }
+                const std::uint64_t raw_id = parse_hex_id(id_text);
+                bool has_format = false;
+                vehicle_sil::can::IdFormat format = raw_id <= vehicle_sil::can::kMaxStandardId
+                                                        ? vehicle_sil::can::IdFormat::Standard
+                                                        : vehicle_sil::can::IdFormat::Extended;
+                std::uint8_t length = static_cast<std::uint8_t>(vehicle_sil::can::kMaxPayload);
+                std::string opt;
+                if (in >> opt)
+                {
+                    if (opt == "std")
+                    {
+                        format = vehicle_sil::can::IdFormat::Standard;
+                        has_format = true;
+                    }
+                    else if (opt == "ext")
+                    {
+                        format = vehicle_sil::can::IdFormat::Extended;
+                        has_format = true;
+                    }
+                    else if (opt.size() == 1 && opt[0] >= '0' && opt[0] <= '8')
+                    {
+                        length = static_cast<std::uint8_t>(opt[0] - '0');
+                        opt.clear();
+                    }
+                    else
+                    {
+                        pending_word = std::move(opt);
+                    }
+                }
+                if (has_format && pending_word.empty() && (in >> opt))
+                {
+                    if (opt.size() == 1 && opt[0] >= '0' && opt[0] <= '8')
+                    {
+                        length = static_cast<std::uint8_t>(opt[0] - '0');
+                    }
+                    else
+                    {
+                        pending_word = std::move(opt);
+                    }
+                }
+                const std::uint32_t max_id = format == vehicle_sil::can::IdFormat::Extended
+                                                 ? vehicle_sil::can::kMaxExtendedId
+                                                 : vehicle_sil::can::kMaxStandardId;
+                if (raw_id > max_id)
+                {
+                    throw std::invalid_argument("talk-id: CAN id out of range for format: " + id_text);
+                }
+                talk_ids_.push_back(TalkIdSpec{.network = std::move(network),
+                                               .id = static_cast<std::uint32_t>(raw_id),
+                                               .format = format,
+                                               .length = length});
+            }
+            else if (word == "can-bitrate")
+            {
+                std::string network;
+                std::string bps_text;
+                if (!(in >> network >> bps_text))
+                {
+                    throw std::invalid_argument("can-bitrate: expected <network> <bps>");
+                }
+                const std::uint32_t bps = parse_u32_decimal(bps_text, "can-bitrate");
+                if (bps == 0)
+                {
+                    throw std::invalid_argument("can-bitrate: bitrate must be > 0");
+                }
+                can_bitrates_[std::move(network)] = bps;
             }
             else if (word == "j1939")
             {
@@ -708,20 +936,25 @@ public:
             {
                 std::string network;
                 in >> network;
-                can_channel(ecu, network)->on_frame([this](const vehicle_sil::can::TimedFrame&) {
-                    if (!heard_)
-                    {
-                        heard_ = true;
-                        vehicle_sil::test::write_text_atomic(name_ + ".heard", "heard\n");
-                    }
-                });
+                hear_nets.push_back(std::move(network));
             }
             else if (word == "hear-count")
             {
                 std::string network;
                 in >> network;
                 ecu.output("heard_frames", &heard_frames_);
-                can_channel(ecu, network)->on_frame([this](const vehicle_sil::can::TimedFrame&) { ++heard_frames_; });
+                hear_count_nets.push_back(std::move(network));
+            }
+            else if (word == "hear-log")
+            {
+                std::string network;
+                std::string file;
+                if (!(in >> network >> file))
+                {
+                    throw std::invalid_argument("hear-log: expected <network> <file>");
+                }
+                hear_logs_.push_back(std::make_unique<HearLogSpec>(HearLogSpec{.network = std::move(network),
+                                                                               .file = std::move(file)}));
             }
             else if (word == "availability" || word == "availability-silent")
             {
@@ -896,6 +1129,59 @@ public:
             {
                 in >> gate_at_ >> gate_entered_file_ >> gate_release_file_;
             }
+        }
+        for (const std::string& network : talk_nets)
+        {
+            talk_.push_back(can_channel(ecu, network));
+        }
+        for (TalkIdSpec& spec : talk_ids_)
+        {
+            spec.channel = can_channel(ecu, spec.network);
+        }
+        for (const std::string& network : hear_nets)
+        {
+            can_channel(ecu, network)->on_frame([this](const vehicle_sil::can::TimedFrame&) {
+                if (!heard_)
+                {
+                    heard_ = true;
+                    vehicle_sil::test::write_text_atomic(name_ + ".heard", "heard\n");
+                }
+            });
+        }
+        for (const std::string& network : hear_count_nets)
+        {
+            can_channel(ecu, network)->on_frame([this](const vehicle_sil::can::TimedFrame&) { ++heard_frames_; });
+        }
+        for (const std::unique_ptr<HearLogSpec>& spec : hear_logs_)
+        {
+            HearLogSpec* const spec_ptr = spec.get();
+            can_channel(ecu, spec_ptr->network)->on_frame([spec_ptr](const vehicle_sil::can::TimedFrame& tf) {
+                std::uint64_t seq = 0;
+                const std::size_t n = std::min<std::size_t>(tf.frame.length, vehicle_sil::can::kMaxPayload);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    seq |= static_cast<std::uint64_t>(tf.frame.data[i]) << (8u * i);
+                }
+                char buf[96];
+                const int written = std::snprintf(
+                    buf, sizeof(buf), "%lld,0x%x,%s,%u,%llu\n",
+                    static_cast<long long>(vehicle_sil::to_ns(tf.time)),
+                    static_cast<unsigned>(tf.frame.id),
+                    tf.frame.format == vehicle_sil::can::IdFormat::Extended ? "ext" : "std",
+                    static_cast<unsigned>(tf.frame.length),
+                    static_cast<unsigned long long>(seq));
+                if (written > 0)
+                {
+                    const std::size_t count =
+                        std::min<std::size_t>(static_cast<std::size_t>(written), sizeof(buf) - 1);
+                    spec_ptr->content.append(buf, count);
+                    spec_ptr->dirty = true;
+                }
+            });
+        }
+        if (!hear_logs_.empty())
+        {
+            ecu.on_step([this](vehicle_sil::SimTime) { flush_hear_logs(/*final_flush=*/false); });
         }
         if (dump_coop_env_)
         {
@@ -1110,6 +1396,20 @@ public:
                 frame.data[0] = static_cast<std::uint8_t>(ticks_);
                 static_cast<void>(channel->send(frame));
             }
+            for (TalkIdSpec& spec : talk_ids_)
+            {
+                vehicle_sil::can::Frame frame;
+                frame.id = spec.id;
+                frame.format = spec.format;
+                frame.length = spec.length;
+                const std::uint64_t seq = ++spec.seq;
+                const std::size_t n = std::min<std::size_t>(spec.length, vehicle_sil::can::kMaxPayload);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    frame.data[i] = static_cast<std::uint8_t>((seq >> (8u * i)) & 0xFFu);
+                }
+                static_cast<void>(spec.channel->send(frame));
+            }
             for (vehicle_sil::j1939::Node* node : nodes_)
             {
                 const std::array<std::uint8_t, 1> data{static_cast<std::uint8_t>(ticks_)};
@@ -1162,6 +1462,13 @@ public:
     ~TestEcu()
     {
         watchers_->shutdown();
+        try
+        {
+            flush_hear_logs(/*final_flush=*/true);
+        }
+        catch (...)
+        {
+        }
         if (ran_ && linger_ > 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(linger_));
@@ -1387,18 +1694,93 @@ private:
     std::string aux_mode_{};
     double aux_lever_ = 0.0;
     double aux_valve_ = 0.0;
+    struct TalkIdSpec
+    {
+        std::string network;
+        std::uint32_t id = 0;
+        vehicle_sil::can::IdFormat format = vehicle_sil::can::IdFormat::Standard;
+        std::uint8_t length = 8;
+        vehicle_sil::can::RawChannel* channel = nullptr;
+        std::uint64_t seq = 0;
+    };
+
+    struct HearLogSpec
+    {
+        std::string network;
+        std::string file;
+        std::string content{};
+        bool dirty = false;
+    };
+
+    void flush_hear_logs(bool final_flush) noexcept
+    {
+        for (const std::unique_ptr<HearLogSpec>& spec : hear_logs_)
+        {
+            if (!spec->dirty)
+            {
+                continue;
+            }
+            std::filesystem::path path;
+            try
+            {
+                path = vehicle_sil::process::path_from_utf8(spec->file);
+                if (const std::filesystem::path parent = path.parent_path(); !parent.empty())
+                {
+                    std::error_code ec;
+                    std::filesystem::create_directories(parent, ec);
+                }
+            }
+            catch (...)
+            {
+                continue;
+            }
+            if (!final_flush)
+            {
+                // Never sleep or throw inside on_step(): if a transient file-replace error occurs
+                // (e.g. Windows sharing violation while the test driver reads), keep dirty = true
+                // so the next step retries immediately without losing any recorded lines.
+                if (try_write_path_atomic(path, spec->content))
+                {
+                    spec->dirty = false;
+                }
+                continue;
+            }
+            // After stepping ends (~TestEcu), perform bounded retries on transient replace failure.
+            for (int attempt = 0; attempt < 20; ++attempt)
+            {
+                if (try_write_path_atomic(path, spec->content))
+                {
+                    spec->dirty = false;
+                    break;
+                }
+                if (attempt + 1 < 20)
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+            }
+        }
+    }
+
     vehicle_sil::can::RawChannel* can_channel(vehicle_sil::Ecu& ecu, const std::string& network)
     {
         auto [it, inserted] = can_channels_.emplace(network, nullptr);
         if (inserted)
         {
-            it->second = &ecu.can(network);
+            vehicle_sil::can::RawChannelOptions opts;
+            if (const auto bit = can_bitrates_.find(network); bit != can_bitrates_.end())
+            {
+                opts.port_bitrate = bit->second;
+            }
+            it->second = &ecu.can(network, opts);
         }
         return it->second;
     }
 
     std::map<std::string, vehicle_sil::can::RawChannel*> can_channels_{};
+    std::map<std::string, std::uint32_t> can_bitrates_{};
     std::vector<vehicle_sil::can::RawChannel*> talk_{};
+    std::vector<TalkIdSpec> talk_ids_{};
+    std::vector<std::unique_ptr<HearLogSpec>> hear_logs_{};
     std::vector<vehicle_sil::j1939::Node*> nodes_{};
     bool heard_ = false;
     std::int64_t heard_frames_ = 0;

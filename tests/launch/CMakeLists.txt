@@ -830,3 +830,31 @@ if(TARGET vehicle_sil::simulation)
     _vehicle_sil_tell_ctest_timeout_factor(launch_can_assertions.${part})
   endforeach()
 endif()
+
+# End-to-end detailed CAN (in-process CanBusSimulator) real-Runner lifecycle and lifetime tests.
+if(TARGET vehicle_sil_launch_test_ecu)
+  add_executable(vehicle_sil_launch_detailed_can_test launch_detailed_can_test.cpp)
+  target_link_libraries(vehicle_sil_launch_detailed_can_test PRIVATE
+                        vehicle_sil::launch vehicle_sil::runner vehicle_sil::can_netsim vehicle_sil::can
+                        vehicle_sil::control vehicle_sil::core SilKit::SilKit vehicle_sil_test_support)
+  target_include_directories(vehicle_sil_launch_detailed_can_test PRIVATE
+                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/core/src
+                             ${PROJECT_SOURCE_DIR}/libs/launch/src
+                             ${PROJECT_SOURCE_DIR}/libs/process/src
+                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
+  vehicle_sil_target_defaults(vehicle_sil_launch_detailed_can_test)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_detailed_can_test)
+  add_dependencies(vehicle_sil_launch_detailed_can_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+  _vehicle_sil_scaled_ctest_timeout(_launch_detailed_can_timeout 300)
+  foreach(part IN ITEMS detailed_can_lifecycle_arbitration_and_timing
+                        detailed_can_sudden_death_optional_and_required
+                        detailed_can_guards_and_connection_lifetime)
+    add_test(NAME launch_detailed_can.${part}
+             COMMAND vehicle_sil_launch_detailed_can_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                     ${CMAKE_CURRENT_BINARY_DIR}/detailed_can $<TARGET_FILE:vehicle_sil_process_helper> ${part})
+    set_tests_properties(launch_detailed_can.${part} PROPERTIES LABELS "integration;launch;can"
+                         TIMEOUT ${_launch_detailed_can_timeout})
+    _vehicle_sil_tell_ctest_timeout_factor(launch_detailed_can.${part})
+  endforeach()
+endif()

@@ -119,6 +119,7 @@ runner::RunChoices run_choices(const RunRequest& request)
     {
         choices.intent_faults_file = request.origin.file;
     }
+    choices.detailed_can = request.intent.detailed_can;
     return choices;
 }
 

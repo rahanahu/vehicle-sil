@@ -4,6 +4,7 @@
 #include "vehicle_sil/runner/run_plan.hpp"
 
 #include "vehicle_sil/can_log/can_log.hpp"
+#include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
@@ -30,6 +31,10 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
         return false;
     }
     if (!plan.external_registry_uri.empty() || !plan.faults.empty() || !check.outside.empty())
+    {
+        return false;
+    }
+    if (plan.detailed_can && !can::silkit_supports_netsim_departure())
     {
         return false;
     }
@@ -279,6 +284,16 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     {
         plan.can_bus_simulator_executable = choices.can_bus_simulator_executable;
     }
+    plan.detailed_can = choices.detailed_can;
+    if (plan.detailed_can && !plan.faults.empty())
+    {
+        throw std::invalid_argument("plan_run: detailed_can cannot be combined with selective CAN fault rules");
+    }
+    if (plan.detailed_can && !can::silkit_supports_netsim_departure())
+    {
+        throw std::invalid_argument(
+            "plan_run: detailed_can requires patched SIL Kit with NetSim controller departure support");
+    }
     if (const scenario::Scenario* read = plan.scenario(); read != nullptr)
     {
         const std::span<const scenario::RecordedVariable> recordedForSampling =
@@ -392,6 +407,11 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     if (!input.fixed_config.faults.empty() || !choices.faults.empty())
     {
         throw std::invalid_argument("plan_individual_initial_run: CAN fault injection is not supported");
+    }
+    if (choices.detailed_can && !can::silkit_supports_netsim_departure())
+    {
+        throw std::invalid_argument(
+            "plan_individual_initial_run: detailed_can requires patched SIL Kit with NetSim controller departure support");
     }
     const config::ParticipantConfig& p = input.effective_participant;
     if (p.name.empty() || !p.enabled || p.manual || p.role != config::ParticipantRole::Ecu || !p.describe ||
@@ -540,6 +560,7 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     plan.control_server = control_server;
     plan.holds_before_start = choices.start_paused && control_server;
     plan.autonomous_batch_start = true;
+    plan.detailed_can = choices.detailed_can;
     plan.initial_working_directory = std::move(input.working_directory);
     plan.initial_mapped_variables = std::move(input.mapped_variables);
     plan.initial_inputs = std::move(input.initial_inputs);

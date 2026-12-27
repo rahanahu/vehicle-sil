@@ -608,6 +608,17 @@ The simulator warns only once per controller (it does not warn again, even if th
 
 `Reset()` cancels pending send requests. The controller's frames whose transmission has not started are dropped without going on the bus and counted (`rejected`), and each gets a `Canceled` transmit acknowledgement. The cancellation takes effect from the first step that starts after the simulator receives `Reset()` (frames whose transmission was resolved in an earlier step are delivered). The simulator's step at the same time as `Reset()` can run before or after the simulator receives `Reset()`, so a frame that would have started in that step can get either `Transmitted` or `Canceled`. After `Reset()`, the controller cannot send until it calls `Start()`.
 
+### Dynamic departure and fault-rule exclusion
+
+In-process detailed CAN simulation (`detailed_can`), dynamic departure, individual peer stop, and autonomous late-join under detailed CAN simulation are gated at both build time and runtime:
+
+| Mechanism | Contract |
+|---|---|
+| `VEHICLE_SIL_SILKIT_HAS_NETSIM_DEPARTURE_FIX` / `can::silkit_supports_netsim_departure()` | Build-time flag (defined `ON` only when SIL Kit Patch 0012 is applied, `OFF` on unpatched or external `SilKit::SilKit` builds), exposed at runtime by `can::silkit_supports_netsim_departure()`. |
+| In-process `detailed_can` fail-closed gate | In-process `detailed_can` (`plan_run`, `plan_individual_initial_run`, `RunCanSimulator`) fails closed whenever `can::silkit_supports_netsim_departure()` is `false`, regardless of autonomous vs coordinated mode (optional, manual, or bridge participants can still depart during coordinated runs). Classic external `vehicle_sil_can_bus_simulator` runs (`!faults.empty()`, `detailed_can == false`) remain unchanged. |
+| `CanBusSimulatorOptions::allow_dynamic_departure` (default `false`) | Opts in to dynamic departure and same-name rejoin during active detailed CAN simulation. Permitted **only** with the patched in-process `CanBusSimulator`; refused on unpatched SIL Kit builds and not supported with external simulator binaries (such as the standalone `vehicle_sil_can_bus_simulator`). |
+| Exclusion with `CanFaultRule` / `faults` | `allow_dynamic_departure` and in-process `detailed_can` are explicitly rejected when combined with generation-unaware selective CAN fault rules (`CanFaultRule` / `faults`), because rules match strictly by physical `(network, participant, optional controller)` name rather than peer generation. Static coordinated runs (`detailed_can = false`, `allow_dynamic_departure = false`) continue to support `CanFaultRule` / `faults` unchanged. |
+
 ### Selective communication fault injection (`CanFaultRule`, `--fault`)
 
 `CanBusSimulatorOptions::faults` (and `--fault` on `vehicle_sil_can_bus_simulator`) selectively suppresses CAN frame delivery on simulated networks over half-open wire-time intervals `[from, until)`.

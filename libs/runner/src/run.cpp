@@ -155,6 +155,7 @@
 // left for the caller is to end the process without the destructors of static objects (the thread
 // is inside SIL Kit): OutcomeClose::not_closed_ms.
 #include "runner_impl.hpp"
+#include "run_can_simulator.hpp"
 #include "time_commands_internal.hpp"
 
 #include "vehicle_sil/runner/detail/run_detail.hpp"
@@ -439,6 +440,17 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
     {
         return nullptr;
     }
+    if (plan_.detailed_can && plan_.faults.empty() && !plan_.can_networks.empty())
+    {
+        std::string can_sim_error;
+        if (!validate_in_process_can_simulator(ctx_.config, plan_.faults, plan_.can_networks,
+                                               plan_.autonomous_batch_start, can_sim_error))
+        {
+            outcome_.setup.error = std::move(can_sim_error);
+            discard_timeline();
+            return nullptr;
+        }
+    }
     if (plan_.record_can && (!plan_.timeline.empty() || plan_.live_can || plan_.control_server))
     {
         can_log::CanRingOptions can_opts;
@@ -468,6 +480,8 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         TimeCommands& commands;
         ~Detach() { commands.detach(); }
     } const detach{ctx_.commands};
+    const bool in_process_can_sim =
+        ctx_.plan.detailed_can && ctx_.plan.faults.empty() && !ctx_.plan.can_networks.empty();
     // The hub's tap and the scenario's thread end with the run, before the controller (whose
     // time the tap reads) and the transport go (declared after them); the thread first.
     struct EndSamples
@@ -522,6 +536,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     }
     std::string uri;
     std::string listened;
+    bool listen_on_network = false;
     const bool external_registry = !ctx_.plan.external_registry_uri.empty();
     try
     {
@@ -566,7 +581,8 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         c.participant_name = std::string(config::kControllerName);
         c.registry_uri = uri;
         // A registry that other computers may reach: they must reach the controller too.
-        c.listen_on_network = !is_loopback_registry_uri(listen);
+        listen_on_network = !is_loopback_registry_uri(listen);
+        c.listen_on_network = listen_on_network;
         if (ctx_.plan.individual_initial_start && !ctx_.config.participants.empty())
         {
             c.required_participants.push_back(ctx_.config.participants[0].name);
@@ -581,7 +597,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 }
             }
         }
-        if (fault_sim_.active())
+        if (fault_sim_.active() || in_process_can_sim)
         {
             c.required_participants.emplace_back(kFaultSimulatorName);
         }
@@ -707,11 +723,39 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         // The bridges of --connect first, each Running in SIL Kit before an ECU starts: a frame an
         // ECU sends before its bridge has joined would not reach the bus outside. A bridge does not
         // take part in the coordinated start (it runs in real time), so it does not hold it up.
+        const auto start_in_process_can_sim = [&]() -> bool {
+            if (!in_process_can_sim)
+            {
+                return true;
+            }
+            try
+            {
+                RunCanSimulatorOptions sim_opts;
+                sim_opts.participant_name = std::string(kFaultSimulatorName);
+                sim_opts.registry_uri = uri;
+                sim_opts.listen_on_network = listen_on_network;
+                sim_opts.time_step_ms = ctx_.plan.timing.time_step_ms;
+                sim_opts.can_networks = ctx_.plan.can_networks;
+                sim_opts.autonomous_batch_start = ctx_.plan.autonomous_batch_start;
+                sim_opts.controller_name = std::string(config::kControllerName);
+                connection->can_simulator = std::make_unique<RunCanSimulator>(std::move(sim_opts));
+                connection->can_simulator->start_async();
+                return true;
+            }
+            catch (const std::exception& e)
+            {
+                outcome_.setup.error =
+                    std::string(kFaultSimulatorName) + " could not be started: " + one_line(e.what());
+                out_.say(outcome_.setup.error);
+                return false;
+            }
+        };
         try
         {
             if (participants_.start_children(uri, RunParticipants::Which::Bridges) &&
                 start_.wait_for_bridges(*connection->controller) &&
                 fault_sim_.start(uri, participants_.ensure_socket_dir(), outcome_) &&
+                start_in_process_can_sim() &&
                 participants_.start_children(uri, RunParticipants::Which::Others))
             {
                 ctx_.controls.set_phase(Phase::Waiting);
@@ -853,6 +897,19 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         outcome_.scenario.can_log = can_log_;
     }
     participants_.finalize_initial_input_cleanup();
+    if (connection->can_simulator && outcome_.end.failed_participant == kFaultSimulatorName &&
+        outcome_.end.failure_reason.empty())
+    {
+        std::string reason = connection->can_simulator->step_error();
+        if (reason.empty())
+        {
+            reason = connection->can_simulator->start_error();
+        }
+        if (!reason.empty())
+        {
+            outcome_.end.failure_reason = one_line(std::move(reason));
+        }
+    }
     // From here on the connection is the closing thread's: nothing of it is named after this.
     try_notify(run_exception, [&] { close_connection(std::move(connection)); });
     if (run_exception)

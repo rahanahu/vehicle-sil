@@ -698,8 +698,10 @@ bool StrangerWait::look(const std::string& name, State state, std::chrono::stead
 
 void RunStart::tell_strangers(SimulationController& controller)
 {
+    const bool has_can_sim =
+        fault_sim_.active() || (ctx_.plan.detailed_can && ctx_.plan.faults.empty() && !ctx_.plan.can_networks.empty());
     std::vector<std::string> ours{std::string(config::kControllerName)};
-    if (fault_sim_.active())
+    if (has_can_sim)
     {
         ours.emplace_back(kFaultSimulatorName);
     }
@@ -984,7 +986,8 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
                     names += (names.empty() ? "" : ", ") + run.name;
                 }
             }
-            if (fault_sim_.active() &&
+            if ((fault_sim_.active() ||
+                 (ctx_.plan.detailed_can && ctx_.plan.faults.empty() && !ctx_.plan.can_networks.empty())) &&
                 std::find(missing.begin(), missing.end(), std::string(kFaultSimulatorName)) != missing.end())
             {
                 outcome_.fault_simulator_missing = true;
