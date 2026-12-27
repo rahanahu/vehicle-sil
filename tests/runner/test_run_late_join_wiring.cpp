@@ -47,6 +47,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2179,7 +2180,7 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
 
     const auto fail_attempt_with_bad_map = [&](WatchHarness& h, const ParticipantConfig& base_cfg,
                                                const std::filesystem::path& pid_file, const std::string& alias,
-                                               int exit_code) -> control::ConnectionId {
+                                               int exit_code) -> std::pair<control::ConnectionId, std::string> {
         const control::ConnectionId before_conn = latest_peer_conn(h.control.hub(), base_cfg.name);
         PeerStartRequest req;
         req.participant = base_cfg.name;
@@ -2193,6 +2194,7 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
         const long pid = vehicle_sil::test::read_pid(process::utf8_from_path(pid_file), 20s);
 
         control::ConnectionId seen_conn = 0;
+        std::string seen_inc;
         {
             HeldUnconfirmedPeer held(base_cfg.name, h.registry.uri);
             CHECK(eventually([&] { return held.comm_ready.load(std::memory_order_acquire); }, 15s));
@@ -2202,6 +2204,7 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
                     if (p.participant == base_cfg.name && p.connection_id != before_conn && !p.map_problems.empty())
                     {
                         seen_conn = p.connection_id;
+                        seen_inc = p.incarnation;
                         return true;
                     }
                 }
@@ -2213,7 +2216,7 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
         const PeerStartOutcome out = pending.wait_outcome(15s);
         CHECK(out.completion == PeerStartCompletion::Failed);
         CHECK(!out.reap_unconfirmed);
-        return seen_conn;
+        return {seen_conn, std::move(seen_inc)};
     };
 
     // Subcase A: Consecutive failed starts with variable_map_problems (attempt 1 -> attempt 2),
@@ -2235,11 +2238,11 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
         CHECK(h.stop_in_process_ecu(base, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
 
         // Attempt 1 & Attempt 2: both connect to Hub with bad maps and fail locally.
-        const control::ConnectionId conn1 = fail_attempt_with_bad_map(
+        const auto [conn1, inc1] = fail_attempt_with_bad_map(
             h, check.config->participants[0], dir.path / "attempt1.pid", "bad_map_1", 3);
-        const control::ConnectionId conn2 = fail_attempt_with_bad_map(
+        const auto [conn2, inc2] = fail_attempt_with_bad_map(
             h, check.config->participants[0], dir.path / "attempt2.pid", "bad_map_2", 4);
-        CHECK(conn1 != 0 && conn2 != 0 && conn2 != conn1);
+        CHECK(conn1 != 0 && conn2 != 0 && conn2 != conn1 && !inc1.empty() && !inc2.empty());
 
         // Attempt 3: fails immediately WITHOUT a new Hello -> must preserve conn2 exclusion.
         {
@@ -2296,9 +2299,9 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
         WatchThreadGuard watch_guard(h);
         CHECK(h.stop_in_process_ecu(base, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
 
-        const control::ConnectionId conn1 = fail_attempt_with_bad_map(
+        const auto [conn1, inc1] = fail_attempt_with_bad_map(
             h, check.config->participants[0], dir.path / "prior_fail.pid", "bad_prior_map", 3);
-        CHECK(conn1 != 0);
+        CHECK(conn1 != 0 && !inc1.empty());
 
         PeerStartRequest req;
         req.participant = "Base";
@@ -2357,8 +2360,9 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
 
         static_cast<void>(fail_attempt_with_bad_map(
             h, check.config->participants[0], dir.path / "fail_before_commit_1.pid", "bad_failed_alias_1", 3));
-        static_cast<void>(fail_attempt_with_bad_map(
-            h, check.config->participants[0], dir.path / "fail_before_commit_2.pid", "bad_failed_alias_2", 4));
+        const auto [prior_failed_conn, prior_failed_inc] = fail_attempt_with_bad_map(
+            h, check.config->participants[0], dir.path / "fail_before_commit_2.pid", "bad_failed_alias_2", 4);
+        CHECK(prior_failed_conn != 0 && !prior_failed_inc.empty());
 
         // Now commit a genuine mid-run start that has a broken variable mapping.
         PeerStartRequest commit_req;
@@ -2385,7 +2389,9 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
         finish_operator_stop_with_no_errors(h, watch_guard);
         base_committed->stop();
 
-        // Uncommitted slot tracking must have been cleared on commit.
+        // Uncommitted slot tracking must have been cleared on commit (both the prior failed
+        // identity and the committed generation must no longer be marked uncommitted).
+        CHECK(!h.participants.is_uncommitted_mid_run_peer(0, prior_failed_conn, prior_failed_inc));
         CHECK(!h.participants.is_uncommitted_mid_run_peer(0, committed_out.connection_id, committed_out.incarnation));
         CHECK(!h.outcome.participants[0].variable_map_problems.empty());
 
@@ -2406,4 +2412,187 @@ TEST_CASE(run_late_join_bounded_uncommitted_identity_transitions_and_post_succes
         });
         CHECK(has_map_error);
     }
+}
+
+TEST_CASE(run_late_join_reap_unconfirmed_excludes_post_failure_late_hello_maps)
+{
+    const TempDir dir("vsil_late_join_reap_unconfirmed_late_hello_");
+    const CheckReport check = make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby"));
+    const int short_stop_ms = static_cast<int>(scaled_timeout(200ms).count());
+    WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                   static_cast<int>(scaled_timeout(15s).count()), short_stop_ms);
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()}, "reap_unconfirmed_late_hello");
+    const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+    const std::string base_inc = std::string(h.participants.active_incarnation(0));
+
+    std::atomic<bool> hold_monitor_connected{false};
+    const vehicle_sil::detail::MonitorConnectedProbe monitor_probe =
+        [&hold_monitor_connected](const std::string& who, bool real_connected) {
+            if (who == "Base" && hold_monitor_connected.load(std::memory_order_acquire))
+            {
+                return true;
+            }
+            return real_connected;
+        };
+    vehicle_sil::detail::set_monitor_connected_probe(&monitor_probe);
+    struct ResetMonitorProbe
+    {
+        ~ResetMonitorProbe() { vehicle_sil::detail::set_monitor_connected_probe(nullptr); }
+    } const reset_probe;
+
+    WatchThreadGuard watch_guard(h);
+    CHECK(h.stop_in_process_ecu(base, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
+
+    // Restart previously-stopped enabled slot with invalid variable mapping; fail with
+    // reap_unconfirmed == true BEFORE any new Hub Hello arrives.
+    PeerStartRequest req;
+    req.participant = "Base";
+    ParticipantConfig bad_base = check.config->participants[0];
+    bad_base.command = helper_immediate_exit_cmd(3);
+    bad_base.variables.push_back(control::VariableMapping{
+        .name = "bad_unconfirmed_reap_alias",
+        .from = "nonexistent_var",
+    });
+    req.effective_participant = std::move(bad_base);
+
+    std::promise<PeerStartDecision> dec_p;
+    std::promise<PeerStartOutcome> done_p;
+    auto dec_f = dec_p.get_future();
+    auto done_f = done_p.get_future();
+    req.on_decision = [&](const PeerStartDecision& d) {
+        hold_monitor_connected.store(true, std::memory_order_release);
+        dec_p.set_value(d);
+    };
+    req.on_complete = [&](const PeerStartOutcome& o) { done_p.set_value(o); };
+    CHECK(h.controls.request_peer_start(std::move(req)).accepted_for_watch);
+
+    CHECK(dec_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+    CHECK(dec_f.get().accepted);
+    CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+    const PeerStartOutcome out = done_f.get();
+
+    watch_guard.join();
+    vehicle_sil::detail::set_monitor_connected_probe(nullptr);
+
+    CHECK(out.completion == PeerStartCompletion::Failed);
+    CHECK(out.reap_unconfirmed);
+    CHECK(watch_guard.watched.result.end == WatchEnd::Failed);
+    CHECK(h.outcome.participants[0].reap_unconfirmed);
+
+    // Simulate a late Hello from the unreaped child arriving before note_late_maps().
+    {
+        HeldUnconfirmedPeer late_base("Base", h.registry.uri);
+        CHECK(eventually([&] { return late_base.comm_ready.load(std::memory_order_acquire); }, 15s));
+        CHECK(eventually([&] {
+            for (const control::PeerInfo& p : h.control.hub().peers())
+            {
+                if (p.participant == "Base" && p.connection_id != base_conn && !p.map_problems.empty())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }, 15s));
+        late_base.stop();
+    }
+
+    h.note_late_maps();
+    CHECK(h.outcome.participants[0].variable_map_problems.empty());
+    static_cast<void>(h.watch.settle(*h.controller, watch_guard.watched));
+    const std::vector<Finding> findings = assess_run(h.outcome);
+    const bool has_error = std::any_of(findings.begin(), findings.end(),
+                                       [](const Finding& f) { return f.severity == Severity::Error; });
+    const bool has_map_finding = std::any_of(findings.begin(), findings.end(), [](const Finding& f) {
+        return f.code == "variable-map-not-applied";
+    });
+    CHECK(has_error);
+    CHECK(!has_map_finding);
+}
+
+TEST_CASE(run_late_join_paused_recovers_dropped_initial_probe)
+{
+    const TempDir dir("vsil_late_join_paused_reprobe_");
+    const CheckReport check = make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby-ready"));
+    WatchHarness h(check, dir.path, /*start_paused=*/true, std::nullopt,
+                   static_cast<int>(scaled_timeout(15s).count()),
+                   static_cast<int>(scaled_timeout(15s).count()));
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()}, "paused_reprobe");
+    CHECK(h.controller->wait_until_paused(scaled_timeout(15s)) == std::optional<SimTime>(SimTime{}));
+
+    WatchThreadGuard watch_guard(h);
+    auto pending = h.submit_start({.participant = "Standby"});
+    CHECK(pending.wait_decision(10s).accepted);
+
+    // Create Standby's ParticipantRuntime without AgentTransport so Hello is published BEFORE
+    // subscribing to the command topic (guaranteeing HubTransport::on_hello()'s initial Probe is
+    // dropped) while the simulation stays paused with zero steps.
+    constexpr std::uint64_t kSession = 0x23456789abcdef01ULL;
+    ParticipantRuntimeOptions standby_opts;
+    standby_opts.participant_name = "Standby";
+    standby_opts.registry_uri = h.registry.uri;
+    standby_opts.lifecycle_mode = LifecycleMode::Autonomous;
+    standby_opts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+    auto standby_rt = std::make_unique<ParticipantRuntime>(std::move(standby_opts));
+    standby_rt->set_step_handler([](SimTime, SimDuration) {});
+
+    auto& standby_part = standby_rt->participant();
+    const auto make_spec = [](const char* topic) {
+        return SilKit::Services::PubSub::PubSubSpec(topic, "application/vnd.vehicle-sil.control");
+    };
+    auto* hello_pub = standby_part.CreateDataPublisher("vehicle_sil.control.hello", make_spec("vehicle_sil.control.hello"), 1);
+    auto* submitted_pub =
+        standby_part.CreateDataPublisher("vehicle_sil.control.submitted", make_spec("vehicle_sil.control.submitted"), 0);
+
+    control::wire::Hello hello;
+    hello.participant = "Standby";
+    hello.session = kSession;
+    hello.virtual_time = true;
+    hello.step = 10ms;
+    control::wire::Bytes hello_bytes;
+    std::string why;
+    CHECK(control::wire::encode_hello(hello, hello_bytes, why));
+    hello_pub->Publish(SilKit::Util::Span<const std::uint8_t>(hello_bytes.data(), hello_bytes.size()));
+
+    CHECK(eventually([&] {
+        const auto l = h.transport->link("Standby");
+        return l && l->state == control_silkit::LinkState::Connected && !l->ready && l->connection_id != 0;
+    }, 15s));
+
+    // Subscribe to command topic AFTER on_hello() dropped its initial Probe, then bring Standby
+    // to Running while the controller stays paused (zero Step messages).
+    std::atomic<int> probes_seen{0};
+    standby_part.CreateDataSubscriber(
+        "vehicle_sil.control.command", make_spec("vehicle_sil.control.command"),
+        [&, submitted_pub](SilKit::Services::PubSub::IDataSubscriber*,
+                           const SilKit::Services::PubSub::DataMessageEvent& event) {
+            const std::span<const std::uint8_t> span(event.data.data(), event.data.size());
+            const auto msg = control::wire::addressed(span);
+            if (msg && msg->kind == control::wire::Kind::Probe && msg->session == kSession)
+            {
+                probes_seen.fetch_add(1, std::memory_order_release);
+                control::wire::Bytes ready_bytes;
+                control::wire::encode_session(control::wire::Kind::Ready, kSession, ready_bytes);
+                submitted_pub->Publish(SilKit::Util::Span<const std::uint8_t>(ready_bytes.data(), ready_bytes.size()));
+            }
+        });
+
+    std::thread standby_starter([&] { standby_rt->start(scaled_timeout(30s)); });
+    standby_starter.join();
+
+    // RunWatch + step_active_peer_start() must re-probe the unready paused link and commit Started.
+    const PeerStartOutcome out = pending.wait_outcome(15s);
+    CHECK(out.completion == PeerStartCompletion::Started);
+    CHECK(!out.reap_unconfirmed);
+    CHECK(out.connection_id != 0);
+    CHECK(!out.incarnation.empty());
+    CHECK(probes_seen.load(std::memory_order_acquire) >= 1);
+    CHECK(h.controller->time_state().paused);
+
+    finish_operator_stop_with_no_errors(h, watch_guard);
+    standby_rt->stop("done");
+    standby_rt.reset();
+    base->stop();
+    check_no_error_findings(h.outcome);
 }

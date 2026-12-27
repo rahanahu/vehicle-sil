@@ -544,8 +544,8 @@ private:
     std::vector<std::string> startup_incarnations_;
     /// Fixed-size per-slot latest failed/handed-over uncommitted Hub identity (at most 1 per slot).
     std::vector<std::optional<UncommittedMidRunPeer>> uncommitted_mid_run_peer_;
-    /// Fixed-size per-slot prior Hub identity captured at handover to also exclude a late Hello
-    /// arriving from the handed-over child after close_peer_ops() and before note_late_maps().
+    /// Fixed-size per-slot prior Hub identity captured at handover or unconfirmed-reap failure to
+    /// also exclude any late Hello arriving from an unreaped child before note_late_maps().
     std::vector<std::optional<UncommittedMidRunPeer>> handed_over_start_prior_;
     std::vector<std::optional<std::chrono::steady_clock::time_point>> optional_reap_deadlines_;
     bool close_on_sole_optional_exit_ = false;

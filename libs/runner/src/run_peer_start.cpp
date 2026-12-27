@@ -542,6 +542,11 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
         else
         {
             run.reap_unconfirmed = true;
+            if (slot < handed_over_start_prior_.size())
+            {
+                handed_over_start_prior_[slot] =
+                    UncommittedMidRunPeer{op.prior_hub_connection_id, op.prior_hub_incarnation};
+            }
         }
         active_start_op_.reset();
         return step;
