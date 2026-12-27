@@ -579,6 +579,10 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
     const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
+    if (new_incarnation)
+    {
+        ++entry.incarnation_generation;
+    }
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
         const bool was_connected = entry.info.connected;
@@ -1863,9 +1867,9 @@ bool Hub::with_live_connection(std::string_view participant, ConnectionId expect
     return true;
 }
 
-bool Hub::with_connected_peer(std::string_view participant, ConnectionId expected_connection,
-                              std::string_view expected_incarnation,
-                              const std::function<void(ConnectionId, std::string_view)>& fn) const
+bool Hub::with_connected_peer(
+    std::string_view participant, ConnectionId expected_connection, std::string_view expected_incarnation,
+    const std::function<void(ConnectionId, std::string_view, std::uint64_t)>& fn) const
 {
     if (participant.empty() || expected_connection == 0)
     {
@@ -1885,7 +1889,7 @@ bool Hub::with_connected_peer(std::string_view participant, ConnectionId expecte
     }
     if (fn)
     {
-        fn(entry.connection, entry.info.incarnation);
+        fn(entry.connection, entry.info.incarnation, entry.incarnation_generation);
     }
     return true;
 }

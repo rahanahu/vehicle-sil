@@ -767,10 +767,21 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                                             hub_matched = hub_->with_connected_peer(
                                                 req->participant, req->connection_id, req->incarnation,
                                                 [&](control::ConnectionId live_conn,
-                                                    std::string_view live_incarnation) {
+                                                    std::string_view live_incarnation,
+                                                    std::uint64_t live_generation) {
                                                     const std::string_view active_inc =
                                                         participants_.active_incarnation(*slot);
-                                                    if (!active_inc.empty() && active_inc != live_incarnation)
+                                                    // Managed children started mid-run always record
+                                                    // a non-empty active_incarnation(slot). An empty
+                                                    // active_inc applies only to a pre-start optional
+                                                    // child whose Hub hello had not arrived by
+                                                    // RunStart::note_control(); RunWatch never calls
+                                                    // Hub::forget_peer(), so that child stays on
+                                                    // generation 1 across same-incarnation reconnects
+                                                    // and any different-incarnation replacement has
+                                                    // generation >= 2.
+                                                    if ((!active_inc.empty() && active_inc != live_incarnation) ||
+                                                        (active_inc.empty() && live_generation != 1))
                                                     {
                                                         child_incarnation_mismatch = true;
                                                         return;
@@ -797,7 +808,19 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                                         }
                                         return processFailed;
                                     }
-                                    if (child_incarnation_mismatch)
+                                    if (const auto left = observe_left())
+                                    {
+                                        reject_and_release(PeerStopRejection::PrecedingFault,
+                                                           "required participant '" + left->name +
+                                                               "' already left the simulation");
+                                        return true;
+                                    }
+                                    if (global_stop_claimed() || !controller_running())
+                                    {
+                                        reject_and_release(PeerStopRejection::NotRunning,
+                                                           "the simulation is stopping or no longer Running");
+                                    }
+                                    else if (child_incarnation_mismatch)
                                     {
                                         reject_and_release(
                                             PeerStopRejection::ConnectionMismatch,

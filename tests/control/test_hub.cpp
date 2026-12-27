@@ -4333,28 +4333,35 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
     };
 
     // 1. Before any live sample arrives: with_connected_peer matches both explicit incarnation and
-    //    empty incarnation (connection_id-only), while with_live_connection still requires a live
-    //    sample and non-empty incarnation.
+    //    empty incarnation (connection_id-only), reports incarnation_generation == 1, while
+    //    with_live_connection still requires a live sample and non-empty incarnation.
     const ConnectionId c1 = hub.agent_connected(make_hello("inc-1"), std::make_shared<NoopLink>());
     CHECK(c1 != 0);
     {
         ConnectionId seen_conn = 0;
         std::string seen_inc;
-        CHECK(hub.with_connected_peer("Ecu", c1, "inc-1", [&](ConnectionId conn, std::string_view inc) {
-            seen_conn = conn;
-            seen_inc.assign(inc);
-        }));
+        std::uint64_t seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c1, "inc-1",
+                                      [&](ConnectionId conn, std::string_view inc, std::uint64_t gen) {
+                                          seen_conn = conn;
+                                          seen_inc.assign(inc);
+                                          seen_gen = gen;
+                                      }));
         CHECK_EQ(seen_conn, c1);
         CHECK(seen_inc == "inc-1");
+        CHECK_EQ(seen_gen, std::uint64_t{1});
 
         seen_conn = 0;
         seen_inc.clear();
-        CHECK(hub.with_connected_peer("Ecu", c1, "", [&](ConnectionId conn, std::string_view inc) {
+        seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c1, "", [&](ConnectionId conn, std::string_view inc, std::uint64_t gen) {
             seen_conn = conn;
             seen_inc.assign(inc);
+            seen_gen = gen;
         }));
         CHECK_EQ(seen_conn, c1);
         CHECK(seen_inc == "inc-1");
+        CHECK_EQ(seen_gen, std::uint64_t{1});
 
         bool live_called = false;
         CHECK(!hub.with_live_connection("Ecu", c1, "inc-1", [&] { live_called = true; }));
@@ -4365,7 +4372,7 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
     // connection_id, and mismatched non-empty incarnation.
     {
         bool called = false;
-        const auto mark = [&](ConnectionId, std::string_view) { called = true; };
+        const auto mark = [&](ConnectionId, std::string_view, std::uint64_t) { called = true; };
         CHECK(!hub.with_connected_peer("", c1, "", mark));
         CHECK(!hub.with_connected_peer("Other", c1, "", mark));
         CHECK(!hub.with_connected_peer("Ecu", 0, "", mark));
@@ -4379,49 +4386,91 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
     CHECK(hub.with_live_connection("Ecu", c1, "inc-1", [] {}));
     CHECK(!hub.with_live_connection("Ecu", c1, "", [] {}));
 
-    // 2. Same-generation reconnect: old connection rejected, new connection accepted even before a
-    //    post-reconnect sample arrives (both empty and explicit incarnation), while
-    //    with_live_connection still rejects until a post-reconnect sample arrives.
+    // 2. Same-generation reconnect (both after disconnect and direct): old connection rejected,
+    //    new connection accepted even before a post-reconnect sample arrives, and
+    //    incarnation_generation stays 1, while with_live_connection still rejects until a sample.
     hub.agent_disconnected(c1);
-    CHECK(!hub.with_connected_peer("Ecu", c1, "", [](ConnectionId, std::string_view) {}));
-    CHECK(!hub.with_connected_peer("Ecu", c1, "inc-1", [](ConnectionId, std::string_view) {}));
+    CHECK(!hub.with_connected_peer("Ecu", c1, "", [](ConnectionId, std::string_view, std::uint64_t) {}));
+    CHECK(!hub.with_connected_peer("Ecu", c1, "inc-1", [](ConnectionId, std::string_view, std::uint64_t) {}));
 
     const ConnectionId c2 = hub.agent_connected(make_hello("inc-1"), std::make_shared<NoopLink>());
     CHECK(c2 != 0 && c2 != c1);
-    CHECK(!hub.with_connected_peer("Ecu", c1, "", [](ConnectionId, std::string_view) {}));
-    CHECK(!hub.with_connected_peer("Ecu", c1, "inc-1", [](ConnectionId, std::string_view) {}));
+    CHECK(!hub.with_connected_peer("Ecu", c1, "", [](ConnectionId, std::string_view, std::uint64_t) {}));
+    CHECK(!hub.with_connected_peer("Ecu", c1, "inc-1", [](ConnectionId, std::string_view, std::uint64_t) {}));
     {
         ConnectionId seen_conn = 0;
         std::string seen_inc;
-        CHECK(hub.with_connected_peer("Ecu", c2, "", [&](ConnectionId conn, std::string_view inc) {
+        std::uint64_t seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c2, "", [&](ConnectionId conn, std::string_view inc, std::uint64_t gen) {
             seen_conn = conn;
             seen_inc.assign(inc);
+            seen_gen = gen;
         }));
         CHECK_EQ(seen_conn, c2);
         CHECK(seen_inc == "inc-1");
-        CHECK(hub.with_connected_peer("Ecu", c2, "inc-1", [](ConnectionId, std::string_view) {}));
+        CHECK_EQ(seen_gen, std::uint64_t{1});
+        CHECK(hub.with_connected_peer("Ecu", c2, "inc-1", [](ConnectionId, std::string_view, std::uint64_t) {}));
         CHECK(!hub.with_live_connection("Ecu", c2, "inc-1", [] {}));
     }
 
-    // 3. Different-generation replacement: stale connection and old incarnation rejected; new
-    //    connection reports the new incarnation to callers for child-generation verification.
+    const ConnectionId c2b = hub.agent_connected(make_hello("inc-1"), std::make_shared<NoopLink>());
+    CHECK(c2b != 0 && c2b != c2);
+    CHECK(!hub.with_connected_peer("Ecu", c2, "", [](ConnectionId, std::string_view, std::uint64_t) {}));
+    {
+        std::uint64_t seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c2b, "inc-1",
+                                      [&](ConnectionId, std::string_view, std::uint64_t gen) { seen_gen = gen; }));
+        CHECK_EQ(seen_gen, std::uint64_t{1});
+    }
+
+    // 3. Different-generation replacement and ABA: stale connection and old incarnation rejected;
+    //    new incarnation increments generation to 2, same-generation reconnect keeps 2, and ABA
+    //    back to "inc-1" increments generation to 3.
     const ConnectionId c3 = hub.agent_connected(make_hello("inc-2"), std::make_shared<NoopLink>());
-    CHECK(c3 != 0 && c3 != c2);
-    CHECK(!hub.with_connected_peer("Ecu", c2, "", [](ConnectionId, std::string_view) {}));
-    CHECK(!hub.with_connected_peer("Ecu", c3, "inc-1", [](ConnectionId, std::string_view) {}));
+    CHECK(c3 != 0 && c3 != c2b);
+    CHECK(!hub.with_connected_peer("Ecu", c2b, "", [](ConnectionId, std::string_view, std::uint64_t) {}));
+    CHECK(!hub.with_connected_peer("Ecu", c3, "inc-1", [](ConnectionId, std::string_view, std::uint64_t) {}));
     {
         ConnectionId seen_conn = 0;
         std::string seen_inc;
-        CHECK(hub.with_connected_peer("Ecu", c3, "", [&](ConnectionId conn, std::string_view inc) {
+        std::uint64_t seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c3, "", [&](ConnectionId conn, std::string_view inc, std::uint64_t gen) {
             seen_conn = conn;
             seen_inc.assign(inc);
+            seen_gen = gen;
         }));
         CHECK_EQ(seen_conn, c3);
         CHECK(seen_inc == "inc-2");
-        CHECK(hub.with_connected_peer("Ecu", c3, "inc-2", [](ConnectionId, std::string_view) {}));
+        CHECK_EQ(seen_gen, std::uint64_t{2});
+        CHECK(hub.with_connected_peer("Ecu", c3, "inc-2", [](ConnectionId, std::string_view, std::uint64_t) {}));
     }
 
-    // 4. Mutual exclusion under Hub::mutex_: a concurrent agent_disconnected(c3) blocks until
+    const ConnectionId c3b = hub.agent_connected(make_hello("inc-2"), std::make_shared<NoopLink>());
+    CHECK(c3b != 0 && c3b != c3);
+    {
+        std::uint64_t seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c3b, "inc-2",
+                                      [&](ConnectionId, std::string_view, std::uint64_t gen) { seen_gen = gen; }));
+        CHECK_EQ(seen_gen, std::uint64_t{2});
+    }
+
+    const ConnectionId c4 = hub.agent_connected(make_hello("inc-1"), std::make_shared<NoopLink>());
+    CHECK(c4 != 0 && c4 != c3b);
+    {
+        ConnectionId seen_conn = 0;
+        std::string seen_inc;
+        std::uint64_t seen_gen = 0;
+        CHECK(hub.with_connected_peer("Ecu", c4, "", [&](ConnectionId conn, std::string_view inc, std::uint64_t gen) {
+            seen_conn = conn;
+            seen_inc.assign(inc);
+            seen_gen = gen;
+        }));
+        CHECK_EQ(seen_conn, c4);
+        CHECK(seen_inc == "inc-1");
+        CHECK_EQ(seen_gen, std::uint64_t{3});
+    }
+
+    // 4. Mutual exclusion under Hub::mutex_: a concurrent agent_disconnected(c4) blocks until
     //    with_connected_peer returns, then invalidates subsequent calls immediately.
     std::promise<void> in_cb;
     auto in_cb_fut = in_cb.get_future();
@@ -4429,13 +4478,14 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
     auto disc_started_fut = disc_started.get_future();
     std::atomic<bool> disconnect_finished{false};
     std::thread disc_thread;
-    CHECK(hub.with_connected_peer("Ecu", c3, "", [&](ConnectionId conn, std::string_view inc) {
-        CHECK_EQ(conn, c3);
-        CHECK(inc == "inc-2");
+    CHECK(hub.with_connected_peer("Ecu", c4, "", [&](ConnectionId conn, std::string_view inc, std::uint64_t gen) {
+        CHECK_EQ(conn, c4);
+        CHECK(inc == "inc-1");
+        CHECK_EQ(gen, std::uint64_t{3});
         disc_thread = std::thread([&] {
             in_cb_fut.wait();
             disc_started.set_value();
-            hub.agent_disconnected(c3);
+            hub.agent_disconnected(c4);
             disconnect_finished.store(true, std::memory_order_release);
         });
         in_cb.set_value();
@@ -4444,5 +4494,5 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
     }));
     disc_thread.join();
     CHECK(disconnect_finished.load(std::memory_order_acquire));
-    CHECK(!hub.with_connected_peer("Ecu", c3, "", [](ConnectionId, std::string_view) {}));
+    CHECK(!hub.with_connected_peer("Ecu", c4, "", [](ConnectionId, std::string_view, std::uint64_t) {}));
 }

@@ -527,14 +527,17 @@ public:
                                             std::string_view expected_incarnation,
                                             const std::function<void()>& fn) const;
 
-    /// Invokes `fn(live_connection, live_incarnation)` under the hub's lock if and only if
-    /// `participant` is currently connected on `expected_connection` (non-zero) with a non-null
-    /// link and, when `expected_incarnation` is non-empty, matching incarnation. Does not require a
-    /// live sample on that connection. `fn` must be short, non-blocking, and must not call back
-    /// into the hub, transport, SIL Kit, I/O, or user callbacks.
+    /// Invokes `fn(live_connection, live_incarnation, incarnation_generation)` under the hub's lock
+    /// if and only if `participant` is currently connected on `expected_connection` (non-zero) with
+    /// a non-null link and, when `expected_incarnation` is non-empty, matching incarnation.
+    /// `incarnation_generation` starts at `1` on a peer entry's first hello, increments by `1` on
+    /// each different-incarnation replacement (including ABA), and stays unchanged across
+    /// same-incarnation reconnects (erased only if `forget_peer()` removes the peer entry). Does
+    /// not require a live sample on that connection. `fn` must be short, non-blocking, and must not
+    /// call back into the hub, transport, SIL Kit, I/O, or user callbacks.
     [[nodiscard]] bool with_connected_peer(
         std::string_view participant, ConnectionId expected_connection, std::string_view expected_incarnation,
-        const std::function<void(ConnectionId, std::string_view)>& fn) const;
+        const std::function<void(ConnectionId, std::string_view, std::uint64_t)>& fn) const;
 
     /// Publishes the run's frozen StartCatalog once (idempotent: a second call is ignored and
     /// returns false). Serialized with subscribe() under the Hub mutex; wakes waiting opt-in
@@ -710,6 +713,9 @@ private:
         std::deque<std::uint64_t> outbox; ///< seqs to send, in order
         bool sending = false;            ///< a thread is in AgentLink::send() for this peer
         std::uint64_t generation = 0;    ///< unique per entry: tells an entry made again after forget_peer() apart
+        /// Counts distinct incarnations seen for this peer entry: 1 on first hello, +1 on each
+        /// different-incarnation replacement (including ABA), unchanged on same-incarnation reconnect.
+        std::uint64_t incarnation_generation = 0;
     };
     struct Target
     {
