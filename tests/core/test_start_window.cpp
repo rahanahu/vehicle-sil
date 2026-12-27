@@ -3272,3 +3272,472 @@ TEST_CASE(autonomous_batch_start_tight_timeout_never_cooccurs_with_step_zero)
     }
     CHECK(timeout_count > 0);
 }
+
+namespace {
+
+struct ReadyToRunDelayGate
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released = false;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> holding{false};
+
+    void install(SimulationController& controller, std::chrono::milliseconds max_hold)
+    {
+        controller.runtime().set_peer_status_observer([this, max_hold](const std::string& name, const PeerStatus& st) {
+            if (name == "SimulationController" && st.state == orch::ParticipantState::ReadyToRun &&
+                !entered.exchange(true, std::memory_order_acq_rel))
+            {
+                std::unique_lock lock(mutex);
+                if (!released)
+                {
+                    holding.store(true, std::memory_order_release);
+                    cv.wait_for(lock, max_hold, [this] { return released; });
+                    holding.store(false, std::memory_order_release);
+                }
+            }
+        });
+    }
+
+    void release() noexcept
+    {
+        {
+            const std::lock_guard lock(mutex);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+struct UnblockReadyOnExit
+{
+    ReadyToRunDelayGate& gate;
+    ~UnblockReadyOnExit() { gate.release(); }
+};
+
+struct CancelJoinPeerOnExit
+{
+    std::atomic<bool>& cancel;
+    ParticipantRuntime* peer = nullptr;
+    std::thread* thread = nullptr;
+    ~CancelJoinPeerOnExit()
+    {
+        cancel.store(true, std::memory_order_release);
+        if (peer)
+        {
+            peer->wake_waiters();
+        }
+        if (thread && thread->joinable())
+        {
+            thread->join();
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_honors_give_up)
+{
+    // Once the start window releases complete_communication_ready(), SimulationController::start()
+    // must continue evaluating give_up() exclusively on the calling thread while the controller
+    // itself transitions through ReadyToRun -> Running, failing promptly with the exact give_up
+    // reason instead of ignoring give_up() until Running, without double completion, and allowing
+    // a clean subsequent startup with the same participant names.
+    const InProcessRegistry registry;
+    bool confirmed_post_release = false;
+    for (int attempt = 0; attempt < 5 && !confirmed_post_release; ++attempt)
+    {
+        ReadyToRunDelayGate ready_gate;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+        UnblockReadyOnExit unblock_ready{ready_gate};
+        controller.set_start_window([](const StartWindow&) {});
+        ready_gate.install(controller, scaled_timeout(2s));
+
+        std::atomic<int> steps_a{0};
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+
+        std::atomic<bool> cancel_peer{false};
+        std::thread ta([&] {
+            try
+            {
+                a.start(scaled_timeout(30s), [&] {
+                    return cancel_peer.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                });
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        CancelJoinPeerOnExit join_a{cancel_peer, &a, &ta};
+        CHECK(eventually([&] {
+            return a.state() == orch::ParticipantState::CommunicationInitialized &&
+                   controller.runtime().peer_status("A").state == orch::ParticipantState::CommunicationInitialized;
+        }, 30s));
+
+        const auto caller_thread_id = std::this_thread::get_id();
+        const auto begin = std::chrono::steady_clock::now();
+        const auto give_up_after = scaled_timeout(20ms);
+        const auto start_limit = scaled_timeout(30ms);
+        std::atomic<std::size_t> off_caller_calls{0};
+        std::size_t post_ready_calls = 0;
+        bool threw_start_timeout = false;
+        bool threw_runtime = false;
+        bool failed_while_holding_ready = false;
+        bool duplicate_complete_rejected = false;
+        std::string caught_message;
+
+        try
+        {
+            controller.start(start_limit, [&]() -> std::string {
+                if (std::this_thread::get_id() != caller_thread_id)
+                {
+                    off_caller_calls.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (ready_gate.entered.load(std::memory_order_acquire))
+                {
+                    ++post_ready_calls;
+                    if (std::chrono::steady_clock::now() - begin >= give_up_after)
+                    {
+                        return "late-stop";
+                    }
+                }
+                return {};
+            });
+        }
+        catch (const StartTimeoutError& ex)
+        {
+            threw_start_timeout = true;
+            caught_message = ex.what();
+        }
+        catch (const std::runtime_error& ex)
+        {
+            threw_runtime = true;
+            caught_message = ex.what();
+            failed_while_holding_ready = ready_gate.holding.load(std::memory_order_acquire);
+            duplicate_complete_rejected = !controller.runtime().complete_communication_ready();
+        }
+
+        ready_gate.release();
+
+        CHECK_EQ(off_caller_calls.load(), 0u);
+        if (!ready_gate.entered.load(std::memory_order_acquire))
+        {
+            // Pre-release timeout under heavy host contention before ReadyToRun was reached:
+            // verify 0 steps were released and retry to exercise the post-release window.
+            CHECK(threw_start_timeout);
+            CHECK_EQ(steps_a.load(), 0);
+            cancel_peer.store(true, std::memory_order_release);
+            a.wake_waiters();
+            ta.join();
+            a.stop("cleanup");
+            controller.stop("cleanup");
+            CHECK_EQ(steps_a.load(), 0);
+            continue;
+        }
+
+        confirmed_post_release = true;
+        CHECK(!threw_start_timeout);
+        CHECK(threw_runtime);
+        CHECK(post_ready_calls >= 1u);
+        CHECK(failed_while_holding_ready);
+        CHECK(duplicate_complete_rejected);
+        CHECK(caught_message.find("late-stop") != std::string::npos);
+
+        cancel_peer.store(true, std::memory_order_release);
+        a.wake_waiters();
+        ta.join();
+        a.stop("cleanup");
+        controller.stop("cleanup");
+    }
+    CHECK(confirmed_post_release);
+
+    // Subsequent normal startup with the same participant names succeeds cleanly at 0 ms.
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+        controller.set_start_window([](const StartWindow&) {});
+
+        std::atomic<int> steps_a{0};
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(eventually([&] { return steps_a.load() == 1; }, 30s));
+        a.stop("done");
+        controller.stop("done");
+    }
+}
+
+TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_enforces_deadline)
+{
+    // 1. When the start window has already committed complete_communication_ready() and the
+    //    controller's own ReadyToRun -> Running transition exceeds start()'s finite deadline with
+    //    no give_up predicate, start() must fail promptly with a post-release std::runtime_error
+    //    (specifically NOT StartTimeoutError, which is reserved for pre-release 0-step aborts).
+    const InProcessRegistry registry;
+    bool confirmed_post_release = false;
+    for (int attempt = 0; attempt < 5 && !confirmed_post_release; ++attempt)
+    {
+        ReadyToRunDelayGate ready_gate;
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+        UnblockReadyOnExit unblock_ready{ready_gate};
+        controller.set_start_window([](const StartWindow&) {});
+        ready_gate.install(controller, scaled_timeout(2s));
+
+        std::atomic<int> steps_a{0};
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        a.set_step_handler([&](SimTime, SimDuration) { ++steps_a; });
+
+        std::atomic<bool> cancel_peer{false};
+        std::thread ta([&] {
+            try
+            {
+                a.start(scaled_timeout(30s), [&] {
+                    return cancel_peer.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+                });
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        CancelJoinPeerOnExit join_a{cancel_peer, &a, &ta};
+        CHECK(eventually([&] {
+            return a.state() == orch::ParticipantState::CommunicationInitialized &&
+                   controller.runtime().peer_status("A").state == orch::ParticipantState::CommunicationInitialized;
+        }, 30s));
+
+        bool threw_start_timeout = false;
+        bool threw_runtime = false;
+        bool failed_while_holding_ready = false;
+        bool duplicate_complete_rejected = false;
+        std::string caught_message;
+        try
+        {
+            controller.start(scaled_timeout(30ms));
+        }
+        catch (const StartTimeoutError& ex)
+        {
+            threw_start_timeout = true;
+            caught_message = ex.what();
+        }
+        catch (const std::runtime_error& ex)
+        {
+            threw_runtime = true;
+            caught_message = ex.what();
+            failed_while_holding_ready = ready_gate.holding.load(std::memory_order_acquire);
+            duplicate_complete_rejected = !controller.runtime().complete_communication_ready();
+        }
+
+        ready_gate.release();
+
+        if (!ready_gate.entered.load(std::memory_order_acquire))
+        {
+            CHECK(threw_start_timeout);
+            CHECK_EQ(steps_a.load(), 0);
+            cancel_peer.store(true, std::memory_order_release);
+            a.wake_waiters();
+            ta.join();
+            a.stop("cleanup");
+            controller.stop("cleanup");
+            CHECK_EQ(steps_a.load(), 0);
+            continue;
+        }
+
+        confirmed_post_release = true;
+        CHECK(!threw_start_timeout);
+        CHECK(threw_runtime);
+        CHECK(failed_while_holding_ready);
+        CHECK(duplicate_complete_rejected);
+        CHECK(caught_message.find("the start was released, but 'SimulationController' did not reach Running within") !=
+              std::string::npos);
+
+        cancel_peer.store(true, std::memory_order_release);
+        a.wake_waiters();
+        ta.join();
+        a.stop("cleanup");
+        controller.stop("cleanup");
+    }
+    CHECK(confirmed_post_release);
+
+    // 2. Normal contrast: when the controller's ReadyToRun -> Running transition completes within
+    //    the start deadline, start() succeeds cleanly and pauses at 0 ms with steps == 1.
+    {
+        std::atomic<bool> ready_entered{false};
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+        controller.set_start_window([](const StartWindow&) {});
+        controller.runtime().set_peer_status_observer([&](const std::string& name, const PeerStatus& st) {
+            if (name == "SimulationController" && st.state == orch::ParticipantState::ReadyToRun &&
+                !ready_entered.exchange(true, std::memory_order_acq_rel))
+            {
+                std::this_thread::sleep_for(10ms);
+            }
+        });
+
+        std::atomic<int> steps_a{0};
+        std::atomic<std::int64_t> first_step_ns{-1};
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+        a.set_step_handler([&](SimTime now, SimDuration) {
+            std::int64_t expected = -1;
+            first_step_ns.compare_exchange_strong(expected, to_ns(now));
+            ++steps_a;
+        });
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(30s));
+        ta.join();
+        CHECK(ready_entered.load(std::memory_order_acquire));
+        CHECK(!controller.runtime().complete_communication_ready());
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(eventually([&] { return steps_a.load() == 1; }, 30s));
+        CHECK_EQ(first_step_ns.load(), 0);
+        a.stop("done");
+        controller.stop("done");
+    }
+}
+
+TEST_CASE(autonomous_batch_start_post_release_controller_ready_delay_no_limit_give_up_wakes_promptly)
+{
+    // When start() is called with kNoStartLimit (as Runner uses) and the controller itself stalls
+    // in ReadyToRun after committing complete_communication_ready(), give_up() must still run on
+    // the calling thread and end start() promptly with the exact give_up reason instead of hanging.
+    const InProcessRegistry registry;
+    ReadyToRunDelayGate ready_gate;
+    SimulationControllerOptions c;
+    c.registry_uri = registry.uri;
+    c.required_participants = {"A"};
+    c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+    c.autonomous_participants = true;
+    SimulationController controller(c);
+    UnblockReadyOnExit unblock_ready{ready_gate};
+    controller.set_start_window([](const StartWindow&) {});
+    ready_gate.install(controller, scaled_timeout(15s));
+
+    ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 5ms));
+    a.set_step_handler([](SimTime, SimDuration) {});
+
+    std::atomic<bool> cancel_peer{false};
+    std::thread ta([&] {
+        try
+        {
+            a.start(scaled_timeout(30s), [&] {
+                return cancel_peer.load(std::memory_order_acquire) ? std::string("cancelled") : std::string{};
+            });
+        }
+        catch (const std::exception&)
+        {
+        }
+    });
+    CancelJoinPeerOnExit join_a{cancel_peer, &a, &ta};
+    CHECK(eventually([&] {
+        return a.state() == orch::ParticipantState::CommunicationInitialized &&
+               controller.runtime().peer_status("A").state == orch::ParticipantState::CommunicationInitialized;
+    }, 30s));
+
+    std::atomic<bool> fire_give_up{false};
+    std::atomic<std::size_t> off_caller_calls{0};
+    std::atomic<bool> threw_start_timeout{false};
+    std::atomic<bool> threw_runtime{false};
+    std::atomic<bool> failed_while_holding_ready{false};
+    std::atomic<bool> duplicate_complete_rejected{false};
+    std::string caught_message;
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    std::thread starter([&] {
+        const auto caller_thread_id = std::this_thread::get_id();
+        try
+        {
+            controller.start(kNoStartLimit, [&]() -> std::string {
+                if (std::this_thread::get_id() != caller_thread_id)
+                {
+                    off_caller_calls.fetch_add(1, std::memory_order_relaxed);
+                }
+                return fire_give_up.load(std::memory_order_acquire)
+                           ? std::string("post-hold controller ReadyToRun timeout")
+                           : std::string{};
+            });
+        }
+        catch (const StartTimeoutError& ex)
+        {
+            threw_start_timeout.store(true, std::memory_order_release);
+            caught_message = ex.what();
+        }
+        catch (const std::runtime_error& ex)
+        {
+            threw_runtime.store(true, std::memory_order_release);
+            caught_message = ex.what();
+            failed_while_holding_ready.store(ready_gate.holding.load(std::memory_order_acquire),
+                                             std::memory_order_release);
+            duplicate_complete_rejected.store(!controller.runtime().complete_communication_ready(),
+                                              std::memory_order_release);
+        }
+        done.set_value();
+    });
+    struct UnblockAndJoinStarter
+    {
+        ReadyToRunDelayGate& gate;
+        SimulationController& ctrl;
+        std::atomic<bool>& fire;
+        std::thread* t = nullptr;
+        ~UnblockAndJoinStarter()
+        {
+            if (t && t->joinable())
+            {
+                fire.store(true, std::memory_order_release);
+                gate.release();
+                ctrl.runtime().wake_waiters();
+                t->join();
+            }
+        }
+    } join_starter{ready_gate, controller, fire_give_up, &starter};
+
+    CHECK(eventually([&] { return ready_gate.entered.load(std::memory_order_acquire); }, 30s));
+    fire_give_up.store(true, std::memory_order_release);
+    controller.runtime().wake_waiters();
+
+    const bool finished = future.wait_for(scaled_timeout(15s)) == std::future_status::ready;
+    if (!finished)
+    {
+        ready_gate.release();
+        controller.runtime().request_stop("watchdog");
+        controller.runtime().wake_waiters();
+    }
+    starter.join();
+    ready_gate.release();
+
+    CHECK(finished);
+    CHECK_EQ(off_caller_calls.load(), 0u);
+    CHECK(!threw_start_timeout.load());
+    CHECK(threw_runtime.load());
+    CHECK(failed_while_holding_ready.load());
+    CHECK(duplicate_complete_rejected.load());
+    CHECK(caught_message.find("post-hold controller ReadyToRun timeout") != std::string::npos);
+
+    cancel_peer.store(true, std::memory_order_release);
+    a.wake_waiters();
+    ta.join();
+    a.stop("cleanup");
+    controller.stop("cleanup");
+}

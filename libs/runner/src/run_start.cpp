@@ -174,6 +174,12 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
                                    config::waits_for_manual(ctx_.config));
         }
     }
+    else if (ctx_.holds() && !cancelled() && (scenario_.refused() || has_before_start_error))
+    {
+        // Bypassing the hold proceeds directly to releasing the start window so wait_for_start()
+        // can abort the started run; disarm pre-release hold-stop cancellation before release.
+        shared_.hold_released.store(true, std::memory_order_release);
+    }
 }
 
 namespace {
