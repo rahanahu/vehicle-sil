@@ -685,13 +685,15 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
 
 void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
 {
-    // The samples and peer disconnects before p (or <= p for settled participants when
-    // inclusive_p is true), by time; at one time samples precede disconnects, and within each kind
-    // entries follow the order of Scenario::participants.
+    // The samples and peer disconnects before p (or <= p for settled participants that are not
+    // shared with an active mixed watch whose other peer is unsettled, when inclusive_p is true),
+    // by time; at one time samples precede disconnects, and within each kind entries follow the
+    // order of Scenario::participants.
+    const std::vector<bool> can_consume_at_p =
+        inclusive_p ? consumable_participants_at(p) : std::vector<bool>{};
     const auto participant_time_eligible = [&](std::size_t participant, SimTime t) noexcept {
         return t < p ||
-               (inclusive_p && t == p && participant < settled_participants_at_p_.size() &&
-                settled_participants_at_p_[participant]);
+               (inclusive_p && t == p && participant < can_consume_at_p.size() && can_consume_at_p[participant]);
     };
     std::vector<TakenEvent> batch;
     for (std::size_t i = 0; i < samples_.size(); ++i)
@@ -789,7 +791,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
         for (const Watch& w : watches_)
         {
             const std::optional<SimTime> at = !w.opened ? std::optional<SimTime>(w.from) : w.until;
-            const bool watch_inc = inclusive_p && watch_participants_settled(w);
+            const bool watch_inc = inclusive_p && watch_participants_in_mask(scenario_, w, can_consume_at_p);
             if (at && (*at < p || (final_boundary && w.opened && *at == p) || (watch_inc && *at == p)))
             {
                 consider(*at);
@@ -1164,7 +1166,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                 {
                     continue;
                 }
-                if (inclusive_p && t == p && !watch_participants_settled(watches_[i]))
+                if (inclusive_p && t == p && !watch_participants_in_mask(scenario_, watches_[i], can_consume_at_p))
                 {
                     continue;
                 }
@@ -1192,7 +1194,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                 {
                     continue;
                 }
-                if (inclusive_p && t == p && !watch_participants_settled(watches_[i]))
+                if (inclusive_p && t == p && !watch_participants_in_mask(scenario_, watches_[i], can_consume_at_p))
                 {
                     continue;
                 }

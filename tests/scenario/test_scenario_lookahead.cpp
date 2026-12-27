@@ -1889,3 +1889,188 @@ TEST_CASE(scenario_tick_after_settle_omitted_participant_stays_strictly_before_p
     CHECK(engine.run().steps[0].status == StepStatus::Passed);
     CHECK(engine.run().steps[1].status == StepStatus::Passed);
 }
+
+TEST_CASE(scenario_mixed_settleable_and_unsettleable_watch_does_not_drop_settled_sample_at_p)
+{
+    // When an active multi-peer watch at p references both a settleable peer (Body) and an
+    // unsettleable peer (Door, e.g. AsSent with sample_period > step and no event at p),
+    // observe(p, false, true) must NOT consume Body@p while skipping watch evaluation:
+    // (A) hold_for_ms: 5 with Body glitch 0 -> 99 at 5ms must FAIL at 5ms (no silent false Passed).
+    // (B) within_ms: 5 with Body matching 1 at 5ms must PASS at 5ms (no false Timeout).
+    auto avail_vars = model_variables();
+    avail_vars[0].reports_availability = true;
+    avail_vars[0].availability = control::Availability::Active;
+    const ScenarioCatalog cat{
+        CatalogParticipant{"Body", "", 1ms, avail_vars},
+        CatalogParticipant{"Door", "", 1ms, avail_vars},
+    };
+
+    const auto make_snap = [](SimTime t, std::int64_t lvl, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = t;
+        snap->sequence = seq;
+        snap->values = {control::Value{lvl},           control::Value{std::int64_t{0}}, control::Value{std::int64_t{0}},
+                        control::Value{false},         control::Value{0.0},             control::Value{std::int64_t{0}},
+                        control::Value{std::int64_t{0}}, control::Value{false},         control::Value{0.0}};
+        return snap;
+    };
+    const auto make_avail = [](SimTime t, control::Availability st, std::uint64_t ver) {
+        auto a = std::make_shared<control::AvailabilitySnapshot>();
+        a->time = t;
+        a->version = ver;
+        a->states.assign(9, st);
+        a->since.assign(9, t);
+        return a;
+    };
+
+    struct SimplePort final : ScenarioPort
+    {
+        std::uint64_t next_ticket = 1;
+        std::map<std::uint64_t, std::pair<SimTime, std::vector<control::PeerWrite>>> saved{};
+        std::uint64_t write(std::vector<control::PeerWrite> writes_in, SimTime at_time) override
+        {
+            const std::uint64_t ticket = next_ticket++;
+            saved[ticket] = {at_time, std::move(writes_in)};
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            control::OperationResult op;
+            op.seq = ticket;
+            if (const auto it = saved.find(ticket); it != saved.end())
+            {
+                op.request.at = it->second.first;
+                op.request.writes = it->second.second;
+                op.targets.push_back(control::TargetResult{"Body", control::TargetStatus::Applied, it->second.first,
+                                                           false, "",
+                                                           static_cast<std::uint32_t>(it->second.second.size())});
+            }
+            return op;
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+    };
+
+    // Subcase A: hold_for_ms: 5 with Body.level glitching 0 -> 99 at 5ms (Door has no event at 5ms).
+    {
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "samples: as_sent\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    hold_for_ms: 5\n"
+            "    expect:\n"
+            "      Body.level: 0\n"
+            "      Door.level: { availability: active }\n"
+            "  - after_ms: 1\n"
+            "    set:\n"
+            "      Body.level: 80\n",
+            cat);
+
+        SimplePort port;
+        ScenarioEngine engine(s, 1ms, port);
+        EnginePeer peer;
+        peer.connected = true;
+        peer.schema = avail_vars;
+        peer.first_step = at(0ms);
+        engine.begin({peer, peer});
+
+        engine.availability(1, make_avail(at(0ms), control::Availability::Active, 1));
+        engine.sample(1, make_snap(at(0ms), 0, 1));
+        for (std::int64_t ms = 0; ms < 5; ++ms)
+        {
+            const auto t = SimTime{} + std::chrono::milliseconds(ms);
+            engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+            CHECK(!engine.tick_begin(t).has_value());
+            CHECK(!engine.over());
+        }
+
+        // At p = 5ms: Body is settled (glitch 99!), Door is unsettleable (omitted from settled_only_body).
+        const auto req5 = engine.tick_begin(at(5ms));
+        CHECK(req5.has_value());
+        engine.sample(0, make_snap(at(5ms), 99, 6));
+        const std::vector<std::size_t> settled_only_body{0};
+        ScenarioEngine::SettleRequest next_req;
+        CHECK(!engine.tick_after_settle(at(5ms), &next_req, &settled_only_body));
+        CHECK(!next_req.needed());
+
+        // At p = 6ms: Body@5ms (99) MUST still be observed and fail Step 0 at 5ms (no silent false Passed!).
+        engine.sample(0, make_snap(at(6ms), 0, 7));
+        CHECK(!engine.tick_begin(at(6ms)).has_value());
+        CHECK(engine.over());
+        CHECK(engine.run().status == ScenarioStatus::Failed);
+        CHECK(engine.run().steps[0].status == StepStatus::Failed);
+        CHECK(engine.run().steps[0].at == std::optional<SimTime>(at(5ms)));
+    }
+
+    // Subcase B: within_ms: 5 with Body.level matching 1 at 5ms (Door has no event at 5ms).
+    {
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "samples: as_sent\n"
+            "inputs:\n"
+            "  Body.level:\n"
+            "    dither: { triangle: { amplitude: 2, period_ms: 8 } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set:\n"
+            "      Body.level: 10\n"
+            "  - at_ms: 0\n"
+            "    within_ms: 5\n"
+            "    expect:\n"
+            "      Body.level: 1\n"
+            "      Door.level: { availability: active }\n"
+            "  - after_ms: 0\n"
+            "    set:\n"
+            "      Body.level: 80\n",
+            cat);
+
+        SimplePort port;
+        ScenarioEngine engine(s, 1ms, port);
+        EnginePeer peer;
+        peer.connected = true;
+        peer.schema = avail_vars;
+        peer.first_step = at(0ms);
+        engine.begin({peer, peer});
+
+        engine.availability(1, make_avail(at(0ms), control::Availability::Active, 1));
+        engine.sample(1, make_snap(at(0ms), 0, 1));
+        for (std::int64_t ms = 0; ms < 5; ++ms)
+        {
+            const auto t = SimTime{} + std::chrono::milliseconds(ms);
+            engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+            if (const auto req = engine.tick_begin(t); req.has_value())
+            {
+                const std::vector<std::size_t> settled_only_body{0};
+                CHECK(!engine.tick_after_settle(t, nullptr, &settled_only_body));
+            }
+            CHECK(!engine.over());
+        }
+
+        // At p = 5ms: Body is settled (matches 1!), Door is unsettleable.
+        const auto req5 = engine.tick_begin(at(5ms));
+        CHECK(req5.has_value());
+        engine.sample(0, make_snap(at(5ms), 1, 6));
+        const std::vector<std::size_t> settled_only_body{0};
+        ScenarioEngine::SettleRequest next_req;
+        CHECK(!engine.tick_after_settle(at(5ms), &next_req, &settled_only_body));
+        CHECK(!next_req.needed());
+
+        // At p = 6ms..8ms: Body@5ms (1) MUST still be observed and PASS Step 1 at 5ms (no false Timeout!).
+        for (std::int64_t ms = 6; ms <= 9 && !engine.over(); ++ms)
+        {
+            const auto t = SimTime{} + std::chrono::milliseconds(ms);
+            engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
+            if (const auto req = engine.tick_begin(t); req.has_value())
+            {
+                const std::vector<std::size_t> settled_only_body{0};
+                (void)engine.tick_after_settle(t, nullptr, &settled_only_body);
+            }
+        }
+        CHECK(engine.over());
+        CHECK(engine.run().status == ScenarioStatus::Passed);
+        CHECK(engine.run().steps[1].status == StepStatus::Passed);
+        CHECK(engine.run().steps[1].at == std::optional<SimTime>(at(5ms)));
+        CHECK(engine.run().steps[1].end == std::optional<SimTime>(at(7ms)));
+    }
+}

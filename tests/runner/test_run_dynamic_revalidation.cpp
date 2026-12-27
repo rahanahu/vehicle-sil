@@ -3347,7 +3347,9 @@ TEST_CASE(runner_scenario_as_sent_late_join_unknown_first_step_at_p_passes_deter
     const auto res = events.wait_result(1, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res.has_value());
     CHECK(res->status == ScenarioStatus::Passed);
+    CHECK(res->start_at == std::optional<SimTime>(SimTime{} + 1ms));
     CHECK(res->steps[0].status == StepStatus::Passed);
+    CHECK(res->steps[0].at == std::optional<SimTime>(SimTime{} + 11ms));
     CHECK(res->steps[1].status == StepStatus::Passed);
     CHECK_EQ(a_level.load(), std::int64_t{80});
 

@@ -755,7 +755,10 @@ private:
     [[nodiscard]] bool has_write_in_window(SimTime from_exclusive, SimTime to_inclusive) const;
     [[nodiscard]] SettleRequest collect_settle_request(SimTime p) const;
     [[nodiscard]] bool watch_participants_settled(const Watch& watch) const noexcept;
-    [[nodiscard]] bool has_settled_ready_watch_at(SimTime p) const noexcept;
+    [[nodiscard]] static bool watch_participants_in_mask(const Scenario& scenario, const Watch& watch,
+                                                         const std::vector<bool>& mask) noexcept;
+    [[nodiscard]] std::vector<bool> consumable_participants_at(SimTime p) const;
+    [[nodiscard]] bool has_settled_ready_watch_at(SimTime p) const;
     void judge(SimTime p, bool inclusive = false);
     void judge_write(const Write& write, const std::optional<control::OperationResult>& result, SimTime p);
     void observe(SimTime p, bool final_boundary = false, bool inclusive_p = false);

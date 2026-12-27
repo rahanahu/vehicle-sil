@@ -1496,25 +1496,29 @@ bool RunScenario::settle_for_tick(SimulationController& controller, const scenar
 
     // A participant has a genuine step-p completion barrier via Hub::wait_settled only when:
     // - it is already disconnected (cannot emit at p), OR
-    // - it is a virtual-time peer with a known first step that either has no SIL Kit step at p or
-    //   schedules a ValueSample at p (which also orders AvailabilitySnapshot(p) before ValueSample(p)),
-    // - OR its first_step is unknown (FirstStepOrigin::Unknown) under EveryStep (where waiting is
-    //   impossible and the engine must deterministically report scenario-first-step-unobserved).
+    // - it is a virtual-time peer with a known first step (for FirstStepOrigin::Unknown, already
+    //   strictly earlier than p so p == first_step is timing-invariant regardless of whether seq=1
+    //   arrived before latest_of) that either has no SIL Kit step at p or schedules a ValueSample
+    //   at p (which also orders AvailabilitySnapshot(p) before ValueSample(p)), OR
+    // - its first_step is unknown (or >= p under FirstStepOrigin::Unknown) under EveryStep (where
+    //   waiting is impossible and the engine must deterministically report
+    //   scenario-first-step-unobserved).
     // Under AsSent, a connected peer that runs step p without scheduling a ValueSample
-    // (sample_period > step) or has FirstStepOrigin::Unknown has NO Hub step-p barrier and must
-    // remain strictly < p until the next controller tick.
+    // (sample_period > step) or has FirstStepOrigin::Unknown with first_step unobserved / >= p has
+    // NO timing-invariant Hub step-p barrier and must remain strictly < p until the next tick.
     const auto has_step_barrier = [p, samples = sc.samples](const control::LatestValues& peer) noexcept -> bool {
         if (!peer.connected)
-        {
-            return true;
-        }
-        if (peer.snapshot && peer.snapshot->time >= p)
         {
             return true;
         }
         if (!peer.virtual_time || peer.step <= SimDuration::zero())
         {
             return false;
+        }
+        if (peer.first_step_origin == control::FirstStepOrigin::Unknown &&
+            (!peer.first_step || *peer.first_step >= p))
+        {
+            return samples == scenario::ScenarioSamples::EveryStep;
         }
         std::optional<SimTime> eff_first = peer.first_step;
         if (!eff_first && peer.first_step_origin == control::FirstStepOrigin::Zero)

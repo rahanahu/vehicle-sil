@@ -1124,6 +1124,34 @@ ScenarioEngine::SettleRequest ScenarioEngine::collect_settle_request(SimTime p) 
     return req;
 }
 
+bool ScenarioEngine::watch_participants_in_mask(const Scenario& scenario, const Watch& watch,
+                                                const std::vector<bool>& mask) noexcept
+{
+    if (watch.step >= scenario.steps.size())
+    {
+        return true;
+    }
+    const auto allowed = [&](std::size_t participant) noexcept {
+        return participant < mask.size() && mask[participant];
+    };
+    const ScenarioStep& step = scenario.steps[watch.step];
+    for (const ScenarioCondition& cond : step.conditions)
+    {
+        if (!allowed(scenario.variables[cond.variable].participant))
+        {
+            return false;
+        }
+        for (const ScenarioComparison& comp : cond.all)
+        {
+            if (comp.rhs_variable && !allowed(scenario.variables[*comp.rhs_variable].participant))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool ScenarioEngine::watch_participants_settled(const Watch& watch) const noexcept
 {
     if (watch.step >= scenario_.steps.size())
@@ -1151,11 +1179,64 @@ bool ScenarioEngine::watch_participants_settled(const Watch& watch) const noexce
     return true;
 }
 
-bool ScenarioEngine::has_settled_ready_watch_at(SimTime p) const noexcept
+std::vector<bool> ScenarioEngine::consumable_participants_at(SimTime p) const
 {
+    std::vector<bool> can = settled_participants_at_p_;
+    if (can.size() < scenario_.participants.size())
+    {
+        can.resize(scenario_.participants.size(), false);
+    }
+    // Fixed-point closure: if any active undecided watch at `p` references an unsettled (or
+    // blocked) participant, do not consume ANY of that watch's participants' `t == p` events so
+    // `observe(p + tick)` still sees the settled peer's `t == p` event and evaluates the watch.
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (const Watch& w : watches_)
+        {
+            if (w.step >= run_.steps.size() || w.step >= scenario_.steps.size())
+            {
+                continue;
+            }
+            if (w.from > p || (w.until && p > *w.until))
+            {
+                continue;
+            }
+            if (watch_participants_in_mask(scenario_, w, can))
+            {
+                continue;
+            }
+            const auto block = [&](std::size_t participant) {
+                if (participant < can.size() && can[participant])
+                {
+                    can[participant] = false;
+                    changed = true;
+                }
+            };
+            const ScenarioStep& step = scenario_.steps[w.step];
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                block(scenario_.variables[cond.variable].participant);
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (comp.rhs_variable)
+                    {
+                        block(scenario_.variables[*comp.rhs_variable].participant);
+                    }
+                }
+            }
+        }
+    }
+    return can;
+}
+
+bool ScenarioEngine::has_settled_ready_watch_at(SimTime p) const
+{
+    const std::vector<bool> can = consumable_participants_at(p);
     for (const Watch& w : watches_)
     {
-        if (w.step >= run_.steps.size() || !watch_participants_settled(w))
+        if (w.step >= run_.steps.size() || !watch_participants_in_mask(scenario_, w, can))
         {
             continue;
         }
@@ -1443,9 +1524,14 @@ bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle,
                     if (idx < settled_participants_at_p_.size())
                     {
                         settled_participants_at_p_[idx] = true;
+                        settled_at_now_ = true;
                     }
                 }
-                settled_can_at_p_ = settled_can_at_p_ || more.can;
+                if (more.can)
+                {
+                    settled_can_at_p_ = true;
+                    settled_at_now_ = true;
+                }
                 continue;
             }
         }
