@@ -1782,6 +1782,23 @@ bool ParticipantRuntime::clear_disconnected_peer_status(const std::string& parti
     {
         return false;
     }
+    bool had_record = false;
+    std::optional<orch::ParticipantState> old_state;
+    std::chrono::system_clock::time_point old_enter_time{};
+    {
+        const std::lock_guard lock(peers_mutex_);
+        const auto it = peers_.find(participant_name);
+        if (it != peers_.end())
+        {
+            if (it->second.must_stay_running || (it->second.status.state && !has_finished(it->second.status)))
+            {
+                return false;
+            }
+            had_record = true;
+            old_state = it->second.status.state;
+            old_enter_time = it->second.enter_time;
+        }
+    }
     // Never invoke SIL Kit monitor queries while holding peers_mutex_.
     if (!is_peer_disconnected_confirmed(participant_name))
     {
@@ -1792,13 +1809,17 @@ bool ParticipantRuntime::clear_disconnected_peer_status(const std::string& parti
         const auto it = peers_.find(participant_name);
         if (it == peers_.end())
         {
-            return true;
+            return !had_record;
         }
-        if (it->second.must_stay_running || is_running(it->second.status))
+        if (it->second.must_stay_running || (it->second.status.state && !has_finished(it->second.status)))
         {
             return false;
         }
-        if (!it->second.status.state.has_value() && it->second.enter_time == std::chrono::system_clock::time_point{})
+        if (!had_record || it->second.status.state != old_state || it->second.enter_time != old_enter_time)
+        {
+            return false;
+        }
+        if (!it->second.status.state && it->second.enter_time == std::chrono::system_clock::time_point{})
         {
             return true;
         }

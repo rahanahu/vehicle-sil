@@ -429,11 +429,13 @@ public:
     /// with the same name. Strict precondition: caller MUST invoke ONLY after OS child reaping and
     /// `is_peer_disconnected_confirmed(participant_name)` have succeeded, and strictly BEFORE
     /// spawning the next generation (never from inside `is_peer_disconnected_confirmed()`).
-    /// Queries SIL Kit disconnect confirmation outside `peers_mutex_`, refuses empty, self,
-    /// active/running, monitor-connected, or still-required (`must_stay_running`) peers without
-    /// touching any other peer's state or obligations, resets only `participant_name`'s cached
-    /// `PeerStatus` and `enter_time`, bumps `peer_generation_`, and notifies `peers_cv_` when
-    /// non-empty state was cleared. Returns true if cleared, already empty, or absent.
+    /// Snapshots `PeerRecord` under `peers_mutex_`, queries SIL Kit disconnect confirmation
+    /// outside `peers_mutex_`, and re-validates under `peers_mutex_` before clearing. Refuses
+    /// empty, self, non-terminal/active, monitor-connected, concurrently updated, or
+    /// still-required (`must_stay_running`) peers without touching any other peer's state or
+    /// obligations; resets only `participant_name`'s cached `PeerStatus` and `enter_time`, bumps
+    /// `peer_generation_`, and notifies `peers_cv_` when non-empty state was cleared. Returns true
+    /// if cleared, already empty, or absent.
     [[nodiscard]] bool clear_disconnected_peer_status(const std::string& participant_name);
     /// The names of the participants peer_status() knows a state of (this one's too), in order.
     [[nodiscard]] std::vector<std::string> peer_names() const;
