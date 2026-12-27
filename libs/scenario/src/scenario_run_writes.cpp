@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -16,7 +17,6 @@
 
 namespace vehicle_sil::scenario {
 
-using detail::applies_before_stop;
 using detail::ms_text;
 using detail::target_status_text;
 
@@ -785,7 +785,7 @@ SimTime ScenarioEngine::judge_time(const std::vector<ScenarioWrite>& writes, Sim
 bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
 {
     const auto at_or_after_stop = [&](std::size_t variable) {
-        return !applies_before_stop(write.at, step_of(variable), stop_at_);
+        return !applies_before_stop(write.at, variable);
     };
     if (write.motion && at_or_after_stop(motions_[*write.motion].motion.variable))
     {
@@ -1283,9 +1283,12 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
         bool finished = false;
         while (!finished)
         {
-            const SimTime regular = motion.from_time + motion.next * motion.period;
-            const bool last = regular >= end;
-            const SimTime at = last ? end : regular;
+            constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+            const auto offset_ns = parallel_conflict::checked_mul(motion.next, motion.period.count(), kMax);
+            const auto regular_ns =
+                offset_ns ? parallel_conflict::checked_add(to_ns(motion.from_time), *offset_ns, kMax) : std::nullopt;
+            const bool last = !regular_ns || *regular_ns >= to_ns(end);
+            const SimTime at = last ? end : SimTime{SimDuration{*regular_ns}};
             const SimTime due_at = variable_applied_step(at, motion.motion.variable);
             if (due_at <= from_exclusive && !at_start)
             {
@@ -1340,26 +1343,35 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
         }
     } pending_due_guard{lines_.get()};
     // The times at which a dither alone may write: the steps of the ECUs of the inputs that ever
-    // have one, k x step. (None without a dither in the scenario: the loop below is then the
-    // writes of the steps alone.)
+    // have one, first_step + n * step (n >= 0). (None without a dither in the scenario: the loop
+    // below is then the writes of the steps alone.)
     std::vector<SimTime> grid;
+    const std::int64_t to_ns_limit = to_ns(to_inclusive);
     for (const std::size_t v : lines_->dithered)
     {
-        const std::int64_t step = step_of(v).count();
-        const std::int64_t from = to_ns(from_exclusive);
-        // The first multiple of the step after `from` (which is -1 at the start: 0).
-        for (std::int64_t t = from < 0 ? 0 : (from / step + 1) * step; t <= to_ns(to_inclusive); t += step)
+        const auto first_step_ns = variable_first_step_ns(v);
+        if (!first_step_ns)
         {
-            const SimTime at = SimTime{} + SimDuration(t);
-            if (at < origin_)
+            continue;
+        }
+        const std::int64_t step = step_of(v).count();
+        auto next_ns = detail::checked_first_step_after_ns(to_ns(from_exclusive), *first_step_ns, step, to_ns_limit);
+        while (next_ns)
+        {
+            const SimTime at = SimTime{SimDuration{*next_ns}};
+            if (at >= origin_)
             {
-                continue;
+                if (!in_range(at) || (end_ms_ && at >= *end_ms_))
+                {
+                    break;
+                }
+                grid.push_back(at);
             }
-            if (!in_range(at) || (end_ms_ && at >= *end_ms_))
+            if (*next_ns > to_ns_limit - step)
             {
                 break;
             }
-            grid.push_back(at);
+            *next_ns += step;
         }
     }
     std::sort(grid.begin(), grid.end());
@@ -1426,7 +1438,7 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             for (const std::size_t v : lines_->dithered)
             {
                 const detail::Line& line = lines_->lines[v];
-                if (!line.overlay() || stepWrites[v] || to_ns(t) % step_of(v).count() != 0)
+                if (!line.overlay() || stepWrites[v] || !is_on_variable_step(t, v))
                 {
                     continue;
                 }
@@ -1517,7 +1529,7 @@ void ScenarioEngine::place(const Write& write)
         const std::vector<ScenarioOverlay>& overlays = scenario_.steps[write.step].overlays;
         const auto place_overlay = [&](std::size_t i) {
             const ScenarioOverlay& overlay = overlays[i];
-            if (!applies_before_stop(write.at, step_of(overlay.variable), stop_at_))
+            if (!applies_before_stop(write.at, overlay.variable))
             {
                 return;
             }
@@ -1540,7 +1552,7 @@ void ScenarioEngine::place(const Write& write)
         for (std::size_t i = 0; i < write.writes.size(); ++i)
         {
             const ScenarioWrite& w = write.writes[i];
-            if (!applies_before_stop(write.at, step_of(w.variable), stop_at_))
+            if (!applies_before_stop(write.at, w.variable))
             {
                 continue;
             }
@@ -1560,7 +1572,7 @@ void ScenarioEngine::place(const Write& write)
         return; // not its first write
     }
     const std::size_t v = motion.motion.variable;
-    if (!applies_before_stop(write.at, step_of(v), stop_at_))
+    if (!applies_before_stop(write.at, v))
     {
         return;
     }
@@ -1592,11 +1604,17 @@ void ScenarioEngine::place(const Write& write)
 SimTime ScenarioEngine::applied_step(const Write& write) const
 {
     SimTime latest = write.at;
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
     for (const ScenarioWrite& w : write.writes)
     {
-        const SimDuration step = step_of(w.variable);
-        const std::int64_t rem = to_ns(write.at) % step.count();
-        latest = std::max(latest, write.at + SimDuration(rem == 0 ? 0 : step.count() - rem));
+        const auto first_step_ns = variable_first_step_ns(w.variable);
+        if (!first_step_ns)
+        {
+            continue;
+        }
+        const auto applied =
+            parallel_conflict::checked_step_at_or_after(to_ns(write.at), *first_step_ns, step_of(w.variable).count(), kMax);
+        latest = std::max(latest, applied ? SimTime{SimDuration{*applied}} : SimTime{SimDuration{kMax}});
     }
     return latest;
 }
