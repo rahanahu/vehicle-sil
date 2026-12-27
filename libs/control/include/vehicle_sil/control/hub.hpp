@@ -527,6 +527,15 @@ public:
                                             std::string_view expected_incarnation,
                                             const std::function<void()>& fn) const;
 
+    /// Invokes `fn(live_connection, live_incarnation)` under the hub's lock if and only if
+    /// `participant` is currently connected on `expected_connection` (non-zero) with a non-null
+    /// link and, when `expected_incarnation` is non-empty, matching incarnation. Does not require a
+    /// live sample on that connection. `fn` must be short, non-blocking, and must not call back
+    /// into the hub, transport, SIL Kit, I/O, or user callbacks.
+    [[nodiscard]] bool with_connected_peer(
+        std::string_view participant, ConnectionId expected_connection, std::string_view expected_incarnation,
+        const std::function<void(ConnectionId, std::string_view)>& fn) const;
+
     /// Publishes the run's frozen StartCatalog once (idempotent: a second call is ignored and
     /// returns false). Serialized with subscribe() under the Hub mutex; wakes waiting opt-in
     /// subscriptions immediately via their condition variable.

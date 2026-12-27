@@ -2951,3 +2951,89 @@ TEST_CASE(transport_applies_same_step_availability_before_values_across_single_a
     }
     CHECK_EQ(raw_split_commits, std::size_t{7});
 }
+
+TEST_CASE(link_info_records_session_incarnation_across_reconnect)
+{
+    InProcessRegistry registry;
+    HubSide side(registry.uri, {"A"}, 10ms, /*start_paused=*/true);
+    TestEcu a("A", registry.uri);
+
+    std::optional<HelloReport> frozen_report;
+    side.controller->set_start_window([&](const StartWindow& window) {
+        frozen_report = side.transport->wait_for_hellos(
+            {"A", "Ecu"}, std::min(window.deadline(), Wall::now() + scaled_timeout(30s)),
+            [&window] { return window.cancelled(); });
+    });
+
+    auto ecu1 = std::make_unique<TestEcu>("Ecu", registry.uri, EcuOptions{.virtual_time = false});
+    ecu1->peer->start(scaled_timeout(30s));
+    start_together(*side.controller, {a.peer.get()});
+    CHECK(frozen_report.has_value());
+
+    const auto find_link = [](const std::vector<vehicle_sil::control_silkit::LinkInfo>& links, std::string_view name) {
+        return std::find_if(links.begin(), links.end(),
+                            [&](const vehicle_sil::control_silkit::LinkInfo& l) { return l.participant == name; });
+    };
+    const auto frozen_it = find_link(frozen_report->links, "Ecu");
+    CHECK(frozen_it != frozen_report->links.end());
+    CHECK(frozen_it->state == LinkState::Connected);
+    CHECK(frozen_it->ready);
+    CHECK(frozen_it->connection_id != 0);
+    CHECK(!frozen_it->incarnation.empty());
+
+    const auto live1 = side.transport->link("Ecu");
+    CHECK(live1.has_value());
+    CHECK_EQ(live1->connection_id, frozen_it->connection_id);
+    CHECK(live1->incarnation == frozen_it->incarnation);
+
+    const auto peers1 = side.hub.peers();
+    const auto peer1 = std::find_if(peers1.begin(), peers1.end(),
+                                    [](const PeerInfo& p) { return p.participant == "Ecu"; });
+    CHECK(peer1 != peers1.end());
+    CHECK_EQ(peer1->connection_id, frozen_it->connection_id);
+    CHECK(peer1->incarnation == frozen_it->incarnation);
+
+    // Replace Ecu with a new process/session while keeping the frozen HelloReport snapshot intact.
+    const ConnectionId old_conn = frozen_it->connection_id;
+    const std::string old_inc = frozen_it->incarnation;
+    ecu1->end();
+    ecu1.reset();
+    CHECK(eventually(
+        [&] {
+            const auto l = side.transport->link("Ecu");
+            return l && l->state == LinkState::Ended;
+        },
+        30s));
+
+    auto ecu2 = std::make_unique<TestEcu>("Ecu", registry.uri, EcuOptions{.virtual_time = false});
+    ecu2->peer->start(scaled_timeout(30s));
+    CHECK(eventually(
+        [&] {
+            const auto l = side.transport->link("Ecu");
+            return l && l->state == LinkState::Connected && l->ready && l->connection_id != 0 &&
+                   l->connection_id != old_conn;
+        },
+        30s));
+
+    const auto live2 = side.transport->link("Ecu");
+    CHECK(live2.has_value());
+    CHECK(!live2->incarnation.empty());
+    CHECK(live2->incarnation != old_inc);
+
+    const auto peers2 = side.hub.peers();
+    const auto peer2 = std::find_if(peers2.begin(), peers2.end(),
+                                    [](const PeerInfo& p) { return p.participant == "Ecu"; });
+    CHECK(peer2 != peers2.end());
+    CHECK_EQ(peer2->connection_id, live2->connection_id);
+    CHECK(peer2->incarnation == live2->incarnation);
+
+    // Frozen HelloReport::links still preserves the startup connection_id and incarnation even
+    // after reconnect replaced the live link and Hub peer.
+    CHECK_EQ(frozen_it->connection_id, old_conn);
+    CHECK(frozen_it->incarnation == old_inc);
+
+    ecu2->end();
+    ecu2.reset();
+    side.controller->stop("done");
+    a.end();
+}

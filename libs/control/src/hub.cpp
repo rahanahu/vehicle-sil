@@ -1863,4 +1863,31 @@ bool Hub::with_live_connection(std::string_view participant, ConnectionId expect
     return true;
 }
 
+bool Hub::with_connected_peer(std::string_view participant, ConnectionId expected_connection,
+                              std::string_view expected_incarnation,
+                              const std::function<void(ConnectionId, std::string_view)>& fn) const
+{
+    if (participant.empty() || expected_connection == 0)
+    {
+        return false;
+    }
+    const std::lock_guard lock(mutex_);
+    const auto it = peers_.find(participant);
+    if (it == peers_.end())
+    {
+        return false;
+    }
+    const PeerEntry& entry = it->second;
+    if (!entry.info.connected || entry.connection != expected_connection || entry.link == nullptr ||
+        (!expected_incarnation.empty() && entry.info.incarnation != expected_incarnation))
+    {
+        return false;
+    }
+    if (fn)
+    {
+        fn(entry.connection, entry.info.incarnation);
+    }
+    return true;
+}
+
 } // namespace vehicle_sil::control

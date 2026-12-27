@@ -1844,6 +1844,95 @@ TEST_CASE(autonomous_batch_start_individual_stop_obligation_and_races)
     }
 }
 
+TEST_CASE(autonomous_individual_stop_guarded_preserves_lifecycle_and_obligation_checks)
+{
+    const InProcessRegistry registry;
+
+    // 1. Non-autonomous controller rejects before invoking with_gate.
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A"};
+        c.autonomous_participants = false;
+        SimulationController controller(c);
+        bool gate_called = false;
+        const auto res = controller.accept_individual_stop_guarded(
+            "A", [&](const std::function<void()>& commit) {
+                gate_called = true;
+                commit();
+            });
+        CHECK(res.has_value());
+        CHECK(res->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(!gate_called);
+    }
+
+    // 2. Autonomous controller: verifies lifecycle state outside with_gate, preserves obligation
+    //    when with_gate declines or global_stop_pending is true, commits once when invoked, and
+    //    rejects before invoking with_gate once stopped.
+    {
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"A", "B"};
+        c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+        ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+        a.set_step_handler([](SimTime, SimDuration) {});
+        b.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread ta([&] { a.start(scaled_timeout(60s)); });
+        std::thread tb([&] { b.start(scaled_timeout(60s)); });
+        controller.start(scaled_timeout(60s));
+        ta.join();
+        tb.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        // Empty gate or gate that skips commit() returns nullopt without lifting obligations.
+        CHECK(!controller.accept_individual_stop_guarded("B", {}).has_value());
+        CHECK(!controller.accept_individual_stop_guarded("B", [](const std::function<void()>&) {}).has_value());
+        CHECK(controller.is_peer_required_running("A"));
+        CHECK(controller.is_peer_required_running("B"));
+
+        // Gate invoking commit() with global_stop_pending == true rejects without lifting obligation.
+        const auto rejected = controller.accept_individual_stop_guarded(
+            "B", [](const std::function<void()>& commit) { commit(); }, [] { return true; });
+        CHECK(rejected.has_value());
+        CHECK(rejected->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(controller.is_peer_required_running("B"));
+
+        // Gate invoking commit() (even twice) accepts once and lifts only B's obligation.
+        const auto accepted = controller.accept_individual_stop_guarded(
+            "B",
+            [](const std::function<void()>& commit) {
+                commit();
+                commit();
+            },
+            [] { return false; });
+        CHECK(accepted.has_value());
+        CHECK(accepted->status == PeerStopAcceptStatus::Accepted);
+        CHECK(controller.is_peer_required_running("A"));
+        CHECK(!controller.is_peer_required_running("B"));
+
+        // Once controller stops, lifecycle pre-check returns ControllerNotRunning before with_gate.
+        controller.stop("done");
+        a.stop("cleanup");
+        b.stop("cleanup");
+        CHECK(a.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
+        CHECK(b.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
+        bool gate_called_after_stop = false;
+        const auto after_stop = controller.accept_individual_stop_guarded(
+            "A", [&](const std::function<void()>& commit) {
+                gate_called_after_stop = true;
+                commit();
+            });
+        CHECK(after_stop.has_value());
+        CHECK(after_stop->status == PeerStopAcceptStatus::ControllerNotRunning);
+        CHECK(!gate_called_after_stop);
+    }
+}
+
 TEST_CASE(autonomous_startup_peer_obligation_commit_and_guard_release)
 {
     // 0. Deterministic TimeGate model check: releasing a startup step-0 guard after an arbitrary

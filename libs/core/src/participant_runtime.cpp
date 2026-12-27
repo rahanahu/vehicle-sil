@@ -1811,17 +1811,13 @@ std::optional<std::string> ParticipantRuntime::first_finished_required_peer(
     return std::nullopt;
 }
 
-PeerStopAcceptResult ParticipantRuntime::accept_individual_stop(
+PeerStopAcceptResult ParticipantRuntime::commit_individual_stop_acceptance(
     const std::string& target, const std::vector<std::string>& preferred_order,
     const std::function<bool()>& global_stop_pending)
 {
-    if (lifecycle_->State() != orch::ParticipantState::Running)
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
-    }
     // Single commitment point under fixed lock order (control_mutex_, peers_mutex_): neither mutex
     // nests inside the other anywhere in ParticipantRuntime, and nothing inside this critical
-    // section performs I/O, Hub access, OS waits, logging, or user callbacks.
+    // section performs I/O, Hub access, SIL Kit calls, OS waits, logging, or user callbacks.
     const std::scoped_lock lock(control_mutex_, peers_mutex_);
     if (stop_requested_ || failed_)
     {
@@ -1882,6 +1878,41 @@ PeerStopAcceptResult ParticipantRuntime::accept_individual_stop(
     }
     target_it->second.must_stay_running = false;
     return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
+}
+
+PeerStopAcceptResult ParticipantRuntime::accept_individual_stop(
+    const std::string& target, const std::vector<std::string>& preferred_order,
+    const std::function<bool()>& global_stop_pending)
+{
+    if (lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    return commit_individual_stop_acceptance(target, preferred_order, global_stop_pending);
+}
+
+std::optional<PeerStopAcceptResult> ParticipantRuntime::accept_individual_stop_guarded(
+    const std::string& target, const std::vector<std::string>& preferred_order,
+    const std::function<void(const std::function<void()>& commit)>& with_gate,
+    const std::function<bool()>& global_stop_pending)
+{
+    if (lifecycle_->State() != orch::ParticipantState::Running)
+    {
+        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
+    }
+    if (!with_gate)
+    {
+        return std::nullopt;
+    }
+    std::optional<PeerStopAcceptResult> result;
+    const std::function<void()> commit = [&] {
+        if (!result)
+        {
+            result = commit_individual_stop_acceptance(target, preferred_order, global_stop_pending);
+        }
+    };
+    with_gate(commit);
+    return result;
 }
 
 PeerStopAcceptResult ParticipantRuntime::check_individual_stop_commit(

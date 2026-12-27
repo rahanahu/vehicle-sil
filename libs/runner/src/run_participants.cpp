@@ -1367,6 +1367,15 @@ void RunParticipants::record_startup_incarnation(std::size_t i, std::string inca
     }
 }
 
+std::string_view RunParticipants::active_incarnation(std::size_t i) const noexcept
+{
+    if (i >= startup_incarnations_.size() || i >= children_.size() || !children_[i])
+    {
+        return {};
+    }
+    return startup_incarnations_[i];
+}
+
 void RunParticipants::begin_optional_reap(std::size_t i, std::chrono::steady_clock::time_point deadline)
 {
     if (i < optional_reap_deadlines_.size() && !optional_reap_deadlines_[i])
@@ -1518,6 +1527,10 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
             static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
             children_[i].reset();
             gates_[i].reset();
+            if (i < startup_incarnations_.size())
+            {
+                startup_incarnations_[i].clear();
+            }
             cleanup_initial_input_file(i);
             optional_reap_deadlines_[i].reset();
             if (!exited_before_start &&
@@ -1670,6 +1683,10 @@ RunParticipants::ActiveStopStep RunParticipants::step_active_peer_stop(
         static_cast<void>(proc.finish_output(std::chrono::milliseconds(0)));
         children_[i].reset();
         gates_[i].reset();
+        if (i < startup_incarnations_.size())
+        {
+            startup_incarnations_[i].clear();
+        }
         close_on_sole_optional_exit_ = false;
         if (op.forced_requested)
         {

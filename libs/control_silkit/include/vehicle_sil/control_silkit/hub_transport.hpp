@@ -50,6 +50,8 @@ struct LinkInfo
     control::ConnectionId connection_id = 0;
     /// Whether this link's connection had variable-map problems in the hub when it connected.
     bool has_map_problems = false;
+    /// Session incarnation string passed to the hub when this link's hello was accepted.
+    std::string incarnation{};
 };
 
 struct HubTransportStats

@@ -293,6 +293,16 @@ public:
     [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
         const std::string& participant, const std::function<bool()>& global_stop_pending = {});
 
+    /// In autonomous_participants mode, verifies controller lifecycle state outside any caller
+    /// lock and invokes `with_gate(commit)` so callers holding an external lock (such as
+    /// `control::Hub::mutex_`) can bind target-connection checks atomically with the
+    /// `(control_mutex_, peers_mutex_)` commitment without calling SIL Kit APIs under that lock.
+    /// Returns `std::nullopt` if `with_gate` does not invoke `commit`.
+    [[nodiscard]] std::optional<PeerStopAcceptResult> accept_individual_stop_guarded(
+        const std::string& participant,
+        const std::function<void(const std::function<void()>& commit)>& with_gate,
+        const std::function<bool()>& global_stop_pending = {});
+
     /// In autonomous_participants mode, orders individual stop completion right before committing
     /// `Stopped`/`ForcedStop` against controller stop/failure, other required peer departure, and
     /// `global_stop_pending` (when set) under `(control_mutex_, peers_mutex_)`.

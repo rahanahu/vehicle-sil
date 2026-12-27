@@ -332,6 +332,13 @@ void RunStart::note_control(control_silkit::HubTransport& transport)
     }
     const std::vector<control_silkit::LinkInfo> now_links = transport.links();
     control_.note_links(outcome_, start, now_links, [this](std::size_t i) { return participants_.in_run(i); });
+    const auto find_link_incarnation = [](const std::vector<control_silkit::LinkInfo>& links,
+                                          const ParticipantRun& run) -> std::string_view {
+        const auto it = std::find_if(links.begin(), links.end(), [&run](const control_silkit::LinkInfo& l) {
+            return l.participant == run.name && l.connection_id == run.startup_connection_id && !l.incarnation.empty();
+        });
+        return it != links.end() ? std::string_view(it->incarnation) : std::string_view{};
+    };
     const std::vector<control::PeerInfo> peers = control_.hub().peers();
     for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
     {
@@ -340,12 +347,28 @@ void RunStart::note_control(control_silkit::HubTransport& transport)
         {
             continue;
         }
-        const auto peer = std::find_if(peers.begin(), peers.end(), [&run](const control::PeerInfo& p) {
-            return p.participant == run.name && p.connection_id == run.startup_connection_id;
-        });
-        if (peer != peers.end() && !peer->incarnation.empty())
+        std::string_view incarnation;
+        if (start)
         {
-            participants_.record_startup_incarnation(i, peer->incarnation);
+            incarnation = find_link_incarnation(start->links, run);
+        }
+        if (incarnation.empty())
+        {
+            incarnation = find_link_incarnation(now_links, run);
+        }
+        if (incarnation.empty())
+        {
+            const auto peer = std::find_if(peers.begin(), peers.end(), [&run](const control::PeerInfo& p) {
+                return p.participant == run.name && p.connection_id == run.startup_connection_id;
+            });
+            if (peer != peers.end() && !peer->incarnation.empty())
+            {
+                incarnation = peer->incarnation;
+            }
+        }
+        if (!incarnation.empty())
+        {
+            participants_.record_startup_incarnation(i, std::string(incarnation));
         }
     }
 }

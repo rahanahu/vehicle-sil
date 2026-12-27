@@ -534,6 +534,16 @@ private:
     [[nodiscard]] PeerStopAcceptResult accept_individual_stop(
         const std::string& target, const std::vector<std::string>& preferred_order,
         const std::function<bool()>& global_stop_pending = {});
+    /// Controller-only: verifies `lifecycle_->State() == Running` outside any caller lock, then
+    /// invokes `with_gate(commit)` so a caller holding an external lock (such as `Hub::mutex_`)
+    /// can serialize target-connection and child-state checks around the atomic
+    /// `(control_mutex_, peers_mutex_)` commitment without calling SIL Kit APIs under that lock.
+    /// Returns `ControllerNotRunning` before invoking `with_gate` if the lifecycle is not Running,
+    /// and `std::nullopt` if `with_gate` is empty or does not invoke `commit`.
+    [[nodiscard]] std::optional<PeerStopAcceptResult> accept_individual_stop_guarded(
+        const std::string& target, const std::vector<std::string>& preferred_order,
+        const std::function<void(const std::function<void()>& commit)>& with_gate,
+        const std::function<bool()>& global_stop_pending = {});
     /// Controller-only: under `(control_mutex_, peers_mutex_)`, orders individual stop completion
     /// right before committing `Stopped`/`ForcedStop` against controller stop/failure, other
     /// required peer departure, and finally `global_stop_pending` (when set).
@@ -558,6 +568,9 @@ private:
 
     [[nodiscard]] std::optional<SilKit::Services::Orchestration::ParticipantState> final_state() const;
     void set_final_state(SilKit::Services::Orchestration::ParticipantState state); // the first one stays
+    [[nodiscard]] PeerStopAcceptResult commit_individual_stop_acceptance(
+        const std::string& target, const std::vector<std::string>& preferred_order,
+        const std::function<bool()>& global_stop_pending);
 
     ParticipantRuntimeOptions options_;
     std::unique_ptr<SilKit::IParticipant> participant_;

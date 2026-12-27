@@ -746,70 +746,119 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                             }
                             else
                             {
-                                const auto latest = hub_->latest_of({req->participant});
-                                const bool hub_matches =
-                                    !latest.empty() && latest.front().connected &&
-                                    latest.front().connection_id == req->connection_id &&
-                                    (req->incarnation.empty() || latest.front().incarnation == req->incarnation);
-                                if (!hub_matches)
+                                bool hub_matched = false;
+                                bool child_incarnation_mismatch = false;
+                                bool child_exited = false;
+                                control::ConnectionId accepted_connection_id = 0;
+                                std::string accepted_incarnation;
+                                // Atomically bind Hub's connected target (connection_id + optional
+                                // incarnation) and the managed child's incarnation/liveness to
+                                // Core's obligation release under Hub::mutex_ ->
+                                // (control_mutex_, peers_mutex_), keeping SIL Kit lifecycle queries,
+                                // stdin closure, logging, and user callbacks strictly outside locks.
+                                const std::optional<PeerStopAcceptResult> maybe_acc =
+                                    controller.accept_individual_stop_guarded(
+                                        req->participant,
+                                        [&](const std::function<void()>& commit) {
+                                            if (hub_ == nullptr)
+                                            {
+                                                return;
+                                            }
+                                            hub_matched = hub_->with_connected_peer(
+                                                req->participant, req->connection_id, req->incarnation,
+                                                [&](control::ConnectionId live_conn,
+                                                    std::string_view live_incarnation) {
+                                                    const std::string_view active_inc =
+                                                        participants_.active_incarnation(*slot);
+                                                    if (!active_inc.empty() && active_inc != live_incarnation)
+                                                    {
+                                                        child_incarnation_mismatch = true;
+                                                        return;
+                                                    }
+                                                    if (participants_.poll_child_exit_now(*slot))
+                                                    {
+                                                        child_exited = true;
+                                                        return;
+                                                    }
+                                                    accepted_connection_id = live_conn;
+                                                    accepted_incarnation.assign(live_incarnation);
+                                                    commit();
+                                                });
+                                        },
+                                        global_stop_claimed);
+                                if (!maybe_acc)
                                 {
-                                    reject_and_release(
-                                        PeerStopRejection::ConnectionMismatch,
-                                        "participant '" + req->participant +
-                                            "' is not connected on the requested connection_id/incarnation");
-                                }
-                                else
-                                {
-                                    const PeerStopAcceptResult acc =
-                                        controller.accept_individual_stop(req->participant, global_stop_claimed);
-                                    if (acc.status == PeerStopAcceptStatus::Accepted)
+                                    if (child_exited || (!hub_matched && participants_.poll_child_exit_now(*slot)))
                                     {
-                                        PeerStopDecision decision;
-                                        decision.accepted = true;
-                                        decision.rejection = PeerStopRejection::None;
-                                        decision.participant = req->participant;
-                                        decision.connection_id = latest.front().connection_id;
-                                        decision.incarnation = latest.front().incarnation;
-                                        const auto& accepted_decision = participants_.begin_individual_stop(
-                                            *slot, std::move(decision),
-                                            now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms),
-                                            std::move(req->on_complete));
-                                        std::exception_ptr error;
-                                        try_notify(error, [&] {
-                                            out_.say("stopping " + accepted_decision.participant + " (individual stop)");
-                                        });
-                                        if (req->on_decision)
+                                        note_exit(outcome_.participants[*slot], exit_error, std::move(req));
+                                        if (exit_error)
                                         {
-                                            try_notify(error, [&] { req->on_decision(accepted_decision); });
+                                            std::rethrow_exception(exit_error);
                                         }
-                                        if (error)
-                                        {
-                                            std::rethrow_exception(error);
-                                        }
+                                        return processFailed;
                                     }
-                                    else if (acc.status == PeerStopAcceptStatus::OtherRequiredFailed ||
-                                             acc.status == PeerStopAcceptStatus::TargetAlreadyLeft)
+                                    if (child_incarnation_mismatch)
                                     {
-                                        // Record known required peer departure immediately before
-                                        // notifying user callbacks so stop_at or a throwing callback
-                                        // cannot erase the already-observed fault.
-                                        record_failed_peer(acc.failed_peer);
-                                        reject_and_release(PeerStopRejection::PrecedingFault,
-                                                           "required participant '" + acc.failed_peer +
-                                                               "' already left the simulation");
-                                        return true;
-                                    }
-                                    else if (acc.status == PeerStopAcceptStatus::ControllerNotRunning)
-                                    {
-                                        reject_and_release(PeerStopRejection::NotRunning,
-                                                           "the simulation is stopping or no longer Running");
+                                        reject_and_release(
+                                            PeerStopRejection::ConnectionMismatch,
+                                            "participant '" + req->participant +
+                                                "' is connected on a different incarnation than the managed child");
                                     }
                                     else
                                     {
-                                        reject_and_release(PeerStopRejection::TargetNotRunning,
-                                                           "participant '" + req->participant +
-                                                               "' is not currently Running");
+                                        reject_and_release(
+                                            PeerStopRejection::ConnectionMismatch,
+                                            "participant '" + req->participant +
+                                                "' is not connected on the requested connection_id/incarnation");
                                     }
+                                }
+                                else if (maybe_acc->status == PeerStopAcceptStatus::Accepted)
+                                {
+                                    PeerStopDecision decision;
+                                    decision.accepted = true;
+                                    decision.rejection = PeerStopRejection::None;
+                                    decision.participant = req->participant;
+                                    decision.connection_id = accepted_connection_id;
+                                    decision.incarnation = std::move(accepted_incarnation);
+                                    const auto& accepted_decision = participants_.begin_individual_stop(
+                                        *slot, std::move(decision),
+                                        now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms),
+                                        std::move(req->on_complete));
+                                    std::exception_ptr error;
+                                    try_notify(error, [&] {
+                                        out_.say("stopping " + accepted_decision.participant + " (individual stop)");
+                                    });
+                                    if (req->on_decision)
+                                    {
+                                        try_notify(error, [&] { req->on_decision(accepted_decision); });
+                                    }
+                                    if (error)
+                                    {
+                                        std::rethrow_exception(error);
+                                    }
+                                }
+                                else if (maybe_acc->status == PeerStopAcceptStatus::OtherRequiredFailed ||
+                                         maybe_acc->status == PeerStopAcceptStatus::TargetAlreadyLeft)
+                                {
+                                    // Record known required peer departure immediately before
+                                    // notifying user callbacks so stop_at or a throwing callback
+                                    // cannot erase the already-observed fault.
+                                    record_failed_peer(maybe_acc->failed_peer);
+                                    reject_and_release(PeerStopRejection::PrecedingFault,
+                                                       "required participant '" + maybe_acc->failed_peer +
+                                                           "' already left the simulation");
+                                    return true;
+                                }
+                                else if (maybe_acc->status == PeerStopAcceptStatus::ControllerNotRunning)
+                                {
+                                    reject_and_release(PeerStopRejection::NotRunning,
+                                                       "the simulation is stopping or no longer Running");
+                                }
+                                else
+                                {
+                                    reject_and_release(PeerStopRejection::TargetNotRunning,
+                                                       "participant '" + req->participant +
+                                                           "' is not currently Running");
                                 }
                             }
                         }
