@@ -1409,9 +1409,13 @@ public:
             scenario_running = lease.controls->write_refusal().has_value();
         }
 
-        // Snapshot occupants outside any RunControls access.
-        const std::vector<config::detail::ActiveOccupant> initial_occupants =
-            occupants_ ? occupants_->snapshot() : std::vector<config::detail::ActiveOccupant>{};
+        // Snapshot occupants outside any RunControls access. Fail closed when occupant tracking
+        // is unavailable so start_peer never proceeds with an empty snapshot.
+        if (!occupants_)
+        {
+            return refused("occupancy-unknown", "active occupants tracking is unavailable for this run");
+        }
+        const std::vector<config::detail::ActiveOccupant> initial_occupants = occupants_->snapshot();
 
         const auto before_describe = std::chrono::steady_clock::now();
         if (ctx.cancelled())
@@ -1495,7 +1499,7 @@ public:
         auto ctx_ptr = context_;
         auto occ_table = occupants_;
         auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants]() -> IndividualRevalidationContext {
-            *held_occupants = occ_table ? occ_table->snapshot() : std::vector<config::detail::ActiveOccupant>{};
+            *held_occupants = occ_table->snapshot();
             IndividualRevalidationContext rctx;
             rctx.expected_run_id = ctx_ptr->run_id;
             rctx.current_run_id = ctx_ptr->run_id;

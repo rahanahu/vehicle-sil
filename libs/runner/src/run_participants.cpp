@@ -760,8 +760,7 @@ std::vector<StartSlot> run_start_tasks(const std::vector<StartTask>& tasks, cons
 }
 
 RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutcome& outcome, std::filesystem::path base) :
-  ctx_(ctx), out_(out), outcome_(outcome), base_(std::move(base)),
-  active_occupants_(std::make_shared<ActiveOccupantsTable>(ctx.config.participants.size()))
+  ctx_(ctx), out_(out), outcome_(outcome), base_(std::move(base))
 {
     const std::size_t n = ctx.config.participants.size();
     initial_input_files_.resize(n);
@@ -776,6 +775,15 @@ RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutco
 RunParticipants::~RunParticipants()
 {
     cleanup_all_initial_input_files();
+}
+
+std::shared_ptr<ActiveOccupantsTable> RunParticipants::enable_active_occupants()
+{
+    if (!active_occupants_)
+    {
+        active_occupants_ = std::make_shared<ActiveOccupantsTable>(ctx_.config.participants.size());
+    }
+    return active_occupants_;
 }
 
 void RunParticipants::cleanup_initial_input_file(std::size_t i) noexcept
@@ -1177,11 +1185,14 @@ bool RunParticipants::start_children_with(
         case EntryKind::Manual:
             if (i < first_fatal_index)
             {
-                const config::ParticipantConfig& effective_p =
-                    run.effective_participant ? *run.effective_participant : p;
-                const config::ParticipantResult res =
-                    i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
-                active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
+                if (active_occupants_)
+                {
+                    const config::ParticipantConfig& effective_p =
+                        run.effective_participant ? *run.effective_participant : p;
+                    const config::ParticipantResult res =
+                        i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
+                    active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
+                }
                 show_manual(p, entries[i].executable, entries[i].written_executable, entries[i].arguments,
                             entries[i].working_directory);
             }
@@ -1198,11 +1209,14 @@ bool RunParticipants::start_children_with(
             out_.say("starting " + p.name + ": " + command_text(task.executable, task.arguments));
             if (slot.started)
             {
-                const config::ParticipantConfig& effective_p =
-                    run.effective_participant ? *run.effective_participant : p;
-                const config::ParticipantResult res =
-                    i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
-                active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
+                if (active_occupants_)
+                {
+                    const config::ParticipantConfig& effective_p =
+                        run.effective_participant ? *run.effective_participant : p;
+                    const config::ParticipantResult res =
+                        i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
+                    active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
+                }
                 const auto held = out_.hold();
                 gates_[i] = task.gate;
                 claim(t, i);
@@ -1643,7 +1657,10 @@ void RunParticipants::release_reaped_child(std::size_t slot)
     {
         startup_incarnations_[slot].clear();
     }
-    active_occupants_->clear(slot);
+    if (active_occupants_)
+    {
+        active_occupants_->clear(slot);
+    }
 }
 
 std::string_view RunParticipants::missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
@@ -2456,7 +2473,10 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, std::excepti
     }
     active_op_.reset();
     active_start_op_.reset();
-    active_occupants_->clear_all();
+    if (active_occupants_)
+    {
+        active_occupants_->clear_all();
+    }
     finalize_initial_input_cleanup();
     if (fault_sim != nullptr && !fault_sim->finished_tree())
     {

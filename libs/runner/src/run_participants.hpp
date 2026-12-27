@@ -293,7 +293,10 @@ public:
     /// True iff any virtual ECU other than `excluding_slot` is currently live (excluding
     /// uncommitted mid-run starts and optional ECUs already exited / pending reap).
     [[nodiscard]] bool has_other_live_virtual_ecu(std::size_t excluding_slot) const noexcept;
-    /// Thread-safe snapshot table of active occupants managed by this RunParticipants.
+    /// Enables thread-safe active occupant tracking for RPC peer control (idempotent).
+    /// Must be called on the main thread before participants start.
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> enable_active_occupants();
+    /// Thread-safe snapshot table of active occupants managed by this RunParticipants (null unless enabled).
     [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> active_occupants() const noexcept
     {
         return active_occupants_;

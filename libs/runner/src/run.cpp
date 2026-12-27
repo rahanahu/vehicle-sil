@@ -451,6 +451,7 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
 
 RunOutcome RunnerImpl::run(const ControlServerStart& server)
 {
+    run_started_ = true;
     // The registry, the controller and the hub's transport of this run (the hub's end of the
     // ECUs' control agents, on the controller's participant), with the hub. Before the guards
     // below, so that it goes after them: if run() leaves before close_connection(), the three
@@ -1173,6 +1174,8 @@ bool Runner::timeline_open() const { return impl_->timeline_open(); }
 bool Runner::timeline_direct() const { return impl_->timeline_direct(); }
 
 std::shared_ptr<can_log::CanRingLog> Runner::can_log() const { return impl_->can_log(); }
+
+std::shared_ptr<ActiveOccupantsTable> Runner::enable_active_occupants() { return impl_->enable_active_occupants(); }
 
 std::shared_ptr<ActiveOccupantsTable> Runner::active_occupants() const { return impl_->active_occupants(); }
 

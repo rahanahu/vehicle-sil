@@ -514,10 +514,19 @@ void execute_planned_run(runner::RunPlan plan,
         try
         {
             server_of_run->set_can_log(runner.can_log());
+            const std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants = runner.enable_active_occupants();
+            if (!occupants)
+            {
+                throw std::runtime_error("failed to enable active occupants tracking for control server");
+            }
             detach_peer_control.ops = detail::make_launch_peer_control_ops(
-                detail::make_mid_run_peer_context(runner.plan()), controls, runner.active_occupants());
+                detail::make_mid_run_peer_context(runner.plan()), controls, occupants);
             server_of_run->set_peer_control(detach_peer_control.ops);
             server.listening = server_of_run->start(hub);
+            if (!server.listening)
+            {
+                detach_peer_control.detach();
+            }
         }
         catch (const std::exception& e)
         {

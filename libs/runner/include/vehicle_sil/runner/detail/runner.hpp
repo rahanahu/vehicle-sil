@@ -146,7 +146,11 @@ public:
     /// Binary chunked CAN ring buffer of this run (valid after prepare() when plan().record_can is true; else null).
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const;
 
-    /// Thread-safe snapshot table of active occupants managed by this run's RunParticipants.
+    /// Enables active occupant tracking for RPC peer control (idempotent before run() starts).
+    /// Returns null once run() has started to reject post-start lazy initialization.
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> enable_active_occupants();
+
+    /// Thread-safe snapshot table of active occupants managed by this run's RunParticipants (null unless enabled).
     [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> active_occupants() const;
 
     /// run --timeline: writes `text` (the timeline of the run that is over, as the caller made

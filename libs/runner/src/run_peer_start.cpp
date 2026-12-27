@@ -419,7 +419,11 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     gates_[slot] = gate;
     children_[slot] = std::move(child);
     active_start_op_.emplace(std::move(op));
-    active_occupants_->set(slot, config::detail::ActiveOccupant{active_start_op_->effective_participant, ecu_result});
+    if (active_occupants_)
+    {
+        active_occupants_->set(slot,
+                               config::detail::ActiveOccupant{active_start_op_->effective_participant, ecu_result});
+    }
     staged_inputs_guard.disarmed = true;
 
     {

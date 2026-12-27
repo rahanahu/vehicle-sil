@@ -3009,4 +3009,37 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
 
         controls->time().detach();
     }
+
+    // 5. Fail-closed when occupants table is null: start_peer rejects with "occupancy-unknown"
+    //    before --describe (0 describes, 0 pending starts, peer_op_busy stays false).
+    {
+        vehicle_sil::unit::InProcessRegistry reg;
+        std::unique_ptr<SimulationController> controller;
+        runner::StopRequests stops;
+        std::unique_ptr<runner::RunControls> controls;
+        make_controls(reg, controller, stops, controls);
+
+        std::atomic<int> describe_calls{0};
+        IndividualStartOptions prep_opts;
+        prep_opts.describe = [&](const ParticipantConfig& p, const fs::path& e,
+                                 const std::vector<std::string>& a) -> std::optional<DescribeRun> {
+            describe_calls.fetch_add(1, std::memory_order_relaxed);
+            return fast_describe(p, e, a);
+        };
+
+        auto ops = make_launch_peer_control_ops(base_ctx, *controls, /*occupants=*/nullptr, prep_opts);
+        PeerControlStartRequest req;
+        req.peer = "Diag";
+        PeerControlCallContext ctx;
+        ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+        const PeerControlStartOutcome out = ops->start_peer(req, ctx);
+        CHECK(out.status == PeerControlStatus::Refused);
+        CHECK(out.reason == "occupancy-unknown");
+        CHECK_EQ(describe_calls.load(std::memory_order_relaxed), 0);
+        CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
+        CHECK(!controls->peer_op_busy());
+
+        ops->detach();
+        controls->time().detach();
+    }
 }
