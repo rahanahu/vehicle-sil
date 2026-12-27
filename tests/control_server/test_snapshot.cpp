@@ -2530,11 +2530,9 @@ TEST_CASE(control_server_snapshot_mixed_unknown_and_waiting_peers_both_orderings
     std::mutex state_mu;
     std::condition_variable state_cv;
     std::size_t round_reads = 0;
-    std::atomic<std::size_t> time_reads{0};
     std::atomic<bool> b_delivered{false};
     std::atomic<std::size_t> post_delivery_reads{0};
     time.on_state = [&] {
-        time_reads.fetch_add(1, std::memory_order_relaxed);
         if (b_delivered.load(std::memory_order_acquire))
         {
             post_delivery_reads.fetch_add(1, std::memory_order_relaxed);
@@ -2595,9 +2593,10 @@ TEST_CASE(control_server_snapshot_mixed_unknown_and_waiting_peers_both_orderings
             probe_st = client.snapshot({"B_waiting"}, probe, /*settle_timeout_ms=*/500);
         }
 
-        const auto reads_while_waiting = time_reads.load(std::memory_order_acquire);
-        b_delivered.store(true, std::memory_order_release);
+        // Commit B_waiting before marking b_delivered so any read_once() that observes b_delivered
+        // is guaranteed by release-acquire ordering to see B_waiting settled in Hub.
         b_waiting.sample(pause_at, 10.0);
+        b_delivered.store(true, std::memory_order_release);
         mixed_rpc.join();
 
         CHECK(entered_wait);
@@ -2626,9 +2625,7 @@ TEST_CASE(control_server_snapshot_mixed_unknown_and_waiting_peers_both_orderings
         CHECK(b_val->has_snapshot() && b_val->snapshot().time_ns() == to_ns(pause_at));
 
         // Prove zero busy-loop spin once only A_unknown remains after B_waiting wakes the RPC.
-        const auto total_after = time_reads.load(std::memory_order_acquire);
-        CHECK(total_after >= reads_while_waiting + 1);
-        CHECK(post_delivery_reads.load(std::memory_order_acquire) <= std::size_t{2});
+        CHECK(post_delivery_reads.load(std::memory_order_acquire) <= std::size_t{1});
 
         // Per-peer GetSnapshot({"B_waiting"}) reports settled=true.
         v1::GetSnapshotReply b_only;
