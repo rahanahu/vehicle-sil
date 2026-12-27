@@ -161,6 +161,12 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
                           "' is not a launcher-managed described ECU eligible for mid-run late join");
     }
 
+    if (!request.result && slot >= ctx_.check.participants.size())
+    {
+        return reject(PeerStartRejection::UnsupportedTarget,
+                      "participant '" + request.participant +
+                          "' lacks executable probe metadata required for mid-run late join");
+    }
     const config::ParticipantResult& ecu_result =
         request.result ? *request.result : ctx_.check.participants[slot];
     if (!ecu_result.ecu || ecu_result.executable.empty())

@@ -101,21 +101,26 @@ ParticipantResult make_helper_result(const HelperParticipantSpec& spec)
     return res;
 }
 
-void add_helper_slot(CheckReport& check, HelperParticipantSpec spec)
+ParticipantConfig make_helper_config(const HelperParticipantSpec& spec)
 {
     ParticipantConfig p;
     p.name = spec.name;
     p.enabled = spec.enabled;
     p.required = spec.required;
     p.describe = spec.describe;
-    p.command = std::move(spec.command);
-    check.config->participants.push_back(std::move(p));
+    p.command = spec.command;
+    return p;
+}
+
+void add_helper_slot(CheckReport& check, HelperParticipantSpec spec)
+{
+    check.config->participants.push_back(make_helper_config(spec));
     check.participants.push_back(make_helper_result(spec));
 }
 
-std::vector<std::string> helper_wait_stdin_cmd(std::string tag, bool echo_args = false)
+std::vector<std::string> helper_wait_stdin_cmd(std::string tag, bool echo_args = false, int stop_code = 0)
 {
-    std::vector<std::string> cmd = {VEHICLE_SIL_PROCESS_HELPER, "--on-stop", "0"};
+    std::vector<std::string> cmd = {VEHICLE_SIL_PROCESS_HELPER, "--on-stop", std::to_string(stop_code)};
     if (echo_args)
     {
         cmd.push_back("--echo-args");
@@ -131,12 +136,6 @@ std::vector<std::string> helper_wait_stdin_cmd(std::string tag, bool echo_args =
 std::vector<std::string> helper_immediate_exit_cmd(int code)
 {
     return {VEHICLE_SIL_PROCESS_HELPER, "--exit", std::to_string(code)};
-}
-
-std::vector<std::string> helper_wait_stop_cmd(std::string tag, int stop_code = 0)
-{
-    return {VEHICLE_SIL_PROCESS_HELPER, "--on-stop", std::to_string(stop_code), "--out", std::move(tag) + "\n",
-            "--read-stdin", "--exit", "0"};
 }
 
 CheckReport make_base_standby_check(bool standby_required, std::vector<std::string> standby_cmd)
@@ -367,14 +366,16 @@ struct WatchHarness
     }
 
     WatchHarness(CheckReport chk, const std::filesystem::path& base, bool start_paused = true,
-                 std::optional<int> stop_at_ms = std::nullopt, int start_timeout_ms = 5000,
-                 int stop_timeout_ms = 5000, const std::filesystem::path& log_dir = {}) :
+                 std::optional<int> stop_at_ms = std::nullopt,
+                 std::optional<int> start_timeout_ms = std::nullopt,
+                 std::optional<int> stop_timeout_ms = std::nullopt,
+                 const std::filesystem::path& log_dir = {}) :
       WatchHarness(
           [&] {
               RunChoices choices;
               choices.stop_at_ms = stop_at_ms;
-              choices.start_timeout_ms = start_timeout_ms;
-              choices.stop_timeout_ms = stop_timeout_ms;
+              choices.start_timeout_ms = start_timeout_ms.value_or(static_cast<int>(scaled_timeout(5s).count()));
+              choices.stop_timeout_ms = stop_timeout_ms.value_or(static_cast<int>(scaled_timeout(5s).count()));
               choices.log_dir = log_dir;
               RunLimits limits;
               limits.poll = 20ms;
@@ -717,6 +718,11 @@ TEST_CASE(run_late_join_prespawn_rejections_spawn_zero_processes)
                             .command = helper_wait_stdin_cmd("standby-ready"),
                             .enabled = false,
                             .required = false});
+    // Synthetic CheckReport with fewer check.participants entries than config.participants.
+    check.config->participants.push_back(make_helper_config({.name = "ShortCheck",
+                                                             .command = helper_wait_stdin_cmd("short-ready"),
+                                                             .enabled = false,
+                                                             .required = false}));
 
     WatchHarness h(check, dir.path, /*start_paused=*/false);
     InProcessEcu base("Base", h.registry.uri, /*wait_for_controller=*/true);
@@ -736,6 +742,7 @@ TEST_CASE(run_late_join_prespawn_rejections_spawn_zero_processes)
     h.run_rejected_start({.participant = "Base"}, PeerStartRejection::AlreadyActive);
     h.run_rejected_start({.participant = "OldBin"}, PeerStartRejection::UnsupportedTarget);
     h.run_rejected_start({.participant = "NoProbe"}, PeerStartRejection::UnsupportedTarget);
+    h.run_rejected_start({.participant = "ShortCheck"}, PeerStartRejection::UnsupportedTarget);
     {
         PeerStartRequest req;
         req.participant = "Standby";
@@ -783,7 +790,7 @@ TEST_CASE(run_late_join_standby_confirm_running_paused_and_zero_ecu_paused_and_r
     const std::filesystem::path log_dir = dir.path / "logs";
 
     const CheckReport check = make_base_standby_check(false, helper_wait_stdin_cmd("standby-ready", /*echo_args=*/true));
-    WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt, 5000, 5000, log_dir);
+    WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt, std::nullopt, std::nullopt, log_dir);
     auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
     h.start_initial_children_and_controller({base.get()});
 
@@ -887,10 +894,9 @@ TEST_CASE(run_late_join_standby_confirm_running_paused_and_zero_ecu_paused_and_r
 
 TEST_CASE(run_late_join_local_failure_reap_early_exit_version_mismatch_timeout_and_retry_succeeds)
 {
-    const TempDir dir("vsil_late_join_fail_reap_");
-
     // Part A: Early exit + VersionMismatch + retry succeed under generous normal start_timeout_ms.
     {
+        const TempDir dir("vsil_late_join_fail_reap_a_");
         const CheckReport check = make_base_standby_check(true, helper_wait_stdin_cmd("standby-ready"));
         WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
                        static_cast<int>(scaled_timeout(10s).count()),
@@ -922,7 +928,7 @@ TEST_CASE(run_late_join_local_failure_reap_early_exit_version_mismatch_timeout_a
             PeerStartRequest req;
             req.participant = "Standby";
             ParticipantConfig stop_cfg = check.config->participants[1];
-            stop_cfg.command = helper_wait_stop_cmd("v1-child", 0);
+            stop_cfg.command = helper_wait_stdin_cmd("v1-child");
             req.effective_participant = std::move(stop_cfg);
             auto pending = h.submit_start(std::move(req));
             CHECK(pending.wait_decision().accepted);
@@ -978,6 +984,7 @@ TEST_CASE(run_late_join_local_failure_reap_early_exit_version_mismatch_timeout_a
     // Part B: Confirmation timeout (scoped short start_timeout_ms) -> ReapingFailed -> Failed,
     // surviving Base healthy.
     {
+        const TempDir dir("vsil_late_join_fail_reap_b_");
         const CheckReport check = make_base_standby_check(true, helper_wait_stdin_cmd("standby-ready"));
         const int short_start_ms = static_cast<int>(scaled_timeout(400ms).count());
         WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt, short_start_ms,
@@ -989,7 +996,7 @@ TEST_CASE(run_late_join_local_failure_reap_early_exit_version_mismatch_timeout_a
         PeerStartRequest req;
         req.participant = "Standby";
         ParticipantConfig hang_cfg = check.config->participants[1];
-        hang_cfg.command = helper_wait_stop_cmd("timeout-child", 0);
+        hang_cfg.command = helper_wait_stdin_cmd("timeout-child");
         req.effective_participant = std::move(hang_cfg);
         const PeerStartOutcome out = h.submit_start(std::move(req)).wait_outcome();
         CHECK(out.completion == PeerStartCompletion::Failed);
@@ -1006,11 +1013,10 @@ TEST_CASE(run_late_join_local_failure_reap_early_exit_version_mismatch_timeout_a
 
 TEST_CASE(run_late_join_global_stop_handover_and_preceding_required_fault)
 {
-    const TempDir dir("vsil_late_join_race_");
-
     // 1. Whole-run Stop while Start is in WaitingConfirm -> HandedOver, child cleanly reaped.
     {
-        WatchHarness h(make_base_standby_check(false, helper_wait_stop_cmd("standby-wait", 0)), dir.path,
+        const TempDir dir("vsil_late_join_race_1_");
+        WatchHarness h(make_base_standby_check(false, helper_wait_stdin_cmd("standby-wait")), dir.path,
                        /*start_paused=*/false);
         InProcessEcu base("Base", h.registry.uri, /*wait_for_controller=*/true);
         h.start_initial_children_and_controller({&base});
@@ -1034,7 +1040,8 @@ TEST_CASE(run_late_join_global_stop_handover_and_preceding_required_fault)
     // 2. Preceding required-ECU fault while Start is in WaitingConfirm -> HandedOver and
     //    preserves failed_participant == "Base".
     {
-        WatchHarness h(make_base_standby_check(false, helper_wait_stop_cmd("standby-wait", 0)), dir.path,
+        const TempDir dir("vsil_late_join_race_2_");
+        WatchHarness h(make_base_standby_check(false, helper_wait_stdin_cmd("standby-wait")), dir.path,
                        /*start_paused=*/false);
         auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
         h.start_initial_children_and_controller({base.get()});
@@ -1057,6 +1064,7 @@ TEST_CASE(run_late_join_global_stop_handover_and_preceding_required_fault)
     // 3. Preceding required-ECU fault observed before Start acceptance -> PrecedingFault
     //    (zero spawns, preserving failed_participant == "Base").
     {
+        const TempDir dir("vsil_late_join_race_3_");
         WatchHarness h(make_base_standby_check(false, helper_wait_stdin_cmd("standby-never")), dir.path,
                        /*start_paused=*/false);
         auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
@@ -1100,23 +1108,8 @@ TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_an
     };
 
     SimulationConfig fixed_cfg;
-    {
-        ParticipantConfig pa;
-        pa.name = spec_a.name;
-        pa.enabled = spec_a.enabled;
-        pa.required = spec_a.required;
-        pa.describe = spec_a.describe;
-        pa.command = spec_a.command;
-        fixed_cfg.participants.push_back(std::move(pa));
-
-        ParticipantConfig pb;
-        pb.name = spec_b.name;
-        pb.enabled = spec_b.enabled;
-        pb.required = spec_b.required;
-        pb.describe = spec_b.describe;
-        pb.command = spec_b.command;
-        fixed_cfg.participants.push_back(std::move(pb));
-    }
+    fixed_cfg.participants.push_back(make_helper_config(spec_a));
+    fixed_cfg.participants.push_back(make_helper_config(spec_b));
 
     IndividualInitialStartInput init_input;
     init_input.file = "sim.yaml";
@@ -1128,8 +1121,8 @@ TEST_CASE(run_late_join_individual_initial_run_rejects_fixed_config_only_peer_an
     init_input.initial_timing.time_step_ms = 10;
 
     RunChoices choices;
-    choices.start_timeout_ms = 5000;
-    choices.stop_timeout_ms = 5000;
+    choices.start_timeout_ms = static_cast<int>(scaled_timeout(5s).count());
+    choices.stop_timeout_ms = static_cast<int>(scaled_timeout(5s).count());
     RunLimits limits;
     limits.poll = 20ms;
 
