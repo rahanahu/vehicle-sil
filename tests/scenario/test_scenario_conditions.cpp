@@ -582,6 +582,8 @@ TEST_CASE(scenario_variable_comparisons_during_boundaries_mixed_and_unseen_rhs)
             const std::uint64_t seq = ++next;
             control::OperationResult r;
             r.seq = seq;
+            r.request.writes = writes;
+            r.request.at = time;
             for (const auto& w : writes)
             {
                 if (std::none_of(r.targets.begin(), r.targets.end(), [&](const auto& t) { return t.peer == w.peer; }))
@@ -1350,12 +1352,17 @@ TEST_CASE(scenario_peer_disconnected_guards_expect_wait_until_hold_and_recovery)
                 const auto id = ++next;
                 control::OperationResult op;
                 op.seq = id;
+                op.request.writes = writes;
+                op.request.at = at_t;
                 for (const auto& w : writes)
                 {
                     if (std::none_of(op.targets.begin(), op.targets.end(),
                                      [&](const auto& t) { return t.peer == w.peer; }))
                     {
-                        op.targets.push_back(control::TargetResult{w.peer, control::TargetStatus::Applied, at_t, false, ""});
+                        const auto cnt = static_cast<std::uint32_t>(
+                            std::count_if(writes.begin(), writes.end(), [&](const auto& x) { return x.peer == w.peer; }));
+                        op.targets.push_back(
+                            control::TargetResult{w.peer, control::TargetStatus::Applied, at_t, false, "", cnt});
                     }
                 }
                 ops[id] = std::move(op);

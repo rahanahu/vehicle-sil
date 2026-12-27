@@ -57,14 +57,21 @@ public:
         const std::uint64_t ticket = ++next_;
         control::OperationResult op;
         op.seq = ticket;
+        op.request.writes = writes;
+        op.request.at = time;
+        const std::int64_t step_ns = 10'000'000LL;
+        const std::int64_t rem = to_ns(time) % step_ns;
+        const SimTime applied_at = time + SimDuration(rem == 0 ? 0 : step_ns - rem);
         std::vector<std::string> peers;
         for (const auto& w : writes)
         {
             if (std::find(peers.begin(), peers.end(), w.peer) == peers.end())
             {
                 peers.push_back(w.peer);
+                const auto cnt = static_cast<std::uint32_t>(
+                    std::count_if(writes.begin(), writes.end(), [&](const auto& x) { return x.peer == w.peer; }));
                 op.targets.push_back(
-                    control::TargetResult{w.peer, control::TargetStatus::Applied, std::nullopt, false, ""});
+                    control::TargetResult{w.peer, control::TargetStatus::Applied, applied_at, false, "", cnt});
             }
         }
         written.emplace_back(time, std::move(writes));
@@ -1357,25 +1364,29 @@ TEST_CASE(scenario_availability_disconnect_stale_and_timeline_monotonic)
         {
             std::uint64_t next = 0;
             bool reject_now = false;
-            std::map<std::uint64_t, std::string> peers;
-            std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime) override
+            std::map<std::uint64_t, control::OperationRequest> requests;
+            std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at) override
             {
                 const std::uint64_t ticket = ++next;
-                peers[ticket] = writes[0].peer;
+                control::OperationRequest req;
+                req.writes = std::move(writes);
+                req.at = at;
+                requests[ticket] = std::move(req);
                 return ticket;
             }
             void settle() override {}
             std::optional<control::OperationResult> result(std::uint64_t ticket) override
             {
-                const auto it = peers.find(ticket);
-                if (it == peers.end())
+                const auto it = requests.find(ticket);
+                if (it == requests.end())
                 {
                     return std::nullopt;
                 }
                 control::OperationResult op;
                 op.seq = ticket;
+                op.request = it->second;
                 op.targets.push_back(control::TargetResult{
-                    it->second,
+                    it->second.writes[0].peer,
                     reject_now ? control::TargetStatus::Rejected : control::TargetStatus::Queued,
                     std::nullopt, false, reject_now ? "rejected" : ""});
                 return op;
