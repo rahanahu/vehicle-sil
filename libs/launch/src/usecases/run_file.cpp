@@ -435,25 +435,20 @@ make_dynamic_scenario_preparer(std::shared_ptr<const config::CheckReport> catalo
         }
         if (current_sim_ms)
         {
-            const std::optional<SimDuration> align =
-                scenario::scenario_origin_align(*read.scenario, std::chrono::milliseconds(step_ms));
-            const std::int64_t align_ms =
-                align ? std::chrono::duration_cast<std::chrono::milliseconds>(*align).count() : 0;
-            const std::optional<std::int64_t> approx_origin =
-                (align && align_ms > 0) ? scenario::align_origin_ms(*current_sim_ms + step_ms, align_ms)
-                                        : std::nullopt;
+            // Conservative lower-bound check before live peer first_step values are queried in
+            // RunScenario::run_dynamic_job(): any valid dynamic origin is at least
+            // *current_sim_ms + step_ms, so reject guaranteed nominal overflows here without
+            // assuming 0-origin LCM alignment for off-phase or non-coincident peers. Exact
+            // phase-aware origin and reflected-write max-time validation runs in RunScenario.
             const std::int64_t max_nominal = scenario::scenario_max_nominal_ms(*read.scenario);
-            const bool fits_max =
-                approx_origin && *approx_origin <= config::kMaxMillis &&
-                max_nominal <= config::kMaxMillis - *approx_origin &&
-                scenario::scenario_fits_within_max_time(
-                    *read.scenario, SimTime{} + std::chrono::milliseconds(*approx_origin));
-            if (!fits_max)
+            const bool min_origin_ok = step_ms > 0 && *current_sim_ms >= 0 &&
+                                       *current_sim_ms <= config::kMaxMillis - step_ms;
+            const std::int64_t min_origin_ms = min_origin_ok ? (*current_sim_ms + step_ms) : *current_sim_ms;
+            const bool fits_lower_bound =
+                min_origin_ok && max_nominal <= config::kMaxMillis - min_origin_ms;
+            if (!fits_lower_bound)
             {
-                const std::int64_t shown_ms = (approx_origin && *approx_origin <= config::kMaxMillis)
-                                                  ? *approx_origin
-                                                  : (*current_sim_ms + step_ms);
-                out.error = "the scenario anchored at " + std::to_string(shown_ms) +
+                out.error = "the scenario anchored at " + std::to_string(min_origin_ms) +
                             " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) +
                             " ms)";
                 return out;

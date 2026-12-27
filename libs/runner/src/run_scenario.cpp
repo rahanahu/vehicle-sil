@@ -86,6 +86,33 @@ std::optional<SimTime> scenario_terminal_time(const scenario::Scenario& sc, cons
     return to;
 }
 
+/// Maps Hub's authoritative peer first-step state into ScenarioEngine's EnginePeer::first_step:
+/// observed `first_step` always wins; unobserved `FirstStepOrigin::Unknown` stays `std::nullopt`
+/// (never substituted with 0); unobserved `FirstStepOrigin::Zero` resolves to 0.
+std::optional<SimTime> peer_engine_first_step(const control::PeerInfo& peer) noexcept
+{
+    if (peer.first_step.has_value())
+    {
+        return *peer.first_step;
+    }
+    if (peer.first_step_origin == control::FirstStepOrigin::Unknown)
+    {
+        return std::nullopt;
+    }
+    return SimTime{};
+}
+
+/// Formats a virtual time in milliseconds without scientific notation on large whole-ms timestamps.
+std::string exact_ms_text(SimTime t)
+{
+    const std::int64_t ns = to_ns(t);
+    if (ns % 1'000'000LL == 0)
+    {
+        return std::to_string(ns / 1'000'000LL);
+    }
+    return config::detail::millis_text(ns);
+}
+
 } // namespace
 
 /// The engine's way to the ECUs: the hub, and a wait until each agent has answered.
@@ -384,6 +411,7 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
                 ready_links[i] = &*link;
                 found[i].connected = true;
                 found[i].schema = peer->schema;
+                found[i].first_step = peer_engine_first_step(*peer);
                 for (std::size_t place = 0; place < places_.size(); ++place)
                 {
                     if (places_[place] == std::optional<std::size_t>(i))
@@ -391,6 +419,10 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
                         incarnations[place] = peer->incarnation;
                     }
                 }
+            }
+            else
+            {
+                found[i].first_step = std::nullopt;
             }
         }
     }
@@ -470,7 +502,12 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
                     {
                         extra_found[ep].connected = true;
                         extra_found[ep].schema = peer->schema;
+                        extra_found[ep].first_step = peer_engine_first_step(*peer);
                         incarnations[place] = peer->incarnation;
+                    }
+                    else
+                    {
+                        extra_found[ep].first_step = std::nullopt;
                     }
                     break;
                 }
@@ -500,13 +537,18 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
             }
             const std::size_t idx = *places_[place];
             const std::string& name = ctx_.scenario->participants[idx].name;
-            const bool still_connected =
-                std::any_of(current_peers.begin(), current_peers.end(), [&](const control::PeerInfo& info) {
+            const auto still_connected =
+                std::find_if(current_peers.begin(), current_peers.end(), [&](const control::PeerInfo& info) {
                     return info.participant == name && info.connected && info.incarnation == incarnations[place];
                 });
-            if (!still_connected)
+            if (still_connected == current_peers.end())
             {
                 found[idx].connected = false;
+                found[idx].first_step = std::nullopt;
+            }
+            else
+            {
+                found[idx].first_step = peer_engine_first_step(*still_connected);
             }
         }
     }
@@ -632,36 +674,6 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             }
         }
 
-        const std::optional<SimDuration> align = scenario::scenario_origin_align(sc, step_);
-        const std::int64_t first_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>((p + step_).time_since_epoch()).count();
-        const std::int64_t align_ns = align ? align->count() : 0;
-        const std::int64_t align_ms = align ? std::chrono::duration_cast<std::chrono::milliseconds>(*align).count() : 0;
-        const std::optional<std::int64_t> aligned_opt =
-            (align_ns > 0 && align_ms > 0) ? scenario::align_origin_ms(first_ms, align_ms) : std::nullopt;
-        const bool has_target_origin = aligned_opt.has_value();
-        const std::int64_t target_origin_ms = aligned_opt.value_or(0);
-        const std::int64_t max_nominal_ms = scenario::scenario_max_nominal_ms(sc);
-        const bool target_fits =
-            align_ns > 0 && has_target_origin && target_origin_ms <= config::kMaxMillis &&
-            max_nominal_ms <= config::kMaxMillis - target_origin_ms &&
-            scenario::scenario_fits_within_max_time(sc, SimTime{} + std::chrono::milliseconds(target_origin_ms));
-        if (!target_fits)
-        {
-            const std::int64_t shown_ms =
-                (has_target_origin && target_origin_ms <= config::kMaxMillis) ? target_origin_ms : first_ms;
-            scenario::ScenarioRun run = scenario::scenario_not_run(sc);
-            run.file = file;
-            run.status = scenario::ScenarioStatus::Failed;
-            run.start_at = std::nullopt;
-            run.over_at = std::nullopt;
-            run.code = "scenario-time-overflow";
-            run.message = "the scenario anchored at " + std::to_string(shown_ms) +
-                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) + " ms)";
-            finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
-            return;
-        }
-
         places_.clear();
         places_.reserve(ctx_.config.participants.size());
         for (const config::ParticipantConfig& part : ctx_.config.participants)
@@ -674,6 +686,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         }
 
         std::vector<bool> active_participants(sc.participants.size(), false);
+        std::vector<bool> written_participants(sc.participants.size(), false);
         std::vector<bool> active_vars(sc.variables.size(), false);
         std::vector<bool> written_vars(sc.variables.size(), false);
         const auto mark_active_var = [&](std::size_t var_idx) {
@@ -691,6 +704,11 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             if (var_idx < written_vars.size())
             {
                 written_vars[var_idx] = true;
+                const std::size_t p_idx = sc.variables[var_idx].participant;
+                if (p_idx < written_participants.size())
+                {
+                    written_participants[p_idx] = true;
+                }
             }
             mark_active_var(var_idx);
         };
@@ -803,6 +821,11 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 {
                     connected_peers[i] = &*peer;
                     current_generations[i] = PeerGeneration{peer->connection_id, peer->incarnation};
+                    found[i].first_step = peer_engine_first_step(*peer);
+                }
+                else
+                {
+                    found[i].first_step = std::nullopt;
                 }
                 const bool link_matches_peer =
                     peer != peers.end() && link != links.end() &&
@@ -999,6 +1022,37 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 expected_generations = std::move(current_generations);
                 has_expected_generations = true;
             }
+
+            const auto fail_unobserved_first_step = [&](std::size_t idx) {
+                scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                run.file = file;
+                run.status = scenario::ScenarioStatus::Failed;
+                run.start_at = std::nullopt;
+                run.over_at = std::nullopt;
+                run.code = "scenario-write";
+                run.message = found[idx].first_step.has_value()
+                                  ? "participant '" + sc.participants[idx].name +
+                                        "' has an invalid negative first step time (" +
+                                        exact_ms_text(*found[idx].first_step) + " ms)"
+                                  : "participant '" + sc.participants[idx].name +
+                                        "' has no observed first step time yet";
+                finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+            };
+            // Reject any written participant whose actual first step is unobserved or negative
+            // before alignment/overflow checks and before begin_at() so parallel peers receive 0
+            // writes and unobserved peers are never misclassified as scenario-time-overflow.
+            for (std::size_t i = 0; i < found.size(); ++i)
+            {
+                if (!written_participants[i])
+                {
+                    continue;
+                }
+                if (!found[i].first_step.has_value() || *found[i].first_step < SimTime{})
+                {
+                    fail_unobserved_first_step(i);
+                    return false;
+                }
+            }
             return true;
         };
 
@@ -1007,8 +1061,50 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             return;
         }
 
+        constexpr std::int64_t kMaxNanos = config::kMaxMillis * 1'000'000LL;
+        const std::int64_t max_nominal_ms = scenario::scenario_max_nominal_ms(sc);
+        const auto fail_time_overflow = [&](SimTime shown) {
+            scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+            run.file = file;
+            run.status = scenario::ScenarioStatus::Failed;
+            run.start_at = std::nullopt;
+            run.over_at = std::nullopt;
+            run.code = "scenario-time-overflow";
+            run.message = "the scenario anchored at " + exact_ms_text(shown) +
+                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) + " ms)";
+            finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+        };
+        const auto origin_fits = [&](SimTime candidate) noexcept -> bool {
+            const std::int64_t candidate_ns = to_ns(candidate);
+            if (candidate_ns < 0 || candidate_ns > kMaxNanos || max_nominal_ms > config::kMaxMillis)
+            {
+                return false;
+            }
+            const std::int64_t max_nominal_ns = max_nominal_ms * 1'000'000LL;
+            return candidate_ns <= kMaxNanos - max_nominal_ns &&
+                   scenario::scenario_fits_within_max_time(sc, candidate, found);
+        };
+
+        const std::int64_t p_ns = to_ns(p);
+        const std::int64_t step_ns = step_.count();
+        if (step_ns <= 0 || p_ns < 0 || p_ns > kMaxNanos - step_ns)
+        {
+            fail_time_overflow(p);
+            return;
+        }
+        const SimTime min_origin = p + step_;
+        const std::optional<SimTime> target_origin =
+            scenario::scenario_aligned_origin(sc, step_, min_origin, found);
+        if (!target_origin || !origin_fits(*target_origin))
+        {
+            const SimTime shown =
+                (target_origin && to_ns(*target_origin) <= kMaxNanos) ? *target_origin : min_origin;
+            fail_time_overflow(shown);
+            return;
+        }
+
         bool advanced = false;
-        while (((p + step_).time_since_epoch().count() % align_ns) != 0)
+        while (p + step_ < *target_origin)
         {
             advanced = true;
             controller.guard_from(p + SimDuration(1));
@@ -1032,25 +1128,19 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             }
         }
 
-        const SimTime origin = p + step_;
-        const std::int64_t origin_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(origin.time_since_epoch()).count();
-        if (origin_ms > config::kMaxMillis || max_nominal_ms > config::kMaxMillis - origin_ms ||
-            !scenario::scenario_fits_within_max_time(sc, origin))
-        {
-            scenario::ScenarioRun run = scenario::scenario_not_run(sc);
-            run.file = file;
-            run.status = scenario::ScenarioStatus::Failed;
-            run.start_at = std::nullopt;
-            run.over_at = std::nullopt;
-            run.code = "scenario-time-overflow";
-            run.message = "the scenario anchored at " + std::to_string(origin_ms) +
-                          " ms would exceed the maximum virtual time (" + std::to_string(config::kMaxMillis) + " ms)";
-            finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
-            return;
-        }
         if (advanced && !query_and_validate_peers())
         {
+            return;
+        }
+        if (to_ns(p) < 0 || to_ns(p) > kMaxNanos - step_ns)
+        {
+            fail_time_overflow(p);
+            return;
+        }
+        const SimTime origin = p + step_;
+        if (!origin_fits(origin))
+        {
+            fail_time_overflow(origin);
             return;
         }
 
@@ -1078,6 +1168,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         {
             const std::vector<control_silkit::LinkInfo> current_links = transport_->links();
             const std::vector<control::PeerInfo> current_peers = control_.hub().peers();
+            bool first_step_changed = false;
             for (std::size_t idx = 0; idx < sc.participants.size(); ++idx)
             {
                 if (!found[idx].connected)
@@ -1106,6 +1197,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 if (current == current_peers.end() || generation_changed || link_changed || link_lost)
                 {
                     found[idx].connected = false;
+                    found[idx].first_step = std::nullopt;
                     seed_samples[idx].reset();
                     seed_availability[idx].reset();
                     if (active_participants[idx])
@@ -1123,6 +1215,44 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                         finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
                         return;
                     }
+                }
+                else
+                {
+                    const std::optional<SimTime> latest_first = peer_engine_first_step(*current);
+                    if (found[idx].first_step != latest_first)
+                    {
+                        found[idx].first_step = latest_first;
+                        first_step_changed = true;
+                    }
+                }
+            }
+            if (first_step_changed)
+            {
+                for (std::size_t idx = 0; idx < found.size(); ++idx)
+                {
+                    if (written_participants[idx] &&
+                        (!found[idx].first_step.has_value() || *found[idx].first_step < SimTime{}))
+                    {
+                        scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                        run.file = file;
+                        run.status = scenario::ScenarioStatus::Failed;
+                        run.start_at = std::nullopt;
+                        run.over_at = std::nullopt;
+                        run.code = "scenario-write";
+                        run.message = found[idx].first_step.has_value()
+                                          ? "participant '" + sc.participants[idx].name +
+                                                "' has an invalid negative first step time (" +
+                                                exact_ms_text(*found[idx].first_step) + " ms)"
+                                          : "participant '" + sc.participants[idx].name +
+                                                "' has no observed first step time yet";
+                        finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                        return;
+                    }
+                }
+                if (!origin_fits(origin))
+                {
+                    fail_time_overflow(origin);
+                    return;
                 }
             }
         }

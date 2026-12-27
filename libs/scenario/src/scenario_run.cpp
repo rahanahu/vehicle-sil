@@ -250,13 +250,10 @@ std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept
     return max_ms;
 }
 
-std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step)
+namespace {
+
+std::vector<bool> scenario_active_participants(const Scenario& scenario)
 {
-    std::int64_t align_ns = step.count();
-    if (align_ns <= 0)
-    {
-        return std::nullopt;
-    }
     std::vector<bool> used(scenario.participants.size(), false);
     const auto mark_var = [&](std::size_t var_index) {
         if (var_index < scenario.variables.size())
@@ -302,6 +299,68 @@ std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDu
             }
         }
     }
+    return used;
+}
+
+// Overflow-safe `(a * b) % m` for `0 < m <= parallel_conflict::kMaxNanos` (`2 * m < UINT64_MAX`).
+[[nodiscard]] std::uint64_t mul_mod_u64(std::uint64_t a, std::uint64_t b, std::uint64_t m) noexcept
+{
+    std::uint64_t res = 0;
+    a %= m;
+    while (b > 0)
+    {
+        if ((b & 1ULL) != 0ULL)
+        {
+            res += a;
+            if (res >= m)
+            {
+                res -= m;
+            }
+        }
+        a += a;
+        if (a >= m)
+        {
+            a -= m;
+        }
+        b >>= 1U;
+    }
+    return res;
+}
+
+// Multiplicative inverse of `a` modulo `m` (`0 < a < m`, `gcd(a, m) == 1`, `m <= kMaxNanos`).
+[[nodiscard]] std::int64_t mod_inverse(std::int64_t a, std::int64_t m) noexcept
+{
+    std::int64_t t = 0;
+    std::int64_t new_t = 1;
+    std::int64_t r = m;
+    std::int64_t new_r = a % m;
+    while (new_r != 0)
+    {
+        const std::int64_t q = r / new_r;
+        const std::int64_t next_t = t - q * new_t;
+        t = new_t;
+        new_t = next_t;
+        const std::int64_t next_r = r - q * new_r;
+        r = new_r;
+        new_r = next_r;
+    }
+    if (t < 0)
+    {
+        t += m;
+    }
+    return t;
+}
+
+} // namespace
+
+std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step)
+{
+    std::int64_t align_ns = step.count();
+    if (align_ns <= 0)
+    {
+        return std::nullopt;
+    }
+    const std::vector<bool> used = scenario_active_participants(scenario);
     for (std::size_t i = 0; i < scenario.participants.size(); ++i)
     {
         if (!used[i])
@@ -341,6 +400,77 @@ std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int
         return std::nullopt;
     }
     return min_origin_ms + add;
+}
+
+std::optional<SimTime> scenario_aligned_origin(const Scenario& scenario, SimDuration step, SimTime min_origin,
+                                               const std::vector<EnginePeer>& peers)
+{
+    const std::int64_t step_ns = step.count();
+    const std::int64_t min_ns = to_ns(min_origin);
+    if (step_ns <= 0 || min_ns < 0 || min_ns > parallel_conflict::kMaxNanos)
+    {
+        return std::nullopt;
+    }
+    if (step_ns > parallel_conflict::kMaxNanos)
+    {
+        return min_origin;
+    }
+    const std::vector<bool> used = scenario_active_participants(scenario);
+    std::int64_t mod = step_ns;
+    std::int64_t rem = min_ns % step_ns;
+    std::int64_t lower = min_ns;
+    for (std::size_t i = 0; i < scenario.participants.size(); ++i)
+    {
+        if (!used[i])
+        {
+            continue;
+        }
+        const std::int64_t b = scenario.participants[i].step.count();
+        if (b <= 0)
+        {
+            continue;
+        }
+        if (i >= peers.size() || !peers[i].first_step.has_value())
+        {
+            return min_origin;
+        }
+        const std::int64_t f = to_ns(*peers[i].first_step);
+        if (f < 0 || f > parallel_conflict::kMaxNanos || b > parallel_conflict::kMaxNanos)
+        {
+            return min_origin;
+        }
+        lower = std::max(lower, f);
+        const std::int64_t r2 = f % b;
+        const std::int64_t g = std::gcd(mod, b);
+        if ((rem % g) != (r2 % g))
+        {
+            return min_origin;
+        }
+        const std::int64_t q = b / g;
+        if (mod > parallel_conflict::kMaxNanos / q)
+        {
+            return min_origin;
+        }
+        if (q > 1)
+        {
+            const std::int64_t a = (mod / g) % q;
+            const std::int64_t diff = (r2 - rem) / g;
+            const std::int64_t rhs = ((diff % q) + q) % q;
+            const std::int64_t inv = mod_inverse(a, q);
+            const std::int64_t k = static_cast<std::int64_t>(
+                mul_mod_u64(static_cast<std::uint64_t>(rhs), static_cast<std::uint64_t>(inv),
+                            static_cast<std::uint64_t>(q)));
+            rem += k * mod;
+            mod *= q;
+        }
+    }
+    const std::int64_t cur_rem = lower % mod;
+    const std::int64_t add = (rem >= cur_rem) ? (rem - cur_rem) : (mod - (cur_rem - rem));
+    if (lower > parallel_conflict::kMaxNanos - add)
+    {
+        return std::nullopt;
+    }
+    return SimTime{SimDuration{lower + add}};
 }
 
 namespace {

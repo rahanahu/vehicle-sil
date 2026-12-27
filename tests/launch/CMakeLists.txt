@@ -15,6 +15,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_can_monitor.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
+    test_event_stream.cpp
     test_events.cpp
     test_execution_runtime.cpp
     test_peer_start.cpp
@@ -22,6 +23,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_request_file.cpp
     test_run.cpp
     test_run_controls.cpp
+    test_run_controls_local.cpp
+    test_run_scenario_reports.cpp
     test_run_sink.cpp
     test_serve.cpp
   SOURCES
@@ -35,6 +38,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_connect_tool.cpp
     test_connections.cpp
     test_control_metrics.cpp
+    test_event_stream.cpp
     test_events.cpp
     test_execution_runtime.cpp
     test_init.cpp
@@ -43,6 +47,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_request_file.cpp
     test_run.cpp
     test_run_controls.cpp
+    test_run_controls_local.cpp
+    test_run_scenario_reports.cpp
     test_run_sink.cpp
     test_scenario_parallel_format.cpp
     test_scenario_samples.cpp
@@ -51,9 +57,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_sha256.cpp
     test_shared_values.cpp
     test_traffic.cpp
-  LINK vehicle_sil::launch vehicle_sil::core # core: the time commands with a controller (test_events.cpp)
+  LINK vehicle_sil::launch vehicle_sil::core # core: the time commands with a controller (test_events.cpp, test_run_controls.cpp) and CAN monitor frames (test_can_monitor.cpp)
        vehicle_sil::control # the hub that the run's samples come from (test_traffic.cpp)
-       vehicle_sil::control_silkit # the hub's transport of a real connection (test_run.cpp)
        vehicle_sil_cli # the other tools' exit codes and durations (test_shared_values.cpp)
        vehicle_sil_launch_cli # pure CLI spec and request building of tools/launch (test_cli_*.cpp)
        vehicle_sil::signal # the shapes of a scenario's timeline (test_scenario_timeline.cpp)

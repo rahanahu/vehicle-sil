@@ -1693,3 +1693,142 @@ TEST_CASE(scenario_first_step_parallel_runtime_conflict_and_adjacent_paths)
         }
     }
 }
+
+TEST_CASE(scenario_aligned_origin_crt_non_coincident_unobserved_and_bounds)
+{
+    const auto make_peers = [](std::initializer_list<std::optional<SimTime>> first_steps) {
+        std::vector<EnginePeer> peers;
+        for (const std::optional<SimTime>& fs : first_steps)
+        {
+            EnginePeer p;
+            p.connected = true;
+            p.schema = model_variables();
+            p.first_step = fs;
+            peers.push_back(std::move(p));
+        }
+        return peers;
+    };
+
+    // 1. 0-origin LCM preservation across multi-rate ECUs (10 ms and 20 ms with 5 ms controller step).
+    {
+        const ScenarioCatalog cat = two_ecu_catalog(10ms, 20ms);
+        const Scenario s = read(kHead + "  - at_ms: 0\n"
+                                        "    set: { EcuA.level: 1, EcuB.level: 2 }\n",
+                                cat);
+        const auto peers = make_peers({at(0ms), at(0ms)});
+        CHECK(scenario_aligned_origin(s, 5ms, at(10ms), peers) == std::optional<SimTime>(at(20ms)));
+        CHECK(scenario_aligned_origin(s, 5ms, at(20ms), peers) == std::optional<SimTime>(at(20ms)));
+        CHECK(scenario_aligned_origin(s, 5ms, at(25ms), peers) == std::optional<SimTime>(at(40ms)));
+    }
+
+    // 2. Single offset peer EcuB (first_step = 805 ms, step = 100 ms):
+    //    - controller step = 5 ms admits common step 905 ms for min_origin = 895 ms (and 905 ms for 905 ms);
+    //    - controller step = 10 ms has no common step (0 mod 10 != 5 mod 10) -> returns min_origin immediately.
+    {
+        const ScenarioCatalog cat = two_ecu_catalog(10ms, 100ms);
+        const Scenario only_b = read(kHead + "  - at_ms: 0\n"
+                                             "    set: { EcuB.level: 22 }\n",
+                                     cat);
+        const auto peers_b = make_peers({at(805ms)});
+        CHECK(scenario_aligned_origin(only_b, 5ms, at(895ms), peers_b) == std::optional<SimTime>(at(905ms)));
+        CHECK(scenario_aligned_origin(only_b, 5ms, at(905ms), peers_b) == std::optional<SimTime>(at(905ms)));
+        CHECK(scenario_aligned_origin(only_b, 10ms, at(900ms), peers_b) == std::optional<SimTime>(at(900ms)));
+        // When min_origin < first_step, aligned common step is >= first_step (805 ms).
+        CHECK(scenario_aligned_origin(only_b, 5ms, at(100ms), peers_b) == std::optional<SimTime>(at(805ms)));
+    }
+
+    // 3. Coincident multi-rate offset peers: EcuA (5 + 15k) and EcuB (10 + 20k) under step = 5 ms
+    //    first coincide at 50 ms (5 + 3*15 == 10 + 2*20 == 50).
+    {
+        const ScenarioCatalog cat = two_ecu_catalog(15ms, 20ms);
+        const Scenario both = read(kHead + "  - at_ms: 0\n"
+                                           "    set: { EcuA.level: 1, EcuB.level: 2 }\n",
+                                   cat);
+        const auto peers = make_peers({at(5ms), at(10ms)});
+        CHECK(scenario_aligned_origin(both, 5ms, at(10ms), peers) == std::optional<SimTime>(at(50ms)));
+        CHECK(scenario_aligned_origin(both, 5ms, at(55ms), peers) == std::optional<SimTime>(at(110ms)));
+    }
+
+    // 4. Non-coincident peers EcuA (0 + 10k) and EcuB (805 + 100k): gcd(10, 100) = 10 does not divide 805.
+    //    MUST return min_origin immediately (both for step = 5 ms and step = 10 ms), never hanging or waiting for 100k.
+    {
+        const ScenarioCatalog cat = two_ecu_catalog(10ms, 100ms);
+        const Scenario both = read(kHead + "  - at_ms: 0\n"
+                                           "    set: { EcuA.level: 1, EcuB.level: 2 }\n",
+                                   cat);
+        const auto peers = make_peers({at(0ms), at(805ms)});
+        CHECK(scenario_aligned_origin(both, 5ms, at(900ms), peers) == std::optional<SimTime>(at(900ms)));
+        CHECK(scenario_aligned_origin(both, 5ms, at(895ms), peers) == std::optional<SimTime>(at(895ms)));
+        CHECK(scenario_aligned_origin(both, 10ms, at(900ms), peers) == std::optional<SimTime>(at(900ms)));
+    }
+
+    // 5. Unobserved active peer (first_step == std::nullopt) returns min_origin immediately;
+    //    inactive (skipped-only) unobserved peer does NOT block alignment of active peers.
+    {
+        const ScenarioCatalog cat = two_ecu_catalog(10ms, 100ms);
+        const Scenario both = read(kHead + "  - at_ms: 0\n"
+                                           "    expect: { EcuA.level: 0, EcuB.level: 0 }\n",
+                                   cat);
+        CHECK(scenario_aligned_origin(both, 5ms, at(895ms), make_peers({at(0ms), std::nullopt})) ==
+              std::optional<SimTime>(at(895ms)));
+        CHECK(scenario_aligned_origin(both, 5ms, at(895ms), make_peers({at(0ms), at(-5ms)})) ==
+              std::optional<SimTime>(at(895ms)));
+
+        ScenarioCatalog opt_cat = cat;
+        opt_cat[1].not_in_variant = true;
+        ScenarioContext ctx;
+        ctx.variant = "small";
+        const ScenarioRead r = read_scenario(kHead + "  - at_ms: 0\n"
+                                                     "    set: { EcuA.level: 5 }\n"
+                                                     "  - at_ms: 10\n"
+                                                     "    set: { EcuB.level: 22 }\n",
+                                             opt_cat, ctx);
+        CHECK(r.scenario.has_value());
+        // EcuB is skipped-only -> only EcuA (0 + 10k) is active -> aligns 895 ms -> 900 ms.
+        CHECK(scenario_aligned_origin(*r.scenario, 5ms, at(895ms), make_peers({at(0ms), std::nullopt})) ==
+              std::optional<SimTime>(at(900ms)));
+    }
+
+    // 6. LCM exceeding config::kMaxMillis returns min_origin immediately without 64-bit overflow.
+    {
+        const ScenarioCatalog big_cat = two_ecu_catalog(std::chrono::milliseconds(1'000'003),
+                                                        std::chrono::milliseconds(1'000'033));
+        const Scenario big = read(kHead + "  - at_ms: 0\n"
+                                          "    set: { EcuA.level: 1, EcuB.level: 2 }\n",
+                                  big_cat);
+        const auto peers = make_peers({at(0ms), at(0ms)});
+        CHECK(scenario_aligned_origin(big, 1ms, at(10ms), peers) == std::optional<SimTime>(at(10ms)));
+    }
+
+    // 7. Exact boundary vs overflow near config::kMaxMillis, and invalid inputs.
+    {
+        const ScenarioCatalog cat = two_ecu_catalog(30ms, 100ms);
+        const Scenario only_a = read(kHead + "  - at_ms: 0\n"
+                                             "    set: { EcuA.level: 1 }\n",
+                                     cat);
+        const Scenario only_b = read(kHead + "  - at_ms: 0\n"
+                                             "    set: { EcuB.level: 2 }\n",
+                                     cat);
+        const SimTime kMax = at(std::chrono::milliseconds(config::kMaxMillis));
+
+        // 0-origin exact boundary (kMaxMillis - 10 is divisible by 30: (10^12 - 10) % 30 == 0).
+        CHECK(scenario_aligned_origin(only_a, 5ms, kMax - 10ms, make_peers({at(0ms)})) ==
+              std::optional<SimTime>(kMax - 10ms));
+        // 0-origin aligned step exceeds kMaxMillis -> nullopt (overflow).
+        CHECK(!scenario_aligned_origin(only_a, 5ms, kMax - 5ms, make_peers({at(0ms)})).has_value());
+
+        // Offset peer B (805 + 100k): exact boundary at kMaxMillis - 95 ms is allowed;
+        // min_origin = kMaxMillis - 90 ms would align to kMaxMillis + 5 ms -> nullopt (overflow).
+        CHECK(scenario_aligned_origin(only_b, 5ms, kMax - 100ms, make_peers({at(805ms)})) ==
+              std::optional<SimTime>(kMax - 95ms));
+        CHECK(scenario_aligned_origin(only_b, 5ms, kMax - 95ms, make_peers({at(805ms)})) ==
+              std::optional<SimTime>(kMax - 95ms));
+        CHECK(!scenario_aligned_origin(only_b, 5ms, kMax - 90ms, make_peers({at(805ms)})).has_value());
+
+        // Exact kMaxMillis on 0-origin 100 ms peer is allowed; kMaxMillis + 1 ms -> nullopt.
+        CHECK(scenario_aligned_origin(only_b, 5ms, kMax, make_peers({at(0ms)})) == std::optional<SimTime>(kMax));
+        CHECK(!scenario_aligned_origin(only_b, 5ms, kMax + 1ms, make_peers({at(0ms)})).has_value());
+        CHECK(!scenario_aligned_origin(only_b, 0ms, at(10ms), make_peers({at(0ms)})).has_value());
+        CHECK(!scenario_aligned_origin(only_b, 5ms, at(-1ms), make_peers({at(0ms)})).has_value());
+    }
+}

@@ -802,10 +802,11 @@ struct DriverContext
 template <typename RunnerFn, typename DriverFn>
 auto run_with_driver(bool start_paused, bool control_server, RunnerFn&& runner_fn, DriverFn&& driver_fn,
                      std::function<void(std::string_view)> on_line = {},
-                     std::function<void()> on_driver_cleanup = {})
+                     std::function<void()> on_driver_cleanup = {}, bool allow_scenarios = false)
 {
     runner::StopRequests stops;
-    runner::RunControls controls(stops, start_paused);
+    runner::RunControls controls(stops, start_paused, runner::RunControls::Observers{}, /*scenario=*/false,
+                                 allow_scenarios);
     if (control_server)
     {
         controls.set_control_server(true);
@@ -879,7 +880,8 @@ launch::RunReport run_file_with_driver(const launch::RunRequest& asked, const st
     launch::RunReport report = run_with_driver(
         asked.intent.start_paused, asked.host.control.has_value(),
         [&](runner::RunObservers& obs, launch::RunLent& lent) { return launch::run_file(asked, obs, lent); },
-        std::forward<DriverFn>(driver_fn), std::move(on_line), std::move(on_driver_cleanup));
+        std::forward<DriverFn>(driver_fn), std::move(on_line), std::move(on_driver_cleanup),
+        asked.intent.allow_scenarios);
     if (expect_ok)
     {
         require(report.ok(), label + " run_file failed: " + report.message());

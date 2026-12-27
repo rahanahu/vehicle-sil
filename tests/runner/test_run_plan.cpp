@@ -769,7 +769,9 @@ TEST_CASE(plan_individual_initial_run_preserves_fixed_configuration_and_projects
     };
 
     // 1. Multi-ECU vehicle configuration: fixed_config retains all participants (including
-    //    disabled Diag) and all buses, while the initial execution view projects only Diag.
+    //    disabled Diag) and all buses, while the initial execution view places active Diag at
+    //    index 0 and keeps the other defined participants (Engine, Brake) as unprobed disabled
+    //    standby slots.
     {
         IndividualInitialStartInput in;
         in.file = "vehicle.yaml";
@@ -794,22 +796,43 @@ TEST_CASE(plan_individual_initial_run_preserves_fixed_configuration_and_projects
         CHECK_EQ(plan.run_fixed_config().networks.size(), std::size_t{2});
         CHECK(plan.can_networks == (std::vector<std::string>{"CAN_PT", "CAN_BODY"}));
 
-        CHECK_EQ(plan.config().participants.size(), std::size_t{1});
-        CHECK_EQ(plan.check.participants.size(), std::size_t{1});
+        CHECK_EQ(plan.config().participants.size(), std::size_t{3});
+        CHECK_EQ(plan.check.participants.size(), std::size_t{3});
+        CHECK_EQ(plan.members.size(), std::size_t{3});
         CHECK(plan.config().participants[0].name == "Diag");
         CHECK(plan.config().participants[0].enabled);
         CHECK(!plan.config().participants[0].required);
+        CHECK(plan.check.participants[0].status == ParticipantStatus::Described);
         CHECK(plan.members[0].sample_every_step);
+        CHECK(plan.config().participants[1].name == "Engine");
+        CHECK(!plan.config().participants[1].enabled);
+        CHECK(plan.check.participants[1].status == ParticipantStatus::Disabled);
+        CHECK(!plan.check.participants[1].ecu.has_value());
+        CHECK(!plan.members[1].sample_every_step);
+        CHECK(plan.config().participants[2].name == "Brake");
+        CHECK(!plan.config().participants[2].enabled);
+        CHECK(plan.check.participants[2].status == ParticipantStatus::Disabled);
+        CHECK(!plan.check.participants[2].ecu.has_value());
+        CHECK(!plan.members[2].sample_every_step);
         CHECK_EQ(plan.initial_inputs.size(), std::size_t{1});
 
         const RunOutcome outcome = planned_outcome(plan);
-        CHECK_EQ(outcome.participants.size(), std::size_t{1});
+        CHECK_EQ(outcome.participants.size(), std::size_t{3});
         CHECK(outcome.participants[0].name == "Diag");
+        CHECK(outcome.participants[0].enabled);
         CHECK(!outcome.participants[0].required);
         CHECK(outcome.participants[0].working_directory == "/repo/peers/diag");
         CHECK(outcome.participants[0].step == std::optional<vehicle_sil::SimDuration>(std::chrono::milliseconds(10)));
         CHECK(outcome.participants[0].effective_participant.has_value());
         CHECK(outcome.participants[0].effective_participant->enabled);
+        CHECK(outcome.participants[1].name == "Engine");
+        CHECK(!outcome.participants[1].enabled);
+        CHECK(!outcome.participants[1].effective_participant.has_value());
+        CHECK(!outcome.participants[1].step.has_value());
+        CHECK(outcome.participants[2].name == "Brake");
+        CHECK(!outcome.participants[2].enabled);
+        CHECK(!outcome.participants[2].effective_participant.has_value());
+        CHECK(!outcome.participants[2].step.has_value());
     }
 
     // 2. Standalone portless peer without a vehicle configuration (0 networks).
