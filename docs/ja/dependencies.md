@@ -235,6 +235,7 @@ SIL Kit のバージョン情報の Git ハッシュ（`SilKit::Version::GitHash
 | 0009 | `sil-kit-system-controller`（`launch_can_monitor.coordinated_sync` が起動する） | AddressSanitizer 有効時に、`WaitForFinalState()` が戻った直後に coordinated の peer が切断されると、`sil-kit-system-controller` が終了時に `stack-use-after-scope` で異常終了することがある |
 | 0010 | 仮想時間の同期をする participant（launcher のコントローラーと実行の ECU） | 同期している participant が抜けるのと同時に lifecycle を始めると、SIL Kit の時間同期のポリシーを共通のロックなしに読み書きする（データ競合。ThreadSanitizer が報告する） |
 | 0011 | 仮想時間の同期をして実行中シミュレーションへ途中参加する participant（および別参加者の参加時に初報済み・未実行のステップを保持している既存 participant） | 既存の peer が最初の正の 1 周期（`timePoint == duration`、例: 5 ms）を保持中に autonomous の participant が途中参加すると、その peer が除外されて 0 ms から開始し過去タイムスタンプのフレームを送るか、別 peer の後続提案（例: 10 ms）へ飛び越す。また、初報済み・未実行の peer を後から発見した参加者へ初報が再送されない |
+| 0012 | ネットワークシミュレーターをホストする participant（`vehicle_sil_can_bus_simulator` や任意の `INetworkSimulator` ホスト）、および peer の離脱と並行して宛先指定送信を行う participant | 別スレッドが `SimulatedNetworkRouter` 経由で送信している最中に模擬コントローラーを削除すると、宛先エンドポイントの解放後使用（use-after-free）が起きうる。`VAsioTransmitter` でも、切断したばかりの peer への宛先指定送信が安全に破棄されず `SilKitError` を投げる。そのため、模擬ネットワークの稼働中に動的な離脱を行うには、シミュレーターホストにパッチ適用済みの SIL Kit が必要 |
 
 `vehicle_sil_launch run` が立てる registry と、vehicle-sil のビルドで作った実行ファイルには、全部のパッチが適用されています。
 
@@ -363,7 +364,7 @@ CAN の `SendFrame` の userContext は、ポインタの値（64 ビット）�
 
 ### Network Simulator
 
-Network Simulator API（experimental）: あるネットワークの模擬を引き受ける participant が現れると、そのネットワークの CAN コントローラーは詳細シミュレーションに切り替わり、送信の要求、ボーレート、モードの変更をその participant に送信します。コントローラーの状態（`Started` など）は、シミュレーターが返す状態の変化で初めて変わります。`ControllerDescriptor` は見つけた順の通し番号で、決定的ではありません。パッチ 0008 は VAsio のワイヤプロトコルを変えずに `GetControllerMetadata` で `ControllerDescriptor` に対する読み取り専用の `(participantName, controllerName, networkName)` メタデータを公開するため、未改変の `libSilKit` を使う標準 participant とも相互運用できます。
+Network Simulator API（experimental）: あるネットワークの模擬を引き受ける participant が現れると、そのネットワークの CAN コントローラーは詳細シミュレーションに切り替わり、送信の要求、ボーレート、モードの変更をその participant に送信します。コントローラーの状態（`Started` など）は、シミュレーターが返す状態の変化で初めて変わります。`ControllerDescriptor` は見つけた順の通し番号で、決定的ではありません。パッチ 0008 は VAsio のワイヤプロトコルを変えずに `GetControllerMetadata` で `ControllerDescriptor` に対する読み取り専用の `(participantName, controllerName, networkName)` メタデータを公開するため、未改変の `libSilKit` を使う標準 participant とも相互運用できます。パッチ 0012 も VAsio のワイヤプロトコルを変えずに、キュー済みの I/O 送信が終わるまで宛先エンドポイントを保持し、切断済み受信先と未登録の宛先を区別します。
 
 コントローラーがシミュレーターを見つける前に呼んだ `SetBaudRate()` と `Start()` は、trivial simulation で処理され、見つけた後もシミュレーターに送り直されません。すでに見つけているシミュレーターは、コントローラーを作った時点で同じスレッドから通知されます。vehicle-sil のポートは、どちらも CommunicationReady のハンドラーで呼ぶので、coordinated の participant の設定は、起動の順によらずシミュレーターに届きます。autonomous の participant（途中から入るもの、ブリッジ）と、コントローラーを作ってすぐ呼ぶほかのプログラムの設定は、届くとは限りません。そのため、簡易 CAN Network Simulator は、ビットレートが届かなければ `--default-bitrate` を使い、モードを一度も伝えてこないコントローラーを、始めたものとして扱います（送信を止めるのは、`Started` 以外のモードを伝えてきたコントローラーだけです）。シミュレーションが始まった後の送信は、すべてシミュレーターを通ります。Ethernet も同じ作りです（見つける前の `Activate()` は手元の状態だけを LinkUp にし、2 回目の `Activate()` は何もしません）。
 
@@ -523,7 +524,7 @@ required でない coordinated の participant が、この順になります。
 
 ## SIL Kit へのパッチ
 
-`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（0001〜0010）および `v5.0.9`（0011）に `git format-patch` で作ったもので、固定コミットの `v5.0.9` に順番にそのまま適用でき、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010 は上流の単体テストを、0011 は上流の単体テストと統合テストの両方を含みます。
+`patches/sil-kit/` のパッチは、上流のタグ `v5.0.8`（0001〜0010）および `v5.0.9`（0011〜0012）に `git format-patch` で作ったもので、固定コミットの `v5.0.9` に順番にそのまま適用でき、上流のスタイル（clang-format）に合わせています。0001 は上流の統合テストを、0006、0007、0008、0010、0012 は上流の単体テストを、0011 は上流の単体テストと統合テストの両方を含みます。
 
 | パッチ | 直すもの |
 |---|---|
@@ -538,8 +539,9 @@ required でない coordinated の participant が、この順になります。
 | [0009](#0009-sil-kit-system-controller-で-silkitcontroller-より先に-participant-を破棄する) | `sil-kit-system-controller` で `SilKitController` より先に participant を破棄する |
 | [0010](#0010-participant-が抜けるときに時間同期のポリシーを-mutex-の下で読む) | participant が抜けるときに、時間同期のポリシーを mutex の下で読む |
 | [0011](#0011-最初のシミュレーションステップを通知する前に途中参加時刻を確定する) | 最初のシミュレーションステップを通知する前に途中参加時刻を確定し、初報済み・未実行のステップも再送する |
+| [0012](#0012-キュー済み送信中の宛先エンドポイントを保持し切断済み受信先を区別する) | キュー済み I/O 送信の間 NetSim の宛先エンドポイントを保持し、切断済み受信先と不正な宛先を区別する |
 
-**上流への報告**: いずれも未報告です。0001〜0011 が対象とする箇所はいずれも上流の `main` に残っています（v5.0.9 更新時に確認）。
+**上流への報告**: いずれも未報告です。0001〜0012 が対象とする箇所はいずれも上流の `main` に残っています（v5.0.9 更新時に確認）。
 
 ### 0001: LIN の Master が dynamic response のノードを数えない
 
@@ -656,6 +658,24 @@ required でない coordinated の participant が、この順になります。
 **上流の再現テスト**: パッチ内の `ITest_HopOnBoundary.first_step_matches_an_executing_peer_at_one_period`、`ITest_HopOnBoundary.later_proposal_cannot_override_an_earlier_open_step`、および `Test_TimeSyncService` 単体テスト（`hop_on_picks_minimum_non_negative_peer_at_one_period_boundary`、`hop_on_before_first_step_executes_resends_announced_step_on_peer_discovery`、`coordinated_participant_aborts_before_announcing_on_one_period_hop_on`、`peer_discovery_while_the_lifecycle_starts_does_not_race_on_the_time_sync_policy`、`wall_clock_coupled_hop_on_executes_first_step`）。
 
 **検証**: 上流の統合テスト（`ITest_HopOnBoundary.*` は 0001〜0010 で 10 回中 10 回失敗し `0 ms` / `10 ms` となり、0011 適用後は 10 回中 10 回成功。`ITest_HopOnHopOff.*` も成功）、上流の単体テスト（`Test_TimeSyncService.*` と `Test_LifecycleService.*`、Clang ThreadSanitizer を含む）、および vehicle-sil の `core.hop_on_boundary_*` 回帰テスト（Release と Clang ThreadSanitizer を含む）で確認しています。
+
+**上流への報告**: 未報告です。
+
+### 0012: キュー済み送信中の宛先エンドポイントを保持し、切断済み受信先を区別する
+
+**内容**: 公開 API、C ABI、VAsio のワイヤプロトコルを変更せずに、peer の並行離脱時に起きる解放後使用（use-after-free）と宛先指定送信のエラー処理の不足を修正します。
+
+- `SimulatedNetworkRouter` では、宛先コントローラーを `std::shared_ptr<TargetController>` として保持し、検索から `_participant->SendMsg(...)` 呼び出しまでを mutex で保護します。削除時はロックの下で対象を `retiring` に移し、ロック解放後に `_participant->ExecuteDeferred(...)` で破棄を遅延させ、先にキューへ積まれた I/O 送信がすべて完了するまでエンドポイントを生存させます。`SimulatedNetworkRouter` のデストラクターでは遅延処理を呼びません。
+- `VAsioTransmitter` では、送信器（リンク）ごとに切断済みリモート受信先名の集合を持ちます（`_remoteReceivers` と同じく I/O スレッド専用）。`RemoveRemoteReceiver()` は peer ポインターの同一性で一致させて、切断する peer（または同名拒否された peer）が生存中の同名再接続 peer を誤って消さないようにし、その送信器上に同名エントリーが残っていないときだけ切断済み集合へ登録します。`AddRemoteReceiver()` はその名前を切断済み集合から除き、同名再接続を有効に戻します。
+- `VAsioTransmitter::SendMessageToTarget()` では、切断済み受信先への送信はメッセージ履歴を残さず `Debug` ログで破棄し（ロガーが null でも安全）、一度も登録されていない宛先や不正な宛先への送信はすべてのメッセージ型で引き続きメッセージ履歴を残さずに `SilKitError` を投げます。
+
+**vehicle-sil が必要とする理由**: ネットワークシミュレーターのワーカースレッド（非同期ステップハンドラーから `IEventProducer::Produce()` を呼ぶ場合など）がフレームを送っている最中に CAN participant が切断すると、上流の SIL Kit ではキュー済み I/O 送信が読む前に宛先エンドポイントが解放され、切断済み受信先に対して `SilKitError` が投げられ得ます。キュー済み送信が終わるまでエンドポイントを保持し、その送信器で一度登録されて削除された受信先だけを許容することで、無関係な不正な宛先を隠さずに動的離脱と同名再接続を扱えます。
+
+**未修正の外部シミュレーターの制限**: この修正は送信側およびシミュレーターホスト上で動作します。未修正の SIL Kit ビルドや未修正の外部ネットワークシミュレーターのバイナリでは、並行離脱時に元の解放後使用や例外送出が引き続き起こり得ます。
+
+**上流の再現テスト**: パッチ内の `Test_VAsioTransmitter`（有効な宛先、履歴あり・なしメッセージでの未登録宛先、ロガーあり・なしの切断済み宛先、同名再接続および重複再接続、送信器間の分離）と `SimulatedNetworkRouter` 単体テスト。
+
+**検証**: 上流の単体テストおよび vehicle-sil の `can_netsim.netsim_async_produce_survives_concurrent_departures_and_same_name_rejoin` と `can_netsim.can_bus_simulator_survives_mid_run_autonomous_departure` 回帰テストで確認します。
 
 **上流への報告**: 未報告です。
 
