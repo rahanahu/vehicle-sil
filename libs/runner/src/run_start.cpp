@@ -997,11 +997,19 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
                 return false;
             }
         }
+        const std::string what = one_line(e.what());
+        const auto gave_up_for_stop = [&] {
+            if (!ctx_.stop_requested())
+            {
+                return false;
+            }
+            const std::string stop = one_line(ctx_.stop_text());
+            return (!stop.empty() && what.ends_with(": " + stop)) ||
+                   what.ends_with(": stopped by a stop request");
+        };
         if (!peer_left.empty())
         {
-            const std::string what = one_line(e.what());
-            const std::string stop = ctx_.stop_requested() ? ctx_.stop_text() : std::string{};
-            outcome_.start.error = (!stop.empty() && what.find(stop) != std::string::npos) ? peer_left : what;
+            outcome_.start.error = gave_up_for_stop() ? peer_left : what;
             out_.say("the simulation did not start: " + outcome_.start.error);
             return false;
         }
@@ -1010,14 +1018,14 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         // !shared_.hold_released here: a Stop racing with ~EndHold() -> on_state(holding=false)
         // can atomically win abort before hold_before_start() returns and stores hold_released.
         // Instead check that the controller never reached Running/finished and that the thrown
-        // give_up reason is actually ctx_.stop_text(), so pre-hold and post-release
-        // start_timeout_ms failures remain Failed(1).
-        const std::string what = one_line(e.what());
+        // give_up reason came from ctx_.stop_text() (including the pre-first() "stopped by a stop
+        // request" fallback before TimeCommands::apply("stop") invokes accepted()), so pre-hold
+        // and post-release start_timeout_ms failures remain Failed(1).
         const PeerStatus ctrl_status{controller.runtime().state()};
         const bool pre_commit_hold_stop =
-            ctx_.holds() && ctx_.plan.autonomous_batch_start && ctx_.stop_requested() &&
+            ctx_.holds() && ctx_.plan.autonomous_batch_start &&
             !is_running(ctrl_status) && !has_finished(ctrl_status) &&
-            what.ends_with(": " + ctx_.stop_text());
+            gave_up_for_stop();
         if ((config::waits_for_manual(ctx_.config) && ctx_.stop_requested()) || pre_commit_hold_stop)
         {
             interrupted_before_start();
