@@ -1503,3 +1503,219 @@ TEST_CASE(run_samples_generation_first_sample_preserves_reconnect_resets_restart
 
     samples.untap();
 }
+
+TEST_CASE(run_samples_generation_first_sample_tracks_hub_across_no_sample_switches_aba_and_forget_peer)
+{
+    struct NoopLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    auto hub_first_step = [](const control::Hub& hub, std::string_view peer) -> std::optional<SimTime> {
+        for (const auto& info : hub.peers())
+        {
+            if (info.participant == peer)
+            {
+                return info.first_step;
+            }
+        }
+        return std::nullopt;
+    };
+
+    control::VariableInfo sig;
+    sig.name = "x";
+    sig.type = control::ValueType::Real;
+    sig.causality = control::Causality::Output;
+
+    // 1. Non-ABA restart before new generation emits any sample: both old and new incarnation
+    //    queries return nullptr (matching Hub), and new generation's seq == 1 latches cleanly.
+    {
+        control::Hub hub;
+        RunSamples samples({"A"}, TrafficPlan{});
+        SimTime now = at(0ms);
+        samples.tap(hub, 10ms, [&] { return now; });
+
+        control::PeerHello h1{"A", "inc1", {sig}, 4};
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        now = at(55ms);
+        hub.agent_values(c1, control::Snapshot{at(55ms), 1, {1.0}});
+        CHECK(hub_first_step(hub, "A") == std::optional(at(55ms)));
+        CHECK(samples.generation_first_sample(0, "inc1") != nullptr);
+        CHECK(samples.generation_first_sample(0, "inc1")->time == at(55ms));
+
+        control::PeerHello h2{"A", "inc2", {sig}, 4};
+        const auto c2 = hub.agent_connected(h2, std::make_shared<NoopLink>());
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+        CHECK(samples.generation_first_sample(0, "inc2") == nullptr);
+
+        now = at(120ms);
+        hub.agent_values(c2, control::Snapshot{at(120ms), 1, {2.0}});
+        CHECK(hub_first_step(hub, "A") == std::optional(at(120ms)));
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+        const auto gen2 = samples.generation_first_sample(0, "inc2");
+        CHECK(gen2 != nullptr);
+        CHECK(gen2->time == at(120ms));
+        CHECK_EQ(gen2->sequence, std::uint64_t{1});
+
+        samples.untap();
+    }
+
+    // 2. ABA direct replacement: inc1(seq=1 @ 55ms) -> inc2(no sample) -> inc1:
+    //    before sample -> nullptr; seq=2 @ 75ms -> stays nullptr; fresh seq=1 @ 900ms -> latches 900ms.
+    {
+        control::Hub hub;
+        RunSamples samples({"A"}, TrafficPlan{});
+        SimTime now = at(0ms);
+        samples.tap(hub, 10ms, [&] { return now; });
+
+        control::PeerHello h1{"A", "inc1", {sig}, 4};
+        control::PeerHello h2{"A", "inc2", {sig}, 4};
+
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        now = at(55ms);
+        hub.agent_values(c1, control::Snapshot{at(55ms), 1, {1.0}});
+        CHECK(samples.generation_first_sample(0, "inc1") != nullptr);
+
+        static_cast<void>(hub.agent_connected(h2, std::make_shared<NoopLink>()));
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+        CHECK(samples.generation_first_sample(0, "inc2") == nullptr);
+
+        // ABA back to inc1: unobserved before any sample, and remains unobserved on seq=2.
+        const auto c3 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        now = at(75ms);
+        hub.agent_values(c3, control::Snapshot{at(75ms), 2, {2.0}});
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        // Repeat ABA direct replacement where the returned inc1 emits its real seq=1 @ 900ms.
+        static_cast<void>(hub.agent_connected(h2, std::make_shared<NoopLink>()));
+        const auto c4 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        now = at(900ms);
+        hub.agent_values(c4, control::Snapshot{at(900ms), 1, {3.0}});
+        CHECK(hub_first_step(hub, "A") == std::optional(at(900ms)));
+        const auto gen = samples.generation_first_sample(0, "inc1");
+        CHECK(gen != nullptr);
+        CHECK(gen->time == at(900ms));
+        CHECK_EQ(gen->sequence, std::uint64_t{1});
+
+        samples.untap();
+    }
+
+    // 3. ABA via explicit disconnects: inc1(55ms) -> disc -> inc2 -> disc -> inc1(900ms).
+    {
+        control::Hub hub;
+        RunSamples samples({"A"}, TrafficPlan{});
+        SimTime now = at(0ms);
+        samples.tap(hub, 10ms, [&] { return now; });
+
+        control::PeerHello h1{"A", "inc1", {sig}, 4};
+        control::PeerHello h2{"A", "inc2", {sig}, 4};
+
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        now = at(55ms);
+        hub.agent_values(c1, control::Snapshot{at(55ms), 1, {1.0}});
+        hub.agent_disconnected(c1);
+        CHECK(samples.generation_first_sample(0, "inc1") != nullptr);
+        CHECK(samples.generation_first_sample(0, "inc1")->time == at(55ms));
+
+        const auto c2 = hub.agent_connected(h2, std::make_shared<NoopLink>());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+        CHECK(samples.generation_first_sample(0, "inc2") == nullptr);
+        hub.agent_disconnected(c2);
+
+        const auto c3 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        now = at(900ms);
+        hub.agent_values(c3, control::Snapshot{at(900ms), 1, {2.0}});
+        CHECK(hub_first_step(hub, "A") == std::optional(at(900ms)));
+        const auto gen = samples.generation_first_sample(0, "inc1");
+        CHECK(gen != nullptr);
+        CHECK(gen->time == at(900ms));
+        CHECK_EQ(gen->sequence, std::uint64_t{1});
+
+        samples.untap();
+    }
+
+    // 4. Hub::forget_peer() clears generation state; subsequent reconnect with same incarnation
+    //    stays unobserved on seq=2 and latches cleanly on seq=1.
+    {
+        control::Hub hub;
+        RunSamples samples({"A"}, TrafficPlan{});
+        SimTime now = at(0ms);
+        samples.tap(hub, 10ms, [&] { return now; });
+
+        control::PeerHello h1{"A", "inc1", {sig}, 4};
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        now = at(55ms);
+        hub.agent_values(c1, control::Snapshot{at(55ms), 1, {1.0}});
+        hub.agent_disconnected(c1);
+        CHECK(samples.generation_first_sample(0, "inc1") != nullptr);
+
+        CHECK(hub.forget_peer("A"));
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        // Reconnect with same incarnation and seq=2: both stay unobserved.
+        const auto c2 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+        now = at(75ms);
+        hub.agent_values(c2, control::Snapshot{at(75ms), 2, {2.0}});
+        CHECK(!hub_first_step(hub, "A").has_value());
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        // Forget again, reconnect with same incarnation, emit real seq=1 @ 900ms: latches 900ms.
+        hub.agent_disconnected(c2);
+        CHECK(hub.forget_peer("A"));
+        const auto c3 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        now = at(900ms);
+        hub.agent_values(c3, control::Snapshot{at(900ms), 1, {3.0}});
+        CHECK(hub_first_step(hub, "A") == std::optional(at(900ms)));
+        const auto gen = samples.generation_first_sample(0, "inc1");
+        CHECK(gen != nullptr);
+        CHECK(gen->time == at(900ms));
+        CHECK_EQ(gen->sequence, std::uint64_t{1});
+
+        samples.untap();
+    }
+
+    // 5. Attaching RunSamples::tap() after Hub::agent_connected() (before seq=1) still latches
+    //    generation_first_sample and preserves it across same-generation reconnect.
+    {
+        control::Hub hub;
+        control::PeerHello h1{"A", "inc1", {sig}, 4};
+        const auto c1 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+
+        RunSamples samples({"A"}, TrafficPlan{});
+        SimTime now = at(55ms);
+        samples.tap(hub, 10ms, [&] { return now; });
+        CHECK(samples.generation_first_sample(0, "inc1") == nullptr);
+
+        hub.agent_values(c1, control::Snapshot{at(55ms), 1, {1.0}});
+        const auto gen1 = samples.generation_first_sample(0, "inc1");
+        CHECK(gen1 != nullptr);
+        CHECK(gen1->time == at(55ms));
+        CHECK_EQ(gen1->sequence, std::uint64_t{1});
+
+        // Same-generation reconnect preserves generation_first_sample.
+        const auto c2 = hub.agent_connected(h1, std::make_shared<NoopLink>());
+        CHECK(c2 != c1);
+        CHECK(samples.current_connection_first_sample(0, "inc1") == nullptr);
+        CHECK(samples.generation_first_sample(0, "inc1") != nullptr);
+        CHECK(samples.generation_first_sample(0, "inc1")->time == at(55ms));
+
+        samples.untap();
+        // After untap(), generation_tap is cleared and further Hub changes do not mutate RunSamples.
+        static_cast<void>(hub.agent_connected(control::PeerHello{"A", "inc2", {sig}, 4}, std::make_shared<NoopLink>()));
+        CHECK(samples.generation_first_sample(0, "inc1") != nullptr);
+    }
+}

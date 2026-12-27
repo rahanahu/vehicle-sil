@@ -30,6 +30,10 @@ void RunSamples::switch_incarnation_locked(Kept& kept, const std::string& incarn
         kept.avail_history.clear();
         kept.last_step_time = SimTime{};
         kept.current_first_sample.reset();
+    }
+    if (kept.generation_incarnation != incarnation)
+    {
+        kept.generation_incarnation = incarnation;
         kept.generation_first_sample.reset();
     }
 }
@@ -184,6 +188,17 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             }
         }
     });
+    hub.set_generation_tap([this](const std::string& participant, const std::string& incarnation) {
+        const auto name = std::find(names_.begin(), names_.end(), participant);
+        if (name == names_.end())
+        {
+            return;
+        }
+        const auto i = static_cast<std::size_t>(name - names_.begin());
+        const std::lock_guard lock(mutex_);
+        kept_[i].generation_incarnation = incarnation;
+        kept_[i].generation_first_sample.reset();
+    });
     if (tap_events)
     {
         events_tapped_ = true;
@@ -212,6 +227,7 @@ void RunSamples::untap()
         hub_->set_availability_tap({});
         hub_->set_disconnect_tap({});
         hub_->set_reconnect_tap({});
+        hub_->set_generation_tap({});
     }
     if (events_tapped_)
     {
@@ -417,7 +433,7 @@ std::shared_ptr<const control::Snapshot> RunSamples::generation_first_sample(
     std::size_t index, std::string_view incarnation) const
 {
     const std::lock_guard lock(mutex_);
-    if (index >= kept_.size() || incarnation.empty() || kept_[index].incarnation != incarnation)
+    if (index >= kept_.size() || incarnation.empty() || kept_[index].generation_incarnation != incarnation)
     {
         return nullptr;
     }

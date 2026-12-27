@@ -650,6 +650,16 @@ public:
     /// returns, the tap set before is not running and is not called again.
     void set_reconnect_tap(ReconnectTap tap);
 
+    /// Called when a peer's active generation resets: in agent_connected() whenever a first
+    /// connection or a different incarnation starts (with the new `incarnation`), and in
+    /// forget_peer() when a disconnected peer is erased (with empty `incarnation`).
+    using GenerationTap = std::function<void(const std::string& participant, const std::string& incarnation)>;
+    /// Sets the one generation tap of the hub (empty: none): it is called under the hub's lock
+    /// whenever agent_connected() starts a new generation (first connect or incarnation change)
+    /// or forget_peer() removes a disconnected peer. It must be short, must not wait and must not
+    /// call the hub. Once this returns, the tap set before is not running and is not called again.
+    void set_generation_tap(GenerationTap tap);
+
 private:
     struct PeerEntry
     {
@@ -779,6 +789,7 @@ private:
     EventsTap events_tap_;
     DisconnectTap disconnect_tap_;
     ReconnectTap reconnect_tap_;
+    GenerationTap generation_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
 };
 

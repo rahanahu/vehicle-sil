@@ -2611,6 +2611,61 @@ TEST_CASE(control_hub_reconnect_tap_same_incarnation_replacement)
     CHECK((reconnects == std::vector<std::string>{"Engine/e1", "Engine/e1"}));
 }
 
+TEST_CASE(control_hub_generation_tap_tracks_new_incarnation_and_forget_peer)
+{
+    Hub hub;
+    std::vector<std::string> events;
+    hub.set_disconnect_tap([&](const std::string& participant, const std::string& incarnation) {
+        events.push_back("disc:" + participant + "/" + incarnation);
+    });
+    hub.set_reconnect_tap([&](const std::string& participant, const std::string& incarnation) {
+        events.push_back("reconn:" + participant + "/" + incarnation);
+    });
+    hub.set_generation_tap([&](const std::string& participant, const std::string& incarnation) {
+        events.push_back("gen:" + participant + "/" + incarnation);
+    });
+
+    // Initial connection starts a new generation.
+    FakePeer engine("Engine", "e1", hub, 256, true);
+    engine.connect();
+    CHECK((events == std::vector<std::string>{"gen:Engine/e1"}));
+
+    // Same-incarnation direct replacement and explicit disconnect+reconnect preserve the generation.
+    engine.connect();
+    CHECK((events == std::vector<std::string>{"gen:Engine/e1", "reconn:Engine/e1"}));
+    hub.agent_disconnected(engine.connection);
+    engine.connect();
+    CHECK((events == std::vector<std::string>{"gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1"}));
+
+    // Direct new-incarnation replacement fires disconnect_tap for the old incarnation, then generation_tap for the new.
+    FakePeer engine_v2("Engine", "e2", hub, 256, true);
+    engine_v2.connect();
+    CHECK((events == std::vector<std::string>{
+               "gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1",
+               "disc:Engine/e1", "gen:Engine/e2"}));
+
+    // Explicit disconnect followed by forget_peer clears the generation (empty incarnation);
+    // reconnecting afterwards with any incarnation (including a reused one) starts a new generation.
+    hub.agent_disconnected(engine_v2.connection);
+    CHECK(hub.forget_peer("Engine"));
+    CHECK((events == std::vector<std::string>{
+               "gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1",
+               "disc:Engine/e1", "gen:Engine/e2", "disc:Engine/e2", "gen:Engine/"}));
+
+    engine_v2.connect();
+    CHECK((events == std::vector<std::string>{
+               "gen:Engine/e1", "reconn:Engine/e1", "disc:Engine/e1", "reconn:Engine/e1",
+               "disc:Engine/e1", "gen:Engine/e2", "disc:Engine/e2", "gen:Engine/", "gen:Engine/e2"}));
+
+    // Clearing the tap stops notifications.
+    hub.set_generation_tap({});
+    hub.set_reconnect_tap({});
+    hub.set_disconnect_tap({});
+    FakePeer engine_v3("Engine", "e3", hub, 256, true);
+    engine_v3.connect();
+    CHECK_EQ(events.size(), std::size_t{9});
+}
+
 TEST_CASE(control_hub_none_after_tracks_live_availability_time_for_virtual_time_peers)
 {
     struct NoopLink final : AgentLink
@@ -3766,6 +3821,7 @@ TEST_CASE(control_hub_schedules_sample_at_matches_agent_with_actual_first_step)
         {at(55ms), 20ms, 0ms, 15},
         {at(55ms), 20ms, 20ms, 15},
         {at(55ms), 20ms, 40ms, 15},
+        {at(55ms), 25ms, 10ms, 15}, // off-grid step > sample_period > 0
         {at(805ms), 10ms, 0ms, 20},
         {at(805ms), 10ms, 10ms, 20},
         {at(805ms), 10ms, 30ms, 25}, // execution anchored to F=805ms, decimation anchored to absolute multiples of 30ms
