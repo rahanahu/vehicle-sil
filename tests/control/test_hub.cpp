@@ -4320,6 +4320,9 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
     };
 
     Hub hub;
+    hub.retain_incarnation_history("");
+    hub.retain_incarnation_history("Ecu");
+    hub.retain_incarnation_history("Ecu");
     Agent schema_agent;
     schema_agent.output("x", [] { return 1.0; });
     schema_agent.complete_schema();
@@ -4500,6 +4503,10 @@ TEST_CASE(control_hub_with_connected_peer_binds_connection_and_optional_incarnat
 TEST_CASE(control_hub_incarnation_generation_persists_across_forget_peer)
 {
     Hub hub;
+    hub.retain_incarnation_history("B");
+    hub.retain_incarnation_history("C");
+    hub.retain_incarnation_history("D");
+    hub.retain_incarnation_history("E");
     auto sub = hub.subscribe(SubscriptionOptions{.values = false, .events = false, .operations = false});
 
     const auto read_gen = [&](std::string_view peer, ConnectionId conn, std::string_view expected_inc = "") {
@@ -4623,4 +4630,81 @@ TEST_CASE(control_hub_incarnation_generation_persists_across_forget_peer)
         e_named.connect();
         CHECK_EQ(read_gen("E", e_named.connection).first, std::uint64_t{2});
     }
+}
+
+TEST_CASE(control_hub_unregistered_peers_report_unknown_generation_and_retain_no_history)
+{
+    Hub hub;
+    hub.retain_incarnation_history("");
+    hub.retain_incarnation_history("Managed");
+    auto sub = hub.subscribe(SubscriptionOptions{.values = false, .events = false, .operations = false});
+
+    const auto read_gen = [&](std::string_view peer, ConnectionId conn, std::string_view expected_inc = "") {
+        std::uint64_t seen_gen = 99;
+        std::string seen_inc;
+        const bool ok =
+            hub.with_connected_peer(peer, conn, expected_inc, [&](ConnectionId c, std::string_view inc, std::uint64_t gen) {
+                CHECK_EQ(c, conn);
+                seen_inc.assign(inc);
+                seen_gen = gen;
+            });
+        CHECK(ok);
+        return std::pair{seen_gen, seen_inc};
+    };
+
+    FakePeer managed1("Managed", "inc-m-1", hub);
+    managed1.connect();
+    CHECK_EQ(read_gen("Managed", managed1.connection).first, std::uint64_t{1});
+    // Idempotent duplicate registration after connect does not alter existing generation state.
+    hub.retain_incarnation_history("Managed");
+    CHECK_EQ(read_gen("Managed", managed1.connection).first, std::uint64_t{1});
+    static_cast<void>(sub->poll(0, 0ms));
+
+    // Unregistered transient peer names report generation 0 (unknown, never mistaken for 1) across
+    // first connect, same-incarnation reconnect, different-incarnation replacement, and forget_peer(),
+    // retaining zero persistent history.
+    for (int i = 0; i < 8; ++i)
+    {
+        const std::string name = "Transient-" + std::to_string(i);
+        FakePeer p1(name, "inc-1", hub);
+        p1.connect();
+        CHECK_EQ(read_gen(name, p1.connection).first, std::uint64_t{0});
+        CHECK_EQ(read_gen(name, p1.connection, "inc-1").first, std::uint64_t{0});
+
+        // Same-incarnation reconnect and different-incarnation replacement both stay 0.
+        hub.agent_disconnected(p1.connection);
+        p1.connect();
+        CHECK_EQ(read_gen(name, p1.connection).first, std::uint64_t{0});
+
+        FakePeer p2(name, "inc-2", hub);
+        p2.connect();
+        CHECK_EQ(read_gen(name, p2.connection).first, std::uint64_t{0});
+        static_cast<void>(sub->poll(0, 0ms));
+
+        hub.agent_disconnected(p2.connection);
+        CHECK(hub.forget_peer(name));
+        {
+            const auto updates = sub->poll(0, 0ms);
+            CHECK_EQ(updates.size(), std::size_t{1});
+            const auto& pu = std::get<PeerUpdate>(updates.front());
+            CHECK(pu.removed);
+            CHECK(pu.peer.participant == name);
+        }
+
+        // Reconnecting the same unregistered name after forget_peer() still reports 0.
+        FakePeer p3(name, "inc-3", hub);
+        p3.connect();
+        CHECK_EQ(read_gen(name, p3.connection).first, std::uint64_t{0});
+        hub.agent_disconnected(p3.connection);
+        CHECK(hub.forget_peer(name));
+        static_cast<void>(sub->poll(0, 0ms));
+    }
+
+    // Registered peer stays tracked cleanly while only Managed remains in peers().
+    const auto peers = hub.peers();
+    CHECK_EQ(peers.size(), std::size_t{1});
+    CHECK(peers.front().participant == "Managed");
+    FakePeer managed2("Managed", "inc-m-2", hub);
+    managed2.connect();
+    CHECK_EQ(read_gen("Managed", managed2.connection).first, std::uint64_t{2});
 }

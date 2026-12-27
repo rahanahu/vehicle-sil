@@ -791,12 +791,14 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
                                                     // a non-empty active_incarnation(slot). An empty
                                                     // active_inc applies only to a pre-start optional
                                                     // child whose Hub hello had not arrived by
-                                                    // RunStart::note_control(); Hub persists
-                                                    // incarnation_generation across forget_peer(), so
-                                                    // that child stays on generation 1 across
-                                                    // same-incarnation reconnects (with or without
-                                                    // forget_peer()) and any different-incarnation
-                                                    // replacement or ABA has generation >= 2.
+                                                    // RunStart::note_control(); RunControl::shared_hub()
+                                                    // registers every enabled participant for bounded
+                                                    // incarnation-generation tracking across
+                                                    // forget_peer(), so registered peers start at
+                                                    // generation 1 (preserved across same-incarnation
+                                                    // reconnects with or without forget_peer(), >= 2 on
+                                                    // replacement or ABA), while unregistered peers
+                                                    // report generation 0 (unknown, rejected safely).
                                                     if ((!active_inc.empty() && active_inc != live_incarnation) ||
                                                         (active_inc.empty() && live_generation != 1))
                                                     {

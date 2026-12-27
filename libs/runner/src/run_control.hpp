@@ -43,8 +43,9 @@ public:
     /// Makes the run's hub.
     RunControl(const RunContext& ctx, RunOutput& out) : ctx_(ctx), out_(out), hub_(std::make_shared<control::Hub>()) {}
 
-    /// The run's hub. The first call (of this or of shared_hub()) gives it the variable maps of
-    /// the enabled participants (control::Hub::set_variable_map()), before any agent connects.
+    /// The run's hub. The first call (of this or of shared_hub()) registers the enabled
+    /// participants for incarnation-history retention (control::Hub::retain_incarnation_history())
+    /// and sets their variable maps (control::Hub::set_variable_map()), before any agent connects.
     [[nodiscard]] control::Hub& hub() { return *shared_hub(); }
     /// The same, for one who keeps the hub for itself (the run's RunConnection, the control server of
     /// the run, before_start).

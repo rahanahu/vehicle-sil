@@ -468,6 +468,13 @@ public:
     /// Events are not touched.
     void set_variable_map(const std::string& participant, VariableMap map);
 
+    /// Retains monotonic incarnation-generation history for `participant` across `forget_peer()`
+    /// (bounded to registered participants so arbitrary transient peer names do not grow memory).
+    /// Call before any agent of `participant` connects; idempotent if called again, and ignores an
+    /// empty name. Unregistered peers are not inserted into `incarnation_history_` and report
+    /// generation `0` (unknown) in `with_connected_peer()`.
+    void retain_incarnation_history(std::string participant);
+
     // ---- agent side (transports) -----------------------------------------------------------
 
     /// An agent connected. The same participant with the same incarnation is the same process
@@ -530,11 +537,13 @@ public:
     /// Invokes `fn(live_connection, live_incarnation, incarnation_generation)` under the hub's lock
     /// if and only if `participant` is currently connected on `expected_connection` (non-zero) with
     /// a non-null link and, when `expected_incarnation` is non-empty, matching incarnation.
-    /// `incarnation_generation` starts at `1` on `participant`'s first hello in this hub,
-    /// increments by `1` on each different-incarnation replacement (including ABA), and stays
-    /// unchanged across same-incarnation reconnects, persisting across `forget_peer()`. Does not
-    /// require a live sample on that connection. `fn` must be short, non-blocking, and must not
-    /// call back into the hub, transport, SIL Kit, I/O, or user callbacks.
+    /// For a participant registered via `retain_incarnation_history()`, `incarnation_generation`
+    /// starts at `1` on its first hello in this hub, increments by `1` on each different-incarnation
+    /// replacement (including ABA), and stays unchanged across same-incarnation reconnects,
+    /// persisting across `forget_peer()`. For an unregistered participant, `incarnation_generation`
+    /// is `0` (unknown, never mistaken for generation `1`). Does not require a live sample on that
+    /// connection. `fn` must be short, non-blocking, and must not call back into the hub,
+    /// transport, SIL Kit, I/O, or user callbacks.
     [[nodiscard]] bool with_connected_peer(
         std::string_view participant, ConnectionId expected_connection, std::string_view expected_incarnation,
         const std::function<void(ConnectionId, std::string_view, std::uint64_t)>& fn) const;
@@ -713,11 +722,6 @@ private:
         std::deque<std::uint64_t> outbox; ///< seqs to send, in order
         bool sending = false;            ///< a thread is in AgentLink::send() for this peer
         std::uint64_t generation = 0;    ///< unique per entry: tells an entry made again after forget_peer() apart
-        /// Monotonic distinct-incarnation count for this participant across the hub's lifetime
-        /// (copied from `incarnation_history_`, persisting across `forget_peer()`): 1 on first
-        /// hello, +1 on each different-incarnation replacement (including ABA), unchanged on
-        /// same-incarnation reconnect.
-        std::uint64_t incarnation_generation = 0;
     };
     struct IncarnationHistory
     {
@@ -802,9 +806,11 @@ private:
     DisconnectTap disconnect_tap_;
     ReconnectTap reconnect_tap_;
     std::map<std::string, VariableMap, std::less<>> variable_maps_;
-    /// Per-participant distinct-incarnation generation history under `mutex_`, preserved across
-    /// `forget_peer()` so recreating a `PeerEntry` never resets `incarnation_generation` to 1.
-    std::map<std::string, IncarnationHistory> incarnation_history_;
+    /// Per-registered-participant distinct-incarnation generation history under `mutex_`,
+    /// populated only via `retain_incarnation_history()` and preserved across `forget_peer()` so
+    /// recreating a `PeerEntry` never resets a registered participant's generation to 1 while
+    /// unregistered transient peer names retain zero state.
+    std::map<std::string, IncarnationHistory, std::less<>> incarnation_history_;
 };
 
 } // namespace vehicle_sil::control

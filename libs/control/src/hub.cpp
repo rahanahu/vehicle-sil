@@ -578,13 +578,14 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
-    auto& history = incarnation_history_[hello.participant];
-    if (history.generation == 0 || history.last_incarnation != hello.incarnation)
+    if (const auto history = incarnation_history_.find(hello.participant); history != incarnation_history_.end())
     {
-        ++history.generation;
-        history.last_incarnation = hello.incarnation;
+        if (history->second.generation == 0 || history->second.last_incarnation != hello.incarnation)
+        {
+            ++history->second.generation;
+            history->second.last_incarnation = hello.incarnation;
+        }
     }
-    entry.incarnation_generation = history.generation;
     const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
@@ -867,6 +868,16 @@ void Hub::set_variable_map(const std::string& participant, VariableMap map)
     {
         variable_maps_[participant] = std::move(map);
     }
+}
+
+void Hub::retain_incarnation_history(std::string participant)
+{
+    if (participant.empty())
+    {
+        return;
+    }
+    const std::lock_guard lock(mutex_);
+    incarnation_history_.try_emplace(std::move(participant));
 }
 
 std::string Hub::reason_as_seen(const std::string& participant, const std::string& reason) const
@@ -1892,7 +1903,9 @@ bool Hub::with_connected_peer(
     }
     if (fn)
     {
-        fn(entry.connection, entry.info.incarnation, entry.incarnation_generation);
+        const auto history = incarnation_history_.find(entry.info.participant);
+        const std::uint64_t generation = history != incarnation_history_.end() ? history->second.generation : 0;
+        fn(entry.connection, entry.info.incarnation, generation);
     }
     return true;
 }

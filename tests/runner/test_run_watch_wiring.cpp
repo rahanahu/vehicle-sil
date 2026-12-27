@@ -33,6 +33,7 @@
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1497,6 +1498,7 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
 
     control::Hub hub;
+    hub.retain_incarnation_history("B");
     control::PeerHello helloB;
     helloB.participant = "B";
     helloB.incarnation = "inc-b-1";
@@ -1859,6 +1861,7 @@ void check_individual_stop_target_binding(bool explicit_incarnation)
     outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
 
     control::Hub hub;
+    hub.retain_incarnation_history("B");
     control::Agent schema_agent;
     schema_agent.output("x", [] { return 1.0; });
     schema_agent.complete_schema();
@@ -2271,6 +2274,7 @@ enum class OptionalLateStopMode
     ForgetPeerSameGenerationReconnectAccepted,
     FirstConnectIdOnlyAccepted,
     FirstConnectExplicitIncarnationAccepted,
+    UnregisteredPeerRejected,
 };
 
 void check_optional_late_connect_stop(OptionalLateStopMode mode)
@@ -2382,6 +2386,10 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
     outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
 
     control::Hub hub;
+    if (mode != OptionalLateStopMode::UnregisteredPeerRejected)
+    {
+        hub.retain_incarnation_history("B");
+    }
     control::Agent schema_agent;
     schema_agent.output("x", [] { return 1.0; });
     schema_agent.complete_schema();
@@ -2574,6 +2582,31 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
         CHECK(!hub.peers().front().first_step.has_value());
         expect_rejected(c1, "", PeerStopRejection::ConnectionMismatch);
         expect_accepted_stop(c2, "", "inc-opt-1");
+    }
+    else if (mode == OptionalLateStopMode::UnregisteredPeerRejected)
+    {
+        // Peer B was NOT registered with retain_incarnation_history(): with_connected_peer reports
+        // live_generation == 0 (unknown, never mistaken for generation 1), so active_inc.empty()
+        // rejects Stop with ConnectionMismatch without closing B's child stdin.
+        std::uint64_t seen_gen = 99;
+        CHECK(hub.with_connected_peer("B", c1, "",
+                                      [&](control::ConnectionId, std::string_view, std::uint64_t gen) { seen_gen = gen; }));
+        CHECK_EQ(seen_gen, std::uint64_t{0});
+        expect_rejected(c1, "", PeerStopRejection::ConnectionMismatch);
+        expect_rejected(c1, "inc-opt-1", PeerStopRejection::ConnectionMismatch);
+        CHECK(!outcome.participants[1].exit.has_value());
+
+        hub.agent_disconnected(c1);
+        CHECK(hub.forget_peer("B"));
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("inc-opt-1"), std::make_shared<DummyLink>());
+        CHECK(c2 != 0 && c2 != c1);
+        seen_gen = 99;
+        CHECK(hub.with_connected_peer("B", c2, "",
+                                      [&](control::ConnectionId, std::string_view, std::uint64_t gen) { seen_gen = gen; }));
+        CHECK_EQ(seen_gen, std::uint64_t{0});
+        expect_rejected(c2, "", PeerStopRejection::ConnectionMismatch);
+        expect_rejected(c2, "inc-opt-1", PeerStopRejection::ConnectionMismatch);
+        CHECK(!outcome.participants[1].exit.has_value());
     }
     else if (mode == OptionalLateStopMode::FirstConnectIdOnlyAccepted)
     {
@@ -2923,6 +2956,7 @@ TEST_CASE(run_watch_optional_late_connect_individual_stop_generation_guard)
     check_optional_late_connect_stop(OptionalLateStopMode::ForgetPeerSameGenerationReconnectAccepted);
     check_optional_late_connect_stop(OptionalLateStopMode::FirstConnectIdOnlyAccepted);
     check_optional_late_connect_stop(OptionalLateStopMode::FirstConnectExplicitIncarnationAccepted);
+    check_optional_late_connect_stop(OptionalLateStopMode::UnregisteredPeerRejected);
 }
 
 TEST_CASE(run_watch_individual_stop_hub_disconnect_preserves_preceding_fault)
@@ -3099,6 +3133,7 @@ void check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode mode, bo
         cb.ecu->description.control->wire_version = control::wire::kVersion;
         check.participants.push_back(cb);
     }
+    if (!unwind_before_scan)
     {
         ParticipantConfig opt;
         opt.name = "Opt";
@@ -3176,6 +3211,11 @@ void check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode mode, bo
     };
 
     control::Hub hub;
+    hub.retain_incarnation_history("B");
+    if (healthy_optional)
+    {
+        hub.retain_incarnation_history("C");
+    }
     const auto make_hello = [](std::string peer, std::string inc) {
         control::PeerHello h;
         h.participant = std::move(peer);
@@ -3431,4 +3471,570 @@ TEST_CASE(run_watch_optional_exit_and_mismatch_exit_preserve_preceding_faults)
     check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::OptionalExitHealthyAtPreCheck, false);
     check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode::OptionalExitHealthyAtPostGateUnmatchedHub,
                                                false);
+}
+
+TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_history)
+{
+    using vehicle_sil::test::scaled_timeout;
+
+    struct DummyLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    // 1. Exercise real RunControl::shared_hub() with:
+    //    - A (enabled, required, manual, empty variables)
+    //    - OptPlain (enabled, optional, empty variables)
+    //    - OptMapped (enabled, optional, non-empty variables)
+    //    - DisabledPeer (enabled=false, non-empty variables -> NOT registered!)
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"A"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        options.stop_at = 30ms;
+        options.autonomous_participants = true;
+        SimulationController controller(options);
+
+        auto pA = vehicle_sil::unit::coordinated_options("A", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        pA.lifecycle_mode = LifecycleMode::Autonomous;
+        pA.wait_for_controller_ready = options.participant_name;
+        ParticipantRuntime peerA(pA);
+        peerA.set_step_handler([](SimTime, SimDuration) {});
+
+        auto pPlain =
+            vehicle_sil::unit::coordinated_options("OptPlain", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        pPlain.lifecycle_mode = LifecycleMode::Autonomous;
+        pPlain.wait_for_controller_ready = options.participant_name;
+        auto peerPlain = std::make_unique<ParticipantRuntime>(pPlain);
+        peerPlain->set_step_handler([](SimTime, SimDuration) {});
+
+        auto pMapped =
+            vehicle_sil::unit::coordinated_options("OptMapped", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        pMapped.lifecycle_mode = LifecycleMode::Autonomous;
+        pMapped.wait_for_controller_ready = options.participant_name;
+        auto peerMapped = std::make_unique<ParticipantRuntime>(pMapped);
+        peerMapped->set_step_handler([](SimTime, SimDuration) {});
+
+        struct TempDir
+        {
+            std::filesystem::path path;
+            TempDir()
+            {
+                do
+                {
+                    path = std::filesystem::temp_directory_path() /
+                           ("vehicle-sil-watch-shared-hub-" + std::to_string(std::random_device{}()));
+                } while (!std::filesystem::create_directory(path));
+            }
+            ~TempDir()
+            {
+                std::error_code ignored;
+                std::filesystem::remove_all(path, ignored);
+            }
+        } const temp_dir;
+
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        {
+            ParticipantConfig a;
+            a.name = "A";
+            a.enabled = true;
+            a.required = true;
+            a.manual = true;
+            a.describe = false;
+            check.config->participants.push_back(a);
+            check.participants.emplace_back();
+        }
+        {
+            ParticipantConfig plain;
+            plain.name = "OptPlain";
+            plain.enabled = true;
+            plain.required = false;
+            plain.describe = true;
+            plain.command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "plain_ready\n", "--read-stdin", "--exit", "0",
+                             "--uri", "{registry_uri}"};
+            CHECK(plain.variables.empty());
+            check.config->participants.push_back(plain);
+            ParticipantResult cp;
+            cp.status = ParticipantStatus::NotChecked;
+            cp.executable = VEHICLE_SIL_PROCESS_HELPER;
+            cp.ecu.emplace();
+            cp.ecu->description.name = "OptPlain";
+            cp.ecu->description.control.emplace();
+            cp.ecu->description.control->transport = "silkit";
+            cp.ecu->description.control->wire_version = control::wire::kVersion;
+            check.participants.push_back(cp);
+        }
+        {
+            ParticipantConfig mapped;
+            mapped.name = "OptMapped";
+            mapped.enabled = true;
+            mapped.required = false;
+            mapped.describe = true;
+            mapped.variables = {control::VariableMapping{.name = "mapped_x", .from = "x"}};
+            mapped.command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "mapped_ready\n", "--read-stdin", "--exit", "0",
+                              "--uri", "{registry_uri}"};
+            check.config->participants.push_back(mapped);
+            ParticipantResult cm;
+            cm.status = ParticipantStatus::NotChecked;
+            cm.executable = VEHICLE_SIL_PROCESS_HELPER;
+            cm.ecu.emplace();
+            cm.ecu->description.name = "OptMapped";
+            cm.ecu->description.control.emplace();
+            cm.ecu->description.control->transport = "silkit";
+            cm.ecu->description.control->wire_version = control::wire::kVersion;
+            check.participants.push_back(cm);
+        }
+        {
+            ParticipantConfig disabled;
+            disabled.name = "DisabledPeer";
+            disabled.enabled = false;
+            disabled.required = false;
+            disabled.describe = false;
+            disabled.variables = {control::VariableMapping{.name = "disabled_x", .from = "x"}};
+            check.config->participants.push_back(disabled);
+            check.participants.emplace_back();
+        }
+
+        RunLimits limits;
+        limits.poll = 20ms;
+        RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{}, limits);
+        plan.autonomous_batch_start = true;
+        plan.stop_at_ms = 30;
+        plan.stop_timeout_ms = static_cast<int>(scaled_timeout(10s).count());
+
+        std::mutex out_mu;
+        std::condition_variable out_cv;
+        bool plain_ready = false;
+        bool mapped_ready = false;
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) {
+            if (line.find("[OptPlain] plain_ready") != std::string_view::npos)
+            {
+                {
+                    const std::lock_guard lock(out_mu);
+                    plain_ready = true;
+                }
+                out_cv.notify_all();
+            }
+            if (line.find("[OptMapped] mapped_ready") != std::string_view::npos)
+            {
+                {
+                    const std::lock_guard lock(out_mu);
+                    mapped_ready = true;
+                }
+                out_cv.notify_all();
+            }
+        };
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, false);
+        controls.set_time_lock({});
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        const std::shared_ptr<control::Hub> hub = control.shared_hub();
+        RunSamples samples({}, {});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
+                       outcome, {}, hub.get());
+
+        control::Agent schema_agent;
+        schema_agent.output("x", [] { return 1.0; });
+        schema_agent.complete_schema();
+        const auto make_hello = [&](std::string peer, std::string inc) {
+            control::PeerHello h;
+            h.participant = std::move(peer);
+            h.incarnation = std::move(inc);
+            h.schema = schema_agent.schema();
+            h.max_pending = 16;
+            return h;
+        };
+        const auto read_gen = [&](std::string_view peer, control::ConnectionId conn) {
+            std::uint64_t seen_gen = 99;
+            CHECK(hub->with_connected_peer(
+                peer, conn, "", [&](control::ConnectionId, std::string_view, std::uint64_t gen) { seen_gen = gen; }));
+            return seen_gen;
+        };
+        const auto find_peer = [&](std::string_view name) {
+            const auto peers = hub->peers();
+            const auto it = std::find_if(peers.begin(), peers.end(),
+                                         [&](const control::PeerInfo& p) { return p.participant == name; });
+            CHECK(it != peers.end());
+            return *it;
+        };
+
+        auto sub = hub->subscribe(control::SubscriptionOptions{.values = false, .events = false, .operations = false});
+
+        // Disabled and transient peers must NOT be registered by RunControl::shared_hub().
+        {
+            const control::ConnectionId d1 =
+                hub->agent_connected(make_hello("DisabledPeer", "inc-dis-1"), std::make_shared<DummyLink>());
+            CHECK_EQ(read_gen("DisabledPeer", d1), std::uint64_t{0});
+            const control::PeerInfo dinfo = find_peer("DisabledPeer");
+            CHECK(!dinfo.schema.empty() && dinfo.schema.front().name == "x");
+            hub->agent_disconnected(d1);
+            CHECK(hub->forget_peer("DisabledPeer"));
+
+            const control::ConnectionId t1 =
+                hub->agent_connected(make_hello("TransientPeer", "inc-tr-1"), std::make_shared<DummyLink>());
+            CHECK_EQ(read_gen("TransientPeer", t1), std::uint64_t{0});
+            hub->agent_disconnected(t1);
+            CHECK(hub->forget_peer("TransientPeer"));
+            static_cast<void>(sub->poll(0, 0ms));
+        }
+
+        CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+        {
+            std::unique_lock lock(out_mu);
+            CHECK(out_cv.wait_for(lock, scaled_timeout(30s), [&] { return plain_ready && mapped_ready; }));
+        }
+        CHECK(participants.active_incarnation(1).empty());
+        CHECK(participants.active_incarnation(2).empty());
+
+        vehicle_sil::unit::start_together(controller, {&peerA, peerPlain.get(), peerMapped.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_stop_intake(controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = watch.watch(controller); });
+
+        const auto expect_rejected = [&](std::string name, std::size_t slot, control::ConnectionId conn_id,
+                                         std::string inc, PeerStopRejection expected) {
+            std::promise<PeerStopDecision> dec_p;
+            std::promise<PeerStopOutcome> comp_p;
+            auto dec_f = dec_p.get_future();
+            auto comp_f = comp_p.get_future();
+            bool can_stop_after = false;
+            PeerStopRequest req;
+            req.participant = std::move(name);
+            req.connection_id = conn_id;
+            req.incarnation = std::move(inc);
+            req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+            req.on_complete = [&](const PeerStopOutcome& o) {
+                can_stop_after = participants.can_individually_stop(slot);
+                comp_p.set_value(o);
+            };
+            CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+            controller.runtime().wake_waiters();
+            CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            const PeerStopDecision d = dec_f.get();
+            const PeerStopOutcome o = comp_f.get();
+            CHECK(!d.accepted);
+            CHECK(d.rejection == expected);
+            CHECK(o.completion == PeerStopCompletion::Rejected);
+            CHECK(can_stop_after);
+        };
+
+        // OptMapped (enabled, non-empty p.variables): variable map applied, gen=1 -> ForgetPeer
+        // removal notification & first_step reset -> replacement gen=2 & ABA gen=3 rejected
+        // without closing child stdin.
+        {
+            const control::ConnectionId m1 =
+                hub->agent_connected(make_hello("OptMapped", "inc-m-1"), std::make_shared<DummyLink>());
+            CHECK_EQ(read_gen("OptMapped", m1), std::uint64_t{1});
+            const control::PeerInfo minfo = find_peer("OptMapped");
+            CHECK(!minfo.schema.empty() && minfo.schema.front().name == "mapped_x");
+            hub->agent_values(m1, control::Snapshot{SimTime{} + 10ms, 1, {control::Value{1.0}}});
+            CHECK(find_peer("OptMapped").first_step == std::optional<SimTime>(SimTime{} + 10ms));
+            static_cast<void>(sub->poll(0, 0ms));
+
+            hub->agent_disconnected(m1);
+            CHECK(hub->forget_peer("OptMapped"));
+            {
+                const auto updates = sub->poll(0, 0ms);
+                CHECK_EQ(updates.size(), std::size_t{1});
+                const auto& pu = std::get<control::PeerUpdate>(updates.front());
+                CHECK(pu.removed);
+                CHECK(pu.peer.participant == "OptMapped");
+            }
+
+            const control::ConnectionId m2 =
+                hub->agent_connected(make_hello("OptMapped", "inc-m-2"), std::make_shared<DummyLink>());
+            CHECK_EQ(read_gen("OptMapped", m2), std::uint64_t{2});
+            CHECK(!find_peer("OptMapped").first_step.has_value());
+            expect_rejected("OptMapped", 2, m2, "", PeerStopRejection::ConnectionMismatch);
+            expect_rejected("OptMapped", 2, m2, "inc-m-2", PeerStopRejection::ConnectionMismatch);
+            CHECK(!outcome.participants[2].exit.has_value());
+
+            hub->agent_disconnected(m2);
+            CHECK(hub->forget_peer("OptMapped"));
+            const control::ConnectionId m3 =
+                hub->agent_connected(make_hello("OptMapped", "inc-m-1"), std::make_shared<DummyLink>());
+            CHECK_EQ(read_gen("OptMapped", m3), std::uint64_t{3});
+            expect_rejected("OptMapped", 2, m3, "", PeerStopRejection::ConnectionMismatch);
+            expect_rejected("OptMapped", 2, m3, "inc-m-1", PeerStopRejection::ConnectionMismatch);
+            CHECK(!outcome.participants[2].exit.has_value());
+            static_cast<void>(sub->poll(0, 0ms));
+        }
+
+        // OptPlain (enabled, EMPTY p.variables): gen=1 -> ForgetPeer removal notification &
+        // first_step reset -> same-generation reconnect stays gen=1 -> Stop succeeds!
+        {
+            const control::ConnectionId p1 =
+                hub->agent_connected(make_hello("OptPlain", "inc-p-1"), std::make_shared<DummyLink>());
+            CHECK_EQ(read_gen("OptPlain", p1), std::uint64_t{1});
+            hub->agent_values(p1, control::Snapshot{SimTime{} + 10ms, 1, {control::Value{1.0}}});
+            CHECK(find_peer("OptPlain").first_step == std::optional<SimTime>(SimTime{} + 10ms));
+            static_cast<void>(sub->poll(0, 0ms));
+
+            hub->agent_disconnected(p1);
+            CHECK(hub->forget_peer("OptPlain"));
+            {
+                const auto updates = sub->poll(0, 0ms);
+                CHECK_EQ(updates.size(), std::size_t{1});
+                const auto& pu = std::get<control::PeerUpdate>(updates.front());
+                CHECK(pu.removed);
+                CHECK(pu.peer.participant == "OptPlain");
+            }
+
+            const control::ConnectionId p2 =
+                hub->agent_connected(make_hello("OptPlain", "inc-p-1"), std::make_shared<DummyLink>());
+            CHECK(p2 != p1);
+            CHECK_EQ(read_gen("OptPlain", p2), std::uint64_t{1});
+            CHECK(!find_peer("OptPlain").first_step.has_value());
+            expect_rejected("OptPlain", 1, p1, "", PeerStopRejection::ConnectionMismatch);
+
+            std::promise<PeerStopDecision> dec_p;
+            std::promise<PeerStopOutcome> comp_p;
+            auto dec_f = dec_p.get_future();
+            auto comp_f = comp_p.get_future();
+            PeerStopRequest req;
+            req.participant = "OptPlain";
+            req.connection_id = p2;
+            req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+            req.on_complete = [&](const PeerStopOutcome& o) { comp_p.set_value(o); };
+            CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+            controller.runtime().wake_waiters();
+
+            CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            const PeerStopDecision d = dec_f.get();
+            CHECK(d.accepted);
+            CHECK(d.rejection == PeerStopRejection::None);
+            CHECK_EQ(d.connection_id, p2);
+            CHECK(d.incarnation == "inc-p-1");
+
+            hub->agent_disconnected(p2);
+            peerPlain->stop("cooperative individual stop");
+            peerPlain.reset();
+            controller.runtime().wake_waiters();
+
+            CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            const PeerStopOutcome o = comp_f.get();
+            CHECK(o.completion == PeerStopCompletion::Stopped);
+            CHECK(o.exit.has_value() && !o.exit->signal && o.exit->code == 0);
+        }
+
+        controller.resume();
+        watcher.join();
+        static_cast<void>(watch.settle(controller, watched));
+        peerMapped->stop("done");
+        peerMapped.reset();
+        peerA.stop("done");
+
+        std::exception_ptr cleanup_error;
+        participants.end_children(false, 0, cleanup_error);
+        CHECK(!cleanup_error);
+        CHECK(watched.result.end == WatchEnd::Ended);
+        CHECK(outcome.end.simulation == SimulationEnd::ReachedStopAt);
+        CHECK(outcome.end.failed_participant.empty());
+    }
+
+    // 2. Preceding-fault preservation via real RunControl::shared_hub() with empty p.variables:
+    //    required participant A fails before RunWatch processes OptPlain's pending stop.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"A"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        options.stop_at = 30ms;
+        options.autonomous_participants = true;
+        SimulationController controller(options);
+
+        auto pA = vehicle_sil::unit::coordinated_options("A", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        pA.lifecycle_mode = LifecycleMode::Autonomous;
+        pA.wait_for_controller_ready = options.participant_name;
+        ParticipantRuntime peerA(pA);
+        peerA.set_step_handler([](SimTime, SimDuration) {});
+
+        auto pPlain =
+            vehicle_sil::unit::coordinated_options("OptPlain", registry.uri, VirtualTimeOptions{10ms, std::nullopt});
+        pPlain.lifecycle_mode = LifecycleMode::Autonomous;
+        pPlain.wait_for_controller_ready = options.participant_name;
+        auto peerPlain = std::make_unique<ParticipantRuntime>(pPlain);
+        peerPlain->set_step_handler([](SimTime, SimDuration) {});
+
+        struct TempDir
+        {
+            std::filesystem::path path;
+            TempDir()
+            {
+                do
+                {
+                    path = std::filesystem::temp_directory_path() /
+                           ("vehicle-sil-watch-shared-fault-" + std::to_string(std::random_device{}()));
+                } while (!std::filesystem::create_directory(path));
+            }
+            ~TempDir()
+            {
+                std::error_code ignored;
+                std::filesystem::remove_all(path, ignored);
+            }
+        } const temp_dir;
+
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        {
+            ParticipantConfig a;
+            a.name = "A";
+            a.enabled = true;
+            a.required = true;
+            a.manual = true;
+            a.describe = false;
+            check.config->participants.push_back(a);
+            check.participants.emplace_back();
+        }
+        {
+            ParticipantConfig plain;
+            plain.name = "OptPlain";
+            plain.enabled = true;
+            plain.required = false;
+            plain.describe = true;
+            plain.command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "plain_ready\n", "--read-stdin", "--exit", "0",
+                             "--uri", "{registry_uri}"};
+            check.config->participants.push_back(plain);
+            ParticipantResult cp;
+            cp.status = ParticipantStatus::NotChecked;
+            cp.executable = VEHICLE_SIL_PROCESS_HELPER;
+            cp.ecu.emplace();
+            cp.ecu->description.name = "OptPlain";
+            cp.ecu->description.control.emplace();
+            cp.ecu->description.control->transport = "silkit";
+            cp.ecu->description.control->wire_version = control::wire::kVersion;
+            check.participants.push_back(cp);
+        }
+
+        RunLimits limits;
+        limits.poll = 20ms;
+        RunPlan plan = plan_run(check, nullptr, temp_dir.path, RunChoices{}, limits);
+        plan.autonomous_batch_start = true;
+        plan.stop_at_ms = 30;
+        plan.stop_timeout_ms = static_cast<int>(scaled_timeout(10s).count());
+
+        std::mutex out_mu;
+        std::condition_variable out_cv;
+        bool plain_ready = false;
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) {
+            if (line.find("[OptPlain] plain_ready") != std::string_view::npos)
+            {
+                {
+                    const std::lock_guard lock(out_mu);
+                    plain_ready = true;
+                }
+                out_cv.notify_all();
+            }
+        };
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, false);
+        controls.set_time_lock({});
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        RunOutcome outcome = planned_outcome(plan);
+        outcome.end.stop_timeout_ms = plan.stop_timeout_ms;
+
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        const std::shared_ptr<control::Hub> hub = control.shared_hub();
+        RunSamples samples({}, {});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
+                       outcome, {}, hub.get());
+
+        CHECK(participants.start_children(registry.uri, RunParticipants::Which::Others));
+        {
+            std::unique_lock lock(out_mu);
+            CHECK(out_cv.wait_for(lock, scaled_timeout(30s), [&] { return plain_ready; }));
+        }
+        vehicle_sil::unit::start_together(controller, {&peerA, peerPlain.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        control::PeerHello h;
+        h.participant = "OptPlain";
+        h.incarnation = "inc-p-1";
+        h.max_pending = 16;
+        const control::ConnectionId p1 = hub->agent_connected(h, std::make_shared<DummyLink>());
+        CHECK(p1 != 0);
+
+        controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_stop_intake(controls);
+
+        peerA.report_failure("simulated SIL Kit error on A");
+        CHECK(vehicle_sil::unit::eventually(
+            [&] { return controller.failed_participant() == std::optional<std::string>("A"); }, 30s));
+
+        bool decision_seen = false;
+        bool complete_seen = false;
+        PeerStopDecision observed_decision;
+        PeerStopOutcome observed_outcome;
+        std::string failed_at_decision;
+        PeerStopRequest req;
+        req.participant = "OptPlain";
+        req.connection_id = p1 + 99; // even stale connection must report PrecedingFault over ConnectionMismatch
+        req.on_decision = [&](const PeerStopDecision& d) {
+            decision_seen = true;
+            observed_decision = d;
+            failed_at_decision = outcome.end.failed_participant;
+        };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            complete_seen = true;
+            observed_outcome = o;
+        };
+        CHECK(controls.request_peer_stop(std::move(req)).accepted_for_watch);
+
+        const RunWatch::Watched watched = watch.watch(controller);
+        static_cast<void>(watch.settle(controller, watched));
+
+        peerPlain->stop("done");
+        peerPlain.reset();
+        peerA.stop("done");
+
+        std::exception_ptr cleanup_error;
+        participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(decision_seen);
+        CHECK(complete_seen);
+        CHECK(!observed_decision.accepted);
+        CHECK(observed_decision.rejection == PeerStopRejection::PrecedingFault);
+        CHECK(observed_decision.detail.find("'A'") != std::string::npos);
+        CHECK(failed_at_decision == "A");
+        CHECK(outcome.end.failed_participant == "A");
+        CHECK(observed_outcome.completion == PeerStopCompletion::Rejected);
+        CHECK(watched.result.end == WatchEnd::Failed);
+    }
 }
