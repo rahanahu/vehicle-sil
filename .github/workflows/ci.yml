@@ -550,7 +550,7 @@ jobs:
         run: >-
           python3 scripts/verify-gui.py --skip-web --skip-e2e --no-wait --no-sync -k test_real_ --workers 4 --tag ci
           --launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch
-      - name: Compare runner test layouts
+      - name: Compare launch test layouts
         if: matrix.preset == 'linux-gcc-release' && github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
         run: python3 -u .github/profile_release.py linux-gcc-release
       - name: Compiler cache statistics and cleanup
@@ -959,7 +959,7 @@ jobs:
             exit 1
           fi
           ctest --test-dir build/windows-mingw-release -R '^launch\.mingw_runtime_dlls_standalone$' --output-on-failure -V
-      - name: Compare runner test layouts
+      - name: Compare launch test layouts
         if: github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
         run: python -u .github/profile_release.py windows-mingw-release
       - name: Compiler cache statistics and cleanup
