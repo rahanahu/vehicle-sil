@@ -633,7 +633,7 @@ test('diffTimelines detects equal-value restart vs continuous, reconnect vs rest
   assert.equal(earliestDivergenceMs(contVsRestart), 30);
 
   // Identical v4 restart compares identical: true
-  assert.equal(diffTimelines(restart, structuredClone(restart)).identical, true);
+  assert.equal(diffTimelines(restart, globalThis.structuredClone(restart)).identical, true);
 
   // 2. Same-generation reconnect vs new-generation restart (identical samples & timestamps!)
   const reconnect = makeV4Timeline({
@@ -849,7 +849,7 @@ test('diffTimelines detects equal-value restart vs continuous, reconnect vs rest
       },
     ],
   });
-  const twoGapsB = structuredClone(twoGapsA);
+  const twoGapsB = globalThis.structuredClone(twoGapsA);
   twoGapsB.series[0].gaps[1].kind = 'generation_changed';
   twoGapsB.series[0].gaps[1].to_generation = 2;
   const twoGapDiff = diffTimelines(twoGapsA, twoGapsB);

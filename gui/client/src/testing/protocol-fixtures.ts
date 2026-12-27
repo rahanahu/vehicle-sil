@@ -1093,7 +1093,7 @@ const makeScenarioCheck = () =>
 function makeTimelineResponse(): JsonObject {
   const [step1, step2, step3] = makeScenarioRunSteps();
   return {
-    vehicle_sil_timeline: 3,
+    vehicle_sil_timeline: 4,
     vehicle_sil: '<version>',
     file: 'simulation.yaml',
     variant: null,
@@ -1255,7 +1255,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
             events: 4,
             describe: 1,
             test: 2,
-            timeline: 2,
+            timeline: 4,
             connections: 1,
             control_metrics: 1,
           },
