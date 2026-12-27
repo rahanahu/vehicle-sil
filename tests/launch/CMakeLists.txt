@@ -15,6 +15,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_can_monitor.cpp
     test_check_parallel.cpp
     test_check_reports.cpp
+    test_event_stream.cpp
     test_events.cpp
     test_execution_runtime.cpp
     test_peer_start.cpp
@@ -22,6 +23,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_request_file.cpp
     test_run.cpp
     test_run_controls.cpp
+    test_run_controls_local.cpp
+    test_run_scenario_reports.cpp
     test_run_sink.cpp
     test_serve.cpp
   SOURCES
@@ -35,6 +38,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_connect_tool.cpp
     test_connections.cpp
     test_control_metrics.cpp
+    test_event_stream.cpp
     test_events.cpp
     test_execution_runtime.cpp
     test_init.cpp
@@ -43,6 +47,8 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_request_file.cpp
     test_run.cpp
     test_run_controls.cpp
+    test_run_controls_local.cpp
+    test_run_scenario_reports.cpp
     test_run_sink.cpp
     test_scenario_parallel_format.cpp
     test_scenario_samples.cpp
@@ -51,14 +57,71 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_sha256.cpp
     test_shared_values.cpp
     test_traffic.cpp
-  LINK vehicle_sil::launch vehicle_sil::core # core: the time commands with a controller (test_events.cpp)
+  LINK vehicle_sil::launch vehicle_sil::core # core: the time commands with a controller (test_events.cpp, test_run_controls.cpp) and CAN monitor frames (test_can_monitor.cpp)
        vehicle_sil::control # the hub that the run's samples come from (test_traffic.cpp)
-       vehicle_sil::control_silkit # the hub's transport of a real connection (test_run.cpp)
        vehicle_sil_cli # the other tools' exit codes and durations (test_shared_values.cpp)
        vehicle_sil_launch_cli # pure CLI spec and request building of tools/launch (test_cli_*.cpp)
        vehicle_sil::signal # the shapes of a scenario's timeline (test_scenario_timeline.cpp)
        vehicle_sil::j1939 # the networks that the check's reports show (test_check_reports.cpp)
        rapidyaml) # parsing schema/*.json in test_shared_values.cpp
+
+set(_launch_pure_unit_files
+    tests/launch/test_run.cpp
+    tests/launch/test_run_scenario_reports.cpp
+    tests/launch/test_event_stream.cpp
+    tests/launch/test_run_controls_local.cpp
+    tests/launch/run_report_fixture.hpp
+    tests/launch/event_sink_fixture.hpp
+    tests/launch/run_controls_fixture.hpp
+    tests/config/launch_test_util.hpp
+    tests/unit/test_harness.hpp)
+set(_launch_pure_forbidden_prefixes
+    silkit/
+    SilKit/
+    vehicle_sil/control_silkit/
+    vehicle_sil/can_silkit/
+    vehicle_sil/eth_silkit/
+    vehicle_sil/lin_silkit/
+    vehicle_sil/core/participant_
+    vehicle_sil/core/simulation_controller
+    vehicle_sil/core/failure_check
+    vehicle_sil/core/simulation_watch
+    vehicle_sil/core/bind_host
+    vehicle_sil/core/tick_scheduler
+    vehicle_sil/core/real_time_pacer
+    silkit_test_util.hpp
+    can_test_util.hpp
+    fake_can_controller.hpp
+    run_support.hpp
+    run_controls_support.hpp
+    run_can_recorder.hpp
+    run_context.hpp
+    run_control.hpp
+    run_faults.hpp
+    run_notes.hpp
+    run_output.hpp
+    run_pacing.hpp
+    run_participants.hpp
+    run_recorder.hpp
+    run_scenario.hpp
+    run_scenario_can.hpp
+    run_start.hpp
+    run_watch.hpp
+    runner_impl.hpp
+    time_commands_internal.hpp)
+list(JOIN _launch_pure_unit_files "," _launch_pure_unit_files_csv)
+list(JOIN _launch_pure_forbidden_prefixes "," _launch_pure_forbidden_prefixes_csv)
+_vehicle_sil_scaled_ctest_timeout(_launch_pure_include_timeout 60)
+add_test(NAME launch.pure_unit_tests_include_no_silkit
+         COMMAND ${CMAKE_COMMAND}
+                 -DROOT=${PROJECT_SOURCE_DIR}
+                 -DONLY_PREFIXES=ON
+                 -DFILES=${_launch_pure_unit_files_csv}
+                 -DFORBIDDEN_PREFIXES=${_launch_pure_forbidden_prefixes_csv}
+                 -P ${PROJECT_SOURCE_DIR}/cmake/VehicleSilCheckIncludes.cmake)
+set_tests_properties(launch.pure_unit_tests_include_no_silkit PROPERTIES
+                     LABELS "unit;launch" TIMEOUT ${_launch_pure_include_timeout})
+
 # Standalone standard SIL Kit dual-bus test fixture (zero vehicle_sil headers or libs).
 add_executable(standard_silkit_dual_bus_peer standard_silkit_dual_bus_peer/main.cpp)
 target_link_libraries(standard_silkit_dual_bus_peer PRIVATE SilKit::SilKit)
