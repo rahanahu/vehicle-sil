@@ -266,9 +266,14 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
       # gRPC, protobuf, abseil and BoringSSL are most of what linux-gcc-control compiles (FetchContent gRPC uses -g0
-      # and CI Debug/Sanitizer presets use -g1 to stay within the repository cache budget). ASan uses 700M so
-      # incremental builds have headroom without cleanups while staying inside GitHub's 10 GiB cache limit.
-      CCACHE_MAXSIZE: ${{ matrix.preset == 'linux-gcc-control' && '1.3G' || matrix.preset == 'linux-clang-asan' && '700M' || matrix.preset == 'linux-gcc-static' && '200M' || '500M' }}
+      # and CI Debug/Sanitizer presets use -g1 to stay within the repository cache budget).
+      # Budget for one recent set of compiler caches (7.7 GB across nine presets) plus shared
+      # dependencies. GitHub Actions evicts the least recently used entries as new keys arrive.
+      CCACHE_MAXSIZE: >-
+        ${{ matrix.preset == 'linux-gcc-control' && '2000M' ||
+            matrix.preset == 'linux-clang-asan' && '1000M' ||
+            matrix.preset == 'linux-gcc-debug' && '800M' ||
+            matrix.preset == 'linux-gcc-static' && '400M' || '700M' }}
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-${{ matrix.preset }}
@@ -582,7 +587,7 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
-      CCACHE_MAXSIZE: 700M
+      CCACHE_MAXSIZE: 1000M
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       # Empty (not set): the preset's default factor (4) applies.
@@ -698,7 +703,7 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
-      CCACHE_MAXSIZE: 150M
+      CCACHE_MAXSIZE: 400M
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_OLDEST: 3.21.7
@@ -813,7 +818,7 @@ jobs:
         shell: msys2 {0}
     env:
       CCACHE_COMPRESSLEVEL: "6"
-      CCACHE_MAXSIZE: 350M
+      CCACHE_MAXSIZE: 800M
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-release
@@ -987,7 +992,7 @@ jobs:
         shell: msys2 {0}
     env:
       CCACHE_COMPRESSLEVEL: "6"
-      CCACHE_MAXSIZE: 350M
+      CCACHE_MAXSIZE: 600M
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-control
