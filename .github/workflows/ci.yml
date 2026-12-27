@@ -487,9 +487,6 @@ jobs:
             extra+=(--cmake-arg="-DFETCHCONTENT_SOURCE_DIR_GRPC=${{ github.workspace }}/build/linux-gcc-control/_deps/grpc-src")
           fi
           python3 scripts/verify.py ${{ matrix.preset }} --tag ci "${extra[@]}"
-      - name: Profile Release header rebuild
-        if: matrix.preset == 'linux-gcc-release' && github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
-        run: python3 -u .github/profile_release.py linux-gcc-release
       - name: Populate gRPC source cache
         if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request' && steps.grpc-src.outputs.cache-hit != 'true'
         run: |
@@ -553,6 +550,9 @@ jobs:
         run: >-
           python3 scripts/verify-gui.py --skip-web --skip-e2e --no-wait --no-sync -k test_real_ --workers 4 --tag ci
           --launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch
+      - name: Compare runner test layouts
+        if: matrix.preset == 'linux-gcc-release' && github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
+        run: python3 -u .github/profile_release.py linux-gcc-release
       - name: Compiler cache statistics and cleanup
         if: ${{ !cancelled() }}
         run: |
@@ -950,9 +950,6 @@ jobs:
             extra+=(--no-build)
           fi
           python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}"
-      - name: Profile Release header rebuild
-        if: github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
-        run: python -u .github/profile_release.py windows-mingw-release
       - name: Standalone MinGW runtime DLL proof (verbose log)
         if: needs.changes.outputs.ctest_filter == ''
         run: |
@@ -962,6 +959,9 @@ jobs:
             exit 1
           fi
           ctest --test-dir build/windows-mingw-release -R '^launch\.mingw_runtime_dlls_standalone$' --output-on-failure -V
+      - name: Compare runner test layouts
+        if: github.event_name == 'pull_request' && github.head_ref == 'ci/profile-release-rebuilds'
+        run: python -u .github/profile_release.py windows-mingw-release
       - name: Compiler cache statistics and cleanup
         if: ${{ !cancelled() }}
         run: |
