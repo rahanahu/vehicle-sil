@@ -1708,7 +1708,7 @@ private:
     {
         std::string network;
         std::string file;
-        std::string content;
+        std::string content{};
         bool dirty = false;
     };
 
