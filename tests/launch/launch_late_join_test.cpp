@@ -6,12 +6,141 @@
 //
 // usage: vehicle_sil_launch_late_join_test <test ECU executable> <scratch directory> <process helper> <part>
 #include "launch_late_join_support.hpp"
+#include "time_commands_internal.hpp"
 
 namespace {
 
 using namespace std::chrono_literals;
 using namespace vehicle_sil;
 using namespace vehicle_sil::launch_late_join_test;
+
+bool peer_healthy(const control::Hub& hub, const control::PeerInfo& expected, long pid)
+{
+    if (!process_alive(pid))
+    {
+        return false;
+    }
+    const auto cur = find_peer_info(hub, expected.participant);
+    return cur.has_value() && cur->connected && cur->connection_id == expected.connection_id &&
+           (expected.incarnation.empty() || cur->incarnation == expected.incarnation);
+}
+
+std::string format_runner_intake_diagnostics(std::string_view reason, const runner::StopRequests& stops,
+                                             runner::RunControls& controls, const control::Hub& hub,
+                                             const control::PeerInfo& expected_a, long a_pid,
+                                             const control::PeerInfo& expected_b, long b_pid)
+{
+    runner::Phase phase = runner::Phase::Checking;
+    runner::ControlStage stage = runner::ControlStage::SettingUp;
+    bool stop_requested = false;
+    int stop_count = 0;
+    int stop_first = 0;
+    bool time_cmd_stop = false;
+    controls.time().look([&](const runner::TimeFacts& facts) {
+        phase = controls.phase();
+        stage = facts.situation.stage;
+        stop_requested = stops.requested();
+        stop_count = stops.count();
+        stop_first = stops.first();
+        time_cmd_stop = runner::detail::TimeCommandsAccess::stop_requested(controls.time());
+    });
+
+    const char* stage_name = stage == runner::ControlStage::Attached   ? "attached"
+                             : stage == runner::ControlStage::Detached ? "detached"
+                                                                       : "setting_up";
+    const std::string stopped_by = controls.state().stopped_by;
+    const std::string first_source = stop_first != 0 ? runner::stop_source_name(stop_first) : std::string{};
+
+    std::ostringstream oss;
+    oss << "runner peer-stop intake not ready (" << reason << "): phase=" << runner::phase_name(phase)
+        << ", stage=" << stage_name << ", stop_requests={requested=" << (stop_requested ? "true" : "false")
+        << ", count=" << stop_count << ", first=" << stop_first;
+    if (!first_source.empty())
+    {
+        oss << " (" << first_source << ")";
+    }
+    oss << "}, time_cmd_stop=" << (time_cmd_stop ? "true" : "false");
+    if (!stopped_by.empty())
+    {
+        oss << ", stopped_by=\"" << stopped_by << "\"";
+    }
+    oss << ", children=[";
+    auto append_peer = [&](const control::PeerInfo& expected, long pid) {
+        const bool alive = process_alive(pid);
+        const auto cur = find_peer_info(hub, expected.participant);
+        oss << expected.participant << "{pid=" << pid << ", alive=" << (alive ? "true" : "false")
+            << ", hub_connected=" << (cur && cur->connected ? "true" : "false")
+            << ", expected_conn_id=" << expected.connection_id << ", hub_conn_id=";
+        if (!cur)
+        {
+            oss << "missing";
+        }
+        else
+        {
+            oss << cur->connection_id;
+            if (!expected.incarnation.empty() && cur->incarnation != expected.incarnation)
+            {
+                oss << ", incarnation_mismatch=true";
+            }
+        }
+        oss << "}";
+    };
+    append_peer(expected_a, a_pid);
+    oss << ", ";
+    append_peer(expected_b, b_pid);
+    oss << "]";
+    return oss.str();
+}
+
+/// Waits boundedly until the Runner publishes Phase::Running while Attached with no global stop
+/// requested, so individual peer-stop intake is open before the first request_peer_stop().
+void wait_for_runner_peer_op_intake_ready(const runner::StopRequests& stops, runner::RunControls& controls,
+                                          const control::Hub& hub, const control::PeerInfo& expected_a, long a_pid,
+                                          const control::PeerInfo& expected_b, long b_pid,
+                                          std::chrono::milliseconds timeout = 30s)
+{
+    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+    for (;;)
+    {
+        runner::Phase phase = runner::Phase::Checking;
+        runner::ControlStage stage = runner::ControlStage::SettingUp;
+        bool stop_requested = false;
+        bool time_cmd_stop = false;
+        controls.time().look([&](const runner::TimeFacts& facts) {
+            phase = controls.phase();
+            stage = facts.situation.stage;
+            stop_requested = stops.requested();
+            time_cmd_stop = runner::detail::TimeCommandsAccess::stop_requested(controls.time());
+        });
+
+        if (stop_requested || time_cmd_stop)
+        {
+            require(false, format_runner_intake_diagnostics("preceding global stop", stops, controls, hub, expected_a,
+                                                            a_pid, expected_b, b_pid));
+        }
+        if (phase == runner::Phase::Stopping || phase == runner::Phase::Ended ||
+            stage == runner::ControlStage::Detached)
+        {
+            require(false, format_runner_intake_diagnostics("run ended or detached", stops, controls, hub, expected_a,
+                                                            a_pid, expected_b, b_pid));
+        }
+        if (!peer_healthy(hub, expected_a, a_pid) || !peer_healthy(hub, expected_b, b_pid))
+        {
+            require(false, format_runner_intake_diagnostics("child exited or disconnected", stops, controls, hub,
+                                                            expected_a, a_pid, expected_b, b_pid));
+        }
+        if (phase == runner::Phase::Running && stage == runner::ControlStage::Attached)
+        {
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            require(false, format_runner_intake_diagnostics("deadline expired", stops, controls, hub, expected_a,
+                                                            a_pid, expected_b, b_pid));
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+}
 
 // ============================================================================
 // Part 1: Pure-SIL FreeRun simple-CAN stop, B continuation, same-name restart,
@@ -53,9 +182,20 @@ void freerun_simple_can_stop_and_same_name_restart(const fs::path& ecu, const fs
         require(old_a_gen == 1, "expected initial A generation == 1");
         require(old_a.first_step == std::optional<SimTime>(SimTime{}), "initial A first_step must be 0");
 
+        // In normal FreeRun without a step-0 startup guard, initial CAN frames can arrive while
+        // the Runner is still in Phase::Waiting before RunStart publishes Phase::Running. Wait for
+        // Runner intake readiness before issuing the single individual peer stop request.
+        wait_for_runner_peer_op_intake_ready(dctx.stops, dctx.controls, *h, old_a, old_a_pid, init_b, b_pid);
+
         // 2. Individually stop first-started A and confirm OS reap.
         const SyncPeerStopResult stop_a = sync_peer_stop(dctx.controls, "A", old_a.connection_id, old_a.incarnation);
-        require(stop_a.intake.accepted_for_watch, "stop A intake rejected: " + stop_a.intake.detail);
+        if (!stop_a.intake.accepted_for_watch)
+        {
+            require(false, "stop A intake rejected [" + std::to_string(static_cast<int>(stop_a.intake.rejection)) +
+                               "]: " + stop_a.intake.detail + "; " +
+                               format_runner_intake_diagnostics("intake rejected after readiness", dctx.stops,
+                                                                dctx.controls, *h, old_a, old_a_pid, init_b, b_pid));
+        }
         require(stop_a.decision && stop_a.decision->accepted, "stop A decision rejected");
         require(stop_a.outcome && stop_a.outcome->completion == runner::PeerStopCompletion::Stopped,
                 "stop A did not complete as Stopped");
