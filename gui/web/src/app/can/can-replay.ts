@@ -450,6 +450,23 @@ export function parseCanReplayTimeline(
   ) {
     return { ok: false, code: 'invalid-structure', detail: 'limits' };
   }
+  if (hasOwn(doc, 'series') && doc['series'] !== undefined && !Array.isArray(doc['series'])) {
+    return { ok: false, code: 'invalid-structure', detail: 'series' };
+  }
+  if (formatVersion < 4) {
+    if (hasOwn(doc, 'peer_generations') && doc['peer_generations'] !== undefined) {
+      return { ok: false, code: 'invalid-structure', detail: 'peer_generations' };
+    }
+    if (hasOwn(doc, 'series') && Array.isArray(doc['series'])) {
+      const rawSeries = doc['series'] as unknown[];
+      for (let i = 0; i < rawSeries.length; i++) {
+        const entry = rawSeries[i];
+        if (isPlainObject(entry) && hasOwn(entry, 'gaps') && entry['gaps'] !== undefined) {
+          return { ok: false, code: 'invalid-structure', detail: `series[${i}].gaps` };
+        }
+      }
+    }
+  }
 
   const hasCanFramesProp = hasOwn(doc, 'can_frames') && doc['can_frames'] !== undefined;
   if (hasCanFramesProp && !Array.isArray(doc['can_frames'])) {

@@ -1180,6 +1180,116 @@ class TimelineV4GapAndGenerationDiffTest(unittest.TestCase):
             self.assertEqual(parsed["gaps"]["total"], 1)
             self.assertEqual(parsed["variables"]["items"][0]["first_divergence_ms"], 65.0)
 
+    def test_text_mode_timeline_diff_prints_gaps_and_peer_generations_and_tiebreak_order(self) -> None:
+        reconnect = self._v4_base(
+            points=[[0.0, 42], [80.0, 42]],
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "disconnected",
+                    "from_generation": 1,
+                    "to_generation": 1,
+                }
+            ],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 1,
+                }
+            ],
+        )
+        restart = self._v4_base(
+            points=[[0.0, 42], [80.0, 42]],
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "generation_changed",
+                    "from_generation": 1,
+                    "to_generation": 2,
+                }
+            ],
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                },
+                {
+                    "participant": "Engine",
+                    "generation": 2,
+                    "first_step_ms": None,
+                    "first_step_origin": "unknown",
+                    "reconnects": 0,
+                },
+            ],
+        )
+
+        # In-process _print_timeline_diff renders both gap_diffs and peer_generation_diffs.
+        diff_data = diff_timelines(reconnect, restart)
+        rendered = _capture_print_diff(diff_data)
+        self.assertIn("diff: different", rendered)
+        self.assertIn("gap_diffs (1):", rendered)
+        self.assertIn("Engine.rpm [sampled]", rendered)
+        self.assertIn("30 ms..80 ms disconnected (gen 1->1)", rendered)
+        self.assertIn("30 ms..80 ms generation_changed (gen 1->2)", rendered)
+        self.assertIn("peer_generation_diffs (2):", rendered)
+        self.assertIn("Engine gen 1 (changed): first_step=0 ms origin=zero reconnects=1 -> first_step=0 ms origin=zero reconnects=0", rendered)
+        self.assertIn("Engine gen 2 (added): first_step=null origin=unknown reconnects=0", rendered)
+
+        # CLI subprocess under python -S (text mode without --json) prints the same details.
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "reconnect.timeline.json"
+            pa = tmp_path / "restart.timeline.json"
+            pb.write_text(json.dumps(reconnect), encoding="utf-8")
+            pa.write_text(json.dumps(restart), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("gap_diffs (1):", proc.stdout)
+            self.assertIn("peer_generation_diffs (2):", proc.stdout)
+            self.assertIn("Engine gen 2 (added): first_step=null origin=unknown reconnects=0", proc.stdout)
+
+        # Tie-break order parity with TS: (after_ms, before_ms, from_generation, to_generation, kind).
+        tied_a = self._v4_base(
+            points=[[0.0, 42], [80.0, 42]],
+            gaps=[
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "aaa_kind",
+                    "from_generation": 2,
+                    "to_generation": 2,
+                },
+                {
+                    "after_ms": 30.0,
+                    "before_ms": 80.0,
+                    "kind": "zzz_kind",
+                    "from_generation": 1,
+                    "to_generation": 2,
+                },
+            ],
+        )
+        tied_b = self._v4_base(points=[[0.0, 42], [80.0, 42]], gaps=[])
+        d_tied = diff_timelines(tied_a, tied_b)
+        self.assertEqual(
+            [g["from_generation"] for g in d_tied["gaps"]["items"][0]["before"]],
+            [1, 2],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

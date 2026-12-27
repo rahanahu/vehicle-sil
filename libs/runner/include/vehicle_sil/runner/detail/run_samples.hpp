@@ -214,17 +214,18 @@ private:
         std::uint64_t total_samples = 0;
         // Generation-aware recording state (separate from traffic & scenario caches):
         bool rec_connected = false;
+        bool rec_closed_at_end = false;
         std::uint64_t rec_generation = 0;
         std::string rec_incarnation{};
         std::optional<SimTime> rec_first_step{};
         control::FirstStepOrigin rec_first_step_origin = control::FirstStepOrigin::Zero;
         control::Hub::SchemaPtr rec_schema{};
-        std::uint64_t rec_reconnects = 0;
         std::string rec_disconnected_before_seed{};
-        std::deque<std::shared_ptr<const control::Snapshot>> rec_pre_begin_samples{};
+        std::uint64_t rec_reconnects_before_seed = 0;
+        std::deque<RecorderItem> rec_pre_begin_items{};
     };
 
-    static constexpr std::size_t kMaxPreBeginSamples = 16;
+    static constexpr std::size_t kMaxPreBeginItems = 64;
 
     static void switch_incarnation_locked(Kept& kept, const std::string& incarnation);
 

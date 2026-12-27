@@ -605,7 +605,8 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
-    const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
+    const bool new_entry_incarnation = inserted || entry.info.incarnation != hello.incarnation;
+    bool is_new_generation = new_entry_incarnation;
     std::uint64_t peer_generation = 0;
     FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
     if (const auto history = incarnation_history_.find(hello.participant); history != incarnation_history_.end())
@@ -614,17 +615,23 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
         {
             ++history->second.generation;
             history->second.last_incarnation = hello.incarnation;
+            history->second.first_step_origin =
+                (history->second.unknown_origin_after_generation.has_value()
+                 && history->second.generation > *history->second.unknown_origin_after_generation)
+                    ? FirstStepOrigin::Unknown
+                    : FirstStepOrigin::Zero;
+            is_new_generation = true;
+        }
+        else
+        {
+            is_new_generation = false;
         }
         peer_generation = history->second.generation;
-        if (history->second.unknown_origin_after_generation.has_value()
-            && history->second.generation > *history->second.unknown_origin_after_generation)
-        {
-            first_step_origin = FirstStepOrigin::Unknown;
-        }
+        first_step_origin = history->second.first_step_origin;
     }
     else
     {
-        peer_generation = new_incarnation ? (entry.info.generation + 1) : entry.info.generation;
+        peer_generation = new_entry_incarnation ? (entry.info.generation + 1) : entry.info.generation;
     }
     if (!inserted && entry.info.incarnation != hello.incarnation)
     {
@@ -732,7 +739,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.last_availability_time.reset();
     entry.availability_since.assign(entry.info.schema.size(), std::nullopt);
     announce_peer(entry);
-    if (new_incarnation && lifecycle_tap_)
+    if (is_new_generation && lifecycle_tap_)
     {
         lifecycle_tap_(PeerLifecycleEvent{
             PeerLifecycleKind::Connected,
@@ -744,7 +751,11 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
             entry.schema_ptr,
         });
     }
-    if (new_incarnation || entry.availability.size() != entry.info.schema.size())
+    else if (inserted && !is_new_generation && reconnect_tap_)
+    {
+        reconnect_tap_(entry.info.participant, entry.info.incarnation);
+    }
+    if (new_entry_incarnation || entry.availability.size() != entry.info.schema.size())
     {
         // Another process: its variables have the states their declarations give, whatever the
         // one before said, and what a subscription still holds of that one is replaced.

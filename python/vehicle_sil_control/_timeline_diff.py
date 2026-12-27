@@ -263,9 +263,9 @@ def _series_gap_sort_key(gap: Any) -> tuple[Any, ...]:
     return (
         gap.after_ms,
         math.inf if gap.before_ms is None else gap.before_ms,
-        gap.kind,
         gap.from_generation,
         -1 if gap.to_generation is None else gap.to_generation,
+        gap.kind,
     )
 
 

@@ -979,7 +979,7 @@ void TimelineRecord::drop_oldest(Series& series, std::size_t keep)
             const SimTime oldest = series.samples.front().first;
             series.dropped_before = oldest;
             std::erase_if(series.gaps, [oldest](const SeriesGap& gap) {
-                return gap.before.has_value() && *gap.before <= oldest;
+                return gap.before.has_value() ? (*gap.before <= oldest) : (gap.after < oldest);
             });
         }
         else

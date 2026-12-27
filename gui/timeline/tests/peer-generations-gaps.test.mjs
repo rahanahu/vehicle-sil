@@ -1,19 +1,30 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { activeBandSlice, expectedAt, rhsSampleSegments } from '../src/bands.ts';
 import { diffTimelines, earliestDivergenceMs } from '../src/diff.ts';
 import { decimate, holdSegments, makeScale, mergeEqual, valueAt } from '../src/layout.ts';
 import { buildModel } from '../src/model.ts';
 import { readTimeline } from '../src/reader.ts';
 import { FORMAT, SUPPORTED_FORMATS } from '../src/types.ts';
 import {
+  REPO_ROOT,
+  TIMELINE_DIR,
   findNodes,
   flush,
   makeDynamicTimeline,
   makeSeries,
+  makeStep,
   makeVariable,
   mount,
   withMockDom,
 } from './support.mjs';
+
+const fromWeb = createRequire(path.join(REPO_ROOT, 'gui', 'web', 'package.json'));
 
 function makeV4Timeline(overrides = {}) {
   return makeDynamicTimeline({
@@ -844,4 +855,241 @@ test('diffTimelines detects equal-value restart vs continuous, reconnect vs rest
   const twoGapDiff = diffTimelines(twoGapsA, twoGapsB);
   assert.equal(twoGapDiff.identical, false);
   assert.equal(earliestDivergenceMs(twoGapDiff), 60);
+});
+
+test('dynamic watch bands and expectedAt break cleanly across rhs series[].gaps (closed, trailing, zero-width)', () => {
+  // Closed gap 30..80 ms on RHS variable Engine.target (42 -> gap(30, 80) -> 99)
+  const closedDoc = makeV4Timeline({
+    scenario: {
+      file: 'scenarios/tracking.yaml',
+      name: 'dynamic gap tracking',
+      status: 'passed',
+      over_at_ms: 100,
+      end_ms: 100,
+    },
+    variables: [
+      makeVariable('Engine.actual', { unit: 'rpm', min: 0, max: 6000, recorded: true }),
+      makeVariable('Engine.target', { unit: 'rpm', min: 0, max: 6000, recorded: true }),
+    ],
+    steps: [
+      makeStep({
+        index: 1,
+        kind: 'expect',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 100,
+        end_ms: 100,
+        watch: {
+          mode: 'always',
+          from_ms: 0,
+          to_ms: 100,
+          conditions: [
+            {
+              variable: 'Engine.actual',
+              compare: [{ op: 'eq', value: null, variable: 'Engine.target', tolerance: null }],
+            },
+          ],
+        },
+        failure: null,
+      }),
+    ],
+    series: [
+      makeSeries('Engine.actual', 'sampled', [[0, 42]], { last_ms: 100 }),
+      makeSeries(
+        'Engine.target',
+        'sampled',
+        [
+          [0, 42],
+          [80, 99],
+        ],
+        {
+          last_ms: 100,
+          gaps: [
+            {
+              after_ms: 30,
+              before_ms: 80,
+              kind: 'generation_changed',
+              from_generation: 1,
+              to_generation: 2,
+            },
+          ],
+        },
+      ),
+    ],
+  });
+  delete closedDoc.steps[0].failed;
+
+  const parsed = readTimeline(closedDoc);
+  assert.equal(parsed.error, undefined, parsed.error);
+  const m = buildModel(parsed.timeline);
+  const actualVar = m.byName.get('Engine.actual');
+  const targetVar = m.byName.get('Engine.target');
+  assert.equal(actualVar.bands.length, 1);
+
+  const band = actualVar.bands[0];
+  assert.deepEqual(
+    band.slices.map((sl) => [sl.from, sl.to, sl.lo, sl.hi]),
+    [
+      [0, 30, 42, 42],
+      [80, 100, 99, 99],
+    ],
+  );
+  // Inside 30..80 ms gap: no active slice and expectedAt MUST NOT report OK with stale 42!
+  assert.equal(activeBandSlice(band, 50), null);
+  const exp50 = expectedAt(actualVar, 50, valueAt(actualVar.sampled, 50, m.recordedTo));
+  assert.deepEqual(exp50, { text: 'expected eq Engine.target', status: 'neutral' });
+  // Before gap (20 ms) and after gap (80 ms): real slices work normally.
+  assert.deepEqual(expectedAt(actualVar, 20, valueAt(actualVar.sampled, 20, m.recordedTo)), {
+    text: 'expected eq 42 (OK)',
+    status: 'ok',
+  });
+  assert.deepEqual(expectedAt(actualVar, 80, valueAt(actualVar.sampled, 80, m.recordedTo)), {
+    text: 'expected eq 99 (NG, -57)',
+    status: 'bad',
+  });
+
+  // Instant ("at") mode on RHS endpoints vs gap interior: 30 ms and 80 ms resolve, 50 ms is unobserved.
+  assert.deepEqual(rhsSampleSegments(targetVar, 30, 30, 'at'), [
+    { from: 30, to: 30, value: 42, atEnd: true },
+  ]);
+  assert.deepEqual(rhsSampleSegments(targetVar, 50, 50, 'at'), []);
+  assert.deepEqual(rhsSampleSegments(targetVar, 80, 80, 'at'), [
+    { from: 80, to: 80, value: 99, atEnd: true },
+  ]);
+
+  // Trailing gap (before_ms: null) stops RHS segment at after_ms (30 ms) and does not cover 100 ms.
+  const trailingTarget = buildModel(
+    readTimeline(
+      makeV4Timeline({
+        series: [
+          makeSeries('Engine.speed', 'sampled', [[0, 42]], {
+            last_ms: 100,
+            gaps: [
+              {
+                after_ms: 30,
+                before_ms: null,
+                kind: 'disconnected',
+                from_generation: 1,
+                to_generation: null,
+              },
+            ],
+          }),
+        ],
+        peer_generations: [
+          {
+            participant: 'Engine',
+            generation: 1,
+            first_step_ms: 0,
+            first_step_origin: 'zero',
+            reconnects: 0,
+          },
+        ],
+      }),
+    ).timeline,
+  ).byName.get('Engine.speed');
+  assert.deepEqual(rhsSampleSegments(trailingTarget, 0, 100, 'always'), [
+    { from: 0, to: 30, value: 42, atEnd: false },
+  ]);
+  assert.deepEqual(rhsSampleSegments(trailingTarget, 50, 50, 'at'), []);
+  assert.deepEqual(rhsSampleSegments(trailingTarget, 30, 30, 'at'), [
+    { from: 30, to: 30, value: 42, atEnd: true },
+  ]);
+
+  // Zero-width gap (30..30 ms) with Gen-2 sample at 30 ms preserves [0, 30]=42 and [30, 100]=99.
+  const zeroWidthTarget = buildModel(
+    readTimeline(
+      makeV4Timeline({
+        series: [
+          makeSeries(
+            'Engine.speed',
+            'sampled',
+            [
+              [0, 42],
+              [30, 99],
+            ],
+            {
+              last_ms: 100,
+              gaps: [
+                {
+                  after_ms: 30,
+                  before_ms: 30,
+                  kind: 'generation_changed',
+                  from_generation: 1,
+                  to_generation: 2,
+                },
+              ],
+            },
+          ),
+        ],
+      }),
+    ).timeline,
+  ).byName.get('Engine.speed');
+  assert.deepEqual(rhsSampleSegments(zeroWidthTarget, 0, 100, 'always'), [
+    { from: 0, to: 30, value: 42, atEnd: false },
+    { from: 30, to: 100, value: 99, atEnd: true },
+  ]);
+});
+
+test('strict TypeScript consumer type-checks v4 fields from vehicle-sil-timeline.d.ts', () => {
+  const tsc = fromWeb.resolve('typescript/bin/tsc');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vsil-v4-dts-'));
+  try {
+    fs.copyFileSync(
+      path.join(TIMELINE_DIR, 'vehicle-sil-timeline.d.ts'),
+      path.join(tmpDir, 'vehicle-sil-timeline.d.ts'),
+    );
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ type: 'module' }));
+    fs.writeFileSync(
+      path.join(tmpDir, 'v4-consumer.ts'),
+      `
+import { buildModel, diffTimelines, readTimeline } from './vehicle-sil-timeline.js';
+import type {
+  TimelineDiffResult,
+  TimelineDocument,
+  TimelineDocumentPeerGeneration,
+  TimelineDocumentSeriesGap,
+  TimelinePeerGenerationDiff,
+  TimelineSeriesGapDiff,
+} from './vehicle-sil-timeline.js';
+
+const res = readTimeline('{}');
+if (res.timeline) {
+  const doc: TimelineDocument = res.timeline;
+  const gens: TimelineDocumentPeerGeneration[] | undefined = doc.peer_generations;
+  const gaps: TimelineDocumentSeriesGap[] | undefined = doc.series[0]?.gaps;
+  const model = buildModel(doc);
+  const modelGens: TimelineDocumentPeerGeneration[] | undefined = model.peerGenerations;
+  const seriesGaps: TimelineDocumentSeriesGap[] | null | undefined = model.vars[0]?.sampled?.gaps;
+  const diff: TimelineDiffResult = diffTimelines(doc, doc);
+  const gapDiffs: TimelineSeriesGapDiff[] | undefined = diff.seriesGapDiffs;
+  const pgDiffs: TimelinePeerGenerationDiff[] | undefined = diff.peerGenerationDiffs;
+  void [gens, gaps, modelGens, seriesGaps, gapDiffs, pgDiffs];
+}
+`,
+    );
+    const cfg = path.join(tmpDir, 'tsconfig.json');
+    fs.writeFileSync(
+      cfg,
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          noEmit: true,
+          skipLibCheck: false,
+          target: 'ES2022',
+          module: 'nodenext',
+          moduleResolution: 'nodenext',
+          lib: ['ES2022', 'DOM'],
+          types: [],
+        },
+        files: ['v4-consumer.ts'],
+      }),
+    );
+    execFileSync(process.execPath, [tsc, '-p', cfg], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

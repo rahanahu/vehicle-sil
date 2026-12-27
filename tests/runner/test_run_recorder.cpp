@@ -1040,4 +1040,260 @@ TEST_CASE(timeline_record_close_clamping_and_drop_oldest_with_gaps)
         CHECK(s.gaps[0].after == at(20ms) && s.gaps[0].before == std::optional<SimTime>{at(50ms)});
         CHECK(s.gaps[1].after == at(60ms) && !s.gaps[1].before.has_value());
     }
+
+    // 3. drop_oldest() also evicts an open gap (before == nullopt) whose after < oldest.
+    {
+        scenario::TimelineLimits limits;
+        limits.points_per_series = 2;
+        limits.points_total = 10;
+        scenario::TimelineRecord rec({&rv, 1}, limits);
+
+        rec.sampled(0, at(10ms), control::Value{std::int64_t{1}});
+        rec.series_gap(0, scenario::SeriesGap{at(10ms), std::nullopt, "disconnected", 1, std::nullopt});
+        rec.sampled(0, at(30ms), control::Value{std::int64_t{2}}, /*break_hold=*/true);
+        rec.sampled(0, at(40ms), control::Value{std::int64_t{3}});
+        rec.series_gap(0, scenario::SeriesGap{at(40ms), std::nullopt, "disconnected", 1, std::nullopt});
+        rec.close(at(40ms));
+
+        const auto& s = rec.series()[0];
+        CHECK_EQ(s.dropped, std::uint64_t{1});
+        CHECK(s.dropped_before == std::optional<SimTime>{at(30ms)});
+        CHECK_EQ(s.gaps.size(), std::size_t{1});
+        CHECK(s.gaps[0].after == at(40ms) && !s.gaps[0].before.has_value());
+    }
+}
+
+// Regression (B1): Pre-begin disconnect + reconnect preserves exact transition order, emitting the
+// disconnected gap and breaking equal-value RLE hold across the unobserved disconnect.
+TEST_CASE(run_recorder_pre_begin_disconnect_reconnect_preserves_gap_order)
+{
+    RecorderFixture fix("A", {make_recorded_int("A", "x")});
+    control::Hub& hub = fix.control.hub();
+    const control::Value v42{std::int64_t{42}};
+
+    const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    emit_sample(hub, c1, 1, 0ms, {v42});
+    hub.agent_disconnected(c1);
+    const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    emit_sample(hub, c2, 2, 50ms, {v42});
+
+    fix.recorder.begin(*fix.transport);
+    emit_sample(hub, c2, 3, 60ms, {v42});
+    fix.recorder.drain();
+
+    hub.mark_run_ending();
+    hub.agent_disconnected(c2);
+    fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+    const auto& rec = fix.outcome.scenario.timeline_record;
+    CHECK(rec != nullptr);
+    CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+    CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+    CHECK(rec->peer_generations()[0].first_step == std::optional<SimTime>{at(0ms)});
+    CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+    const auto& s = rec->series()[0];
+    CHECK_EQ(s.sample_count, std::uint64_t{3});
+    const auto pts = emitted_points(s);
+    CHECK_EQ(pts.size(), std::size_t{2});
+    CHECK(pts[0].first == at(0ms) && pts[0].second == v42);
+    CHECK(pts[1].first == at(50ms) && pts[1].second == v42);
+    CHECK_EQ(s.gaps.size(), std::size_t{1});
+    CHECK(s.gaps[0].after == at(0ms));
+    CHECK(s.gaps[0].before == std::optional<SimTime>{at(50ms)});
+    CHECK(s.gaps[0].kind == "disconnected");
+    CHECK_EQ(s.gaps[0].from_generation, std::uint64_t{1});
+    CHECK(s.gaps[0].to_generation == std::optional<std::uint64_t>{1});
+}
+
+// Regression (B2): Direct same-incarnation connection replacement in Hub::agent_connected()
+// (without prior agent_disconnected()) records reconnects == 1, emits a disconnected gap, and
+// breaks equal-value RLE hold.
+TEST_CASE(run_recorder_direct_same_incarnation_replacement_emits_gap_and_breaks_hold)
+{
+    RecorderFixture fix("A", {make_recorded_int("A", "x")});
+    control::Hub& hub = fix.control.hub();
+    const control::Value v42{std::int64_t{42}};
+
+    const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    fix.recorder.begin(*fix.transport);
+    emit_sample(hub, c1, 1, 0ms, {v42});
+    emit_sample(hub, c1, 2, 10ms, {v42});
+
+    // Replace active connection c1 directly with c2 of the same incarnation (no agent_disconnected).
+    const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    CHECK(c2 != c1);
+    hub.agent_disconnected(c1); // late EOF of replaced link must be ignored
+    emit_sample(hub, c2, 3, 50ms, {v42});
+    fix.recorder.drain();
+
+    hub.mark_run_ending();
+    hub.agent_disconnected(c2);
+    fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+    const auto& rec = fix.outcome.scenario.timeline_record;
+    CHECK(rec != nullptr);
+    CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+    CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+    CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+    const auto& s = rec->series()[0];
+    CHECK_EQ(s.sample_count, std::uint64_t{3});
+    const auto pts = emitted_points(s);
+    CHECK_EQ(pts.size(), std::size_t{2});
+    CHECK(pts[0].first == at(0ms) && pts[0].second == v42);
+    CHECK(pts[1].first == at(50ms) && pts[1].second == v42);
+    CHECK_EQ(s.gaps.size(), std::size_t{1});
+    CHECK(s.gaps[0].after == at(10ms));
+    CHECK(s.gaps[0].before == std::optional<SimTime>{at(50ms)});
+    CHECK(s.gaps[0].kind == "disconnected");
+    CHECK_EQ(s.gaps[0].from_generation, std::uint64_t{1});
+    CHECK(s.gaps[0].to_generation == std::optional<std::uint64_t>{1});
+}
+
+// Regression (B3): Same-incarnation reconnect after Hub::forget_peer() preserves first_step,
+// keeps generation == 1, increments reconnects == 1 (does not fire Connected twice), and preserves
+// pre-begin seq == 1 samples.
+TEST_CASE(run_recorder_same_incarnation_reconnect_after_forget_peer_preserves_generation)
+{
+    // Subcase 1: Mid-run forget_peer() followed by same-incarnation reconnect.
+    {
+        RecorderFixture fix("A", {make_recorded_int("A", "x")});
+        control::Hub& hub = fix.control.hub();
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        fix.recorder.begin(*fix.transport);
+        emit_sample(hub, c1, 1, 0ms, {control::Value{std::int64_t{10}}});
+        hub.agent_disconnected(c1);
+        CHECK(hub.forget_peer("A"));
+
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        const auto p = find_peer(hub, "A");
+        CHECK(p.has_value() && p->generation == 1 && !p->first_step.has_value());
+        emit_sample(hub, c2, 2, 50ms, {control::Value{std::int64_t{10}}});
+        fix.recorder.drain();
+
+        hub.mark_run_ending();
+        hub.agent_disconnected(c2);
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+        CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+        CHECK(rec->peer_generations()[0].first_step == std::optional<SimTime>{at(0ms)});
+        CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+        const auto& s = rec->series()[0];
+        CHECK_EQ(s.sample_count, std::uint64_t{2});
+        CHECK_EQ(emitted_points(s).size(), std::size_t{2});
+        CHECK_EQ(s.gaps.size(), std::size_t{1});
+        CHECK(s.gaps[0].after == at(0ms) && s.gaps[0].before == std::optional<SimTime>{at(50ms)} &&
+              s.gaps[0].kind == "disconnected" && s.gaps[0].from_generation == 1 &&
+              s.gaps[0].to_generation == std::optional<std::uint64_t>{1});
+    }
+
+    // Subcase 2: Pre-begin forget_peer() followed by same-incarnation reconnect preserves seq == 1.
+    {
+        RecorderFixture fix("A", {make_recorded_int("A", "x")});
+        control::Hub& hub = fix.control.hub();
+
+        const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        emit_sample(hub, c1, 1, 0ms, {control::Value{std::int64_t{10}}});
+        hub.agent_disconnected(c1);
+        CHECK(hub.forget_peer("A"));
+
+        const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+        emit_sample(hub, c2, 2, 20ms, {control::Value{std::int64_t{10}}});
+
+        fix.recorder.begin(*fix.transport);
+        fix.recorder.drain();
+
+        hub.mark_run_ending();
+        hub.agent_disconnected(c2);
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{1});
+        CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+        CHECK(rec->peer_generations()[0].first_step == std::optional<SimTime>{at(0ms)});
+        CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{1});
+
+        const auto& s = rec->series()[0];
+        CHECK_EQ(s.sample_count, std::uint64_t{2});
+        CHECK(s.first_sample == std::optional<SimTime>{at(0ms)});
+        CHECK(s.last_sample == std::optional<SimTime>{at(20ms)});
+        CHECK_EQ(s.gaps.size(), std::size_t{1});
+        CHECK(s.gaps[0].after == at(0ms) && s.gaps[0].before == std::optional<SimTime>{at(20ms)} &&
+              s.gaps[0].kind == "disconnected");
+    }
+}
+
+// Regression (B4): Retrograde timestamps on restart (e.g. unsynchronized peer resetting clock
+// 50ms -> 10ms) are dropped rather than emitting invalid non-monotonic points or before < after gaps.
+TEST_CASE(run_recorder_retrograde_restart_timestamp_preserves_monotonic_timeline)
+{
+    RecorderFixture fix("A", {make_recorded_int("A", "x")});
+    control::Hub& hub = fix.control.hub();
+
+    const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    fix.recorder.begin(*fix.transport);
+    emit_sample(hub, c1, 1, 50ms, {control::Value{std::int64_t{10}}});
+    hub.agent_disconnected(c1);
+
+    const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-2"), std::make_shared<DummyLink>());
+    // Retrograde sample at 10ms (< 50ms) must be dropped, leaving the gap open.
+    emit_sample(hub, c2, 1, 10ms, {control::Value{std::int64_t{20}}});
+    // Later monotonic sample at 60ms (>= 50ms) closes the gap cleanly.
+    emit_sample(hub, c2, 2, 60ms, {control::Value{std::int64_t{30}}});
+    fix.recorder.drain();
+
+    hub.mark_run_ending();
+    hub.agent_disconnected(c2);
+    fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+    const auto& rec = fix.outcome.scenario.timeline_record;
+    CHECK(rec != nullptr);
+    const auto& s = rec->series()[0];
+    CHECK_EQ(s.sample_count, std::uint64_t{2});
+    CHECK(s.first_sample == std::optional<SimTime>{at(50ms)});
+    CHECK(s.last_sample == std::optional<SimTime>{at(60ms)});
+    const auto pts = emitted_points(s);
+    CHECK_EQ(pts.size(), std::size_t{2});
+    CHECK(pts[0].first == at(50ms) && pts[0].second == control::Value{std::int64_t{10}});
+    CHECK(pts[1].first == at(60ms) && pts[1].second == control::Value{std::int64_t{30}});
+    CHECK_EQ(s.gaps.size(), std::size_t{1});
+    CHECK(s.gaps[0].after == at(50ms) && s.gaps[0].before == std::optional<SimTime>{at(60ms)} &&
+          s.gaps[0].kind == "generation_changed" && s.gaps[0].from_generation == 1 &&
+          s.gaps[0].to_generation == std::optional<std::uint64_t>{2});
+}
+
+// Regression (NB-1): Post-mark_run_ending() true ABA (inc-1 -> inc-2 -> inc-1) never attributes
+// post-end Gen 3 samples to Gen 1.
+TEST_CASE(run_recorder_post_run_ending_aba_blocks_sample_misattribution)
+{
+    RecorderFixture fix("A", {make_recorded_int("A", "x")});
+    control::Hub& hub = fix.control.hub();
+
+    const control::ConnectionId c1 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    fix.recorder.begin(*fix.transport);
+    emit_sample(hub, c1, 1, 10ms, {control::Value{std::int64_t{100}}});
+    fix.recorder.drain();
+
+    hub.mark_run_ending();
+    hub.agent_disconnected(c1);
+    const control::ConnectionId c2 = hub.agent_connected(make_hello("A", "inc-2"), std::make_shared<DummyLink>());
+    hub.agent_disconnected(c2);
+    const control::ConnectionId c3 = hub.agent_connected(make_hello("A", "inc-1"), std::make_shared<DummyLink>());
+    emit_sample(hub, c3, 1, 50ms, {control::Value{std::int64_t{999}}});
+
+    fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+    const auto& rec = fix.outcome.scenario.timeline_record;
+    CHECK(rec != nullptr);
+    const auto& s = rec->series()[0];
+    CHECK_EQ(s.sample_count, std::uint64_t{1});
+    CHECK(s.last_sample == std::optional<SimTime>{at(10ms)});
+    CHECK(s.samples.at(0).value == control::Value{std::int64_t{100}});
 }

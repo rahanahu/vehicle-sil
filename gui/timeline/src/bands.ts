@@ -42,6 +42,7 @@ export function rhsSampleSegments(
     rhsVar.gaps && rhsVar.gaps.sampled && rhsVar.gaps.sampled.before > rhsVar.gaps.sampled.from
       ? rhsVar.gaps.sampled
       : null;
+  const unobservedGaps = Array.isArray(s.gaps) && s.gaps.length > 0 ? s.gaps : null;
   const n = s.t.length;
   const instant = to === from;
   const segs: RhsSampleSegment[] = [];
@@ -54,19 +55,46 @@ export function rhsSampleSegments(
     if (gap && tStart >= gap.from && tStart < gap.before) continue;
     let rawEnd = tNext !== null ? tNext : Math.max(to, s.lastMs ?? tStart, tStart);
     if (gap && tStart < gap.from && rawEnd > gap.from) rawEnd = gap.from;
+    let gapClamped = false;
+    if (unobservedGaps) {
+      for (const ug of unobservedGaps) {
+        const matchesStart =
+          ug.before_ms === null || ug.before_ms > ug.after_ms
+            ? tStart <= ug.after_ms
+            : tStart < ug.after_ms;
+        if (matchesStart && rawEnd > ug.after_ms) {
+          rawEnd = ug.after_ms;
+          gapClamped = true;
+        }
+      }
+    }
+    const isBlockedAt = (atMs: number): boolean =>
+      unobservedGaps !== null &&
+      unobservedGaps.some(
+        (ug) =>
+          atMs > ug.after_ms &&
+          (ug.before_ms === null || ug.before_ms > ug.after_ms
+            ? tStart <= ug.after_ms
+            : tStart < ug.after_ms),
+      );
     if (instant) {
       if (gap && from >= gap.from && from < gap.before) continue;
-      const active = tStart <= from && (tNext === null ? from <= rawEnd : from < rawEnd);
+      if (isBlockedAt(from)) continue;
+      const active =
+        tStart <= from && (tNext === null || gapClamped ? from <= rawEnd : from < rawEnd);
       if (active) segs.push({ from, to, value: val, atEnd: true });
     } else {
       const coversTo =
         !(gap && to >= gap.from && to < gap.before) &&
+        !isBlockedAt(to) &&
         tStart <= to &&
-        (tNext === null ? to <= rawEnd : to < rawEnd);
+        (tNext === null || gapClamped ? to <= rawEnd : to < rawEnd);
       const a = Math.max(tStart, from);
       const b = Math.min(rawEnd, to);
       if (b > a) segs.push({ from: a, to: b, value: val, atEnd: coversTo });
       else if (tStart === to && coversTo) segs.push({ from: to, to, value: val, atEnd: true });
+      else if (gapClamped && a === b && a === to && coversTo)
+        segs.push({ from: to, to, value: val, atEnd: true });
     }
   }
   return segs;

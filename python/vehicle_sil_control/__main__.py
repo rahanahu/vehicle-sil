@@ -1063,6 +1063,25 @@ def _fmt_observed_sample(val: Any, at_ms: Any) -> str:
     return f"{_fmt_scalar(val)}@{_fmt_num_ms(at_ms)}"
 
 
+def _fmt_series_gap(gap: Mapping[str, Any]) -> str:
+    after_s = _fmt_num_ms(gap.get("after_ms"))
+    before_s = _fmt_num_ms(gap.get("before_ms")) if gap.get("before_ms") is not None else "end"
+    to_gen = gap.get("to_generation")
+    to_gen_s = str(to_gen) if to_gen is not None else "none"
+    return f"{after_s}..{before_s} {gap.get('kind', '?')} (gen {gap.get('from_generation', '?')}->{to_gen_s})"
+
+
+def _fmt_peer_generation(pg: Mapping[str, Any] | None) -> str:
+    if not isinstance(pg, Mapping):
+        return "-"
+    first_s = _fmt_num_ms(pg.get("first_step_ms")) if pg.get("first_step_ms") is not None else "null"
+    return (
+        f"first_step={first_s} "
+        f"origin={pg.get('first_step_origin', '?')} "
+        f"reconnects={pg.get('reconnects', '?')}"
+    )
+
+
 def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
     state = "identical" if data["identical"] else "different"
     print(
@@ -1236,6 +1255,32 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                 f"final=({b_fin} -> {a_fin}) "
                 f"transitions={da['transitions_before']} -> {da['transitions_after']}"
             )
+    gblock = data.get("gaps", {})
+    if gblock.get("total", 0) > 0:
+        trunc = f" (showing {len(gblock['items'])}/{gblock['total']})" if gblock.get("truncated") else ""
+        print(f"gap_diffs ({gblock['total']}){trunc}:")
+        for dg in gblock["items"]:
+            b_gaps = [_fmt_series_gap(g) for g in dg.get("before", [])]
+            a_gaps = [_fmt_series_gap(g) for g in dg.get("after", [])]
+            b_s = ", ".join(b_gaps) if b_gaps else "none"
+            a_s = ", ".join(a_gaps) if a_gaps else "none"
+            print(f"  {dg['variable']} [{dg['source']}]\tbefore=[{b_s}] -> after=[{a_s}]")
+    pgblock = data.get("peer_generations", {})
+    if pgblock.get("total", 0) > 0:
+        trunc = f" (showing {len(pgblock['items'])}/{pgblock['total']})" if pgblock.get("truncated") else ""
+        print(f"peer_generation_diffs ({pgblock['total']}){trunc}:")
+        for dpg in pgblock["items"]:
+            change = dpg["change"]
+            label = f"{dpg['participant']} gen {dpg['generation']} ({change})"
+            if change == "added":
+                print(f"  {label}: {_fmt_peer_generation(dpg.get('after'))}")
+            elif change == "removed":
+                print(f"  {label}: {_fmt_peer_generation(dpg.get('before'))}")
+            else:
+                print(
+                    f"  {label}: {_fmt_peer_generation(dpg.get('before'))} -> "
+                    f"{_fmt_peer_generation(dpg.get('after'))}"
+                )
     eblock = data.get("events", {})
     if eblock.get("total", 0) > 0:
         print(f"event_diffs: -{eblock['total_before']} / +{eblock['total_after']}")

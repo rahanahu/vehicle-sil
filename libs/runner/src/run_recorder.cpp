@@ -207,6 +207,7 @@ void RunRecorder::consume_items(std::vector<RunSamples::RecorderItem> items)
             {
                 state.connected = true;
                 record_->increment_peer_generation_reconnects(participant_name, item.generation);
+                mark_disconnected_pending(item.participant, item.generation);
             }
             break;
         case RunSamples::RecorderItemKind::Disconnected:
@@ -230,6 +231,10 @@ void RunRecorder::consume_items(std::vector<RunSamples::RecorderItem> items)
                     continue;
                 }
                 VarState& vs = var_states_[b.timeline_index];
+                if (vs.last_sample_time.has_value() && item.sample->time < *vs.last_sample_time)
+                {
+                    continue;
+                }
                 bool break_hold = false;
                 if (vs.pending_gap.has_value() && vs.last_sample_time.has_value())
                 {

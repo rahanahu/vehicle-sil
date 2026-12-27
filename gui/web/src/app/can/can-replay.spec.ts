@@ -321,6 +321,100 @@ describe('can-replay', () => {
         expect(resV4.model.networks).toEqual(['J1939_CAN']);
       }
 
+      // Rejects v4-only peer_generations and series[].gaps on format 2 and 3 (both empty and non-empty), and non-array series.
+      for (const oldFmt of [2, 3]) {
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: oldFmt,
+              peer_generations: [
+                {
+                  participant: 'Engine',
+                  generation: 1,
+                  first_step_ms: 0,
+                  first_step_origin: 'zero',
+                  reconnects: 0,
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'peer_generations',
+        });
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: oldFmt,
+              peer_generations: [],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'peer_generations',
+        });
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: oldFmt,
+              series: [
+                {
+                  variable: 'Engine.speed',
+                  source: 'sampled',
+                  points: [[0, 42]],
+                  gaps: [
+                    {
+                      after_ms: 30,
+                      before_ms: 80,
+                      kind: 'generation_changed',
+                      from_generation: 1,
+                      to_generation: 2,
+                    },
+                  ],
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'series[0].gaps',
+        });
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: oldFmt,
+              series: [
+                {
+                  variable: 'Engine.speed',
+                  source: 'sampled',
+                  points: [[0, 42]],
+                  gaps: [],
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'series[0].gaps',
+        });
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: oldFmt,
+              series: 'not-array',
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'series',
+        });
+      }
+
       // Accepts both v2 (failed) and v3 (failure) timeline formats for failureAtMs extraction.
       const resV3 = parseCanReplayTimeline(
         baseTimeline({

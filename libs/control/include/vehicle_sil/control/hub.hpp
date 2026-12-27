@@ -814,6 +814,7 @@ private:
         std::string last_incarnation{};
         std::uint64_t generation = 0;
         std::optional<std::uint64_t> unknown_origin_after_generation{};
+        FirstStepOrigin first_step_origin = FirstStepOrigin::Zero;
     };
     struct Target
     {
