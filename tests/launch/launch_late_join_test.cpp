@@ -421,8 +421,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
     {
         const TempDir sub_dir(dir, "attach_diagnostic");
         const fs::path& sub = sub_dir.path;
-        write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\n");
-        write_file_atomic(sub / "Diag.behaviour", "pid\ntalk Port\nhear-count Port\nstep-variables\n");
+        write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\ndiagnostic-reply CAN0\n");
+        write_file_atomic(sub / "Diag.behaviour", "pid\ntalk Port\nhear-count Port\nstep-variables\ndiagnostic-query Port\n");
         write_sim_yaml(sub, ecu, {{"B"}}, {"CAN0"});
         const CheckedOccupants checked = check_sim_occupants(sub);
         const auto& fixed = checked.config;
@@ -480,14 +480,20 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             const auto submit = [&] {
                 return endpoint.ops->start_peer(start, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(30s)});
             };
-            const auto attach = [&] {
+            const auto attach = [&](std::int64_t query_id) {
                 const auto heard = int_value_of(*h, "B", "heard_frames");
+                start.initial_inputs = {control::Write{"query_id", query_id}};
                 const auto started = submit();
                 require(started.status == launch::PeerControlStatus::Ok, "failed to attach diagnostic: " + started.message);
                 eventually([&] {
                     return try_int_value(*h, "Diag", "heard_frames").value_or(0) >= 2 &&
                            int_value_of(*h, "B", "heard_frames") > heard;
                 }, "bidirectional traffic on selected CAN");
+                eventually([&] {
+                    return int_value_of(*h, "B", "received_query") == query_id &&
+                           (int_value_of(*h, "Diag", "fault_count") >= 0 || int_value_of(*h, "Diag", "timed_out") == 1);
+                }, "delivery of query and terminal diagnostic outcome");
+                require(int_value_of(*h, "B", "queries") == query_id, "missing or duplicate diagnostic request");
                 const auto peer = connected_peer_of(*h, "Diag");
                 require(started.peer == peer.participant && started.connection_id == peer.connection_id &&
                             started.incarnation == peer.incarnation, "peer control returned a different diagnostic");
@@ -503,7 +509,9 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                         "failed to stop diagnostic");
                 require(peer_healthy(*h, b, pid) && !dctx.controls.state().paused, "vehicle interrupted");
             };
-            const auto first = attach();
+            const auto first = attach(1);
+            require(int_value_of(*h, "Diag", "fault_count") == 0 && int_value_of(*h, "Diag", "timed_out") == 0,
+                    "matching response must explicitly report zero faults");
             stop(first);
             write_file_atomic(path, yaml + "# changed\n");
             req.expected_peer_sha256 = launch::detail::sha256_hex(yaml + "# changed\n");
@@ -514,7 +522,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             require(submit().reason == "peer-version-mismatch", "replacement definition must be refused");
             start.approved_definition->sha256 = launch::detail::sha256_hex(yaml);
             // The approved origin remains usable even though the file changed after acceptance.
-            const auto second = attach();
+            const auto second = attach(2);
+            require(int_value_of(*h, "Diag", "stale_replies") == 1 && int_value_of(*h, "Diag", "timed_out") == 1 &&
+                        int_value_of(*h, "Diag", "fault_count") == -1,
+                    "an unanswered query with only the previous reply must leave the fault count unknown");
             require(second.incarnation != first.incarnation && second.connection_id > first.connection_id,
                     "diagnostic restart must create a new instance");
             const auto stale = sync_peer_stop(dctx.controls, "Diag", first.connection_id, first.incarnation);

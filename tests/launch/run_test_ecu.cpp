@@ -80,6 +80,8 @@
 //                           two samples of an ECU that sends them as its code says)
 //   sample-ms <n>           its code asks for a sample of its variables every <n> ms
 //                           (Ecu::set_agent_options(); the first word of the behaviour)
+//   diagnostic-query <network>   sends one fault-count query with the initial query_id
+//   diagnostic-reply <network>   replies once, then replays that old answer for subsequent queries
 //   talk <network>          has the raw CAN network <network> (the name in its code) and sends one frame
 //                           there in every 10 ms step (may be given for several networks)
 //   talk-id <network> <hex_id> [std|ext] [len]
@@ -616,6 +618,72 @@ private:
     std::unique_ptr<vehicle_sil::control::TransportLease> lease_;
 };
 
+// Test-only exchange. A reply carries a correlation byte AND an explicit count.
+// Replaying the first answer while withholding the next exercises a stale response
+// on the correct bus, with the correct format and within the new query's deadline.
+struct DiagnosticExchange
+{
+    std::int64_t query_id = 0;
+    std::int64_t queries = 0;
+    std::int64_t faults = -1;
+    std::int64_t timed_out = 0;
+    std::int64_t stale = 0;
+    std::uint8_t first_id = 0;
+    std::optional<vehicle_sil::SimTime> sent{};
+
+    void reply(vehicle_sil::Ecu& ecu, vehicle_sil::can::RawChannel& channel)
+    {
+        ecu.output("received_query", &query_id);
+        ecu.output("queries", &queries);
+        channel.on_frame([this, &channel](const vehicle_sil::can::TimedFrame& rx) {
+            const auto& f = rx.frame;
+            if (f.format == vehicle_sil::can::IdFormat::Standard && f.id == 0x701 && f.length == 1)
+            {
+                query_id = f.data[0];
+                if (++queries == 1)
+                {
+                    first_id = f.data[0];
+                }
+                static_cast<void>(channel.send(vehicle_sil::can::Frame::standard(0x709, {first_id, 0})));
+            }
+        });
+    }
+
+    void query(vehicle_sil::Ecu& ecu, vehicle_sil::can::RawChannel& channel)
+    {
+        ecu.input("query_id", &query_id);
+        ecu.output("fault_count", &faults);
+        ecu.output("timed_out", &timed_out);
+        ecu.output("stale_replies", &stale);
+        channel.on_frame([this](const vehicle_sil::can::TimedFrame& rx) {
+            const auto& f = rx.frame;
+            if (!sent || faults >= 0 || timed_out || rx.time < *sent || rx.time >= *sent + 100ms ||
+                f.format != vehicle_sil::can::IdFormat::Standard || f.id != 0x709 || f.length != 2)
+            {
+                return;
+            }
+            if (f.data[0] != query_id)
+            {
+                ++stale;
+                return;
+            }
+            faults = f.data[1];
+        });
+        ecu.on_step([this, &channel](vehicle_sil::SimTime now) {
+            if (!sent)
+            {
+                sent = now;
+                const auto id = static_cast<std::uint8_t>(query_id);
+                static_cast<void>(channel.send(vehicle_sil::can::Frame::standard(0x701, {id})));
+            }
+            else if (faults < 0 && now >= *sent + 100ms)
+            {
+                timed_out = 1;
+            }
+        });
+    }
+};
+
 class TestEcu
 {
 public:
@@ -833,6 +901,20 @@ public:
                 ecu.on_step([this](vehicle_sil::SimTime now) {
                     healthy_ = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() != glitch_at_;
                 });
+            }
+            else if (word == "diagnostic-query" || word == "diagnostic-reply")
+            {
+                std::string network;
+                in >> network;
+                auto& channel = *can_channel(ecu, network);
+                if (word == "diagnostic-query")
+                {
+                    diagnostic_.query(ecu, channel);
+                }
+                else
+                {
+                    diagnostic_.reply(ecu, channel);
+                }
             }
             else if (word == "talk")
             {
@@ -1776,6 +1858,7 @@ private:
         return it->second;
     }
 
+    DiagnosticExchange diagnostic_;
     std::map<std::string, vehicle_sil::can::RawChannel*> can_channels_{};
     std::map<std::string, std::uint32_t> can_bitrates_{};
     std::vector<vehicle_sil::can::RawChannel*> talk_{};
