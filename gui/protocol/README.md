@@ -930,19 +930,24 @@ The server adds `--timeline <file>` to every run with a scenario, and to every m
 
 For each run, the GUI server keeps the writes made through it (`api/write`) that were applied (`applied` and `applied_at_ms` of each participant's `operation`). This covers writes from every connected screen and from tools that use `api/write`. `GET api/recording` returns them as scenario YAML (for the current run, or for the run that ended last, until the next run starts). **The server writes no file.** The screen hands the YAML to the browser to save, and the browser decides where. Example: `recording.json`.
 
-`{"recording": {"run_id", "file", "state", "available", "reason", "writes", "omitted", "unrecorded_unknown"?, "steps", "end_ms", "yaml"}}`
+`{"recording": {"run_id", "file", "state", "available", "reason", "writes", "omitted", "unrecorded_unknown"?, "steps", "end_ms", "yaml", "kept_inputs"?, "segments"?}}`
 
 | Field | Contents |
 |---|---|
 | `available` | Whether this run is recorded (`false` for a scenario run; `reason` gives the reason) |
-| `reason` | Why `available` is `false`, or why `yaml` is `null` (no applied writes yet, for example) |
-| `writes` | Number of values in the YAML |
-| `steps` | Number of steps (`set`) |
-| `omitted` | Number of values left out |
-| `unrecorded_unknown` | Optional non-negative integer (omitted when 0): number of writes through this server whose outcome was unknown before a sequence number was received |
+| `reason` | Why `available` is `false`, or why `yaml` is `null` (no applied writes yet, or applied writes span multiple peer launch generations) |
+| `writes` | Number of values in the YAML (across all segments when `segments` has multiple entries) |
+| `steps` | Number of steps (`set`) (across all segments when `segments` has multiple entries) |
+| `omitted` | Number of values left out (across all segments when `segments` has multiple entries) |
+| `unrecorded_unknown` | Optional non-negative integer (omitted when 0): number of writes through this server whose outcome was unknown after dispatch started and before a sequence number was received |
 | `end_ms` | Finalized end virtual time (ms) from `result.timing.sim_ms` once the run has ended (`simulation != "not_started"` and valid relative to the last step); `null` while running, on crash, when `simulation == "not_started"`, or when unavailable |
-| `yaml` | The scenario YAML (`null` if none) |
+| `yaml` | The scenario YAML (`null` if none, or if applied writes span multiple peer launch generations — save from `segments` instead) |
+| `kept_inputs` | Optional nested map `{peer: {variable: {value, seq, incarnation, connection_id}}}` (omitted when empty): the last value accepted through the GUI server for each peer and variable |
+| `segments` | Optional array of per-generation recordings (`[{index, peers: {name: {generation, incarnation}}, writes, omitted, steps, end_ms, yaml}]`): omitted for legacy untagged writes; populated when writes carry peer launch generation metadata |
 
+- **Retained GUI inputs (`kept_inputs`) vs. applied-only YAML**: `kept_inputs` tracks the last GUI-accepted value per peer and variable from `POST api/write` and `POST api/runs/<run_id>/step-and-read`. An entry is committed only after target admission (`queued`, `disconnected`, `applied`, or `cancelled`), never from `sent` alone, never from `invalid`, `late`, `rejected`, `busy`, or `unknown` outcomes, and never from direct Control Server writes. Updates are monotonic by `(seq, write_order)`, independent of the 2000-write / 512-open recording limits and independent of `available: false` (such as a handed-over scenario run). Values are retained across peer stop and disconnect, and pruned only when a restarted or updated peer supplies an incompatible schema (removed variable, changed type or role, non-writable variable, changed enum mapping, or out-of-range value).
+- **Per-generation scenario YAML (`segments`)**: when peer launch generations are tracked, applied writes are grouped by launch-generation epoch and rendered at their actual `applied_at_ms` using the write-time enum definitions captured when each write was submitted (a non-enum write stays numeric even if a later generation turns the variable into an enum, and a renamed/renumbered enum keeps its original generation's items). When all applied writes fall in one generation, top-level `yaml` matches that single segment. When writes are applied across multiple peer launch generations, top-level `yaml` is `null` (`reason` instructs saving each generation separately from `segments[]`); only the last segment uses the finalized `end_ms` (earlier segments have `end_ms: null`), and ECU start/stop is not replayed.
+- Example: if `40` is applied, `50` is accepted (`queued`) and then `cancelled` before application, and a direct Control Server client writes `60`, then `kept_inputs` holds `50` while the recorded scenario YAML replays `40` at its applied time. When `50` is also applied, the scenario YAML records `50`.
 - The comments at the top of the YAML give the reasons for values left out: either the limit of 2000 values was exceeded, or the participant name contains `.`. In a scenario, everything up to the first `.` is the participant name, so a participant whose name contains `.` cannot be addressed.
 - When `end_ms` is `null` (mid-run, or when no finalized `result.timing.sim_ms` is available), `end_ms` is omitted from the YAML and the top comments note that the scenario ends at its last step (`<last> ms`). Once finalized after the run ends, the YAML includes top-level `end_ms: <end_ms>`, so replaying it runs up to the recorded run's end time without dummy writes or always-true `expect` steps.
 - The YAML has `vehicle_sil_scenario: 2`, `name`, optional `end_ms`, and `steps`; the first step has `at_ms` (the virtual time of the step it was applied in), each subsequent step has relative `after_ms` (the delta from the previous step, so `expect` / `wait_until` steps can be inserted between steps without triggering `scenario-time`), and each step has `set`. The header comments also include a commented-out example of `expect` (`within_ms`) and `wait_until` (`timeout_ms`). Values applied at the same actual applied time go into one `set`. When multiple applied writes target the same ECU, variable, and actual applied time (`applied_at_ms`), the winner follows the Agent's apply priority: requested time (`at_ms`, treating omitted `at_ms` as the actual applied time), then operation `seq`, then write order within the request; the merged final value is recorded at that actual applied time.
@@ -956,8 +961,8 @@ How the YAML is written (following [docs/yaml-input-contract.md](../../docs/yaml
 
 Not in the YAML. Add what you need in an editor after saving:
 
-- Time control (pause, step).
-- Writes that were not applied (`late`, `rejected` and others).
+- Time control (pause, step) and ECU start/stop.
+- Writes that were not applied (`cancelled`, `late`, `rejected` and others).
 - Writes made directly to the Control Server, not through the GUI server.
 - Expected values (`expect`).
 - Which screen or tool made a write (all writes of one run go into one scenario).

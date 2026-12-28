@@ -930,19 +930,24 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 
 GUI サーバーは、実行ごとに、自分を通した書き込み（`api/write`）のうち、反映されたもの（participant ごとの `operation` の `applied` と `applied_at_ms`）を覚えます。接続しているどの画面からの書き込みも、`api/write` を使うツールからの書き込みも対象です。`GET api/recording` は、それをシナリオの YAML にして返します（いまの実行か、終わった直後の実行。次の実行を始めるまで）。**サーバーはファイルを書きません**。画面がブラウザの保存として渡し、置き場所はブラウザで決めます。例は `recording.json` です。
 
-`{"recording": {"run_id", "file", "state", "available", "reason", "writes", "omitted", "unrecorded_unknown"?, "steps", "end_ms", "yaml"}}`
+`{"recording": {"run_id", "file", "state", "available", "reason", "writes", "omitted", "unrecorded_unknown"?, "steps", "end_ms", "yaml", "kept_inputs"?, "segments"?}}`
 
 | フィールド | 内容 |
 |---|---|
 | `available` | この実行で覚えているか（シナリオの実行では `false`。`reason` が理由） |
-| `reason` | `available` が `false` の理由か、`yaml` が `null` の理由（まだ反映された書き込みがない、など） |
-| `writes` | YAML に入れた値の数 |
-| `steps` | 手順（`set`）の数 |
-| `omitted` | 入れなかった値の数 |
-| `unrecorded_unknown` | 省略可の非負整数（0 のときは省略）: このサーバーを通した書き込みのうち、操作番号を受け取る前に結果不明で終わった件数 |
+| `reason` | `available` が `false` の理由か、`yaml` が `null` の理由（まだ反映された書き込みがない、複数の起動世代にまたがっている、など） |
+| `writes` | YAML に入れた値の数（`segments` が複数あるときは全セグメントの合計） |
+| `steps` | 手順（`set`）の数（`segments` が複数あるときは全セグメントの合計） |
+| `omitted` | 入れなかった値の数（`segments` が複数あるときは全セグメントの合計） |
+| `unrecorded_unknown` | 省略可の非負整数（0 のときは省略）: このサーバーを通した書き込みのうち、送信開始後から操作番号を受け取る前に結果不明で終わった件数 |
 | `end_ms` | 実行終了後に `result.timing.sim_ms` から確定した終了仮想時刻（ms。`simulation != "not_started"` かつ最後の手順以降で有効な場合）。実行中、異常終了、`simulation == "not_started"`、または利用不可のときは `null` |
-| `yaml` | シナリオの YAML（なければ `null`） |
+| `yaml` | シナリオの YAML（なければ `null`。複数の起動世代にまたがるときは `null` になり、`segments` から保存する） |
+| `kept_inputs` | 省略可の入れ子マップ `{peer: {variable: {value, seq, incarnation, connection_id}}}`（空のときは省略）: peer・変数ごとの GUI サーバーが最後に受け付けた値 |
+| `segments` | 省略可の起動世代ごとの記録配列（`[{index, peers: {name: {generation, incarnation}}, writes, omitted, steps, end_ms, yaml}]`）。世代情報のない従来形式の記録では省略し、起動世代メタデータ付きの書き込みがあるときに返す |
 
+- **GUI の保持入力（`kept_inputs`）と反映分のみの YAML**: `kept_inputs` は、`POST api/write` および `POST api/runs/<run_id>/step-and-read` で GUI サーバーが最後に受け付けた peer・変数ごとの値を保持します。記録されるのは対象への受付確認（`queued`、`disconnected`、`applied`、`cancelled`）後のみで、`sent` 単独・`invalid` / `late` / `rejected` / `busy` / `unknown`・Control Server への直接書き込みでは更新されません。更新は `(seq, write_order)` に対して単調であり、2000 個・512 個の記録上限や `available: false`（引き継ぎ済みのシナリオ実行など）とは独立しています。peer の停止・切断後も値は保持され、再起動後や更新後の peer のスキーマが非互換になった場合（変数削除・型や役割の変更・書き込み不可化・列挙定義の変更・範囲外の値）のみ除去されます。
+- **起動世代ごとのシナリオ YAML（`segments`）**: peer の起動世代が追跡されている場合、反映された書き込みは起動世代エポックごとに分割され、各書き込み時に取得した列挙定義を使って実際の `applied_at_ms` で出力されます（後の世代で列挙型に変わった場合も、非列挙として書き込んだ値は数値のまま保持され、列挙番号や名前が変更されても書き込み時の定義が使われます）。全書き込みが単一世代ならトップレベルの `yaml` はそのセグメントと一致します。複数世代にまたがる場合はトップレベルの `yaml` を `null` とし（`reason` で `segments[]` からの個別保存を案内）、各世代を独立して再生可能な `vehicle_sil_scenario: 2` YAML として `segments[]` に返します（ECU の起動・停止は再生せず、確定した `end_ms` は最後のセグメントにのみ設定し、それ以前のセグメントは `end_ms: null` になります）。
+- 例: `40` が反映され、`50` が受け付けられた（`queued`）後に反映前に `cancelled` になり、さらに Control Server への直接クライアントが `60` を書き込んだ場合、`kept_inputs` には `50` が残り、記録されるシナリオ YAML は `40` をその反映時刻で再生します。`50` も反映された場合は、YAML にも `50` が記録されます。
 - 入れなかった理由は YAML の先頭のコメントに書きます。理由は、上限の 2000 個を超えた、participant の名前に `.` がある、のどちらかです。シナリオでは最初の `.` までが participant の名前なので、`.` を含む名前の participant は指定できません。
 - `end_ms` が `null` のとき（実行中、または確定した `result.timing.sim_ms` がないとき）は、YAML から `end_ms` を省き、先頭のコメントに最後の手順（`<last> ms`）で終了することを記します。実行終了後に確定すると、トップレベルに `end_ms: <end_ms>` が入り、ダミーの書き込みや常に成功する `expect` 手順なしで記録元の終了仮想時刻まで再生されます。
 - YAML は `vehicle_sil_scenario: 2`、`name`、任意の `end_ms`、`steps` で、最初の手順は `at_ms`（反映したステップの仮想時間）、2 番目以降の手順は前の手順からの相対時間 `after_ms`（手順の間に `expect` や `wait_until` を差し込んでも `scenario-time` にならない）、各手順の中身は `set` だけです。先頭コメントには `expect`（`within_ms`）と `wait_until`（`timeout_ms`）のコメントアウト例も含まれます。同じ実適用時刻に反映された値は 1 つの `set` にまとめます。同じ ECU・同じ変数・同じ実適用時刻（`applied_at_ms`）に複数の書き込みが反映された場合は、Agent の適用優先順（要求時刻 `at_ms`〔省略時は実適用時刻扱い〕、操作の `seq`、リクエスト内の書き込み順）で勝者を決め、マージされた最終値をその実適用時刻に記録します。
@@ -956,8 +961,8 @@ YAML の書き方は次のとおりです（[docs/ja/yaml-input-contract.md](../
 
 YAML に入れないものは次のとおりです。必要なものは、書き出した後でエディターで追加します。
 
-- 時間の操作（一時停止、ステップ実行）。
-- 反映されなかった書き込み（`late`、`rejected` など）。
+- 時間の操作（一時停止、ステップ実行）および ECU の起動・停止。
+- 反映されなかった書き込み（`cancelled`、`late`、`rejected` など）。
 - GUI サーバーを通さずに Control Server に直接書いたもの。
 - 期待する値（`expect`）。
 - 書き込んだ画面やツールの区別（1 つの実行の全部の書き込みが 1 つのシナリオになります）。

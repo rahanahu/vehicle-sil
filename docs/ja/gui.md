@@ -625,7 +625,8 @@ steps:
 - 確認する手順（`expect`、`wait_until`。ファイルの先頭のコメントに例があります）はエディターで追加できます。また、再生完了後に同じ実行のまま手動操作を続けたいときは「一時停止して手動操作へ引き継ぐ」を選んで実行します。
 - 名前に `.` がある participant の変数は、シナリオで指定できない（最初の `.` までが participant の名前）ので入れません。入らなかった数はカードに、理由はファイルの先頭のコメントに表示されます。
 - 保存される YAML は、手書きシナリオやテンプレート＋ケースのシナリオとまったく同じ `vehicle_sil_scenario: 2` の手順構文と `<participant>.<変数>` の信号表記を使います（[scenario.md](scenario.md#シナリオの-3-つの書き方を比べる) の「シナリオの 3 つの書き方を比べる」）。別の方言を覚えることなく、`expect`/`wait_until` の追記や `vehicle_sil_scenario_template: 2` と `cases:` への切り出しが行えます。
-- サーバーの API は `GET api/recording`（`run_id`、`end_ms` とともに記録したシナリオの YAML を返します。[gui/protocol/README.md](../../gui/protocol/README.ja.md#操作の記録apirecording) の「操作の記録」）、ライブラリでは `client.recording()` です。
+- **複数の起動世代（`segments`）と GUI 保持入力（`kept_inputs`）**: 起動世代のメタデータが追跡されている場合、`GET api/recording` は反映された書き込みを peer の起動世代ごとに分けます。全書き込みが単一世代ならトップレベルの `yaml` はそのセグメントと一致し、複数世代にまたがる場合はトップレベルの `yaml` が `null` になり、各世代が書き込み時の列挙定義を使った独立再生可能な `vehicle_sil_scenario: 2` YAML として `segments[]` に返されます（ECU の起動・停止は再生しません）。反映分のみの YAML とは別に、任意の `kept_inputs` が peer・変数ごとの GUI サーバーで最後に受け付けられた値（`queued`、`disconnected`、`applied`、`cancelled`）を記録上限や `available: false` と独立に保持します。peer の停止・切断後も保持され（再起動後のスキーマが非互換になった場合のみ除去）、未受付の書き込みや Control Server への直接書き込みは入りません。たとえば `40` が反映され、`50` が受付後に反映前にキャンセルされ、直接クライアントが `60` を書き込んだ場合、`kept_inputs` は `50`、記録 YAML は `40` をその反映時刻で再生します（`50` も反映された場合は YAML にも `50` が記録されます）。
+- サーバーの API は `GET api/recording`（`run_id`、`end_ms`、記録したシナリオの YAML、および任意の `kept_inputs` / `segments` を返します。[gui/protocol/README.md](../../gui/protocol/README.ja.md#操作の記録apirecording) の「操作の記録」）、ライブラリでは `client.recording()` です。
 
 ## ECU の変数
 
