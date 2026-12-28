@@ -516,3 +516,172 @@ def test_late_exit_after_cancel_reaps_once_before_reentrant_admission(children, 
         assert not owner.reserved_channels()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["before", "after", "detached", "observed"])
+def test_retry_is_owned_by_child_until_delivery_and_exit(children, monkeypatch, when):
+    async def run():
+        owner = make_owner(children, kill_wait_s=0.01)
+        before = asyncio.all_tasks()
+        handle = owner.start(ROW, "child", A)
+        supervisor, = asyncio.all_tasks() - before
+        assert await handle.wait_ready(2)
+        assert (await owner.begin_stop(handle.target, hurry_grace_s=0).wait(2)).release == "remaining"
+        calls = []
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def deliver(proc, timeout_s):
+            calls.append(proc)
+            entered.set()
+            await resume.wait()
+            proc.finish(1 if process.WINDOWS else -9)
+            return True
+
+        monkeypatch.setattr(delivery, "kill_tree_bounded", deliver)
+        if when in ("before", "detached"):
+            supervisor.cancel()
+        if when == "detached":
+            assert supervisor in (await asyncio.wait([supervisor], timeout=2))[0]
+        stop = owner.begin_stop(handle.target)
+        if when == "after":
+            supervisor.cancel()
+        duplicate = owner.begin_stop(handle.target)
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not handle.snapshot().allowed_stop
+        assert not handle.snapshot().released
+        with pytest.raises(Refused):
+            owner.reserve_bridge([P, A])
+        with pytest.raises(TimeoutError):
+            await handle.wait_closed(0)
+        assert (await stop.wait(0)).release == "unknown"
+        resume.set()
+        for request in (stop, duplicate):
+            result = await request.wait(2)
+            assert result.release == "released" and result.force_kill_succeeded
+        assert calls == children
+        assert owner.reserve_bridge([A]).keys == {A.channel_key}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["register", "cancel", "error", "refused"])
+def test_retry_delivery_failure_allows_next_explicit_stop(children, monkeypatch, failure):
+    async def run():
+        owner = make_owner(children)
+        handle = owner.start(ROW, "child", A)
+        assert await handle.wait_ready(2)
+        assert (await owner.begin_stop(handle.target, hurry_grace_s=0).wait(2)).release == "remaining"
+        create = asyncio.create_task
+        calls = []
+
+        def register(coro):
+            if failure == "register":
+                raise RuntimeError("no task")
+            task = create(coro)
+            if failure == "cancel":
+                task.cancel()
+            return task
+
+        async def deliver(proc, timeout_s):
+            calls.append(proc)
+            if failure == "error":
+                raise OSError("no delivery")
+            return False
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_task", register)
+            patch.setattr(delivery, "kill_tree_bounded", deliver)
+            failed = owner.begin_stop(handle.target)
+            result = await failed.wait(1)
+        assert (result.request, result.release) == ("failed", "remaining")
+        assert len(calls) == int(failure in ("error", "refused"))
+        assert handle.snapshot().allowed_stop
+        with pytest.raises(Refused):
+            owner.reserve_bridge([A])
+
+        def kill(proc):
+            if proc.returncode is not None:
+                return False
+            proc.finish(1 if process.WINDOWS else -9)
+            return True
+
+        monkeypatch.setattr(delivery, "kill_tree", kill)
+        assert (await owner.stop(handle.target, timeout_s=2)).release == "released"
+        assert await failed.wait() == result
+        assert owner.reserve_bridge([A]).keys == {A.channel_key}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["stop_all", "shutdown"])
+def test_windows_retries_dispatch_together_after_supervisor_loss(children, monkeypatch, mode):
+    async def run():
+        monkeypatch.setattr(process, "WINDOWS", True)
+        owner = make_owner(children, kill_wait_s=0.01)
+        before = asyncio.all_tasks()
+        handles = [owner.start(ROW, "child", A), owner.start(OTHER, "child", B)]
+        supervisors = asyncio.all_tasks() - before
+        for handle in handles:
+            assert await handle.wait_ready(2)
+        for task in supervisors:
+            task.cancel()
+        assert not (await asyncio.wait(supervisors, timeout=2))[1]
+        synchronous, calls = [], []
+        all_started = asyncio.Event()
+
+        async def deliver(proc, timeout_s):
+            calls.append(proc)
+            if len(calls) == len(children):
+                all_started.set()
+            await all_started.wait()
+            proc.finish(1)
+            return True
+
+        monkeypatch.setattr(delivery, "kill_tree", lambda proc: synchronous.append(proc))
+        monkeypatch.setattr(delivery, "kill_tree_bounded", deliver)
+        results = await getattr(owner, mode)(timeout_s=1)
+        assert not synchronous and calls == children
+        assert len(results) == 2 and all(r.release == "released" for r in results)
+        assert not owner.reserved_channels()
+
+    asyncio.run(run())
+
+
+def test_retry_registration_reentry_and_late_exit_keep_single_ownership(children, monkeypatch):
+    async def run():
+        completed = []
+        owner = make_owner(children, on_terminal=lambda snap: completed.append(snap.target))
+        handle = owner.start(ROW, "child", A)
+        assert await handle.wait_ready(2)
+        assert (await owner.begin_stop(handle.target, hurry_grace_s=0).wait(2)).release == "remaining"
+        create = asyncio.create_task
+        duplicates, calls = [], []
+        delivered = asyncio.Event()
+
+        def register(coro):
+            if not duplicates:
+                duplicates.append(owner.begin_stop(handle.target))
+            return create(coro)
+
+        async def deliver(proc, timeout_s):
+            calls.append(proc)
+            delivered.set()
+            return True
+
+        monkeypatch.setattr(delivery, "kill_tree_bounded", deliver)
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_task", register)
+            retry = owner.begin_stop(handle.target)
+        assert (await retry.wait(0)).request == "unknown"
+        await asyncio.wait_for(delivered.wait(), 1)
+        assert calls == children and not completed
+        assert (await retry.wait(0)).release == "unknown"
+        with pytest.raises(Refused):
+            owner.reserve_bridge([A])
+        children[0].finish(-9)
+        assert (await retry.wait(2)).release == "released"
+        batch = owner.reserve_bridge([A])
+        assert (await duplicates[0].wait(2)).release == "released"
+        assert completed == [handle.target] and owner.reserved_channels() == batch.keys
+
+    asyncio.run(run())
