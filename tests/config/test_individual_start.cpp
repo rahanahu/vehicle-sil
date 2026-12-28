@@ -1656,3 +1656,87 @@ TEST_CASE(peer_start_config_external_can_negative_bijection_and_provenance)
         CHECK(xl_distinct_diag.ready());
     }
 }
+
+TEST_CASE(peer_start_config_external_can_slot_indexed_provenance_and_zero_port_checks)
+{
+    SimulationConfig vehicle;
+    vehicle.networks = {
+        make_bus("CAN1", NetworkKind::Can, 1),
+        make_bus("CAN2", NetworkKind::Can, 2),
+    };
+    const ParticipantConfig ecu_a = make_row("EcuA", true);
+    const ParticipantConfig standby_b = make_row("StandbyB", false);
+    const ParticipantConfig zero_ecu = make_row("ZeroEcu", false);
+    vehicle.participants = {ecu_a, standby_b, zero_ecu};
+
+    // Slots 1 and 2 are disabled standby ECUs; generated bridges sit at slots 3 and 4.
+    BridgePair b1 = make_generated_can_bridge(3, "CAN1", "vcan0");
+    BridgePair b2 = make_generated_can_bridge(4, "CAN2", "vcan1");
+    b1.occupant.slot = 3;
+    b2.occupant.slot = 4;
+
+    ActiveOccupant occ_a{ecu_a, make_described("EcuA", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})};
+    occ_a.slot = 0;
+
+    const ParticipantResult b_desc =
+        make_described("StandbyB", 10ms, {NetworkDescription{"CAN2", NetworkUse::Raw, {}}});
+    const ParticipantResult zero_desc = make_described("ZeroEcu", 10ms, {});
+
+    const std::vector<std::string> outside = {"CAN1", "CAN2"};
+    const std::vector<GeneratedBridgeProvenance> bridges = {b1.provenance, b2.provenance};
+
+    // 1. Empty standby slots (1, 2) do not shift generated bridge slot indices (3, 4).
+    {
+        const std::vector<ActiveOccupant> occs = {occ_a, b1.occupant, b2.occupant};
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+        CHECK(check_individual_target_eligibility(ctx, IndividualStartTarget{"StandbyB"}).ok());
+        CHECK(evaluate_individual_start(ctx, IndividualStartTarget{"StandbyB"}, standby_b, true, b_desc).ready());
+        CHECK(evaluate_individual_start(ctx, IndividualStartTarget{"ZeroEcu"}, zero_ecu, true, zero_desc).ready());
+    }
+
+    // 2. Bridge moved to another slot (occ.slot != agb.slot) is rejected for both normal and 0-port targets.
+    {
+        ActiveOccupant moved_b2 = b2.occupant;
+        moved_b2.slot = 5;
+        const std::vector<ActiveOccupant> occs = {occ_a, b1.occupant, moved_b2};
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+        CHECK(has_code(check_individual_target_eligibility(ctx, IndividualStartTarget{"StandbyB"}).findings,
+                       "external-bus-connected", Severity::Error));
+        CHECK(has_code(evaluate_individual_start(ctx, IndividualStartTarget{"StandbyB"}, standby_b, true, b_desc).findings,
+                       "external-bus-connected", Severity::Error));
+        CHECK(has_code(evaluate_individual_start(ctx, IndividualStartTarget{"ZeroEcu"}, zero_ecu, true, zero_desc).findings,
+                       "external-bus-connected", Severity::Error));
+    }
+
+    // 3. Bridge moved to another slot with forged agb.slot still fails provenance bijection.
+    {
+        ActiveOccupant forged_b2 = b2.occupant;
+        forged_b2.slot = 5;
+        forged_b2.generated_bridge->slot = 5;
+        const std::vector<ActiveOccupant> occs = {occ_a, b1.occupant, forged_b2};
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+        CHECK(has_code(check_individual_target_eligibility(ctx, IndividualStartTarget{"StandbyB"}).findings,
+                       "external-bus-connected", Severity::Error));
+    }
+
+    // 4. Duplicate occ.slot across occupants is rejected.
+    {
+        ActiveOccupant dup_slot = b2.occupant;
+        dup_slot.slot = 3;
+        const std::vector<ActiveOccupant> occs = {occ_a, b1.occupant, dup_slot};
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+        CHECK(has_code(check_individual_target_eligibility(ctx, IndividualStartTarget{"StandbyB"}).findings,
+                       "external-bus-connected", Severity::Error));
+    }
+
+    // 5. Non-bridge occupant occupying a generated bridge's slot is rejected.
+    {
+        ActiveOccupant intruder{make_row("Intruder", true),
+                                make_described("Intruder", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})};
+        intruder.slot = 3;
+        const std::vector<ActiveOccupant> occs = {occ_a, intruder, b2.occupant};
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+        CHECK(has_code(check_individual_target_eligibility(ctx, IndividualStartTarget{"StandbyB"}).findings,
+                       "external-bus-connected", Severity::Error));
+    }
+}

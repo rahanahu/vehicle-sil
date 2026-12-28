@@ -550,6 +550,12 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 | `SetSpeed` | Changes the speed. | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | Stops the simulation. | `sim.stop()` | `stop` | `admin` |
 
+Notes for `StartPeer` and `StopPeer` (see [Starting and replacing SIL ECUs mid-run](simulation-connect.md#starting-and-replacing-sil-ecus-mid-run) for the full external-CAN scope):
+
+- **External transmission and no automatic retry**: Prepare external transmission safety before calling `StartPeer`. Frames may be transmitted externally before `StartPeer` reports completion, and a failed or timed-out `StartPeer` cannot undo frames already sent. Never retry `StartPeer` automatically; inspect the Run, the ECU generation and state, the cleanup result (reuse is refused on `peer-start-reap-unconfirmed`), and the connected bus effect.
+- **Standby slots and post-join behavior**: Standby slots control only start timing. Once joined, failure of any SIL ECU (including a diagnostic ECU over SIL Kit) stops the entire Run; heavy initialization after joining delays existing ECUs and other buses, so finish heavy preparation before connecting or start initially.
+- **Real-time locked runs and wiring responsibility**: Stopping the last live virtual ECU via `StopPeer` in a real-time locked run closes intake for individual peer operations and dynamic scenarios and ends the run (requires `admin`; `operator` is refused with `admin-required`), while pure-SIL runs keep 0-ECU pause and rejoin. The validity of special wiring, shared physical buses, and bus-to-bus forwarding is your responsibility; different channel numbers or the absence of config warnings do not guarantee the absence of loops.
+
 ## Python
 
 With the prebuilt tools archive (`vehicle-sil-tools-*`, for example in a project made from the template), the client package and its generated gRPC stubs are already in `<tools>/python`. Nothing needs to be installed or generated: set `PYTHONPATH` and run your script with uv (for what each argument does, see "Step 7: Read and write variables from Python" in [howto/first-ecu.md](howto/first-ecu.md#step-7-read-and-write-variables-from-python)).

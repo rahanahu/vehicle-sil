@@ -3203,6 +3203,44 @@ TEST_CASE(mid_run_peer_context_populates_external_can_bridge_provenance_from_run
     const MidRunPeerContext detailed_ctx = make_mid_run_peer_context(plan, "run-detailed");
     CHECK(!detailed_ctx.time_lock_realtime);
     CHECK(detailed_ctx.detailed_can);
+
+    // Real plan_run() output with external CAN bridges populates plan.fixed_config (excluding
+    // synthetic bridge rows) and preserves exact generated bridge slot indices in MidRunPeerContext.
+    {
+        CheckReport checked;
+        checked.file = "sim.yaml";
+        checked.config = pre_bridge;
+        checked.config->networks.pop_back(); // Keep only CAN1, CAN2, VirtCAN
+        checked.time_lock = TimeLock{true, {"CAN1", "CAN2"}, {}};
+        checked.outside = {out1, make_outside("CAN2", "vehicle_sil_socketcan_bridge",
+                                              fs::path("/opt/sil/vehicle_sil_socketcan_bridge"), "vcan1",
+                                              "bridge.CAN2",
+                                              std::vector<std::string>{"--network", "CAN2", "--interface", "vcan1",
+                                                                       "--bitrate", "500000"},
+                                              {})};
+
+        ParticipantResult base_res;
+        base_res.status = ParticipantStatus::Described;
+        base_res.executable = fs::path("/opt/ecus/base");
+        base_res.ecu.emplace();
+        base_res.ecu->description.name = "Base";
+        base_res.ecu->description.step = 10ms;
+        base_res.ecu->description.features = {
+            std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart)};
+        ParticipantResult diag_res;
+        diag_res.status = ParticipantStatus::Disabled;
+        checked.participants = {std::move(base_res), std::move(diag_res)};
+
+        const runner::RunPlan planned = runner::plan_run(checked, nullptr, fs::path("/repo"), runner::RunChoices{});
+        CHECK(planned.autonomous_batch_start);
+        const MidRunPeerContext planned_ctx = make_mid_run_peer_context(planned, "run-planned-can");
+        CHECK_EQ(planned_ctx.run_fixed_config.participants.size(), std::size_t{2});
+        CHECK_EQ(planned_ctx.generated_bridges.size(), std::size_t{2});
+        CHECK_EQ(planned_ctx.generated_bridges[0].slot, std::size_t{2});
+        CHECK_EQ(planned_ctx.generated_bridges[1].slot, std::size_t{3});
+        CHECK(planned_ctx.time_lock_realtime);
+        CHECK(!planned_ctx.detailed_can);
+    }
 }
 
 TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
@@ -3428,8 +3466,55 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
             occupants->clear(4);
         }
 
-        // 2d. Restoring valid state recovers in Stage 2.
+        // 2d. Bridge moved to a different slot in ActiveOccupantsTable between Stage 1 and Stage 2
+        //     must be rejected in before_spawn (0 spawns) even though ActiveGeneratedBridge fields
+        //     inside the copied occupant still say slot 3.
+        {
+            const auto reval = run_before_spawn_with_mutation([&] {
+                occupants->clear(3);
+                occupants->set(4, b2.occupant);
+            });
+            CHECK(!reval.ok);
+            CHECK(has_code(reval.findings, "external-bus-connected", Severity::Error));
+            occupants->clear(4);
+            occupants->set(3, b2.occupant);
+        }
+
+        // 2e. Restoring valid state recovers in Stage 2.
         CHECK(run_before_spawn_with_mutation([] {}).ok);
+
+        // 2f. Detaching TimeCommands right after final-ECU stop (while phase() is still Running and
+        //     stops.requested() is false):
+        //     - Stage 2 before_spawn() rejects with run-stopping;
+        //     - Subsequent Stage 1 start_peer() returns Refused("not-running") with 0 --describe
+        //       calls and 0 pending starts.
+        {
+            const auto reval_detached = run_before_spawn_with_mutation([&] {
+                controls->time().detach("it ended because no virtual ECUs remained running");
+            });
+            CHECK(!reval_detached.ok);
+            CHECK(has_code(reval_detached.findings, "run-stopping", Severity::Error));
+
+            DescribeSpy spy;
+            IndividualStartOptions spy_opts;
+            spy_opts.describe = spy.wrap(describe_by_running(5000ms, root));
+            auto detached_ops = make_launch_peer_control_ops(mid_ctx, *controls, occupants, spy_opts);
+
+            CHECK(controls->phase() == runner::Phase::Running);
+            CHECK(!stops.requested());
+            CHECK(!controls->peer_op_busy());
+
+            PeerControlStartRequest req;
+            req.peer = "Diag";
+            PeerControlCallContext call_ctx;
+            call_ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+            const PeerControlStartOutcome out = detached_ops->start_peer(req, call_ctx);
+            CHECK(out.status == PeerControlStatus::Refused);
+            CHECK(out.reason == "not-running");
+            CHECK_EQ(spy.calls, std::size_t{0});
+            CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
+            detached_ops->detach();
+        }
 
         ops->detach();
         controls->time().detach();

@@ -111,7 +111,7 @@ public:
     void finish_live_can();
 
 private:
-    void complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller);
+    [[nodiscard]] bool complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller);
     void complete_peer_start(const RunParticipants::ActiveStartStep& step, SimulationController& controller);
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.

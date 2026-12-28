@@ -1261,6 +1261,26 @@ std::string normalize_peer_control_reason(std::string code)
     return code;
 }
 
+/// Converts a slot-preserving snapshot from ActiveOccupantsTable into a compact occupant list
+/// while retaining each entry's authoritative table slot index (`occ.slot = idx`) so standby or
+/// reaped empty slots never shift generated bridge slot indices.
+std::vector<config::detail::ActiveOccupant> flatten_occupant_slots(
+    const std::vector<std::optional<config::detail::ActiveOccupant>>& slots)
+{
+    std::vector<config::detail::ActiveOccupant> out;
+    out.reserve(slots.size());
+    for (std::size_t idx = 0; idx < slots.size(); ++idx)
+    {
+        if (slots[idx].has_value())
+        {
+            config::detail::ActiveOccupant occ = *slots[idx];
+            occ.slot = idx;
+            out.push_back(std::move(occ));
+        }
+    }
+    return out;
+}
+
 PeerControlStartOutcome map_start_outcome(const runner::PeerStartOutcome& out, bool strict)
 {
     PeerControlStartOutcome res;
@@ -1441,7 +1461,22 @@ public:
             {
                 return refused("peer-op-busy", "another individual peer operation is already in progress");
             }
-            scenario_running = lease.controls->write_refusal().has_value();
+            if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
+            {
+                return refused("not-running", ended->message);
+            }
+            runner::ControlStage control_stage = runner::ControlStage::Detached;
+            bool control_stop_requested = false;
+            lease.controls->time().look([&](const runner::TimeFacts& facts) {
+                control_stage = facts.situation.stage;
+                control_stop_requested = facts.situation.stop_requested;
+                scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
+                                   facts.situation.dynamic_scenario_running;
+            });
+            if (control_stop_requested || control_stage != runner::ControlStage::Attached)
+            {
+                return refused("not-running", "the simulation is not running or a global stop has been requested");
+            }
         }
 
         // Snapshot occupants outside any RunControls access. Fail closed when occupant tracking
@@ -1450,7 +1485,8 @@ public:
         {
             return refused("occupancy-unknown", "active occupants tracking is unavailable for this run");
         }
-        const std::vector<config::detail::ActiveOccupant> initial_occupants = occupants_->snapshot();
+        const std::vector<config::detail::ActiveOccupant> initial_occupants =
+            flatten_occupant_slots(occupants_->snapshot_slots());
 
         const auto before_describe = std::chrono::steady_clock::now();
         if (ctx.cancelled())
@@ -1537,14 +1573,21 @@ public:
         auto ctx_ptr = context_;
         auto occ_table = occupants_;
         auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants]() -> IndividualRevalidationContext {
-            *held_occupants = occ_table->snapshot();
+            *held_occupants = flatten_occupant_slots(occ_table->snapshot_slots());
             IndividualRevalidationContext rctx;
             rctx.expected_run_id = ctx_ptr->run_id;
             rctx.current_run_id = ctx_ptr->run_id;
             if (auto lease = state_ptr->acquire_controls())
             {
-                rctx.run_stopping = lease.controls->stops().requested() ||
-                                    lease.controls->phase() != runner::Phase::Running;
+                runner::ControlStage control_stage = runner::ControlStage::Detached;
+                bool control_stop_requested = false;
+                lease.controls->time().look([&](const runner::TimeFacts& facts) {
+                    control_stage = facts.situation.stage;
+                    control_stop_requested = facts.situation.stop_requested;
+                });
+                rctx.run_stopping = lease.controls->stops().requested() || control_stop_requested ||
+                                    lease.controls->phase() != runner::Phase::Running ||
+                                    control_stage != runner::ControlStage::Attached;
                 rctx.scenario_running = lease.controls->write_refusal().has_value();
             }
             else

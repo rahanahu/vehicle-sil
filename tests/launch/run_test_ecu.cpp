@@ -15,6 +15,8 @@
 //   hang-at-ms <t>          its step at <t> ms never returns
 //   slow-ms <t>             each step at a multiple of 10 ms takes <t> ms of wall-clock time (sleeps)
 //   slow-at-ms <t> <d>      its step at <t> ms takes <d> ms of wall-clock time (sleeps)
+//   slow-first-step-ms <d>  its very first step (whatever virtual time it starts at) takes <d> ms
+//                           of wall-clock time (sleeps once)
 //   exit-after-wall-ms <t> <code>  ends the process with <code> <t> ms of wall-clock time after its
 //                           first step, whatever the simulation does (also while it stands still)
 //   chatter <n>             writes <n> lines of about 100 bytes to stdout in every step, and flushes them
@@ -97,6 +99,9 @@
 //   hear-log <network> <file>
 //                           has the raw CAN network <network> and atomically writes received frames as
 //                           "<timestamp_ns>,0x<hex_id>,<std|ext>,<len>,<seq>" lines to <file>
+//   hear-wall-log <network> <file>
+//                           like hear-log, prefixed with steady_clock nanoseconds:
+//                           "<wall_ns>,<timestamp_ns>,0x<hex_id>,<std|ext>,<len>,<seq>"
 //   j1939 <network> <address>  has the J1939 network <network> (the name in its code) with one node at
 //                           <address> (decimal, no NAME), which sends one message (PGN 0xFF20, to all)
 //                           in every 10 ms step (may be given for several networks)
@@ -726,6 +731,10 @@ public:
             {
                 in >> slow_at_ >> slow_at_for_;
             }
+            else if (word == "slow-first-step-ms")
+            {
+                in >> slow_first_step_ms_;
+            }
             else if (word == "exit-after-wall-ms")
             {
                 in >> exit_after_ >> exit_after_code_;
@@ -945,16 +954,18 @@ public:
                 ecu.output("heard_frames", &heard_frames_);
                 hear_count_nets.push_back(std::move(network));
             }
-            else if (word == "hear-log")
+            else if (word == "hear-log" || word == "hear-wall-log")
             {
+                const bool include_wall_ns = word == "hear-wall-log";
                 std::string network;
                 std::string file;
                 if (!(in >> network >> file))
                 {
-                    throw std::invalid_argument("hear-log: expected <network> <file>");
+                    throw std::invalid_argument(word + ": expected <network> <file>");
                 }
                 hear_logs_.push_back(std::make_unique<HearLogSpec>(HearLogSpec{.network = std::move(network),
-                                                                               .file = std::move(file)}));
+                                                                               .file = std::move(file),
+                                                                               .include_wall_ns = include_wall_ns}));
             }
             else if (word == "availability" || word == "availability-silent")
             {
@@ -1162,20 +1173,48 @@ public:
                 {
                     seq |= static_cast<std::uint64_t>(tf.frame.data[i]) << (8u * i);
                 }
-                char buf[96];
-                const int written = std::snprintf(
-                    buf, sizeof(buf), "%lld,0x%x,%s,%u,%llu\n",
-                    static_cast<long long>(vehicle_sil::to_ns(tf.time)),
-                    static_cast<unsigned>(tf.frame.id),
-                    tf.frame.format == vehicle_sil::can::IdFormat::Extended ? "ext" : "std",
-                    static_cast<unsigned>(tf.frame.length),
-                    static_cast<unsigned long long>(seq));
+                char buf[128];
+                int written = 0;
+                if (spec_ptr->include_wall_ns)
+                {
+                    const auto wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count();
+                    written = std::snprintf(
+                        buf, sizeof(buf), "%lld,%lld,0x%x,%s,%u,%llu\n",
+                        static_cast<long long>(wall_ns),
+                        static_cast<long long>(vehicle_sil::to_ns(tf.time)),
+                        static_cast<unsigned>(tf.frame.id),
+                        tf.frame.format == vehicle_sil::can::IdFormat::Extended ? "ext" : "std",
+                        static_cast<unsigned>(tf.frame.length),
+                        static_cast<unsigned long long>(seq));
+                }
+                else
+                {
+                    written = std::snprintf(
+                        buf, sizeof(buf), "%lld,0x%x,%s,%u,%llu\n",
+                        static_cast<long long>(vehicle_sil::to_ns(tf.time)),
+                        static_cast<unsigned>(tf.frame.id),
+                        tf.frame.format == vehicle_sil::can::IdFormat::Extended ? "ext" : "std",
+                        static_cast<unsigned>(tf.frame.length),
+                        static_cast<unsigned long long>(seq));
+                }
                 if (written > 0)
                 {
                     const std::size_t count =
                         std::min<std::size_t>(static_cast<std::size_t>(written), sizeof(buf) - 1);
                     spec_ptr->content.append(buf, count);
                     spec_ptr->dirty = true;
+                }
+            });
+        }
+        if (slow_first_step_ms_ > 0)
+        {
+            ecu.on_step([this](vehicle_sil::SimTime) {
+                if (!first_step_slowed_)
+                {
+                    first_step_slowed_ = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(slow_first_step_ms_));
                 }
             });
         }
@@ -1659,6 +1698,8 @@ private:
     long long slow_ = 0;
     long long slow_at_ = -1;
     long long slow_at_for_ = 0;
+    long long slow_first_step_ms_ = 0;
+    bool first_step_slowed_ = false;
     long long exit_after_ = -1;
     int exit_after_code_ = 0;
     bool hang_ = false;
@@ -1708,6 +1749,7 @@ private:
     {
         std::string network;
         std::string file;
+        bool include_wall_ns = false;
         std::string content{};
         bool dirty = false;
     };

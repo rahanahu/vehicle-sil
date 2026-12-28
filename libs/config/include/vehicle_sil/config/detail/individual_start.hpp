@@ -64,6 +64,9 @@ struct ActiveOccupant
     ParticipantConfig effective_participant{};
     ParticipantResult result{};
     std::optional<ActiveGeneratedBridge> generated_bridge{};
+    /// Authoritative fixed participant slot index in ActiveOccupantsTable when sourced from a
+    /// slot-preserving snapshot; empty when callers supply a synthetic occupant list directly.
+    std::optional<std::size_t> slot{};
 };
 
 /// Provenance and Run-fixed clean base definition recorded by 07 upon first acceptance of an

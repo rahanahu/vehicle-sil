@@ -241,19 +241,25 @@ std::vector<bool> verify_external_bridges(const IndividualStartContext& ctx, con
     }
 
     std::vector<bool> gb_matched(ctx.generated_bridges.size(), false);
+    std::set<std::size_t> seen_occ_slots;
     for (std::size_t occ_idx = 0; occ_idx < ctx.occupants.size(); ++occ_idx)
     {
         const ActiveOccupant& occ = ctx.occupants[occ_idx];
+        if (occ.slot.has_value() && !seen_occ_slots.insert(*occ.slot).second)
+        {
+            return reject("active occupant table contains duplicate slot " + std::to_string(*occ.slot),
+                          primary_outside);
+        }
         if (occ.generated_bridge.has_value())
         {
             const ActiveGeneratedBridge& agb = *occ.generated_bridge;
             const std::string err_net = agb.network.empty() ? primary_outside : agb.network;
             if (occ.effective_participant.role != ParticipantRole::Bridge || agb.participant.empty() ||
                 occ.effective_participant.name != agb.participant || agb.executable.empty() ||
-                occ.result.executable != agb.executable)
+                occ.result.executable != agb.executable || (occ.slot.has_value() && *occ.slot != agb.slot))
             {
                 return reject("active generated bridge occupant '" + occ.effective_participant.name +
-                                  "' does not match its recorded bridge identity or executable",
+                                  "' does not match its recorded bridge identity, slot, or executable",
                               err_net);
             }
             std::size_t match_idx = ctx.generated_bridges.size();
@@ -292,6 +298,12 @@ std::vector<bool> verify_external_bridges(const IndividualStartContext& ctx, con
         {
             return reject("active non-bridge participant '" + occ.effective_participant.name +
                               "' collides with a generated bridge participant name",
+                          primary_outside);
+        }
+        else if (occ.slot.has_value() && seen_gb_slots.contains(*occ.slot))
+        {
+            return reject("active non-bridge participant '" + occ.effective_participant.name +
+                              "' occupies generated bridge slot " + std::to_string(*occ.slot),
                           primary_outside);
         }
     }

@@ -2148,7 +2148,20 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
                 dec_p->set_value(d);
             }
         };
-        req.on_complete = [complete_count, done_p](const PeerStartOutcome& o) {
+        auto detached_in_complete = std::make_shared<std::atomic<bool>>(false);
+        auto busy_in_complete = std::make_shared<std::atomic<bool>>(true);
+        auto start_rejected_in_complete = std::make_shared<std::atomic<bool>>(false);
+        req.on_complete = [&h, complete_count, done_p, detached_in_complete, busy_in_complete,
+                           start_rejected_in_complete](const PeerStartOutcome& o) {
+            busy_in_complete->store(h.controls.peer_op_busy(), std::memory_order_release);
+            detached_in_complete->store(h.controls.time().ended_refusal("start_peer").has_value(),
+                                        std::memory_order_release);
+            PeerStartRequest late_start;
+            late_start.participant = "Standby";
+            const PeerStartIntake late_intake = h.controls.request_peer_start(std::move(late_start));
+            start_rejected_in_complete->store(
+                !late_intake.accepted_for_watch && late_intake.rejection == PeerStartRejection::NotRunning,
+                std::memory_order_release);
             if (complete_count->fetch_add(1, std::memory_order_acq_rel) == 0)
             {
                 done_p->set_value(o);
@@ -2167,6 +2180,9 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
 
         CHECK_EQ(decision_count->load(std::memory_order_acquire), 1);
         CHECK_EQ(complete_count->load(std::memory_order_acquire), 1);
+        CHECK(!busy_in_complete->load(std::memory_order_acquire));
+        CHECK(detached_in_complete->load(std::memory_order_acquire));
+        CHECK(start_rejected_in_complete->load(std::memory_order_acquire));
         CHECK(out.completion == PeerStartCompletion::Failed);
         CHECK(out.reap_unconfirmed);
         CHECK(h.outcome.participants[1].reap_unconfirmed);
@@ -2202,7 +2218,10 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
         ParticipantConfig early_cfg = check.config->participants[1];
         early_cfg.command = helper_immediate_exit_cmd(3);
         fail_req.effective_participant = std::move(early_cfg);
-        fail_req.on_complete = [complete_count, done_p](const PeerStartOutcome& o) {
+        auto detached_in_clean_complete = std::make_shared<std::atomic<bool>>(true);
+        fail_req.on_complete = [&h, complete_count, done_p, detached_in_clean_complete](const PeerStartOutcome& o) {
+            detached_in_clean_complete->store(h.controls.time().ended_refusal("start_peer").has_value(),
+                                              std::memory_order_release);
             if (complete_count->fetch_add(1, std::memory_order_acq_rel) == 0)
             {
                 done_p->set_value(o);
@@ -2213,6 +2232,7 @@ TEST_CASE(run_late_join_reap_unconfirmed_flag_and_contrast_with_clean_reap)
         const PeerStartOutcome fail_out = done_f.get();
 
         CHECK_EQ(complete_count->load(std::memory_order_acquire), 1);
+        CHECK(!detached_in_clean_complete->load(std::memory_order_acquire));
         CHECK(fail_out.completion == PeerStartCompletion::Failed);
         CHECK(!fail_out.reap_unconfirmed);
         CHECK(fail_out.exit.has_value());
@@ -2944,9 +2964,21 @@ TEST_CASE(run_watch_revalidates_admin_boundary_and_maintains_active_occupants_ta
         base.reset();
         CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
         CHECK(done_f.get().completion == PeerStopCompletion::Stopped);
+        // Stopping the last live virtual ECU under a time-locked run detaches intake before
+        // releasing busy and ends the run cleanly without requiring a separate global Stop.
+        CHECK(h.controls.time().ended_refusal("start_peer").has_value());
+        PeerStartRequest late_start;
+        late_start.participant = "Standby";
+        const PeerStartIntake late_intake = h.controls.request_peer_start(std::move(late_start));
+        CHECK(!late_intake.accepted_for_watch);
+        CHECK(late_intake.rejection == PeerStartRejection::NotRunning);
     }
 
-    finish_operator_stop_with_no_errors(h, watch_guard);
+    watch_guard.join();
+    CHECK(watch_guard.watched.for_optional_exit);
+    static_cast<void>(h.watch.settle(*h.controller, watch_guard.watched));
+    CHECK(h.outcome.end.simulation == SimulationEnd::Ended);
+    CHECK(h.outcome.end.ended_without_virtual_ecus);
     CHECK(occupants->snapshot().empty());
     check_no_error_findings(h.outcome);
 }

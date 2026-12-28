@@ -918,3 +918,167 @@ TEST_CASE(plan_individual_initial_run_preserves_fixed_configuration_and_projects
         CHECK(rejected(base_in, badChoices));
     }
 }
+
+TEST_CASE(plan_run_autonomous_batch_start_external_can_matrix)
+{
+    auto make_can_run = [](std::vector<std::string> can_buses, std::vector<std::string> outside_buses,
+                           bool add_standby = true) {
+        Given g = checked({10000});
+        g.report.participants[0].ecu->description.features.push_back(
+            std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+        if (add_standby)
+        {
+            ParticipantConfig standby;
+            standby.name = "Standby";
+            standby.enabled = false;
+            standby.required = true;
+            standby.line = 20;
+            g.report.config->participants.push_back(std::move(standby));
+            ParticipantResult disabled_res;
+            disabled_res.status = ParticipantStatus::Disabled;
+            g.report.participants.push_back(std::move(disabled_res));
+        }
+        std::size_t line = 1;
+        for (const std::string& name : can_buses)
+        {
+            NetworkConfig net;
+            net.name = name;
+            net.kind = vehicle_sil::NetworkKind::Can;
+            net.line = line++;
+            net.valid = true;
+            g.report.config->networks.push_back(std::move(net));
+        }
+        for (std::size_t idx = 0; idx < outside_buses.size(); ++idx)
+        {
+            NetworkOutside out;
+            out.network = outside_buses[idx];
+            out.tool = "vehicle_sil_socketcan_bridge";
+            out.tool_path = "/opt/sil/vehicle_sil_socketcan_bridge";
+            out.target = "vcan" + std::to_string(idx);
+            out.participant = "bridge." + outside_buses[idx];
+            out.arguments = std::vector<std::string>{"--network", outside_buses[idx], "--interface", out.target};
+            g.report.outside.push_back(std::move(out));
+        }
+        g.report.time_lock.locked = true;
+        g.report.time_lock.connected = outside_buses;
+        return g;
+    };
+
+    // 1. Single external CAN + real-time lock: enabled; fixed_config preserves pre-bridge participants.
+    {
+        const Given g = make_can_run({"CAN1"}, {"CAN1"});
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", RunChoices{});
+        CHECK(plan.autonomous_batch_start);
+        CHECK_EQ(plan.run_fixed_config().participants.size(), std::size_t{2});
+        CHECK_EQ(plan.config().participants.size(), std::size_t{3});
+        CHECK(plan.members[2].outside.has_value());
+        CHECK(plan.members[2].outside->network == "CAN1");
+    }
+
+    // 2. Multiple external CAN buses (2 and 3) mixed with virtual CAN: enabled.
+    {
+        const Given g2 = make_can_run({"CAN1", "CAN2", "VirtCAN"}, {"CAN1", "CAN2"});
+        CHECK(plan_run(g2.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+
+        const Given g3 = make_can_run({"CAN1", "CAN2", "CAN3", "VirtCAN"}, {"CAN1", "CAN2", "CAN3"});
+        const RunPlan plan3 = plan_run(g3.report, nullptr, "dir", RunChoices{});
+        CHECK(plan3.autonomous_batch_start);
+        CHECK_EQ(plan3.run_fixed_config().participants.size(), std::size_t{2});
+        CHECK_EQ(plan3.config().participants.size(), std::size_t{5});
+    }
+
+    // 3. External CAN with --time-policy free (time_lock.locked == false): rejected.
+    {
+        Given g = make_can_run({"CAN1", "CAN2"}, {"CAN1", "CAN2"});
+        g.report.time_lock.locked = false;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+
+    // 4. External CAN with detailed_can: rejected (even when NetSim departure is supported).
+    {
+        const Given g = make_can_run({"CAN1"}, {"CAN1"});
+        RunChoices detailed;
+        detailed.detailed_can = true;
+        try
+        {
+            const RunPlan plan = plan_run(g.report, nullptr, "dir", detailed);
+            CHECK(!plan.autonomous_batch_start);
+        }
+        catch (const std::invalid_argument&)
+        {
+            // When built without NetSim departure support, plan_run rejects detailed_can outright.
+        }
+    }
+
+    // 5. External LIN or Ethernet (alone or mixed with CAN) under time_lock.locked == true: rejected.
+    for (const auto bad_kind : {vehicle_sil::NetworkKind::Lin, vehicle_sil::NetworkKind::Ethernet})
+    {
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        NetworkConfig extra;
+        extra.name = bad_kind == vehicle_sil::NetworkKind::Lin ? "LIN1" : "ETH1";
+        extra.kind = bad_kind;
+        extra.line = 9;
+        extra.valid = true;
+        g.report.config->networks.push_back(extra);
+
+        NetworkOutside ext;
+        ext.network = extra.name;
+        ext.tool = bad_kind == vehicle_sil::NetworkKind::Lin ? "vehicle_sil_lin_bridge" : "vehicle_sil_ethernet_bridge";
+        ext.tool_path = "/opt/sil/" + ext.tool;
+        ext.target = "eth0";
+        ext.participant = "bridge." + extra.name;
+        g.report.outside.push_back(ext);
+        g.report.time_lock.connected.push_back(extra.name);
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+
+        // Non-CAN alone is also rejected.
+        g.report.outside = {ext};
+        g.report.time_lock.connected = {extra.name};
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+
+    // 6. External CAN with static scenario, external registry, network registry_uri, faults,
+    //    manual/non-ECU/undescribed/no-feature enabled participant: all rejected.
+    {
+        const Given g = with_scenario(make_can_run({"CAN1"}, {"CAN1"}));
+        CHECK(!plan_run(g.report, g.scenario_check(), "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        const Given g = make_can_run({"CAN1"}, {"CAN1"});
+        RunChoices ext_reg;
+        ext_reg.external_registry_uri = "silkit://127.0.0.1:18500";
+        CHECK(!plan_run(g.report, nullptr, "dir", ext_reg).autonomous_batch_start);
+    }
+    {
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        g.report.config->registry_uri = "silkit://0.0.0.0:8500";
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        const Given g = make_can_run({"CAN1"}, {"CAN1"});
+        RunChoices with_faults;
+        with_faults.faults.push_back(vehicle_sil::config::CanFaultConfig{});
+        CHECK(!plan_run(g.report, nullptr, "dir", with_faults).autonomous_batch_start);
+    }
+    {
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        g.report.config->participants[0].manual = true;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        g.report.config->participants[0].role = ParticipantRole::Bridge;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        g.report.participants[0].ecu->description.features.clear();
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    // 7. Pure SIL (no outside networks) with time_lock.locked == true remains rejected.
+    {
+        Given g = make_can_run({"CAN1"}, {});
+        g.report.time_lock.locked = true;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+}

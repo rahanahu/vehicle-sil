@@ -306,14 +306,20 @@ void RunWatch::complete_peer_start(const RunParticipants::ActiveStartStep& step,
 {
     const PeerStartOutcome& result = *step.completed_outcome;
     const ParticipantRun& run = outcome_.participants[step.slot];
-    if (result.reap_unconfirmed && outcome_.end.failed_participant.empty())
+    std::exception_ptr error;
+    if (result.reap_unconfirmed)
     {
-        outcome_.end.failed_participant = run.name;
-        outcome_.end.failure_reason = result.detail;
+        if (outcome_.end.failed_participant.empty())
+        {
+            outcome_.end.failed_participant = run.name;
+            outcome_.end.failure_reason = result.detail;
+        }
+        try_notify(error, [&] {
+            ctx_.commands.detach(failure_clause(outcome_.end, outcome_.participants, outcome_.outside));
+        });
     }
     RunControlsAccess::finish_peer_op(ctx_.controls);
 
-    std::exception_ptr error;
     if (result.completion == PeerStartCompletion::Started)
     {
         try_notify(error, [&] {
@@ -339,19 +345,33 @@ void RunWatch::complete_peer_start(const RunParticipants::ActiveStartStep& step,
     }
 }
 
-void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller)
+bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller)
 {
     const PeerStopOutcome& result = *step.completed_outcome;
     const ParticipantRun& run = outcome_.participants[step.slot];
-    if (result.completion == PeerStopCompletion::Failed && outcome_.end.failed_participant.empty())
+    std::exception_ptr error;
+    bool detached_for_no_virtual_ecus = false;
+    if (result.completion == PeerStopCompletion::Failed)
     {
-        outcome_.end.failed_participant = run.name;
-        outcome_.end.failure_reason = result.detail;
+        if (outcome_.end.failed_participant.empty())
+        {
+            outcome_.end.failed_participant = run.name;
+            outcome_.end.failure_reason = result.detail;
+        }
+        try_notify(error, [&] {
+            ctx_.commands.detach(failure_clause(outcome_.end, outcome_.participants, outcome_.outside));
+        });
+    }
+    else if ((result.completion == PeerStopCompletion::Stopped ||
+              result.completion == PeerStopCompletion::ForcedStop) &&
+             ctx_.scenario == nullptr && !participants_.has_post_start_virtual_ecu() && ctx_.check.time_lock.locked)
+    {
+        detached_for_no_virtual_ecus =
+            TimeCommandsAccess::try_detach_for_no_virtual_ecus(ctx_.commands, error);
     }
     RunControlsAccess::finish_peer_stop(ctx_.controls);
 
     // Publish only committed results. A failed observer cannot change a completion to HandedOver.
-    std::exception_ptr error;
     if (run.exit)
     {
         participants_.emit_child_exit(run, error);
@@ -385,6 +405,7 @@ void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
     {
         std::rethrow_exception(error);
     }
+    return detached_for_no_virtual_ecus;
 }
 
 RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silkit::HubTransport* transport)
@@ -403,6 +424,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
     // first: a write to an ECU that has just gone fails its step, and the cause is the ECU.
     bool forScenario = false;
     bool forOptionalExit = false;
+    bool detachedForNoVirtualEcus = false;
     bool processFailed = false;
     bool leftSimulationFailure = false;
     bool initialCheck = true;
@@ -470,8 +492,17 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
         return !ctx_.plan.autonomous_batch_start || !is_operator ||
                TimeCommandsAccess::cancel_stop_sync(controller);
     };
-    watch.interrupted = [this, &forScenario, &forOptionalExit, &watch, &observe_left,
-                         &interrupt_pending, &watch_exception] {
+    watch.interrupted = [this, &forScenario, &forOptionalExit, &detachedForNoVirtualEcus, &processFailed,
+                         &watch, &observe_left, &interrupt_pending, &watch_exception] {
+        if (detachedForNoVirtualEcus)
+        {
+            if (processFailed || watch.failed() || observe_left())
+            {
+                return false;
+            }
+            forOptionalExit = true;
+            return true;
+        }
         if (interrupt_pending())
         {
             if (ctx_.plan.autonomous_batch_start && (watch.failed() || observe_left()))
@@ -667,7 +698,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                 if (step.completed_outcome)
                 {
                     processFailed = step.completed_outcome->completion == PeerStopCompletion::Failed;
-                    complete_peer_stop(step, controller);
+                    if (complete_peer_stop(step, controller))
+                    {
+                        detachedForNoVirtualEcus = true;
+                    }
                     return processFailed;
                 }
             }
@@ -793,7 +827,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     if (step.completed_outcome)
                     {
                         processFailed = step.completed_outcome->completion == PeerStopCompletion::Failed;
-                        complete_peer_stop(step, controller);
+                        if (complete_peer_stop(step, controller))
+                        {
+                            detachedForNoVirtualEcus = true;
+                        }
                         return processFailed;
                     }
                     if (!step.failed_peer.empty())
@@ -1277,7 +1314,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
         [] { return std::chrono::steady_clock::now(); },
     };
     target.wait_until_finished = [this, &controller, &wait, &stopping, &initialCheck,
-                                  &seenGateWake, &interrupt_pending, controller_running,
+                                  &seenGateWake, &interrupt_pending, &detachedForNoVirtualEcus, controller_running,
                                   &observe_left, global_stop_claimed](std::chrono::milliseconds timeout) {
         if (stopping)
         {
@@ -1332,8 +1369,9 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                 }
             }
             return controller.wait_until_finished(wait_timeout, [this, &observe_left, &seenGateWake,
-                                                                 &interrupt_pending, peer_ops] {
-                if (interrupt_pending() ||
+                                                                 &interrupt_pending, &detachedForNoVirtualEcus,
+                                                                 peer_ops] {
+                if (detachedForNoVirtualEcus || interrupt_pending() ||
                     TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake ||
                     (peer_ops && RunControlsAccess::has_pending_peer_op(ctx_.controls)) ||
                     (peer_ops && participants_.should_close_for_optional_exit() &&
