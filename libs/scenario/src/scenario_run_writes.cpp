@@ -1124,12 +1124,17 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
         const ScenarioWrite& w = write.writes[i];
         const ScenarioVariable& v = scenario_.variables[w.variable];
         out.push_back(control::PeerWrite{scenario_.participants[v.participant].name, v.name, w.value});
+    }
+    // A port interrupted before dispatch has no ticket and must leave no timeline point.
+    write.ticket = port_.write(std::move(out), write.at);
+    for (std::size_t i = 0; i < write.writes.size(); ++i)
+    {
+        const ScenarioWrite& w = write.writes[i];
         write.sent.push_back(record_ != nullptr
                                  ? record_->written(write.grid ? TimelineRecord::kNoStep : write.step, w.variable, write.at, w.value,
                                                     write.motion.has_value() || write.grid, write.bases[i])
                                  : std::nullopt);
     }
-    write.ticket = port_.write(std::move(out), write.at);
     if (!write.grid && write.step < run_.steps.size())
     {
         run_.steps[write.step].issued = true;

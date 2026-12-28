@@ -34,6 +34,7 @@
 namespace vehicle_sil::runner::detail {
 
 class RunScenarioCanBridge;
+class ScenarioHubPort;
 
 /// The scenario of a run. Every call but end() and over() is made only in a run with a scenario
 /// (RunContext::scenario is not null), or does nothing without one (start(), finish()).
@@ -126,8 +127,6 @@ public:
     [[nodiscard]] bool can_handover() const noexcept { return can_handover_; }
 
 private:
-    class HubPort;
-
     struct BufferedEvent
     {
         std::string participant;
@@ -193,7 +192,7 @@ private:
     /// Per participant of the configuration: its place among ScenarioEngine::extra_participants()
     /// (set in begin() before the scenario thread starts).
     std::vector<std::optional<std::size_t>> extra_places_;
-    std::unique_ptr<HubPort> port_;
+    std::unique_ptr<ScenarioHubPort> port_;
     /// run --timeline: what the engine notes (made in begin(), before the engine). Touched as
     /// engine_ is: the engine fills it; finish() gives it to the outcome.
     std::shared_ptr<scenario::TimelineRecord> record_;
