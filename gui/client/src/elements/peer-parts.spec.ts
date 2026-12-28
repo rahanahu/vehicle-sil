@@ -4,8 +4,10 @@ import {
   ActionError,
   type PeerStartResult,
   type PeerStopResult,
+  type VariableInfo,
   type VariablePeer,
 } from '../index';
+import type { SessionView } from '../low';
 import { fakeFront, ok, refused, viewOf, type FakeFront } from './fake-front';
 import { snapshotPeerTarget } from './target-pin';
 import { scope } from './test-scope';
@@ -20,6 +22,33 @@ function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+function setRunningSession(front: FakeFront, run_id = '1'): void {
+  front.cells.status.patch({
+    link: 'online',
+    run: 'running',
+    run_id,
+    target: { instance: 'inst-1', run_id },
+  });
+  front.cells.session.set({
+    id: run_id,
+    state: 'running',
+    launcher: {
+      running: true,
+      mode: 'cold',
+      processAlive: true,
+      exitCode: null,
+      signal: null,
+      silentSeconds: null,
+    },
+    participants: [],
+    check: null,
+    stopRequests: 0,
+    result: null,
+    lastCommand: null,
+    launcherState: { paused: false, paused_at_ns: null, time_epoch: 1, holding: false },
+  } as unknown as SessionView);
 }
 
 function setLivePeers(front: FakeFront, peers: readonly VariablePeer[], run_id = '1'): void {
@@ -37,6 +66,22 @@ function setLivePeers(front: FakeFront, peers: readonly VariablePeer[], run_id =
   });
 }
 
+function boolInputInfo(name: string): VariableInfo {
+  return {
+    name,
+    type: 'bool',
+    role: 'input',
+    writable: true,
+    builtin: false,
+    unit: '',
+    description: '',
+    min: null,
+    max: null,
+    step: null,
+    enum: null,
+  };
+}
+
 afterEach(() => {
   document.body.replaceChildren();
 });
@@ -44,12 +89,7 @@ afterEach(() => {
 describe('<vsil-peer-controls>', () => {
   it('discards mouse and Space presses held across a same-name peer restart, and accepts a fresh press on the new generation', async () => {
     const front = fakeFront();
-    front.cells.status.patch({
-      link: 'online',
-      run: 'running',
-      run_id: '1',
-      target: { instance: 'inst-1', run_id: '1' },
-    });
+    setRunningSession(front);
     setLivePeers(front, [
       {
         name: 'Brake',
@@ -134,12 +174,7 @@ describe('<vsil-peer-controls>', () => {
 
   it('suppresses in-flight double-click spam, re-enables immediately after HTTP 200, supports reset/keep/explicit modes and refused/unknown diagnostics, and disables during scenario while keeping global Stop active', async () => {
     const front = fakeFront();
-    front.cells.status.patch({
-      link: 'online',
-      run: 'running',
-      run_id: '1',
-      target: { instance: 'inst-1', run_id: '1' },
-    });
+    setRunningSession(front);
     setLivePeers(front, [
       {
         name: 'Brake',
@@ -307,12 +342,7 @@ describe('<vsil-peer-controls>', () => {
 
   it('pins peer incarnation across press->release on <vsil-write> and <vsil-switch> so restarted peer gets 0 stale writes', async () => {
     const front = fakeFront();
-    front.cells.status.patch({
-      link: 'online',
-      run: 'running',
-      run_id: '1',
-      target: { instance: 'inst-1', run_id: '1' },
-    });
+    setRunningSession(front);
     setLivePeers(front, [
       {
         name: 'Brake',
@@ -333,7 +363,9 @@ describe('<vsil-peer-controls>', () => {
     await settle();
 
     front.variableMap.get('Brake.level')!.cell.set(viewOf({ value: 40, text: '40' }));
-    front.variableMap.get('Brake.flag')!.cell.set(viewOf({ value: false, text: 'false' }));
+    front.variableMap
+      .get('Brake.flag')!
+      .cell.set(viewOf({ value: false, text: 'false', info: boolInputInfo('flag') }));
     await settle();
 
     const writeBtn = writeEl.querySelector('button')!;
