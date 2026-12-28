@@ -948,9 +948,11 @@ jobs:
           fi
           python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}" || exit $?
           # CTest can truncate a passing batch's JUnit output before the last startup records.
-          startup_log=build/windows-mingw-release/Testing/Temporary/LastTest.log
-          if [ ! -s "$startup_log" ]; then
-            startup_log=build/logs/ci-windows-mingw-release.junit.xml
+          startup_log=build/logs/ci-windows-mingw-release.junit.xml
+          last_test=build/windows-mingw-release/Testing/Temporary/LastTest.log
+          build_log=build/logs/ci-windows-mingw-release-build.log
+          if [ -f "$build_log" ] && [ -s "$last_test" ] && [ "$last_test" -nt "$build_log" ]; then
+            startup_log=$last_test
           fi
           LC_ALL=C grep -aoE 'startup rechecked (static-ok|static-ng|dynamic|can-boundary|can-ring-ok|can-ring-ng|availability-now|availability-delayed) probe_us=[0-9]+,[0-9]+ ready_us=(-1|[0-9]+) seen_us=[0-9]+ counts=[0-9]+,[0-9]+' \
             "$startup_log" | head -n 8 || true

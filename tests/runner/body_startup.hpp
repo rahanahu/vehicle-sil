@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <iomanip>
 #include <memory>
 #include <mutex>
@@ -29,12 +30,18 @@
 
 namespace vehicle_sil::runner::test::run_support {
 
-inline bool wait_settled_pause(const SimulationController& controller, SimTime expected_now)
+inline bool wait_settled_pause(const SimulationController& controller, SimTime expected_now,
+                               const std::function<void()>& pending = {})
 {
     return vehicle_sil::unit::eventually(
         [&] {
             const TimeState s = controller.time_state();
-            return s.now == expected_now && s.settled_paused() && (!s.pause_target || *s.pause_target <= s.now);
+            const bool settled = s.now == expected_now && s.settled_paused() && (!s.pause_target || *s.pause_target <= s.now);
+            if (!settled && pending)
+            {
+                pending();
+            }
+            return settled;
         },
         vehicle_sil::test::scaled_timeout(std::chrono::seconds(15)));
 }
@@ -117,44 +124,7 @@ public:
         std::mutex failure_mutex;
         std::exception_ptr first;
 
-        // Called in the failing thread, before unwinding can wait for another start() or destroy
-        // its state. A controller timeout can itself be waiting for the window to return.
-        const auto failed = [&](const char* source) noexcept {
-            const std::lock_guard lock(failure_mutex);
-            const auto error = std::current_exception();
-            const bool primary = !first;
-            if (primary)
-            {
-                first = error;
-                int step0 = -1;
-                try
-                {
-                    step0 = controller_.time_state().stepped;
-                }
-                catch (...)
-                {
-                }
-                std::fprintf(stderr, "FAIL startup %s %s %s step0=%d at_us=%lld cancelled_us=%lld\n",
-                             source, id_, stage.load(), step0, elapsed(origin_), cancelled_us.load());
-                std::fflush(stderr);
-            }
-            try
-            {
-                std::rethrow_exception(error);
-            }
-            catch (const std::exception& e)
-            {
-                std::fprintf(stderr, "startup %s exception: %s\n", source, e.what());
-            }
-            catch (...)
-            {
-                std::fprintf(stderr, "startup exception: unknown\n");
-            }
-            std::fflush(stderr);
-            if (!primary)
-            {
-                return;
-            }
+        const auto detail = [&]() noexcept {
             try
             {
                 const auto link = transport_.link("Body");
@@ -195,6 +165,49 @@ public:
                 std::fprintf(stderr, "startup detail unavailable\n");
             }
             std::fflush(stderr);
+        };
+
+        // Capture before joining. start() may be waiting for the window while another participant
+        // throws, so report the first observation without claiming an order of underlying failures.
+        const auto failed = [&](const char* source) noexcept {
+            const auto caught = elapsed(origin_);
+            const auto point = stage.load();
+            const auto error = std::current_exception();
+            const std::lock_guard lock(failure_mutex);
+            const bool primary = !first;
+            if (primary)
+            {
+                first = error;
+                int step0 = -1;
+                try
+                {
+                    step0 = controller_.time_state().stepped;
+                }
+                catch (...)
+                {
+                    // The exception still has to be reported when the snapshot is unavailable.
+                }
+                std::fprintf(stderr, "FAIL startup %s %s %s step0=%d first-catch-us=%lld cancelled_us=%lld\n",
+                             source, id_, point, step0, caught, cancelled_us.load());
+                std::fflush(stderr);
+            }
+            try
+            {
+                std::rethrow_exception(error);
+            }
+            catch (const std::exception& e)
+            {
+                std::fprintf(stderr, "startup %s caught_us=%lld exception: %s\n", source, caught, e.what());
+            }
+            catch (...)
+            {
+                std::fprintf(stderr, "startup %s caught_us=%lld exception: unknown\n", source, caught);
+            }
+            std::fflush(stderr);
+            if (primary)
+            {
+                detail();
+            }
         };
 
         if (static_outcome)
@@ -253,6 +266,7 @@ public:
             });
         }
 
+        std::exception_ptr controller_error;
         std::vector<std::jthread> starters;
         try
         {
@@ -271,13 +285,27 @@ public:
             }
             controller_.start(timeout);
             running_us = elapsed(origin_);
-            CHECK(cancelled_us < 0);
         }
         catch (...)
         {
+            controller_error = std::current_exception();
             failed("controller");
         }
         starters.clear();
+
+        // The enclosing CTest timeout can expire before an existing scaled wait. Take just one
+        // snapshot from those predicates, without adding another wait or changing their decision.
+        const auto progress_at = Clock::now() + vehicle_sil::test::scaled_timeout(10s);
+        bool reported = false;
+        const auto pending = [&] {
+            if (!reported && Clock::now() >= progress_at)
+            {
+                reported = true;
+                std::fprintf(stderr, "startup pending %s %s at_us=%lld\n", id_, stage.load(), elapsed(origin_));
+                std::fflush(stderr);
+                detail();
+            }
+        };
         if (!first && !static_outcome)
         {
             // Dynamic scenarios start the controller first. Keep the original post-start wait.
@@ -287,7 +315,12 @@ public:
                 CHECK(unit::eventually([&] {
                     const auto link = transport_.link("Body");
                     same_ready = link && link->incarnation == expected;
-                    return link && link->state == control_silkit::LinkState::Connected && link->ready;
+                    const bool ready = link && link->state == control_silkit::LinkState::Connected && link->ready;
+                    if (!ready)
+                    {
+                        pending();
+                    }
+                    return ready;
                 }, vehicle_sil::test::scaled_timeout(15s)));
                 ready_us = elapsed(origin_);
             }
@@ -303,6 +336,7 @@ public:
             {
                 if (static_outcome)
                 {
+                    CHECK(cancelled_us < 0);
                     stage = "scenario.start";
                     scenario.start(controller_, *static_outcome);
                     stage = "scenario-completion";
@@ -314,6 +348,7 @@ public:
                             {
                                 return true;
                             }
+                            pending();
                             (void)scenario.wait_for_completion(gen, 50ms);
                             return scenario.over();
                         },
@@ -324,7 +359,7 @@ public:
                     stage = "scenario.start_dynamic";
                     scenario.start_dynamic(controller_, transport_);
                     stage = "initial-pause";
-                    CHECK(wait_settled_pause(controller_, SimTime{}));
+                    CHECK(wait_settled_pause(controller_, SimTime{}, pending));
                 }
             }
             catch (...)
@@ -339,6 +374,12 @@ public:
             for (auto* runtime : runtimes)
             {
                 runtime->stop("start failed");
+            }
+            if (controller_error && cancelled_us >= 0)
+            {
+                std::fprintf(stderr, "startup rethrow controller after window cancellation at_us=%lld "
+                                     "(throw order unknown)\n", cancelled_us.load());
+                std::rethrow_exception(controller_error);
             }
             std::rethrow_exception(first);
         }
