@@ -228,10 +228,8 @@ bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expe
     return true;
 }
 
-} // namespace
-
-IndividualStartPreparation prepare_individual_start(const IndividualStartRequest& request,
-                                                    const IndividualStartOptions& options)
+IndividualStartPreparation prepare_start(const IndividualStartRequest& request, const IndividualStartOptions& options,
+                                         bool mid_run)
 {
     std::vector<Finding> findings;
     const std::string launcher_ver =
@@ -439,6 +437,15 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
                     break;
                 }
             }
+        }
+        // An already accepted definition is itself the Run's approval. Never fall back to
+        // opening a new file without an explicit approval if the requested path no longer matches.
+        if (mid_run && (!fixed_origin || fixed_origin->sha256.empty()) &&
+            (!request.expected_peer_resolved_path || request.expected_peer_resolved_path->empty() ||
+             !request.expected_peer_sha256 || request.expected_peer_sha256->empty()))
+        {
+            add_error(findings, "peer-version-mismatch", "confirm the peer definition path and version before adding it");
+            return finish_rejected(std::move(findings));
         }
         if (fixed_origin != nullptr)
         {
@@ -780,6 +787,14 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     return out;
 }
 
+} // namespace
+
+IndividualStartPreparation prepare_individual_start(const IndividualStartRequest& request,
+                                                    const IndividualStartOptions& options)
+{
+    return prepare_start(request, options, /*mid_run=*/false);
+}
+
 IndividualRevalidationResult revalidate_prepared_individual_start(const PreparedIndividualPeer& prepared,
                                                                   const IndividualRevalidationContext& ctx)
 {
@@ -964,11 +979,6 @@ IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartReque
         {
             add_error(findings, "run-changed", "adding a peer definition requires an active Run and its bus table");
         }
-        else if (!request.expected_peer_resolved_path || request.expected_peer_resolved_path->empty() ||
-                 !request.expected_peer_sha256 || request.expected_peer_sha256->empty())
-        {
-            add_error(findings, "peer-version-mismatch", "confirm the peer definition path and version before adding it");
-        }
         else
         {
             const auto& buses = request.run_config->networks;
@@ -991,7 +1001,7 @@ IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartReque
     {
         request.required_features.emplace_back(ecu_executable::kFeatureAutonomousLateJoin);
     }
-    auto result = prepare_individual_start(request, options);
+    auto result = prepare_start(request, options, /*mid_run=*/true);
     if (result.ready() && !result.prepared->is_registered)
     {
         // Runner commits this obligation only after the new process has joined. Keep the

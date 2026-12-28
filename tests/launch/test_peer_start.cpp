@@ -1947,6 +1947,16 @@ TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
     history.front() = origin;
     CHECK(start.before_spawn().ok);
     CHECK_EQ(spy.calls, std::size_t{1});
+
+    // Restarting the original standalone peer already carries the Run's approved definition.
+    req.expected_peer_resolved_path.reset();
+    req.expected_peer_sha256.reset();
+    req.unregistered_history = history;
+    fs::remove(path);
+    auto restart = prepare_mid_run_individual_start(req, opts);
+    CHECK(restart.ready());
+    CHECK(restart.prepared->effective_participant.required);
+    CHECK_EQ(spy.calls, std::size_t{2});
 }
 
 TEST_CASE(peer_start_initial_inputs_parity_with_control_agent_and_mapped_schema)
