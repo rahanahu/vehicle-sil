@@ -252,7 +252,8 @@ class _DirectRecord:
     force_kill_attempted: bool = False
     force_kill_succeeded: bool | None = None
     retryable: bool = False
-    retry_task: asyncio.Task[bool] | None = None
+    retry_task: asyncio.Task[None] | None = None
+    retry_handle: DirectXlStopHandle | None = None
     exit_code: int | None = None
     terminal_reason: str | None = None
     error: str | None = None
@@ -584,22 +585,26 @@ class DirectXlOwner:
         proc = record.proc
         assert proc is not None and record.retryable and record.retry_task is None
         handle = DirectXlStopHandle(self, record.target_id, record=record)
-        record.retryable = False  # Claim before task registration, which can reenter the owner.
+        # Publish the new attempt before registration, which can reenter the owner.
+        record.retryable, record.retry_handle = False, handle
+        delivered = False
 
-        async def deliver() -> bool:
+        async def deliver() -> None:
+            nonlocal delivered
             budget = self._kill_budget(record)
             if record.proc is not proc or delivery.has_exited(proc):
-                return False
+                return
             end = asyncio.get_running_loop().time() + budget
+            # Cancellation of the subsequent exit wait cannot undo delivery.
             delivered = await delivery.kill_tree_bounded(proc, timeout_s=budget)
             record.force_kill_succeeded = bool(record.force_kill_succeeded or delivered)
             if not delivery.has_exited(proc) and (delivered or delivery.os_process_gone(proc)):
                 floor = 0.0 if delivered else 0.2
                 await process.wait_bounded(proc, max(floor, end - asyncio.get_running_loop().time()))
-            return delivered
 
-        def finish(task: asyncio.Task[bool] | None) -> None:
-            delivered = task is not None and not task.cancelled() and task.exception() is None and task.result()
+        def finish(task: asyncio.Task[None] | None) -> None:
+            if task is not None and not task.cancelled():
+                task.exception()
             record.retry_task = None
             if not delivery.has_exited(proc):
                 record.retryable = True
@@ -730,6 +735,8 @@ class DirectXlOwner:
         if (r := self._records_by_target.get(target_id)) is None:
             entry = self._settled_by_target.get(target_id)
             return entry[1] if entry else self._unmatched_stop_result(target_id)
+        if r.retry_handle is not None and not r.proc_exited():
+            return await r.retry_handle.wait(checked)
         return await DirectXlStopHandle(self, target_id, record=r).wait(checked)
 
     @contextlib.contextmanager
@@ -947,7 +954,7 @@ class DirectXlOwner:
         self._reconcile_force_kill(record)
         if record.stop_delivery == "spawn-pending":
             record.stop_delivery = "already-ending"
-        record.proc, record.retryable = None, False
+        record.proc, record.retryable, record.retry_handle = None, False, None
         self._classify_terminal(record)
         record.released = True
         if self._records_by_target.get(record.target_id) is record:

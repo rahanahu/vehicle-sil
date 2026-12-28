@@ -594,6 +594,7 @@ def test_retry_delivery_failure_allows_next_explicit_stop(children, monkeypatch,
             failed = owner.begin_stop(handle.target)
             result = await failed.wait(1)
         assert (result.request, result.release) == ("failed", "remaining")
+        assert await owner.observe(handle.target, timeout_s=0) == result
         assert len(calls) == int(failure in ("error", "refused"))
         assert handle.snapshot().allowed_stop
         with pytest.raises(Refused):
@@ -608,6 +609,99 @@ def test_retry_delivery_failure_allows_next_explicit_stop(children, monkeypatch,
         monkeypatch.setattr(delivery, "kill_tree", kill)
         assert (await owner.stop(handle.target, timeout_s=2)).release == "released"
         assert await failed.wait() == result
+        assert owner.reserve_bridge([A]).keys == {A.channel_key}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("request_status", ["sent", "failed"])
+def test_observe_latest_failed_retry_after_prior_delivery(children, monkeypatch, request_status):
+    async def run():
+        now = 0.0
+        ready, resume = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        def changed():
+            if (snap := owner.snapshot("D1")) and snap.allowed_stop and snap.stop_requested:
+                ready.set()
+
+        async def deliver(proc, timeout_s):
+            nonlocal now
+            calls.append(proc)
+            if len(calls) == 1:
+                now += timeout_s  # Exhaust the first exit wait without ending the child.
+                return True
+            if len(calls) == 3:
+                await resume.wait()
+            return False
+
+        monkeypatch.setattr(delivery, "kill_tree_bounded", deliver)
+        owner = make_owner(children, clock=lambda: now, on_state_changed=changed)
+        child = owner.start(ROW, "child", A)
+        assert await child.wait_ready(2)
+        if request_status == "failed":
+            children[0].stdin = None  # Preserve a failed cooperative request at exit.
+        first = owner.begin_stop(child.target, hurry_grace_s=0)
+        await asyncio.wait_for(ready.wait(), 2)
+        assert (await first.wait(0)).force_kill_succeeded is True
+
+        assert owner.request_stop(child.target)
+        observed = await asyncio.wait_for(owner.observe(child.target), 2)
+        assert (observed.request, observed.release, observed.reason, observed.force_kill_succeeded) == (
+            "failed", "remaining", "force-kill-failed", True,
+        )
+        assert await owner.observe(child.target, timeout_s=0) == observed
+        assert child.snapshot().allowed_stop and owner.reserved_channels() == {A.channel_key}
+
+        retry = owner.begin_stop(child.target)
+        assert (await owner.observe(child.target, timeout_s=0)).release == "unknown"
+        resume.set()
+        assert await asyncio.wait_for(owner.observe(child.target), 2) == await retry.wait(0) == observed
+        assert calls == children * 3
+
+        children[0].finish(1 if process.WINDOWS else -9)
+        terminal = await owner.observe(child.target, timeout_s=2)
+        assert terminal == await first.wait(0)
+        assert terminal.request == request_status
+        assert (terminal.release, terminal.reason, terminal.force_kill_succeeded) == ("released", "force-stopped", True)
+        assert await retry.wait(0) == observed
+        assert owner.reserve_bridge([A]).keys == {A.channel_key}
+
+    asyncio.run(run())
+
+
+def test_cancel_exit_wait_after_retry_delivery_keeps_success(children, monkeypatch):
+    async def run():
+        ready = asyncio.Event()
+        calls = []
+
+        def changed():
+            if (snap := owner.snapshot("D1")) and snap.allowed_stop and snap.force_kill_succeeded:
+                ready.set()
+
+        owner = make_owner(children, on_state_changed=changed)
+        child = owner.start(ROW, "child", A)
+        assert await child.wait_ready(2)
+        assert (await owner.begin_stop(child.target, hurry_grace_s=0).wait(2)).release == "remaining"
+
+        async def cancel_wait(proc, seconds):
+            calls.append(proc)
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(delivery, "kill_tree", lambda proc: True)
+            patch.setattr(process, "wait_bounded", cancel_wait)
+            retry = owner.begin_stop(child.target)
+            await asyncio.wait_for(ready.wait(), 2)
+        assert calls == children and owner.reserved_channels() == {A.channel_key}
+        result = await retry.wait(0)
+        assert (result.request, result.release, result.reason, result.force_kill_succeeded) == (
+            "sent", "unknown", "release-timeout", True,
+        )
+        assert await owner.observe(child.target, timeout_s=0) == result
+        children[0].finish(0)
+        terminal = await retry.wait(2)
+        assert (terminal.release, terminal.reason, terminal.force_kill_succeeded) == ("released", "stopped", False)
         assert owner.reserve_bridge([A]).keys == {A.channel_key}
 
     asyncio.run(run())
