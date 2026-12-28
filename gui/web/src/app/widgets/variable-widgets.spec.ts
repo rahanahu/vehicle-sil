@@ -325,6 +325,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) => ({ ...v })),
           },
           {
@@ -357,6 +359,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),
@@ -410,6 +414,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) => ({ ...v })),
           },
         ],
@@ -435,6 +441,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),
