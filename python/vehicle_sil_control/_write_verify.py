@@ -335,32 +335,24 @@ def _check_targets_and_done(
     return None
 
 
-def verify_write_operation(
+def _verify_operation_common(
     raw_reply: Any,
     op: OperationLike,
     *,
     expected_seq: int,
     sent_request: Any,
     peer_write_counts: Mapping[str, int],
-    stage: Literal["queued", "done"],
+    op_label: str,
     prev_applied: Optional[Mapping[str, TargetLike]] = None,
     applied_window: Optional[AppliedTimeWindow] = None,
-) -> OperationCheck:
-    """Verify an `Operation` reply against the original sent `WriteRequest` and stage contract.
-
-    Returns an `OperationCheck`:
-    - `own_operation=False` when `seq` or `Operation.request` does not match the sent request
-      (callers MUST NOT overwrite `last_op` with a foreign operation).
-    - `outcome="ok"` when the stage succeeded completely.
-    - `outcome="reported"` when the server reported one or more failing target statuses.
-    - `outcome="unknown"` when the reply is structurally inconsistent or violates applied-time rules.
-    """
+) -> Optional[OperationCheck]:
+    """Validate `seq`, `request` match, raw target statuses, and structural target/done invariants."""
     if op.seq != expected_seq:
         return OperationCheck(
             ok=False,
             own_operation=False,
             outcome="unknown",
-            message=f"received Operation for seq {op.seq}, expected seq {expected_seq}",
+            message=f"received {op_label} for seq {op.seq}, expected seq {expected_seq}",
             reason="seq-mismatch",
         )
     if not raw_reply.HasField("request"):
@@ -368,7 +360,7 @@ def verify_write_operation(
             ok=False,
             own_operation=False,
             outcome="unknown",
-            message=f"operation {expected_seq} reply omitted request payload",
+            message=f"{op_label} for seq {expected_seq} omitted request payload",
             reason="request-mismatch",
         )
     req_err = requests_match(sent_request, raw_reply.request)
@@ -377,7 +369,7 @@ def verify_write_operation(
             ok=False,
             own_operation=False,
             outcome="unknown",
-            message=f"operation {expected_seq} request mismatch: {req_err}",
+            message=f"{op_label} for seq {expected_seq} request mismatch: {req_err}",
             reason="request-mismatch",
         )
 
@@ -402,6 +394,41 @@ def verify_write_operation(
             message=struct_err,
             reason="inconsistent-operation",
         )
+    return None
+
+
+def verify_write_operation(
+    raw_reply: Any,
+    op: OperationLike,
+    *,
+    expected_seq: int,
+    sent_request: Any,
+    peer_write_counts: Mapping[str, int],
+    stage: Literal["queued", "done"],
+    prev_applied: Optional[Mapping[str, TargetLike]] = None,
+    applied_window: Optional[AppliedTimeWindow] = None,
+) -> OperationCheck:
+    """Verify an `Operation` reply against the original sent `WriteRequest` and stage contract.
+
+    Returns an `OperationCheck`:
+    - `own_operation=False` when `seq` or `Operation.request` does not match the sent request
+      (callers MUST NOT overwrite `last_op` with a foreign operation).
+    - `outcome="ok"` when the stage succeeded completely.
+    - `outcome="reported"` when the server reported one or more failing target statuses.
+    - `outcome="unknown"` when the reply is structurally inconsistent or violates applied-time rules.
+    """
+    common_err = _verify_operation_common(
+        raw_reply,
+        op,
+        expected_seq=expected_seq,
+        sent_request=sent_request,
+        peer_write_counts=peer_write_counts,
+        op_label="Operation",
+        prev_applied=prev_applied,
+        applied_window=applied_window,
+    )
+    if common_err is not None:
+        return common_err
 
     if stage == "queued":
         still_sent = [t for t in op.targets if t.status == "sent"]
@@ -446,6 +473,33 @@ def verify_write_operation(
             failed_targets=failed,
         )
     return OperationCheck(ok=True, own_operation=True, outcome="ok")
+
+
+def verify_intake_operation(
+    raw_reply: Any,
+    op: OperationLike,
+    *,
+    expected_seq: int,
+    sent_request: Any,
+    peer_write_counts: Mapping[str, int],
+) -> Optional[str]:
+    """Verify an immediate post-intake `Operation` snapshot returned in `WriteReply.operation`.
+
+    Checks exact `seq` and `request` match against `sent_request`, valid wire target statuses,
+    target completeness/uniqueness, per-target invariants (allowing open `"sent"` / `"queued"` /
+    `"disconnected"` and immediate terminal statuses like `"invalid"` / `"busy"` while forbidding
+    `applied_at` / `applied_writes` / `failed_write` on open statuses), and `done` consistency.
+    Returns `None` when valid, or an error string describing the protocol violation.
+    """
+    common_err = _verify_operation_common(
+        raw_reply,
+        op,
+        expected_seq=expected_seq,
+        sent_request=sent_request,
+        peer_write_counts=peer_write_counts,
+        op_label="WriteReply.operation",
+    )
+    return None if common_err is None else common_err.message
 
 
 def verify_low_operation_reply(

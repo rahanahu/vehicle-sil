@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         Variable,
         WriteError,
         WriteOutcome,
+        WriteReceipt,
         WriteStage,
         WriteValue,
     )
@@ -89,6 +90,7 @@ _CLIENT = [
     "Variable",
     "WriteError",
     "WriteOutcome",
+    "WriteReceipt",
     "WriteStage",
     "WriteValue",
 ]
