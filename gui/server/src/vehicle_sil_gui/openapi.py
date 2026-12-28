@@ -159,8 +159,8 @@ OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {
         "Run/peer state or capability conflict: `session-changed`, `not-running`, `scenario-running`, "
         "`step-in-progress`, `variables-not-ready`, `launcher-unsupported`, `already-active`, `peer-op-busy`, "
         "`unknown-participant`, `revalidation-failed`, `peer-op-refused` (`detail.mutated: false`), or post-dispatch "
-        "ambiguous/mutating outcomes `peer-start-failed`, `peer-start-reap-unconfirmed`, `peer-start-cancelled` "
-        "(`detail.mutated: true`; never auto-retried)."
+        "ambiguous/mutating outcomes `handed-over`, `peer-start-failed`, `peer-start-reap-unconfirmed`, "
+        "`peer-start-cancelled` (`detail.mutated: true`; never auto-retried)."
     ),
     ("startRunPeer", 502): (
         "Control Server transport failure (`peer-start-failed`; `detail.mutated: false` if closed before RPC "
@@ -182,7 +182,7 @@ OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {
         "Run/peer state or capability conflict: `session-changed`, `not-running`, `scenario-running`, "
         "`step-in-progress`, `variables-not-ready`, `launcher-unsupported`, `connection-mismatch`, "
         "`target-not-running`, `peer-op-busy`, `unknown-participant`, `peer-op-refused` (`detail.mutated: false`), "
-        "or post-dispatch ambiguous/mutating outcomes `peer-stop-failed`, `peer-stop-rejected`, "
+        "or post-dispatch ambiguous/mutating outcomes `handed-over`, `peer-stop-failed`, `peer-stop-rejected`, "
         "`peer-stop-cancelled` (`detail.mutated: true`; never auto-retried)."
     ),
     ("stopRunPeer", 502): (

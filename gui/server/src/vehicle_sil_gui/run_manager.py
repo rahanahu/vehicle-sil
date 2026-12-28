@@ -1191,7 +1191,7 @@ class RunManager:
         except BaseException:
             control.remove(credentials)
             raise
-        if req.requires_step0:
+        if req.requires_step0 or req.peer is not None:
             run.variables.requires_step0 = True
         passed_check: dict | None = None
         if run.session.staged:

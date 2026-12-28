@@ -386,6 +386,7 @@ def test_initial_single_peer_run_forwarding_and_once_refusal(tmp_path: Path) -> 
             })
             assert st == 200, started
             fake_run = gui.runtime.runs[-1]
+            await fake_run.started.wait()
             assert fake_run.spec.peer == "Engine"
             assert fake_run.spec.initial_inputs == {"engine.demand": 25.0, "ecu.connected": True}
             req_doc = yaml.safe_load(fake_run.spec.request.read_text(encoding="utf-8"))
@@ -393,6 +394,95 @@ def test_initial_single_peer_run_forwarding_and_once_refusal(tmp_path: Path) -> 
             _, sess = await gui.client.get("api/session")
             assert "peer" not in sess["session"]["intent"]
             assert "initial_inputs" not in sess["session"]["intent"]
+
+            # While still running, reset_from_current hits concurrency guard before reset guard.
+            st_busy, err_busy = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started["instance"], "run_id": started["run_id"]},
+                "reset_from_current": True,
+            })
+            assert (st_busy, err_busy["error"]["code"]) == (409, "already-running")
+            assert len(gui.runtime.runs) == 1
+
+            # After ending, reset_from_current refuses instead of mutating into a bulk launch.
+            await fake_run.finish(returncode=0)
+            st_rst1, err_rst1 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started["instance"], "run_id": started["run_id"]},
+                "reset_from_current": True,
+            })
+            assert (st_rst1, err_rst1["error"]["code"]) == (409, "reset-parameters-unavailable")
+            assert len(gui.runtime.runs) == 1
+
+            # Next valid operation: explicit single-peer start without initial_inputs or start_paused succeeds.
+            st2, started2 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started["instance"], "run_id": started["run_id"]},
+                "peer": "Engine",
+            })
+            assert st2 == 200, started2
+            fake_run2 = gui.runtime.runs[-1]
+            await fake_run2.started.wait()
+            assert len(gui.runtime.runs) == 2
+            assert fake_run2.spec.peer == "Engine"
+            assert fake_run2.spec.initial_inputs is None
+            req_doc2 = yaml.safe_load(fake_run2.spec.request.read_text(encoding="utf-8"))
+            assert "peer" not in req_doc2 and "initial_inputs" not in req_doc2
+            assert not req_doc2.get("start_paused")
+            _, sess2 = await gui.client.get("api/session")
+            assert "peer" not in sess2["session"]["intent"]
+            assert "initial_inputs" not in sess2["session"]["intent"]
+
+            # Ending peer-only run also blocks reset_from_current (no silent bulk launch).
+            await fake_run2.finish(returncode=0)
+            st_rst2, err_rst2 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started2["instance"], "run_id": started2["run_id"]},
+                "reset_from_current": True,
+            })
+            assert (st_rst2, err_rst2["error"]["code"]) == (409, "reset-parameters-unavailable")
+            assert len(gui.runtime.runs) == 2
+
+            # Adjacent path 1: explicit bulk run succeeds and its reset_from_current still succeeds.
+            st3, started3 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started2["instance"], "run_id": started2["run_id"]},
+            })
+            assert st3 == 200, started3
+            fake_run3 = gui.runtime.runs[-1]
+            await fake_run3.started.wait()
+            assert fake_run3.spec.peer is None
+            await fake_run3.finish(returncode=0)
+
+            st_rst3, started4 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started3["instance"], "run_id": started3["run_id"]},
+                "reset_from_current": True,
+            })
+            assert st_rst3 == 200, started4
+            fake_run4 = gui.runtime.runs[-1]
+            await fake_run4.started.wait()
+            assert fake_run4.spec.peer is None
+            assert len(gui.runtime.runs) == 4
+            await fake_run4.finish(returncode=0)
+
+            # Adjacent path 2: Step-0 run reset refusal remains preserved.
+            st5, started5 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started4["instance"], "run_id": started4["run_id"]},
+                "requires_step0": True,
+            })
+            assert st5 == 200, started5
+            fake_run5 = gui.runtime.runs[-1]
+            await fake_run5.started.wait()
+            await fake_run5.finish(returncode=0)
+            st_rst5, err_rst5 = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "if_current": {"instance": started5["instance"], "run_id": started5["run_id"]},
+                "reset_from_current": True,
+            })
+            assert (st_rst5, err_rst5["error"]["code"]) == (409, "reset-parameters-unavailable")
+            assert len(gui.runtime.runs) == 5
 
         # ServeRuntime: resident receives peer & initial_inputs on stdin; single-run --once refuses 409 launcher-unsupported.
         rt = ServeRuntime(FakeLauncher(), cwd=tmp_path)
@@ -580,6 +670,7 @@ def test_grpc_source_peer_control_rpc_and_error_mapping() -> None:
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "scenario", "scenario-running", 409, "scenario-running", False),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "unknown", "unknown-participant", 409, "unknown-participant", False),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "reval", "revalidation-failed", 409, "revalidation-failed", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "handed over", "handed-over", 409, "handed-over", True),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "failed", "peer-start-failed", 409, "peer-start-failed", True),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "reap", "peer-start-reap-unconfirmed", 409, "peer-start-reap-unconfirmed", True),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "generic", None, 409, "peer-op-refused", False),
@@ -599,10 +690,19 @@ def test_grpc_source_peer_control_rpc_and_error_mapping() -> None:
                 ), (grpc_code, reason)
                 assert secret_token not in str(exc.value)
 
+            # Next valid StartPeer after errors (including handed-over) still succeeds with 1 RPC.
+            before_ok_start = len(servicer.start_calls)
+            res_ok_start = await src.start_peer("Engine", {"engine.demand": 1.0}, timeout_s=5.0)
+            assert len(servicer.start_calls) == before_ok_start + 1
+            assert (res_ok_start.peer, res_ok_start.connection_id, res_ok_start.incarnation) == ("Engine", 7, "inc-7")
+
             stop_cases: list[tuple[Any, str, str | None, int, str, bool]] = [
                 (grpc_mod.StatusCode.PERMISSION_DENIED, "need admin", "admin-required", 403, "admin-required", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "busy", "peer-op-busy", 409, "peer-op-busy", False),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "mismatch", "connection-mismatch", 409, "connection-mismatch", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "unknown", "unknown-participant", 409, "unknown-participant", False),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "not running", "target-not-running", 409, "target-not-running", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "handed over", "handed-over", 409, "handed-over", True),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "stop failed", "peer-stop-failed", 409, "peer-stop-failed", True),
                 (grpc_mod.StatusCode.FAILED_PRECONDITION, "stop rejected", "peer-stop-rejected", 409, "peer-stop-rejected", True),
                 (grpc_mod.StatusCode.DEADLINE_EXCEEDED, "timed out", None, 504, "peer-stop-timeout", True),
@@ -618,6 +718,14 @@ def test_grpc_source_peer_control_rpc_and_error_mapping() -> None:
                 assert (exc.value.status_code, exc.value.code, exc.value.mutated) == (
                     exp_status, exp_code, exp_mutated,
                 ), (grpc_code, reason)
+
+            # Next valid StopPeer after errors (including handed-over) still succeeds with 1 RPC.
+            before_ok_stop = len(servicer.stop_calls)
+            res_ok_stop = await src.stop_peer("Engine", "inc-7", 7, timeout_s=5.0)
+            assert len(servicer.stop_calls) == before_ok_stop + 1
+            assert (res_ok_stop.peer, res_ok_stop.connection_id, res_ok_stop.incarnation, res_ok_stop.forced) == (
+                "Engine", 7, "inc-7", True,
+            )
         finally:
             await src.close()
 

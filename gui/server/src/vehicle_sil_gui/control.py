@@ -103,6 +103,7 @@ FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --contro
 INITIAL_CONTROL_FEATURE = "initial-control-v1"  # connection_id + opt-in StartCatalog on Watch
 PEER_CONTROL_FEATURE = "peer-control-v1"  # PingReply.features token for StartPeer / StopPeer
 _PEER_OP_MUTATED_PRECONDITION_REASONS = frozenset({
+    "handed-over",
     "peer-start-failed",
     "peer-start-reap-unconfirmed",
     "peer-stop-failed",

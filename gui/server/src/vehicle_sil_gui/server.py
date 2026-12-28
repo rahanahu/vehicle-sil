@@ -277,10 +277,13 @@ API_ROUTES: tuple[RouteSpec, ...] = (
               description=(
                   "Stops one participant pinned by exact `target: {peer, incarnation, connection_id}` via Control "
                   "Server `StopPeer` (requiring `peer-control-v1`; never auto-retried). Never mutates `kept_inputs` "
-                  "or `Recording`. Stale targets are rejected with `409 connection-mismatch` (`detail.mutated: false`); "
-                  "refused during an active scenario before handover (`409 scenario-running`, while global "
-                  "`POST /api/stop-session` remains available) or active `step-and-read` (`409 step-in-progress`). "
-                  "Ambiguous timeouts/cancellations/failures return `detail.mutated: true` without automatic resend."
+                  "or `Recording`. Stale targets against an active generation are rejected with `409 "
+                  "connection-mismatch`, already-stopped managed ECUs with `409 unknown-participant`, and "
+                  "still-tracked intake-exited or non-Running children with `409 target-not-running` "
+                  "(`detail.mutated: false`); refused during an active scenario before handover (`409 "
+                  "scenario-running`, while global `POST /api/stop-session` remains available) or active "
+                  "`step-and-read` (`409 step-in-progress`). Ambiguous timeouts/cancellations/handovers/failures "
+                  "(`handed-over`, etc.) return `detail.mutated: true` without automatic resend."
               )),
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",
               "Read the dashboard layout for a configuration file",
