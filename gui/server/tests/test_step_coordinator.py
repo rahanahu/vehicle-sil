@@ -988,6 +988,10 @@ def test_step_and_read_orphan_zero_ms_release_and_stage3_orphan() -> None:
 
 def test_step_and_read_timeout_504_and_shutdown_clean_exit() -> None:
     """Tests 504 step-timeout (mutated: true, operation attached) and clean shutdown waking active/orphan steps within 1s."""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from conftest import scaled
 
     async def scenario() -> None:
         sources: list[_StepSource] = []
@@ -1012,48 +1016,83 @@ def test_step_and_read_timeout_504_and_shutdown_clean_exit() -> None:
             assert detail["operation"]["seq"] == 1
             assert env.server.runs.step_coord.active_step is None
 
+            coord = env.server.runs.step_coord
+
+            @asynccontextmanager
+            async def accepted_step(
+                ms: int, epoch: int, timeout_ms: int, **fields: Any,
+            ) -> AsyncIterator[asyncio.Task[tuple[int, dict]]]:
+                # HTTP receipt can take arbitrarily many loop turns. Race actual dispatch against an early reply.
+                fake_run.time_commands.clear()
+                sent: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                send_time = fake_run.send_time
+
+                def observe(command: dict) -> bool:
+                    ok = send_time(command)
+                    if ok and not sent.done():
+                        sent.set_result(None)
+                    return ok
+
+                request = None
+                try:
+                    fake_run.send_time = observe  # type: ignore[method-assign]
+                    request = asyncio.create_task(env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {"instance": inst, "step_ms": ms, "timeout_ms": timeout_ms, **fields},
+                    ))
+                    await asyncio.wait({sent, request}, timeout=scaled(1.0), return_when=asyncio.FIRST_COMPLETED)
+                    assert not request.done(), request.result()
+                    assert sent.done(), f"step({ms}) was not sent"
+                    assert len(fake_run.time_commands) == 1, fake_run.time_commands
+                    cmd = fake_run.time_commands[0]
+                    assert cmd["command"] == "step" and cmd["ms"] == ms and cmd["if_time_epoch"] == epoch - 1, cmd
+                    assert type(cmd["id"]) is int and cmd["id"] > 0, cmd
+                    assert coord.is_command_id_in_flight(run_id, cmd["id"]), cmd
+                    _emit_command(fake_run, command="step", cmd_id=cmd["id"], accepted=True, time_epoch=epoch, ms=ms)
+                    yield request
+                    assert len(fake_run.time_commands) == 1, fake_run.time_commands
+                finally:
+                    fake_run.send_time = send_time  # type: ignore[method-assign]
+                    sent.cancel()
+                    if request is not None:
+                        request.cancel()
+                        await asyncio.gather(request, return_exceptions=True)
+
             # 2. Stage 8 overall deadline expiry on read_operation -> 504 step-timeout (mutated=True, operation attached)
-            fake_run.time_commands.clear()
             src.read_operation_entered = asyncio.Event()
             src.read_operation_gate = asyncio.Event()
-            t8_task = asyncio.create_task(
-                env.client.post(
-                    f"api/runs/{run_id}/step-and-read",
-                    {
-                        "instance": inst,
-                        "step_ms": 10,
-                        "writes": {"Engine": {"engine.throttle": 35}}, "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
-                        "timeout_ms": 120,
-                    },
-                )
-            )
-            await _wait_for(lambda: len(fake_run.time_commands) == 1)
-            _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=2, ms=10)
-            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
-            await src.read_operation_entered.wait()
-            c8, e8 = await t8_task
-            src.read_operation_gate.set()
-            src.read_operation_entered = None
-            src.read_operation_gate = None
-            assert c8 == 504 and e8["error"]["code"] == "step-timeout", (c8, e8)
-            assert e8["error"]["detail"]["mutated"] is True
-            assert e8["error"]["detail"]["operation"]["seq"] == 2
-            assert e8["error"]["detail"]["phase"] == "operation"
+            try:
+                async with accepted_step(
+                    ms=10, epoch=2, timeout_ms=120,
+                    writes={"Engine": {"engine.throttle": 35}},
+                    targets={"Engine": {"incarnation": "e1", "connection_id": 1}},
+                ) as t8_task:
+                    _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+                    async with asyncio.timeout(scaled(1.0)):
+                        c8, e8 = await t8_task
+                    assert c8 == 504 and e8["error"]["code"] == "step-timeout", (c8, e8)
+                    assert e8["error"]["detail"]["mutated"] is True
+                    assert e8["error"]["detail"]["operation"]["seq"] == 2
+                    assert e8["error"]["detail"]["phase"] == "operation"
+                    assert src.read_operation_entered.is_set() and 2 in src.read_operation_calls, src.read_operation_calls
+                    assert coord.active_step is None
+            finally:
+                src.read_operation_gate.set()
+                src.read_operation_entered = None
+                src.read_operation_gate = None
 
             # 3. Active step + begin_shutdown() wakes immediately with 503 shutting-down well within 1.0s
-            fake_run.time_commands.clear()
-            sh_task = asyncio.create_task(
-                env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 100, "timeout_ms": 60_000})
-            )
-            await _wait_for(lambda: len(fake_run.time_commands) == 1)
-            _emit_command(fake_run, command="step", cmd_id=fake_run.time_commands[0]["id"], accepted=True, time_epoch=3, ms=100)
-            await _wait_for(lambda: env.server.runs.step_coord.active_step is not None and env.server.runs.step_coord.active_step.stage == "wait-pause")
-
-            async with asyncio.timeout(1.0):
-                assert env.server.runs.begin_shutdown() is True
-                sh_code, sh_err = await sh_task
-            assert sh_code == 503 and sh_err["error"]["code"] == "shutting-down"
+            async with accepted_step(ms=100, epoch=3, timeout_ms=60_000) as sh_task:
+                await _wait_for(
+                    lambda: sh_task.done() or (coord.active_step is not None and coord.active_step.stage == "wait-pause")
+                )
+                assert not sh_task.done(), sh_task.result()
+                async with asyncio.timeout(1.0):
+                    assert env.server.runs.begin_shutdown() is True
+                    sh_code, sh_err = await sh_task
+            assert sh_code == 503 and sh_err["error"]["code"] == "shutting-down", (sh_code, sh_err)
             assert sh_err["error"]["detail"]["mutated"] is True
+            assert sh_err["error"]["detail"]["phase"] == "wait-pause"
             assert env.server.runs.step_coord.active_step is None
             await fake_run.finish()
 
