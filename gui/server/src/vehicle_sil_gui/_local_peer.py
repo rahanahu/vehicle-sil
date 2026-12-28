@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+import copy
+import math
 from typing import TYPE_CHECKING, Any
 
 from vehicle_sil_control.grpc_helpers import RUN_METADATA
 from vehicle_sil_control.protocol import validate_peer_name
 
 from .config_service import ConfigVersion, _canonical_inputs_path
+from .control import GrpcSource
 from .refusal import Refused
+from .runtime import ServeRunHandle, _serve_features
 
 if TYPE_CHECKING:
-    from .control import GrpcSource
     from .run_sink import Run
 
 
@@ -70,3 +74,43 @@ def build_local_peer_start(
     except (TypeError, ValueError) as exc:
         raise Refused(400, "invalid-field", str(exc), {"mutated": False}) from None
     return request
+
+
+async def prepare_local_peer_start(
+    resolve: Callable[[str, str, str], tuple[Run, GrpcSource]],
+    *,
+    instance: str,
+    session_id: str,
+    approved: ConfigVersion,
+    file: str,
+    sha256: str,
+    peer: str,
+    assignments: Mapping[str, str],
+    initial_inputs: Sequence[Any],
+    deadline: float,
+) -> tuple[GrpcSource, Any]:
+    """Return the pinned source and request for immediate dispatch under the original deadline."""
+    run, source = resolve(session_id, instance, "start_peer")
+    session = run.session
+    handle = run.handle
+    run_id = handle.run_id
+    if (not isinstance(source, GrpcSource) or not isinstance(handle, ServeRunHandle)
+            or "gui-operator-v1" not in _serve_features(handle._resident)):
+        raise Refused(409, "launcher-unsupported", "the launcher cannot designate a GUI Operator", {"mutated": False})
+
+    selected = dict(assignments)
+    inputs = copy.deepcopy(tuple(initial_inputs))
+    loop = asyncio.get_running_loop()
+    ping = await source._unary(source._stub.Ping, source._pb.PingRequest(), deadline - loop.time())
+    current, active = resolve(session_id, instance, "start_peer")
+    if (current is not run or active is not source or current.session is not session or session.id != session_id
+            or current.handle is not handle or handle.run_id != run_id or not handle.can_send()):
+        raise Refused(409, "run-changed", "the selected control run changed", {"mutated": False})
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise Refused(504, "peer-start-timeout", "the deadline expired before StartPeer", {"mutated": False})
+    request = build_local_peer_start(
+        run, source, ping, approved=approved, file=file, sha256=sha256, peer=peer,
+        assignments=selected, initial_inputs=inputs, timeout_ms=min(2**31 - 1, math.ceil(remaining * 1000)),
+    )
+    return source, request

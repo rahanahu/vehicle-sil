@@ -1,18 +1,20 @@
 """Local StartPeer translation with generated messages and no live transport."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fake_control import load
-from vehicle_sil_gui._local_peer import build_local_peer_start
+from vehicle_sil_gui._local_peer import build_local_peer_start, prepare_local_peer_start
 from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path
 from vehicle_sil_gui.control import GrpcSource, Library
 from vehicle_sil_gui.launcher import Launcher
 from vehicle_sil_gui.refusal import Refused
 from vehicle_sil_gui.run_sink import Run
+from vehicle_sil_gui.runtime_handle import ServeRunHandle, _Resident
 
 
 @pytest.fixture
@@ -98,3 +100,84 @@ def test_restart_rechecks_the_source_credentials_run_and_capabilities(selection,
         assert exc.value.code == code and exc.value.detail == {"mutated": False}
         assert build_local_peer_start(run, source, ping, **args) == first
     source._stub.StartPeer.assert_not_called()
+
+
+def test_ping_is_bound_to_the_original_selection_and_checked_again_before_start(selection):
+    run, source, ping, args = selection
+    resident = _Resident("sim.yaml", Mock(returncode=None), None, run.token)
+    resident.proc.stdin.is_closing.return_value = False
+    resident.hello = {"vehicle_sil_events": 4, "launcher": "child", "features": ["gui-operator-v1"]}
+    resident.execution_status = {"instance": "child", "status_rev": 1, "launcher_state": "running"}
+    resident.status_rev = 1
+    run.handle = ServeRunHandle(resident, command_id=1, on_finished=Mock())
+    run.handle._run_id = ping.run
+    resident.current_run = run.handle
+    args.pop("timeout_ms")
+    current = run
+    instance = "screen"
+
+    def resolve(session_id, expected_instance, action):
+        assert action == "start_peer"
+        if instance != expected_instance or current.session.id != session_id:
+            raise Refused(409, "session-changed", "changed", {"mutated": False})
+        return current, current.variables.source
+
+    async def start():
+        active, request = await prepare_local_peer_start(
+            resolve, instance="screen", session_id="screen-id", deadline=asyncio.get_running_loop().time() + 5,
+            **args,
+        )
+        active._stub.StartPeer(request)
+
+    source._unary = AsyncMock()
+    resident.hello["features"] = ["expect-xl-v1"]
+    with pytest.raises(Refused) as exc:
+        asyncio.run(start())
+    assert exc.value.code == "launcher-unsupported" and exc.value.detail == {"mutated": False}
+    source._unary.assert_not_awaited()
+    source._stub.StartPeer.assert_not_called()
+    resident.hello["features"] = ["gui-operator-v1"]
+    original_session = run.session
+    for change in ("instance", "session", "same-id", "run", "source", "handle", "credentials", "capability"):
+        async def interrupted(*_):
+            nonlocal current, instance
+            if change == "instance":
+                instance = "other"
+            if change == "session":
+                run.session.id = "other"
+            if change == "same-id":
+                run.session = SimpleNamespace(id="screen-id")
+            if change == "run":
+                current = replace(run)
+            if change == "source":
+                run.variables.source = Mock()
+            if change == "handle":
+                run.handle._run_id = "other"
+            if change == "credentials":
+                run.token = None
+            if change == "capability":
+                return source._pb.PingReply(run=ping.run, features=["peer-control-v1"])
+            return ping
+
+        source._unary = AsyncMock(side_effect=interrupted)
+        with pytest.raises(Refused) as exc:
+            asyncio.run(start())
+        assert exc.value.detail == {"mutated": False}
+        source._stub.StartPeer.assert_not_called()
+        source._unary.assert_awaited_once()
+        instance, current = "screen", run
+        run.session, run.token = original_session, resident.token
+        run.session.id, run.variables.source, run.handle._run_id = "screen-id", source, ping.run
+
+        async def accepted(*_):
+            args["assignments"]["can0"] = "changed"
+            return ping
+
+        args["assignments"]["can0"] = "vehicle"
+        source._unary = AsyncMock(side_effect=accepted)
+        asyncio.run(start())
+        source._unary.assert_awaited_once()
+        source._stub.StartPeer.assert_called_once()
+        sent = source._stub.StartPeer.call_args.args[0]
+        assert sent.local_definition.assignments[0].simulation_bus == "vehicle"
+        source._stub.StartPeer.reset_mock()
