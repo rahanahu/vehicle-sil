@@ -829,67 +829,45 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                         return paused_at.has_value();
                     },
                     "dynamic exclusion: wait paused #2");
-
-                control::SubscriptionOptions dyn2_sub_opts;
-                dyn2_sub_opts.peers = {"A"};
-                dyn2_sub_opts.values = false;
-                dyn2_sub_opts.events = false;
-                dyn2_sub_opts.operations = true;
-                auto dyn2_sub = h->subscribe(std::move(dyn2_sub_opts));
+                require(paused_at->time_since_epoch() % 10ms == 0ms,
+                        "dynamic exclusion: pause #2 must land on 10ms controller step boundary");
+                const std::optional<std::int64_t> u_before = try_int_value(*h, "A", "u");
+                const std::optional<std::int64_t> u_writes_before = try_int_value(*h, "A", "u_writes");
+                require(u_before == std::optional<std::int64_t>(9) && u_writes_before.has_value(),
+                        "dynamic exclusion: expected A.u=9 before dynamic scenario #2");
 
                 runner::DynamicScenarioRequest dyn2_req;
                 dyn2_req.command_id = 3;
                 dyn2_req.yaml = "vehicle_sil_scenario: 2\n"
                                 "steps:\n"
                                 "  - set: { A.u: 17 }\n"
-                                "  - at_ms: 20\n"
+                                "  - at_ms: 100\n"
                                 "    expect: { A.u: 17 }\n";
                 const runner::Command dyn2 = dctx.controls.submit_dynamic_scenario(dyn2_req, "api");
                 require(dyn2.accepted, "dynamic scenario #2 after peer op refused: " + dyn2.reason + " " + dyn2.message);
                 require(dctx.controls.state().scenario, "dynamic scenario #2 must be running before global stop");
 
-                // Synchronize on dynamic scenario #2's own unique write (distinct value A.u=17 and
-                // scheduled strictly after pause #2) being queued by A before issuing global Stop.
-                bool dyn2_write_queued = false;
-                const auto dyn2_deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
-                while (!dyn2_write_queued && std::chrono::steady_clock::now() < dyn2_deadline)
-                {
-                    for (const control::Update& upd : dyn2_sub->poll(0, 50ms))
-                    {
-                        const auto* op_upd = std::get_if<control::OperationUpdate>(&upd);
-                        if (op_upd == nullptr)
-                        {
-                            continue;
-                        }
-                        const control::OperationResult& op = op_upd->operation;
-                        if (op.request.client != runner::kScenarioClient || !op.request.at.has_value() ||
-                            *op.request.at <= *paused_at || op.request.writes.size() != 1)
-                        {
-                            continue;
-                        }
-                        const control::PeerWrite& w = op.request.writes[0];
-                        if (w.peer != "A" || w.name != "u" || w.value != control::Value{std::int64_t{17}})
-                        {
-                            continue;
-                        }
-                        require(op.targets.size() == 1 && op.targets[0].peer == "A",
-                                "dynamic scenario #2 write must target only A");
-                        const control::TargetStatus st = op.targets[0].status;
-                        if (st == control::TargetStatus::Queued)
-                        {
-                            dyn2_write_queued = true;
-                            break;
-                        }
-                        require(!control::is_final(st),
-                                "dynamic scenario #2 unique write settled unexpectedly before global stop: " +
-                                    op.targets[0].reason);
-                    }
-                }
-                dyn2_sub->close();
-                require(dyn2_write_queued,
-                        "timed out waiting for dynamic scenario #2 unique write (A.u=17) to be queued");
+                // Advance virtual time across origin (paused_at + 10ms) and step-0 write judgement
+                // (paused_at + 20ms), stopping in a settled pause strictly before step 1's expect
+                // at origin + 100ms (paused_at + 110ms), then read back A.u=17 before global Stop.
+                const std::int64_t paused_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(paused_at->time_since_epoch()).count();
+                const std::int64_t applied_pause_ms = paused_ms + 20;
+                step_and_wait_paused(dctx.controls, 20, applied_pause_ms,
+                                     "dynamic exclusion: advance dyn2 past initial write application");
+                const auto a_snap = h->latest("A");
+                require(a_snap != nullptr && a_snap->time >= *paused_at + 10ms &&
+                            a_snap->time <= *paused_at + 20ms,
+                        "dynamic scenario #2 applied snapshot must be in [origin, paused_before_stop]");
+                require(try_int_value(*h, "A", "u") == std::optional<std::int64_t>(17) &&
+                            try_int_value(*h, "A", "u_writes") == std::optional<std::int64_t>(*u_writes_before + 1),
+                        "dynamic scenario #2 unique write (A.u=17) must be applied before global stop");
+                const std::optional<SimTime> paused_before_stop = dctx.controls.time().wait_paused(0ms);
+                require(paused_before_stop.has_value() && *paused_before_stop == *paused_at + 20ms &&
+                            *paused_before_stop < *paused_at + 110ms,
+                        "simulation must remain paused before dynamic scenario #2 expect time");
                 require(dctx.controls.state().scenario,
-                        "dynamic scenario #2 must still be running after its initial write is queued");
+                        "dynamic scenario #2 must still be running after its initial write is applied");
 
                 dctx.stop();
             },
