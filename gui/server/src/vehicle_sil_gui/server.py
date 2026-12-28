@@ -168,8 +168,9 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "is required) without entering the launcher request file. Optional `expect_xl` maps each Vector XL "
                   "network in `connect` to its explicitly selected `[hw_type, hw_index, serial, hw_channel]` uint32 "
                   "4-tuple (required for every Vector XL run; missing, extra, stale, or mismatched pins are refused "
-                  "before reservation or dispatch with `409 selection-stale` and `detail.mutated: false`, and are "
-                  "omitted from `session.intent`). HTTP 200 returns "
+                  "before reservation or dispatch with `409 selection-stale` and `detail.mutated: false`, duplicate or "
+                  "already-reserved Vector XL channels are refused with `409 channel-in-use` and `detail.mutated: false`, "
+                  "and `expect_xl` is omitted from `session.intent`). HTTP 200 returns "
                   "`{instance, run_id}` as soon as the run is handed off; lifecycle, logs, variables, and the final "
                   "result arrive asynchronously on `/ws` (see `schemas/ws-server.schema.json`)."
               )),
