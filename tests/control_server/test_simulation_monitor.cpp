@@ -798,7 +798,7 @@ TEST_CASE(control_server_watch_does_not_leak_first_step_across_forget_peer_aba)
     }
 
     // Disconnect c1, forget_peer (unregistered -> generation resets to 1), reconnect c2 with
-    // identical incarnation, capture unobserved c2 snapshot, then latch 805 ms on c2.
+    // identical incarnation, and capture unobserved c2 snapshot before latching seq == 1.
     server.hub().agent_disconnected(c1);
     CHECK(server.hub().forget_peer("Engine"));
     const auto c2 = server.hub().agent_connected(hello, std::make_shared<NullLink>());
@@ -810,18 +810,8 @@ TEST_CASE(control_server_watch_does_not_leak_first_step_across_forget_peer_aba)
     CHECK_EQ(cached_c2.generation, std::uint64_t{1}); // ABA: same generation and incarnation as c1
     CHECK(!cached_c2.first_step.has_value());
 
-    server.hub().agent_values(c2, control::Snapshot{SimTime{} + 805ms, 1, {control::Value{100.0}}});
-
-    // Direct deterministic ABA proof: old c1 (same generation=1 and incarnation="same-inc",
-    // different connection_id) must NOT inherit c2's 805 ms; new c2 MUST refresh to 805 ms.
-    control_grpc::detail::refresh_unobserved_first_step(server.hub(), cached_c1);
-    CHECK(!cached_c1.first_step.has_value());
-    control_grpc::detail::refresh_unobserved_first_step(server.hub(), cached_c2);
-    CHECK(cached_c2.first_step.has_value());
-    CHECK_EQ(cached_c2.first_step->time_since_epoch().count(), std::int64_t{805'000'000});
-
-    // End-to-end Watch proof: any emitted c1 update stays unobserved, c2 observes 805 ms, and
-    // subsequent simulation_state transition matches ListPeers with no extra notification.
+    // Synchronize Watch before injecting seq == 1: observe c2 connected as unobserved (and verify
+    // any emitted c1 disconnect is also unobserved) so the test order is deterministic.
     bool saw_c2_connect = false;
     while (!saw_c2_connect)
     {
@@ -840,14 +830,25 @@ TEST_CASE(control_server_watch_does_not_leak_first_step_across_forget_peer_aba)
         {
             CHECK(u->peer().connected());
             CHECK(u->peer().incarnation() == "same-inc");
-            CHECK(u->peer().has_first_step_ns());
-            CHECK_EQ(u->peer().first_step_ns(), std::int64_t{805'000'000});
+            CHECK(!u->peer().has_first_step_ns());
             CHECK(u->peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
             saw_c2_connect = true;
         }
     }
     CHECK(saw_c2_connect);
 
+    // Latch seq == 1 (805 ms) on c2 (no extra Watch PeerInfo push).
+    server.hub().agent_values(c2, control::Snapshot{SimTime{} + 805ms, 1, {control::Value{100.0}}});
+
+    // Direct deterministic ABA proof: old c1 (same generation=1 and incarnation="same-inc",
+    // different connection_id) must NOT inherit c2's 805 ms; new c2 MUST refresh to 805 ms.
+    control_grpc::detail::refresh_unobserved_first_step(server.hub(), cached_c1);
+    CHECK(!cached_c1.first_step.has_value());
+    control_grpc::detail::refresh_unobserved_first_step(server.hub(), cached_c2);
+    CHECK(cached_c2.first_step.has_value());
+    CHECK_EQ(cached_c2.first_step->time_since_epoch().count(), std::int64_t{805'000'000});
+
+    // Subsequent SIL Kit simulation_state transition delivers c2 with latched 805 ms matching ListPeers.
     time.change([](ScriptedTime& t) { t.members[0].second = "Paused"; });
     server.simulation()->poll();
     const auto u_paused = w.next(v1::Update::kPeer);
