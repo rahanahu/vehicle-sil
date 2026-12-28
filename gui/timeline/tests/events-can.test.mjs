@@ -1323,7 +1323,7 @@ test('ECU events generation_reset: formatEventParticipant, model propagation, (g
 
 test('ECU confirmations retain recording order in the drawer, tooltip and search', async () => {
   await withMockDom(async ({ Element: MockElement }) => {
-    const tl = structuredClone(fixture('ecu_events'));
+    const tl = globalThis.structuredClone(fixture('ecu_events'));
     tl.vehicle_sil_timeline = 4;
     tl.events = ['stop', 'start'].map((action) => ({
       at_ms: 80,
