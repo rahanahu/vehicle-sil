@@ -1609,7 +1609,7 @@ class RunManager:
                 on_wrote=lambda seq: run.recording.wrote(
                     seq,
                     writes,
-                    run.variables.operations.get(seq),
+                    run.variables.operation_for_write(seq),
                     requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
                     targets=targets,
                     peer_generations=peer_generations,
@@ -1625,7 +1625,7 @@ class RunManager:
                 self._normal_writes_in_flight.pop(run_id, None)
             else:
                 self._normal_writes_in_flight[run_id] = remaining
-        operation = run.variables.operations.get(seq)
+        operation = run.variables.operation_for_write(seq)
         peers = operation["peers"] if operation is not None else {}
         all_queued = all(peers.get(peer, {}).get("state") in ("queued", "applied") for peer, _, _ in writes)
         response: dict[str, Any] = {"run_id": run_id, "operation": seq, "all_queued": all_queued}

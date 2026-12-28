@@ -243,7 +243,9 @@ class Recording:
         if len(self._entries) >= MAX_WRITES:
             self.omitted += 1
             if gen_key is not None:
-                self._gen_omitted[(peer, gen_key)] = self._gen_omitted.get((peer, gen_key), 0) + 1
+                omitted_key = (peer, gen_key)
+                if omitted_key in self._gen_omitted or len(self._gen_omitted) < MAX_OPEN:
+                    self._gen_omitted[omitted_key] = self._gen_omitted.get(omitted_key, 0) + 1
             return
         self._entries[slot] = (priority, value)
         if has_enum_meta:
@@ -282,7 +284,7 @@ class Recording:
             if tagged_peer_gens:
                 ordered_gens = {peer: sorted(gens) for peer, gens in tagged_peer_gens.items()}
                 wave_count = max(len(gs) for gs in ordered_gens.values())
-                untagged_omitted = max(0, self.omitted - sum(self._gen_omitted.values()))
+                unattributed_omitted = max(0, self.omitted - sum(self._gen_omitted.values()))
                 segments = []
                 total_skipped = 0
                 for wave_idx in range(wave_count):
@@ -302,7 +304,8 @@ class Recording:
                                 seg_entry_enums[(at_ms, peer, var)] = self._entry_enums[(peer, gk, at_ms, var)]
                     seg_omitted_base = sum(
                         self._gen_omitted.get((peer, gk), 0) for peer, gk in wave_peer_gens.items()
-                    ) + (untagged_omitted if wave_idx == 0 else 0)
+                    )
+                    render_omitted = self.omitted if (wave_count == 1 and unattributed_omitted > 0) else seg_omitted_base
                     seg_name = (
                         f"recorded from {file} (run {run_id})"
                         if wave_count == 1
@@ -312,7 +315,7 @@ class Recording:
                         seg_merged,
                         seg_name,
                         enums,
-                        seg_omitted_base,
+                        render_omitted,
                         seg_end_in,
                         unknown_writes=self.unknown_writes if is_last else 0,
                         entry_enums=seg_entry_enums,
@@ -338,7 +341,7 @@ class Recording:
                     only = segments[0]
                     text = only["yaml"]  # type: ignore[assignment]
                     writes_count = int(only["writes"])  # type: ignore[arg-type]
-                    omitted_count = int(only["omitted"])  # type: ignore[arg-type]
+                    omitted_count = self.omitted + total_skipped
                     steps = int(only["steps"])  # type: ignore[arg-type]
                     final_end_ms = only["end_ms"]  # type: ignore[assignment]
                     if steps == 0:

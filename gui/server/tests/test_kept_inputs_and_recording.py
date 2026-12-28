@@ -1201,7 +1201,12 @@ def test_inflight_closing_and_eviction_races_preserve_kept_inputs_and_recording(
                 "reject",
                 targets=targets,
                 on_wrote=lambda s: rec_c.wrote(
-                    s, writes, v_grpc.operations.get(s), targets=targets, peer_generations=peer_gens, enums=write_enums
+                    s,
+                    writes,
+                    v_grpc.operation_for_write(s),
+                    targets=targets,
+                    peer_generations=peer_gens,
+                    enums=write_enums,
                 ),
             )
         )
@@ -1233,7 +1238,12 @@ def test_inflight_closing_and_eviction_races_preserve_kept_inputs_and_recording(
                 "reject",
                 targets=ev_targets,
                 on_wrote=lambda s: rec_ev.wrote(
-                    s, ev_writes, v_ev.operations.get(s), targets=ev_targets, peer_generations=ev_gens, enums=ev_enums
+                    s,
+                    ev_writes,
+                    v_ev.operation_for_write(s),
+                    targets=ev_targets,
+                    peer_generations=ev_gens,
+                    enums=ev_enums,
                 ),
             )
         )
@@ -1254,8 +1264,10 @@ def test_inflight_closing_and_eviction_races_preserve_kept_inputs_and_recording(
         assert 1 not in v_ev.operations
         src_ev.write_gate.set()
         assert await ev_task == 1
+        assert list(v_ev.operations) == [8, 9, 10, 11]
         assert v_ev.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 72.0
         assert [(e[0], e[2], e[3], e[4]) for e in rec_ev.entries] == [(1010, "Engine", "demand", 72.0)]
+        assert rec_ev._open == {}
         assert v_ev._pending_kept == {}
         await v_ev.close()
 
@@ -1534,5 +1546,486 @@ def test_cross_peer_restart_no_duplication_and_single_gen_yaml() -> None:
             assert summary["writes"] == 1
             doc = yaml.safe_load(summary["yaml"])
             assert doc["steps"] == [{"at_ms": 1010, "set": {"Engine.engine.throttle": 30.0}}]
+
+    asyncio.run(main())
+
+
+class _ReplyOpStepSource(_StepSource):
+    """_StepSource extension supporting immediate WriteReply.operation and custom wait_queued hooks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_write_operation: OperationInfo | None = None
+        self.reply_op_fn: Any = None
+        self.wait_queued_fn: Any = None
+
+    async def write(
+        self,
+        writes: list[tuple[str, str, object]],
+        at_ns: int | None,
+        late: str,
+        timeout_s: float,
+        *,
+        targets=None,
+    ) -> int:
+        self._last_write_operation = None
+        self.write_calls.append((list(writes), at_ns, late))
+        if self.write_entered is not None:
+            self.write_entered.set()
+        if self.write_gate is not None:
+            await self.write_gate.wait()
+        if self.write_error is not None:
+            raise self.write_error
+        self.next_seq += 1
+        seq = self.next_seq
+        if self.reply_op_fn is not None:
+            op = self.reply_op_fn(seq, writes)
+            if op is not None:
+                self.operations[seq] = op
+                self._last_write_operation = op
+                if self.sink is not None:
+                    self.sink.on_operations([op])
+                return seq
+        peers = list(dict.fromkeys(w[0] for w in writes))
+        self.operations[seq] = OperationInfo(
+            seq=seq,
+            done=False,
+            targets=[TargetInfo(peer=p, status="queued") for p in peers],
+        )
+        return seq
+
+    async def wait_queued(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        if self.wait_queued_fn is not None:
+            return self.wait_queued_fn(seq)
+        return await super().wait_queued(seq, timeout_s)
+
+
+def test_full_open_operations_preserves_applied_write_recording_and_step_and_read() -> None:
+    """When Limits.operations is full of open ops, immediate applied writes preserve open ops, Recording, all_queued, and step-and-read."""
+
+    async def main() -> None:
+        sources: list[_ReplyOpStepSource] = []
+
+        def _make_source(_addr: str, _tok: str | None) -> _ReplyOpStepSource:
+            s = _ReplyOpStepSource()
+            sources.append(s)
+            return s
+
+        async with in_process_gui(CONFIGS, source=_make_source) as env:
+            run_id, inst, fake_run, src = await _setup_paused_run(
+                env, sources, paused_at_ms=1000, holding=False, time_epoch=1
+            )
+            assert src.sink is not None
+            run = env.server.runs.current
+            assert run is not None
+            v = run.variables
+            v.limits = Limits(operations=4)
+
+            # Fill bounded operations table with 4 open (done=False) operations.
+            v.on_operations(
+                [
+                    OperationInfo(seq=s, done=False, targets=[TargetInfo(peer="Engine", status="queued")])
+                    for s in (1, 2, 3, 4)
+                ]
+            )
+            assert list(v.operations) == [1, 2, 3, 4]
+            src.next_seq = 9
+
+            # 1) WriteReply.operation path returning applied@1010ms.
+            src.reply_op_fn = lambda seq, _w: OperationInfo(
+                seq=seq,
+                done=True,
+                targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS, applied_writes=1)],
+            )
+            code, w10 = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 41}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200, w10
+            assert w10["operation"] == 10
+            assert w10["all_queued"] is True
+            assert w10["operation_record"]["state"] == "applied"
+            assert list(v.operations) == [1, 2, 3, 4]
+            assert run.recording._open == {}
+
+            code, rec1 = await env.client.get("api/recording")
+            assert code == 200
+            RecordingResponse.model_validate(rec1)
+            assert yaml.safe_load(rec1["recording"]["yaml"])["steps"] == [
+                {"at_ms": 1010, "set": {"Engine.engine.throttle": 41.0}}
+            ]
+            assert rec1["recording"]["kept_inputs"]["Engine"]["engine.throttle"]["value"] == 41.0
+
+            # 2) Watch-suspended path delivering applied@1020ms while source.write() is suspended.
+            src.reply_op_fn = None
+            src.write_entered = asyncio.Event()
+            src.write_gate = asyncio.Event()
+            write_task = asyncio.create_task(
+                env.client.post(
+                    "api/write",
+                    {
+                        "instance": inst,
+                        "run_id": run_id,
+                        "writes": {"Engine": {"engine.throttle": 42}},
+                        "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                    },
+                )
+            )
+            await src.write_entered.wait()
+            v.on_operations(
+                [
+                    OperationInfo(
+                        seq=11,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1020 * MS, applied_writes=1)],
+                    )
+                ]
+            )
+            assert list(v.operations) == [1, 2, 3, 4]
+            src.write_gate.set()
+            code, w11 = await write_task
+            assert code == 200, w11
+            assert w11["operation"] == 11
+            assert w11["all_queued"] is True
+            assert list(v.operations) == [1, 2, 3, 4]
+            assert run.recording._open == {}
+
+            # 3) Adjacent step-and-read path while all 4 open ops remain in v.operations.
+            src.write_entered = None
+            src.write_gate = None
+            src.reply_op_fn = lambda seq, _w: OperationInfo(
+                seq=seq,
+                done=True,
+                targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1030 * MS, applied_writes=1)],
+            )
+            step_task = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 43}},
+                        "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                        "read": {"rpm": "Engine.engine.speed"},
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            cmd_id = fake_run.time_commands[0]["id"]
+            _emit_command(fake_run, command="step", cmd_id=cmd_id, accepted=True, time_epoch=2, ms=10)
+            src.time = TimeInfo(1010 * MS, True, True, False, holding=False, time_epoch=2)
+            src.samples["Engine"] = ListSample("e1", 1010 * MS, 2, [43.0, 1200.0])
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=1010, holding=False, time_epoch=2)
+            step_code, step_body = await step_task
+            assert step_code == 200, step_body
+            assert step_body["writes"]["Engine"]["engine.throttle"]["state"] == "applied"
+            assert list(v.operations) == [1, 2, 3, 4]
+            assert run.recording._open == {}
+
+            # 4) wait_queued returning applied@1040ms after the write was evicted by 4 open ops -> all_queued=True.
+            src.reply_op_fn = None
+
+            def _wait_queued_evicting(seq: int) -> OperationInfo:
+                v.on_operations(
+                    [
+                        OperationInfo(seq=s, done=False, targets=[TargetInfo(peer="Engine", status="queued")])
+                        for s in (20, 21, 22, 23)
+                    ]
+                )
+                assert seq not in v.operations
+                return OperationInfo(
+                    seq=seq,
+                    done=True,
+                    targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1040 * MS, applied_writes=1)],
+                )
+
+            src.wait_queued_fn = _wait_queued_evicting
+            code, w13 = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 44}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200, w13
+            assert w13["operation"] == 13
+            assert w13["all_queued"] is True
+            assert list(v.operations) == [20, 21, 22, 23]
+            assert run.recording._open == {}
+
+            # 5) Next normal queued -> applied write succeeds cleanly.
+            src.wait_queued_fn = None
+            code, w14 = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 45}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200, w14
+            assert w14["operation"] == 14
+            assert w14["all_queued"] is True
+            v.on_operations(
+                [
+                    OperationInfo(
+                        seq=14,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1050 * MS, applied_writes=1)],
+                    )
+                ]
+            )
+            assert run.recording._open == {}
+
+            code, rec_final = await env.client.get("api/recording")
+            assert code == 200
+            RecordingResponse.model_validate(rec_final)
+            assert yaml.safe_load(rec_final["recording"]["yaml"])["steps"] == [
+                {"at_ms": 1010, "set": {"Engine.engine.throttle": 41.0}},
+                {"after_ms": 10, "set": {"Engine.engine.throttle": 42.0}},
+                {"after_ms": 10, "set": {"Engine.engine.throttle": 43.0}},
+                {"after_ms": 10, "set": {"Engine.engine.throttle": 44.0}},
+                {"after_ms": 10, "set": {"Engine.engine.throttle": 45.0}},
+            ]
+            assert rec_final["recording"]["kept_inputs"]["Engine"]["engine.throttle"]["value"] == 45.0
+
+    asyncio.run(main())
+
+
+def test_evicted_older_done_write_keeps_monotonic_operations_order() -> None:
+    """Suspended seq=1 applied evicted by newer done ops [6,7,8,9] keeps monotonic v.operations while capturing kept_inputs and Recording."""
+
+    async def main() -> None:
+        src = _ScriptedWriteSource()
+        src.write_entered = asyncio.Event()
+        src.write_gate = asyncio.Event()
+        rec = Recording()
+        v = Variables("60", lambda _msgs: None, limits=Limits(operations=4))
+        v.connect(src)
+        v.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v.on_synced()
+
+        writes = [("Engine", "demand", 72.0)]
+        targets = {"Engine": ("e1", 1)}
+        peer_gens, write_enums = v.capture_write_recording_meta(writes, targets)
+        task = asyncio.create_task(
+            v.write(
+                writes,
+                None,
+                "reject",
+                targets=targets,
+                on_wrote=lambda s: rec.wrote(
+                    s,
+                    writes,
+                    v.operation_for_write(s),
+                    targets=targets,
+                    peer_generations=peer_gens,
+                    enums=write_enums,
+                ),
+            )
+        )
+        await src.write_entered.wait()
+        v.on_operations(
+            [
+                OperationInfo(
+                    seq=1,
+                    done=True,
+                    targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS, applied_writes=1)],
+                ),
+                *[
+                    OperationInfo(
+                        seq=s,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=(1010 + s) * MS)],
+                    )
+                    for s in (6, 7, 8, 9)
+                ],
+            ]
+        )
+        assert list(v.operations) == [6, 7, 8, 9]
+        src.write_gate.set()
+        assert await task == 1
+        assert list(v.operations) == [6, 7, 8, 9]
+        assert v.kept_inputs_snapshot()["Engine"]["demand"] == {
+            "value": 72.0,
+            "seq": 1,
+            "incarnation": "e1",
+            "connection_id": 1,
+        }
+        assert [(e[0], e[2], e[3], e[4]) for e in rec.entries] == [(1010, "Engine", "demand", 72.0)]
+        assert rec._open == {}
+        assert v._pending_kept == {}
+        await v.close()
+
+    asyncio.run(main())
+
+
+def test_unobserved_write_below_forgotten_max_survives_to_wait_queued() -> None:
+    """When WriteReply.operation is omitted and _forgotten_max >= seq, wait_queued applied still commits kept_inputs and Recording."""
+
+    async def main() -> None:
+        src = _ScriptedWriteSource()
+        rec = Recording()
+
+        def _emit(messages: list[dict]) -> None:
+            for msg in messages:
+                if msg.get("type") == "operation":
+                    rec.on_operation(msg)
+
+        v = Variables("61", _emit, limits=Limits(operations=4))
+        v.connect(src)
+        v.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v.on_synced()
+
+        # Evict seq=10 so _forgotten_max >= 10 before an unobserved seq=5 write is returned.
+        v.on_operations(
+            [
+                OperationInfo(
+                    seq=s,
+                    done=True,
+                    targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=(1000 + s) * MS)],
+                )
+                for s in (10, 11, 12, 13, 14)
+            ]
+        )
+        assert v._forgotten_max >= 10
+
+        src.next_seq = 4
+        src.wait_results[5] = OperationInfo(
+            seq=5,
+            done=True,
+            targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1050 * MS, applied_writes=1)],
+        )
+        writes = [("Engine", "demand", 81.0)]
+        targets = {"Engine": ("e1", 1)}
+        peer_gens, write_enums = v.capture_write_recording_meta(writes, targets)
+        seq = await v.write(
+            writes,
+            None,
+            "reject",
+            targets=targets,
+            on_wrote=lambda s: rec.wrote(
+                s,
+                writes,
+                v.operation_for_write(s),
+                targets=targets,
+                peer_generations=peer_gens,
+                enums=write_enums,
+            ),
+        )
+        assert seq == 5
+        assert v.kept_inputs_snapshot()["Engine"]["demand"] == {
+            "value": 81.0,
+            "seq": 5,
+            "incarnation": "e1",
+            "connection_id": 1,
+        }
+        assert [(e[0], e[2], e[3], e[4]) for e in rec.entries] == [(1050, "Engine", "demand", 81.0)]
+        assert rec._open == {}
+        assert v._pending_kept == {}
+        await v.close()
+
+    asyncio.run(main())
+
+
+def test_bounded_inflight_write_ops_and_recording_gen_omitted() -> None:
+    """_inflight_write_ops stays capped during suspended source.write() and _gen_omitted stays <= MAX_OPEN without misattribution."""
+
+    async def main() -> None:
+        # 1) Bounded _inflight_write_ops: cap is max(limits.operations, 64) == 64; cleared in finally.
+        src = _ScriptedWriteSource()
+        src.write_entered = asyncio.Event()
+        src.write_gate = asyncio.Event()
+        v = Variables("62", lambda _msgs: None, limits=Limits(operations=4))
+        v.connect(src)
+        v.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v.on_synced()
+
+        src.wait_results[1] = OperationInfo(seq=1, done=False, targets=[TargetInfo(peer="Engine", status="queued")])
+        write_task = asyncio.create_task(
+            v.write([("Engine", "demand", 10.0)], None, "reject", targets={"Engine": ("e1", 1)})
+        )
+        await src.write_entered.wait()
+        v.on_operations(
+            [
+                OperationInfo(seq=s, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=s * MS)])
+                for s in range(100, 200)
+            ]
+        )
+        assert v._inflight_write_ops is not None
+        assert len(v._inflight_write_ops) == 64
+        assert list(v._inflight_write_ops) == list(range(136, 200))
+        src.write_gate.set()
+        assert await write_task == 1
+        assert v._inflight_write_ops is None
+        await v.close()
+
+        # 2) Bounded _gen_omitted across > MAX_OPEN overflow generations: zero misattribution and exact top-level omitted.
+        rec = Recording()
+        for i in range(MAX_WRITES):
+            rec.wrote(
+                i + 1,
+                [("Engine", "demand", float(i % 100))],
+                {"seq": i + 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": i}}},
+                targets={"Engine": ("e1", 1)},
+                peer_generations={"Engine": 1},
+            )
+        extra_gens = MAX_OPEN + 10
+        for g in range(extra_gens):
+            seq = MAX_WRITES + g + 1
+            gen_num = g + 2
+            rec.wrote(
+                seq,
+                [("Engine", "demand", float(g % 100))],
+                {"seq": seq, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": g}}},
+                targets={"Engine": (f"e{gen_num}", gen_num)},
+                peer_generations={"Engine": gen_num},
+            )
+        assert len(rec._gen_omitted) == MAX_OPEN
+        assert rec.omitted == extra_gens
+        assert all(count == 1 for count in rec._gen_omitted.values())
+
+        out = rec.to_json("63", "sim.yaml", "ended", {}, end_ms=5000)
+        RecordingResponse.model_validate({"recording": out})
+        assert out["omitted"] == rec.omitted
+        assert out["writes"] == MAX_WRITES
+        assert out["segments"][0]["omitted"] == 0
+        assert len(out["segments"]) == MAX_OPEN + 1
+        assert all(seg["omitted"] == 1 for seg in out["segments"][1:])
+
+        # 3) Single-segment YAML rendering with unattributed_omitted > 0 reports total rec.omitted in header and top-level.
+        rec_single = Recording()
+        for i in range(MAX_WRITES):
+            rec_single.wrote(
+                i + 1,
+                [("Engine", "demand", float(i % 100))],
+                {"seq": i + 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": i}}},
+                targets={"Engine": ("e1", 1)},
+                peer_generations={"Engine": 1},
+            )
+        for j in range(3):
+            seq = MAX_WRITES + j + 1
+            rec_single.wrote(
+                seq,
+                [("Engine", "demand", float(j))],
+                {"seq": seq, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": j}}},
+            )
+        assert rec_single.omitted == 3
+        assert rec_single._gen_omitted == {}
+        out_single = rec_single.to_json("64", "sim.yaml", "ended", {}, end_ms=5000)
+        RecordingResponse.model_validate({"recording": out_single})
+        assert out_single["omitted"] == 3
+        assert out_single["segments"][0]["omitted"] == 0
+        assert f"# 3 more applied writes are not here: the record keeps at most {MAX_WRITES}." in (
+            out_single["yaml"] or ""
+        )
 
     asyncio.run(main())

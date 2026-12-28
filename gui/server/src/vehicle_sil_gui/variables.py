@@ -198,6 +198,7 @@ class Variables:
         self._kept_inputs: dict[str, dict[str, KeptInput]] = {}  # GUI-admitted writes retained across disconnects/limits
         self._pending_kept: dict[int, dict[str, _PendingKeptTarget]] = {}  # GUI writes still in `sent`
         self._inflight_write_ops: dict[int, dict] | None = None  # pre-close/pre-eviction capture during source.write()
+        self._last_write_op: tuple[int, dict] | None = None  # 1-slot fallback for observed write op evicted from operations
         # O(peers) monotonic per-peer generation tracking (ignoring empty-incarnation placeholders).
         self._peer_gen_count: dict[str, int] = {}
         self._peer_last_incarnation: dict[str, str] = {}
@@ -1066,7 +1067,7 @@ class Variables:
         if not math.isfinite(remaining) or remaining <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: operation reconciliation timed out")
 
-        existing = self.operations.get(seq)
+        existing = self.operation_for_write(seq)
         if existing is not None and existing["done"]:
             return dict(existing)
         source = self.source
@@ -1082,13 +1083,22 @@ class Variables:
             if op is not None:
                 updated = self.operations.get(seq)
                 return dict(updated) if updated is not None else self._operation(op)
-            current = self.operations.get(seq)
+            current = self.operation_for_write(seq)
             if current is not None and current["done"]:
                 return dict(current)
             return None
-        current = self.operations.get(seq)
+        current = self.operation_for_write(seq)
         if current is not None and current["done"]:
             return dict(current)
+        return None
+
+    def operation_for_write(self, seq: int) -> dict | None:
+        """Returns the operation record for `seq`, falling back to the 1-slot write cache if evicted."""
+        existing = self.operations.get(seq)
+        if existing is not None:
+            return existing
+        if self._last_write_op is not None and self._last_write_op[0] == seq:
+            return self._last_write_op[1]
         return None
 
     def operation_writes(self, seq: int) -> list[tuple[str, str, object]] | None:
@@ -1682,8 +1692,12 @@ class Variables:
                 or (self._had_source and self.source is None)
             ):
                 return
+            inflight_cap = max(self.limits.operations, 64)
             for op in operations:
                 if self._inflight_write_ops is not None:
+                    if op.seq not in self._inflight_write_ops:
+                        while len(self._inflight_write_ops) >= inflight_cap:
+                            del self._inflight_write_ops[next(iter(self._inflight_write_ops))]
                     self._inflight_write_ops[op.seq] = self._merge_operation(
                         self._inflight_write_ops.get(op.seq), op
                     )
@@ -2024,6 +2038,7 @@ class Variables:
                 self._tell_availability()
         self._closed = True
         self._pending_kept.clear()
+        self._last_write_op = None
         self._lost_at_end = False
         self._reconcile_pending_peers = None
         if self._schema_timer is not None:
@@ -2397,29 +2412,38 @@ class Variables:
                     existing = self.operations.get(seq)
                     observed = inflight_op if inflight_op is not None else existing
                     if observed is not None:
+                        self._last_write_op = (seq, observed)
                         self._process_pending_kept_states(
                             seq,
                             {p: info["state"] for p, info in observed["peers"].items()},
                             done=bool(observed["done"]),
                         )
-                    elif seq <= self._forgotten_max and seq not in self._forgotten_open:
-                        self._pending_kept.pop(seq, None)
                     if self._closed or self._closing:
                         self._pending_kept.pop(seq, None)
                         # taken while the run ended: close() has given the open ones their end already, so this one gets
                         # it here without calling wait_queued (a screen that waits for its write is told none will come)
                         if observed is not None and observed["done"]:
                             if existing != observed:
-                                self._keep_operation(observed)
-                                self._emit([{"type": "operation", "run_id": self.run_id, **observed}])
+                                if not (
+                                    seq not in self.operations
+                                    and (len(self.operations) >= self.limits.operations or seq <= self._forgotten_max)
+                                ):
+                                    self._keep_operation(observed)
+                                if existing is not None or seq > self._forgotten_max:
+                                    self._emit([{"type": "operation", "run_id": self.run_id, **observed}])
                         elif existing is None or not existing["done"]:
                             entry = build_closed_write_operation(seq, observed, writes)
-                            self._keep_operation(entry)
+                            self._last_write_op = (seq, entry)
+                            if not (
+                                seq not in self.operations
+                                and (len(self.operations) >= self.limits.operations or seq <= self._forgotten_max)
+                            ):
+                                self._keep_operation(entry)
                             self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
                         if on_wrote is not None:
                             on_wrote(seq)
                         if effective_deadline - loop.time() <= 0:
-                            current_op = self.operations.get(seq)
+                            current_op = self.operation_for_write(seq)
                             state = current_op["state"] if current_op is not None else "unknown"
                             raise Rejected(
                                 504,
@@ -2431,7 +2455,11 @@ class Variables:
                         return seq
                     if seq not in self.operations:
                         if observed is not None:
-                            self._keep_operation(observed)
+                            if not (
+                                observed["done"]
+                                and (len(self.operations) >= self.limits.operations or seq <= self._forgotten_max)
+                            ):
+                                self._keep_operation(observed)
                         else:
                             entry = build_sent_operation(seq, writes)
                             self._keep_operation(entry)
@@ -2444,7 +2472,7 @@ class Variables:
                 self._writing.release()
 
             def _post_write_detail() -> dict[str, object]:
-                current_op = self.operations.get(seq)
+                current_op = self.operation_for_write(seq)
                 state = current_op["state"] if current_op is not None else "sent"
                 return {"operation": seq, "state": state}
 
@@ -2512,6 +2540,13 @@ class Variables:
                 ) from None
             if op is not None and not self._closed:
                 self.on_operations([op])
+                if seq not in self.operations:
+                    prev_last = (
+                        self._last_write_op[1]
+                        if self._last_write_op is not None and self._last_write_op[0] == seq
+                        else None
+                    )
+                    self._last_write_op = (seq, self._merge_operation(prev_last, op))
             if effective_deadline - loop.time() <= 0:
                 raise Rejected(
                     504,
@@ -2537,9 +2572,14 @@ class Variables:
             )
 
     def _operation_confirmed(self, seq: int) -> bool:
-        return operation_confirmed(
+        if operation_confirmed(
             self.operations,
             seq,
             forgotten_max=self._forgotten_max,
             forgotten_open=self._forgotten_open,
-        )
+        ):
+            return True
+        if self._last_write_op is not None and self._last_write_op[0] == seq:
+            op = self._last_write_op[1]
+            return bool(op["done"] or op["state"] != "sent")
+        return False

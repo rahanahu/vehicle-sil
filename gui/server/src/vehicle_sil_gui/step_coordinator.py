@@ -60,7 +60,7 @@ def _set_future(fut: asyncio.Future[dict[str, Any]] | None, value: dict[str, Any
 def _op_copy(run: Run, seq: int | None) -> dict[str, Any] | None:
     if seq is None:
         return None
-    entry = run.variables.operations.get(seq)
+    entry = run.variables.operation_for_write(seq)
     return dict(entry) if entry is not None else None
 
 
@@ -836,7 +836,7 @@ class StepCoordinator:
             run.recording.wrote(
                 seq,
                 parsed_writes,
-                run.variables.operations.get(seq),
+                run.variables.operation_for_write(seq),
                 requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
                 targets=parsed_targets,
                 peer_generations=write_peer_generations,
