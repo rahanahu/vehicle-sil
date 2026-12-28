@@ -8,12 +8,11 @@
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/control/hub.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"
 #include "vehicle_sil/config/time_plan.hpp"
 #include "vehicle_sil/can_log/can_log.hpp"
-#include "vehicle_sil/scenario/timeline.hpp"
 #include "vehicle_sil/runner/traffic.hpp"
 #include "vehicle_sil/process/process.hpp"
 
@@ -23,6 +22,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace vehicle_sil::scenario {
+class TimelineRecord;
+} // namespace vehicle_sil::scenario
 
 namespace vehicle_sil::runner {
 

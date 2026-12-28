@@ -10,7 +10,6 @@
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/runner/run_controls.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/process/process.hpp"
 
 #include <array>
@@ -29,6 +28,11 @@
 namespace vehicle_sil::control {
 class Hub;
 } // namespace vehicle_sil::control
+
+namespace vehicle_sil::scenario {
+struct ScenarioRun;
+struct ScenarioStepRun;
+} // namespace vehicle_sil::scenario
 
 namespace vehicle_sil::runner {
 

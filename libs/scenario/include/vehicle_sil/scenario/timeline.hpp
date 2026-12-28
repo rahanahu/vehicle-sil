@@ -9,6 +9,7 @@
 
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
+#include "vehicle_sil/scenario/availability_reason.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include <array>
@@ -50,20 +51,6 @@ enum class WatchMode
 };
 /// "at", "always", "once", "during".
 [[nodiscard]] const char* watch_mode_name(WatchMode mode);
-
-/// Why the availability clause (or simultaneous observation) of a failed condition did not hold.
-enum class AvailabilityReason
-{
-    Mismatch,
-    NotReported,
-    NoSampleYet,
-    NoSampleInWindow,
-    NoValueSinceAvailability,
-    Disconnected,
-};
-/// "mismatch", "not_reported", "no_sample_yet", "no_sample_in_window",
-/// "no_value_since_availability", "disconnected".
-[[nodiscard]] const char* availability_reason_name(AvailabilityReason reason);
 
 /// A right-hand variable value of a condition that a failed step did not meet.
 struct TimelineComparedValue

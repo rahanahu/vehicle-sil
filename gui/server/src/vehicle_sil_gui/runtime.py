@@ -640,7 +640,13 @@ class ServeRuntime:
             command_id=resident.next_command_id(),
             on_finished=self._on_run_finished,
         )
-        payload = serve_run_command(spec.request, spec.timeline, handle._command_id)
+        payload = serve_run_command(
+            spec.request,
+            spec.timeline,
+            handle._command_id,
+            peer=spec.peer,
+            initial_inputs=spec.initial_inputs,
+        )
         resident.pending_run = handle
         try:
             resident.proc.stdin.write(payload)
@@ -729,9 +735,20 @@ class ServeRuntime:
             reason="missing-run-start",
         )
 
+    @staticmethod
+    def _reject_single_run_peer(spec: RunSpec) -> None:
+        if spec.peer is not None or spec.initial_inputs is not None:
+            raise Refused(
+                409,
+                "launcher-unsupported",
+                "initial single-peer start requires persistent serve mode and cannot fall back to single-run serve --once",
+                {"mutated": False, "command": "run", "reason": "single-run-unsupported"},
+            )
+
     async def _start_once(self, spec: RunSpec) -> RunHandle:
         if self._closing:
             raise Refused(503, "shutting-down", "the GUI server is stopping")
+        self._reject_single_run_peer(spec)
         resident = await self._spawn_process(spec.config, once=True, credentials=spec.credentials)
         assert resident is not None
         try:
@@ -775,6 +792,7 @@ class ServeRuntime:
                 )
                 decision = inspection.hot
             if not decision.hot:
+                self._reject_single_run_peer(spec)
                 self._cold_status = (spec.config, decision.reason, decision.message)
                 if self._resident is not None:
                     await self._reset_resident(self._resident, spec.config)

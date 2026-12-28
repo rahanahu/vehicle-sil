@@ -45,6 +45,8 @@ from typing import Any
 
 from vehicle_sil_control.grpc_helpers import (
     BOUND_WRITE_FEATURE,
+    INT64_MAX,
+    INT64_MIN,
     PROTO,
     REASON_METADATA,
     REASON_RUN_CHANGED,
@@ -67,6 +69,7 @@ from vehicle_sil_control.grpc_helpers import (
     proto_target_fields,
     redact_token,
     remove_file as remove,
+    to_proto_value,
     trailing_reason,
 )
 
@@ -82,6 +85,7 @@ from .preflight import (
 from .source import (
     AVAILABILITY,
     OperationInfo,
+    PeerControlError,
     PeerInfo,
     Sink,
     SnapshotInfo,
@@ -89,12 +93,22 @@ from .source import (
     SourceError,
     StartCatalogInfo,
     StartCatalogRow,
+    StartPeerResult,
+    StopPeerResult,
     TargetInfo,
     TimeInfo,
 )
 
 FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --control and the event below
 INITIAL_CONTROL_FEATURE = "initial-control-v1"  # connection_id + opt-in StartCatalog on Watch
+PEER_CONTROL_FEATURE = "peer-control-v1"  # PingReply.features token for StartPeer / StopPeer
+_PEER_OP_MUTATED_PRECONDITION_REASONS = frozenset({
+    "handed-over",
+    "peer-start-failed",
+    "peer-start-reap-unconfirmed",
+    "peer-stop-failed",
+    "peer-stop-rejected",
+})
 EVENT = "control_server"  # {"address", "tls", "credentials"}: where the run's control server listens
 RECONNECT_MIN_S, RECONNECT_MAX_S = 0.2, 2.0
 MAX_MESSAGE = 64 * 1024 * 1024  # one peer with the most variables the launcher takes
@@ -624,6 +638,12 @@ def _is_valid_uint64(value: object) -> bool:
     return type(value) is int and 0 <= value <= _UINT64_MAX
 
 
+def _unsent_error(kind: str, message: str) -> SourceError:
+    err = SourceError(kind, message)
+    err.dispatched = False  # type: ignore[attr-defined]
+    return err
+
+
 @dataclass(frozen=True, slots=True)
 class _PeerTransition:
     """Schema-less intermediate peer lifecycle transition buffered between `_follow()` and `_take()`."""
@@ -684,6 +704,9 @@ class GrpcSource:
         self._scheduled = False
         self._closed = False
         self._bound_write_verified = False
+        self._peer_control_verified = False
+        self._write_dispatched = False
+        self._last_write_operation: OperationInfo | None = None
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
         # Ordered per-peer intermediate lifecycle transitions before final `_peers`/`_removed`
@@ -885,6 +908,9 @@ class GrpcSource:
         reply = await self._unary(self._stub.WaitOperation, request, remaining, missing=None)
         return None if reply is None else self._operation(reply)
 
+    def _mark_write_dispatched(self) -> None:
+        self._write_dispatched = True
+
     async def write(
         self,
         writes: list[tuple[str, str, object]],
@@ -894,10 +920,12 @@ class GrpcSource:
         *,
         targets: Mapping[str, tuple[str, int]],
     ) -> int:
+        self._write_dispatched = False
+        self._last_write_operation = None
         if getattr(self, "_closed", False):
-            raise SourceError("unavailable", "the connection to the control server is closed")
+            raise _unsent_error("unavailable", "the connection to the control server is closed")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            raise _unsent_error("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         request = build_write_request(
@@ -911,13 +939,18 @@ class GrpcSource:
         if not self._bound_write_verified:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
-            ping = await self._unary(
-                self._stub.Ping,
-                self._pb.PingRequest(),
-                remaining,
-                unimplemented=self._UNIMPLEMENTED,
-            )
+                raise _unsent_error("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            try:
+                ping = await self._unary(
+                    self._stub.Ping,
+                    self._pb.PingRequest(),
+                    remaining,
+                    unimplemented=self._UNIMPLEMENTED,
+                )
+            except SourceError as exc:
+                if exc.kind in ("timeout", "unavailable"):
+                    raise _unsent_error(exc.kind, str(exc)) from None
+                raise
             if ping is self._UNIMPLEMENTED or BOUND_WRITE_FEATURE not in getattr(ping, "features", ()):
                 raise SourceError(
                     "unsupported-server",
@@ -927,12 +960,15 @@ class GrpcSource:
             self._bound_write_verified = True
         remaining = deadline - loop.time()
         if remaining <= 0:
-            raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            raise _unsent_error("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+        if getattr(self, "_closed", False):
+            raise _unsent_error("unavailable", "the connection to the control server is closed")
         reply = await self._unary(
             self._stub.WriteBound,
             request,
             remaining,
             unimplemented=self._UNIMPLEMENTED,
+            on_dispatched=self._mark_write_dispatched,
         )
         if reply is self._UNIMPLEMENTED:
             self._bound_write_verified = False
@@ -943,14 +979,350 @@ class GrpcSource:
             )
         seq = int(reply.seq)
         sink = self._sink
-        if (
-            not self._closed
-            and sink is not None
-            and reply.HasField("operation")
-            and int(reply.operation.seq) == seq
-        ):
-            sink.on_operations([self._operation(reply.operation)])
+        if reply.HasField("operation") and int(reply.operation.seq) == seq:
+            op = self._operation(reply.operation)
+            self._last_write_operation = op
+            if not self._closed and sink is not None:
+                sink.on_operations([op])
         return seq
+
+    async def _unary_raw_peer(
+        self,
+        method,
+        request,
+        timeout_s: float,
+        *,
+        op: str,
+        mutating_rpc: bool,
+    ):
+        """Dispatches one unary gRPC call for peer control, mapping RpcError and trailing reason without retries."""
+        grpc = self._grpc
+        timeout_code = "peer-start-timeout" if op == "start" else "peer-stop-timeout"
+        cancel_code = "peer-start-cancelled" if op == "start" else "peer-stop-cancelled"
+        fail_code = "peer-start-failed" if op == "start" else "peer-stop-failed"
+        if getattr(self, "_closed", False):
+            raise PeerControlError(
+                502,
+                fail_code,
+                "the connection to the control server is closed",
+                mutated=False,
+                reason="closed",
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise PeerControlError(
+                504,
+                timeout_code,
+                "DEADLINE_EXCEEDED: deadline expired before RPC dispatch",
+                mutated=False,
+                reason=timeout_code,
+            )
+        loop = asyncio.get_running_loop()
+        result: asyncio.Future = loop.create_future()
+        try:
+            call = method.future(request, timeout=timeout_s, metadata=self._metadata)
+        except Exception as exc:  # channel closed before RPC dispatch
+            raise PeerControlError(
+                502,
+                fail_code,
+                self._clean(f"the control server cannot be called ({type(exc).__name__})"),
+                mutated=False,
+                reason="closed",
+            ) from None
+
+        def settle() -> None:
+            if result.done():
+                return
+            try:
+                result.set_result(call.result())
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        def done(_call) -> None:
+            try:
+                loop.call_soon_threadsafe(settle)
+            except RuntimeError:
+                pass
+
+        call.add_done_callback(done)
+        try:
+            return await result
+        except asyncio.CancelledError:
+            call.cancel()
+            raise
+        except grpc.RpcError as exc:
+            code = exc.code()
+            reason = trailing_reason(exc)
+            msg = self._clean(f"{code.name}: {exc.details() or 'no details'}")
+            if code == grpc.StatusCode.UNIMPLEMENTED:
+                self._peer_control_verified = False
+                raise PeerControlError(
+                    409,
+                    "launcher-unsupported",
+                    msg,
+                    mutated=False,
+                    reason=reason or "launcher-unsupported",
+                ) from None
+            if code == grpc.StatusCode.INVALID_ARGUMENT:
+                raise PeerControlError(
+                    400,
+                    "invalid-field",
+                    msg,
+                    mutated=False,
+                    reason=reason or "invalid-field",
+                ) from None
+            if code == grpc.StatusCode.PERMISSION_DENIED:
+                err_code = reason or "permission-denied"
+                raise PeerControlError(
+                    403,
+                    err_code,
+                    msg,
+                    mutated=False,
+                    reason=err_code,
+                ) from None
+            if code == grpc.StatusCode.FAILED_PRECONDITION:
+                err_code = reason or "peer-op-refused"
+                mutated = mutating_rpc and (reason in _PEER_OP_MUTATED_PRECONDITION_REASONS)
+                raise PeerControlError(
+                    409,
+                    err_code,
+                    msg,
+                    mutated=mutated,
+                    reason=err_code,
+                ) from None
+            if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                raise PeerControlError(
+                    503,
+                    "peer-op-busy",
+                    msg,
+                    mutated=False,
+                    reason=reason or "peer-op-busy",
+                ) from None
+            if code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise PeerControlError(
+                    504,
+                    timeout_code,
+                    msg,
+                    mutated=mutating_rpc,
+                    reason=reason or timeout_code,
+                ) from None
+            if code == grpc.StatusCode.CANCELLED:
+                raise PeerControlError(
+                    409,
+                    cancel_code,
+                    msg,
+                    mutated=mutating_rpc,
+                    reason=reason or cancel_code,
+                ) from None
+            raise PeerControlError(
+                502,
+                fail_code,
+                msg,
+                mutated=mutating_rpc,
+                reason=reason or code.name.lower(),
+            ) from None
+        except Exception as exc:
+            raise PeerControlError(
+                502,
+                fail_code,
+                self._clean(f"the call was ended ({type(exc).__name__})"),
+                mutated=mutating_rpc,
+                reason="unavailable",
+            ) from None
+
+    async def _ensure_peer_control_supported(self, deadline: float, *, op: str) -> None:
+        if self._peer_control_verified:
+            return
+        remaining = deadline - asyncio.get_running_loop().time()
+        ping = await self._unary_raw_peer(
+            self._stub.Ping,
+            self._pb.PingRequest(),
+            remaining,
+            op=op,
+            mutating_rpc=False,
+        )
+        if PEER_CONTROL_FEATURE not in getattr(ping, "features", ()):
+            raise PeerControlError(
+                409,
+                "launcher-unsupported",
+                f"control server does not advertise required feature {PEER_CONTROL_FEATURE!r} "
+                "(individual peer control is not supported by this launcher)",
+                mutated=False,
+                reason="launcher-unsupported",
+            )
+        self._peer_control_verified = True
+
+    async def start_peer(
+        self,
+        peer: str,
+        initial_inputs: Mapping[str, bool | int | float] | None = None,
+        timeout_s: float = 60.0,
+    ) -> StartPeerResult:
+        """Starts or restarts one participant via Control Server `StartPeer` without automatic retries."""
+        if not isinstance(peer, str) or not peer:
+            raise PeerControlError(
+                400,
+                "invalid-field",
+                "peer must be a non-empty string",
+                mutated=False,
+                reason="invalid-field",
+            )
+        if getattr(self, "_closed", False):
+            raise PeerControlError(
+                502,
+                "peer-start-failed",
+                "the connection to the control server is closed",
+                mutated=False,
+                reason="closed",
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise PeerControlError(
+                504,
+                "peer-start-timeout",
+                "DEADLINE_EXCEEDED: deadline expired before RPC dispatch",
+                mutated=False,
+                reason="peer-start-timeout",
+            )
+        method = getattr(self._stub, "StartPeer", None)
+        req_cls = getattr(self._pb, "StartPeerRequest", None)
+        input_cls = getattr(self._pb, "PeerInput", None)
+        if not callable(method) or req_cls is None or input_cls is None:
+            raise PeerControlError(
+                409,
+                "launcher-unsupported",
+                "Control API stubs do not include StartPeer (individual peer control is not supported)",
+                mutated=False,
+                reason="launcher-unsupported",
+            )
+        proto_inputs = []
+        for var_name, raw_val in (initial_inputs or {}).items():
+            if not isinstance(var_name, str) or not var_name:
+                raise PeerControlError(
+                    400,
+                    "invalid-field",
+                    "initial_inputs keys must be non-empty strings",
+                    mutated=False,
+                    reason="invalid-field",
+                )
+            if isinstance(raw_val, bool):
+                val: bool | int | float = bool(raw_val)
+            elif isinstance(raw_val, int):
+                if raw_val < INT64_MIN or raw_val > INT64_MAX:
+                    raise PeerControlError(
+                        400,
+                        "invalid-field",
+                        f"initial_inputs[{var_name!r}] is out of signed 64-bit integer range",
+                        mutated=False,
+                        reason="invalid-field",
+                    )
+                val = int(raw_val)
+            elif isinstance(raw_val, float):
+                if not math.isfinite(raw_val):
+                    raise PeerControlError(
+                        400,
+                        "invalid-field",
+                        f"initial_inputs[{var_name!r}] must be a finite number",
+                        mutated=False,
+                        reason="invalid-field",
+                    )
+                val = float(raw_val)
+            else:
+                raise PeerControlError(
+                    400,
+                    "invalid-field",
+                    f"initial_inputs[{var_name!r}] must be a bool, int, or finite float",
+                    mutated=False,
+                    reason="invalid-field",
+                )
+            proto_inputs.append(input_cls(name=var_name, value=to_proto_value(val, self._pb)))
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        await self._ensure_peer_control_supported(deadline, op="start")
+        remaining = deadline - loop.time()
+        timeout_ms = min(2**31 - 1, max(1, math.ceil(remaining * 1000))) if remaining > 0 else 1
+        request = req_cls(peer=peer, initial_inputs=proto_inputs, timeout_ms=timeout_ms)
+        reply = await self._unary_raw_peer(method, request, remaining, op="start", mutating_rpc=True)
+        return StartPeerResult(
+            peer=str(reply.peer),
+            connection_id=int(reply.connection_id),
+            incarnation=str(reply.incarnation),
+        )
+
+    async def stop_peer(
+        self,
+        peer: str,
+        incarnation: str,
+        connection_id: int,
+        timeout_s: float = 60.0,
+    ) -> StopPeerResult:
+        """Stops one participant pinned by `(peer, incarnation, connection_id)` without automatic retries."""
+        if not isinstance(peer, str) or not peer:
+            raise PeerControlError(
+                400,
+                "invalid-field",
+                "target.peer must be a non-empty string",
+                mutated=False,
+                reason="invalid-field",
+            )
+        if not isinstance(incarnation, str) or not incarnation:
+            raise PeerControlError(
+                400,
+                "invalid-field",
+                "target.incarnation must be a non-empty string",
+                mutated=False,
+                reason="invalid-field",
+            )
+        if not _is_valid_uint64(connection_id) or connection_id < 1:
+            raise PeerControlError(
+                400,
+                "invalid-field",
+                "target.connection_id must be a positive uint64 integer",
+                mutated=False,
+                reason="invalid-field",
+            )
+        if getattr(self, "_closed", False):
+            raise PeerControlError(
+                502,
+                "peer-stop-failed",
+                "the connection to the control server is closed",
+                mutated=False,
+                reason="closed",
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise PeerControlError(
+                504,
+                "peer-stop-timeout",
+                "DEADLINE_EXCEEDED: deadline expired before RPC dispatch",
+                mutated=False,
+                reason="peer-stop-timeout",
+            )
+        method = getattr(self._stub, "StopPeer", None)
+        req_cls = getattr(self._pb, "StopPeerRequest", None)
+        target_cls = getattr(self._pb, "WriteTarget", None)
+        if not callable(method) or req_cls is None or target_cls is None:
+            raise PeerControlError(
+                409,
+                "launcher-unsupported",
+                "Control API stubs do not include StopPeer (individual peer control is not supported)",
+                mutated=False,
+                reason="launcher-unsupported",
+            )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        await self._ensure_peer_control_supported(deadline, op="stop")
+        remaining = deadline - loop.time()
+        timeout_ms = min(2**31 - 1, max(1, math.ceil(remaining * 1000))) if remaining > 0 else 1
+        request = req_cls(
+            target=target_cls(peer=peer, incarnation=incarnation, connection_id=connection_id),
+            timeout_ms=timeout_ms,
+        )
+        reply = await self._unary_raw_peer(method, request, remaining, op="stop", mutating_rpc=True)
+        return StopPeerResult(
+            peer=str(reply.peer),
+            connection_id=int(reply.connection_id),
+            incarnation=str(reply.incarnation),
+            forced=bool(reply.forced),
+        )
 
     async def can_summary(self, *, timeout_s: float = 5.0) -> dict[str, Any] | None:
         """Read live CAN ring-buffer retention and network summary, or None if unsupported by the server/stubs."""
@@ -1204,20 +1576,23 @@ class GrpcSource:
     _UNIMPLEMENTED = object()
 
     async def _unary(self, method, request, timeout_s: float, missing: object = _NO_DEFAULT,
-                     exhausted: str = "refused", unimplemented: object = _NO_DEFAULT):
+                     exhausted: str = "refused", unimplemented: object = _NO_DEFAULT,
+                     on_dispatched: Callable[[], None] | None = None):
         """One call, without blocking the loop. missing: what NOT_FOUND gives (else it is refused). exhausted: the
         kind of the SourceError for RESOURCE_EXHAUSTED (GetSnapshot: the answer would be too large)."""
         grpc = self._grpc
         if self._closed:
-            raise SourceError("unavailable", "the connection to the control server is closed")
+            raise _unsent_error("unavailable", "the connection to the control server is closed")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise SourceError("timeout", "DEADLINE_EXCEEDED: deadline expired before RPC dispatch")
+            raise _unsent_error("timeout", "DEADLINE_EXCEEDED: deadline expired before RPC dispatch")
         loop = asyncio.get_running_loop()
         result: asyncio.Future = loop.create_future()
         try:
             call = method.future(request, timeout=timeout_s, metadata=self._metadata)
         except Exception as e:  # the channel was closed meanwhile
-            raise SourceError("unavailable", f"the control server cannot be called ({type(e).__name__})") from None
+            raise _unsent_error("unavailable", f"the control server cannot be called ({type(e).__name__})") from None
+        if on_dispatched is not None:
+            on_dispatched()
 
         def settle() -> None:
             if result.done():

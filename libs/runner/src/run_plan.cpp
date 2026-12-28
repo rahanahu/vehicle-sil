@@ -12,7 +12,7 @@
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
 #include "vehicle_sil/process/paths.hpp"
 
 #include <algorithm>

@@ -36,17 +36,22 @@ import asyncio
 import contextlib
 import logging
 import math
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
                      StartCatalogInfo, TimeInfo)
 from .variables_ops import (
+    ADMITTED_TARGET_STATES,
+    KeptInput,
+    _PendingKeptItem,
+    _PendingKeptTarget,
     build_closed_write_operation,
     build_sent_operation,
     build_variables_summary,
     check_value as _check_value,
     close_open_operation,
+    is_kept_input_compatible,
     merge_operation,
     operation_confirmed,
     record_operation,
@@ -190,6 +195,13 @@ class Variables:
         self._seen: dict[str, int] = {}  # how many variables the source has for each peer it named
         self.operations: dict[int, dict] = {}  # by seq, in the order they were first seen
         self._operation_writes: dict[int, list[tuple[str, str, object]]] = {}  # bounded to retained operations
+        self._kept_inputs: dict[str, dict[str, KeptInput]] = {}  # GUI-admitted writes retained across disconnects/limits
+        self._pending_kept: dict[int, dict[str, _PendingKeptTarget]] = {}  # GUI writes still in `sent`
+        self._inflight_write_ops: dict[int, dict] | None = None  # pre-close/pre-eviction capture during source.write()
+        self._last_write_op: tuple[int, dict] | None = None  # 1-slot fallback for observed write op evicted from operations
+        # O(peers) monotonic per-peer generation tracking (ignoring empty-incarnation placeholders).
+        self._peer_gen_count: dict[str, int] = {}
+        self._peer_last_incarnation: dict[str, str] = {}
         self.time: TimeInfo | None = None  # as the source last told by itself (the values' time comes with a read)
         self.schema_version = 0
         self.state_version = 0  # counts the changes of the state
@@ -643,6 +655,14 @@ class Variables:
                 self._peer_limit_omitted.discard(info.name)
                 if prev_conn_id > 0 and info_conn_id != prev_conn_id:
                     self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), prev_conn_id)
+                if info.incarnation:
+                    prev_gen_inc = self._peer_last_incarnation.get(info.name)
+                    if prev_gen_inc is None:
+                        self._peer_gen_count[info.name] = 1
+                        self._peer_last_incarnation[info.name] = info.incarnation
+                    elif prev_gen_inc != info.incarnation:
+                        self._peer_gen_count[info.name] = self._peer_gen_count.get(info.name, 0) + 1
+                        self._peer_last_incarnation[info.name] = info.incarnation
                 same_incarnation = was_existing and peer.incarnation == info.incarnation
                 if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
                     peer.sample, peer.decoded, peer.read = None, None, None
@@ -663,6 +683,8 @@ class Variables:
                 peer.sample_period_ns = info.sample_period_ns
                 if info.schema_included:
                     self._take_schema(peer, info.variables)
+                    if bool(peer.incarnation) and info_has_agent:
+                        self._prune_kept_inputs(info.name, peer)
                     # A schema update can overtake the receipt. Only a name that was
                     # actually sent can make replay unsafe, not an unrelated ECU joining.
                     if self._written_inputs and any(
@@ -701,6 +723,141 @@ class Variables:
         room = self.limits.variables - sum(len(p.variables) for p in self.peers.values() if p is not peer)
         if apply_peer_schema(peer, variables, room=room, limits=self.limits):
             self._too_large.discard(peer.name)
+
+    def _prune_kept_inputs(self, peer_name: str, peer: _Peer) -> None:
+        kept = self._kept_inputs.get(peer_name)
+        if not kept:
+            return
+        for var_name in list(kept):
+            entry = kept[var_name]
+            if not is_kept_input_compatible(
+                peer_name,
+                peer.index.get(var_name),
+                value=entry.value,
+                var_type=entry.var_type,
+                role=entry.role,
+                enum_items=entry.enum_items,
+            ):
+                del kept[var_name]
+        if not kept:
+            self._kept_inputs.pop(peer_name, None)
+
+    def _commit_pending_kept_target(self, seq: int, peer_name: str, target: _PendingKeptTarget) -> None:
+        live_peer = self.peers.get(peer_name)
+        if live_peer is not None and bool(live_peer.incarnation) and (live_peer.has_agent is not False):
+            check_live_schema = True
+        else:
+            check_live_schema = False
+            last_inc = self._peer_last_incarnation.get(peer_name)
+            if bool(target.incarnation) and last_inc is not None and last_inc != target.incarnation:
+                return
+        peer_kept = self._kept_inputs.setdefault(peer_name, {})
+        for item in target.items:
+            prev = peer_kept.get(item.name)
+            if prev is not None and (seq, item.write_order) <= (prev.seq, prev.write_order):
+                continue
+            if check_live_schema:
+                assert live_peer is not None
+                if not is_kept_input_compatible(
+                    peer_name,
+                    live_peer.index.get(item.name),
+                    value=item.value,
+                    var_type=item.var_type,
+                    role=item.role,
+                    enum_items=item.enum_items,
+                ):
+                    continue
+            peer_kept[item.name] = KeptInput(
+                value=item.value,
+                seq=seq,
+                write_order=item.write_order,
+                incarnation=target.incarnation,
+                connection_id=target.connection_id,
+                var_type=item.var_type,
+                role=item.role,
+                enum_items=item.enum_items,
+            )
+        if not peer_kept:
+            self._kept_inputs.pop(peer_name, None)
+
+    def _process_pending_kept_states(
+        self,
+        seq: int,
+        peer_states: Mapping[str, str],
+        *,
+        done: bool,
+    ) -> None:
+        pending_by_peer = self._pending_kept.get(seq)
+        if pending_by_peer is None:
+            return
+        for peer_name, status in peer_states.items():
+            target = pending_by_peer.get(peer_name)
+            if target is None:
+                continue
+            if status in ADMITTED_TARGET_STATES:
+                self._commit_pending_kept_target(seq, peer_name, target)
+                del pending_by_peer[peer_name]
+            elif status in FINAL:
+                del pending_by_peer[peer_name]
+        if done or not pending_by_peer:
+            self._pending_kept.pop(seq, None)
+
+    def _process_pending_kept_op(self, op: OperationInfo) -> None:
+        if op.seq not in self._pending_kept:
+            return
+        self._process_pending_kept_states(
+            op.seq,
+            {t.peer: t.status for t in op.targets},
+            done=op.done,
+        )
+
+    def peer_generation(self, peer: str, incarnation: str = "") -> int:
+        """Returns the 1-based generation number assigned to `peer` in this run."""
+        del incarnation
+        return self._peer_gen_count.get(peer, 1)
+
+    def capture_write_recording_meta(
+        self,
+        writes: Sequence[tuple[str, str, object]],
+        targets: Mapping[str, tuple[str, int]],
+    ) -> tuple[dict[str, int], dict[tuple[str, str], list[dict] | None]]:
+        """Snapshots `(peer_generations, write_enums)` right after `check_write()` while targets match live peers."""
+        peer_generations = {
+            peer_name: self.peer_generation(peer_name, inc)
+            for peer_name, (inc, _conn_id) in targets.items()
+        }
+        write_enums: dict[tuple[str, str], list[dict] | None] = {}
+        for peer_name, var_name, _ in writes:
+            key = (peer_name, var_name)
+            if key in write_enums:
+                continue
+            peer = self.peers.get(peer_name)
+            target_inc = targets.get(peer_name, ("", 0))[0]
+            if peer is not None and (not target_inc or peer.incarnation == target_inc):
+                meta = peer.index.get(var_name)
+                if meta is not None:
+                    if meta.get("type") == "enum" and isinstance(meta.get("enum"), list):
+                        write_enums[key] = [dict(item) for item in meta["enum"]]
+                    else:
+                        write_enums[key] = None
+        return peer_generations, write_enums
+
+    def kept_inputs_snapshot(self) -> dict[str, dict[str, dict[str, object]]]:
+        """Returns a read-only snapshot of GUI-admitted retained inputs per peer and variable."""
+        out: dict[str, dict[str, dict[str, object]]] = {}
+        for peer_name, vars_map in self._kept_inputs.items():
+            if not vars_map:
+                continue
+            out[peer_name] = {
+                var_name: {
+                    "value": entry.value,
+                    "seq": entry.seq,
+                    "incarnation": entry.incarnation,
+                    "connection_id": entry.connection_id,
+                }
+                for var_name, entry in vars_map.items()
+            }
+        return out
 
     def _variable(self, v: dict) -> dict | None:
         return normalize_variable(v, self.limits)
@@ -910,7 +1067,7 @@ class Variables:
         if not math.isfinite(remaining) or remaining <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: operation reconciliation timed out")
 
-        existing = self.operations.get(seq)
+        existing = self.operation_for_write(seq)
         if existing is not None and existing["done"]:
             return dict(existing)
         source = self.source
@@ -926,13 +1083,22 @@ class Variables:
             if op is not None:
                 updated = self.operations.get(seq)
                 return dict(updated) if updated is not None else self._operation(op)
-            current = self.operations.get(seq)
+            current = self.operation_for_write(seq)
             if current is not None and current["done"]:
                 return dict(current)
             return None
-        current = self.operations.get(seq)
+        current = self.operation_for_write(seq)
         if current is not None and current["done"]:
             return dict(current)
+        return None
+
+    def operation_for_write(self, seq: int) -> dict | None:
+        """Returns the operation record for `seq`, falling back to the 1-slot write cache if evicted."""
+        existing = self.operations.get(seq)
+        if existing is not None:
+            return existing
+        if self._last_write_op is not None and self._last_write_op[0] == seq:
+            return self._last_write_op[1]
         return None
 
     def operation_writes(self, seq: int) -> list[tuple[str, str, object]] | None:
@@ -1526,7 +1692,18 @@ class Variables:
                 or (self._had_source and self.source is None)
             ):
                 return
+            inflight_cap = max(self.limits.operations, 64)
             for op in operations:
+                if self._inflight_write_ops is not None:
+                    if op.seq not in self._inflight_write_ops:
+                        while len(self._inflight_write_ops) >= inflight_cap:
+                            del self._inflight_write_ops[next(iter(self._inflight_write_ops))]
+                    self._inflight_write_ops[op.seq] = self._merge_operation(
+                        self._inflight_write_ops.get(op.seq), op
+                    )
+                self._process_pending_kept_op(op)
+                if self._last_write_op is not None and self._last_write_op[0] == op.seq:
+                    self._last_write_op = (op.seq, self._merge_operation(self._last_write_op[1], op))
                 prev = self.operations.get(op.seq)
                 if prev is not None and prev["done"]:
                     continue
@@ -1572,7 +1749,7 @@ class Variables:
             self._set_state(READY, None)
             if self.time is not None and self.time.ended:
                 self._batch_read_last = True
-            if again and any(not e["done"] for e in self.operations.values()):
+            if again and (any(not e["done"] for e in self.operations.values()) or self._pending_kept):
                 if self._batch_reconcile_peers is None:
                     self._batch_reconcile_peers = False  # what became of the operations while it was not connected
 
@@ -1660,7 +1837,10 @@ class Variables:
                         if known is not None and self.schema_version == start_schema:
                             names = {p.name for p in known}
                             self.on_peers(known, [name for name in self.peers if name not in names])
-                    for seq in [seq for seq, e in self.operations.items() if not e["done"]]:
+                    pending_seqs = dict.fromkeys(
+                        [*(s for s, e in self.operations.items() if not e["done"]), *self._pending_kept]
+                    )
+                    for seq in pending_seqs:
                         if self._reconcile_pass_stale(source, start_gen):
                             break
                         try:
@@ -1671,6 +1851,8 @@ class Variables:
                             break
                         if op is not None:
                             self.on_operations([op])
+                        else:
+                            self._pending_kept.pop(seq, None)
                 finally:
                     self._reconcile_active = None
         finally:
@@ -1857,6 +2039,8 @@ class Variables:
             elif self._availability_timer is not None:
                 self._tell_availability()
         self._closed = True
+        self._pending_kept.clear()
+        self._last_write_op = None
         self._lost_at_end = False
         self._reconcile_pending_peers = None
         if self._schema_timer is not None:
@@ -2147,61 +2331,150 @@ class Variables:
                             self.requires_step0 = True
                             break
                         self._written_inputs.add(key)
-                try:
-                    seq = await source.write(writes, at_ns, late, remaining, targets=targets)
-                except SourceError as e:
-                    if e.kind == "timeout":
-                        if on_unknown_write is not None:
-                            on_unknown_write()
-                        raise Rejected(504, "write-timeout",
-                                       f"the control server did not answer the write in {budget:g} s: it may or may "
-                                       "not have been taken (it is not sent again)") from None
-                    if e.kind == "refused":
-                        raise Rejected(400, "write-refused",
-                                       f"the control server refused the write: {self._clean(str(e))}") from None
-                    if e.kind == "unsupported-server":
-                        raise Rejected(
-                            409,
-                            "launcher-unsupported",
-                            f"the control server does not support target-bound writes: {self._clean(str(e))}",
-                        ) from None
-                    if on_unknown_write is not None:
+                pending_targets: dict[str, _PendingKeptTarget] = {}
+                for write_order, (peer_name, var_name, value) in enumerate(writes):
+                    target_inc, target_conn = targets.get(peer_name, ("", 0))
+                    current_peer = self.peers.get(peer_name)
+                    meta = (
+                        current_peer.index.get(var_name)
+                        if current_peer is not None and current_peer.incarnation == target_inc
+                        else None
+                    )
+                    if meta is not None:
+                        var_type = str(meta["type"])
+                        role = str(meta["role"])
+                        raw_enum = meta.get("enum")
+                        enum_items = (
+                            tuple((i["name"], i["value"]) for i in raw_enum)
+                            if var_type == "enum" and isinstance(raw_enum, list)
+                            else None
+                        )
+                    else:
+                        var_type, role, enum_items = "", "", None
+                    pending_target = pending_targets.get(peer_name)
+                    if pending_target is None:
+                        pending_target = _PendingKeptTarget(target_inc, target_conn, [])
+                        pending_targets[peer_name] = pending_target
+                    pending_target.items.append(
+                        _PendingKeptItem(write_order, var_name, value, var_type, role, enum_items)
+                    )
+                unknown_recorded = False
+
+                def _record_unknown_once() -> None:
+                    nonlocal unknown_recorded
+                    if not unknown_recorded and on_unknown_write is not None:
+                        unknown_recorded = True
                         on_unknown_write()
-                    raise Rejected(502, "write-failed", f"the write did not reach the control server: "
-                                                        f"{self._clean(str(e))}") from None
-                self._operation_writes[seq] = list(writes)
-                if self._closed or self._closing:
-                    # taken while the run ended: close() has given the open ones their end already, so this one gets
-                    # it here without calling wait_queued (a screen that waits for its write is told none will come)
+
+                self._inflight_write_ops = {}
+                try:
+                    try:
+                        seq = await source.write(writes, at_ns, late, remaining, targets=targets)
+                    except asyncio.CancelledError:
+                        if getattr(source, "_write_dispatched", True):
+                            _record_unknown_once()
+                        raise
+                    except SourceError as e:
+                        dispatched = getattr(e, "dispatched", True)
+                        if e.kind == "unsent-timeout" or (e.kind == "timeout" and not dispatched):
+                            raise Rejected(
+                                504,
+                                "write-timeout",
+                                f"the write timed out after {budget:g} s before dispatch (it was not sent)",
+                            ) from None
+                        if e.kind == "unsent-unavailable" or (e.kind == "unavailable" and not dispatched):
+                            raise Rejected(
+                                502,
+                                "write-failed",
+                                f"the write was not sent: {self._clean(str(e))}",
+                            ) from None
+                        if e.kind == "timeout":
+                            _record_unknown_once()
+                            raise Rejected(504, "write-timeout",
+                                           f"the control server did not answer the write in {budget:g} s: it may or may "
+                                           "not have been taken (it is not sent again)") from None
+                        if e.kind == "refused":
+                            raise Rejected(400, "write-refused",
+                                           f"the control server refused the write: {self._clean(str(e))}") from None
+                        if e.kind == "unsupported-server":
+                            raise Rejected(
+                                409,
+                                "launcher-unsupported",
+                                f"the control server does not support target-bound writes: {self._clean(str(e))}",
+                            ) from None
+                        _record_unknown_once()
+                        raise Rejected(502, "write-failed", f"the write did not reach the control server: "
+                                                            f"{self._clean(str(e))}") from None
+                    self._operation_writes[seq] = list(writes)
+                    self._pending_kept[seq] = pending_targets
+                    inflight_op = self._inflight_write_ops.get(seq) if self._inflight_write_ops is not None else None
+                    reply_op = getattr(source, "_last_write_operation", None)
+                    if isinstance(reply_op, OperationInfo) and reply_op.seq == seq:
+                        inflight_op = self._merge_operation(inflight_op, reply_op)
                     existing = self.operations.get(seq)
-                    if existing is None or not existing["done"]:
-                        entry = build_closed_write_operation(seq, existing, writes)
-                        self._keep_operation(entry)
-                        self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
+                    observed = inflight_op if inflight_op is not None else existing
+                    if observed is not None:
+                        self._last_write_op = (seq, observed)
+                        self._process_pending_kept_states(
+                            seq,
+                            {p: info["state"] for p, info in observed["peers"].items()},
+                            done=bool(observed["done"]),
+                        )
+                    if self._closed or self._closing:
+                        self._pending_kept.pop(seq, None)
+                        # taken while the run ended: close() has given the open ones their end already, so this one gets
+                        # it here without calling wait_queued (a screen that waits for its write is told none will come)
+                        if observed is not None and observed["done"]:
+                            if existing != observed:
+                                if not (
+                                    seq not in self.operations
+                                    and (len(self.operations) >= self.limits.operations or seq <= self._forgotten_max)
+                                ):
+                                    self._keep_operation(observed)
+                                if existing is not None or seq > self._forgotten_max:
+                                    self._emit([{"type": "operation", "run_id": self.run_id, **observed}])
+                        elif existing is None or not existing["done"]:
+                            entry = build_closed_write_operation(seq, observed, writes)
+                            self._last_write_op = (seq, entry)
+                            if not (
+                                seq not in self.operations
+                                and (len(self.operations) >= self.limits.operations or seq <= self._forgotten_max)
+                            ):
+                                self._keep_operation(entry)
+                            self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
+                        if on_wrote is not None:
+                            on_wrote(seq)
+                        if effective_deadline - loop.time() <= 0:
+                            current_op = self.operation_for_write(seq)
+                            state = current_op["state"] if current_op is not None else "unknown"
+                            raise Rejected(
+                                504,
+                                "write-timeout",
+                                f"the ECUs did not queue the write (operation {seq}) in {budget:g} s: it may "
+                                "still take effect (it is not sent again)",
+                                {"operation": seq, "state": state},
+                            )
+                        return seq
+                    if seq not in self.operations:
+                        if observed is not None:
+                            if not (
+                                observed["done"]
+                                and (len(self.operations) >= self.limits.operations or seq <= self._forgotten_max)
+                            ):
+                                self._keep_operation(observed)
+                        else:
+                            entry = build_sent_operation(seq, writes)
+                            self._keep_operation(entry)
+                            self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
                     if on_wrote is not None:
                         on_wrote(seq)
-                    if effective_deadline - loop.time() <= 0:
-                        current_op = self.operations.get(seq)
-                        state = current_op["state"] if current_op is not None else "unknown"
-                        raise Rejected(
-                            504,
-                            "write-timeout",
-                            f"the ECUs did not queue the write (operation {seq}) in {budget:g} s: it may "
-                            "still take effect (it is not sent again)",
-                            {"operation": seq, "state": state},
-                        )
-                    return seq
-                if seq not in self.operations:
-                    entry = build_sent_operation(seq, writes)
-                    self._keep_operation(entry)
-                    self._emit([{"type": "operation", "run_id": self.run_id, **entry}])
-                if on_wrote is not None:
-                    on_wrote(seq)
+                finally:
+                    self._inflight_write_ops = None
             finally:
                 self._writing.release()
 
             def _post_write_detail() -> dict[str, object]:
-                current_op = self.operations.get(seq)
+                current_op = self.operation_for_write(seq)
                 state = current_op["state"] if current_op is not None else "sent"
                 return {"operation": seq, "state": state}
 
@@ -2269,6 +2542,13 @@ class Variables:
                 ) from None
             if op is not None and not self._closed:
                 self.on_operations([op])
+                if seq not in self.operations:
+                    prev_last = (
+                        self._last_write_op[1]
+                        if self._last_write_op is not None and self._last_write_op[0] == seq
+                        else None
+                    )
+                    self._last_write_op = (seq, self._merge_operation(prev_last, op))
             if effective_deadline - loop.time() <= 0:
                 raise Rejected(
                     504,
@@ -2294,9 +2574,14 @@ class Variables:
             )
 
     def _operation_confirmed(self, seq: int) -> bool:
-        return operation_confirmed(
+        if operation_confirmed(
             self.operations,
             seq,
             forgotten_max=self._forgotten_max,
             forgotten_open=self._forgotten_open,
-        )
+        ):
+            return True
+        if self._last_write_op is not None and self._last_write_op[0] == seq:
+            op = self._last_write_op[1]
+            return bool(op["done"] or op["state"] != "sent")
+        return False
