@@ -6,6 +6,7 @@ import {
   filterEcuEvents,
   formatCanDataHex,
   formatCanIdHex,
+  formatEventParticipant,
 } from '../src/events-can.ts';
 import { modelMetadata } from '../src/model.ts';
 import { findNodes, fixture, flush, model, mount, reference, withMockDom } from './support.mjs';
@@ -1147,5 +1148,175 @@ test('J1939 frames mode: EN/JA button label, 1-frame=1-row invariance, and TP (0
     assert.ok(tpBannerJa.textContent.includes('0xEC00 / 0xEB00'), tpBannerJa.textContent);
     assert.ok(tpBannerJa.textContent.includes('フレーム単位'), tpBannerJa.textContent);
     assert.equal(el._shadow.querySelectorAll('[data-testid=can-frame-row]').length, 3);
+  });
+});
+
+test('ECU events generation: model propagation, (gen N) display in table/strip/tooltip/readout, and query search without new filter params', async () => {
+  await withMockDom(async ({ Element: MockElement }) => {
+    const tl = globalThis.structuredClone(fixture('ecu_events'));
+    tl.vehicle_sil_timeline = 4;
+    tl.events = [
+      { at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'boot' },
+      { at_ms: 80, participant: 'Engine', generation: 2, level: 'warning', text: 'boot' },
+      { at_ms: 120, participant: 'Dashboard', level: 'info', text: 'ready' },
+    ];
+
+    const m = model(tl);
+    assert.equal(m.events.length, 3);
+    assert.equal(m.events[0].generation, 1);
+    assert.equal(m.events[1].generation, 2);
+    assert.equal('generation' in m.events[2], false);
+
+    // Existing filterEcuEvents matches participant without generation suffix, and query searches `gen N`
+    assert.equal(filterEcuEvents(m.events, { participant: 'Engine' }).length, 2);
+    assert.deepEqual(
+      filterEcuEvents(m.events, { query: 'gen 2' }).map((ev) => [ev.atMs, ev.generation]),
+      [[80, 2]],
+    );
+    assert.deepEqual(
+      filterEcuEvents(m.events, { query: 'Engine (gen 1)' }).map((ev) => [ev.atMs, ev.generation]),
+      [[10, 1]],
+    );
+    assert.equal(filterEcuEvents(m.events, { query: 'gen' }).length, 2);
+
+    const el = await mount(MockElement, tl);
+
+    // Drawer table renders `Engine (gen 1)`, `Engine (gen 2)`, and plain `Dashboard`
+    const rows = el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].textContent.includes('Engine (gen 1)'), rows[0].textContent);
+    assert.ok(rows[1].textContent.includes('Engine (gen 2)'), rows[1].textContent);
+    assert.ok(
+      rows[2].textContent.includes('Dashboard') && !rows[2].textContent.includes('(gen'),
+      rows[2].textContent,
+    );
+
+    // Participant dropdown still lists plain participant names (no separate generation filter)
+    const partSelect = el._shadow.getElementById('ecu-events-participant');
+    const optionValues = partSelect.children.map((opt) => opt.attrs.value);
+    assert.deepEqual(optionValues, ['', 'Dashboard', 'Engine']);
+
+    // Text search input filters by `gen 2`
+    const searchInput = el._shadow.getElementById('ecu-events-search');
+    searchInput.value = 'gen 2';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    const filteredRows = el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
+    assert.equal(filteredRows.length, 1);
+    assert.equal(filteredRows[0].attrs['data-event-at'], '80');
+    searchInput.value = '';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+
+    // Waveform event ticks show `(gen N)` in aria-label and tooltip when present, plain participant when absent
+    const ticks = el._shadow.querySelectorAll('[data-testid=ecu-event-tick]');
+    assert.equal(ticks.length, 3);
+    assert.ok(
+      ticks[0].attrs['aria-label'].includes('Engine (gen 1) [info]: boot'),
+      ticks[0].attrs['aria-label'],
+    );
+    assert.ok(
+      ticks[1].attrs['aria-label'].includes('Engine (gen 2) [warning]: boot'),
+      ticks[1].attrs['aria-label'],
+    );
+    assert.ok(
+      ticks[2].attrs['aria-label'].includes('Dashboard [info]: ready') &&
+        !ticks[2].attrs['aria-label'].includes('(gen'),
+      ticks[2].attrs['aria-label'],
+    );
+    const tip0 = findNodes(ticks[0], (n) => n.tagName === 'title')[0];
+    const tip1 = findNodes(ticks[1], (n) => n.tagName === 'title')[0];
+    const tip2 = findNodes(ticks[2], (n) => n.tagName === 'title')[0];
+    assert.ok(tip0?.textContent.includes('Engine (gen 1) [info]: boot'), tip0?.textContent);
+    assert.ok(tip1?.textContent.includes('Engine (gen 2) [warning]: boot'), tip1?.textContent);
+    assert.ok(
+      tip2?.textContent.includes('Dashboard [info]: ready') && !tip2?.textContent.includes('(gen'),
+      tip2?.textContent,
+    );
+
+    // Cursor readout shows `(gen N)` when pinned on attributed event, plain participant when unattributed
+    assert.equal(el.pinCursor(80), true);
+    const readoutGen = el._shadow.getElementById('cursor-events');
+    assert.equal(readoutGen.textContent, 'Engine (gen 2) [warning]: boot');
+    assert.equal(el.pinCursor(120), true);
+    const readoutPlain = el._shadow.getElementById('cursor-events');
+    assert.equal(readoutPlain.textContent, 'Dashboard [info]: ready');
+  });
+});
+
+test('ECU events generation_reset: formatEventParticipant, model propagation, (gen N, reset R) display, and query filtering', async () => {
+  assert.equal(formatEventParticipant('Engine'), 'Engine');
+  assert.equal(formatEventParticipant('Engine', 1), 'Engine (gen 1)');
+  assert.equal(formatEventParticipant('Engine', 1, 1), 'Engine (gen 1, reset 1)');
+  assert.equal(formatEventParticipant('Engine', 2, 3), 'Engine (gen 2, reset 3)');
+  assert.equal(formatEventParticipant('Engine', undefined, 1), 'Engine');
+
+  await withMockDom(async ({ Element: MockElement }) => {
+    const tl = globalThis.structuredClone(fixture('ecu_events'));
+    tl.vehicle_sil_timeline = 4;
+    tl.events = [
+      { at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'boot' },
+      {
+        at_ms: 80,
+        participant: 'Engine',
+        generation: 1,
+        generation_reset: 1,
+        level: 'warning',
+        text: 'boot',
+      },
+      { at_ms: 120, participant: 'Dashboard', level: 'info', text: 'ready' },
+    ];
+
+    const m = model(tl);
+    assert.equal(m.events.length, 3);
+    assert.equal(m.events[0].generation, 1);
+    assert.equal('generationReset' in m.events[0], false);
+    assert.equal(m.events[1].generation, 1);
+    assert.equal(m.events[1].generationReset, 1);
+    assert.equal('generation' in m.events[2], false);
+    assert.equal('generationReset' in m.events[2], false);
+
+    assert.deepEqual(
+      filterEcuEvents(m.events, { query: '(gen 1, reset 1)' }).map((ev) => [
+        ev.atMs,
+        ev.generation,
+        ev.generationReset,
+      ]),
+      [[80, 1, 1]],
+    );
+    assert.deepEqual(
+      filterEcuEvents(m.events, { query: 'reset 1' }).map((ev) => ev.atMs),
+      [80],
+    );
+    assert.deepEqual(
+      filterEcuEvents(m.events, { query: 'Engine (gen 1)' }).map((ev) => ev.atMs),
+      [10],
+    );
+    assert.equal(filterEcuEvents(m.events, { participant: 'Engine' }).length, 2);
+
+    const el = await mount(MockElement, tl);
+    const rows = el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].textContent.includes('Engine (gen 1)'), rows[0].textContent);
+    assert.ok(!rows[0].textContent.includes('reset'), rows[0].textContent);
+    assert.ok(rows[1].textContent.includes('Engine (gen 1, reset 1)'), rows[1].textContent);
+    assert.ok(
+      rows[2].textContent.includes('Dashboard') && !rows[2].textContent.includes('(gen'),
+      rows[2].textContent,
+    );
+
+    const ticks = el._shadow.querySelectorAll('[data-testid=ecu-event-tick]');
+    assert.equal(ticks.length, 3);
+    assert.ok(
+      ticks[1].attrs['aria-label'].includes('Engine (gen 1, reset 1) [warning]: boot'),
+      ticks[1].attrs['aria-label'],
+    );
+    const tip1 = findNodes(ticks[1], (n) => n.tagName === 'title')[0];
+    assert.ok(
+      tip1?.textContent.includes('Engine (gen 1, reset 1) [warning]: boot'),
+      tip1?.textContent,
+    );
+
+    assert.equal(el.pinCursor(80), true);
+    const readoutReset = el._shadow.getElementById('cursor-events');
+    assert.equal(readoutReset.textContent, 'Engine (gen 1, reset 1) [warning]: boot');
   });
 });

@@ -26,7 +26,12 @@ if str(_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(_PYTHON_DIR))
 
 from vehicle_sil_control import Timeline, TimelineError, decode_j1939_id, diff_timelines  # noqa: E402
-from vehicle_sil_control.__main__ import _print_timeline_summary, _print_timeline_window  # noqa: E402
+from vehicle_sil_control.__main__ import (  # noqa: E402
+    _build_parser,
+    _print_timeline_events,
+    _print_timeline_summary,
+    _print_timeline_window,
+)
 
 _LAUNCH_FIXTURES_DIR = _REPO_ROOT / "tests" / "launch" / "timeline"
 _GUI_FIXTURES_DIR = _REPO_ROOT / "gui" / "timeline" / "tests" / "fixtures"
@@ -4380,6 +4385,777 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
         self.assertEqual(dumped_v4["vehicle_sil_timeline"], 4)
         self.assertEqual(dumped_v4["peer_generations"], [valid_pg])
         self.assertEqual(dumped_v4["series"][0]["gaps"], [valid_gap])
+
+    def test_event_generation_roundtrip_validation_and_v4_preservation(self) -> None:
+        # Timeline.events() must not introduce a new generation filter parameter.
+        self.assertNotIn("generation", inspect.signature(Timeline.events).parameters)
+
+        # v4 reload/round-trip preserves events[].generation and omits key when absent.
+        raw_v4 = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recording={"events": True},
+            events=[
+                {"at_ms": 10.0, "participant": "Engine", "level": "info", "text": "boot", "generation": 1},
+                {"at_ms": 80.0, "participant": "Engine", "level": "warning", "text": "boot", "generation": 2},
+                {"at_ms": 90.0, "participant": "Engine", "level": "info", "text": "untagged"},
+            ],
+        )
+        tl = Timeline.from_dict(raw_v4)
+        self.assertEqual(tl.source_format, 4)
+        ev_items = tl.events()["items"]
+        self.assertEqual(ev_items[0]["generation"], 1)
+        self.assertEqual(ev_items[1]["generation"], 2)
+        self.assertNotIn("generation", ev_items[2])
+
+        # to_dict() preserves v4 when only events[].generation is present (never silently downgrades),
+        # even if an internal fault has network_kind=None.
+        tl._faults.append({
+            "index": 0,
+            "placement": "ecu_gate",
+            "network": "LIN_BODY",
+            "network_kind": None,
+            "participant": "Engine",
+            "controller": None,
+            "direction": "rx",
+            "requested_start_ms": 10,
+            "requested_end_ms": 20,
+            "effective_start_ms": 10.0,
+            "effective_end_ms": 20.0,
+            "end_reason": "cleared",
+            "drop_counts": {"tx_canceled": None, "rx_suppressed": None},
+            "matched_controllers": 1,
+            "applied": True,
+        })
+        dumped = tl.to_dict()
+        self.assertEqual(dumped["vehicle_sil_timeline"], 4)
+        self.assertEqual(dumped["events"][0]["generation"], 1)
+        self.assertEqual(dumped["events"][1]["generation"], 2)
+        self.assertNotIn("generation", dumped["events"][2])
+
+        # v2 and v3 explicitly reject events[].generation.
+        for legacy_fmt in (2, 3):
+            for bad_gen in (1, None):
+                bad_legacy = _minimal_timeline(
+                    vehicle_sil_timeline=legacy_fmt,
+                    events=[
+                        {
+                            "at_ms": 10.0,
+                            "participant": "Engine",
+                            "level": "info",
+                            "text": "boot",
+                            "generation": bad_gen,
+                        }
+                    ],
+                )
+                with self.subTest(legacy_fmt=legacy_fmt, bad_gen=bad_gen):
+                    with self.assertRaises(ValueError):
+                        Timeline.from_dict(bad_legacy)
+
+        # v4 rejects invalid events[].generation values.
+        for bad_val in (None, 0, -1, True, False, 1.0, 1.5, "1"):
+            bad_v4 = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                events=[
+                    {
+                        "at_ms": 10.0,
+                        "participant": "Engine",
+                        "level": "info",
+                        "text": "boot",
+                        "generation": bad_val,
+                    }
+                ],
+            )
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(bad_v4)
+
+    def test_event_generation_cli_text_display_summary_window_events(self) -> None:
+        # No new --generation flag added to timeline subcommands.
+        parser = _build_parser()
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(["timeline", "events", "dummy.json", "--generation", "1"])
+
+        raw_v4 = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=100.0,
+            recording={"events": True},
+            events=[
+                {"at_ms": 10.0, "participant": "Engine", "level": "warning", "text": "boot", "generation": 1},
+                {"at_ms": 80.0, "participant": "Engine", "level": "error", "text": "boot", "generation": 2},
+                {"at_ms": 90.0, "participant": "Body", "level": "warning", "text": "legacy warn"},
+            ],
+        )
+        tl = Timeline.from_dict(raw_v4)
+
+        buf_summary = io.StringIO()
+        with contextlib.redirect_stdout(buf_summary):
+            _print_timeline_summary(tl.summary())
+        out_summary = buf_summary.getvalue()
+        self.assertIn("[10 ms] Engine (gen 1) warning: boot", out_summary)
+        self.assertIn("[80 ms] Engine (gen 2) error: boot", out_summary)
+        self.assertIn("[90 ms] Body warning: legacy warn", out_summary)
+        self.assertNotIn("Body (gen", out_summary)
+
+        buf_window = io.StringIO()
+        with contextlib.redirect_stdout(buf_window):
+            _print_timeline_window(tl.window(from_ms=0.0, to_ms=100.0, include_events=True))
+        out_window = buf_window.getvalue()
+        self.assertIn("10 ms\tEngine (gen 1)\twarning\tboot", out_window)
+        self.assertIn("80 ms\tEngine (gen 2)\terror\tboot", out_window)
+        self.assertIn("90 ms\tBody\twarning\tlegacy warn", out_window)
+        self.assertNotIn("Body (gen", out_window)
+
+        buf_events = io.StringIO()
+        with contextlib.redirect_stdout(buf_events):
+            _print_timeline_events(tl.events())
+        out_events = buf_events.getvalue()
+        self.assertIn("10 ms\tEngine (gen 1)\twarning\tboot", out_events)
+        self.assertIn("80 ms\tEngine (gen 2)\terror\tboot", out_events)
+        self.assertIn("90 ms\tBody\twarning\tlegacy warn", out_events)
+        self.assertNotIn("Body (gen", out_events)
+
+        # Verify python -S CLI text and JSON modes end-to-end.
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = pathlib.Path(tmpdir) / "gen_events.timeline.json"
+            p.write_text(json.dumps(raw_v4), encoding="utf-8")
+            for subcmd in ("summary", "window", "events"):
+                proc = subprocess.run(
+                    [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", subcmd, str(p)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Engine (gen 1)", proc.stdout)
+                self.assertIn("Engine (gen 2)", proc.stdout)
+                self.assertNotIn("Body (gen", proc.stdout)
+
+            proc_json = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "events", str(p), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            parsed = json.loads(proc_json.stdout)
+            self.assertEqual(parsed["items"][0]["generation"], 1)
+            self.assertEqual(parsed["items"][1]["generation"], 2)
+            self.assertNotIn("generation", parsed["items"][2])
+
+    def test_end_to_end_v4_offline_correlation_across_restart_gap_and_can_frames(self) -> None:
+        can_frames = [
+            {"at_ms": 20.0, "network": "J1939_CAN", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "1122334455667788"},
+            {"at_ms": 50.0, "network": "J1939_CAN", "id": 0x18FEF100, "extended": True, "dlc": 8, "data": "0102030405060708"},
+            {"at_ms": 80.0, "network": "J1939_CAN", "id": 0x0CF00400, "extended": True, "dlc": 8, "data": "1122334455667788"},
+        ]
+
+        restart_raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=100.0,
+            recording={"events": True},
+            variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real", "watched": True}],
+            series=[
+                {
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 6,
+                    "first_ms": 0.0,
+                    "last_ms": 100.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 1200], [80.0, 1200]],
+                    "gaps": [
+                        {
+                            "after_ms": 30.0,
+                            "before_ms": 80.0,
+                            "kind": "generation_changed",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        }
+                    ],
+                }
+            ],
+            peer_generations=[
+                {"participant": "Engine", "generation": 1, "first_step_ms": 0.0, "first_step_origin": "zero", "reconnects": 0},
+                {"participant": "Engine", "generation": 2, "first_step_ms": 80.0, "first_step_origin": "unknown", "reconnects": 0},
+            ],
+            events=[
+                {"at_ms": 20.0, "participant": "Engine", "level": "info", "text": "running", "generation": 1},
+                {"at_ms": 80.0, "participant": "Engine", "level": "info", "text": "running", "generation": 2},
+            ],
+            can_frames=can_frames,
+        )
+
+        reconnect_raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=100.0,
+            recording={"events": True},
+            variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real", "watched": True}],
+            series=[
+                {
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 6,
+                    "first_ms": 0.0,
+                    "last_ms": 100.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 1200], [80.0, 1200]],
+                    "gaps": [
+                        {
+                            "after_ms": 30.0,
+                            "before_ms": 80.0,
+                            "kind": "disconnected",
+                            "from_generation": 1,
+                            "to_generation": 1,
+                        }
+                    ],
+                }
+            ],
+            peer_generations=[
+                {"participant": "Engine", "generation": 1, "first_step_ms": 0.0, "first_step_origin": "zero", "reconnects": 1},
+            ],
+            events=[
+                {"at_ms": 20.0, "participant": "Engine", "level": "info", "text": "running", "generation": 1},
+                {"at_ms": 80.0, "participant": "Engine", "level": "info", "text": "running", "generation": 1},
+            ],
+            can_frames=can_frames,
+        )
+
+        continuous_raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=100.0,
+            recording={"events": True},
+            variables=[{"name": "Engine.rpm", "participant": "Engine", "type": "real", "watched": True}],
+            series=[
+                {
+                    "variable": "Engine.rpm",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 11,
+                    "first_ms": 0.0,
+                    "last_ms": 100.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 1200]],
+                }
+            ],
+            peer_generations=[
+                {"participant": "Engine", "generation": 1, "first_step_ms": 0.0, "first_step_origin": "zero", "reconnects": 0},
+            ],
+            events=[
+                {"at_ms": 20.0, "participant": "Engine", "level": "info", "text": "running", "generation": 1},
+                {"at_ms": 80.0, "participant": "Engine", "level": "info", "text": "running", "generation": 1},
+            ],
+            can_frames=can_frames,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            restart_path = pathlib.Path(tmpdir) / "restart.timeline.json"
+            restart_path.write_text(json.dumps(restart_raw), encoding="utf-8")
+            with Timeline.load(restart_path) as tl_restart:
+                # Round-trip preserves v4 metadata and events[].generation.
+                rt = tl_restart.to_dict()
+                self.assertEqual(rt["vehicle_sil_timeline"], 4)
+                self.assertEqual([ev["generation"] for ev in rt["events"]], [1, 2])
+
+                # Full window correlates signal gaps, Gen 1/Gen 2 events, and CAN bus-observed timestamps.
+                full_win = tl_restart.window(from_ms=0.0, to_ms=100.0, include_events=True, include_can=True)
+                self.assertEqual(len(full_win["series"][0]["gaps"]), 1)
+                self.assertEqual(full_win["series"][0]["gaps"][0]["kind"], "generation_changed")
+                self.assertEqual(
+                    [(ev["at_ms"], ev["participant"], ev["generation"]) for ev in full_win["events"]["items"]],
+                    [(20.0, "Engine", 1), (80.0, "Engine", 2)],
+                )
+                self.assertEqual(
+                    [fr["at_ms"] for fr in full_win["can_frames"]["items"]],
+                    [20.0, 50.0, 80.0],
+                )
+                # CAN frames never fabricate sender, participant, or generation fields.
+                for fr in full_win["can_frames"]["items"]:
+                    self.assertNotIn("sender", fr)
+                    self.assertNotIn("participant", fr)
+                    self.assertNotIn("generation", fr)
+
+                # Inside the unobserved gap (30, 80): no fabricated 0 or Gen 1 carry-over; bus CAN frame still aligns.
+                self.assertIsNone(tl_restart.value_at("Engine.rpm", 50.0))
+                gap_win = tl_restart.window(from_ms=40.0, to_ms=70.0, include_events=True, include_can=True)
+                self.assertIsNone(gap_win["series"][0]["initial"])
+                self.assertEqual(gap_win["series"][0]["points"], [])
+                self.assertEqual(gap_win["events"]["items"], [])
+                self.assertEqual([fr["at_ms"] for fr in gap_win["can_frames"]["items"]], [50.0])
+                self.assertNotIn("sender", gap_win["can_frames"]["items"][0])
+                self.assertNotIn("participant", gap_win["can_frames"]["items"][0])
+                self.assertNotIn("generation", gap_win["can_frames"]["items"][0])
+
+                # diff_timelines distinguishes restart from both continuous run and same-generation reconnect.
+                d_vs_cont = diff_timelines(continuous_raw, tl_restart)
+                self.assertFalse(d_vs_cont["identical"])
+                self.assertEqual(d_vs_cont["variables"]["total"], 1)
+                self.assertEqual(d_vs_cont["gaps"]["total"], 1)
+                self.assertEqual(d_vs_cont["peer_generations"]["total"], 1)
+                self.assertEqual(d_vs_cont["events"]["total"], 2)
+                self.assertEqual(d_vs_cont["events"]["only_before"][0]["generation"], 1)
+                self.assertEqual(d_vs_cont["events"]["only_after"][0]["generation"], 2)
+                self.assertEqual(d_vs_cont["can"]["total"], 0)
+
+                d_vs_reconn = diff_timelines(reconnect_raw, tl_restart)
+                self.assertFalse(d_vs_reconn["identical"])
+                self.assertEqual(d_vs_reconn["variables"]["total"], 0)
+                self.assertEqual(d_vs_reconn["gaps"]["total"], 1)
+                self.assertEqual(d_vs_reconn["peer_generations"]["total"], 2)
+                self.assertEqual(d_vs_reconn["events"]["total"], 2)
+                self.assertEqual(d_vs_reconn["events"]["only_before"][0]["generation"], 1)
+                self.assertEqual(d_vs_reconn["events"]["only_after"][0]["generation"], 2)
+                self.assertEqual(d_vs_reconn["can"]["total"], 0)
+
+    def test_event_generation_forget_peer_gen1_and_numeric_contract(self) -> None:
+        max_safe = (1 << 53) - 1
+        above_safe = 1 << 53
+
+        # (a) Unregistered peer disconnect -> explicit ForgetPeer -> same-name gen 1 rejoin:
+        # consecutive gen 1 events (including identical entries) stay in array order without overwrite/drop.
+        forget_rejoin_events = [
+            {"at_ms": 10.0, "participant": "TempPeer", "level": "info", "text": "joined", "generation": 1},
+            {"at_ms": 20.0, "participant": "TempPeer", "level": "warning", "text": "disconnected", "generation": 1},
+            {"at_ms": 30.0, "participant": "TempPeer", "level": "info", "text": "joined", "generation": 1},
+            {"at_ms": 30.0, "participant": "TempPeer", "level": "info", "text": "joined", "generation": 1},
+        ]
+        forget_rejoin_raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=50.0,
+            recording={"events": True},
+            events=forget_rejoin_events,
+        )
+
+        # (b) Emitter interoperability range (1, 2, 2**53 - 1) round-trips as strict int without decimal points.
+        interop_raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=50.0,
+            recording={"events": True},
+            peer_generations=[
+                {
+                    "participant": "RegA",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                },
+                {
+                    "participant": "RegA",
+                    "generation": max_safe,
+                    "first_step_ms": 20.0,
+                    "first_step_origin": "unknown",
+                    "reconnects": 0,
+                },
+            ],
+            events=[
+                {"at_ms": 10.0, "participant": "RegA", "level": "info", "text": "g1", "generation": 1},
+                {"at_ms": 20.0, "participant": "RegA", "level": "info", "text": "g2", "generation": 2},
+                {"at_ms": 30.0, "participant": "RegA", "level": "info", "text": "gmax", "generation": max_safe},
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            rejoin_path = tmp / "rejoin.timeline.json"
+            rejoin_path.write_text(json.dumps(forget_rejoin_raw), encoding="utf-8")
+            with Timeline.load(rejoin_path) as tl_rejoin:
+                self.assertEqual(tl_rejoin.to_dict()["events"], forget_rejoin_events)
+                ev_res = tl_rejoin.events()
+                self.assertEqual(ev_res["total"], len(forget_rejoin_events))
+                self.assertEqual(ev_res["items"], forget_rejoin_events)
+
+            interop_path = tmp / "interop.timeline.json"
+            interop_path.write_text(json.dumps(interop_raw), encoding="utf-8")
+            with Timeline.load(interop_path) as tl_interop:
+                dumped = tl_interop.to_dict()
+                dumped_json = json.dumps(dumped)
+            for literal in (
+                '"generation": 1,',
+                f'"generation": {max_safe},',
+                '"generation": 1}',
+                '"generation": 2}',
+                f'"generation": {max_safe}}}',
+            ):
+                self.assertIn(literal, dumped_json)
+            self.assertNotIn(f"{max_safe}.", dumped_json)
+            reparsed = json.loads(dumped_json)
+            self.assertEqual([ev["generation"] for ev in reparsed["events"]], [1, 2, max_safe])
+            self.assertTrue(all(type(ev["generation"]) is int for ev in reparsed["events"]))
+            self.assertEqual([pg["generation"] for pg in reparsed["peer_generations"]], [1, max_safe])
+            self.assertTrue(all(type(pg["generation"]) is int for pg in reparsed["peer_generations"]))
+
+            # (c) Python per-layer contract: accepts 2**53 - 1 and 2**53 as strict int; rejects 1.0 (float) and bool.
+            for accepted in (max_safe, above_safe):
+                with self.subTest(accepted=accepted):
+                    ok_doc = _minimal_timeline(
+                        vehicle_sil_timeline=4,
+                        recorded_to_ms=20.0,
+                        recording={"events": True},
+                        peer_generations=[
+                            {
+                                "participant": "RegA",
+                                "generation": accepted,
+                                "first_step_ms": 0.0,
+                                "first_step_origin": "zero",
+                                "reconnects": 0,
+                            }
+                        ],
+                        events=[
+                            {
+                                "at_ms": 10.0,
+                                "participant": "RegA",
+                                "level": "info",
+                                "text": "large",
+                                "generation": accepted,
+                            }
+                        ],
+                    )
+                    tl_ok = Timeline.from_dict(ok_doc)
+                    ev_gen = tl_ok.to_dict()["events"][0]["generation"]
+                    pg_gen = tl_ok.to_dict()["peer_generations"][0]["generation"]
+                    self.assertIs(type(ev_gen), int)
+                    self.assertIs(type(pg_gen), int)
+                    self.assertEqual(ev_gen, accepted)
+                    self.assertEqual(pg_gen, accepted)
+
+            for field in ("events", "peer_generations"):
+                for bad_val in (1.0, True, False):
+                    with self.subTest(field=field, bad_val=bad_val):
+                        if field == "events":
+                            bad_doc = _minimal_timeline(
+                                vehicle_sil_timeline=4,
+                                events=[
+                                    {
+                                        "at_ms": 10.0,
+                                        "participant": "RegA",
+                                        "level": "info",
+                                        "text": "bad",
+                                        "generation": bad_val,
+                                    }
+                                ],
+                            )
+                        else:
+                            bad_doc = _minimal_timeline(
+                                vehicle_sil_timeline=4,
+                                peer_generations=[
+                                    {
+                                        "participant": "RegA",
+                                        "generation": bad_val,
+                                        "first_step_ms": 0.0,
+                                        "first_step_origin": "zero",
+                                        "reconnects": 0,
+                                    }
+                                ],
+                            )
+                        with self.assertRaises(TimelineError):
+                            Timeline.from_dict(bad_doc)
+
+            # JSON text 1.0 decodes to float in Python and is rejected by Timeline.load.
+            float_json_path = tmp / "float_gen.timeline.json"
+            float_json_text = json.dumps(
+                _minimal_timeline(
+                    vehicle_sil_timeline=4,
+                    events=[
+                        {"at_ms": 10.0, "participant": "RegA", "level": "info", "text": "f", "generation": 1}
+                    ],
+                )
+            ).replace('"generation": 1', '"generation": 1.0', 1)
+            float_json_path.write_text(float_json_text, encoding="utf-8")
+            with self.assertRaises(TimelineError):
+                Timeline.load(float_json_path)
+
+    def test_event_generation_reset_validation_roundtrip_and_controls(self) -> None:
+        from vehicle_sil_control.__main__ import _print_timeline_diff
+
+        max_safe = (1 << 53) - 1
+        above_safe = 1 << 53
+
+        # 1. Strict int validation: accepts 1, 2**53 - 1, and 2**53 when format >= 4 and generation is present.
+        for accepted in (1, max_safe, above_safe):
+            with self.subTest(accepted=accepted):
+                ok_doc = _minimal_timeline(
+                    vehicle_sil_timeline=4,
+                    recorded_to_ms=20.0,
+                    recording={"events": True},
+                    events=[
+                        {
+                            "at_ms": 10.0,
+                            "participant": "TempA",
+                            "level": "info",
+                            "text": "joined",
+                            "generation": 1,
+                            "generation_reset": accepted,
+                        }
+                    ],
+                )
+                tl_ok = Timeline.from_dict(ok_doc)
+                rt_ev = tl_ok.to_dict()["events"][0]
+                self.assertIs(type(rt_ev["generation_reset"]), int)
+                self.assertEqual(rt_ev["generation_reset"], accepted)
+                self.assertEqual(tl_ok.events()["items"][0]["generation_reset"], accepted)
+
+        # 2. Rejects 0, negative, float 1.0, bool, None, and string.
+        for bad_val in (0, -1, 1.0, True, False, None, "1"):
+            with self.subTest(bad_val=bad_val):
+                bad_doc = _minimal_timeline(
+                    vehicle_sil_timeline=4,
+                    events=[
+                        {
+                            "at_ms": 10.0,
+                            "participant": "TempA",
+                            "level": "info",
+                            "text": "bad",
+                            "generation": 1,
+                            "generation_reset": bad_val,
+                        }
+                    ],
+                )
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(bad_doc)
+
+        # 3. Rejects generation_reset without generation (format 4) and on format 2/3.
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(
+                _minimal_timeline(
+                    vehicle_sil_timeline=4,
+                    events=[
+                        {
+                            "at_ms": 10.0,
+                            "participant": "TempA",
+                            "level": "info",
+                            "text": "no-gen",
+                            "generation_reset": 1,
+                        }
+                    ],
+                )
+            )
+        for legacy_fmt in (2, 3):
+            with self.subTest(legacy_fmt=legacy_fmt):
+                with self.assertRaises(TimelineError):
+                    Timeline.from_dict(
+                        _minimal_timeline(
+                            vehicle_sil_timeline=legacy_fmt,
+                            events=[
+                                {
+                                    "at_ms": 10.0,
+                                    "participant": "TempA",
+                                    "level": "info",
+                                    "text": "legacy",
+                                    "generation": 1,
+                                    "generation_reset": 1,
+                                }
+                            ],
+                        )
+                    )
+
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-gen-reset-") as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+
+            # JSON text 1.0 decodes to float in Python and is rejected by Timeline.load.
+            float_json_path = tmp / "float_reset.timeline.json"
+            float_json_text = json.dumps(
+                _minimal_timeline(
+                    vehicle_sil_timeline=4,
+                    events=[
+                        {
+                            "at_ms": 10.0,
+                            "participant": "TempA",
+                            "level": "info",
+                            "text": "f",
+                            "generation": 1,
+                            "generation_reset": 1,
+                        }
+                    ],
+                )
+            ).replace('"generation_reset": 1', '"generation_reset": 1.0', 1)
+            float_json_path.write_text(float_json_text, encoding="utf-8")
+            with self.assertRaises(TimelineError):
+                Timeline.load(float_json_path)
+
+            # 4. Round-trip preserves present generation_reset without decimal points and never fabricates when omitted.
+            rt_doc = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                recorded_to_ms=40.0,
+                recording={"events": True},
+                events=[
+                    {"at_ms": 10.0, "participant": "TempA", "level": "warning", "text": "pre", "generation": 1},
+                    {
+                        "at_ms": 20.0,
+                        "participant": "TempA",
+                        "level": "warning",
+                        "text": "post",
+                        "generation": 1,
+                        "generation_reset": 1,
+                    },
+                    {
+                        "at_ms": 30.0,
+                        "participant": "TempA",
+                        "level": "info",
+                        "text": "max",
+                        "generation": 1,
+                        "generation_reset": max_safe,
+                    },
+                ],
+            )
+            rt_path = tmp / "rt.timeline.json"
+            rt_path.write_text(json.dumps(rt_doc), encoding="utf-8")
+            with Timeline.load(rt_path) as tl_rt:
+                dumped = tl_rt.to_dict()
+                dumped_json = json.dumps(dumped)
+            self.assertNotIn("generation_reset", dumped["events"][0])
+            self.assertEqual(dumped["events"][1]["generation_reset"], 1)
+            self.assertEqual(dumped["events"][2]["generation_reset"], max_safe)
+            self.assertIs(type(dumped["events"][1]["generation_reset"]), int)
+            self.assertIs(type(dumped["events"][2]["generation_reset"]), int)
+            self.assertIn('"generation_reset": 1}', dumped_json)
+            self.assertIn(f'"generation_reset": {max_safe}}}', dumped_json)
+            self.assertNotIn(f"{max_safe}.", dumped_json)
+
+            # 5. Control (a): A pre-deletion (gen=1) vs A post-deletion (gen=1, reset=1) across diff and CLI views.
+            pre_a = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                recorded_to_ms=50.0,
+                recording={"events": True},
+                events=[
+                    {"at_ms": 10.0, "participant": "TempA", "level": "warning", "text": "ready", "generation": 1},
+                ],
+            )
+            post_a = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                recorded_to_ms=50.0,
+                recording={"events": True},
+                events=[
+                    {
+                        "at_ms": 10.0,
+                        "participant": "TempA",
+                        "level": "warning",
+                        "text": "ready",
+                        "generation": 1,
+                        "generation_reset": 1,
+                    },
+                ],
+            )
+            d_a = diff_timelines(pre_a, post_a)
+            self.assertFalse(d_a["identical"])
+            self.assertEqual(d_a["events"]["total"], 2)
+            self.assertNotIn("generation_reset", d_a["events"]["only_before"][0])
+            self.assertEqual(d_a["events"]["only_after"][0]["generation_reset"], 1)
+
+            pre_path = tmp / "pre_a.timeline.json"
+            post_path = tmp / "post_a.timeline.json"
+            pre_path.write_text(json.dumps(pre_a), encoding="utf-8")
+            post_path.write_text(json.dumps(post_a), encoding="utf-8")
+            with Timeline.load(pre_path) as tl_pre, Timeline.load(post_path) as tl_post:
+                for label, printer, arg_pre, arg_post in (
+                    ("summary", _print_timeline_summary, tl_pre.summary(), tl_post.summary()),
+                    ("window", _print_timeline_window, tl_pre.window(from_ms=0.0, to_ms=50.0, include_events=True), tl_post.window(from_ms=0.0, to_ms=50.0, include_events=True)),
+                    ("events", _print_timeline_events, tl_pre.events(), tl_post.events()),
+                ):
+                    with self.subTest(view=label):
+                        buf_pre = io.StringIO()
+                        buf_post = io.StringIO()
+                        with contextlib.redirect_stdout(buf_pre):
+                            printer(arg_pre)
+                        with contextlib.redirect_stdout(buf_post):
+                            printer(arg_post)
+                        self.assertIn("TempA (gen 1)", buf_pre.getvalue())
+                        self.assertNotIn("reset ", buf_pre.getvalue())
+                        self.assertIn("TempA (gen 1, reset 1)", buf_post.getvalue())
+            buf_diff = io.StringIO()
+            with contextlib.redirect_stdout(buf_diff):
+                _print_timeline_diff(d_a)
+            self.assertIn("- [10 ms] TempA (gen 1) warning: ready", buf_diff.getvalue())
+            self.assertIn("+ [10 ms] TempA (gen 1, reset 1) warning: ready", buf_diff.getvalue())
+
+            env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+            for subcmd, args, expect_pre, expect_post in (
+                ("summary", [str(post_path)], "TempA (gen 1, reset 1)", None),
+                ("window", [str(post_path), "--from-ms", "0", "--to-ms", "50"], "TempA (gen 1, reset 1)", None),
+                ("events", [str(post_path)], "TempA (gen 1, reset 1)", None),
+                ("diff", [str(pre_path), str(post_path)], "TempA (gen 1) warning: ready", "TempA (gen 1, reset 1) warning: ready"),
+            ):
+                with self.subTest(cli=subcmd):
+                    proc = subprocess.run(
+                        [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", subcmd, *args],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(expect_pre, proc.stdout)
+                    if expect_post is not None:
+                        self.assertIn(expect_post, proc.stdout)
+
+            # 6. Control (b): Unrelated first-join PeerB (gen=1, reset omitted) is identical with or without PeerA deletion.
+            b_only = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                recorded_to_ms=50.0,
+                recording={"events": True},
+                events=[
+                    {"at_ms": 25.0, "participant": "PeerB", "level": "info", "text": "joined", "generation": 1},
+                ],
+            )
+            with_a_deleted = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                recorded_to_ms=50.0,
+                recording={"events": True},
+                events=[
+                    {
+                        "at_ms": 10.0,
+                        "participant": "TempA",
+                        "level": "info",
+                        "text": "rejoined",
+                        "generation": 1,
+                        "generation_reset": 1,
+                    },
+                    {"at_ms": 25.0, "participant": "PeerB", "level": "info", "text": "joined", "generation": 1},
+                ],
+            )
+            tl_b_only = Timeline.from_dict(b_only)
+            tl_with_a_del = Timeline.from_dict(with_a_deleted)
+            ev_b_1 = tl_b_only.events(participant="PeerB")["items"]
+            ev_b_2 = tl_with_a_del.events(participant="PeerB")["items"]
+            self.assertEqual(json.dumps(ev_b_1), json.dumps(ev_b_2))
+            self.assertNotIn("generation_reset", ev_b_2[0])
+            d_b = diff_timelines(b_only, with_a_deleted, participants=["PeerB"])
+            self.assertTrue(d_b["identical"])
+            self.assertEqual(d_b["events"]["total"], 0)
+
+            # 7. Control (c): Same-generation reconnect (gen=1, reset omitted) matches itself and differs from reset=1.
+            reconn = _minimal_timeline(
+                vehicle_sil_timeline=4,
+                recorded_to_ms=50.0,
+                recording={"events": True},
+                events=[
+                    {"at_ms": 10.0, "participant": "TempA", "level": "warning", "text": "ready", "generation": 1},
+                    {"at_ms": 20.0, "participant": "TempA", "level": "info", "text": "reconnected", "generation": 1},
+                ],
+            )
+            self.assertTrue(diff_timelines(reconn, copy.deepcopy(reconn))["identical"])
+            d_reconn_vs_reset = diff_timelines(reconn, post_a)
+            self.assertFalse(d_reconn_vs_reset["identical"])
+            self.assertGreater(d_reconn_vs_reset["events"]["total"], 0)
+
+            # 8. Control (d): Simulated older v4 reader drops unknown generation_reset on re-save, losing distinction.
+            def _old_v4_resave(doc: dict[str, Any]) -> dict[str, Any]:
+                out = copy.deepcopy(doc)
+                for ev in out.get("events", []):
+                    ev.pop("generation_reset", None)
+                return out
+
+            d_old = diff_timelines(_old_v4_resave(pre_a), _old_v4_resave(post_a))
+            self.assertNotIn("generation_reset", _old_v4_resave(post_a)["events"][0])
+            self.assertTrue(d_old["identical"])
+            self.assertEqual(d_old["events"]["total"], 0)
 
 
 if __name__ == "__main__":

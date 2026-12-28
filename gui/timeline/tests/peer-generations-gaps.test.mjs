@@ -145,6 +145,52 @@ test('v2/v3/v4 format support, explicit format 1/5 rejection, v2/v3 v4-field rej
     assert.equal(emptyGapsRes.timeline, undefined);
     assert.match(emptyGapsRes.error ?? '', /"series\[0\]\.gaps"/);
 
+    // v4-only events[].generation MUST be rejected on format 2 and 3.
+    for (const badGen of [1, null, undefined]) {
+      const withEventGen = {
+        ...legacyBase,
+        vehicle_sil_timeline: oldFmt,
+        events: [
+          { at_ms: 10, participant: 'Engine', generation: badGen, level: 'info', text: 'boot' },
+        ],
+      };
+      const evGenRes = readTimeline(withEventGen, 'old.timeline.json');
+      assert.equal(evGenRes.timeline, undefined);
+      assert.match(evGenRes.error ?? '', /"events\[0\]\.generation"/);
+      assert.throws(() => diffTimelines(withEventGen, v4), /events\[0\]\.generation/);
+    }
+
+    // v4-only events[].generation_reset MUST be rejected on format 2 and 3 (both with and without generation).
+    const withEventResetOnly = {
+      ...legacyBase,
+      vehicle_sil_timeline: oldFmt,
+      events: [
+        { at_ms: 10, participant: 'Engine', generation_reset: 1, level: 'info', text: 'boot' },
+      ],
+    };
+    const evResetOnlyRes = readTimeline(withEventResetOnly, 'old.timeline.json');
+    assert.equal(evResetOnlyRes.timeline, undefined);
+    assert.match(evResetOnlyRes.error ?? '', /"events\[0\]\.generation_reset"/);
+    assert.throws(() => diffTimelines(withEventResetOnly, v4), /events\[0\]\.generation_reset/);
+    const withEventGenAndReset = {
+      ...legacyBase,
+      vehicle_sil_timeline: oldFmt,
+      events: [
+        {
+          at_ms: 10,
+          participant: 'Engine',
+          generation: 1,
+          generation_reset: 1,
+          level: 'info',
+          text: 'boot',
+        },
+      ],
+    };
+    const evGenAndResetRes = readTimeline(withEventGenAndReset, 'old.timeline.json');
+    assert.equal(evGenAndResetRes.timeline, undefined);
+    assert.match(evGenAndResetRes.error ?? '', /"events\[0\]\.generation"/);
+    assert.throws(() => diffTimelines(withEventGenAndReset, v4), /events\[0\]\.generation/);
+
     assert.throws(() => diffTimelines(withPg, v4), /peer_generations/);
     assert.throws(() => diffTimelines(withGaps, v4), /series\[0\]\.gaps/);
   }
@@ -377,6 +423,395 @@ test('reader strictly validates peer_generations[] and series[].gaps[] and expos
     assert.equal(res.timeline, undefined, `expected reject for ${JSON.stringify(badGaps)}`);
     assert.match(res.error ?? '', /series\[0\]\.gaps/);
   }
+
+  // Malformed events and events[].generation cases on v4
+  for (const badEvents of ['bad', 123, {}]) {
+    const res = readTimeline({ ...base, events: badEvents });
+    assert.equal(
+      res.timeline,
+      undefined,
+      `expected reject for events=${JSON.stringify(badEvents)}`,
+    );
+    assert.match(res.error ?? '', /"events"/);
+  }
+  for (const badItem of [null, 42, 'str', []]) {
+    const res = readTimeline({ ...base, events: [badItem] });
+    assert.equal(
+      res.timeline,
+      undefined,
+      `expected reject for events[0]=${JSON.stringify(badItem)}`,
+    );
+    assert.match(res.error ?? '', /"events\[0\]"/);
+  }
+  for (const badGen of [
+    null,
+    undefined,
+    0,
+    -0,
+    -1,
+    1.5,
+    '1',
+    true,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    const res = readTimeline({
+      ...base,
+      events: [
+        { at_ms: 10, participant: 'Engine', generation: badGen, level: 'info', text: 'boot' },
+      ],
+    });
+    assert.equal(
+      res.timeline,
+      undefined,
+      `expected reject for events[0].generation=${String(badGen)}`,
+    );
+    assert.match(res.error ?? '', /"events\[0\]\.generation"/);
+  }
+
+  // events: null is tolerated without crashing
+  const nullEventsRes = readTimeline({ ...base, events: null });
+  assert.equal(nullEventsRes.error, undefined);
+
+  // Valid v4 events[].generation preserves generation, omits key when absent, clones without mutating input, and round-trips losslessly
+  const evInput = makeV4Timeline({
+    events: [
+      { at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'started' },
+      { at_ms: 50, participant: 'Engine', level: 'warning', text: 'unattributed' },
+      {
+        at_ms: 80,
+        participant: 'Engine',
+        generation: Number.MAX_SAFE_INTEGER,
+        level: 'info',
+        text: 'restarted',
+      },
+    ],
+  });
+  const evParsed = readTimeline(evInput);
+  assert.equal(evParsed.error, undefined);
+  assert.notEqual(evParsed.timeline.events, evInput.events);
+  assert.notEqual(evParsed.timeline.events[0], evInput.events[0]);
+  assert.equal(evParsed.timeline.events[0].generation, 1);
+  assert.equal('generation' in evParsed.timeline.events[1], false);
+  assert.equal(evParsed.timeline.events[2].generation, Number.MAX_SAFE_INTEGER);
+  evParsed.timeline.events[0].text = 'mutated';
+  assert.equal(
+    evInput.events[0].text,
+    'started',
+    'readTimeline must clone events without mutating input',
+  );
+
+  const evRoundTrip = readTimeline(JSON.stringify(evInput));
+  assert.equal(evRoundTrip.error, undefined);
+  assert.equal(evRoundTrip.timeline.events[0].generation, 1);
+  assert.equal('generation' in evRoundTrip.timeline.events[1], false);
+  assert.equal(evRoundTrip.timeline.events[2].generation, Number.MAX_SAFE_INTEGER);
+
+  // Malformed events[].generation_reset cases on v4
+  for (const badReset of [
+    null,
+    0,
+    -0,
+    -1,
+    1.5,
+    '1',
+    true,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    const res = readTimeline({
+      ...base,
+      events: [
+        {
+          at_ms: 10,
+          participant: 'Engine',
+          generation: 1,
+          generation_reset: badReset,
+          level: 'info',
+          text: 'boot',
+        },
+      ],
+    });
+    assert.equal(
+      res.timeline,
+      undefined,
+      `expected reject for events[0].generation_reset=${String(badReset)}`,
+    );
+    assert.match(res.error ?? '', /"events\[0\]\.generation_reset"/);
+  }
+
+  // events[].generation_reset requires valid generation on the same event
+  const resetWithoutGenRes = readTimeline({
+    ...base,
+    events: [
+      { at_ms: 10, participant: 'Engine', generation_reset: 1, level: 'info', text: 'boot' },
+    ],
+  });
+  assert.equal(resetWithoutGenRes.timeline, undefined);
+  assert.match(resetWithoutGenRes.error ?? '', /"events\[0\]\.generation_reset"/);
+
+  // Valid v4 events[].generation_reset (1, JSON 1.0, MAX_SAFE_INTEGER) round-trips losslessly; absent/undefined omits key
+  const resetInput = makeV4Timeline({
+    events: [
+      {
+        at_ms: 10,
+        participant: 'Engine',
+        generation: 1,
+        generation_reset: 1,
+        level: 'info',
+        text: 'rejoined',
+      },
+      { at_ms: 20, participant: 'Engine', generation: 1, level: 'info', text: 'initial' },
+      {
+        at_ms: 30,
+        participant: 'Engine',
+        generation: 1,
+        generation_reset: undefined,
+        level: 'info',
+        text: 'explicit-undef',
+      },
+      {
+        at_ms: 40,
+        participant: 'Engine',
+        generation: 1,
+        generation_reset: Number.MAX_SAFE_INTEGER,
+        level: 'info',
+        text: 'max-safe',
+      },
+    ],
+  });
+  const resetParsed = readTimeline(resetInput);
+  assert.equal(resetParsed.error, undefined);
+  assert.equal(resetParsed.timeline.events[0].generation_reset, 1);
+  assert.equal('generation_reset' in resetParsed.timeline.events[1], false);
+  assert.equal('generation_reset' in resetParsed.timeline.events[2], false);
+  assert.equal(resetParsed.timeline.events[3].generation_reset, Number.MAX_SAFE_INTEGER);
+
+  const resetOutJson = JSON.stringify(resetParsed.timeline);
+  assert.match(resetOutJson, /"generation_reset":1,/);
+  assert.match(resetOutJson, /"generation_reset":9007199254740991,/);
+  assert.doesNotMatch(resetOutJson, /"generation_reset":\d+\./);
+  const resetRoundTrip = readTimeline(resetOutJson);
+  assert.equal(resetRoundTrip.error, undefined);
+  assert.equal(resetRoundTrip.timeline.events[0].generation_reset, 1);
+  assert.equal('generation_reset' in resetRoundTrip.timeline.events[1], false);
+  assert.equal('generation_reset' in resetRoundTrip.timeline.events[2], false);
+  assert.equal(resetRoundTrip.timeline.events[3].generation_reset, Number.MAX_SAFE_INTEGER);
+
+  // JSON 1.0 parses as JS 1 and is accepted on events[].generation_reset
+  const resetFloatOneJson = JSON.stringify(
+    makeV4Timeline({
+      events: [
+        {
+          at_ms: 10,
+          participant: 'Engine',
+          generation: 1,
+          generation_reset: 1,
+          level: 'info',
+          text: 'f1',
+        },
+      ],
+    }),
+  ).replaceAll('"generation_reset":1', '"generation_reset":1.0');
+  const resetFloatOneRes = readTimeline(resetFloatOneJson);
+  assert.equal(resetFloatOneRes.error, undefined);
+  assert.equal(resetFloatOneRes.timeline.events[0].generation_reset, 1);
+  assert.match(JSON.stringify(resetFloatOneRes.timeline), /"generation_reset":1,/);
+});
+
+test('unregistered peer gen 1 rejoin ordering, safe-integer JSON round-trip, and per-layer numeric contracts', () => {
+  const maxSafe = Number.MAX_SAFE_INTEGER; // 9007199254740991 (2^53 - 1)
+  const aboveSafe = maxSafe + 1; // 9007199254740992 (2^53)
+
+  // (a) Unregistered peer disconnect -> explicit ForgetPeer -> same-name gen 1 rejoin:
+  // repeated gen 1 events (including identical entries) stay in array order without overwrite/drop.
+  const rejoinEvents = [
+    { at_ms: 10, participant: 'TempPeer', generation: 1, level: 'info', text: 'joined' },
+    { at_ms: 20, participant: 'TempPeer', generation: 1, level: 'warning', text: 'disconnected' },
+    { at_ms: 30, participant: 'TempPeer', generation: 1, level: 'info', text: 'joined' },
+    { at_ms: 30, participant: 'TempPeer', generation: 1, level: 'info', text: 'joined' },
+  ];
+  const rejoinDoc = makeV4Timeline({ events: rejoinEvents });
+  const rejoinParsed = readTimeline(rejoinDoc);
+  assert.equal(rejoinParsed.error, undefined);
+  assert.deepEqual(rejoinParsed.timeline.events, rejoinEvents);
+  const rejoinModel = buildModel(rejoinParsed.timeline);
+  assert.deepEqual(
+    rejoinModel.events.map((ev) => ({
+      index: ev.index,
+      atMs: ev.atMs,
+      participant: ev.participant,
+      generation: ev.generation,
+      level: ev.level,
+      text: ev.text,
+    })),
+    rejoinEvents.map((ev, index) => ({
+      index,
+      atMs: ev.at_ms,
+      participant: ev.participant,
+      generation: ev.generation,
+      level: ev.level,
+      text: ev.text,
+    })),
+  );
+
+  // (b) Lossless JSON round-trip for emitter interoperability range (1 and 2^53 - 1).
+  const interopDoc = makeV4Timeline({
+    peer_generations: [
+      {
+        participant: 'Engine',
+        generation: 1,
+        first_step_ms: 0,
+        first_step_origin: 'zero',
+        reconnects: 0,
+      },
+      {
+        participant: 'Engine',
+        generation: maxSafe,
+        first_step_ms: 80,
+        first_step_origin: 'unknown',
+        reconnects: 0,
+      },
+    ],
+    events: [
+      { at_ms: 10, participant: 'Engine', level: 'info', text: 'g1', generation: 1 },
+      { at_ms: 80, participant: 'Engine', level: 'info', text: 'gmax', generation: maxSafe },
+    ],
+  });
+  const interopJson = JSON.stringify(interopDoc);
+  assert.match(interopJson, /"generation":1,/);
+  assert.match(interopJson, /"generation":9007199254740991,/);
+  assert.match(interopJson, /"generation":1\}/);
+  assert.match(interopJson, /"generation":9007199254740991\}/);
+  assert.doesNotMatch(interopJson, /"generation":\d+\./);
+  const interopReparsed = JSON.parse(interopJson);
+  const interopRes = readTimeline(interopReparsed);
+  assert.equal(interopRes.error, undefined);
+  assert.deepEqual(
+    interopRes.timeline.events.map((ev) => ev.generation),
+    [1, maxSafe],
+  );
+  assert.deepEqual(
+    interopRes.timeline.peer_generations.map((pg) => pg.generation),
+    [1, maxSafe],
+  );
+  const interopOutJson = JSON.stringify(interopRes.timeline);
+  assert.match(interopOutJson, /"generation":1,/);
+  assert.match(interopOutJson, /"generation":9007199254740991,/);
+  assert.match(interopOutJson, /"generation":1\}/);
+  assert.match(interopOutJson, /"generation":9007199254740991\}/);
+  assert.doesNotMatch(interopOutJson, /"generation":\d+\./);
+  const interopOutParsed = JSON.parse(interopOutJson);
+  assert.deepEqual(
+    interopOutParsed.events.map((ev) => ev.generation),
+    [1, maxSafe],
+  );
+  assert.deepEqual(
+    interopOutParsed.peer_generations.map((pg) => pg.generation),
+    [1, maxSafe],
+  );
+
+  // (c) TS per-layer numeric contract:
+  // JSON 1.0 parses as JS 1 and is accepted across events[], peer_generations[], and series[].gaps[].
+  const floatOneJson = JSON.stringify(
+    makeV4Timeline({
+      peer_generations: [
+        {
+          participant: 'Engine',
+          generation: 1,
+          first_step_ms: 0,
+          first_step_origin: 'zero',
+          reconnects: 0,
+        },
+      ],
+      series: [
+        makeSeries(
+          'Engine.speed',
+          'sampled',
+          [
+            [0, 42],
+            [80, 42],
+          ],
+          {
+            last_ms: 100,
+            gaps: [
+              {
+                after_ms: 30,
+                before_ms: 80,
+                kind: 'generation_changed',
+                from_generation: 1,
+                to_generation: 2,
+              },
+            ],
+          },
+        ),
+      ],
+      events: [{ at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'f1' }],
+    }),
+  )
+    .replaceAll('"generation":1', '"generation":1.0')
+    .replaceAll('"from_generation":1', '"from_generation":1.0')
+    .replaceAll('"to_generation":2', '"to_generation":2.0');
+  const floatOneRes = readTimeline(floatOneJson);
+  assert.equal(floatOneRes.error, undefined);
+  assert.equal(floatOneRes.timeline.events[0].generation, 1);
+  assert.equal(floatOneRes.timeline.peer_generations[0].generation, 1);
+  assert.equal(floatOneRes.timeline.series[0].gaps[0].from_generation, 1);
+  assert.equal(floatOneRes.timeline.series[0].gaps[0].to_generation, 2);
+
+  // 2^53 (MAX_SAFE_INTEGER + 1) is rejected on events[].generation...
+  const aboveSafeEventRes = readTimeline(
+    makeV4Timeline({
+      events: [
+        { at_ms: 10, participant: 'Engine', generation: aboveSafe, level: 'info', text: 'over' },
+      ],
+    }),
+  );
+  assert.equal(aboveSafeEventRes.timeline, undefined);
+  assert.match(aboveSafeEventRes.error ?? '', /"events\[0\]\.generation"/);
+
+  // ...while existing peer_generations[] and series[].gaps[] readers accept 2^53 for backward compatibility.
+  const aboveSafeLegacyReaderRes = readTimeline(
+    makeV4Timeline({
+      peer_generations: [
+        {
+          participant: 'Engine',
+          generation: aboveSafe,
+          first_step_ms: 0,
+          first_step_origin: 'zero',
+          reconnects: 0,
+        },
+      ],
+      series: [
+        makeSeries(
+          'Engine.speed',
+          'sampled',
+          [
+            [0, 42],
+            [80, 42],
+          ],
+          {
+            last_ms: 100,
+            gaps: [
+              {
+                after_ms: 30,
+                before_ms: 80,
+                kind: 'generation_changed',
+                from_generation: aboveSafe,
+                to_generation: aboveSafe,
+              },
+            ],
+          },
+        ),
+      ],
+    }),
+  );
+  assert.equal(aboveSafeLegacyReaderRes.error, undefined);
+  assert.equal(aboveSafeLegacyReaderRes.timeline.peer_generations[0].generation, aboveSafe);
+  assert.equal(aboveSafeLegacyReaderRes.timeline.series[0].gaps[0].from_generation, aboveSafe);
+  assert.equal(aboveSafeLegacyReaderRes.timeline.series[0].gaps[0].to_generation, aboveSafe);
 });
 
 test('30..80 ms gap: valueAt returns Gen-1 at 30 ms, null at 50 ms (never 42 or 0), Gen-2 at 80 ms; holdSegments clamps and SVG breaks cleanly', async () => {
@@ -1443,13 +1878,32 @@ if (res.timeline) {
   const doc: TimelineDocument = res.timeline;
   const gens: TimelineDocumentPeerGeneration[] | undefined = doc.peer_generations;
   const gaps: TimelineDocumentSeriesGap[] | undefined = doc.series[0]?.gaps;
+  const evDocGen: number | undefined = doc.events?.[0]?.generation;
+  const evDocGenReset: number | undefined = doc.events?.[0]?.generation_reset;
   const model = buildModel(doc);
   const modelGens: TimelineDocumentPeerGeneration[] | undefined = model.peerGenerations;
+  const modelEvGen: number | undefined = model.events[0]?.generation;
+  const modelEvGenReset: number | undefined = model.events[0]?.generationReset;
   const seriesGaps: TimelineDocumentSeriesGap[] | null | undefined = model.vars[0]?.sampled?.gaps;
   const diff: TimelineDiffResult = diffTimelines(doc, doc);
+  const diffEvGen: number | undefined = diff.events.onlyBefore[0]?.generation;
+  const diffEvGenReset: number | undefined = diff.events.onlyBefore[0]?.generationReset;
   const gapDiffs: TimelineSeriesGapDiff[] | undefined = diff.seriesGapDiffs;
   const pgDiffs: TimelinePeerGenerationDiff[] | undefined = diff.peerGenerationDiffs;
-  void [gens, gaps, modelGens, seriesGaps, gapDiffs, pgDiffs];
+  void [
+    gens,
+    gaps,
+    evDocGen,
+    evDocGenReset,
+    modelGens,
+    modelEvGen,
+    modelEvGenReset,
+    seriesGaps,
+    diffEvGen,
+    diffEvGenReset,
+    gapDiffs,
+    pgDiffs,
+  ];
 }
 `,
     );

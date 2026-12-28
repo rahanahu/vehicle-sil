@@ -1,6 +1,11 @@
 import type { CanFilterState, TimelineContext } from './context.ts';
 import { h } from './dom.ts';
-import { eventSeverityClass, filterCanFrames, filterEcuEvents } from './events-can.ts';
+import {
+  eventSeverityClass,
+  filterCanFrames,
+  filterEcuEvents,
+  formatEventParticipant,
+} from './events-can.ts';
 import type { CanTraceMode, J1939DestFilterMode } from './events-can.ts';
 import { fmtMs } from './format.ts';
 import { faultDirectionWord, faultEndReasonWord, faultPlacementWord } from './i18n.ts';
@@ -303,7 +308,13 @@ export function renderEcuEventsRows(c: TimelineContext, onPin: PinCursorCallback
       },
       h('td', { class: 'num', text: fmtMs(ev.atMs) }),
       h('td', { class: 'num ev-delta', text: eventDeltaText(c, ev.atMs) }),
-      h('td', {}, h('code', { text: ev.participant })),
+      h(
+        'td',
+        {},
+        h('code', {
+          text: formatEventParticipant(ev.participant, ev.generation, ev.generationReset),
+        }),
+      ),
       h('td', {}, h('span', { class: `ev-level ev-${lvCls}`, text: ev.level })),
       h('td', { text: ev.text }),
     );

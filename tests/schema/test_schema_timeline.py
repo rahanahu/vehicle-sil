@@ -98,6 +98,9 @@ class TimelineSchema(unittest.TestCase):
             ("steps.failure.writes.", "actual_apply_ms"),
             ("series.", "availability"),
             ("series.", "gaps"),
+            ("events.", "generation"),
+            ("events.", "generation_reset"),
+            ("allOf.then.", "events"),
             ("lines.", "file"),
             ("findings.", "call_stack"),
             ("can_frames.", "rtr"),
@@ -382,6 +385,34 @@ class TimelineSchema(unittest.TestCase):
                     gaps=[{"after_ms": 30, "before_ms": 80, "kind": "generation_changed", "from_generation": 1, "to_generation": 0}]
                 ),
             ),
+            "event generation on format 3 timeline": lambda d: d.update(
+                vehicle_sil_timeline=3,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": 1}],
+            ),
+            "event generation zero on format 4 timeline": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": 0}],
+            ),
+            "event generation negative on format 4 timeline": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": -1}],
+            ),
+            "event generation string on format 4 timeline": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": "1"}],
+            ),
+            "event generation null on format 4 timeline": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": None}],
+            ),
+            "event generation boolean on format 4 timeline": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": True}],
+            ),
+            "event generation float on format 4 timeline": lambda d: d.update(
+                vehicle_sil_timeline=4,
+                events=[{"at_ms": 10, "participant": "Body", "level": "info", "text": "started", "generation": 1.5}],
+            ),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
@@ -443,7 +474,7 @@ class TimelineSchema(unittest.TestCase):
         self.assertNotEqual(problems(TIMELINE, manual_bad_sc), [])
         # What a later version may add is no mistake: keys, and values of the open lists.
         additions = {
-            "format version 4 with peer_generations and series gaps": lambda d: (
+            "format version 4 with peer_generations, series gaps, and event generations": lambda d: (
                 d.update(
                     vehicle_sil_timeline=4,
                     peer_generations=[
@@ -461,6 +492,11 @@ class TimelineSchema(unittest.TestCase):
                             "first_step_origin": "unknown",
                             "reconnects": 0,
                         },
+                    ],
+                    events=[
+                        {"at_ms": 10.0, "participant": "Body", "level": "info", "text": "boot", "generation": 1},
+                        {"at_ms": 80.0, "participant": "Body", "level": "warning", "text": "restarted", "generation": 2},
+                        {"at_ms": 90.0, "participant": "Body", "level": "info", "text": "without generation"},
                     ],
                 ),
                 d["series"][0].update(
@@ -481,6 +517,10 @@ class TimelineSchema(unittest.TestCase):
                         },
                     ]
                 ),
+            ),
+            "format version 3 with events omitting generation": lambda d: d.update(
+                vehicle_sil_timeline=3,
+                events=[{"at_ms": 10.0, "participant": "Body", "level": "info", "text": "legacy event"}],
             ),
             "a key it does not know": lambda d: d.update(notes=[]),
             "an extra recorded flag on a variable": lambda d: d["variables"][0].update(recorded=True),
@@ -739,6 +779,11 @@ class TimelineSchema(unittest.TestCase):
                 "to_generation": 2,
             }
         ]
+        good["events"] = [
+            {"at_ms": 10.0, "participant": "Body", "level": "info", "text": "boot", "generation": 1},
+            {"at_ms": 80.0, "participant": "Body", "level": "warning", "text": "boot", "generation": 2},
+            {"at_ms": 90.0, "participant": "Body", "level": "info", "text": "untagged"},
+        ]
         self.assertEqual(problems(TIMELINE, good), [])
 
         with tempfile.TemporaryDirectory(prefix="vehicle-sil-v4-tl-") as directory:
@@ -772,6 +817,239 @@ class TimelineSchema(unittest.TestCase):
         self.assertEqual(problems(TIMELINE, roundtripped), [])
         self.assertEqual(roundtripped["peer_generations"], good["peer_generations"])
         self.assertEqual(roundtripped["series"][0]["gaps"], good["series"][0]["gaps"])
+        self.assertEqual(roundtripped["events"], good["events"])
+
+    def test_generation_numeric_contract_and_forget_peer_gen1(self):
+        base = json.loads((TIMELINE_REFERENCES / "fails_beside.timeline.json").read_text(encoding="utf-8"))
+        base["vehicle_sil_timeline"] = 4
+        max_safe = (1 << 53) - 1
+        above_safe = 1 << 53
+
+        # (a) Schema keeps Draft-07 integer >= 1 (no maximum; 1.0 counts as integer) for events[] and peer_generations[].
+        for accepted in (1, 1.0, max_safe, above_safe):
+            doc = copy.deepcopy(base)
+            doc["peer_generations"] = [
+                {
+                    "participant": "Body",
+                    "generation": accepted,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                }
+            ]
+            doc["events"] = [
+                {"at_ms": 10.0, "participant": "Body", "level": "info", "text": "ok", "generation": accepted},
+            ]
+            with self.subTest(accepted=accepted):
+                self.assertEqual(problems(TIMELINE, doc), [])
+
+        for rejected in (0, -1, 1.5, True):
+            ev_doc = copy.deepcopy(base)
+            ev_doc["events"] = [
+                {"at_ms": 10.0, "participant": "Body", "level": "info", "text": "bad", "generation": rejected},
+            ]
+            pg_doc = copy.deepcopy(base)
+            pg_doc["peer_generations"] = [
+                {
+                    "participant": "Body",
+                    "generation": rejected,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                }
+            ]
+            with self.subTest(rejected=rejected):
+                self.assertNotEqual(problems(TIMELINE, ev_doc), [])
+                self.assertNotEqual(problems(TIMELINE, pg_doc), [])
+
+        # (b) Unregistered peer explicit ForgetPeer deletion followed by same-name gen 1 rejoin is valid.
+        rejoin_doc = copy.deepcopy(base)
+        rejoin_doc["events"] = [
+            {"at_ms": 10.0, "participant": "TempPeer", "level": "info", "text": "joined", "generation": 1},
+            {"at_ms": 20.0, "participant": "TempPeer", "level": "warning", "text": "disconnected", "generation": 1},
+            {"at_ms": 30.0, "participant": "TempPeer", "level": "info", "text": "joined", "generation": 1},
+        ]
+        self.assertEqual(problems(TIMELINE, rejoin_doc), [])
+
+        # (c) Python Timeline.load -> to_dict() -> json.dumps emits 1 and 2**53 - 1 without fractional parts
+        # and validates cleanly against the schema after json.loads.
+        interop_doc = copy.deepcopy(base)
+        interop_doc["peer_generations"] = [
+            {
+                "participant": "Body",
+                "generation": 1,
+                "first_step_ms": 0.0,
+                "first_step_origin": "zero",
+                "reconnects": 0,
+            },
+            {
+                "participant": "Body",
+                "generation": max_safe,
+                "first_step_ms": 20.0,
+                "first_step_origin": "unknown",
+                "reconnects": 0,
+            },
+        ]
+        interop_doc["events"] = [
+            {"at_ms": 10.0, "participant": "Body", "level": "info", "text": "g1", "generation": 1},
+            {"at_ms": 20.0, "participant": "Body", "level": "info", "text": "gmax", "generation": max_safe},
+        ]
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-v4-interop-") as directory:
+            in_path = Path(directory) / "interop.timeline.json"
+            out_path = Path(directory) / "interop_rt.timeline.json"
+            in_path.write_text(json.dumps(interop_doc), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import json, pathlib, sys; sys.path.insert(0, sys.argv[1]); "
+                    "from vehicle_sil_control import Timeline; "
+                    "tl = Timeline.load(sys.argv[2]); "
+                    "raw = tl.to_dict(); "
+                    "pathlib.Path(sys.argv[3]).write_text(json.dumps(raw), encoding='utf-8')",
+                    str(ROOT / "python"),
+                    str(in_path),
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"Timeline v4 interop roundtrip failed:\n{proc.stdout}\n{proc.stderr}")
+            serialized = out_path.read_text(encoding="utf-8")
+        for literal in (
+            '"generation": 1,',
+            f'"generation": {max_safe},',
+            '"generation": 1}',
+            f'"generation": {max_safe}}}',
+        ):
+            self.assertIn(literal, serialized)
+        self.assertNotIn(f"{max_safe}.", serialized)
+        reparsed = json.loads(serialized)
+        self.assertEqual(problems(TIMELINE, reparsed), [])
+        self.assertEqual([ev["generation"] for ev in reparsed["events"]], [1, max_safe])
+        self.assertTrue(all(type(ev["generation"]) is int for ev in reparsed["events"]))
+        self.assertEqual([pg["generation"] for pg in reparsed["peer_generations"]], [1, max_safe])
+        self.assertTrue(all(type(pg["generation"]) is int for pg in reparsed["peer_generations"]))
+
+    def test_event_generation_reset_schema_and_roundtrip(self):
+        base = json.loads((TIMELINE_REFERENCES / "fails_beside.timeline.json").read_text(encoding="utf-8"))
+        base["vehicle_sil_timeline"] = 4
+        max_safe = (1 << 53) - 1
+        above_safe = 1 << 53
+
+        # (a) Draft-07 accepts integer >= 1 (1, 1.0, 2**53 - 1, 2**53) when generation is present.
+        for accepted in (1, 1.0, max_safe, above_safe):
+            doc = copy.deepcopy(base)
+            doc["events"] = [
+                {
+                    "at_ms": 10.0,
+                    "participant": "TempPeer",
+                    "level": "info",
+                    "text": "rejoined",
+                    "generation": 1,
+                    "generation_reset": accepted,
+                }
+            ]
+            with self.subTest(accepted=accepted):
+                self.assertEqual(problems(TIMELINE, doc), [])
+
+        # (b) Draft-07 rejects invalid types/ranges, missing generation dependency, and format 3.
+        for rejected in (0, -1, 1.5, True, None, "1"):
+            doc = copy.deepcopy(base)
+            doc["events"] = [
+                {
+                    "at_ms": 10.0,
+                    "participant": "TempPeer",
+                    "level": "info",
+                    "text": "bad",
+                    "generation": 1,
+                    "generation_reset": rejected,
+                }
+            ]
+            with self.subTest(rejected=rejected):
+                self.assertNotEqual(problems(TIMELINE, doc), [])
+
+        missing_gen = copy.deepcopy(base)
+        missing_gen["events"] = [
+            {"at_ms": 10.0, "participant": "TempPeer", "level": "info", "text": "no-gen", "generation_reset": 1}
+        ]
+        self.assertNotEqual(problems(TIMELINE, missing_gen), [])
+
+        for fmt3_ev in (
+            {"at_ms": 10.0, "participant": "TempPeer", "level": "info", "text": "fmt3", "generation_reset": 1},
+            {
+                "at_ms": 10.0,
+                "participant": "TempPeer",
+                "level": "info",
+                "text": "fmt3",
+                "generation": 1,
+                "generation_reset": 1,
+            },
+        ):
+            fmt3_doc = copy.deepcopy(base)
+            fmt3_doc["vehicle_sil_timeline"] = 3
+            fmt3_doc["events"] = [fmt3_ev]
+            with self.subTest(fmt3_ev=fmt3_ev):
+                self.assertNotEqual(problems(TIMELINE, fmt3_doc), [])
+
+        # (c) Python Timeline.load -> to_dict() -> json.dumps -> json.loads round-trips cleanly against schema.
+        interop_doc = copy.deepcopy(base)
+        interop_doc["events"] = [
+            {"at_ms": 10.0, "participant": "TempPeer", "level": "info", "text": "pre", "generation": 1},
+            {
+                "at_ms": 20.0,
+                "participant": "TempPeer",
+                "level": "info",
+                "text": "post",
+                "generation": 1,
+                "generation_reset": 1,
+            },
+            {
+                "at_ms": 30.0,
+                "participant": "TempPeer",
+                "level": "info",
+                "text": "max",
+                "generation": 1,
+                "generation_reset": max_safe,
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-v4-reset-") as directory:
+            in_path = Path(directory) / "reset.timeline.json"
+            out_path = Path(directory) / "reset_rt.timeline.json"
+            in_path.write_text(json.dumps(interop_doc), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import json, pathlib, sys; sys.path.insert(0, sys.argv[1]); "
+                    "from vehicle_sil_control import Timeline; "
+                    "tl = Timeline.load(sys.argv[2]); "
+                    "raw = tl.to_dict(); "
+                    "pathlib.Path(sys.argv[3]).write_text(json.dumps(raw), encoding='utf-8')",
+                    str(ROOT / "python"),
+                    str(in_path),
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"Timeline v4 generation_reset roundtrip failed:\n{proc.stdout}\n{proc.stderr}")
+            serialized = out_path.read_text(encoding="utf-8")
+        self.assertIn('"generation_reset": 1}', serialized)
+        self.assertIn(f'"generation_reset": {max_safe}}}', serialized)
+        self.assertNotIn(f"{max_safe}.", serialized)
+        reparsed = json.loads(serialized)
+        self.assertEqual(problems(TIMELINE, reparsed), [])
+        self.assertNotIn("generation_reset", reparsed["events"][0])
+        self.assertEqual(reparsed["events"][1]["generation_reset"], 1)
+        self.assertEqual(reparsed["events"][2]["generation_reset"], max_safe)
+        self.assertTrue(all(type(ev["generation_reset"]) is int for ev in reparsed["events"][1:]))
 
 
 @needs_launcher

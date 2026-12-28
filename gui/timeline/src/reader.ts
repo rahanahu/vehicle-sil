@@ -9,6 +9,7 @@ import type {
   RawCanEvidence,
   RawCanEvidenceSignal,
   RawComparison,
+  RawEcuEvent,
   RawFailed,
   RawFailedCompared,
   RawFailedCondition,
@@ -757,6 +758,42 @@ function normalizeTimelineDocument(
     normalizedPeerGenerations = normPg;
   }
 
+  let normalizedEvents: RawEcuEvent[] | undefined;
+  if (hasOwn(raw, 'events') && raw['events'] !== undefined && raw['events'] !== null) {
+    const rawEvents = raw['events'];
+    if (!Array.isArray(rawEvents)) return { errorField: 'events' };
+    const normEvents: RawEcuEvent[] = [];
+    for (let eidx = 0; eidx < rawEvents.length; eidx++) {
+      const rawEv = rawEvents[eidx];
+      const evPath = `events[${eidx}]`;
+      if (!isObject(rawEv)) return { errorField: evPath };
+      const evCopy: Record<string, unknown> = { ...rawEv };
+      const hasGen = hasOwn(rawEv, 'generation');
+      if (hasGen) {
+        if (fmt < 4) return { errorField: fieldPath(evPath, 'generation') };
+        const gen = rawEv['generation'];
+        if (typeof gen !== 'number' || !Number.isSafeInteger(gen) || gen < 1) {
+          return { errorField: fieldPath(evPath, 'generation') };
+        }
+        evCopy['generation'] = gen;
+      }
+      if (hasOwn(rawEv, 'generation_reset')) {
+        if (rawEv['generation_reset'] === undefined) {
+          delete evCopy['generation_reset'];
+        } else {
+          if (fmt < 4 || !hasGen) return { errorField: fieldPath(evPath, 'generation_reset') };
+          const genReset = rawEv['generation_reset'];
+          if (typeof genReset !== 'number' || !Number.isSafeInteger(genReset) || genReset < 1) {
+            return { errorField: fieldPath(evPath, 'generation_reset') };
+          }
+          evCopy['generation_reset'] = genReset;
+        }
+      }
+      normEvents.push(evCopy as unknown as RawEcuEvent);
+    }
+    normalizedEvents = normEvents;
+  }
+
   let normalizedLimits: RawLimits | undefined = raw['limits'] as RawLimits | undefined;
   if (hasOwn(raw, 'limits') && raw['limits'] !== null && raw['limits'] !== undefined) {
     if (!isObject(raw['limits'])) return { errorField: 'limits' };
@@ -838,6 +875,9 @@ function normalizeTimelineDocument(
   }
   if (normalizedLimits !== undefined) {
     normalizedDoc.limits = normalizedLimits;
+  }
+  if (normalizedEvents !== undefined) {
+    normalizedDoc.events = normalizedEvents;
   }
   if (normalizedPeerGenerations !== undefined) {
     normalizedDoc.peer_generations = normalizedPeerGenerations;
