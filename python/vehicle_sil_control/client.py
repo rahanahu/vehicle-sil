@@ -36,6 +36,7 @@ from ._time_plan import (
 )
 from ._write_verify import (
     peer_write_counts_from_request as _peer_write_counts_from_request,
+    verify_intake_operation as _verify_intake_operation,
     verify_low_operation_reply as _verify_low_operation_reply,
     verify_write_operation as _verify_write_operation,
 )
@@ -538,6 +539,20 @@ class Sample:
                 raise TypeError(f"Sample.time_epoch must be an int or None, got {type(self.time_epoch).__name__}")
             if self.time_epoch < 0:
                 raise ValueError(f"Sample.time_epoch must be a non-negative int or None, got {self.time_epoch!r}")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WriteReceipt:
+    """Immediate intake receipt returned by `Control.low.submit_write_receipt()`.
+
+    Separates per-target intake acceptance (`"sent"` / `"queued"`) and immediate intake rejection
+    (`"invalid"` / `"busy"` / `"disconnected"`) from actual application (`"applied"`, observed via
+    `Control.low.wait(seq, until="done")` or `Control.write()`).
+    """
+
+    seq: int
+    accepted_at: Optional[SimTime]
+    operation: Optional[Operation]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1125,7 +1140,7 @@ class _LowLevel:
     def __init__(self, control: "Control"):
         self._c = control
 
-    def submit_write(
+    def submit_write_receipt(
         self,
         data: Mapping[str, Mapping[str, WriteValue]],
         *,
@@ -1133,8 +1148,14 @@ class _LowLevel:
         late: Literal["reject", "apply_next"] = "reject",
         timeout: Optional[float] = None,
         targets: Optional[Mapping[str, WriteTargetSpec]] = None,
-    ) -> int:
-        """Submit a batch write `{peer: {variable: value}}` and return its Hub `seq` (does NOT wait for ECU receipt).
+    ) -> WriteReceipt:
+        """Submit a batch write `{peer: {variable: value}}` and return a verified `WriteReceipt`.
+
+        `WriteReceipt.operation` (when present) reports the immediate post-intake status per target
+        (`"sent"` / `"queued"` vs immediate intake rejections such as `"invalid"` / `"busy"` /
+        `"disconnected"`), distinct from actual application (`"applied"` via `low.wait(seq, until="done")`
+        or `Control.write()`). `WriteReceipt.accepted_at` holds the server's best-effort admission time
+        when time control is active (`SimTime(0)` when present as `0`, `None` when omitted).
 
         `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
         `targets` optionally supplies explicit per-peer target bindings (`Peer`, `PeerSnapshot`,
@@ -1142,7 +1163,7 @@ class _LowLevel:
         operation was created; when omitted, uses the peer's bound generation/connection on this
         `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
         Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
-        (`stage="preflight"` or `"submit"`) if submission fails.
+        (`stage="preflight"` or `"submit"`) if submission fails or the reply violates wire invariants.
         """
         parsed_timeout = _validate_optional_timeout(timeout)
         eff_timeout = self._c._timeout if parsed_timeout is None else parsed_timeout
@@ -1191,12 +1212,39 @@ class _LowLevel:
             targets=resolved_targets,
             allow_missing_targets=(explicit_targets is None),
         )
-        return self._c._submit_write_request(
+        return self._c._submit_write_request_with_reply(
             request,
             deadline=deadline,
             check_peers=check_peers,
             check_connected=(explicit_targets is None),
         )
+
+    def submit_write(
+        self,
+        data: Mapping[str, Mapping[str, WriteValue]],
+        *,
+        at: Optional[SimTime] = None,
+        late: Literal["reject", "apply_next"] = "reject",
+        timeout: Optional[float] = None,
+        targets: Optional[Mapping[str, WriteTargetSpec]] = None,
+    ) -> int:
+        """Submit a batch write `{peer: {variable: value}}` and return its Hub `seq` (does NOT wait for ECU receipt).
+
+        `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
+        `targets` optionally supplies explicit per-peer target bindings (`Peer`, `PeerSnapshot`,
+        `(incarnation, connection_id)`, or `{"incarnation", "connection_id"}`) captured when the
+        operation was created; when omitted, uses the peer's bound generation/connection on this
+        `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
+        Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
+        (`stage="preflight"` or `"submit"`) if submission fails.
+        """
+        return self.submit_write_receipt(
+            data,
+            at=at,
+            late=late,
+            timeout=timeout,
+            targets=targets,
+        ).seq
 
     def wait(
         self,
@@ -3081,15 +3129,15 @@ class Control:
                 reason="unsupported-server",
             )
 
-    def _submit_write_request(
+    def _submit_write_request_with_reply(
         self,
         request: Any,
         *,
         deadline: Optional[float],
         check_peers: Optional[Sequence[str]] = None,
         check_connected: bool = True,
-    ) -> int:
-        """Verify connection/run and submit one pre-built `pb.WriteRequest` via `WriteBound`, returning positive `seq`."""
+    ) -> WriteReceipt:
+        """Verify connection/run and submit one pre-built `pb.WriteRequest` via `WriteBound`, returning `WriteReceipt`."""
         try:
             self._prepare_rpc(
                 deadline=deadline,
@@ -3154,6 +3202,42 @@ class Control:
                 code=grpc.StatusCode.INTERNAL,
                 reason="invalid-seq",
             )
+        accepted_at: Optional[SimTime] = None
+        if reply.HasField("accepted_at_ns"):
+            accepted_at_ns = int(reply.accepted_at_ns)
+            if accepted_at_ns < 0:
+                raise WriteError(
+                    f"WriteReply for seq {seq} returned negative accepted_at_ns {accepted_at_ns}",
+                    stage="submit",
+                    outcome="unknown",
+                    seq=seq,
+                    operation=None,
+                    code=grpc.StatusCode.FAILED_PRECONDITION,
+                    reason="inconsistent-operation",
+                )
+            accepted_at = SimTime(accepted_at_ns)
+        intake_op: Optional[Operation] = None
+        if reply.HasField("operation"):
+            raw_op = reply.operation
+            intake_op = _operation(raw_op)
+            peer_write_counts = _peer_write_counts_from_request(request)
+            intake_err = _verify_intake_operation(
+                raw_op,
+                intake_op,
+                expected_seq=seq,
+                sent_request=request,
+                peer_write_counts=peer_write_counts,
+            )
+            if intake_err is not None:
+                raise WriteError(
+                    f"inconsistent WriteReply.operation for seq {seq}: {intake_err}",
+                    stage="submit",
+                    outcome="unknown",
+                    seq=seq,
+                    operation=None,
+                    code=grpc.StatusCode.FAILED_PRECONDITION,
+                    reason="inconsistent-operation",
+                )
         try:
             self._prepare_rpc(deadline=deadline, label="write", check_peers=check_peers)
         except ControlError as err:
@@ -3162,10 +3246,27 @@ class Control:
                 stage="submit",
                 outcome="unknown",
                 seq=seq,
+                operation=intake_op,
                 code=err.code,
                 reason=err.reason,
             ) from err
-        return seq
+        return WriteReceipt(seq=seq, accepted_at=accepted_at, operation=intake_op)
+
+    def _submit_write_request(
+        self,
+        request: Any,
+        *,
+        deadline: Optional[float],
+        check_peers: Optional[Sequence[str]] = None,
+        check_connected: bool = True,
+    ) -> int:
+        """Verify connection/run and submit one pre-built `pb.WriteRequest` via `WriteBound`, returning positive `seq`."""
+        return self._submit_write_request_with_reply(
+            request,
+            deadline=deadline,
+            check_peers=check_peers,
+            check_connected=check_connected,
+        ).seq
 
     def _wait_write_operation(
         self,
