@@ -545,9 +545,13 @@ class Sample:
 class WriteReceipt:
     """Immediate intake receipt returned by `Control.low.submit_write_receipt()`.
 
-    Separates per-target intake acceptance (`"sent"` / `"queued"`) and immediate intake rejection
-    (`"invalid"` / `"busy"` / `"disconnected"`) from actual application (`"applied"`, observed via
-    `Control.low.wait(seq, until="done")` or `Control.write()`).
+    Separates per-target intake status from later application (`"applied"`, observed for the same
+    `seq` via `Control.low.wait(seq, until="done")` or `Control.low.operation(seq)`, though a
+    target can already be `"applied"` by the time `WriteReply` is returned): `"sent"` / `"queued"`
+    indicate in-progress acceptance, `"invalid"` / `"busy"` indicate immediate intake rejection
+    (including peers already disconnected before intake, which settle as `"invalid"`), and
+    `"disconnected"` indicates an uncertain non-terminal state (`done=False`) after `"queued"`
+    where callers wait on the same `seq` without re-sending.
     """
 
     seq: int
@@ -1151,11 +1155,15 @@ class _LowLevel:
     ) -> WriteReceipt:
         """Submit a batch write `{peer: {variable: value}}` and return a verified `WriteReceipt`.
 
-        `WriteReceipt.operation` (when present) reports the immediate post-intake status per target
-        (`"sent"` / `"queued"` vs immediate intake rejections such as `"invalid"` / `"busy"` /
-        `"disconnected"`), distinct from actual application (`"applied"` via `low.wait(seq, until="done")`
-        or `Control.write()`). `WriteReceipt.accepted_at` holds the server's best-effort admission time
-        when time control is active (`SimTime(0)` when present as `0`, `None` when omitted).
+        `WriteReceipt.operation` (when present) reports the post-intake status per target as observed
+        when `WriteReply` is built: in-progress acceptance (`"sent"` / `"queued"`), immediate intake
+        rejections (`"invalid"` / `"busy"`, including peers already disconnected before intake, which
+        settle as `"invalid"`), uncertain post-queue disconnect (`"disconnected"`, `done=False` — wait
+        for subsequent outcomes on the same `seq` without re-sending), or an already-settled status
+        such as `"applied"` if completed before the reply is returned. For an already-submitted
+        `seq`, observe subsequent progress or final application via `low.wait(seq, until="done")` or
+        `low.operation(seq)`. `WriteReceipt.accepted_at` holds the server's best-effort admission
+        time when time control is active (`SimTime(0)` when present as `0`, `None` when omitted).
 
         `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
         `targets` optionally supplies explicit per-peer target bindings (`Peer`, `PeerSnapshot`,

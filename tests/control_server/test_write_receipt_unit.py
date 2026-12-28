@@ -235,8 +235,9 @@ class _WriteReceiptMockServer:
                         elif not p.connected:
                             targets_by_peer[pname] = pb.TargetResult(
                                 peer=pname,
-                                status=pb.TARGET_STATUS_DISCONNECTED,
-                                reason="peer disconnected",
+                                status=pb.TARGET_STATUS_INVALID,
+                                applied_writes=0,
+                                reason=f"peer '{pname}' is disconnected",
                             )
                         else:
                             targets_by_peer[pname] = pb.TargetResult(
@@ -261,6 +262,13 @@ class _WriteReceiptMockServer:
                     )
                 return pb.WriteReply(seq=seq, accepted_at_ns=accepted_ns, operation=op_pb)
 
+            def GetOperation(self, request: Any, context: Any) -> Any:
+                with outer._lock:
+                    outer.calls.append(("GetOperation", request.seq))
+                    if request.seq not in outer.operations:
+                        context.abort(grpc.StatusCode.NOT_FOUND, f"no operation {request.seq}")
+                return outer._build_operation_pb(request.seq)
+
             def WaitOperation(self, request: Any, context: Any) -> Any:
                 with outer._lock:
                     outer.calls.append(("WaitOperation", (request.seq, request.until)))
@@ -270,7 +278,11 @@ class _WriteReceiptMockServer:
                         for w in req_pb.writes:
                             by_peer[w.peer] = by_peer.get(w.peer, 0) + 1
                         for pname, tr in list(targets_by_peer.items()):
-                            if tr.status in (pb.TARGET_STATUS_SENT, pb.TARGET_STATUS_QUEUED):
+                            if tr.status in (
+                                pb.TARGET_STATUS_SENT,
+                                pb.TARGET_STATUS_QUEUED,
+                                pb.TARGET_STATUS_DISCONNECTED,
+                            ):
                                 targets_by_peer[pname] = pb.TargetResult(
                                     peer=pname,
                                     status=pb.TARGET_STATUS_APPLIED,
@@ -384,6 +396,122 @@ class WriteReceiptUnitTest(unittest.TestCase):
             legacy_seq = c.low.submit_write({"A": {"x": 13}}, targets={"A": ("inc-a2", 3)})
             self.assertIs(type(legacy_seq), int)
             self.assertEqual(legacy_seq, r_snap.seq + 1)
+
+    def test_pre_intake_disconnected_vs_post_queue_disconnected_and_already_applied(self) -> None:
+        srv = self._start(
+            peers=[
+                _PeerState(participant="A", connection_id=3, incarnation="inc-a2", connected=True),
+                _PeerState(participant="B", connection_id=2, incarnation="inc-b1", connected=False),
+            ]
+        )
+
+        with Control.for_current_run(srv.address) as c:
+            # 1. Peer already disconnected BEFORE intake settles immediately as terminal Invalid.
+            srv.clear_calls()
+            r_pre_disc = c.low.submit_write_receipt(
+                {"B": {"x": 1}},
+                targets={"B": ("inc-b1", 2)},
+            )
+            self.assertEqual(srv.rpc_count("WriteBound"), 1)
+            self.assertIsNotNone(r_pre_disc.operation)
+            assert r_pre_disc.operation is not None
+            self.assertTrue(r_pre_disc.operation.done)
+            self.assertEqual(r_pre_disc.operation.target("B").status, "invalid")
+            self.assertEqual(r_pre_disc.operation.target("B").applied_writes, 0)
+            self.assertIn("disconnected", r_pre_disc.operation.target("B").reason)
+
+            # Mixed write: live A queues while pre-disconnected B settles immediately as invalid.
+            r_mixed = c.low.submit_write_receipt(
+                {"A": {"x": 2}, "B": {"x": 3}},
+                targets={"A": ("inc-a2", 3), "B": ("inc-b1", 2)},
+            )
+            self.assertIsNotNone(r_mixed.operation)
+            assert r_mixed.operation is not None
+            self.assertFalse(r_mixed.operation.done)
+            self.assertEqual(r_mixed.operation.target("A").status, "queued")
+            self.assertIsNone(r_mixed.operation.target("A").applied_writes)
+            self.assertEqual(r_mixed.operation.target("B").status, "invalid")
+            self.assertEqual(r_mixed.operation.target("B").applied_writes, 0)
+            done_mixed = c.low.wait(r_mixed.seq, until="done")
+            self.assertTrue(done_mixed.done)
+            self.assertEqual(done_mixed.target("A").status, "applied")
+            self.assertEqual(done_mixed.target("A").applied_writes, 1)
+            self.assertEqual(done_mixed.target("B").status, "invalid")
+
+            # 2. Link drop AFTER queued -> uncertain Disconnected (done=False); wait on same seq, 0 resend.
+            def _post_queue_disconnect(req: Any, _ctx: Any, s: _WriteReceiptMockServer) -> Any:
+                with s._lock:
+                    seq = s.next_seq
+                    s.next_seq += 1
+                    tr = pb.TargetResult(
+                        peer="A",
+                        status=pb.TARGET_STATUS_DISCONNECTED,
+                        reason="the link was lost; the agent may still report the result",
+                    )
+                    s.operations[seq] = (req, {"A": tr}, False)
+                    op_pb = pb.Operation(seq=seq, request=req, done=False, targets=[_clone_target_result(tr)])
+                    accepted_ns = s.time_box["now_ns"]
+                return pb.WriteReply(seq=seq, accepted_at_ns=accepted_ns, operation=op_pb)
+
+            srv.clear_calls()
+            srv.on_write_bound = _post_queue_disconnect
+            r_disc = c.low.submit_write_receipt({"A": {"x": 4}})
+            self.assertEqual(srv.rpc_count("WriteBound"), 1)
+            self.assertIsNotNone(r_disc.operation)
+            assert r_disc.operation is not None
+            self.assertFalse(r_disc.operation.done)
+            self.assertEqual(r_disc.operation.target("A").status, "disconnected")
+            self.assertIsNone(r_disc.operation.target("A").applied_writes)
+
+            # Querying and waiting on the SAME seq observes later settlement without re-sending WriteBound.
+            polled = c.low.operation(r_disc.seq)
+            self.assertFalse(polled.done)
+            self.assertEqual(polled.target("A").status, "disconnected")
+            self.assertIsNone(polled.target("A").applied_writes)
+            settled = c.low.wait(r_disc.seq, until="done")
+            self.assertTrue(settled.done)
+            self.assertEqual(settled.target("A").status, "applied")
+            self.assertEqual(settled.target("A").applied_writes, 1)
+            self.assertEqual(srv.rpc_count("WriteBound"), 1)
+
+            # 3. Target already applied by the time WriteReply is built (flush_admitted -> operation).
+            def _already_applied(req: Any, _ctx: Any, s: _WriteReceiptMockServer) -> Any:
+                with s._lock:
+                    seq = s.next_seq
+                    s.next_seq += 1
+                    now_ns = s.time_box["now_ns"]
+                    tr = pb.TargetResult(
+                        peer="A",
+                        status=pb.TARGET_STATUS_APPLIED,
+                        applied_at_ns=now_ns,
+                        applied_writes=1,
+                    )
+                    s.operations[seq] = (req, {"A": tr}, True)
+                    op_pb = pb.Operation(seq=seq, request=req, done=True, targets=[_clone_target_result(tr)])
+                return pb.WriteReply(seq=seq, accepted_at_ns=now_ns, operation=op_pb)
+
+            srv.clear_calls()
+            srv.on_write_bound = _already_applied
+            r_applied = c.low.submit_write_receipt({"A": {"x": 5}})
+            self.assertEqual(srv.rpc_count("WriteBound"), 1)
+            self.assertEqual(srv.rpc_count("WaitOperation"), 0)
+            self.assertEqual(r_applied.accepted_at, ms(10))
+            self.assertIsNotNone(r_applied.operation)
+            assert r_applied.operation is not None
+            self.assertTrue(r_applied.operation.done)
+            self.assertEqual(r_applied.operation.target("A").status, "applied")
+            self.assertEqual(r_applied.operation.target("A").applied_at, ms(10))
+            self.assertEqual(r_applied.operation.target("A").applied_writes, 1)
+
+            # 4. Normal next operations and legacy submit_write() int seq remain intact.
+            srv.on_write_bound = None
+            r_next = c.low.submit_write_receipt({"A": {"x": 6}})
+            self.assertTrue(c.low.wait(r_next.seq, until="done").ok)
+            legacy_seq = c.low.submit_write({"A": {"x": 7}})
+            self.assertIs(type(legacy_seq), int)
+            self.assertEqual(legacy_seq, r_next.seq + 1)
+            self.assertTrue(c.low.wait(legacy_seq, until="done").ok)
+            self.assertTrue(c.sim.stop().ended)
 
     def test_accepted_at_zero_vs_omitted_vs_positive_vs_negative(self) -> None:
         srv = self._start(peers=[_PeerState(participant="A", connection_id=2, incarnation="inc-a1")])
