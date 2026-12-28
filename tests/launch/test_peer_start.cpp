@@ -1919,7 +1919,7 @@ TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
     CHECK(!origin.definition->required);
     CHECK(origin.definition->network_names.empty());
     CHECK_EQ(vehicle.participants.size(), std::size_t{1});
-    CHECK_EQ(vehicle.participants.front().name, std::string("Engine"));
+    CHECK(vehicle.participants.front().name == "Engine");
 
     // A concurrent Start may have accepted this file and stopped before our turn to spawn.
     std::vector<UnregisteredPeerOrigin> history;
@@ -1934,7 +1934,7 @@ TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
     CHECK(start.effective_participant.has_value());
     CHECK(start.effective_participant->required);
     CHECK_EQ(start.effective_participant->network_names.size(), std::size_t{1});
-    CHECK_EQ(start.effective_participant->network_names.front().name, std::string("Vehicle"));
+    CHECK(start.effective_participant->network_names.front().name == "Vehicle");
     CHECK(start.before_spawn().ok);
     history.push_back(origin);
     history.front().sha256 = sha256_hex(yaml + "\n");
