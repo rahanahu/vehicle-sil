@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 
-from .direct_xl import DirectXlRow
+from .direct_xl import DirectXlOwner, DirectXlRow
 from .launcher import _stat_identity
 from .refusal import Refused
 from .xl_channels import BridgeReservation, DirectXlSelection, list_xl_channels
@@ -71,6 +72,60 @@ def resolve_xl_pair(row: DirectXlRow, *, sil: Path, features: list[str],
     return XlPair(row, sil, direct, bridge, _executable_version(sil, direct, bridge))
 
 
+def _xl_selector(target: str) -> str | None:
+    """Match connect_device_key's optional xl: backend and up to nine decimal digits."""
+    if not target.startswith(("virtual:", "physical:", "xl:")):
+        return None
+    match = re.fullmatch(r"(?:xl:)?(virtual|physical):([0-9]{1,9})", target)
+    if not match or not 1 <= int(match[2]) <= 64:
+        raise ValueError("invalid Vector XL selector")
+    return f"{match[1]}:{int(match[2])}"
+
+
+def reserve_xl_bridges(
+    owner: DirectXlOwner, connect: Mapping[str, str], selected: Mapping[str, DirectXlSelection],
+    current: Mapping[str, tuple[DirectXlSelection, ...]],
+) -> tuple[tuple[str, ...], BridgeReservation] | None:
+    """Check the original selections against the current server lists and reserve every XL link.
+
+    The caller supplies the full connect mapping and server-verified selections for this
+    configuration. Keep the returned order and batch on the attempt, including across fallback.
+    """
+    pins: dict[str, DirectXlSelection] = {}
+    selectors: set[str] = set()
+    try:
+        for network, target in connect.items():
+            if not isinstance(network, str) or not network or not isinstance(target, str):
+                raise ValueError("invalid network or target")
+            selector = _xl_selector(target)
+            if selector is None:
+                continue
+            choice = selected.get(network)
+            if (not isinstance(choice, DirectXlSelection) or selector != choice.value
+                    or selector != f"{choice.target}:{choice.number}" or selector in selectors
+                    or [c for c in current.get(network, ()) if c.value == selector] != [choice]):
+                raise ValueError("missing, duplicate or stale selection")
+            pins[network] = choice
+            selectors.add(selector)
+        if pins.keys() != selected.keys():
+            raise ValueError("unexpected XL selection")
+    except ValueError as exc:
+        raise Refused(409, "selection-stale", f"select Vector XL channels again: {exc}", {"mutated": False}) from None
+    if not pins:
+        return None
+    try:
+        return tuple(pins), owner.reserve_bridge(pins.values())
+    except Refused as exc:
+        if exc.status != 409:
+            raise
+        raise Refused(409, exc.code, str(exc), {"mutated": False}) from exc
+
+
+def xl_expectations(networks: tuple[str, ...], batch: BridgeReservation) -> dict[str, list[int]]:
+    """Build request-file expect_xl from the exact keys owned by this attempt."""
+    return {name: list(choice.channel_key[1:]) for name, choice in zip(networks, batch.selections, strict=True)}
+
+
 def bridge_children_reaped(event: object, *, run_id: str, networks: tuple[str, ...],
                            batch: BridgeReservation) -> bool:
     """Check the original handle's result before display filtering. Networks follow reservation order.
@@ -99,7 +154,14 @@ def bridge_children_reaped(event: object, *, run_id: str, networks: tuple[str, .
         if (not isinstance(network, str) or not network or network in names
                 or not isinstance(name, str) or not name or name in bridges):
             return False
-        if network in expected and link.get("target") != expected[network].value:
+        target = link.get("target")
+        if not isinstance(target, str) or not target:
+            return False
+        try:
+            selector = _xl_selector(target)
+        except ValueError:
+            return False
+        if selector != (expected[network].value if network in expected else None):
             return False
         names[network] = name
         bridges.add(name)

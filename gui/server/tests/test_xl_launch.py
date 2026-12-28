@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 
 import pytest
@@ -10,7 +11,7 @@ import pytest
 from vehicle_sil_gui import process
 from vehicle_sil_gui.direct_xl import DirectXlOwner, DirectXlRow, DirectXlSelection
 from vehicle_sil_gui.refusal import Refused
-from vehicle_sil_gui.xl_launch import bridge_children_reaped, resolve_xl_pair
+from vehicle_sil_gui.xl_launch import bridge_children_reaped, reserve_xl_bridges, resolve_xl_pair, xl_expectations
 
 
 ROW = DirectXlRow("Diag", origin="peers/diag.yaml", definition_version="approved")
@@ -154,3 +155,65 @@ def test_single_xl_bridge_not_started_and_an_unrelated_bridge_unconfirmed():
     report["participants"][2]["ended"] = "not_started"
     batch = DirectXlOwner(instance="server").reserve_bridge([VIRTUAL])
     assert bridge_children_reaped(event, run_id="r1", networks=("A",), batch=batch)
+
+
+@pytest.mark.parametrize("extra", ["virtual:1", "xl:virtual:01", "physical:2", "xl:physical:000000002"])
+def test_unreserved_xl_bridge_cannot_be_ignored_at_release(extra):
+    owner = DirectXlOwner(instance="server")
+    batch = owner.reserve_bridge([VIRTUAL, PHYSICAL])
+    event = result_event()
+    report = event["result"]
+    report["outside"].append(dict(network="C", participant="vc", target=extra))
+    report["participants"].append(dict(report["participants"][2], for_network="C", name="vc", reap_unconfirmed=True))
+    assert not bridge_children_reaped(event, run_id="r1", networks=("A", "B"), batch=batch)
+    assert owner.reserved_channels() == batch.keys
+    valid = result_event()
+    valid["result"]["outside"][0]["target"] = "xl:virtual:01"
+    assert bridge_children_reaped(valid, run_id="r1", networks=("A", "B"), batch=batch)
+
+
+def test_xl_admission_covers_all_aliases_and_only_uses_the_original_server_selections():
+    owner = DirectXlOwner(instance="server")
+    connect = {"B": "xl:physical:01", "E": "packet:eth0", "A": "virtual:001", "D": "none"}
+    selected = {"A": VIRTUAL, "B": PHYSICAL}
+    current = {"B": (PHYSICAL,), "A": (VIRTUAL,)}
+    assert reserve_xl_bridges(owner, {"E": "packet:eth0", "D": "none"}, {}, {}) is None
+
+    for requests, choices, lists in (
+        (connect, {"A": VIRTUAL}, current),
+        (connect | {"B": "none"}, selected, current),
+        (connect | {"C": "xl:virtual:01"}, selected | {"C": VIRTUAL}, current | {"C": (VIRTUAL,)}),
+        (connect | {"A": "xl:virtual:65"}, selected, current),
+        (connect, selected, current | {"A": (replace(VIRTUAL, serial=99),)}),
+        (connect, selected, current | {"B": (replace(PHYSICAL, selection_basis="later"),)}),
+        (connect, selected, current | {"A": (VIRTUAL, VIRTUAL)}),
+        (connect, selected, current | {"A": (VIRTUAL, replace(VIRTUAL, serial=99))}),
+    ):
+        with pytest.raises(Refused) as rejected:
+            reserve_xl_bridges(owner, requests, choices, lists)
+        assert rejected.value.status == 409 and rejected.value.detail == {"mutated": False}
+        assert not owner.reserved_channels()
+
+    networks, batch = reserve_xl_bridges(owner, connect, selected, current)
+    assert networks == ("B", "A")
+    assert xl_expectations(networks, batch) == {"A": [100, 0, 0, 0], "B": [200, 1, 42, 2]}
+    assert owner.reserved_channels() == {VIRTUAL.channel_key, PHYSICAL.channel_key}
+    assert owner.settle_bridge(batch, unsent=True)
+    networks, successor = reserve_xl_bridges(owner, connect, selected, current)
+    assert not owner.settle_bridge(batch, children_reaped=True)
+    reaped = bridge_children_reaped(result_event(), run_id="r1", networks=networks, batch=successor)
+    assert owner.settle_bridge(successor, children_reaped=reaped)
+
+
+def test_channel_key_collision_is_atomic_even_across_different_numbers():
+    owner = DirectXlOwner(instance="server")
+    other = replace(VIRTUAL, number=2, value="virtual:2")
+    connect = {"A": "virtual:1", "C": "xl:virtual:2"}
+    selected = {"A": VIRTUAL, "C": other}
+    current = {"A": (VIRTUAL,), "C": (other,)}
+    with pytest.raises(Refused) as refused:
+        reserve_xl_bridges(owner, connect, selected, current)
+    assert refused.value.code == "channel-in-use" and refused.value.detail == {"mutated": False}
+    assert not owner.reserved_channels()
+    _, batch = reserve_xl_bridges(owner, {"A": "virtual:1"}, {"A": VIRTUAL}, current)
+    assert owner.settle_bridge(batch, unsent=True)
