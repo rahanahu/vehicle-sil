@@ -1448,71 +1448,110 @@ describe('ParticipantStatus peer controls', () => {
     comp.onTogglePeer('Mismatch');
     http.verify();
 
-    // A genuinely connected peer is still controllable; disconnecting before render invalidates held presses.
-    await deliver({
+    const varsFor = (
+      noAgent:
+        { connected: false } | { connected: true; incarnation: string; connection_id: number },
+    ) => ({
       type: 'variables',
       run_id: '1',
       variables: makeVarsPayload([
-        { name: 'NoAgent', connected: true, incarnation: 'na-1', connection_id: 3 },
+        { name: 'NoAgent', ...noAgent },
         { name: 'Brake', connected: false },
         { name: 'Standby', connected: false },
       ]),
     });
-    const noAgentBtn = toggleButton('NoAgent')!;
-    expect(noAgentBtn.getAttribute('data-action')).toBe('stop');
-    expect(noAgentBtn.getAttribute('aria-disabled')).not.toBe('true');
 
-    // Held pointer across pre-render disconnect (connected: true -> false) sends 0 HTTP.
-    noAgentBtn.dispatchEvent(
+    // A genuinely connected peer is still controllable.
+    await deliver(varsFor({ connected: true, incarnation: 'na-1', connection_id: 3 }));
+    const sameBtn = toggleButton('NoAgent')!;
+    expect(sameBtn.isConnected).toBe(true);
+    expect(sameBtn.getAttribute('data-action')).toBe('stop');
+    expect(sameBtn.getAttribute('aria-disabled')).not.toBe('true');
+
+    // Same-batch disconnect -> reconnect to the exact same na-1/3 keeps the same connected DOM node,
+    // yet invalidates both held pointer and held Space presses (0 HTTP each) before accepting a fresh Stop.
+    sameBtn.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
     );
-    await deliverWithoutRender({
-      type: 'variables',
-      run_id: '1',
-      variables: makeVarsPayload([
-        { name: 'NoAgent', connected: false },
-        { name: 'Brake', connected: false },
-        { name: 'Standby', connected: false },
-      ]),
-    });
-    noAgentBtn.dispatchEvent(
+    await deliverWithoutRender(
+      varsFor({ connected: false }),
+      varsFor({ connected: true, incarnation: 'na-1', connection_id: 3 }),
+    );
+    expect(toggleButton('NoAgent')).toBe(sameBtn);
+    expect(sameBtn.isConnected).toBe(true);
+    sameBtn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
     );
     http.verify();
 
-    // Held Space across pre-render disconnect -> reconnect round-trip (same incarnation) sends 0 HTTP.
-    await deliver({
-      type: 'variables',
-      run_id: '1',
-      variables: makeVarsPayload([
-        { name: 'NoAgent', connected: true, incarnation: 'na-1', connection_id: 3 },
-        { name: 'Brake', connected: false },
-        { name: 'Standby', connected: false },
-      ]),
-    });
-    const liveNoAgentBtn = toggleButton('NoAgent')!;
-    liveNoAgentBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
-    await deliverWithoutRender({
-      type: 'variables',
-      run_id: '1',
-      variables: makeVarsPayload([{ name: 'NoAgent', connected: false }]),
-    });
-    await deliverWithoutRender({
-      type: 'variables',
-      run_id: '1',
-      variables: makeVarsPayload([
-        { name: 'NoAgent', connected: true, incarnation: 'na-1', connection_id: 3 },
-      ]),
-    });
-    liveNoAgentBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
-    liveNoAgentBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    sameBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender(
+      varsFor({ connected: false }),
+      varsFor({ connected: true, incarnation: 'na-1', connection_id: 3 }),
+    );
+    expect(toggleButton('NoAgent')).toBe(sameBtn);
+    expect(sameBtn.isConnected).toBe(true);
+    sameBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    sameBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
     await vi.advanceTimersByTimeAsync(0);
     http.verify();
 
-    // Stop failure diagnostic stays visible after disconnecting to an uncontrollable state, while Start stays blocked.
-    liveNoAgentBtn.click();
+    // Fresh press on the same connected DOM node sends 1 pinned Stop to na-1/3.
+    sameBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 2, bubbles: true }),
+    );
+    sameBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 2, bubbles: true }),
+    );
+    fixture.detectChanges();
+    const sameNodeStop = http.expectOne('api/runs/1/peers/stop');
+    expect(sameNodeStop.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'NoAgent', incarnation: 'na-1', connection_id: 3 },
+    });
+    sameNodeStop.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'NoAgent',
+      connection_id: 3,
+      incarnation: 'na-1',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+
+    // With-render disconnect tears down the old button; reconnect mounts a new button.
+    // Releasing the old press sends 0 HTTP; a fresh press on the new button sends 1 pinned Stop.
+    const oldBtn = sameBtn;
+    oldBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
+    );
+    await deliver(varsFor({ connected: false }));
+    expect(oldBtn.isConnected).toBe(false);
+    expect(toggleButton('NoAgent')).toBeNull();
+    oldBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
+    );
+    http.verify();
+
+    await deliver(varsFor({ connected: true, incarnation: 'na-2', connection_id: 4 }));
+    const newBtn = toggleButton('NoAgent')!;
+    expect(newBtn).not.toBe(oldBtn);
+    expect(newBtn.isConnected).toBe(true);
+    oldBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
+    );
+    http.verify();
+
+    // Stop 504 diagnostic on the new button stays visible after disconnecting to an uncontrollable state,
+    // while Start stays blocked.
+    newBtn.click();
     fixture.detectChanges();
     const failStop = http.expectOne('api/runs/1/peers/stop');
+    expect(failStop.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'NoAgent', incarnation: 'na-2', connection_id: 4 },
+    });
     failStop.flush(
       {
         error: {
@@ -1524,15 +1563,7 @@ describe('ParticipantStatus peer controls', () => {
       { status: 504, statusText: 'Gateway Timeout' },
     );
     await vi.advanceTimersByTimeAsync(0);
-    await deliver({
-      type: 'variables',
-      run_id: '1',
-      variables: makeVarsPayload([
-        { name: 'NoAgent', connected: false },
-        { name: 'Brake', connected: false },
-        { name: 'Standby', connected: false },
-      ]),
-    });
+    await deliver(varsFor({ connected: false }));
     expect(peerNote('NoAgent')?.getAttribute('data-outcome')).toBe('unknown');
     expect(peerNote('NoAgent')?.textContent).toContain('成否不明:');
     expect(toggleButton('NoAgent')?.getAttribute('data-action')).toBe('none');
@@ -1542,29 +1573,21 @@ describe('ParticipantStatus peer controls', () => {
     http.verify();
 
     // Legitimate next ops: genuinely reconnected Stop, ended controllable ECU Start, and standby ECU Start.
-    await deliver({
-      type: 'variables',
-      run_id: '1',
-      variables: makeVarsPayload([
-        { name: 'NoAgent', connected: true, incarnation: 'na-2', connection_id: 4 },
-        { name: 'Brake', connected: false },
-        { name: 'Standby', connected: false },
-      ]),
-    });
+    await deliver(varsFor({ connected: true, incarnation: 'na-3', connection_id: 5 }));
     expect(toggleButton('NoAgent')?.getAttribute('data-action')).toBe('stop');
     toggleButton('NoAgent')!.click();
     fixture.detectChanges();
     const okStop = http.expectOne('api/runs/1/peers/stop');
     expect(okStop.request.body).toEqual({
       instance: 'inst-1',
-      target: { peer: 'NoAgent', incarnation: 'na-2', connection_id: 4 },
+      target: { peer: 'NoAgent', incarnation: 'na-3', connection_id: 5 },
     });
     okStop.flush({
       instance: 'inst-1',
       run_id: '1',
       peer: 'NoAgent',
-      connection_id: 4,
-      incarnation: 'na-2',
+      connection_id: 5,
+      incarnation: 'na-3',
       forced: false,
     });
     await vi.advanceTimersByTimeAsync(0);
