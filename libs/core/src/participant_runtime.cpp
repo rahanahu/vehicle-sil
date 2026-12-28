@@ -1733,6 +1733,13 @@ PeerStatus ParticipantRuntime::peer_status(const std::string& participant_name) 
     return it == peers_.end() ? PeerStatus{} : it->second.status;
 }
 
+bool ParticipantRuntime::peer_reached_running(const std::string& participant_name) const
+{
+    const std::lock_guard lock(peers_mutex_);
+    const auto it = peers_.find(participant_name);
+    return it != peers_.end() && it->second.reached_running;
+}
+
 bool ParticipantRuntime::is_peer_connected(const std::string& participant_name) const noexcept
 {
     if (monitor_ == nullptr)
@@ -1824,6 +1831,7 @@ bool ParticipantRuntime::clear_disconnected_peer_status(const std::string& parti
             return true;
         }
         it->second.status = PeerStatus{};
+        it->second.reached_running = false;
         it->second.enter_time = {};
         ++peer_generation_;
     }
@@ -2184,6 +2192,10 @@ void ParticipantRuntime::on_status(const orch::ParticipantStatus& status, bool r
             ++peer_generation_;
         }
         record.status.state = status.state;
+        if (status.state == orch::ParticipantState::Running)
+        {
+            record.reached_running = true;
+        }
         record.enter_time = status.enterTime;
         if (!replayed && status.state == orch::ParticipantState::Shutdown &&
             status.participantName == options_.participant_name && started() && !shutdown_at_)

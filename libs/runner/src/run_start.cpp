@@ -1178,7 +1178,8 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
             {
                 continue;
             }
-            if ((ctx_.plan.individual_initial_start && i == 0) || is_running(controller.runtime().peer_status(run.name)))
+            if ((ctx_.plan.individual_initial_start && i == 0) ||
+                controller.runtime().peer_reached_running(run.name))
             {
                 started.push_back(run.name);
             }

@@ -180,6 +180,8 @@ TEST_CASE(start_window_the_peer_status_observer_sees_the_other_participants_stat
     };
     CHECK(eventually([&] { return has("A", orch::ParticipantState::Shutdown); }, 30s));
     CHECK(has("A", orch::ParticipantState::Running));
+    CHECK(!is_running(controller.runtime().peer_status("A")));
+    CHECK(controller.runtime().peer_reached_running("A"));
     CHECK(has("SimulationController", orch::ParticipantState::Running)); // its own states too
     CHECK(!overlapped.load()); // one call at a time
     {
@@ -3881,6 +3883,8 @@ TEST_CASE(clear_disconnected_peer_status_respects_preconditions_and_preserves_ot
     CHECK(has_finished(controller.runtime().peer_status("A")));
     CHECK(has_finished(observer.peer_status("A")));
 
+    CHECK(controller.runtime().peer_reached_running("A"));
+
     // While monitor reports A still connected, clear_disconnected_peer_status("A") refuses.
     {
         const detail::MonitorConnectedProbe connected_probe = [](const std::string& name, bool connected) {
@@ -3963,6 +3967,8 @@ TEST_CASE(clear_disconnected_peer_status_respects_preconditions_and_preserves_ot
     const std::uint64_t gen_after_clear = controller.runtime().peer_generation();
     CHECK(gen_after_clear > gen_before_clear);
     CHECK(!controller.runtime().peer_status("A").state.has_value());
+    CHECK(!controller.runtime().peer_reached_running("A"));
+    CHECK(controller.runtime().peer_reached_running("B"));
     const auto names_after_clear = controller.runtime().peer_names();
     CHECK(std::find(names_after_clear.begin(), names_after_clear.end(), "A") == names_after_clear.end());
     CHECK(controller.is_peer_required_running("B"));
@@ -4202,6 +4208,7 @@ TEST_CASE(clear_disconnected_peer_status_refuses_active_non_running_peers_and_re
         }, 30s));
 
         const std::uint64_t gen_before = controller.runtime().peer_generation();
+        CHECK(!controller.runtime().peer_reached_running("HoldComm"));
         CHECK(controller.runtime().clear_disconnected_peer_status("HoldComm"));
         CHECK(!controller.runtime().peer_status("HoldComm").state.has_value());
         CHECK(controller.runtime().peer_generation() > gen_before);
