@@ -1,7 +1,15 @@
 // The core owns the run and link lifetime. These bindings preserve each DOM gesture's start point.
 import { tryGetLowClient } from '../front-low';
-import type { Front, FrontStatus, RunInputLifetime, RunInputPin, RunTarget } from '../index';
+import type {
+  Front,
+  FrontStatus,
+  RunInputLifetime,
+  RunInputPin,
+  RunTarget,
+  WriteTargetRef,
+} from '../index';
 import { watch } from '../index';
+import { capturePeerTarget, copyWriteTargetRef } from '../variables';
 import { quietly } from './part';
 
 export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
@@ -12,7 +20,23 @@ export function snapshotRunTarget(client: Front): RunTarget | null {
   return tryGetLowClient(client)?.session.currentTarget() ?? client.status.get().target;
 }
 
+export function snapshotPeerTarget(client: Front, peer: string): WriteTargetRef | null {
+  const lowPeers = tryGetLowClient(client)?.variables.state.get().peers;
+  const peers = lowPeers ?? client.peers?.get() ?? [];
+  return capturePeerTarget(peers, peer);
+}
+
+export function sameOptionalPeerTarget(
+  left: WriteTargetRef | null,
+  right: WriteTargetRef | null,
+): boolean {
+  if (left === null && right === null) return true;
+  if (left === null || right === null) return false;
+  return left.incarnation === right.incarnation && left.connection_id === right.connection_id;
+}
+
 export interface StatusPinTracker extends RunInputLifetime {
+  readonly client: Front;
   readonly onChange: (listener: () => void) => () => void;
   readonly stop: () => void;
 }
@@ -20,13 +44,18 @@ export interface StatusPinTracker extends RunInputLifetime {
 export function createStatusPinTracker(client: Front): StatusPinTracker {
   const lifetime = client.createRunInputLifetime();
   const listeners = new Set<() => void>();
-  const stopWatch = watch(client.status, () => {
+  const notify = () => {
     for (const listener of [...listeners]) {
       if (listeners.has(listener)) listener();
     }
-  });
+  };
+  const stopStatus = watch(client.status, notify);
+  const stopPeers = client.peers ? watch(client.peers, notify) : undefined;
+  const lowVars = tryGetLowClient(client)?.variables.state;
+  const stopVars = lowVars ? lowVars.subscribe(notify) : undefined;
   return {
     ...lifetime,
+    client,
     onChange(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -35,7 +64,9 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
     },
     stop(): void {
       listeners.clear();
-      stopWatch();
+      stopStatus();
+      stopPeers?.();
+      stopVars?.();
     },
   };
 }
@@ -344,6 +375,11 @@ function bindPinnedSelectGesture<TPin extends { readonly kind: string }>(options
   };
 }
 
+interface BaseRunPin {
+  readonly kind: 'pinned';
+  readonly pin: RunInputPin;
+}
+
 /**
  * Pins a run-targeted control button (`stop`, `forceStop`, `pause`, `resume`, `step`, `runUntil`) to the `RunTarget`
  * observed when the user begins pressing it.
@@ -360,7 +396,7 @@ export function bindPinnedRunButton(options: {
   const { button, root, tracker, alive, requireSameLink, beforeCapture, action } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
-  return bindPinnedButtonGesture<WritePin & { readonly target: RunTarget }>({
+  return bindPinnedButtonGesture<BaseRunPin & { readonly target: RunTarget }>({
     button,
     root,
     tracker,
@@ -393,7 +429,7 @@ export function bindPinnedStartButton(options: {
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
   return bindPinnedButtonGesture<
-    WritePin & {
+    BaseRunPin & {
       readonly run: FrontStatus['run'];
       readonly launchRev: number;
     }
@@ -462,18 +498,26 @@ export function bindPinnedSpeedSelect(options: {
 interface WritePin {
   readonly kind: 'pinned';
   readonly pin: RunInputPin;
+  readonly peerTarget: WriteTargetRef | null;
 }
 
-/** Pins a variable or bus-gate write from the start of a button gesture. */
+/** Pins a variable or bus-gate write from the start of a button gesture (including peer generation when `peer` is given). */
 export function bindPinnedWriteButton(options: {
   readonly button: HTMLButtonElement;
   readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
-  readonly onInvoke: (target: RunTarget | null, pin: RunInputPin) => void;
+  readonly peer?: string;
+  readonly onInvoke: (
+    target: RunTarget | null,
+    pin: RunInputPin,
+    peerTarget: WriteTargetRef | null,
+  ) => void;
 }): () => void {
-  const { button, root, tracker, alive, onInvoke } = options;
+  const { button, root, tracker, alive, peer, onInvoke } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
+  const currentPeer = (): WriteTargetRef | null =>
+    peer !== undefined ? snapshotPeerTarget(tracker.client, peer) : null;
 
   return bindPinnedButtonGesture<WritePin>({
     button,
@@ -482,30 +526,46 @@ export function bindPinnedWriteButton(options: {
     alive,
     isDisabled,
     capture: () =>
-      isDisabled() ? { kind: 'invalidated' } : { kind: 'pinned', pin: tracker.capture() },
-    isValid: ({ pin }) => tracker.isCurrent(pin),
-    onCommit: ({ pin }) => onInvoke(pin.target, pin),
+      isDisabled()
+        ? { kind: 'invalidated' }
+        : { kind: 'pinned', pin: tracker.capture(), peerTarget: currentPeer() },
+    isValid: ({ pin, peerTarget }) =>
+      tracker.isCurrent(pin) &&
+      (peer === undefined || sameOptionalPeerTarget(peerTarget, currentPeer())),
+    onCommit: ({ pin, peerTarget }) =>
+      onInvoke(pin.target, pin, peerTarget ? copyWriteTargetRef(peerTarget) : null),
   });
 }
 
-/** Pins a native variable choice from popup opening or keyboard navigation. */
+/** Pins a native variable choice from popup opening or keyboard navigation (including peer generation when `peer` is given). */
 export function bindPinnedWriteSelect(options: {
   readonly select: HTMLSelectElement;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
-  readonly onSelect: (target: RunTarget | null, pin: RunInputPin) => void;
+  readonly peer?: string;
+  readonly onSelect: (
+    target: RunTarget | null,
+    pin: RunInputPin,
+    peerTarget: WriteTargetRef | null,
+  ) => void;
   readonly onRestore: () => void;
 }): () => void {
-  const { select, tracker, alive, onSelect, onRestore } = options;
+  const { select, tracker, alive, peer, onSelect, onRestore } = options;
   const isDisabled = () => select.disabled || select.getAttribute('aria-disabled') === 'true';
-  const isPinValid = ({ pin }: WritePin) => tracker.isCurrent(pin);
+  const currentPeer = (): WriteTargetRef | null =>
+    peer !== undefined ? snapshotPeerTarget(tracker.client, peer) : null;
+  const isPinValid = ({ pin, peerTarget }: WritePin) =>
+    tracker.isCurrent(pin) &&
+    (peer === undefined || sameOptionalPeerTarget(peerTarget, currentPeer()));
 
   return bindPinnedSelectGesture<WritePin>({
     select,
     tracker,
     alive,
     capture: () =>
-      isDisabled() ? { kind: 'invalidated' } : { kind: 'pinned', pin: tracker.capture() },
+      isDisabled()
+        ? { kind: 'invalidated' }
+        : { kind: 'pinned', pin: tracker.capture(), peerTarget: currentPeer() },
     isValid: isPinValid,
     onChange: (choice) => {
       if (isDisabled() || (choice && (choice.kind === 'invalidated' || !isPinValid(choice)))) {
@@ -513,7 +573,62 @@ export function bindPinnedWriteSelect(options: {
         return;
       }
       const pin = choice?.pin ?? tracker.capture();
-      onSelect(pin.target, pin);
+      const peerTarget = choice ? choice.peerTarget : currentPeer();
+      onSelect(pin.target, pin, peerTarget ? copyWriteTargetRef(peerTarget) : null);
     },
+  });
+}
+
+/** Operation captured when pressing a same-slot Start/Stop peer toggle button. */
+export interface PeerTogglePin {
+  readonly kind: 'pinned';
+  readonly pin: RunInputPin;
+  readonly target: RunTarget;
+  readonly op: 'start' | 'stop';
+  readonly peerTarget: WriteTargetRef | null;
+}
+
+/**
+ * Pins a same-slot individual peer Start/Stop button to the Run, link, operation (`start` vs `stop`),
+ * and (for `stop`) the exact `{ incarnation, connection_id }` observed at press time. Any run/link change,
+ * peer restart, or state flip before release invalidates the press without sending a stale command.
+ */
+export function bindPinnedPeerToggleButton(options: {
+  readonly button: HTMLButtonElement;
+  readonly root?: Node;
+  readonly tracker: StatusPinTracker;
+  readonly alive: () => boolean;
+  readonly peer: string;
+  readonly currentOp: () => 'start' | 'stop' | null;
+  readonly onCommit: (pin: PeerTogglePin) => void;
+}): () => void {
+  const { button, root, tracker, alive, peer, currentOp, onCommit } = options;
+  const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
+  const currentPeer = () => snapshotPeerTarget(tracker.client, peer);
+
+  return bindPinnedButtonGesture<PeerTogglePin>({
+    button,
+    root,
+    tracker,
+    alive,
+    isDisabled,
+    capture: () => {
+      if (isDisabled()) return { kind: 'invalidated' };
+      const op = currentOp();
+      const pin = tracker.capture();
+      if (!op || !pin.target) return { kind: 'invalidated' };
+      const peerTarget = currentPeer();
+      if (op === 'stop' && peerTarget === null) return { kind: 'invalidated' };
+      return { kind: 'pinned', pin, target: pin.target, op, peerTarget };
+    },
+    isValid: (captured) =>
+      tracker.isCurrent(captured.pin) &&
+      currentOp() === captured.op &&
+      sameOptionalPeerTarget(captured.peerTarget, currentPeer()),
+    onCommit: (captured) =>
+      onCommit({
+        ...captured,
+        peerTarget: captured.peerTarget ? copyWriteTargetRef(captured.peerTarget) : null,
+      }),
   });
 }

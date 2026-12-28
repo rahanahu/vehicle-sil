@@ -16,7 +16,9 @@ import { preserveWriteInitiator } from './variable-binding-types';
 import {
   runQueryCanWindow,
   runReadSnapshot,
+  runStartPeer,
   runStepAndRead,
+  runStopPeer,
   type RunOpsContext,
 } from './front-run-ops';
 import type { HttpTransport } from './http';
@@ -36,12 +38,18 @@ import {
   type FlatVariableWrites,
   type Front,
   type FrontClock,
+  type FrontPeerStartOptions,
+  type FrontPeerStopOptions,
   type FrontQueuedOperation,
   type FrontResult,
   type FrontRun,
   type FrontStatus,
   type FrontVariable,
   type Intent,
+  type PeerStartOptions,
+  type PeerStartResult,
+  type PeerStopOptions,
+  type PeerStopResult,
   type PropOf,
   type QueryWindowOptions,
   type QueuedWrite,
@@ -1006,6 +1014,14 @@ class RunHandleImpl implements RunHandle {
       ...(checked.timeoutMs !== undefined ? { timeoutMs: checked.timeoutMs } : {}),
       target: this.target,
     });
+  }
+
+  startPeer(peer: string, options?: PeerStartOptions): Promise<PeerStartResult> {
+    return runStartPeer(this.makeOpsContext(), peer, options);
+  }
+
+  stopPeer(peer: string, options?: PeerStopOptions): Promise<PeerStopResult> {
+    return runStopPeer(this.makeOpsContext(), peer, options);
   }
 
   ready(rawOptions?: RunReadyOptions): Promise<FrontStatus> {
@@ -2188,6 +2204,7 @@ export class RunHandleRegistry {
       if (pinned.record) pinned.record = [...pinned.record];
       if (pinned.params) pinned.params = { ...pinned.params };
       if (pinned.connect) pinned.connect = { ...pinned.connect };
+      if (pinned.initial_inputs) pinned.initial_inputs = { ...pinned.initial_inputs };
       return this.executeNewStart(
         pinned,
         { ...options },
@@ -3661,6 +3678,45 @@ export class RunHandleRegistry {
     });
   }
 
+  private resolveFrontPeerTarget(
+    rawOptions: unknown,
+    opName: 'startPeer' | 'stopPeer',
+  ):
+    | { readonly handle: RunHandle; readonly forwarded: Record<string, unknown> | undefined }
+    | ActionError {
+    if (this.deps.isClosed()) {
+      return new ActionError('closed', `client is closed: cannot ${opName}`, 'refused');
+    }
+    if (rawOptions === undefined) {
+      const active = this.current();
+      if (!active) {
+        return new ActionError('not-running', 'no active run to control a peer', 'refused');
+      }
+      return { handle: active, forwarded: undefined };
+    }
+    if (!isPlainObject(rawOptions)) {
+      return new ActionError('invalid-argument', `${opName} options must be an object`, 'refused');
+    }
+    const { target, ...rest } = rawOptions;
+    const forwarded = Object.keys(rest).length > 0 ? rest : undefined;
+    if (target === undefined) {
+      const active = this.current();
+      if (!active) {
+        return new ActionError('not-running', 'no active run to control a peer', 'refused');
+      }
+      return { handle: active, forwarded };
+    }
+    if (target === null) {
+      return new ActionError('not-running', 'no active run target was provided', 'refused');
+    }
+    try {
+      const validated = validateTargetArg(target);
+      return { handle: this.attach(validated), forwarded };
+    } catch (err) {
+      return actionError(err);
+    }
+  }
+
   asFrontRun(): FrontRun {
     return {
       start: (intent, options) => this.start(intent, options),
@@ -3668,6 +3724,16 @@ export class RunHandleRegistry {
       attach: (target) => this.attach(target),
       stop: (options) => this.deps.actions.stop(options),
       forceStop: (options) => this.deps.actions.forceStop(options),
+      startPeer: (peer, options?: FrontPeerStartOptions) => {
+        const resolved = this.resolveFrontPeerTarget(options, 'startPeer');
+        if (resolved instanceof ActionError) return Promise.reject(resolved);
+        return resolved.handle.startPeer(peer, resolved.forwarded as PeerStartOptions | undefined);
+      },
+      stopPeer: (peer, options?: FrontPeerStopOptions) => {
+        const resolved = this.resolveFrontPeerTarget(options, 'stopPeer');
+        if (resolved instanceof ActionError) return Promise.reject(resolved);
+        return resolved.handle.stopPeer(peer, resolved.forwarded as PeerStopOptions | undefined);
+      },
     };
   }
 }

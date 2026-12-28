@@ -22,6 +22,10 @@ import {
   type CanWindowResult,
   type ComputedSnapshotReadings,
   type ComputedStepWrites,
+  type PeerStartOptions,
+  type PeerStartResult,
+  type PeerStopOptions,
+  type PeerStopResult,
   type PeerTimingMetadata,
   type PropOf,
   type QueryWindowOptions,
@@ -42,6 +46,8 @@ import {
   type CanJ1939MessagesQueryParams,
   type CanQueryFrameItem,
   type CanRequestOptions,
+  type PeerStartRequest,
+  type PeerStopRequest,
   type RunSnapshotResponse,
   type SnapshotReadingWire,
   type StepAndReadRequest,
@@ -49,8 +55,12 @@ import {
   type StepWriteOutcomeWire,
   type VariableRefInput,
   type WriteTargetRef,
+  buildPeerStartPath,
+  buildPeerStopPath,
   buildRunSnapshotPath,
   buildStepAndReadPath,
+  readPeerStartResponse,
+  readPeerStopResponse,
   readRunSnapshotResponse,
   readStepAndReadResponse,
 } from './protocol';
@@ -58,8 +68,11 @@ import { sameRunTarget, type RunTarget } from './session';
 import type { WriteValue } from './variable-state';
 import {
   type VariableRef,
+  capturePeerTarget,
   capturePeerTargets,
+  copyWriteTargetRef,
   isAbortSignalLike,
+  isValidWriteTargetRef,
   validateWriteTargetsMap,
 } from './variables';
 import { normalizeOperationDetail } from './write-outcome';
@@ -68,6 +81,10 @@ import { normalizeOperationDetail } from './write-outcome';
 export const STEP_AND_READ_TIMEOUT_MS_DEFAULT = 10_000;
 /** Maximum server timeout budget for `run.stepAndRead()` in milliseconds. */
 export const STEP_AND_READ_TIMEOUT_MS_MAX = 60_000;
+/** Default server timeout budget for `startPeer()` / `stopPeer()` in milliseconds. */
+export const PEER_CONTROL_TIMEOUT_MS_DEFAULT = 15_000;
+/** Maximum server timeout budget for `startPeer()` / `stopPeer()` in milliseconds. */
+export const PEER_CONTROL_TIMEOUT_MS_MAX = 60_000;
 /** Extra client fetch timeout grace above `timeoutMs` so structured server `504` arrives first. */
 export const STEP_AND_READ_FETCH_GRACE_MS = 5_000;
 /** Default page limit for `run.queryCanWindow()`. */
@@ -1754,4 +1771,321 @@ export async function runQueryCanWindow(
   } finally {
     cleanupBridge();
   }
+}
+
+const PEER_START_OPTION_FIELDS: ReadonlySet<string> = new Set([
+  'keepInputs',
+  'resetInputs',
+  'initialInputs',
+  'timeoutMs',
+  'signal',
+]);
+
+const PEER_STOP_OPTION_FIELDS: ReadonlySet<string> = new Set(['peerTarget', 'timeoutMs', 'signal']);
+
+function validateSingleLineName(value: unknown, label: string): string | ActionError {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.includes('\n') ||
+    value.includes('\r') ||
+    value.includes('\0')
+  ) {
+    return new ActionError(
+      'invalid-argument',
+      `${label} must be a non-empty single-line string`,
+      'refused',
+    );
+  }
+  return value;
+}
+
+function validateUniqueNameList(value: unknown, label: string): readonly string[] | ActionError {
+  if (!Array.isArray(value)) {
+    return new ActionError(
+      'invalid-argument',
+      `${label} must be an array of variable names`,
+      'refused',
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    const valid = validateSingleLineName(item, `${label} entry`);
+    if (valid instanceof ActionError) return valid;
+    if (seen.has(valid)) {
+      return new ActionError('invalid-argument', `${label} names '${valid}' twice`, 'refused');
+    }
+    seen.add(valid);
+    out.push(valid);
+  }
+  return out;
+}
+
+function validatePeerTimeoutMs(raw: unknown, label: string): number | undefined | ActionError {
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== 'number' ||
+    !Number.isSafeInteger(raw) ||
+    raw < 1 ||
+    raw > PEER_CONTROL_TIMEOUT_MS_MAX
+  ) {
+    return new ActionError(
+      'invalid-argument',
+      `${label} timeoutMs must be an integer between 1 and ${PEER_CONTROL_TIMEOUT_MS_MAX}`,
+      'refused',
+    );
+  }
+  return raw;
+}
+
+/**
+ * Starts or restarts one registered participant inside a pinned run (`POST api/runs/{run_id}/peers/start`).
+ * Never auto-retries or speculatively mutates local peer state.
+ */
+export async function runStartPeer(
+  ctx: RunOpsContext,
+  peer: unknown,
+  rawOptions?: PeerStartOptions,
+): Promise<PeerStartResult> {
+  const peerName = validateSingleLineName(peer, 'peer');
+  if (peerName instanceof ActionError) throw peerName;
+
+  let opts: Record<string, unknown> = {};
+  if (rawOptions !== undefined) {
+    if (!isPlainObject(rawOptions)) {
+      throw new ActionError('invalid-argument', 'startPeer options must be an object', 'refused');
+    }
+    if ('target' in rawOptions || 'instance' in rawOptions || 'run_id' in rawOptions) {
+      throw new ActionError(
+        'invalid-argument',
+        'RunHandle.startPeer is already pinned to its run: do not pass target/instance/run_id',
+        'refused',
+      );
+    }
+    const unknown = Object.keys(rawOptions).filter((k) => !PEER_START_OPTION_FIELDS.has(k));
+    if (unknown.length > 0) {
+      throw new ActionError(
+        'unknown-field',
+        `startPeer options have unknown fields: ${unknown.join(', ')}`,
+        'refused',
+      );
+    }
+    opts = rawOptions;
+  }
+
+  const signal = opts['signal'];
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
+  const timeoutMs = validatePeerTimeoutMs(opts['timeoutMs'], 'startPeer');
+  if (timeoutMs instanceof ActionError) throw timeoutMs;
+
+  let keepInputs: 'all' | string[] | undefined;
+  const rawKeep = opts['keepInputs'];
+  if (rawKeep !== undefined) {
+    if (rawKeep === 'all') {
+      keepInputs = 'all';
+    } else {
+      const checked = validateUniqueNameList(rawKeep, 'keepInputs');
+      if (checked instanceof ActionError) throw checked;
+      keepInputs = [...checked];
+    }
+  }
+
+  let resetInputs: string[] | undefined;
+  const rawReset = opts['resetInputs'];
+  if (rawReset !== undefined) {
+    const checked = validateUniqueNameList(rawReset, 'resetInputs');
+    if (checked instanceof ActionError) throw checked;
+    resetInputs = [...checked];
+  }
+
+  let initialInputs: Record<string, WriteValue> | undefined;
+  const rawInitial = opts['initialInputs'];
+  if (rawInitial !== undefined) {
+    if (!isPlainObject(rawInitial)) {
+      throw new ActionError(
+        'invalid-argument',
+        'initialInputs must be a plain object mapping variable names to values',
+        'refused',
+      );
+    }
+    const entries: Record<string, WriteValue> = {};
+    for (const [key, val] of Object.entries(rawInitial)) {
+      if (FORBIDDEN_KEYS.has(key)) {
+        throw new ActionError('invalid-argument', `invalid initialInputs key '${key}'`, 'refused');
+      }
+      const validKey = validateSingleLineName(key, 'initialInputs key');
+      if (validKey instanceof ActionError) throw validKey;
+      if (!isVariableScalar(val)) {
+        throw new ActionError(
+          'invalid-argument',
+          `initialInputs['${key}'] must be a boolean, finite number, or string`,
+          'refused',
+        );
+      }
+      Object.defineProperty(entries, key, {
+        value: val,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    initialInputs = entries;
+  }
+
+  if (resetInputs && resetInputs.length > 0) {
+    const resetSet = new Set(resetInputs);
+    if (initialInputs) {
+      const overlap = Object.keys(initialInputs).filter((k) => resetSet.has(k));
+      if (overlap.length > 0) {
+        throw new ActionError(
+          'invalid-argument',
+          `resetInputs and initialInputs cannot both name ${overlap.join(', ')}`,
+          'refused',
+        );
+      }
+    }
+    if (Array.isArray(keepInputs)) {
+      const overlap = keepInputs.filter((k) => resetSet.has(k));
+      if (overlap.length > 0) {
+        throw new ActionError(
+          'invalid-argument',
+          `resetInputs and keepInputs cannot both name ${overlap.join(', ')}`,
+          'refused',
+        );
+      }
+    }
+  }
+
+  if (signal?.aborted) {
+    throw abortedActionError(signal, 'startPeer was aborted before sending', 'refused');
+  }
+
+  const guardErr = ctx.guardActiveMutation();
+  if (guardErr) throw guardErr;
+
+  const body: PeerStartRequest = {
+    instance: ctx.target.instance,
+    peer: peerName,
+    ...(keepInputs !== undefined ? { keep_inputs: keepInputs } : {}),
+    ...(resetInputs !== undefined ? { reset_inputs: resetInputs } : {}),
+    ...(initialInputs !== undefined ? { initial_inputs: initialInputs } : {}),
+    ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+  };
+
+  return sendPinnedHttp(
+    ctx,
+    {
+      method: 'POST',
+      path: buildPeerStartPath(ctx.target.run_id),
+      body,
+      timeoutMs: (timeoutMs ?? PEER_CONTROL_TIMEOUT_MS_DEFAULT) + STEP_AND_READ_FETCH_GRACE_MS,
+    },
+    readPeerStartResponse,
+    signal,
+    `startPeer('${peerName}')`,
+    {
+      preSendCheck: () => ctx.guardActiveMutation(),
+    },
+  );
+}
+
+/**
+ * Stops one running participant inside a pinned run (`POST api/runs/{run_id}/peers/stop`), pinned to
+ * `{ incarnation, connection_id }`. Never rebinds to a newer generation and never auto-retries.
+ */
+export async function runStopPeer(
+  ctx: RunOpsContext,
+  peer: unknown,
+  rawOptions?: PeerStopOptions,
+): Promise<PeerStopResult> {
+  const peerName = validateSingleLineName(peer, 'peer');
+  if (peerName instanceof ActionError) throw peerName;
+
+  let opts: Record<string, unknown> = {};
+  if (rawOptions !== undefined) {
+    if (!isPlainObject(rawOptions)) {
+      throw new ActionError('invalid-argument', 'stopPeer options must be an object', 'refused');
+    }
+    if ('target' in rawOptions || 'instance' in rawOptions || 'run_id' in rawOptions) {
+      throw new ActionError(
+        'invalid-argument',
+        'RunHandle.stopPeer is already pinned to its run: pass peerTarget for peer identity, not target/instance/run_id',
+        'refused',
+      );
+    }
+    const unknown = Object.keys(rawOptions).filter((k) => !PEER_STOP_OPTION_FIELDS.has(k));
+    if (unknown.length > 0) {
+      throw new ActionError(
+        'unknown-field',
+        `stopPeer options have unknown fields: ${unknown.join(', ')}`,
+        'refused',
+      );
+    }
+    opts = rawOptions;
+  }
+
+  const signal = opts['signal'];
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
+  }
+  const timeoutMs = validatePeerTimeoutMs(opts['timeoutMs'], 'stopPeer');
+  if (timeoutMs instanceof ActionError) throw timeoutMs;
+
+  let pinnedPeerTarget: WriteTargetRef | null;
+  if (opts['peerTarget'] !== undefined) {
+    if (!isValidWriteTargetRef(opts['peerTarget'])) {
+      throw new ActionError(
+        'invalid-argument',
+        'options.peerTarget must have non-empty incarnation and positive integer connection_id',
+        'refused',
+      );
+    }
+    pinnedPeerTarget = copyWriteTargetRef(opts['peerTarget']);
+  } else {
+    pinnedPeerTarget = capturePeerTarget(ctx.low.variables.state.get().peers, peerName);
+  }
+
+  if (signal?.aborted) {
+    throw abortedActionError(signal, 'stopPeer was aborted before sending', 'refused');
+  }
+
+  const guardErr = ctx.guardActiveMutation();
+  if (guardErr) throw guardErr;
+
+  if (pinnedPeerTarget === null) {
+    throw new ActionError(
+      'missing-target',
+      `peer '${peerName}' has no active incarnation and connection_id to stop`,
+      'refused',
+    );
+  }
+
+  const body: PeerStopRequest = {
+    instance: ctx.target.instance,
+    target: {
+      peer: peerName,
+      incarnation: pinnedPeerTarget.incarnation,
+      connection_id: pinnedPeerTarget.connection_id,
+    },
+    ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+  };
+
+  return sendPinnedHttp(
+    ctx,
+    {
+      method: 'POST',
+      path: buildPeerStopPath(ctx.target.run_id),
+      body,
+      timeoutMs: (timeoutMs ?? PEER_CONTROL_TIMEOUT_MS_DEFAULT) + STEP_AND_READ_FETCH_GRACE_MS,
+    },
+    readPeerStopResponse,
+    signal,
+    `stopPeer('${peerName}')`,
+    {
+      preSendCheck: () => ctx.guardActiveMutation(),
+    },
+  );
 }

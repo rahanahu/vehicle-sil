@@ -257,6 +257,8 @@ export interface FakeFront extends Front {
     | 'start'
     | 'stop'
     | 'forceStop'
+    | 'startPeer'
+    | 'stopPeer'
     | 'ready'
     | 'done'
     | 'pause'
@@ -383,6 +385,21 @@ export function fakeFront(): FakeFront {
     start: vi.fn(async () => undefined),
     stop: vi.fn(async () => undefined),
     forceStop: vi.fn(async () => undefined),
+    startPeer: vi.fn(async (peer: string) => ({
+      instance: 'inst-1',
+      run_id: '1',
+      peer,
+      connection_id: 1,
+      incarnation: 'inc-1',
+    })),
+    stopPeer: vi.fn(async (peer: string) => ({
+      instance: 'inst-1',
+      run_id: '1',
+      peer,
+      connection_id: 1,
+      incarnation: 'inc-1',
+      forced: false,
+    })),
     ready: vi.fn(async () => status.get()),
     done: vi.fn(async () => ({
       end: 'completed' as const,
@@ -594,6 +611,8 @@ export function fakeFront(): FakeFront {
       attach: vi.fn(),
       stop: spies.stop,
       forceStop: spies.forceStop,
+      startPeer: spies.startPeer,
+      stopPeer: spies.stopPeer,
     },
     time: {
       pause: spies.pause,

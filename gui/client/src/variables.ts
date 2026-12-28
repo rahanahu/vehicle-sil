@@ -102,6 +102,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private resumedBeforeHello = false;
   private resyncedBeforeHello = false;
   private readonly defaultWatchPeriod: number;
+  private readonly lastPeerIncarnations = new Map<string, string>();
   private readonly stateValue: Writable<VariablesState>;
   private readonly operationsValue: Writable<readonly OperationView[]>;
   private readonly problemValue: Writable<WatchProblem | null>;
@@ -365,6 +366,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
               if (next.status === 'ended' || next.status === 'failed') {
                 this.watches.clearAwaitingRefresh();
               }
+              this.invalidateRestartedPeerReadings(next, touched);
               this.stateValue.set(next);
               notifyOperations();
               if (
@@ -445,6 +447,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           if (next.status === 'ended' || next.status === 'failed') {
             this.watches.clearAwaitingRefresh();
           }
+          this.invalidateRestartedPeerReadings(next, touched);
           this.stateValue.set(next);
           break;
         }
@@ -495,6 +498,24 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     if (current() && (touchedAll || touched.size > 0))
       this.watches.publish(touchedAll ? null : touched, current);
     if (current() && sawValues) this.settlementTickValue.set(++this.settlementSeq);
+  }
+
+  /**
+   * Detects per-peer launch generation changes (distinct non-empty `incarnation` within the same
+   * run) and drops only that peer's cached readings so UI widgets show `waiting` until the new
+   * generation's first sample arrives. Same-incarnation reconnects and temporary disconnects
+   * (empty/omitted incarnation while stopped) keep their cached readings intact.
+   */
+  private invalidateRestartedPeerReadings(next: VariablesState, touched: Set<string>): void {
+    for (const peer of next.peers) {
+      const incarnation = peer.incarnation;
+      if (typeof incarnation !== 'string' || incarnation.length === 0) continue;
+      const previous = this.lastPeerIncarnations.get(peer.name);
+      if (previous !== undefined && previous !== incarnation) {
+        this.watches.clearPeerReadings(peer.name, touched);
+      }
+      this.lastPeerIncarnations.set(peer.name, incarnation);
+    }
   }
 
   /** Returns whether any state changed. Only the availability table changes: `peers` keeps its identity. */
@@ -555,6 +576,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     // fetch the new run, so it must never observe or revive the previous run's values or schema.
     this.epoch += 1;
     this.lastValuesSimMs = null;
+    this.lastPeerIncarnations.clear();
     this.watches.clearReadingsAndHistories();
     const initial = { ...NO_VARIABLES, run_id: runId, status };
     const notifyValuesSimMs = this.valuesSimMsValue.setDeferred(null);

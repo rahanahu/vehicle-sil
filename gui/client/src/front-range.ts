@@ -15,7 +15,13 @@ import type { RunTarget } from './session';
 import { rethrowLater, type ErrorSink } from './values';
 import { BIND_RANGE_INTERNAL_SYMBOL, WRITE_INITIATOR_SYMBOL } from './variable-binding-types';
 import { appliedRangeValue, hasRange } from './variable-state';
-import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, isAbortSignalLike } from './variables';
+import {
+  WATCH_PERIOD_MS_MAX,
+  WATCH_PERIOD_MS_MIN,
+  type WriteTargetRef,
+  capturePeerTarget,
+  isAbortSignalLike,
+} from './variables';
 
 interface BindRangeInternalOptions {
   readonly initiator?: symbol | null | undefined;
@@ -146,17 +152,39 @@ export function bindRangeControl(
   const win = input.ownerDocument?.defaultView ?? null;
 
   let unbound = false;
+  interface RangeGesturePin {
+    readonly run: RunInputPin;
+    readonly peerTarget: WriteTargetRef | null;
+  }
+  const currentPeerTarget = (): WriteTargetRef | null =>
+    capturePeerTarget(low.variables.state.get().peers, ref.peer);
+  const samePeerTarget = (a: WriteTargetRef | null, b: WriteTargetRef | null): boolean =>
+    a === null && b === null
+      ? true
+      : a !== null &&
+        b !== null &&
+        a.incarnation === b.incarnation &&
+        a.connection_id === b.connection_id;
   // undefined permits standalone input, null consumes an invalid physical gesture.
-  let gesturePin: RunInputPin | null | undefined;
+  let gesturePin: RangeGesturePin | null | undefined;
   let activePointerId: number | null = null;
   const heldSliderKeys = new Set<string>();
   // change can follow release in a microtask. Only the last input can owe a commit.
-  let pending: { pin: RunInputPin | null; value: number } | undefined;
+  let pending: { pin: RangeGesturePin | null; value: number } | undefined;
   let pendingCommitTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const snapshotPin = () => (handleActive && !handleActive() ? null : lifetime.capture());
-  const valid = (pin: RunInputPin | null): pin is RunInputPin & { target: RunTarget } =>
-    !unbound && !!pin?.target && lifetime.isCurrent(pin) && (!handleActive || handleActive());
+  const snapshotPin = (): RangeGesturePin | null =>
+    handleActive && !handleActive()
+      ? null
+      : { run: lifetime.capture(), peerTarget: currentPeerTarget() };
+  const valid = (
+    pin: RangeGesturePin | null,
+  ): pin is RangeGesturePin & { run: RunInputPin & { target: RunTarget } } =>
+    !unbound &&
+    !!pin?.run.target &&
+    lifetime.isCurrent(pin.run) &&
+    samePeerTarget(pin.peerTarget, currentPeerTarget()) &&
+    (!handleActive || handleActive());
 
   const clearPendingCommit = (): void => {
     clearTimeout(pendingCommitTimer);
@@ -176,10 +204,10 @@ export function bindRangeControl(
     return { min, max, ranged: hasRange({ min, max }) };
   };
 
-  const commitValue = (val: number, pin: RunInputPin | null): void => {
+  const commitValue = (val: number, pin: RangeGesturePin | null): void => {
     if ((internal?.alive && !internal.alive()) || !valid(pin)) return;
-    if (manual && manual.stage(ref, val, pin) !== 'running') return;
-    const writeOpts = { target: pin.target, signal: manual?.signal };
+    if (manual && manual.stage(ref, val, pin.run) !== 'running') return;
+    const writeOpts = { target: pin.run.target, signal: manual?.signal };
     if (internal?.initiator) {
       Object.defineProperty(writeOpts, WRITE_INITIATOR_SYMBOL, {
         value: internal.initiator,
@@ -416,6 +444,10 @@ export function bindRangeControl(
   win?.addEventListener?.('keyup', onKeyUp);
 
   let unsubVar: (() => void) | null = null;
+  const stopVarsPeerCheck = low.variables.state.subscribe(() => {
+    if (gesturePin && !valid(gesturePin)) gesturePin = null;
+    if (pending?.pin && !valid(pending.pin)) pending = { ...pending, pin: null };
+  });
   const stopPending = manual?.changes.subscribe(() => syncDomFromView(variable.get()));
   const detachDom = (): void => {
     input.removeEventListener('pointerdown', onPointerDown);
@@ -442,6 +474,7 @@ export function bindRangeControl(
 
     gesturePin = undefined;
     detachDom();
+    stopVarsPeerCheck();
     stopPending?.();
     if (signal) {
       try {

@@ -713,6 +713,7 @@ export class VsilBusGatesElement extends Part {
             root,
             tracker,
             alive,
+            peer: row.peer,
             onInvoke: (target) => switchMode(rowDom, mode, target),
           }),
         );

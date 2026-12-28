@@ -382,6 +382,10 @@ export interface Intent {
   connect?: Record<string, string>;
   /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
   time_policy?: Open<'realtime' | 'free'>;
+  /** Optional single participant to start initially on a persistent serve resident. */
+  peer?: string;
+  /** Optional initial inputs for `peer` (requires `peer`). */
+  initial_inputs?: Record<string, number | boolean>;
 }
 
 /** A place where a network can be connected, as the bridge of one backend listed it. */
@@ -556,6 +560,17 @@ export interface RunHandle {
    * Permitted while `status.get().state` is `'starting' | 'waiting' | 'running' | 'paused' | 'stopping'`.
    */
   forceStop(options?: RunActionOptions): Promise<void>;
+  /**
+   * Starts or restarts one registered participant inside this pinned run (`POST api/runs/{run_id}/peers/start`).
+   * Never auto-retries or speculatively mutates local peer state.
+   */
+  startPeer(peer: string, options?: PeerStartOptions): Promise<PeerStartResult>;
+  /**
+   * Stops one running participant inside this pinned run (`POST api/runs/{run_id}/peers/stop`), pinned to
+   * `{ incarnation, connection_id }` (captured once at call time unless supplied explicitly in `options.target`).
+   * Never rebinds to a newer generation or auto-retries.
+   */
+  stopPeer(peer: string, options?: PeerStopOptions): Promise<PeerStopResult>;
   /** Returns a reactive `RunVariable` handle whose reads and writes are permanently pinned to `this.target`. */
   variable(ref: string | VariableRef): RunVariable;
   enqueueVariables(
@@ -1034,6 +1049,56 @@ export interface FrontRun {
   stop(options?: TimeActionOptions): Promise<void>;
   /** Forces immediate termination without waiting for participants (optionally pinned via `{ target }`, e.g. `front.status.get().target`). */
   forceStop(options?: TimeActionOptions): Promise<void>;
+  /** Starts or restarts one registered participant inside the current or explicitly pinned run. */
+  startPeer(peer: string, options?: FrontPeerStartOptions): Promise<PeerStartResult>;
+  /** Stops one running participant inside the current or explicitly pinned run, pinned to its peer generation. */
+  stopPeer(peer: string, options?: FrontPeerStopOptions): Promise<PeerStopResult>;
+}
+
+/** Options for `RunHandle.startPeer(peer, options)`. */
+export interface PeerStartOptions {
+  readonly keepInputs?: 'all' | readonly string[] | undefined;
+  readonly resetInputs?: readonly string[] | undefined;
+  readonly initialInputs?: Readonly<Record<string, WriteValue>> | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+}
+
+/** Options for `front.run.startPeer(peer, options)` (optionally pinned to a specific run target). */
+export interface FrontPeerStartOptions extends PeerStartOptions {
+  readonly target?: RunTarget | null | undefined;
+}
+
+/** Confirmed result of `startPeer()`. */
+export interface PeerStartResult {
+  readonly instance: string;
+  readonly run_id: string;
+  readonly peer: string;
+  readonly connection_id: number;
+  readonly incarnation: string;
+}
+
+/** Options for `RunHandle.stopPeer(peer, options)`. */
+export interface PeerStopOptions {
+  /** Optional peer identity `{ incarnation, connection_id }` pinned earlier (e.g. at button press time). */
+  readonly peerTarget?: WriteTargetRef | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+}
+
+/** Options for `front.run.stopPeer(peer, options)` (optionally pinned to a specific run target). */
+export interface FrontPeerStopOptions extends PeerStopOptions {
+  readonly target?: RunTarget | null | undefined;
+}
+
+/** Confirmed result of `stopPeer()`. */
+export interface PeerStopResult {
+  readonly instance: string;
+  readonly run_id: string;
+  readonly peer: string;
+  readonly connection_id: number;
+  readonly incarnation: string;
+  readonly forced: boolean;
 }
 
 /** Options for time actions on `Front` (`target` pins the operation to a specific run). */

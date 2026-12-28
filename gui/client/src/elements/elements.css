@@ -39,6 +39,7 @@ vsil-momentary > .vsil,
 vsil-connect > .vsil,
 vsil-outside > .vsil,
 vsil-bus-gates > .vsil,
+vsil-peer-controls > .vsil,
 vsil-scenario-select > .vsil,
 vsil-variant-select > .vsil,
 vsil-case-select > .vsil,
@@ -51,6 +52,7 @@ vsil-scenario-result > .vsil {
 
 vsil-outside > .vsil,
 vsil-bus-gates > .vsil,
+vsil-peer-controls > .vsil,
 vsil-scenario-result > .vsil {
   display: flex;
   flex-direction: column;
@@ -239,7 +241,8 @@ vsil-status[data-problem] .vsil-problem,
 
 /* Outside / bridge and bus-gate lists */
 vsil-outside ul,
-vsil-bus-gates .vsil-bus-list {
+vsil-bus-gates .vsil-bus-list,
+vsil-peer-controls .vsil-peer-list {
   margin: 0;
   padding-left: 1.2rem;
 }

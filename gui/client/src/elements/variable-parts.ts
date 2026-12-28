@@ -32,6 +32,7 @@ import type {
   VariableRef,
   VariableView,
   WriteOutcomePhase,
+  WriteTargetRef,
   WriteValue,
 } from '../index';
 import type { MomentaryControl } from '../ui';
@@ -48,7 +49,9 @@ import {
   bindPinnedWriteButton,
   bindPinnedWriteSelect,
   createStatusPinTracker,
+  sameOptionalPeerTarget,
   sameRunTarget,
+  snapshotPeerTarget,
   snapshotRunTarget,
 } from './target-pin';
 import type { StatusPinTracker } from './target-pin';
@@ -138,6 +141,7 @@ interface VariableDrawContext {
     value: WriteValue,
     pinnedTarget: RunTarget | null,
     pin?: RunInputPin,
+    pinnedPeerTarget?: WriteTargetRef | null,
   ) => void;
   readonly rejectInput: (message: string, value: WriteValue) => void;
   readonly clearInvalidInput: () => void;
@@ -308,6 +312,7 @@ export abstract class VsilVariablePartElement extends Part {
       value: WriteValue,
       pinnedTarget: RunTarget | null,
       pin?: RunInputPin,
+      pinnedPeerTarget?: WriteTargetRef | null,
     ): void => {
       if (!alive()) return;
       if (borrowed && variable.get().info?.role !== 'parameter') {
@@ -319,6 +324,7 @@ export abstract class VsilVariablePartElement extends Part {
       const callId = Symbol('write-call');
       const opts: FrontWriteOptions = {
         ...(pinnedTarget !== null ? { target: pinnedTarget } : {}),
+        ...(pinnedPeerTarget != null ? { targets: { [fallbackRef.peer]: pinnedPeerTarget } } : {}),
         ...(borrowed && variable.get().info?.role !== 'parameter'
           ? { signal: borrowed.manual.signal }
           : {}),
@@ -948,8 +954,9 @@ export class VsilWriteElement extends VsilWritingVariablePartElement {
         root,
         tracker: tracker!,
         alive,
-        onInvoke: (pinnedTarget) => {
-          initiateEnqueue(value, pinnedTarget);
+        peer: ctx.fallbackRef.peer,
+        onInvoke: (pinnedTarget, pin, pinnedPeerTarget) => {
+          initiateEnqueue(value, pinnedTarget, pin, pinnedPeerTarget);
         },
       }),
     );
@@ -1045,19 +1052,23 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     interface NumberPin {
       readonly kind: 'pinned';
       readonly pin: RunInputPin;
+      readonly peerTarget: WriteTargetRef | null;
     }
 
     let editing = false;
     let composing = false;
     let validationError: string | null = null;
     let editPin: NumberPin | { readonly kind: 'invalidated' } | undefined;
-    let submitPin: RunInputPin | undefined;
+    let submitPin:
+      { readonly pin: RunInputPin; readonly peerTarget: WriteTargetRef | null } | undefined;
     let inputEnterHeld = false;
     let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
     const pinTracker = tracker!;
-    // An Apply gesture can't move an older edit into the next pause.
-    const currentEdit = (pin: RunInputPin) =>
-      pinTracker.isCurrent(pin, ctx.manual ? 'point' : 'run');
+    const currentPeerTarget = () => snapshotPeerTarget(ctx.client, ctx.fallbackRef.peer);
+    // An Apply gesture can't move an older edit into the next pause or next peer generation.
+    const currentEdit = (pin: RunInputPin, peerTarget: WriteTargetRef | null) =>
+      pinTracker.isCurrent(pin, ctx.manual ? 'point' : 'run') &&
+      sameOptionalPeerTarget(peerTarget, currentPeerTarget());
     const clearBlurExpire = (): void => {
       clearTimeout(blurExpireTimer);
       blurExpireTimer = undefined;
@@ -1092,7 +1103,9 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     };
 
     const checkEdit = () => {
-      if (editPin?.kind === 'pinned' && !currentEdit(editPin.pin)) invalidateActiveEdit();
+      if (editPin?.kind === 'pinned' && !currentEdit(editPin.pin, editPin.peerTarget)) {
+        invalidateActiveEdit();
+      }
     };
     this.own(pinTracker.onChange(checkEdit));
     // An epoch can change without a status change. Drop stale text before the next digit.
@@ -1132,7 +1145,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
 
     const captureEditPin = (): void => {
       clearBlurExpire();
-      editPin = { kind: 'pinned', pin: pinTracker.capture() };
+      editPin = { kind: 'pinned', pin: pinTracker.capture(), peerTarget: currentPeerTarget() };
     };
 
     input.addEventListener('focus', () => {
@@ -1152,8 +1165,9 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         root,
         tracker: pinTracker,
         alive,
-        onInvoke: (_target, pin) => {
-          submitPin = pin;
+        peer: ctx.fallbackRef.peer,
+        onInvoke: (_target, pin, peerTarget) => {
+          submitPin = { pin, peerTarget };
           try {
             form.requestSubmit(submit);
           } finally {
@@ -1170,10 +1184,11 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
     // A held digit or deletion key must not start a new draft after invalidation.
-    let held: { code: string; pin: RunInputPin } | undefined;
+    let held: { code: string; pin: RunInputPin; peerTarget: WriteTargetRef | null } | undefined;
     input.addEventListener('keydown', (event) => {
-      if (!event.repeat) held = { code: event.code, pin: pinTracker.capture() };
-      else if (held?.code !== event.code || !currentEdit(held.pin)) {
+      if (!event.repeat) {
+        held = { code: event.code, pin: pinTracker.capture(), peerTarget: currentPeerTarget() };
+      } else if (held?.code !== event.code || !currentEdit(held.pin, held.peerTarget)) {
         event.preventDefault();
         return;
       }
@@ -1212,7 +1227,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       editing = true;
       validationError = null;
       clearInvalidInput();
-      if (editPin?.kind !== 'pinned' || !currentEdit(editPin.pin)) {
+      if (editPin?.kind !== 'pinned' || !currentEdit(editPin.pin, editPin.peerTarget)) {
         captureEditPin();
       }
       syncNote(variable.get());
@@ -1228,8 +1243,8 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
 
       if (
         pin?.kind === 'invalidated' ||
-        (pin && !currentEdit(pin.pin)) ||
-        (submitPin && !currentEdit(submitPin))
+        (pin && !currentEdit(pin.pin, pin.peerTarget)) ||
+        (submitPin && !currentEdit(submitPin.pin, submitPin.peerTarget))
       ) {
         editing = false;
         validationError = null;
@@ -1238,7 +1253,13 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         syncNote(current);
         return;
       }
-      const commitPin = submitPin ?? pin?.pin ?? pinTracker.capture();
+      const commitPin = submitPin?.pin ?? pin?.pin ?? pinTracker.capture();
+      const commitPeerTarget =
+        submitPin !== undefined
+          ? submitPin.peerTarget
+          : pin !== undefined
+            ? pin.peerTarget
+            : currentPeerTarget();
 
       const effectiveMin = attrMin ?? current.min;
       const effectiveMax = attrMax ?? current.max;
@@ -1279,7 +1300,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       editing = false;
       validationError = null;
       editPin = inputEnterHeld ? { kind: 'invalidated' } : undefined;
-      initiateEnqueue(parsed, commitPin.target, commitPin);
+      initiateEnqueue(parsed, commitPin.target, commitPin, commitPeerTarget);
     });
 
     return (v: VariableView) => {
@@ -1323,8 +1344,9 @@ export class VsilSelectElement extends VsilWritingVariablePartElement {
         select,
         tracker: tracker!,
         alive,
+        peer: ctx.fallbackRef.peer,
         onRestore: () => syncSelection(variable.get()),
-        onSelect: (pinnedTarget, pin) => {
+        onSelect: (pinnedTarget, pin, pinnedPeerTarget) => {
           if (!alive() || select.disabled || !hasEnum) return;
           const current = variable.get();
           if (!current.can_write || select.value === '') {
@@ -1336,7 +1358,7 @@ export class VsilSelectElement extends VsilWritingVariablePartElement {
             syncSelection(current);
             return;
           }
-          initiateEnqueue(nextValue, pinnedTarget, pin);
+          initiateEnqueue(nextValue, pinnedTarget, pin, pinnedPeerTarget);
         },
       }),
     );
@@ -1448,11 +1470,12 @@ export class VsilSwitchElement extends VsilWritingVariablePartElement {
         root,
         tracker: tracker!,
         alive,
-        onInvoke: (pinnedTarget, pin) => {
+        peer: ctx.fallbackRef.peer,
+        onInvoke: (pinnedTarget, pin, pinnedPeerTarget) => {
           const current = variable.get();
           if (!canToggle(current) || isBusy(current)) return;
           const nextValue = !((ctx.manualPending() ?? current.value) === true);
-          initiateEnqueue(nextValue, pinnedTarget, pin);
+          initiateEnqueue(nextValue, pinnedTarget, pin, pinnedPeerTarget);
         },
       }),
     );
