@@ -46,6 +46,20 @@ public:
     ActiveOccupantsTable(const ActiveOccupantsTable&) = delete;
     ActiveOccupantsTable& operator=(const ActiveOccupantsTable&) = delete;
 
+    /// Only the watch thread publishes a new name, once it has passed all rejection points.
+    /// Unlike active occupancy the accepted definition survives reaping and spawn failures.
+    void remember(config::detail::UnregisteredPeerOrigin origin)
+    {
+        const std::lock_guard lock(mutex_);
+        origins_.push_back(std::move(origin));
+    }
+
+    [[nodiscard]] std::vector<config::detail::UnregisteredPeerOrigin> origins() const
+    {
+        const std::lock_guard lock(mutex_);
+        return origins_;
+    }
+
     void set(std::size_t slot, config::detail::ActiveOccupant occupant)
     {
         const std::lock_guard lock(mutex_);
@@ -92,6 +106,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::vector<std::optional<config::detail::ActiveOccupant>> slots_;
+    std::vector<config::detail::UnregisteredPeerOrigin> origins_;
 };
 
 class RunnerImpl; // the parts of the run and the order of its phases

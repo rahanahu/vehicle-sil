@@ -133,13 +133,52 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     }
 
     const auto slot_opt = find_participant_index(request.participant);
-    if (!slot_opt)
+    const bool added = !slot_opt;
+    const std::size_t slot = slot_opt.value_or(outcome_.participants.size());
+    const bool dynamic = slot >= ctx_.config.participants.size();
+    if (dynamic && !request.unregistered_origin)
     {
         return reject(PeerStartRejection::UnknownParticipant,
                       "participant '" + request.participant + "' is not a defined slot in this run");
     }
-    const std::size_t slot = *slot_opt;
-    ParticipantRun& run = outcome_.participants[slot];
+    if (request.unregistered_origin)
+    {
+        const auto& origin = *request.unregistered_origin;
+        const auto& peer = request.effective_participant;
+        const bool initial = ctx_.plan.individual_initial_start && slot == 0 && peer &&
+                             !ctx_.config.participants.empty() &&
+                             ctx_.config.participants.front().peer_resolved_path == peer->peer_resolved_path &&
+                             ctx_.config.participants.front().command == peer->command;
+        if ((!dynamic && !initial) || !request.before_spawn || !request.result || !peer ||
+            !peer->required || !origin.definition || origin.name != request.participant ||
+            origin.resolved_path.empty() || origin.sha256.empty() || origin.definition->name != origin.name ||
+            origin.definition->command != peer->command || origin.definition->base_dir != peer->base_dir ||
+            origin.definition->peer_resolved_path != peer->peer_resolved_path)
+        {
+            return reject(PeerStartRejection::InvalidRequest, "missing or inconsistent approved peer definition");
+        }
+        if (dynamic && active_occupants_)
+        {
+            for (const auto& fixed : active_occupants_->origins())
+            {
+                if ((fixed.name == origin.name || fixed.resolved_path == origin.resolved_path) &&
+                    (fixed.name != origin.name || fixed.resolved_path != origin.resolved_path ||
+                     fixed.sha256 != origin.sha256))
+                {
+                    return reject(PeerStartRejection::RevalidationFailed,
+                                  "the Run already accepted a different peer definition");
+                }
+            }
+        }
+    }
+    ParticipantRun candidate;
+    if (added)
+    {
+        candidate.name = request.participant;
+        candidate.enabled = false;
+        candidate.required = false;
+    }
+    ParticipantRun& target = added ? candidate : outcome_.participants[slot];
 
     if (is_slot_active(slot))
     {
@@ -151,7 +190,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         request.effective_participant ? *request.effective_participant : ctx_.config.participants[slot];
     effective_p.enabled = true;
 
-    if (stops_run(run) || run.manual || effective_p.manual || effective_p.role != config::ParticipantRole::Ecu ||
+    if (stops_run(target) || target.manual || effective_p.manual || effective_p.role != config::ParticipantRole::Ecu ||
         !effective_p.describe)
     {
         return reject(PeerStartRejection::UnsupportedTarget,
@@ -219,12 +258,27 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     }
 
     // Stage single-use --initial-inputs before mutating slot or Hub state.
+    if (added)
+    {
+        // Reserve before publishing any slot, so allocation cannot leave parallel vectors
+        // with different lengths during teardown. No reference into the old outcome is held.
+        const auto n = slot + 1;
+        outcome_.participants.reserve(n);
+        startup_incarnations_.reserve(n);
+        uncommitted_mid_run_peer_.reserve(n);
+        handed_over_start_prior_.reserve(n);
+        optional_reap_deadlines_.reserve(n);
+        gates_.reserve(n);
+        children_.reserve(n);
+        initial_input_files_.emplace_back();
+    }
     bool staged_initial_inputs = false;
     struct StagedInitialInputsGuard
     {
         RunParticipants& owner;
         std::size_t slot = 0;
         bool& staged;
+        bool provisional;
         bool disarmed = false;
 
         ~StagedInitialInputsGuard() noexcept
@@ -233,8 +287,12 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
             {
                 owner.cleanup_initial_input_file(slot);
             }
+            if (provisional)
+            {
+                owner.initial_input_files_.pop_back();
+            }
         }
-    } staged_inputs_guard{*this, slot, staged_initial_inputs};
+    } staged_inputs_guard{*this, slot, staged_initial_inputs, added};
 
     if (!request.initial_inputs.empty())
     {
@@ -270,7 +328,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     }
 
     std::string log_err;
-    if (!out_.ensure_log_open(slot, run, log_err))
+    if (!out_.ensure_log_open(slot, target, log_err))
     {
         return reject(PeerStartRejection::RevalidationFailed, std::move(log_err));
     }
@@ -335,6 +393,22 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     out_.say("starting " + request.participant + " (mid-run): " + command_text(executable, arguments));
 
     // Authoritative Hub pre-spawn sequence (mid-run start only).
+    // No rejection points remain. The watch thread is the sole slot writer. A spawn
+    // failure is an accepted attempt and keeps the same clean definition for retry.
+    if (added)
+    {
+        auto occupants = enable_active_occupants();
+        startup_incarnations_.emplace_back();
+        uncommitted_mid_run_peer_.emplace_back();
+        handed_over_start_prior_.emplace_back();
+        optional_reap_deadlines_.emplace_back();
+        gates_.emplace_back();
+        children_.emplace_back();
+        outcome_.participants.push_back(std::move(candidate));
+        staged_inputs_guard.provisional = false;
+        occupants->remember(std::move(*request.unregistered_origin));
+    }
+    ParticipantRun& run = outcome_.participants[slot];
     hub.retain_incarnation_history(request.participant);
     hub.set_variable_map(request.participant, effective_p.variables);
     static_cast<void>(hub.expect_late_join(request.participant));

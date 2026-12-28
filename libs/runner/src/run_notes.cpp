@@ -55,10 +55,11 @@ void RunNotes::note_failed(const RunOutcome& outcome, const std::string& name, s
 
 void RunNotes::reset_joined(std::size_t slot)
 {
-    if (slot < joined_.size())
+    if (slot >= joined_.size())
     {
-        joined_[slot] = false;
+        joined_.resize(slot + 1);
     }
+    joined_[slot] = false;
 }
 
 void RunNotes::note_joined(SimulationController& controller, const RunOutcome& outcome)

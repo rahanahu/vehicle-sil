@@ -1028,6 +1028,7 @@ runner::PeerStartRequest make_mid_run_peer_start_request(
 {
     runner::PeerStartRequest req;
     req.participant = prepared.effective_participant.name;
+    req.unregistered_origin = prepared.unregistered_origin;
     req.effective_participant = prepared.effective_participant;
     req.result = prepared.result;
     req.working_directory = prepared.executable_identity.working_directory;

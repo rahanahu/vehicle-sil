@@ -7,6 +7,7 @@
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/process/process.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
@@ -286,10 +287,11 @@ struct PeerStartOutcome
     std::string detail{};
 };
 
-/// Internal mid-run individual peer-start request for a Run-defined standby or reaped ECU slot.
+/// Internal mid-run individual peer-start request for a defined ECU or an approved diagnostic.
 struct PeerStartRequest
 {
     std::string participant{};
+    std::optional<config::detail::UnregisteredPeerOrigin> unregistered_origin{};
     std::optional<config::ParticipantConfig> effective_participant{};
     std::optional<config::ParticipantResult> result{};
     std::string working_directory{};

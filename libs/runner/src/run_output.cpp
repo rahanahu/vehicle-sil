@@ -96,6 +96,10 @@ RunOutput::RunOutput(const RunContext& ctx) : ctx_(ctx)
 
 const config::NetworkOutside* RunOutput::outside_of(std::size_t index) const
 {
+    if (index >= ctx_.plan.members.size())
+    {
+        return nullptr; // A peer added to the running vehicle is never a bridge.
+    }
     const std::optional<config::NetworkOutside>& outside = ctx_.plan.members[index].outside;
     return outside ? &*outside : nullptr;
 }
@@ -172,29 +176,35 @@ bool RunOutput::open_logs(RunOutcome& outcome)
 
 bool RunOutput::ensure_log_open(std::size_t slot, ParticipantRun& run, std::string& error_out)
 {
-    if (ctx_.plan.log_dir.empty() || slot >= logs_.size())
-    {
-        return true;
-    }
     const std::lock_guard lock(mutex_);
-    if (logs_[slot])
+    const bool added = slot == logs_.size();
+    if (!added && logs_[slot])
     {
         // Restarted ECU: keep appending to the existing open log file without truncating.
         return true;
     }
-    std::error_code ec;
-    std::filesystem::create_directories(ctx_.plan.log_dir, ec);
-    const std::string name = allocate_unique_log_name_locked(run.name);
-    const auto file = ctx_.plan.log_dir / process::path_from_utf8(name + ".log");
-    auto stream = std::make_unique<std::ofstream>(file, std::ios::binary | std::ios::trunc);
-    if (!*stream)
+    std::unique_ptr<std::ofstream> stream;
+    if (!ctx_.plan.log_dir.empty())
     {
-        error_out = "cannot write the log " + process::shown_path(file) +
-                    ": check that --log-dir names a directory you can write to";
-        return false;
+        std::error_code ec;
+        std::filesystem::create_directories(ctx_.plan.log_dir, ec);
+        const std::string name = allocate_unique_log_name_locked(run.name);
+        const auto file = ctx_.plan.log_dir / process::path_from_utf8(name + ".log");
+        stream = std::make_unique<std::ofstream>(file, std::ios::binary | std::ios::trunc);
+        if (!*stream)
+        {
+            error_out = "cannot write the log " + process::shown_path(file) +
+                        ": check that --log-dir names a directory you can write to";
+            return false;
+        }
+        run.log = process::shown_path(file);
+    }
+    if (added)
+    {
+        added_names_.push_back(run.name);
+        logs_.emplace_back();
     }
     logs_[slot] = std::move(stream);
-    run.log = process::shown_path(file);
     return true;
 }
 
@@ -330,13 +340,15 @@ void RunOutput::say_outside_shared(std::size_t index, const OutsideForeign& fore
 
 void RunOutput::show(std::size_t index, std::string_view line) const
 {
+    const auto& fixed = ctx_.config.participants;
+    const auto& name = index < fixed.size() ? fixed[index].name : added_names_[index - fixed.size()];
     if (ctx_.events != nullptr)
     {
-        ctx_.events->log(ctx_.config.participants[index].name, printable(line));
+        ctx_.events->log(name, printable(line));
     }
     else
     {
-        write("[" + ctx_.config.participants[index].name + "] " + printable(line));
+        write("[" + name + "] " + printable(line));
     }
 }
 

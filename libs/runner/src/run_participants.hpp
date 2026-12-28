@@ -225,7 +225,7 @@ public:
     /// by hand (manual).
     [[nodiscard]] bool in_run(std::size_t i) const
     {
-        return children_[i] != nullptr || (ctx_.config.participants[i].enabled && ctx_.config.participants[i].manual);
+        return children_[i] != nullptr || (outcome_.participants[i].enabled && outcome_.participants[i].manual);
     }
 
     /// For OutsideState's count of the bridges outside this run: per participant, whether it is a
@@ -541,6 +541,13 @@ private:
     void record_uncommitted_mid_run_peer(std::size_t slot, control::ConnectionId connection_id,
                                          std::string incarnation);
     void release_reaped_child(std::size_t slot);
+    [[nodiscard]] bool is_virtual_ecu(std::size_t slot) const
+    {
+        // Slots appended after the fixed plan are always managed ECUs.
+        return !stops_run(outcome_.participants[slot]) &&
+               (slot >= ctx_.config.participants.size() ||
+                ctx_.config.participants[slot].role == config::ParticipantRole::Ecu);
+    }
     [[nodiscard]] static std::string_view missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
                                                               bool hub_ok) noexcept;
     static void restore_transient_run_state(ParticipantRun& run, const ParticipantRun& saved);
