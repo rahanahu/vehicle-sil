@@ -170,10 +170,10 @@ public:
         // Capture before joining. start() may be waiting for the window while another participant
         // throws, so report the first observation without claiming an order of underlying failures.
         const auto failed = [&](const char* source) noexcept {
+            const std::lock_guard lock(failure_mutex);
             const auto caught = elapsed(origin_);
             const auto point = stage.load();
             const auto error = std::current_exception();
-            const std::lock_guard lock(failure_mutex);
             const bool primary = !first;
             if (primary)
             {
@@ -208,6 +208,7 @@ public:
             {
                 detail();
             }
+            return error;
         };
 
         if (static_outcome)
@@ -247,11 +248,16 @@ public:
                     stage = "scenario.begin";
                     begin_us = elapsed(origin_);
                     scenario.begin(transport_, [&] {
-                        // The initial write's settle loop consulted give_up. Keep the original answer.
+                        // The initial write can still be waiting for receipt when start() gives up.
                         if (settle_us < 0)
                         {
                             settle_us = elapsed(origin_);
                             stage = "settle-0ms";
+                        }
+                        if (window.cancelled())
+                        {
+                            cancelled_us = elapsed(origin_);
+                            return true;
                         }
                         return false;
                     });
@@ -288,8 +294,7 @@ public:
         }
         catch (...)
         {
-            controller_error = std::current_exception();
-            failed("controller");
+            controller_error = failed("controller");
         }
         starters.clear();
 
