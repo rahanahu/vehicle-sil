@@ -32,7 +32,7 @@ from vehicle_sil_control import (
     WriteReceipt,
     ms,
 )
-from vehicle_sil_control._stubs import load_control_stubs
+from vehicle_sil_control._stubs import pb, rpc
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _PYTHON_DIR = _REPO_ROOT / "python"
@@ -44,9 +44,6 @@ _TEST_TIMEOUT_SCALE = max(
 
 def scaled(seconds: float) -> float:
     return seconds * _TEST_TIMEOUT_SCALE
-
-
-pb, rpc = load_control_stubs()
 
 
 @dataclasses.dataclass
