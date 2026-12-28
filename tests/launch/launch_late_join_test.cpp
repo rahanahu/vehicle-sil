@@ -430,7 +430,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         const fs::path path = sub / "peer.yaml";
         const std::string yaml = "vehicle_sil_peer: 1\nname: Diag\ncommand: [" + yaml_quote(process::shown_path(ecu)) + "]\n";
         write_file_atomic(path, yaml);
-        const auto report = run_file_with_driver(sim_of(sub), "attach diagnostic", [&](DriverContext& dctx) {
+        auto asked = sim_of(sub);
+        asked.host.timeline = process::shown_path(sub / "diagnostic.timeline.json");
+        asked.intent.record_events = true;
+        const auto report = run_file_with_driver(asked, "attach diagnostic", [&](DriverContext& dctx) {
             const auto h = dctx.hub_latch.wait();
             eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "vehicle steps");
             const auto b = connected_peer_of(*h, "B");
@@ -494,6 +497,17 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 "retries must reuse one runtime slot without changing the vehicle");
         const auto& diag = report.run->participants.back();
         require(diag.name == "Diag" && diag.required && !diag.log.empty(), "missing diagnostic result or log");
+        require(diag.observed_samples > 0 && report.run->scenario.timeline_record, "diagnostic samples missing");
+        std::vector<std::uint64_t> generations;
+        for (const auto& peer : report.run->scenario.timeline_record->peer_generations())
+        {
+            if (peer.participant == "Diag")
+            {
+                require(peer.first_step.has_value(), "diagnostic generation missing first step");
+                generations.push_back(peer.generation);
+            }
+        }
+        require(generations == std::vector<std::uint64_t>{1, 2}, "diagnostic generations lost or mixed");
     }
 
     // (a) Defined standby (enabled: false) ECU mid-run late-join.

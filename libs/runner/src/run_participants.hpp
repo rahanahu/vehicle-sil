@@ -34,6 +34,7 @@ namespace vehicle_sil::runner::detail {
 
 class RunFaultSimulator;
 class RunNotes;
+class RunRecorder;
 
 /// `path` without its "." parts ("dir/./engine" as "dir/engine"); ".." stays (it may cross a
 /// symbolic link).
@@ -379,7 +380,8 @@ public:
     /// callbacks cleanly on any pre-commit exception.
     [[nodiscard]] BeginStartResult begin_individual_start(
         PeerStartRequest& request, SimulationController& controller, control::Hub& hub,
-        control_silkit::HubTransport& transport, RunNotes& notes, std::chrono::steady_clock::time_point now,
+        control_silkit::HubTransport& transport, RunNotes& notes, RunRecorder& recorder,
+        std::chrono::steady_clock::time_point now,
         const std::function<bool()>& global_stop_pending = {});
 
     struct ActiveStartStep

@@ -4,6 +4,7 @@
 // of reaped ECUs) without pausing surviving participants. Internal.
 #include "run_participants.hpp"
 #include "run_notes.hpp"
+#include "run_recorder.hpp"
 
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
@@ -92,7 +93,8 @@ std::optional<std::chrono::steady_clock::time_point> RunParticipants::active_pee
 
 RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     PeerStartRequest& request, SimulationController& controller, control::Hub& hub,
-    control_silkit::HubTransport& transport, RunNotes& notes, std::chrono::steady_clock::time_point now,
+    control_silkit::HubTransport& transport, RunNotes& notes, RunRecorder& recorder,
+    std::chrono::steady_clock::time_point now,
     const std::function<bool()>& global_stop_pending)
 {
     BeginStartResult out;
@@ -398,6 +400,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     if (added)
     {
         auto occupants = enable_active_occupants();
+        recorder.add_participant(request.participant);
         startup_incarnations_.emplace_back();
         uncommitted_mid_run_peer_.emplace_back();
         handed_over_start_prior_.emplace_back();

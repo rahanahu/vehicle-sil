@@ -1124,7 +1124,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         } unwind_guard{ctx_.controls, participants_, *req, peer_op_finished, decision_notified};
 
                         auto began = participants_.begin_individual_start(
-                            *req, controller, *hub_, *transport, notes_, now, global_stop_claimed);
+                            *req, controller, *hub_, *transport, notes_, recorder_, now, global_stop_claimed);
                         unwind_guard.disarmed = true;
                         if (!began.failed_peer.empty())
                         {
