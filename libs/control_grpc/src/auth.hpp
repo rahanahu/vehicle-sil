@@ -7,6 +7,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,10 +28,21 @@ bool allows(const Who& who, Role need);
 class Authorizer
 {
 public:
+    using Metadata = std::multimap<grpc::string_ref, grpc::string_ref>;
+
     explicit Authorizer(const SecurityOptions& security) : security_(security) {}
 
     /// @returns the caller, or nullopt if credentials are required and the call has none that fits.
-    [[nodiscard]] std::optional<Who> identify(const grpc::ServerContextBase& context) const;
+    [[nodiscard]] std::optional<Who> identify(const grpc::ServerContextBase& context) const
+    {
+        return identify(context.client_metadata());
+    }
+    [[nodiscard]] std::optional<Who> identify(const Metadata& metadata) const;
+
+    /// After guarded() authenticated this call, require the unique Operator designated
+    /// by the launcher for this run. Even a single-run server needs an explicit run here.
+    [[nodiscard]] bool allows_local_peer(const Who& who, std::string_view gui_operator, std::string_view run,
+                                         const Metadata& metadata) const;
 
 private:
     const SecurityOptions& security_;
