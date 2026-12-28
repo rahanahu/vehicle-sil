@@ -3206,8 +3206,9 @@ class PeerHandlesUnitTest(unittest.TestCase):
             self.assertEqual(c_reg._bound_peers["Shift"].connection_id, 12)  # type: ignore[union-attr]
 
             # Explicit targets as Peer, PeerSnapshot, and dict also enforce 805ms grid.
-            live_peer = c_reg.peer("Shift")
-            live_snap = c_reg.snapshot(["Shift"]).peers["Shift"]
+            with Control.for_current_run(srv.address) as c_obs:
+                live_peer = c_obs.peer("Shift")
+                live_snap = c_obs.snapshot(["Shift"]).peers["Shift"]
             for fmt_label, target_spec in (
                 ("Peer", live_peer),
                 ("PeerSnapshot", live_snap),
@@ -3232,16 +3233,17 @@ class PeerHandlesUnitTest(unittest.TestCase):
             orig_wait_op = srv.on_wait_operation
 
             def _bad_applied_at(req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                if req.until != pb.WAIT_FOR_DONE:
+                    return None
                 with s._lock:
-                    op = s.operations[req.seq]
-                    if req.until == pb.WAIT_UNTIL_DONE:
-                        bad = pb.Operation()
-                        bad.CopyFrom(op)
-                        for t in bad.targets:
-                            if t.peer == "Shift" and t.status == pb.TARGET_STATUS_APPLIED:
-                                t.applied_at_ns = ms(810).ns
-                        return bad
-                    return op
+                    _, _, done = s.operations[req.seq]
+                    if not done:
+                        s._apply_pending_operations_locked(s.time_box["now_ns"])
+                bad = s._build_operation_pb(req.seq)
+                for t in bad.targets:
+                    if t.peer == "Shift" and t.status == pb.TARGET_STATUS_APPLIED:
+                        t.applied_at_ns = ms(810).ns
+                return bad
 
             srv.on_wait_operation = _bad_applied_at
             try:
