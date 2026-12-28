@@ -131,15 +131,15 @@ gRPC のチャネルは、そのアドレスで待ち受けているサーバー
 | 呼び出し | シナリオの再生中 | `after_scenario: "pause"` の引き継ぎ後または動的 `scenario_result` 後 |
 |---|---|---|
 | 読む・待つ呼び出し、`Stop` | いつもどおりです。 | いつもどおりです。 |
-| 書く呼び出し（`Write`、`ForgetPeer`） | `FAILED_PRECONDITION`（`vehicle-sil-reason` は `scenario-running`）で拒否します。 | 同じ Run のまま解放され（引き継ぎ時は `handed_over: true`、動的完了時は `scenario: false`）、シナリオのない実行と同じく使えます。 |
+| 書く呼び出し（`Write`、`WriteBound`、`ForgetPeer`、`StartPeer`、`StopPeer`） | `FAILED_PRECONDITION`（`vehicle-sil-reason` は `scenario-running`）で拒否します。 | 同じ Run のまま解放され（引き継ぎ時は `handed_over: true`、動的完了時は `scenario: false`）、シナリオのない実行と同じく使えます。 |
 | 時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`） | シナリオのない実行と同じように使えます（ランチャーの feature `scenario-time`）。シナリオの結果は変わりません。 | 引き継いだ一時停止位置から進むか、動的シナリオ完了後の自由実行のままいつもどおり使えます。 |
 
 引き継ぎ前の書き込みの拒否は、trailing metadata の `vehicle-sil-reason`（値は `scenario-running`）で見分けます。呼び出しごとの表と保証は [scenario.md](scenario.md) の「実行中に変数を見る」にあります。
 
 引き継ぎの規則:
 
-- `"after_scenario": "pause"` を指定して、停止要求や中断と競合せずにシナリオが成功すると、ランチャーはシナリオ終了の controller ステップ（`over_at_ms`）でアトミックに一時停止し、同じ Run（`PingReply.run` / `RunHandle`）と ECU の状態を保ったまま、`state` イベントで `handed_over: true` と `scenario_over_at_ms` を通知し、Run が開いている間 `Write` と `ForgetPeer` を解放します。`speed: "max"` でも `Step`、`RunUntil`、`Resume` までその位置で一時停止し続けます。
-- `"after_scenario": "stop"`（既定）のときや、シナリオが失敗（`scenario-failed`、`scenario-timeout`、`scenario-write`、`scenario-not-observed`）、`incomplete`（`stop_at_ms`、`Stop`、`stop`、中断、`--timeout-ms`、participant の失敗）、または停止要求との競合で終わったときは、引き継ぎは起きません（`handed_over` は `false` のまま、`Write` と `ForgetPeer` は `scenario-running` で拒否され続け、Run は終了します）。
+- `"after_scenario": "pause"` を指定して、停止要求や中断と競合せずにシナリオが成功すると、ランチャーはシナリオ終了の controller ステップ（`over_at_ms`）でアトミックに一時停止し、同じ Run（`PingReply.run` / `RunHandle`）と ECU の状態を保ったまま、`state` イベントで `handed_over: true` と `scenario_over_at_ms` を通知し、Run が開いている間 `Write`・`WriteBound`・`ForgetPeer`・`StartPeer`・`StopPeer` を解放します。`speed: "max"` でも `Step`、`RunUntil`、`Resume` までその位置で一時停止し続けます。
+- `"after_scenario": "stop"`（既定）のときや、シナリオが失敗（`scenario-failed`、`scenario-timeout`、`scenario-write`、`scenario-not-observed`）、`incomplete`（`stop_at_ms`、`Stop`、`stop`、中断、`--timeout-ms`、participant の失敗）、または停止要求との競合で終わったときは、引き継ぎは起きません（`handed_over` は `false` のまま、`Write`・`WriteBound`・`ForgetPeer`・`StartPeer`・`StopPeer` は `scenario-running` で拒否され続け、Run は終了します）。
 
 シナリオは、クライアント `scenario` として書き込みます。その操作の `client` は `scenario` です（`Watch`、`GetOperation`、`WaitOperation` の `Operation.client`）。この名前は変わりません。シナリオ自身の操作（ステップごとに 1 件になりうる）が要らない watch は、`WatchRequest.operation_clients_excluded` にこの名前を入れます。この一覧のクライアントの操作は送られず、`Update.dropped` にも数えられません。空の一覧なら、操作は全部送られます。watch の初めの更新には、操作は入りません。名前は `Operation.client` と完全に一致したものだけが当たります。gRPC のクライアントの `client` は `<名前>@<接続のアドレス>` で、接続ごとに変わるので、一覧に入れて役に立つのは固定の名前だけです。いまの固定の名前は `scenario` だけです。GUI サーバーの watch は `scenario` を除きます。Python のクライアントの `Control.watch()` には一覧の引数がないので、Python の watch にはシナリオの操作も届きます。
 
@@ -296,8 +296,8 @@ admin      lead     7b21e4...
 | ロール | できること |
 |---|---|
 | `viewer` | 読むだけです。 |
-| `operator` | 時間の操作と書き込みです。 |
-| `admin` | `Stop` です（`Stop` を呼べるのは `admin` だけです）。 |
+| `operator` | 時間の操作、書き込み、および個別 Peer の起動・停止（`StartPeer`、`StopPeer`）です。 |
+| `admin` | 全体の `Stop`、および実時間ロック中の実行で最後の仮想 ECU を停止して Run 終了となる `StopPeer` です（`operator` は `PERMISSION_DENIED` と末尾メタデータ `vehicle-sil-reason: admin-required` で拒否されます）。 |
 
 `--control-audit-log <file>` を付けると、誰が何を変えたかを、呼び出しごとに 1 行、先頭に `[run <ID>] ` を付けてファイルに追記します（[宛先の実行](#宛先の実行)）。書き込めなくなっても実行は続き、その行は失われます。
 
@@ -524,7 +524,7 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 
 | gRPC | すること | Python | CLI | ロール |
 |---|---|---|---|---|
-| `Ping` | サーバーのバージョン（`server_version`）、サーバーを作った vehicle-sil のリリース（`vehicle_sil`）、サーバーの非空の実行 ID（`run`）を返します。 | `ping()`（`server_version` を返す）、`current_run()`（`run` を返す） | なし | `viewer` |
+| `Ping` | サーバーのバージョン（`server_version`）、サーバーを作った vehicle-sil のリリース（`vehicle_sil`）、サーバーの非空の実行 ID（`run`）、および機能トークン（`features`: `"bound-write-v1"`、個別 Peer 制御有効時は `"peer-control-v1"`）を返します。 | `ping()`（`server_version` を返す）、`current_run()`（`run` を返す） | なし | `viewer` |
 | `ListPeers` | Peer と変数の一覧を読みます。 | `peers()`、`peer()` | `peers`、`show` | `viewer` |
 | `GetValues` | 1 つの Peer の最後の値を読みます。 | `values()` | `show` | `viewer` |
 | `GetSnapshot` | 時刻と値をまとめて読みます。 | `snapshot()` | `snapshot` | `viewer` |
@@ -541,6 +541,8 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `GetCanJ1939MessageDetail` | 正準の 1 始まり `first_seq` に対する完全な再構成ペイロード（`complete` 時 1〜1785 バイト）と時系列の構成生フレームを取得します（`evicted` / `partial_frames_evicted` 報告付き）。 | `get_can_j1939_message_detail()` | `j1939 --detail`（オフラインは `timeline j1939 --detail`） | `viewer` |
 | `Write` | 変数に書き込みます。 | `write()`（通常の全件適用検証）、`low.submit_write()`（受付送信のみ） | `set` | `operator` |
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
+| `StartPeer` | 定義済みの待機中または停止済み Peer を実行中に起動します（1 回限りの `initial_inputs` 指定可。`PingReply.features` に `"peer-control-v1"` があるときに有効）。 | なし | なし | `operator` |
+| `StopPeer` | `WriteTarget`（`peer`、`connection_id`、任意の `incarnation`）で束縛した稼働中 Peer 1 台を停止し、完了後に返します（強制終了時は `forced` が真）。 | なし | なし | `operator`（実時間ロック中に最後の仮想 ECU を停止して Run 終了となる場合は `admin`） |
 | `Pause` | 即時一時停止、または `at` での停止予約を行います（開始後の一時停止中は再開しません）。 | `sim.pause()`（即時停止＋実停止確認）、`low.pause(at=...)`（受付／予約のみ） | `pause`（`--at-ms`、`--wait`） | `operator` |
 | `Resume` | 再開します（予定されていた `pause_target` も消します）。 | `sim.resume()` | `resume` | `operator` |
 | `Step` | 指定した時間だけ進めて止めます（実際に一時停止中または初期保持中かつ未来の `pause_target > now` がないときのみ）。 | `sim.step()`（進行＋実停止確認） | `step` | `operator` |

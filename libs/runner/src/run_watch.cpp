@@ -866,6 +866,14 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                                 }
                                 return processFailed;
                             }
+                            else if (!participants_.has_other_live_virtual_ecu(*slot) && ctx_.check.time_lock.locked &&
+                                     !req->allow_run_end)
+                            {
+                                reject_and_release(
+                                    PeerStopRejection::PermissionDenied,
+                                    "stopping the last live virtual ECU under a time-locked run would end the run and "
+                                    "requires admin role");
+                            }
                             else
                             {
                                 bool hub_matched = false;

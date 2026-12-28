@@ -10,6 +10,8 @@
 //   kind, 2-bus active occupant + scoped conflicts + strict + 07 pre-spawn revalidation,
 //   10 active + 1 standby batch invariance + fixed-scenario failure + initial inputs handoff)
 #include "launch_test_util.hpp"
+#include "silkit_test_util.hpp"
+#include "time_commands_internal.hpp"
 #include "usecases/check_describe.hpp"
 #include "usecases/peer_start.hpp"
 #include "usecases/sha256.hpp"
@@ -18,22 +20,32 @@
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/process/paths.hpp"
+#include "vehicle_sil/runner/detail/runner.hpp"
+#include "vehicle_sil/runner/run_controls.hpp"
+#include "vehicle_sil/runner/run_plan.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -2489,5 +2501,545 @@ TEST_CASE(mid_run_peer_start_helper_requires_late_join_revalidates_and_consumes_
         const runner::PeerStartRevalidation bad_reval = runner_req.before_spawn();
         CHECK(!bad_reval.ok);
         CHECK(has_code(bad_reval.findings, "run-stopping", Severity::Error));
+    }
+}
+
+TEST_CASE(mid_run_peer_context_computes_sample_every_step_from_run_plan)
+{
+    MidRunPeerContext ctx;
+    CHECK(!should_sample_every_step_for_peer(ctx, "Aux"));
+
+    // 1. allow_scenarios == true -> always true.
+    {
+        MidRunPeerContext c = ctx;
+        c.allow_scenarios = true;
+        CHECK(should_sample_every_step_for_peer(c, "Aux"));
+    }
+
+    // 2. sample_every_step_all == true -> always true.
+    {
+        MidRunPeerContext c = ctx;
+        c.sample_every_step_all = true;
+        CHECK(should_sample_every_step_for_peer(c, "Aux"));
+    }
+
+    // 3. member_sample_every_step[peer] == true -> true for that peer only.
+    {
+        MidRunPeerContext c = ctx;
+        c.member_sample_every_step["Aux"] = true;
+        c.member_sample_every_step["Other"] = false;
+        CHECK(should_sample_every_step_for_peer(c, "Aux"));
+        CHECK(!should_sample_every_step_for_peer(c, "Other"));
+    }
+
+    // 4. recorded_variables contains peer ONLY when has_timeline == true.
+    {
+        MidRunPeerContext c = ctx;
+        scenario::RecordedVariable rv;
+        rv.participant = "Aux";
+        rv.name = "rpm";
+        rv.text = "Aux.rpm";
+        c.recorded_variables.push_back(rv);
+        c.has_timeline = false;
+        CHECK(!should_sample_every_step_for_peer(c, "Aux"));
+        c.has_timeline = true;
+        CHECK(should_sample_every_step_for_peer(c, "Aux"));
+        CHECK(!should_sample_every_step_for_peer(c, "Other"));
+    }
+
+    // 5. make_mid_run_peer_context copies fields by value from RunPlan.
+    runner::RunPlan plan;
+    plan.check.config.emplace();
+    ParticipantConfig p;
+    p.name = "Aux";
+    p.enabled = false;
+    plan.check.config->participants.push_back(p);
+    plan.members.resize(1);
+    plan.members[0].sample_every_step = true;
+    plan.sample_every_step_all = false;
+    plan.allow_scenarios = false;
+    plan.timeline = fs::path("out.timeline.json");
+    NetworkOutside out_net;
+    out_net.network = "CAN0";
+    out_net.target = "vcan0";
+    out_net.participant = "bridge.CAN0";
+    plan.check.outside.push_back(std::move(out_net));
+
+    const MidRunPeerContext from_plan = make_mid_run_peer_context(plan);
+    CHECK(from_plan.has_timeline);
+    CHECK_EQ(from_plan.outside.size(), std::size_t{1});
+    CHECK(from_plan.outside[0] == "CAN0");
+    CHECK(should_sample_every_step_for_peer(from_plan, "Aux"));
+    CHECK(!should_sample_every_step_for_peer(from_plan, "Other"));
+}
+
+TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_lifetime)
+{
+    using vehicle_sil::runner::detail::ActiveOccupantsTable;
+    using vehicle_sil::runner::detail::RunControlsAccess;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::eventually;
+
+    const fs::path root = scratch("launch_peer_control_ops");
+    const fs::path peer_dir = root / "diag";
+    const fs::path exe = copy_helper(peer_dir, "diag");
+
+    const std::string desc_json =
+        "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+        "\",\"name\":\"Diag\",\"step_ns\":10000000,"
+        "\"features\":[\"map-network\",\"sample-every-step\",\"autonomous-batch-start\","
+        "\"autonomous-late-join\",\"initial-inputs\"],"
+        "\"networks\":[{\"name\":\"CAN0\",\"kind\":\"can\",\"use\":\"j1939\","
+        "\"nodes\":[{\"address\":16,\"j1939_name\":null,\"arbitrary_address_capable\":false}]}],"
+        "\"variables\":[{\"name\":\"target_rpm\",\"type\":\"integer\",\"causality\":\"input\","
+        "\"unit\":\"\",\"min\":null,\"max\":null,\"step\":null,\"description\":\"\",\"items\":[]}],"
+        "\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+        std::to_string(control::wire::kVersion) + ",\"wire_revision\":0}}";
+    write_text(peer_dir / "desc.json", desc_json);
+
+    MidRunPeerContext base_ctx;
+    base_ctx.run_id = "run-ops-1";
+    base_ctx.run_participant_base = root;
+    {
+        NetworkConfig net;
+        net.name = "CAN0";
+        net.kind = NetworkKind::Can;
+        net.valid = true;
+        base_ctx.run_fixed_config.networks.push_back(std::move(net));
+
+        ParticipantConfig p;
+        p.name = "Diag";
+        p.enabled = false;
+        p.required = false;
+        p.describe = true;
+        p.base_dir = peer_dir;
+        p.command = {exe.filename().string(), "--out-file", "desc.json"};
+        base_ctx.run_fixed_config.participants.push_back(std::move(p));
+    }
+
+    const auto make_controls = [](vehicle_sil::unit::InProcessRegistry& reg,
+                                  std::unique_ptr<SimulationController>& controller,
+                                  runner::StopRequests& stops,
+                                  std::unique_ptr<runner::RunControls>& controls) {
+        controls = std::make_unique<runner::RunControls>(stops);
+        controls->set_time_lock({});
+        SimulationControllerOptions copts;
+        copts.registry_uri = reg.uri;
+        copts.required_participants = {"Base"};
+        copts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        copts.autonomous_participants = true;
+        controller = std::make_unique<SimulationController>(std::move(copts));
+        runner::detail::attach_controller(controls->time(), *controller, 10, std::nullopt);
+        controls->set_phase(runner::Phase::Running);
+        RunControlsAccess::open_peer_op_intake(*controls);
+    };
+
+    const DescribeSource fast_describe = [desc_json](const ParticipantConfig&, const fs::path&,
+                                                     const std::vector<std::string>&) -> std::optional<DescribeRun> {
+        DescribeRun out;
+        out.standard_output = desc_json;
+        out.exit_code = 0;
+        return out;
+    };
+
+    // 1. detach() during --describe returns immediately (active_controls_calls == 0 during describe),
+    //    and start_peer returns Refused("not-running") with 0 pending starts after --describe returns.
+    {
+        vehicle_sil::unit::InProcessRegistry reg;
+        std::unique_ptr<SimulationController> controller;
+        runner::StopRequests stops;
+        std::unique_ptr<runner::RunControls> controls;
+        make_controls(reg, controller, stops, controls);
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_describe = false;
+        bool release_describe = false;
+
+        IndividualStartOptions prep_opts;
+        prep_opts.describe = [&](const ParticipantConfig& p, const fs::path& e,
+                                 const std::vector<std::string>& a) -> std::optional<DescribeRun> {
+            std::unique_lock lock(mu);
+            in_describe = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release_describe; });
+            return fast_describe(p, e, a);
+        };
+
+        auto occupants = std::make_shared<ActiveOccupantsTable>(1);
+        auto ops = make_launch_peer_control_ops(base_ctx, *controls, occupants, prep_opts);
+
+        auto start_fut = std::async(std::launch::async, [&] {
+            PeerControlStartRequest req;
+            req.peer = "Diag";
+            PeerControlCallContext ctx;
+            ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+            return ops->start_peer(req, ctx);
+        });
+
+        CHECK(eventually([&] {
+            const std::lock_guard lock(mu);
+            return in_describe;
+        }, 10s));
+
+        // detach() must return promptly even while --describe is still blocked, then RunControls
+        // can safely be destroyed before --describe finishes (zero UAF!).
+        auto detach_fut = std::async(std::launch::async, [&] { ops->detach(); });
+        CHECK(detach_fut.wait_for(scaled_timeout(5s)) == std::future_status::ready);
+        detach_fut.get();
+
+        CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
+        CHECK(!controls->peer_op_busy());
+        controls->time().detach();
+        controls.reset();
+        controller.reset();
+
+        {
+            const std::lock_guard lock(mu);
+            release_describe = true;
+            cv.notify_all();
+        }
+        CHECK(start_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        const PeerControlStartOutcome out = start_fut.get();
+        CHECK(out.status == PeerControlStatus::Refused);
+        CHECK(out.reason == "not-running");
+    }
+
+    // 2. timeout_ms and cancellation during --describe both result in 0 pending starts and
+    //    leave peer_op_busy() == false.
+    {
+        vehicle_sil::unit::InProcessRegistry reg;
+        std::unique_ptr<SimulationController> controller;
+        runner::StopRequests stops;
+        std::unique_ptr<runner::RunControls> controls;
+        make_controls(reg, controller, stops, controls);
+
+        std::atomic<bool> cancel_flag{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_describe = false;
+        bool release_describe = false;
+
+        IndividualStartOptions prep_opts;
+        prep_opts.describe = [&](const ParticipantConfig& p, const fs::path& e,
+                                 const std::vector<std::string>& a) -> std::optional<DescribeRun> {
+            std::unique_lock lock(mu);
+            in_describe = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release_describe; });
+            return fast_describe(p, e, a);
+        };
+
+        auto occupants = std::make_shared<ActiveOccupantsTable>(1);
+        auto ops = make_launch_peer_control_ops(base_ctx, *controls, occupants, prep_opts);
+
+        // 2a. Timeout expires while --describe is blocked -> TimedOut, 0 pending starts.
+        {
+            const auto short_deadline = std::chrono::steady_clock::now() + 40ms;
+            auto fut = std::async(std::launch::async, [&] {
+                PeerControlStartRequest req;
+                req.peer = "Diag";
+                PeerControlCallContext ctx;
+                ctx.deadline = short_deadline;
+                return ops->start_peer(req, ctx);
+            });
+            CHECK(eventually([&] {
+                const std::lock_guard lock(mu);
+                return in_describe;
+            }, 10s));
+            CHECK(eventually([&] { return std::chrono::steady_clock::now() >= short_deadline + 10ms; }, 5s));
+            {
+                const std::lock_guard lock(mu);
+                release_describe = true;
+                cv.notify_all();
+            }
+            CHECK(fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            CHECK(fut.get().status == PeerControlStatus::TimedOut);
+            CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
+            CHECK(!controls->peer_op_busy());
+        }
+
+        // 2b. Cancel flips true during --describe -> Cancelled, 0 pending starts.
+        {
+            {
+                const std::lock_guard lock(mu);
+                in_describe = false;
+                release_describe = false;
+            }
+            cancel_flag.store(false, std::memory_order_release);
+            auto fut = std::async(std::launch::async, [&] {
+                PeerControlStartRequest req;
+                req.peer = "Diag";
+                PeerControlCallContext ctx;
+                ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+                ctx.is_cancelled = [&] { return cancel_flag.load(std::memory_order_acquire); };
+                return ops->start_peer(req, ctx);
+            });
+            CHECK(eventually([&] {
+                const std::lock_guard lock(mu);
+                return in_describe;
+            }, 10s));
+            cancel_flag.store(true, std::memory_order_release);
+            {
+                const std::lock_guard lock(mu);
+                release_describe = true;
+                cv.notify_all();
+            }
+            CHECK(fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            CHECK(fut.get().status == PeerControlStatus::Cancelled);
+            CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
+            CHECK(!controls->peer_op_busy());
+        }
+
+        ops->detach();
+        controls->time().detach();
+    }
+
+    // 3. Timeout during on_complete wait -> peer_op_busy fast pre-check skips --describe ->
+    //    delayed on_complete + finish_peer_op() -> next start_peer succeeds; plus before_spawn
+    //    span lifetime safety against live ActiveOccupantsTable updates!
+    {
+        vehicle_sil::unit::InProcessRegistry reg;
+        std::unique_ptr<SimulationController> controller;
+        runner::StopRequests stops;
+        std::unique_ptr<runner::RunControls> controls;
+        make_controls(reg, controller, stops, controls);
+
+        std::atomic<int> describe_calls{0};
+        IndividualStartOptions prep_opts;
+        prep_opts.describe = [&](const ParticipantConfig& p, const fs::path& e,
+                                 const std::vector<std::string>& a) -> std::optional<DescribeRun> {
+            describe_calls.fetch_add(1, std::memory_order_relaxed);
+            return fast_describe(p, e, a);
+        };
+
+        auto occupants = std::make_shared<ActiveOccupantsTable>(2);
+        auto ops = make_launch_peer_control_ops(base_ctx, *controls, occupants, prep_opts);
+
+        // 3a. Submit start_peer with short timeout while nobody consumes RunControls pending op.
+        {
+            PeerControlStartRequest req;
+            req.peer = "Diag";
+            PeerControlCallContext ctx;
+            ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(200ms);
+            const PeerControlStartOutcome out = ops->start_peer(req, ctx);
+            CHECK(out.status == PeerControlStatus::TimedOut);
+            CHECK_EQ(describe_calls.load(), 1);
+            CHECK(controls->peer_op_busy());
+        }
+
+        // 3b. While busy, a second start_peer fails fast with peer-op-busy and 0 extra describes.
+        {
+            PeerControlStartRequest req;
+            req.peer = "Diag";
+            PeerControlCallContext ctx;
+            ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+            const PeerControlStartOutcome out = ops->start_peer(req, ctx);
+            CHECK(out.status == PeerControlStatus::Refused);
+            CHECK(out.reason == "peer-op-busy");
+            CHECK_EQ(describe_calls.load(), 1);
+        }
+
+        // 3c. Take the timed-out pending start, verify before_spawn span reads live occupants
+        //     safely (inject conflicting J1939 address 16 on CAN0 after --describe), then run its
+        //     delayed on_complete safely and clear peer_op_busy.
+        auto taken = RunControlsAccess::take_pending_peer_start(*controls);
+        CHECK(taken.has_value());
+        CHECK(static_cast<bool>(taken->before_spawn));
+        CHECK(taken->before_spawn().ok);
+
+        ActiveOccupant conflict;
+        conflict.effective_participant.name = "OtherEcu";
+        conflict.effective_participant.enabled = true;
+        conflict.result.status = ParticipantStatus::Described;
+        conflict.result.ecu = read_description(
+            "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+            "\",\"name\":\"OtherEcu\",\"step_ns\":10000000,\"features\":[\"map-network\"],"
+            "\"networks\":[{\"name\":\"CAN0\",\"kind\":\"can\",\"use\":\"j1939\","
+            "\"nodes\":[{\"address\":16,\"j1939_name\":null,\"arbitrary_address_capable\":false}]}]}");
+        occupants->set(1, conflict);
+        const runner::PeerStartRevalidation reval = taken->before_spawn();
+        CHECK(!reval.ok);
+        CHECK(has_code(reval.findings, "address-conflict", Severity::Error));
+        occupants->clear(1);
+
+        if (taken->on_complete)
+        {
+            runner::PeerStartOutcome delayed;
+            delayed.completion = runner::PeerStartCompletion::Started;
+            delayed.decision.accepted = true;
+            delayed.decision.participant = "Diag";
+            delayed.connection_id = 55;
+            delayed.incarnation = "inc-55";
+            taken->on_complete(delayed);
+        }
+        RunControlsAccess::finish_peer_op(*controls);
+        CHECK(!controls->peer_op_busy());
+
+        // 3d. Next start_peer succeeds when RunWatch consumes and completes it.
+        auto start_fut = std::async(std::launch::async, [&] {
+            PeerControlStartRequest req;
+            req.peer = "Diag";
+            PeerControlCallContext ctx;
+            ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+            return ops->start_peer(req, ctx);
+        });
+        CHECK(eventually([&] { return RunControlsAccess::has_pending_peer_start(*controls); }, 10s));
+        auto taken2 = RunControlsAccess::take_pending_peer_start(*controls);
+        CHECK(taken2.has_value());
+        RunControlsAccess::finish_peer_op(*controls);
+        runner::PeerStartOutcome done2;
+        done2.completion = runner::PeerStartCompletion::Started;
+        done2.decision.accepted = true;
+        done2.decision.participant = "Diag";
+        done2.connection_id = 77;
+        done2.incarnation = "inc-77";
+        taken2->on_complete(done2);
+
+        CHECK(start_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        const PeerControlStartOutcome ok_out = start_fut.get();
+        CHECK(ok_out.status == PeerControlStatus::Ok);
+        CHECK(ok_out.peer == "Diag");
+        CHECK_EQ(ok_out.connection_id, std::uint64_t{77});
+        CHECK(ok_out.incarnation == "inc-77");
+
+        ops->detach();
+        controls->time().detach();
+    }
+
+    // 4. stop_peer Admin propagation (allow_run_end -> PermissionDenied/"admin-required", then
+    //    allow_run_end == true -> ForcedStop), plus detach() waking waiting stop_peer and safe
+    //    delayed on_complete after ops destruction.
+    {
+        vehicle_sil::unit::InProcessRegistry reg;
+        std::unique_ptr<SimulationController> controller;
+        runner::StopRequests stops;
+        std::unique_ptr<runner::RunControls> controls;
+        make_controls(reg, controller, stops, controls);
+
+        auto occupants = std::make_shared<ActiveOccupantsTable>(1);
+        auto ops = make_launch_peer_control_ops(base_ctx, *controls, occupants);
+
+        // 4a. Operator (allow_run_end == false) -> PermissionDenied + "admin-required".
+        {
+            auto stop_fut = std::async(std::launch::async, [&] {
+                PeerControlStopRequest req;
+                req.peer = "Base";
+                req.connection_id = 11;
+                req.incarnation = "inc-11";
+                req.allow_run_end = false;
+                PeerControlCallContext ctx;
+                ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+                return ops->stop_peer(req, ctx);
+            });
+            CHECK(eventually([&] { return RunControlsAccess::has_pending_peer_stop(*controls); }, 10s));
+            auto req = RunControlsAccess::take_pending_peer_stop(*controls);
+            CHECK(req.has_value());
+            CHECK(!req->allow_run_end);
+            RunControlsAccess::finish_peer_op(*controls);
+            runner::detail::notify_peer_stop_rejected(
+                std::move(*req), runner::PeerStopRejection::PermissionDenied, "admin role required");
+            CHECK(stop_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            const PeerControlStopOutcome res = stop_fut.get();
+            CHECK(res.status == PeerControlStatus::PermissionDenied);
+            CHECK(res.reason == "admin-required");
+        }
+
+        // 4b. Admin (allow_run_end == true) -> ForcedStop propagated with forced == true.
+        {
+            auto stop_fut = std::async(std::launch::async, [&] {
+                PeerControlStopRequest req;
+                req.peer = "Base";
+                req.connection_id = 11;
+                req.incarnation = "inc-11";
+                req.allow_run_end = true;
+                PeerControlCallContext ctx;
+                ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+                return ops->stop_peer(req, ctx);
+            });
+            CHECK(eventually([&] { return RunControlsAccess::has_pending_peer_stop(*controls); }, 10s));
+            auto req = RunControlsAccess::take_pending_peer_stop(*controls);
+            CHECK(req.has_value());
+            CHECK(req->allow_run_end);
+            RunControlsAccess::finish_peer_op(*controls);
+            runner::PeerStopOutcome out;
+            out.completion = runner::PeerStopCompletion::ForcedStop;
+            out.decision.accepted = true;
+            out.decision.participant = "Base";
+            out.decision.connection_id = 11;
+            out.decision.incarnation = "inc-11";
+            out.forced = true;
+            req->on_complete(out);
+            CHECK(stop_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            const PeerControlStopOutcome res = stop_fut.get();
+            CHECK(res.status == PeerControlStatus::Ok);
+            CHECK(res.forced);
+            CHECK(res.incarnation == "inc-11");
+        }
+
+        // 4c. detach() wakes a waiting stop_peer immediately, and a late on_complete invoked after
+        //     ops.reset() does not UAF.
+        {
+            auto stop_fut = std::async(std::launch::async, [&] {
+                PeerControlStopRequest req;
+                req.peer = "Base";
+                req.connection_id = 12;
+                req.allow_run_end = true;
+                PeerControlCallContext ctx;
+                ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+                return ops->stop_peer(req, ctx);
+            });
+            CHECK(eventually([&] { return RunControlsAccess::has_pending_peer_stop(*controls); }, 10s));
+            auto req = RunControlsAccess::take_pending_peer_stop(*controls);
+            CHECK(req.has_value());
+
+            ops->detach();
+            CHECK(stop_fut.wait_for(scaled_timeout(5s)) == std::future_status::ready);
+            const PeerControlStopOutcome res = stop_fut.get();
+            CHECK(res.status == PeerControlStatus::Refused);
+            CHECK(res.reason == "not-running");
+
+            ops.reset();
+            RunControlsAccess::finish_peer_op(*controls);
+            runner::PeerStopOutcome late;
+            late.completion = runner::PeerStopCompletion::HandedOver;
+            late.decision.participant = "Base";
+            req->on_complete(late); // Must execute safely on heap PendingPeerOp after ops destroyed.
+        }
+
+        controls->time().detach();
+    }
+
+    // 5. Fail-closed when occupants table is null: start_peer rejects with "occupancy-unknown"
+    //    before --describe (0 describes, 0 pending starts, peer_op_busy stays false).
+    {
+        vehicle_sil::unit::InProcessRegistry reg;
+        std::unique_ptr<SimulationController> controller;
+        runner::StopRequests stops;
+        std::unique_ptr<runner::RunControls> controls;
+        make_controls(reg, controller, stops, controls);
+
+        std::atomic<int> describe_calls{0};
+        IndividualStartOptions prep_opts;
+        prep_opts.describe = [&](const ParticipantConfig& p, const fs::path& e,
+                                 const std::vector<std::string>& a) -> std::optional<DescribeRun> {
+            describe_calls.fetch_add(1, std::memory_order_relaxed);
+            return fast_describe(p, e, a);
+        };
+
+        auto ops = make_launch_peer_control_ops(base_ctx, *controls, /*occupants=*/nullptr, prep_opts);
+        PeerControlStartRequest req;
+        req.peer = "Diag";
+        PeerControlCallContext ctx;
+        ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(10s);
+        const PeerControlStartOutcome out = ops->start_peer(req, ctx);
+        CHECK(out.status == PeerControlStatus::Refused);
+        CHECK(out.reason == "occupancy-unknown");
+        CHECK_EQ(describe_calls.load(std::memory_order_relaxed), 0);
+        CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
+        CHECK(!controls->peer_op_busy());
+
+        ops->detach();
+        controls->time().detach();
     }
 }

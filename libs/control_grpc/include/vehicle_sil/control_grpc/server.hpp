@@ -430,9 +430,9 @@ inline constexpr const char* kRunKey = "vehicle-sil-run";
 inline constexpr const char* kRunRequired = "run-required";
 inline constexpr const char* kRunChanged = "run-changed";
 
-/// What a TimeControl operation throws when it refuses the call for a reason that a program must
-/// tell apart: the client gets FAILED_PRECONDITION with what(), and reason() as the trailing
-/// metadata kRefusalReasonKey (left out unless it is a word of a-z, 0-9 and '-').
+/// What a TimeControl or PeerControl operation throws when it refuses the call for a reason that a
+/// program must tell apart: the client gets FAILED_PRECONDITION with what(), and reason() as the
+/// trailing metadata kRefusalReasonKey (left out unless it is a word of a-z, 0-9 and '-').
 class Refused : public std::logic_error
 {
 public:
@@ -441,6 +441,87 @@ public:
 
 private:
     std::string reason_;
+};
+
+/// What a PeerControl operation throws when the caller lacks the role required for the operation
+/// (for example, stopping the last live virtual ECU when the run cannot pause at zero ECUs): the
+/// client gets PERMISSION_DENIED with what(), and reason() as the trailing metadata
+/// kRefusalReasonKey (left out unless it is a word of a-z, 0-9 and '-').
+class PermissionDenied : public std::logic_error
+{
+public:
+    PermissionDenied(std::string reason, const std::string& message) :
+      std::logic_error(message), reason_(std::move(reason)) {}
+    [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+
+private:
+    std::string reason_;
+};
+
+// ---- individual peer lifecycle control interface (decoupled from runner/launch/config) ---------
+
+enum class PeerOpStatus
+{
+    Ok,
+    TimedOut,
+    Cancelled,
+};
+
+struct PeerInputValue
+{
+    std::string name{};
+    control::Value value{};
+};
+
+struct StartPeerRequest
+{
+    std::string peer{};
+    std::vector<PeerInputValue> initial_inputs{};
+};
+
+struct StartPeerResult
+{
+    PeerOpStatus status = PeerOpStatus::Ok;
+    std::string peer{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    std::string detail{};
+};
+
+struct StopPeerRequest
+{
+    std::string peer{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    bool allow_run_end = false;
+};
+
+struct StopPeerResult
+{
+    PeerOpStatus status = PeerOpStatus::Ok;
+    std::string peer{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    bool forced = false;
+    std::string detail{};
+};
+
+struct PeerOpContext
+{
+    std::chrono::steady_clock::time_point deadline{};
+    std::function<bool()> is_cancelled{};
+
+    [[nodiscard]] bool cancelled() const { return is_cancelled && is_cancelled(); }
+};
+
+/// Thread-safe individual peer Start/Stop backend served by ControlService (StartPeer / StopPeer).
+/// Distinct from TimeControl so TimeControl operations remain non-blocking.
+class PeerControl
+{
+public:
+    virtual ~PeerControl() = default;
+    [[nodiscard]] virtual StartPeerResult start_peer(const StartPeerRequest& request, const PeerOpContext& ctx) = 0;
+    [[nodiscard]] virtual StopPeerResult stop_peer(const StopPeerRequest& request, const PeerOpContext& ctx) = 0;
 };
 
 /// A server whose clients do not change what the simulation computes (ServerOptions::observe_only).
@@ -486,6 +567,8 @@ struct ServerOptions
     TimeControl* time = nullptr;
     /// Optional read-only live CAN query source (--record-can); null: CAN RPCs report available = false.
     std::shared_ptr<CanQuerySource> can_query{};
+    /// Optional individual peer Start/Stop controller; non-null advertises "peer-control-v1" in PingReply.features.
+    std::shared_ptr<PeerControl> peer_control{};
     /// Capacity of a Watch whose request leaves it 0, and the largest a request may ask for.
     std::size_t default_watch_capacity = 1024;
     std::size_t max_watch_capacity = 65536;

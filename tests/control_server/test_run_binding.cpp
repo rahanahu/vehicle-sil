@@ -78,6 +78,34 @@ struct CountingLink final : control::AgentLink
     }
 };
 
+struct CountingPeerControl final : control_grpc::PeerControl
+{
+    std::atomic<int> starts{0};
+    std::atomic<int> stops{0};
+
+    control_grpc::StartPeerResult start_peer(const control_grpc::StartPeerRequest& req,
+                                             const control_grpc::PeerOpContext&) override
+    {
+        ++starts;
+        control_grpc::StartPeerResult res;
+        res.peer = req.peer;
+        res.connection_id = 42;
+        res.incarnation = "started-1";
+        return res;
+    }
+
+    control_grpc::StopPeerResult stop_peer(const control_grpc::StopPeerRequest& req,
+                                           const control_grpc::PeerOpContext&) override
+    {
+        ++stops;
+        control_grpc::StopPeerResult res;
+        res.peer = req.peer;
+        res.connection_id = req.connection_id;
+        res.incarnation = req.incarnation.empty() ? "stopped-1" : req.incarnation;
+        return res;
+    }
+};
+
 struct Options
 {
     std::string run;
@@ -92,6 +120,7 @@ struct Server
     control::Hub hub;
     CountingTime time;
     std::shared_ptr<CountingLink> link = std::make_shared<CountingLink>();
+    std::shared_ptr<CountingPeerControl> peer_control = std::make_shared<CountingPeerControl>();
     std::mutex mutex;
     std::vector<std::string> audit;
     std::unique_ptr<control_grpc::ControlServer> server;
@@ -111,6 +140,7 @@ struct Server
         o.listen = options.listen;
         o.external_hub = &hub;
         o.time = &time;
+        o.peer_control = peer_control;
         o.monitor_period = 0ms;
         o.run = options.run;
         o.run_required = options.required;
@@ -144,8 +174,12 @@ struct Server
         return false;
     }
 
-    /// Whether anything reached the hub's peers or the time.
-    bool touched() const { return time.changes != 0 || time.stops != 0 || link->sent != 0; }
+    /// Whether anything reached the hub's peers, peer control, or the time.
+    bool touched() const
+    {
+        return time.changes != 0 || time.stops != 0 || link->sent != 0 || peer_control->starts != 0 ||
+               peer_control->stops != 0;
+    }
 };
 
 struct Answer
@@ -239,6 +273,13 @@ std::map<std::string, Call> calls()
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation, [](v1::WaitOperationRequest& r) { r.set_timeout_ms(100); });
     m["ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer, [](v1::ForgetPeerRequest& r) { r.set_peer("Gone"); });
+    m["StartPeer"] = unary<v1::StartPeerRequest, v1::StartPeerReply>(&S::StartPeer, [](v1::StartPeerRequest& r) { r.set_peer("Aux"); });
+    m["StopPeer"] = unary<v1::StopPeerRequest, v1::StopPeerReply>(&S::StopPeer, [](v1::StopPeerRequest& r) {
+        auto* t = r.mutable_target();
+        t->set_peer("Engine");
+        t->set_incarnation("e1");
+        t->set_connection_id(1);
+    });
     m["GetTime"] = unary<v1::GetTimeRequest, v1::TimeState>(&S::GetTime);
     m["GetSnapshot"] = unary<v1::GetSnapshotRequest, v1::GetSnapshotReply>(&S::GetSnapshot);
     m["Pause"] = unary<v1::PauseRequest, v1::TimeState>(&S::Pause);

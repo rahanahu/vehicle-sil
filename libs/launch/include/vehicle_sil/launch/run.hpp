@@ -16,6 +16,7 @@
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -120,6 +121,74 @@ struct RunReport
 [[nodiscard]] std::string format_result_event(const RunReport& report, bool launcher_ends,
                                               const ExecutionStatus* status = nullptr);
 
+/// Control-server-independent status for individual peer Start/Stop operations.
+enum class PeerControlStatus
+{
+    Ok,
+    InvalidArgument,
+    PermissionDenied,
+    Refused,
+    TimedOut,
+    Cancelled,
+};
+
+struct PeerControlStartRequest
+{
+    std::string peer{};
+    std::vector<control::Write> initial_inputs{};
+};
+
+struct PeerControlStartOutcome
+{
+    PeerControlStatus status = PeerControlStatus::Ok;
+    std::string reason{};
+    std::string message{};
+    std::string peer{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+};
+
+struct PeerControlStopRequest
+{
+    std::string peer{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    bool allow_run_end = false;
+};
+
+struct PeerControlStopOutcome
+{
+    PeerControlStatus status = PeerControlStatus::Ok;
+    std::string reason{};
+    std::string message{};
+    std::string peer{};
+    control::ConnectionId connection_id = 0;
+    std::string incarnation{};
+    bool forced = false;
+};
+
+struct PeerControlCallContext
+{
+    std::chrono::steady_clock::time_point deadline{};
+    std::function<bool()> is_cancelled{};
+
+    [[nodiscard]] bool cancelled() const { return is_cancelled && is_cancelled(); }
+};
+
+/// Decoupled individual peer Start/Stop operations injected into ControlEndpoint before start().
+/// Thread safe; detach() is idempotent and waits only for short in-flight RunControls accesses.
+class PeerControlOps
+{
+public:
+    virtual ~PeerControlOps() = default;
+    [[nodiscard]] virtual PeerControlStartOutcome start_peer(const PeerControlStartRequest& request,
+                                                             const PeerControlCallContext& ctx) = 0;
+    [[nodiscard]] virtual PeerControlStopOutcome stop_peer(const PeerControlStopRequest& request,
+                                                           const PeerControlCallContext& ctx) = 0;
+    /// Releases references to RunControls and wakes any waiting RPCs. Idempotent.
+    virtual void detach() = 0;
+};
+
 /// run --control: the control server of one run, as the run sees it. run_file() makes the one
 /// that the request asks for (RunHost::control), starts it and ends it, and gives it back for the
 /// caller to let go after the result (RunReport::ended_control_server). A caller may lend its own
@@ -131,6 +200,12 @@ public:
     /// Optional live CAN ring buffer served by GetCanSummary / QueryCanFrames / GetCanBuckets / GetCanLatest.
     /// Called on the main thread before start(); default no-op for endpoints without CAN queries.
     virtual void set_can_log(std::shared_ptr<can_log::CanRingLog> /*can_log*/) {}
+    /// Optional individual peer Start/Stop operations served by StartPeer / StopPeer RPCs.
+    /// Called on the main thread before start(); default no-op for endpoints without peer control.
+    virtual void set_peer_control(std::shared_ptr<PeerControlOps> /*peer_control*/) {}
+    /// Detaches any installed individual peer Start/Stop operations before Runner/RunControls teardown.
+    /// Idempotent; default no-op.
+    virtual void clear_peer_control() {}
     /// Starts listening on `hub`, the run's (never null), and keeps it for as long as the server
     /// uses it (as RunObservers::before_start says of the hub); says where it listens. Throws
     /// std::exception if it cannot listen.

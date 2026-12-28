@@ -246,6 +246,7 @@ detail::DroppedPeerOp detail::RunControlsAccess::close_peer_op_intake(RunControl
             controls.pending_peer_stop_.reset();
             controls.peer_stop_pending_.store(false, std::memory_order_release);
             controls.peer_op_busy_ = false;
+            controls.peer_op_busy_atomic_.store(false, std::memory_order_release);
         }
         if (controls.pending_peer_start_)
         {
@@ -253,6 +254,7 @@ detail::DroppedPeerOp detail::RunControlsAccess::close_peer_op_intake(RunControl
             controls.pending_peer_start_.reset();
             controls.peer_start_pending_.store(false, std::memory_order_release);
             controls.peer_op_busy_ = false;
+            controls.peer_op_busy_atomic_.store(false, std::memory_order_release);
         }
     });
     return dropped;
@@ -308,7 +310,10 @@ std::optional<PeerStartRequest> detail::RunControlsAccess::take_pending_peer_sta
 
 void detail::RunControlsAccess::finish_peer_op(RunControls& controls)
 {
-    controls.time_.look([&controls](const TimeFacts&) { controls.peer_op_busy_ = false; });
+    controls.time_.look([&controls](const TimeFacts&) {
+        controls.peer_op_busy_ = false;
+        controls.peer_op_busy_atomic_.store(false, std::memory_order_release);
+    });
 }
 
 void detail::RunControlsAccess::finish_peer_stop(RunControls& controls)
@@ -410,6 +415,7 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
         }
         pending_peer_stop_ = std::move(request);
         peer_op_busy_ = true;
+        peer_op_busy_atomic_.store(true, std::memory_order_release);
         peer_stop_pending_.store(true, std::memory_order_release);
         intake.accepted_for_watch = true;
         if (on_stop_wake_)
@@ -463,6 +469,7 @@ PeerStartIntake RunControls::request_peer_start(PeerStartRequest request)
         }
         pending_peer_start_ = std::move(request);
         peer_op_busy_ = true;
+        peer_op_busy_atomic_.store(true, std::memory_order_release);
         peer_start_pending_.store(true, std::memory_order_release);
         intake.accepted_for_watch = true;
         if (on_stop_wake_)

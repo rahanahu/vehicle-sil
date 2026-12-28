@@ -255,6 +255,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.record_can = choices.record_can;
     plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : can_log::kDefaultCanMaxBytes;
     plan.allow_scenarios = choices.allow_scenarios;
+    plan.sample_every_step_all = choices.samples.mode == SamplesSelection::Mode::EveryStep;
     plan.live_can = choices.live_can;
     for (const config::NetworkConfig& net : check.config->networks)
     {
@@ -508,6 +509,7 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     plan.record_can = choices.record_can;
     plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : can_log::kDefaultCanMaxBytes;
     plan.allow_scenarios = choices.allow_scenarios;
+    plan.sample_every_step_all = choices.samples.mode == SamplesSelection::Mode::EveryStep;
     plan.live_can = choices.live_can;
     for (const config::NetworkConfig& net : plan.fixed_config->networks)
     {

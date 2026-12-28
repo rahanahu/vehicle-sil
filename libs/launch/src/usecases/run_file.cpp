@@ -485,7 +485,26 @@ void execute_planned_run(runner::RunPlan plan,
                          RunReport& report,
                          const std::function<void()>& maybe_write_control_metrics)
 {
+    struct DetachPeerControl
+    {
+        ControlEndpoint* endpoint = nullptr;
+        std::shared_ptr<PeerControlOps> ops{};
+        void detach() noexcept
+        {
+            if (endpoint != nullptr)
+            {
+                endpoint->clear_peer_control();
+            }
+            if (ops)
+            {
+                ops->detach();
+            }
+        }
+        ~DetachPeerControl() { detach(); }
+    };
+
     runner::detail::Runner runner(std::move(plan), std::move(run_observers), lent.events, controls);
+    DetachPeerControl detach_peer_control{server_of_run, {}};
     // The control server between the Runner's two stages: after the run's files are open, before
     // the registry listens. The Runner does not know the server; it is told what became of it.
     ControlServerStart server;
@@ -496,14 +515,28 @@ void execute_planned_run(runner::RunPlan plan,
         try
         {
             server_of_run->set_can_log(runner.can_log());
+            const std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants = runner.enable_active_occupants();
+            if (!occupants)
+            {
+                throw std::runtime_error("failed to enable active occupants tracking for control server");
+            }
+            detach_peer_control.ops = detail::make_launch_peer_control_ops(
+                detail::make_mid_run_peer_context(runner.plan()), controls, occupants);
+            server_of_run->set_peer_control(detach_peer_control.ops);
             server.listening = server_of_run->start(hub);
+            if (!server.listening)
+            {
+                detach_peer_control.detach();
+            }
         }
         catch (const std::exception& e)
         {
+            detach_peer_control.detach();
             server.error = e.what();
         }
     }
     report.run = runner.run(server);
+    detach_peer_control.detach();
     if (!report.run->setup.error.empty() ||
         (report.run->end.simulation == runner::SimulationEnd::NotStarted &&
          !report.run->start.pre_spawn_findings.empty()))

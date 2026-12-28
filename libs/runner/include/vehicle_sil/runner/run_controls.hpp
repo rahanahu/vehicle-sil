@@ -160,6 +160,7 @@ enum class PeerStopRejection
     ConnectionMismatch,  ///< hub peer is not connected or connection_id / incarnation differs
     PrecedingFault,      ///< a required peer failed or departed before acceptance
     TargetNotRunning,    ///< target is not currently Running in SIL Kit or already exited
+    PermissionDenied,    ///< caller lacks permission to end the run by stopping its last live virtual ECU
 };
 
 /// An intake refusal is final. Otherwise RunWatch checks the live connection and Core
@@ -205,6 +206,10 @@ struct PeerStopRequest
     std::string participant{};
     control::ConnectionId connection_id = 0;
     std::string incarnation{}; ///< when non-empty, must match Hub PeerInfo::incarnation
+    /// True when the caller is allowed to end the run by stopping its last live virtual ECU
+    /// under a time-locked run (defaults to true for internal C++ callers; ControlService sets
+    /// this from Role::Admin).
+    bool allow_run_end = true;
     /// Invoked once at the acceptance/rejection boundary without holding intake/PeerRecord locks.
     std::function<void(const PeerStopDecision&)> on_decision{};
     /// Invoked once when the operation finishes or is rejected/handed over without holding locks.
@@ -498,6 +503,13 @@ public:
     /// intake once global stop/end arrives. Never holds the intake lock during callbacks. Thread safe.
     PeerStartIntake request_peer_start(PeerStartRequest request);
 
+    /// True while a single individual peer start or stop operation is pending or in flight.
+    /// Lock-free atomic snapshot for fast pre-check before expensive preparation work.
+    [[nodiscard]] bool peer_op_busy() const noexcept
+    {
+        return peer_op_busy_atomic_.load(std::memory_order_acquire);
+    }
+
 private:
     friend struct detail::RunControlsAccess;
     /// The state of `facts`, the phase, the pacing and the stop requests, without `rev`. Under
@@ -533,6 +545,7 @@ private:
     /// Internal single-op individual peer Stop/Start intake (under TimeCommands' mutex; zero extra locks).
     bool peer_op_intake_open_ = false;
     bool peer_op_busy_ = false;
+    std::atomic<bool> peer_op_busy_atomic_{false};
     std::optional<PeerStopRequest> pending_peer_stop_{};
     std::optional<PeerStartRequest> pending_peer_start_{};
     std::atomic<bool> peer_stop_pending_{false};

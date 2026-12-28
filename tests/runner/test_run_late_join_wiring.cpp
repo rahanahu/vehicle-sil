@@ -28,6 +28,7 @@
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/runner/detail/run_samples.hpp"
+#include "vehicle_sil/runner/detail/runner.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
@@ -2677,4 +2678,520 @@ TEST_CASE(run_late_join_paused_recovers_dropped_initial_probe)
     standby_rt.reset();
     base->stop();
     check_no_error_findings(h.outcome);
+}
+
+TEST_CASE(run_plan_sample_every_step_all_and_peer_op_busy_accessor)
+{
+    // 1. RunPlan::sample_every_step_all reflects SamplesSelection::Mode::EveryStep in both
+    //    plan_run() and plan_individual_initial_run().
+    const CheckReport check = make_base_standby_check(false, helper_wait_stdin_cmd("standby"));
+    {
+        RunChoices default_choices;
+        const RunPlan p_default = plan_run(check, nullptr, {}, default_choices, {}, /*control_server=*/true);
+        CHECK(!p_default.sample_every_step_all);
+
+        RunChoices every_choices;
+        every_choices.samples.mode = SamplesSelection::Mode::EveryStep;
+        const RunPlan p_every = plan_run(check, nullptr, {}, every_choices, {}, /*control_server=*/true);
+        CHECK(p_every.sample_every_step_all);
+    }
+    {
+        const auto make_initial_input = [&] {
+            IndividualInitialStartInput in;
+            in.file = "sim.yaml";
+            in.fixed_config = *check.config;
+            in.effective_participant = check.config->participants[0];
+            in.result = check.participants[0];
+            in.initial_timing.time_step_ms = 10;
+            return in;
+        };
+        RunChoices default_choices;
+        const RunPlan p_default =
+            plan_individual_initial_run(make_initial_input(), default_choices, {}, /*control_server=*/true);
+        CHECK(!p_default.sample_every_step_all);
+
+        RunChoices every_choices;
+        every_choices.samples.mode = SamplesSelection::Mode::EveryStep;
+        const RunPlan p_every =
+            plan_individual_initial_run(make_initial_input(), every_choices, {}, /*control_server=*/true);
+        CHECK(p_every.sample_every_step_all);
+    }
+
+    // 2. RunControls::peer_op_busy() mirrors intake/active/finish/close transitions accurately.
+    StopRequests stops;
+    RunControls controls(stops);
+    controls.set_time_lock({});
+    CHECK(!controls.peer_op_busy());
+
+    const InProcessRegistry reg;
+    SimulationControllerOptions copts;
+    copts.registry_uri = reg.uri;
+    copts.required_participants = {"Base"};
+    copts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    copts.autonomous_participants = true;
+    SimulationController controller(copts);
+    runner::detail::attach_controller(controls.time(), controller, 10, std::nullopt);
+    controls.set_phase(Phase::Running);
+    RunControlsAccess::open_peer_op_intake(controls);
+    CHECK(!controls.peer_op_busy());
+
+    PeerStartRequest start_req;
+    start_req.participant = "Standby";
+    CHECK(controls.request_peer_start(std::move(start_req)).accepted_for_watch);
+    CHECK(controls.peer_op_busy());
+    CHECK(RunControlsAccess::take_pending_peer_start(controls).has_value());
+    CHECK(controls.peer_op_busy());
+    RunControlsAccess::finish_peer_op(controls);
+    CHECK(!controls.peer_op_busy());
+
+    PeerStopRequest stop_req;
+    stop_req.participant = "Base";
+    stop_req.connection_id = 1;
+    CHECK(controls.request_peer_stop(std::move(stop_req)).accepted_for_watch);
+    CHECK(controls.peer_op_busy());
+    static_cast<void>(RunControlsAccess::close_peer_op_intake(controls));
+    CHECK(!controls.peer_op_busy());
+    controls.time().detach();
+}
+
+TEST_CASE(run_watch_revalidates_admin_boundary_and_maintains_active_occupants_table)
+{
+    TempDir dir("vsil_admin_boundary_occupants");
+
+    // Create a run with Base (required) and Standby (disabled standby with Disabled check result,
+    // plus an explicit live ParticipantResult supplied at mid-run start to verify live ecu_result
+    // storage in ActiveOccupantsTable).
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "Base",
+                               .command = helper_wait_stdin_cmd("base-ready"),
+                               .enabled = true,
+                               .required = true,
+                           });
+    {
+        ParticipantConfig standby = make_helper_config(HelperParticipantSpec{
+            .name = "Standby",
+            .command = helper_wait_stdin_cmd("standby-ready"),
+            .enabled = false,
+            .required = false,
+        });
+        check.config->participants.push_back(std::move(standby));
+        ParticipantResult disabled_res;
+        disabled_res.status = ParticipantStatus::Disabled;
+        check.participants.push_back(std::move(disabled_res));
+    }
+
+    RunChoices choices;
+    choices.start_timeout_ms = static_cast<int>(scaled_timeout(15s).count());
+    choices.stop_timeout_ms = static_cast<int>(scaled_timeout(15s).count());
+    RunLimits limits;
+    limits.poll = 20ms;
+    RunPlan plan = plan_run(check, nullptr, dir.path, choices, limits, /*control_server=*/true);
+    // Simulate a time-locked run that still allows individual peer control (verifying RunWatch's
+    // acceptance-time Admin boundary structurally independent of plan_run's current guard).
+    plan.check.time_lock.locked = true;
+    plan.autonomous_batch_start = true;
+
+    WatchHarness h(std::move(plan), dir.path, /*start_paused=*/true);
+    CHECK(h.participants.active_occupants() == nullptr);
+    const std::shared_ptr<ActiveOccupantsTable> occupants = h.participants.enable_active_occupants();
+    CHECK(occupants != nullptr);
+    CHECK(h.participants.active_occupants() == occupants);
+    CHECK(occupants->snapshot().empty());
+
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()}, "admin_boundary");
+    CHECK(h.controller->wait_until_paused(scaled_timeout(15s)) == std::optional<SimTime>(SimTime{}));
+
+    // After initial start: only Base is in ActiveOccupantsTable with a live ecu result.
+    {
+        const auto snap = occupants->snapshot();
+        CHECK_EQ(snap.size(), std::size_t{1});
+        CHECK(snap[0].effective_participant.name == "Base");
+        CHECK(snap[0].result.ecu.has_value());
+    }
+    const auto base_slot = h.participants.find_participant_index("Base");
+    CHECK(base_slot.has_value());
+    CHECK(!h.participants.has_other_live_virtual_ecu(*base_slot));
+
+    const auto base_link = h.transport->link("Base");
+    CHECK(base_link.has_value());
+
+    WatchThreadGuard watch_guard(h);
+
+    // 1. With only Base live under time_lock.locked == true: StopPeer with allow_run_end == false
+    //    must be rejected with PeerStopRejection::PermissionDenied, releasing peer_op_busy() and
+    //    stopping zero processes.
+    {
+        auto dec_p = std::make_shared<std::promise<PeerStopDecision>>();
+        auto done_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto dec_f = dec_p->get_future();
+        auto done_f = done_p->get_future();
+        PeerStopRequest req;
+        req.participant = "Base";
+        req.connection_id = base_link->connection_id;
+        req.incarnation = base_link->incarnation;
+        req.allow_run_end = false;
+        req.on_decision = [dec_p](const PeerStopDecision& d) { dec_p->set_value(d); };
+        req.on_complete = [done_p](const PeerStopOutcome& o) { done_p->set_value(o); };
+        CHECK(h.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        CHECK(dec_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        const PeerStopDecision dec = dec_f.get();
+        CHECK(!dec.accepted);
+        CHECK(dec.rejection == PeerStopRejection::PermissionDenied);
+        CHECK(done_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        const PeerStopOutcome out = done_f.get();
+        CHECK(out.completion == PeerStopCompletion::Rejected);
+        CHECK(out.decision.rejection == PeerStopRejection::PermissionDenied);
+        CHECK(!h.controls.peer_op_busy());
+        CHECK(h.participants.is_slot_active(*base_slot));
+    }
+
+    // 2. Start Standby mid-run with a live ParticipantResult (its check slot was Disabled with
+    //    ecu == nullopt). ActiveOccupantsTable must record Standby with live ecu_result.
+    std::unique_ptr<InProcessEcu> standby;
+    PeerStartOutcome standby_started;
+    {
+        PeerStartRequest start_req;
+        start_req.participant = "Standby";
+        start_req.result = make_helper_result(HelperParticipantSpec{
+            .name = "Standby",
+            .command = helper_wait_stdin_cmd("standby-ready"),
+            .enabled = true,
+            .required = false,
+        });
+        auto pending = h.submit_start(std::move(start_req));
+        CHECK(pending.wait_decision(10s).accepted);
+        standby = std::make_unique<InProcessEcu>("Standby", h.registry.uri, /*wait_for_controller=*/false);
+        standby->start_async();
+        standby->join_start();
+        standby_started = pending.wait_outcome(15s);
+        CHECK(standby_started.completion == PeerStartCompletion::Started);
+    }
+    {
+        const auto snap = occupants->snapshot();
+        CHECK_EQ(snap.size(), std::size_t{2});
+        const auto it = std::find_if(snap.begin(), snap.end(), [](const config::detail::ActiveOccupant& o) {
+            return o.effective_participant.name == "Standby";
+        });
+        CHECK(it != snap.end());
+        CHECK(it->result.ecu.has_value());
+    }
+    CHECK(h.participants.has_other_live_virtual_ecu(*base_slot));
+
+    // 3. With 2 live ECUs, stopping Standby with allow_run_end == false IS allowed because Base
+    //    remains live; after Standby is reaped, ActiveOccupantsTable clears Standby's slot.
+    {
+        auto dec_p = std::make_shared<std::promise<PeerStopDecision>>();
+        auto done_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto dec_f = dec_p->get_future();
+        auto done_f = done_p->get_future();
+        PeerStopRequest req;
+        req.participant = "Standby";
+        req.connection_id = standby_started.connection_id;
+        req.incarnation = standby_started.incarnation;
+        req.allow_run_end = false;
+        req.on_decision = [dec_p](const PeerStopDecision& d) { dec_p->set_value(d); };
+        req.on_complete = [done_p](const PeerStopOutcome& o) { done_p->set_value(o); };
+        CHECK(h.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        CHECK(dec_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+        standby->stop();
+        standby.reset();
+        CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        const PeerStopOutcome stopped = done_f.get();
+        CHECK(stopped.completion == PeerStopCompletion::Stopped);
+    }
+    {
+        const auto snap = occupants->snapshot();
+        CHECK_EQ(snap.size(), std::size_t{1});
+        CHECK(snap[0].effective_participant.name == "Base");
+    }
+
+    // 4. Now Base is the last live ECU again: allow_run_end == false is rejected again, then
+    //    allow_run_end == true (Admin) succeeds cleanly.
+    {
+        auto done_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto done_f = done_p->get_future();
+        PeerStopRequest req;
+        req.participant = "Base";
+        req.connection_id = base_link->connection_id;
+        req.incarnation = base_link->incarnation;
+        req.allow_run_end = false;
+        req.on_complete = [done_p](const PeerStopOutcome& o) { done_p->set_value(o); };
+        CHECK(h.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        CHECK(done_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        CHECK(done_f.get().decision.rejection == PeerStopRejection::PermissionDenied);
+    }
+    {
+        auto dec_p = std::make_shared<std::promise<PeerStopDecision>>();
+        auto done_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto dec_f = dec_p->get_future();
+        auto done_f = done_p->get_future();
+        PeerStopRequest req;
+        req.participant = "Base";
+        req.connection_id = base_link->connection_id;
+        req.incarnation = base_link->incarnation;
+        req.allow_run_end = true;
+        req.on_decision = [dec_p](const PeerStopDecision& d) { dec_p->set_value(d); };
+        req.on_complete = [done_p](const PeerStopOutcome& o) { done_p->set_value(o); };
+        CHECK(h.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        CHECK(dec_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+        base->stop();
+        base.reset();
+        CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        CHECK(done_f.get().completion == PeerStopCompletion::Stopped);
+    }
+
+    finish_operator_stop_with_no_errors(h, watch_guard);
+    CHECK(occupants->snapshot().empty());
+    check_no_error_findings(h.outcome);
+}
+
+TEST_CASE(run_active_occupants_non_rpc_vs_rpc_reap_unconfirmed_and_runner_gate)
+{
+    const auto has_occupant = [](const std::vector<config::detail::ActiveOccupant>& snap, std::string_view name) {
+        return std::any_of(snap.begin(), snap.end(), [&](const config::detail::ActiveOccupant& o) {
+            return o.effective_participant.name == name;
+        });
+    };
+
+    // 1. Non-RPC contrast (RunParticipants): when enable_active_occupants() is never called,
+    //    active_occupants() remains null across start_children, begin_individual_start,
+    //    release_reaped_child, and end_children.
+    {
+        const TempDir dir("vsil_active_occupants_non_rpc_");
+        const CheckReport check =
+            make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby-ready"));
+        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                       static_cast<int>(scaled_timeout(15s).count()),
+                       static_cast<int>(scaled_timeout(15s).count()));
+        CHECK(h.participants.active_occupants() == nullptr);
+
+        auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base.get()}, "non_rpc_occupants");
+        CHECK(h.participants.active_occupants() == nullptr);
+
+        WatchThreadGuard watch_guard(h);
+
+        std::unique_ptr<InProcessEcu> standby;
+        const PeerStartOutcome started =
+            h.start_in_process_late_join("Standby", standby, /*emit_samples=*/true, "standby-ready");
+        CHECK(started.completion == PeerStartCompletion::Started);
+        CHECK(h.participants.active_occupants() == nullptr);
+
+        const PeerStopOutcome stopped =
+            h.stop_in_process_ecu(standby, "Standby", started.connection_id, started.incarnation);
+        CHECK(stopped.completion == PeerStopCompletion::Stopped);
+        CHECK(h.participants.active_occupants() == nullptr);
+
+        finish_operator_stop_with_no_errors(h, watch_guard);
+        base->stop();
+        CHECK(h.participants.active_occupants() == nullptr);
+        check_no_error_findings(h.outcome);
+    }
+
+    // 2. RPC contrast (reap_unconfirmed retention + end_children clear_all): once enabled,
+    //    initial and mid-run starts are recorded; when mid-run reap fails with
+    //    reap_unconfirmed == true, the slot is retained (not released) until end_children().
+    {
+        const TempDir dir("vsil_active_occupants_rpc_unconfirmed_");
+        const CheckReport check = make_base_standby_check(/*standby_required=*/false, helper_immediate_exit_cmd(3));
+        const int short_stop_ms = static_cast<int>(scaled_timeout(200ms).count());
+        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                       static_cast<int>(scaled_timeout(15s).count()), short_stop_ms);
+        CHECK(h.participants.active_occupants() == nullptr);
+        const std::shared_ptr<ActiveOccupantsTable> occupants = h.participants.enable_active_occupants();
+        CHECK(occupants != nullptr);
+        CHECK(h.participants.active_occupants() == occupants);
+        CHECK(occupants->snapshot().empty());
+
+        auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base.get()}, "rpc_unconfirmed_occupants");
+        {
+            const auto snap = occupants->snapshot();
+            CHECK_EQ(snap.size(), std::size_t{1});
+            CHECK(has_occupant(snap, "Base"));
+        }
+
+        auto hold_monitor_connected = std::make_shared<std::atomic<bool>>(false);
+        const vehicle_sil::detail::MonitorConnectedProbe monitor_probe =
+            [hold_monitor_connected](const std::string& who, bool real_connected) {
+                if (who == "Standby" && hold_monitor_connected->load(std::memory_order_acquire))
+                {
+                    return true;
+                }
+                return real_connected;
+            };
+        vehicle_sil::detail::set_monitor_connected_probe(&monitor_probe);
+        struct ResetMonitorProbe
+        {
+            ~ResetMonitorProbe() { vehicle_sil::detail::set_monitor_connected_probe(nullptr); }
+        } const reset_probe;
+
+        std::mutex snap_mu;
+        std::vector<config::detail::ActiveOccupant> snap_at_failure;
+        bool captured_snap = false;
+
+        WatchThreadGuard watch_guard(h);
+
+        auto dec_p = std::make_shared<std::promise<PeerStartDecision>>();
+        auto done_p = std::make_shared<std::promise<PeerStartOutcome>>();
+        auto dec_f = dec_p->get_future();
+        auto done_f = done_p->get_future();
+
+        PeerStartRequest req;
+        req.participant = "Standby";
+        req.on_decision = [hold_monitor_connected, dec_p](const PeerStartDecision& d) {
+            hold_monitor_connected->store(true, std::memory_order_release);
+            dec_p->set_value(d);
+        };
+        req.on_complete = [occupants, &snap_mu, &snap_at_failure, &captured_snap, done_p](const PeerStartOutcome& o) {
+            {
+                const std::lock_guard lock(snap_mu);
+                snap_at_failure = occupants->snapshot();
+                captured_snap = true;
+            }
+            done_p->set_value(o);
+        };
+        CHECK(h.controls.request_peer_start(std::move(req)).accepted_for_watch);
+        CHECK(dec_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+        CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        const PeerStartOutcome out = done_f.get();
+
+        watch_guard.join();
+        vehicle_sil::detail::set_monitor_connected_probe(nullptr);
+        base->stop();
+
+        CHECK(out.completion == PeerStartCompletion::Failed);
+        CHECK(out.reap_unconfirmed);
+        {
+            const std::lock_guard lock(snap_mu);
+            CHECK(captured_snap);
+            CHECK_EQ(snap_at_failure.size(), std::size_t{2});
+            CHECK(has_occupant(snap_at_failure, "Base"));
+            CHECK(has_occupant(snap_at_failure, "Standby"));
+        }
+        // After end_children() ran in watch_guard, all slots are cleared.
+        CHECK(occupants->snapshot().empty());
+    }
+
+    // 3. RPC contrast (clean reap release + mid-run start/stop + end_children): clean local
+    //    reap releases Standby's slot immediately; subsequent start records it; normal stop
+    //    releases it; end_children() clears Base.
+    {
+        const TempDir dir("vsil_active_occupants_rpc_clean_");
+        const CheckReport check =
+            make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby-ready"));
+        WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                       static_cast<int>(scaled_timeout(15s).count()),
+                       static_cast<int>(scaled_timeout(15s).count()));
+        const std::shared_ptr<ActiveOccupantsTable> occupants = h.participants.enable_active_occupants();
+        CHECK(occupants != nullptr);
+
+        auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+        h.start_initial_children_and_controller({base.get()}, "rpc_clean_occupants");
+        CHECK_EQ(occupants->snapshot().size(), std::size_t{1});
+
+        WatchThreadGuard watch_guard(h);
+
+        auto done_p = std::make_shared<std::promise<PeerStartOutcome>>();
+        auto done_f = done_p->get_future();
+        PeerStartRequest fail_req;
+        fail_req.participant = "Standby";
+        ParticipantConfig early_cfg = check.config->participants[1];
+        early_cfg.command = helper_immediate_exit_cmd(3);
+        fail_req.effective_participant = std::move(early_cfg);
+        fail_req.on_complete = [done_p](const PeerStartOutcome& o) { done_p->set_value(o); };
+        CHECK(h.controls.request_peer_start(std::move(fail_req)).accepted_for_watch);
+        CHECK(done_f.wait_for(scaled_timeout(15s)) == std::future_status::ready);
+        const PeerStartOutcome fail_out = done_f.get();
+        CHECK(fail_out.completion == PeerStartCompletion::Failed);
+        CHECK(!fail_out.reap_unconfirmed);
+        {
+            const auto snap = occupants->snapshot();
+            CHECK_EQ(snap.size(), std::size_t{1});
+            CHECK(has_occupant(snap, "Base"));
+            CHECK(!has_occupant(snap, "Standby"));
+        }
+
+        std::unique_ptr<InProcessEcu> standby_ok;
+        const PeerStartOutcome retry_out =
+            h.start_in_process_late_join("Standby", standby_ok, /*emit_samples=*/true, "standby-ready");
+        CHECK(retry_out.completion == PeerStartCompletion::Started);
+        {
+            const auto snap = occupants->snapshot();
+            CHECK_EQ(snap.size(), std::size_t{2});
+            CHECK(has_occupant(snap, "Base"));
+            CHECK(has_occupant(snap, "Standby"));
+        }
+
+        const PeerStopOutcome stopped =
+            h.stop_in_process_ecu(standby_ok, "Standby", retry_out.connection_id, retry_out.incarnation);
+        CHECK(stopped.completion == PeerStopCompletion::Stopped);
+        {
+            const auto snap = occupants->snapshot();
+            CHECK_EQ(snap.size(), std::size_t{1});
+            CHECK(has_occupant(snap, "Base"));
+            CHECK(!has_occupant(snap, "Standby"));
+        }
+
+        finish_operator_stop_with_no_errors(h, watch_guard);
+        base->stop();
+        CHECK(occupants->snapshot().empty());
+        check_no_error_findings(h.outcome);
+    }
+
+    // 4. Runner-level non-RPC vs RPC activation and post-run() rejection gate.
+    {
+        const TempDir dir("vsil_active_occupants_runner_gate_");
+        const CheckReport check =
+            make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby-ready"));
+        RunChoices choices;
+        RunLimits limits;
+
+        // 4a. Non-RPC Runner: active_occupants() stays null through prepare() and run(), and
+        //     enable_active_occupants() returns null once run() has started.
+        {
+            StopRequests stops;
+            RunControls controls(stops);
+            RunPlan plan = plan_run(check, nullptr, dir.path, choices, limits, /*control_server=*/false);
+            Runner runner(std::move(plan), RunObservers{}, nullptr, controls);
+            CHECK(runner.active_occupants() == nullptr);
+            CHECK(runner.prepare() != nullptr);
+            CHECK(runner.active_occupants() == nullptr);
+
+            ControlServerStart server;
+            server.error = "simulated server start failure";
+            static_cast<void>(runner.run(server));
+            CHECK(runner.active_occupants() == nullptr);
+            CHECK(runner.enable_active_occupants() == nullptr);
+            CHECK(runner.active_occupants() == nullptr);
+        }
+
+        // 4b. RPC Runner: enable_active_occupants() succeeds idempotently before run(), and
+        //     returns null once run() has started while active_occupants() retains the table.
+        {
+            StopRequests stops;
+            RunControls controls(stops);
+            RunPlan plan = plan_run(check, nullptr, dir.path, choices, limits, /*control_server=*/true);
+            Runner runner(std::move(plan), RunObservers{}, nullptr, controls);
+            CHECK(runner.active_occupants() == nullptr);
+            CHECK(runner.prepare() != nullptr);
+            const std::shared_ptr<ActiveOccupantsTable> occ = runner.enable_active_occupants();
+            CHECK(occ != nullptr);
+            CHECK(runner.active_occupants() == occ);
+            CHECK(runner.enable_active_occupants() == occ);
+
+            ControlServerStart server;
+            server.error = "simulated server start failure";
+            static_cast<void>(runner.run(server));
+            CHECK(runner.enable_active_occupants() == nullptr);
+            CHECK(runner.active_occupants() == occ);
+        }
+    }
 }

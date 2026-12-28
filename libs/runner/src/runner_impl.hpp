@@ -90,6 +90,18 @@ public:
     [[nodiscard]] bool timeline_open() const { return timeline_file_.is_open(); }
     [[nodiscard]] bool timeline_direct() const { return timeline_direct_; }
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const { return can_log_; }
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> enable_active_occupants()
+    {
+        if (run_started_)
+        {
+            return nullptr;
+        }
+        return participants_.enable_active_occupants();
+    }
+    [[nodiscard]] std::shared_ptr<ActiveOccupantsTable> active_occupants() const
+    {
+        return participants_.active_occupants();
+    }
     std::string write_timeline(const std::string& text);
     [[nodiscard]] can_log::CanLogWriteResult write_can_log();
     void discard_timeline();
@@ -132,6 +144,7 @@ private:
     RunStart start_;
     RunWatch watch_;
     bool prepared_ = false;     ///< prepare() got through: run() goes on
+    bool run_started_ = false;  ///< run() entered: rejects late enable_active_occupants()
     int interrupts_at_end_ = 0; ///< ctx_.interrupts() when the simulation had ended
     std::ofstream timeline_file_; ///< run --timeline: open from open_timeline() to write_timeline(); the main thread's
     std::filesystem::path timeline_staging_path_{}; ///< unique sibling staging file when writing a regular timeline file

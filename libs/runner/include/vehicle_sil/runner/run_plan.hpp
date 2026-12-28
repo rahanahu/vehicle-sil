@@ -194,6 +194,8 @@ struct RunPlan
     std::uint64_t can_max_bytes = 0;
     /// Opt-in dynamic scenario execution (RunChoices::allow_scenarios).
     bool allow_scenarios = false;
+    /// True when RunChoices::samples requested every-step sampling for all virtual-time participants.
+    bool sample_every_step_all = false;
     /// Opt-in live CAN event streaming (RunChoices::live_can).
     bool live_can = false;
     /// True when a control server is attached (RunHost::control or lent RunLent::control_endpoint).

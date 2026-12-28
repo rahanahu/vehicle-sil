@@ -294,6 +294,10 @@ public:
             reply->set_vehicle_sil(vehicle_sil::version());
             reply->set_run(options_.run);
             reply->add_features("bound-write-v1");
+            if (options_.peer_control != nullptr)
+            {
+                reply->add_features("peer-control-v1");
+            }
             return grpc::Status::OK;
         });
     }
@@ -764,6 +768,167 @@ public:
                 return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "no disconnected peer " + request->peer());
             }
             return grpc::Status::OK;
+        });
+    }
+
+    static grpc::Status permission_denied_status(grpc::ServerContext* context, const PermissionDenied& e)
+    {
+        if (context != nullptr && !e.reason().empty() &&
+            e.reason().find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+        {
+            context->AddTrailingMetadata(kRefusalReasonKey, e.reason());
+        }
+        return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, e.what());
+    }
+
+    grpc::Status StartPeer(grpc::ServerContext* context, const v1::StartPeerRequest* request,
+                           v1::StartPeerReply* reply) override
+    {
+        return guarded(context, "StartPeer", [&](const Call& call) -> grpc::Status {
+            const std::string what =
+                (!request->peer().empty() && request->peer().size() <= kMaxWriteTargetStringBytes)
+                    ? "start peer " + request->peer()
+                    : std::string("start a peer");
+            if (!options_.peer_control)
+            {
+                audit(call, what, "refused (not supported)");
+                return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                                    "this server does not support individual peer control");
+            }
+            control_grpc::StartPeerRequest req;
+            std::string parse_error;
+            if (!detail::from_proto(*request, req, options_.max_writes_per_request, kMaxWriteTargetStringBytes,
+                                    &parse_error))
+            {
+                audit(call, what, "refused (" + parse_error + ")");
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, parse_error);
+            }
+            const auto waiting = enter_waiting();
+            if (!waiting)
+            {
+                audit(call, what, "refused (too many waiting calls)");
+                return too_many_waiting();
+            }
+            const auto timeout = request->timeout_ms() == 0
+                                     ? options_.max_wait
+                                     : std::min(options_.max_wait, std::chrono::milliseconds(request->timeout_ms()));
+            PeerOpContext op_ctx;
+            op_ctx.deadline = std::chrono::steady_clock::now() + timeout;
+            op_ctx.is_cancelled = [context, this] {
+                return context->IsCancelled() || stopping_.load(std::memory_order_acquire);
+            };
+            try
+            {
+                const StartPeerResult result = options_.peer_control->start_peer(req, op_ctx);
+                if (result.status == PeerOpStatus::TimedOut)
+                {
+                    const std::string msg =
+                        result.detail.empty() ? std::string("peer start did not finish in time") : result.detail;
+                    audit(call, what, "timed out");
+                    return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, msg);
+                }
+                if (result.status == PeerOpStatus::Cancelled)
+                {
+                    const std::string msg =
+                        result.detail.empty() ? std::string("peer start was cancelled") : result.detail;
+                    audit(call, what, "cancelled");
+                    return grpc::Status(grpc::StatusCode::CANCELLED, msg);
+                }
+                detail::to_proto(result, *reply);
+                audit(call, what, "ok (conn " + std::to_string(result.connection_id) + ")");
+                return grpc::Status::OK;
+            }
+            catch (const PermissionDenied& e)
+            {
+                audit(call, what, e.what());
+                return permission_denied_status(context, e);
+            }
+            catch (const Refused& e)
+            {
+                audit(call, what, e.what());
+                return refused_status(context, e);
+            }
+            catch (const std::exception& e)
+            {
+                audit(call, what, e.what());
+                return error_status(e);
+            }
+        });
+    }
+
+    grpc::Status StopPeer(grpc::ServerContext* context, const v1::StopPeerRequest* request,
+                          v1::StopPeerReply* reply) override
+    {
+        return guarded(context, "StopPeer", [&](const Call& call) -> grpc::Status {
+            const std::string what =
+                (request->has_target() && !request->target().peer().empty() &&
+                 request->target().peer().size() <= kMaxWriteTargetStringBytes)
+                    ? "stop peer " + request->target().peer()
+                    : std::string("stop a peer");
+            if (!options_.peer_control)
+            {
+                audit(call, what, "refused (not supported)");
+                return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                                    "this server does not support individual peer control");
+            }
+            control_grpc::StopPeerRequest req;
+            std::string parse_error;
+            if (!detail::from_proto(*request, req, kMaxWriteTargetStringBytes, &parse_error))
+            {
+                audit(call, what, "refused (" + parse_error + ")");
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, parse_error);
+            }
+            req.allow_run_end = allows(call.who, Role::Admin);
+            const auto waiting = enter_waiting();
+            if (!waiting)
+            {
+                audit(call, what, "refused (too many waiting calls)");
+                return too_many_waiting();
+            }
+            const auto timeout = request->timeout_ms() == 0
+                                     ? options_.max_wait
+                                     : std::min(options_.max_wait, std::chrono::milliseconds(request->timeout_ms()));
+            PeerOpContext op_ctx;
+            op_ctx.deadline = std::chrono::steady_clock::now() + timeout;
+            op_ctx.is_cancelled = [context, this] {
+                return context->IsCancelled() || stopping_.load(std::memory_order_acquire);
+            };
+            try
+            {
+                const StopPeerResult result = options_.peer_control->stop_peer(req, op_ctx);
+                if (result.status == PeerOpStatus::TimedOut)
+                {
+                    const std::string msg =
+                        result.detail.empty() ? std::string("peer stop did not finish in time") : result.detail;
+                    audit(call, what, "timed out");
+                    return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, msg);
+                }
+                if (result.status == PeerOpStatus::Cancelled)
+                {
+                    const std::string msg =
+                        result.detail.empty() ? std::string("peer stop was cancelled") : result.detail;
+                    audit(call, what, "cancelled");
+                    return grpc::Status(grpc::StatusCode::CANCELLED, msg);
+                }
+                detail::to_proto(result, *reply);
+                audit(call, what, result.forced ? "forced" : "ok");
+                return grpc::Status::OK;
+            }
+            catch (const PermissionDenied& e)
+            {
+                audit(call, what, e.what());
+                return permission_denied_status(context, e);
+            }
+            catch (const Refused& e)
+            {
+                audit(call, what, e.what());
+                return refused_status(context, e);
+            }
+            catch (const std::exception& e)
+            {
+                audit(call, what, e.what());
+                return error_status(e);
+            }
         });
     }
 

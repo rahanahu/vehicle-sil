@@ -665,8 +665,9 @@ This layer is built only with `VEHICLE_SIL_BUILD_CONTROL_SERVER` (default OFF). 
 
 ### Service
 
-- The only service is `ControlService`, for clients (peer list, values, reading time and values together, writes, operation results and waiting, subscriptions, forgetting peers, time control).
-- `Ping` advertises server capabilities in `PingReply.features` (including `"bound-write-v1"` when `WriteBound` and target-bound `Write` enforcement are active).
+- The only service is `ControlService`, for clients (peer list, values, reading time and values together, writes, operation results and waiting, subscriptions, forgetting peers, individual peer start/stop, time control).
+- `Ping` advertises server capabilities in `PingReply.features` (including `"bound-write-v1"` when `WriteBound` and target-bound `Write` enforcement are active, and `"peer-control-v1"` when `ServerOptions::peer_control` is attached).
+- `StartPeer` and `StopPeer` delegate to the optional `control_grpc::PeerControl` backend (`ServerOptions::peer_control`), kept separate from `TimeControl` so time operations remain non-blocking. Both RPCs require `Role::Operator` (`Effect::Write`, audited on every path including validation errors and unavailable backend), consume a `max_waiting_calls` slot, bound `timeout_ms` by `max_wait`, and pass `PeerOpContext` (`deadline`, `is_cancelled`) to the backend. `StopPeer` sets `allow_run_end = allows(who, Role::Admin)` so stopping the last live virtual ECU under a time-locked run (which would end the run instead of entering 0-ECU pause) is revalidated on intake in `RunWatch` and refused for `Operator` with `PERMISSION_DENIED` and trailing metadata `vehicle-sil-reason: admin-required` (`control_grpc::PermissionDenied`), while global `Stop` remains `Role::Admin` (`Effect::End`).
 - `WriteBound` and `Write` share one admission handler that always routes through `Hub::admit_bound_targets()` + `Hub::flush_admitted()` using per-peer `WriteRequest.targets` (`peer`, `incarnation`, `connection_id`), with zero fallback by peer name. Empty or duplicate `WriteTarget.peer`, more than `max_writes_per_request` targets, or `peer`/`incarnation` exceeding 256 bytes are rejected with `INVALID_ARGUMENT`; missing, zero, empty-incarnation, or stale targets settle only those peers as `TARGET_STATUS_INVALID` (`applied_writes = 0`, zero sends). `WriteReply` echoes `seq`, `accepted_at_ns`, and the immediate post-intake `Operation` snapshot (`operation`, distinguishing `Sent`/`Queued` from immediate `Invalid`/`Busy`). `accepted_at_ns` is the runner virtual time observed in the same serialized admission step (`write_admit_mutex_`) as `seq` allocation when time control is available (monotonic non-decreasing with `seq` across concurrent gRPC writes; best-effort observation, not a strict manual-write application deadline). Lock hierarchy: `write_admit_mutex_` -> `TimeCommands::mutex` (acquired and released) -> `Hub::mutex_` (acquired and released); `TimeCommands::mutex` and `Hub::mutex_` remain disjoint, and `Hub::flush_admitted()` / `AgentLink::send()` runs strictly outside `write_admit_mutex_`.
 - `GetValuesReply` carries `connection_id` alongside `incarnation` when live values are present (0 otherwise).
 - Agents do not connect over gRPC (the Hub-side transport is `HubTransport`, which the code that uses the Server attaches).
@@ -805,8 +806,8 @@ The roles are ordered viewer < operator < admin. Each role can do everything the
 | Role | Can |
 |---|---|
 | viewer | Read: the list, values, operations, subscriptions, time, time and values together |
-| operator | Change: writes, pause, resume, step, speed, forgetting peers |
-| admin | Stop |
+| operator | Change: writes, pause, resume, step, speed, forgetting peers, individual `StartPeer` and `StopPeer` |
+| admin | Global `Stop` (`Effect::End`), and run-ending last-ECU `StopPeer` under a time-locked run |
 
 - A viewer can read values, schemas, events and operations (including the credential name and origin of whoever wrote).
 - The role each RPC needs, and whether it is audited, are in one table in the Server (`rpc_rules()`). Each RPC is authorized through that table before it runs.
@@ -972,7 +973,7 @@ The run passes `detach()` how the simulation ended (a clause such as `it was abo
 - The launcher does not wait for clients.
 - No thread in `run_file()` waits for gRPC. The gRPC threads take only short locks: those of `TimeCommands`, the Hub and the gate.
 - `shutdown()` tells waiting calls and subscriptions to end (they check every 200 ms and every 100 ms respectively), stops the gRPC Server with a deadline of at most 2 s, and then stops and joins `SimulationMonitor` so it no longer reads `TimeControl`.
-- `ControlEndpoint::end()` calls `shutdown()` and detaches `LaunchTimeControl` from the run's `TimeCommands` and `StopRequests` (clearing `set_on_detach({})`), so `RunReport::ended_control_server` holds no references to `RunControls` and does not depend on destruction order.
+- `ControlEndpoint::end()` detaches any attached `PeerControlOps` (`clear_peer_control()` / `PeerControlOps::detach()`, waking in-flight `StartPeer`/`StopPeer` RPCs without waiting for `--describe` or child exit), then calls `shutdown()` and detaches `LaunchTimeControl` from the run's `TimeCommands` and `StopRequests` (clearing `set_on_detach({})`), so `RunReport::ended_control_server` holds no references to `RunControls` and does not depend on destruction order.
 - `WaitOperation` returns when the end of the Agent's connection (`Hub::agent_ended()`) settles the operation.
 
 ### Launcher authentication
