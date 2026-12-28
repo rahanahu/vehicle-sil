@@ -38,6 +38,8 @@ export function sameOptionalPeerTarget(
 export interface StatusPinTracker extends RunInputLifetime {
   readonly client: Front;
   readonly onChange: (listener: () => void) => () => void;
+  /** Revalidates active pins against non-status sources (e.g. controls, scenario, session, or per-peer op state). */
+  readonly notify: () => void;
   readonly stop: () => void;
 }
 
@@ -62,6 +64,7 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
         listeners.delete(listener);
       };
     },
+    notify,
     stop(): void {
       listeners.clear();
       stopStatus();

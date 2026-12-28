@@ -656,4 +656,607 @@ describe('<vsil-peer-controls>', () => {
       peerTarget: { incarnation: 'sb-1', connection_id: 4 },
     });
   });
+
+  it('invalidates pointer and Space presses held across intervening scenario-running, participant starting->ended, and same-peer opTracker transitions while preserving presses across unrelated peer updates', async () => {
+    const front = fakeFront();
+    const partView = (name: string, state: string) => ({
+      name,
+      state,
+      required: true,
+      pid: state === 'joined' ? 1 : null,
+      exitCode: null,
+      signal: null,
+      failure: null,
+      message: null,
+      stopRequested: false,
+      omittedFields: [],
+      controlLink: null,
+      manual: false,
+      commandLine: null,
+      workingDirectory: null,
+      environment: {},
+    });
+    const setParticipants = (participants: readonly Record<string, unknown>[]) => {
+      front.cells.status.patch({
+        link: 'online',
+        run: 'running',
+        run_id: '1',
+        target: { instance: 'inst-1', run_id: '1' },
+      });
+      front.cells.session.set({
+        id: '1',
+        state: 'running',
+        launcher: {
+          running: true,
+          mode: 'cold',
+          processAlive: true,
+          exitCode: null,
+          signal: null,
+          silentSeconds: null,
+        },
+        participants,
+        check: null,
+        stopRequests: 0,
+        result: null,
+        lastCommand: null,
+        launcherState: { paused: false, paused_at_ns: null, time_epoch: 1, holding: false },
+      } as unknown as SessionView);
+    };
+
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
+    setLivePeers(front, [
+      {
+        name: 'Brake',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'inc-1',
+        connection_id: 2,
+        variables: [],
+      },
+      {
+        name: 'Engine',
+        connected: false,
+        step0_eligible: true,
+        variables: [],
+      },
+    ]);
+
+    const el = document.createElement('vsil-peer-controls');
+    scope(front).append(el);
+    await settle();
+
+    const brakeBtn = el.querySelector<HTMLButtonElement>(
+      'li.vsil-peer-row[data-peer="Brake"] button.vsil-peer-toggle',
+    )!;
+    const engineBtn = el.querySelector<HTMLButtonElement>(
+      'li.vsil-peer-row[data-peer="Engine"] button.vsil-peer-toggle',
+    )!;
+    expect(brakeBtn.textContent).toBe('Stop');
+    expect(engineBtn.textContent).toBe('Start');
+
+    // 1. Pointer held on Stop across scenario-running -> back to same Stop -> 0 POSTs.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
+    );
+    front.cells.controls.patch({ write: refused('scenario-running', 'scenario is running') });
+    expect(brakeBtn.disabled).toBe(true);
+    front.cells.controls.patch({ write: ok() });
+    expect(brakeBtn.disabled).toBe(false);
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
+    );
+    await settle();
+    expect(front.spies.stopPeer).not.toHaveBeenCalled();
+
+    // 2. Space held on Stop across scenario-running -> back to same Stop -> 0 POSTs.
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    front.cells.scenario.set({
+      file: 's.yaml',
+      name: 's',
+      status: 'running',
+      handed_over: false,
+      over_at_ms: null,
+      steps: [],
+    });
+    expect(brakeBtn.disabled).toBe(true);
+    front.cells.scenario.set(null);
+    expect(brakeBtn.disabled).toBe(false);
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await settle();
+    expect(front.spies.stopPeer).not.toHaveBeenCalled();
+
+    // 3. Unrelated peer (Engine) transitions while holding pointer/Space on Brake Stop -> Brake press stays valid (1 POST each).
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 2, bubbles: true }),
+    );
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'starting')]);
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 2, bubbles: true }),
+    );
+    await settle();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
+
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    const engineStartDef = deferred<PeerStartResult>();
+    front.spies.startPeer.mockImplementationOnce(() => engineStartDef.promise);
+    engineBtn.click();
+    engineStartDef.resolve({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Engine',
+      connection_id: 3,
+      incarnation: 'eng-1',
+    });
+    await settle();
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await settle();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(2);
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+
+    // 4. Start held via pointer and Space across participant starting -> ended -> same Start -> 0 POSTs; fresh -> 1 POST.
+    engineBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
+    );
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'starting')]);
+    expect(engineBtn.disabled).toBe(true);
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
+    expect(engineBtn.disabled).toBe(false);
+    engineBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
+    );
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+
+    engineBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'starting')]);
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
+    engineBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    engineBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+
+    // Fresh Start press succeeds (1 POST).
+    engineBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 4, bubbles: true }),
+    );
+    engineBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 4, bubbles: true }),
+    );
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
+
+    // 5. Same-peer opTracker busy round-trip while Space is held invalidates release -> 0 extra POSTs; fresh -> 1 POST.
+    const inFlight = deferred<PeerStartResult>();
+    front.spies.startPeer.mockImplementationOnce(() => inFlight.promise);
+    engineBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    engineBtn.click();
+    expect(engineBtn.disabled).toBe(true);
+    inFlight.resolve({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Engine',
+      connection_id: 4,
+      incarnation: 'eng-2',
+    });
+    await settle();
+    expect(engineBtn.disabled).toBe(false);
+    engineBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    engineBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(3);
+
+    engineBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    engineBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    engineBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(4);
+  });
+
+  it('clears restart mode, explicit inputs, and local errors across Run 1 -> Run 2 boundaries (both auto direct switch and explicit peer across ended) while preserving them on same-run notifications', async () => {
+    const front = fakeFront();
+    setRunningSession(front, '1');
+    setLivePeers(
+      front,
+      [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }],
+      '1',
+    );
+
+    const autoEl = document.createElement('vsil-peer-controls');
+    const pinnedEl = document.createElement('vsil-peer-controls');
+    pinnedEl.peer = 'Brake';
+    scope(front).append(autoEl, pinnedEl);
+    await settle();
+
+    const autoMode = autoEl.querySelector<HTMLSelectElement>('select.vsil-peer-mode')!;
+    const autoInput = autoEl.querySelector<HTMLInputElement>('input.vsil-peer-inputs')!;
+    const autoBtn = autoEl.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+
+    const pinnedMode = pinnedEl.querySelector<HTMLSelectElement>('select.vsil-peer-mode')!;
+    const pinnedInput = pinnedEl.querySelector<HTMLInputElement>('input.vsil-peer-inputs')!;
+    const pinnedBtn = pinnedEl.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+
+    // Enter explicit inputs in Run 1 on both elements, plus trigger a local parse error on pinnedEl.
+    autoMode.value = 'explicit';
+    autoMode.dispatchEvent(new Event('change', { bubbles: true }));
+    autoInput.value = 'voltage=22';
+    autoInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    pinnedMode.value = 'explicit';
+    pinnedMode.dispatchEvent(new Event('change', { bubbles: true }));
+    pinnedInput.value = 'bad_entry';
+    pinnedInput.dispatchEvent(new Event('input', { bubbles: true }));
+    pinnedBtn.click();
+    await settle();
+    expect(pinnedEl.querySelector('.vsil-note')!.textContent).toContain('variable=value');
+
+    // Same-run notifications (pause/resume, reconnect, controls, peer update) must NOT lose inputs or local error.
+    front.cells.status.patch({ run: 'paused' });
+    front.cells.status.patch({ link: 'offline' });
+    front.cells.status.patch({ link: 'connecting', target: null });
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      target: { instance: 'inst-1', run_id: '1' },
+    });
+    front.cells.controls.patch({ write: refused('scenario-running', 'scenario is running') });
+    front.cells.controls.patch({ write: ok() });
+    setLivePeers(
+      front,
+      [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }],
+      '1',
+    );
+    await settle();
+
+    expect(autoMode.value).toBe('explicit');
+    expect(autoInput.value).toBe('voltage=22');
+    expect(autoInput.hidden).toBe(false);
+    expect(pinnedMode.value).toBe('explicit');
+    expect(pinnedInput.value).toBe('bad_entry');
+    expect(pinnedEl.querySelector('.vsil-note')!.textContent).toContain('variable=value');
+
+    // Direct Run 1 -> Run 2 switch (auto mode keeps same-name Brake row across runs): clears inputs & localError.
+    setRunningSession(front, '2');
+    setLivePeers(
+      front,
+      [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }],
+      '2',
+    );
+    await settle();
+
+    expect(autoMode.value).toBe('reset');
+    expect(autoInput.value).toBe('');
+    expect(autoInput.hidden).toBe(true);
+    expect(pinnedMode.value).toBe('reset');
+    expect(pinnedInput.value).toBe('');
+    expect(pinnedInput.hidden).toBe(true);
+    expect(pinnedEl.querySelector('.vsil-note')!.textContent).toBe('');
+
+    autoBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+    expect(front.spies.startPeer).toHaveBeenLastCalledWith('Brake', {
+      target: { instance: 'inst-1', run_id: '2' },
+    });
+
+    // Explicit peer="Brake" with Run 2 -> ended -> Run 3: voltage=99 must be discarded at Run end.
+    pinnedMode.value = 'explicit';
+    pinnedMode.dispatchEvent(new Event('change', { bubbles: true }));
+    pinnedInput.value = 'voltage=99';
+    pinnedInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle();
+
+    front.cells.status.patch({ run: 'ended', run_id: '2', target: null });
+    front.cells.session.set({
+      id: '2',
+      state: 'ended',
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: 0,
+        signal: null,
+        silentSeconds: null,
+      },
+      participants: [],
+      check: null,
+      stopRequests: 0,
+      result: { end: 'completed', ok: true, result: 'passed', message: 'ok', scenario: null },
+      lastCommand: null,
+      launcherState: null,
+    } as unknown as SessionView);
+    await settle();
+
+    expect(pinnedMode.value).toBe('reset');
+    expect(pinnedInput.value).toBe('');
+    expect(pinnedInput.hidden).toBe(true);
+
+    setRunningSession(front, '3');
+    setLivePeers(
+      front,
+      [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }],
+      '3',
+    );
+    await settle();
+
+    pinnedBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
+    expect(front.spies.startPeer).toHaveBeenLastCalledWith('Brake', {
+      target: { instance: 'inst-1', run_id: '3' },
+    });
+  });
+
+  it('blocks explicit peer buttons for known ineligible peers while keeping standby ECUs operable, and retains auto 504/409 diagnostics as non-operable when control_link becomes not_offered', async () => {
+    const front = fakeFront();
+    const checkParticipant = (name: string, extra: Record<string, unknown> = {}) => {
+      const raw = {
+        name,
+        enabled: true,
+        manual: false,
+        role: 'ecu',
+        status: 'ok',
+        describe: true,
+        command: [`/ecu/${name.toLowerCase()}`],
+        control: null,
+        ...extra,
+      };
+      return {
+        name,
+        line: 1,
+        required: true,
+        enabled: raw.enabled,
+        manual: raw.manual,
+        step_ms: 10,
+        status: raw.status,
+        variables: [],
+        control: null,
+        role: raw.role,
+        raw,
+      };
+    };
+    const partView = (name: string, extra: Record<string, unknown> = {}) => ({
+      name,
+      state: 'ended',
+      required: true,
+      pid: null,
+      exitCode: null,
+      signal: null,
+      failure: null,
+      message: null,
+      stopRequested: false,
+      omittedFields: [],
+      controlLink: null,
+      manual: false,
+      commandLine: null,
+      workingDirectory: null,
+      environment: {},
+      ...extra,
+    });
+
+    const check = {
+      file: 'sim.yaml',
+      result: 'passed',
+      errors: 0,
+      warnings: 0,
+      notes: 0,
+      stop_at_ms: null,
+      participants: [
+        checkParticipant('Standby', { enabled: false, status: 'disabled' }),
+        checkParticipant('RetryEcu'),
+        checkParticipant('Peer504'),
+        checkParticipant('Peer409'),
+        checkParticipant('ManualEcu', { manual: true }),
+        checkParticipant('BridgePeer', { role: 'bridge' }),
+      ],
+      networks: [],
+      findings: [],
+      scenario: null,
+      raw: {},
+    };
+
+    const setSessionParticipants = (participants: readonly Record<string, unknown>[]) => {
+      front.cells.status.patch({
+        link: 'online',
+        run: 'running',
+        run_id: '1',
+        target: { instance: 'inst-1', run_id: '1' },
+      });
+      front.cells.session.set({
+        id: '1',
+        state: 'running',
+        launcher: {
+          running: true,
+          mode: 'cold',
+          processAlive: true,
+          exitCode: null,
+          signal: null,
+          silentSeconds: null,
+        },
+        participants,
+        check,
+        stopRequests: 0,
+        result: null,
+        lastCommand: null,
+        launcherState: { paused: false, paused_at_ns: null, time_epoch: 1, holding: false },
+      } as unknown as SessionView);
+    };
+
+    const baseParticipants = [
+      partView('Standby', { state: 'disabled' }),
+      partView('RetryEcu', { state: 'ended' }),
+      partView('Peer504', { state: 'ended' }),
+      partView('Peer409', { state: 'ended' }),
+      partView('ManualEcu', { state: 'manual', manual: true }),
+      partView('BridgePeer', { state: 'joined', pid: 2 }),
+    ];
+    setSessionParticipants(baseParticipants);
+    setLivePeers(front, [
+      {
+        name: 'SimulationController',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'sim-1',
+        connection_id: 1,
+        variables: [],
+      },
+      {
+        name: 'BridgePeer',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'br-1',
+        connection_id: 2,
+        variables: [],
+      },
+      {
+        name: 'Peer409',
+        connected: false,
+        step0_eligible: true,
+        variables: [],
+      },
+    ]);
+
+    const manualEl = document.createElement('vsil-peer-controls');
+    manualEl.peer = 'ManualEcu';
+    const bridgeEl = document.createElement('vsil-peer-controls');
+    bridgeEl.peer = 'BridgePeer';
+    const simCtrlEl = document.createElement('vsil-peer-controls');
+    simCtrlEl.peer = 'SimulationController';
+    const standbyEl = document.createElement('vsil-peer-controls');
+    standbyEl.peer = 'Standby';
+    const autoEl = document.createElement('vsil-peer-controls');
+    scope(front).append(manualEl, bridgeEl, simCtrlEl, standbyEl, autoEl);
+    await settle();
+
+    // Known ineligible explicit peers must be disabled and send 0 POSTs.
+    for (const ineligible of [manualEl, bridgeEl, simCtrlEl]) {
+      const btn = ineligible.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+      const mode = ineligible.querySelector<HTMLSelectElement>('select.vsil-peer-mode')!;
+      expect(btn.disabled).toBe(true);
+      expect(btn.getAttribute('aria-disabled')).toBe('true');
+      expect(btn.dataset['action']).toBe('none');
+      expect(mode.disabled).toBe(true);
+      btn.click();
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 9, bubbles: true }),
+      );
+      btn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 9, bubbles: true }),
+      );
+    }
+    await settle();
+    expect(front.spies.startPeer).not.toHaveBeenCalled();
+    expect(front.spies.stopPeer).not.toHaveBeenCalled();
+
+    // Standby ECU explicit peer remains operable.
+    const standbyBtn = standbyEl.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    expect(standbyBtn.disabled).toBe(false);
+    expect(standbyBtn.dataset['action']).toBe('start');
+    standbyBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+    expect(front.spies.startPeer).toHaveBeenLastCalledWith('Standby', {
+      target: { instance: 'inst-1', run_id: '1' },
+    });
+
+    // Auto mode: 504 (unknown) then control_link becomes not_offered -> diagnostic stays visible, button disabled (0 POSTs).
+    const row504 = autoEl.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Peer504"]')!;
+    const btn504 = row504.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    front.spies.startPeer.mockRejectedValueOnce(
+      new ActionError('peer-start-timeout', 'peer start timed out', 'unknown'),
+    );
+    btn504.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
+
+    setSessionParticipants(
+      baseParticipants.map((p) =>
+        p.name === 'Peer504'
+          ? {
+              ...p,
+              controlLink: {
+                state: 'not_offered',
+                variables: null,
+                version: null,
+                late_messages: null,
+              },
+            }
+          : p,
+      ),
+    );
+    await settle();
+    const keptRow504 = autoEl.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Peer504"]');
+    expect(keptRow504).not.toBeNull();
+    const note504 = keptRow504!.querySelector<HTMLElement>('.vsil-note')!;
+    expect(note504.hidden).toBe(false);
+    expect(note504.textContent).toContain('Outcome unknown:');
+    expect(note504.textContent).toContain('peer start timed out');
+    expect(btn504.disabled).toBe(true);
+    expect(btn504.dataset['action']).toBe('none');
+    btn504.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
+
+    // Auto mode: 409 (refused) then control_link becomes not_offered (even with disconnected entry in variables.peers)
+    // -> diagnostic stays visible, button disabled (0 POSTs).
+    const row409 = autoEl.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Peer409"]')!;
+    const btn409 = row409.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    front.spies.startPeer.mockRejectedValueOnce(
+      new ActionError('already-active', 'peer already active', 'refused'),
+    );
+    btn409.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(3);
+
+    setSessionParticipants(
+      baseParticipants.map((p) =>
+        p.name === 'Peer409'
+          ? {
+              ...p,
+              controlLink: {
+                state: 'not_offered',
+                variables: null,
+                version: null,
+                late_messages: null,
+              },
+            }
+          : p,
+      ),
+    );
+    await settle();
+    const keptRow409 = autoEl.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Peer409"]');
+    expect(keptRow409).not.toBeNull();
+    const note409 = keptRow409!.querySelector<HTMLElement>('.vsil-note')!;
+    expect(note409.hidden).toBe(false);
+    expect(note409.textContent).toContain('peer already active');
+    expect(note409.textContent).not.toContain('Outcome unknown:');
+    expect(btn409.disabled).toBe(true);
+    expect(btn409.dataset['action']).toBe('none');
+    btn409.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(3);
+
+    // Controllable peer retains HTTP-only spam suppression and immediate post-response manual retry (0 auto-retries).
+    const retryRow = autoEl.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="RetryEcu"]')!;
+    const retryBtn = retryRow.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    const retryDef = deferred<PeerStartResult>();
+    front.spies.startPeer.mockImplementationOnce(() => retryDef.promise);
+    retryBtn.click();
+    retryBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(4);
+    expect(retryBtn.disabled).toBe(true);
+
+    retryDef.reject(new ActionError('already-active', 'temporary conflict', 'refused'));
+    await settle();
+    expect(retryBtn.disabled).toBe(false);
+    expect(retryRow.querySelector('.vsil-note')!.textContent).toContain('temporary conflict');
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(4);
+
+    retryBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(5);
+  });
 });
