@@ -531,6 +531,8 @@ class FakeRuntime:
             await self.start_gate.wait()
         if self.start_error is not None:
             raise self.start_error
+        if spec.on_run_write is not None:
+            spec.on_run_write()
         self._next_pid += 1
         run = FakeRun(spec, pid=self._next_pid, on_done=self._active.discard)
         self.runs.append(run)

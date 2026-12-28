@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from . import control
 from .allowed import Facts
@@ -18,6 +18,9 @@ from .runtime_handle import LauncherRuntime, RunHandle
 from .session import Session, now_iso
 from .timelines import Timelines
 from .variables import Variables
+
+if TYPE_CHECKING:
+    from .xl_launch import XlBridgePlan
 
 MAX_LINE = 16 * 1024 * 1024  # one line of the launcher's events (a check with many variables is long)
 
@@ -41,6 +44,7 @@ class Run:
     recording: Recording = field(default_factory=Recording)  # the applied writes made through this server
     timeline: Path | None = None  # the file the launcher writes the scenario's timeline to (--timeline)
     preflight_timing: dict = field(default_factory=dict)
+    xl_plan: XlBridgePlan | None = None  # reserved XL channels awaiting this handle's final result report
 
     @property
     def can(self) -> CanTraceStore:
@@ -73,6 +77,8 @@ class _RunSinkHost(Protocol):
 
     def _wake_can(self) -> None: ...
 
+    def _on_run_result_for_xl(self, run: Run, event: dict) -> None: ...
+
 
 class _RunSink:
     """Routes runtime lifecycle callbacks for one run to RunManager, Session, Variables, and Hub."""
@@ -85,6 +91,8 @@ class _RunSink:
 
     def on_stdout_event(self, event: dict, size: int) -> None:
         run = self._run
+        if event.get("event") == "result":
+            self._runs._on_run_result_for_xl(run, event)
         if run.session.discarded:
             return
         self._runs.relay_event(run.session, event, size, run)

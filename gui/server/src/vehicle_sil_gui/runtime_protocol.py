@@ -5,7 +5,7 @@ Contains only deterministic data structures and functions with no asyncio, lock,
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import copy
 from dataclasses import dataclass
 import os
@@ -69,6 +69,7 @@ class RunSpec:
     peer: str | None = None
     initial_inputs: Mapping[str, bool | int | float] | None = None
     requires_expect_xl: bool = False  # the request pins the selected XL channels
+    on_run_write: Callable[[], None] | None = None  # fired immediately before writing `run` to stdin
 
 
 def pre_launch_hot_guard(

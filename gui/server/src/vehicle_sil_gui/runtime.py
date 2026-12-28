@@ -675,6 +675,8 @@ class ServeRuntime:
             designate_gui=gui_credentials and "gui-operator-v1" in features,
         )
         resident.pending_run = handle
+        if spec.on_run_write is not None:
+            spec.on_run_write()
         try:
             resident.proc.stdin.write(payload)
         except (BrokenPipeError, ConnectionResetError, RuntimeError, OSError) as exc:

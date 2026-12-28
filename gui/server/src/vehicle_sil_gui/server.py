@@ -51,6 +51,7 @@ from .timelines import PAGE_FILES, read_page_file
 from .ws_gateway import WsGateway, same_secret
 
 if TYPE_CHECKING:
+    from .direct_xl import DirectXlOwner
     from .launcher import Launcher
     from .runtime import LauncherRuntime
     from .source import Source
@@ -489,6 +490,7 @@ class Options:
     auth: bool = True  # require token authentication on HTTP API and WebSocket (not --no-auth)
     check_runner: CheckRunner | None = None  # injectable stand-in for `check --json` subprocesses in tests
     can_codec_registry_factory: Callable[[], Any] | None = None  # injectable factory for CanCodecService tests
+    xl_owner: DirectXlOwner | None = None  # shared Vector XL reservation owner (created per instance if omitted)
 
 
 def _test_source_factory(source: Callable[..., Source]) -> control.SourceFactory:
@@ -555,6 +557,7 @@ class GuiServer:
             save=options.save,
             command_changes_allowed=options.command_changes_allowed,
             auth=options.auth,
+            xl_owner=options.xl_owner,
         )
         self.can_codecs = CanCodecService(
             instance=self.instance,
