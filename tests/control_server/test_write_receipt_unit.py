@@ -10,7 +10,6 @@ preflight/post-reply errors, and zero auto-resend on unknown outcomes.
 from __future__ import annotations
 
 from concurrent import futures
-import copy
 import dataclasses
 import os
 import pathlib
@@ -61,6 +60,12 @@ class _PeerState:
     sequence: int = 1
 
 
+def _clone_target_result(tr: Any) -> Any:
+    cloned = pb.TargetResult()
+    cloned.CopyFrom(tr)
+    return cloned
+
+
 def _peer_info_pb(p: _PeerState) -> Any:
     return pb.PeerInfo(
         participant=p.participant,
@@ -71,8 +76,8 @@ def _peer_info_pb(p: _PeerState) -> Any:
         step_ns=ms(10).ns,
         sample_period_ns=ms(10).ns,
         connection_id=p.connection_id,
-        variables=[
-            pb.VariableInfo(name="x", type=pb.VALUE_TYPE_INTEGER, writable=True),
+        schema=[
+            pb.VariableInfo(name="x", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
         ],
     )
 
@@ -159,7 +164,7 @@ class _WriteReceiptMockServer:
                 seq=seq,
                 request=req_pb,
                 done=done,
-                targets=[copy.deepcopy(t) for t in targets_by_peer.values()],
+                targets=[_clone_target_result(t) for t in targets_by_peer.values()],
             )
 
     def _make_servicer(self) -> Any:
@@ -217,6 +222,7 @@ class _WriteReceiptMockServer:
                             targets_by_peer[pname] = pb.TargetResult(
                                 peer=pname,
                                 status=pb.TARGET_STATUS_INVALID,
+                                applied_writes=0,
                                 reason=f"unknown peer '{pname}'",
                             )
                         elif wt is not None and (
@@ -226,6 +232,7 @@ class _WriteReceiptMockServer:
                             targets_by_peer[pname] = pb.TargetResult(
                                 peer=pname,
                                 status=pb.TARGET_STATUS_INVALID,
+                                applied_writes=0,
                                 reason="target binding mismatch",
                             )
                         elif not p.connected:
@@ -240,7 +247,11 @@ class _WriteReceiptMockServer:
                                 status=pb.TARGET_STATUS_QUEUED,
                             )
                     done = all(
-                        t.status not in (pb.TARGET_STATUS_SENT, pb.TARGET_STATUS_QUEUED)
+                        t.status not in (
+                            pb.TARGET_STATUS_SENT,
+                            pb.TARGET_STATUS_QUEUED,
+                            pb.TARGET_STATUS_DISCONNECTED,
+                        )
                         for t in targets_by_peer.values()
                     )
                     outer.operations[seq] = (copied, targets_by_peer, done)
@@ -249,7 +260,7 @@ class _WriteReceiptMockServer:
                         seq=seq,
                         request=copied,
                         done=done,
-                        targets=[copy.deepcopy(t) for t in targets_by_peer.values()],
+                        targets=[_clone_target_result(t) for t in targets_by_peer.values()],
                     )
                 return pb.WriteReply(seq=seq, accepted_at_ns=accepted_ns, operation=op_pb)
 
@@ -257,7 +268,7 @@ class _WriteReceiptMockServer:
                 with outer._lock:
                     outer.calls.append(("WaitOperation", (request.seq, request.until)))
                     req_pb, targets_by_peer, done = outer.operations[request.seq]
-                    if request.until == pb.WAIT_UNTIL_DONE and not done:
+                    if request.until == pb.WAIT_FOR_DONE and not done:
                         by_peer = {}
                         for w in req_pb.writes:
                             by_peer[w.peer] = by_peer.get(w.peer, 0) + 1
@@ -330,7 +341,7 @@ class WriteReceiptUnitTest(unittest.TestCase):
         )
 
         with Control.for_current_run(srv.address) as c:
-            peers_by_name = {p.name: p for p in c.peers()}
+            peers_by_name = {p.participant: p for p in c.peers()}
             snap = c.snapshot(["A", "B"])
 
             # Mixed per-target intake: A matches (queued), B has stale connection_id (invalid).
@@ -348,7 +359,7 @@ class WriteReceiptUnitTest(unittest.TestCase):
             assert receipt.operation is not None
             self.assertFalse(receipt.operation.done)
             self.assertEqual(receipt.operation.target("A").status, "queued")
-            self.assertEqual(receipt.operation.target("A").applied_writes, 0)
+            self.assertIsNone(receipt.operation.target("A").applied_writes)
             self.assertEqual(receipt.operation.target("B").status, "invalid")
             self.assertEqual(receipt.operation.target("B").applied_writes, 0)
 
@@ -527,10 +538,41 @@ class WriteReceiptUnitTest(unittest.TestCase):
                             ),
                         ),
                     ),
+                    (
+                        "unspecified-status",
+                        pb.WriteReply(
+                            seq=19,
+                            operation=pb.Operation(
+                                seq=19,
+                                request=req,
+                                done=False,
+                                targets=[pb.TargetResult(peer="A", status=pb.TARGET_STATUS_UNSPECIFIED)],
+                            ),
+                        ),
+                    ),
+                    (
+                        "done-false-while-final",
+                        pb.WriteReply(
+                            seq=20,
+                            operation=pb.Operation(
+                                seq=20,
+                                request=req,
+                                done=False,
+                                targets=[
+                                    pb.TargetResult(
+                                        peer="A",
+                                        status=pb.TARGET_STATUS_INVALID,
+                                        applied_writes=0,
+                                        reason="bad",
+                                    )
+                                ],
+                            ),
+                        ),
+                    ),
                 ]
 
             sample_req = pb.WriteRequest(
-                writes=[pb.WriteEntry(peer="A", name="x", value=pb.Value(i=5))],
+                writes=[pb.PeerWrite(peer="A", name="x", value=pb.Value(i=5))],
                 targets=[pb.WriteTarget(peer="A", incarnation="inc-a1", connection_id=2)],
             )
             for label, _ in _bad_cases(sample_req):
@@ -549,6 +591,32 @@ class WriteReceiptUnitTest(unittest.TestCase):
                 self.assertEqual(err.exception.reason, "inconsistent-operation", msg=label)
                 self.assertIsNone(err.exception.operation, msg=label)
                 self.assertEqual(srv.rpc_count("WriteBound"), 1, msg=label)
+
+            # Legacy low.submit_write() and Control.write() also reject malformed WriteReply.operation (0 resend).
+            srv.on_write_bound = lambda req, _ctx, _s: pb.WriteReply(
+                seq=21,
+                operation=pb.Operation(
+                    seq=22,
+                    request=req,
+                    done=False,
+                    targets=[pb.TargetResult(peer="A", status=pb.TARGET_STATUS_QUEUED)],
+                ),
+            )
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as leg_bad:
+                c.low.submit_write({"A": {"x": 5}})
+            self.assertEqual((leg_bad.exception.stage, leg_bad.exception.outcome), ("submit", "unknown"))
+            self.assertEqual(leg_bad.exception.reason, "inconsistent-operation")
+            self.assertIsNone(leg_bad.exception.operation)
+            self.assertEqual(srv.rpc_count("WriteBound"), 1)
+
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as high_bad:
+                c.write(updates={"A": {"x": 5}}, step=ms(10))
+            self.assertEqual((high_bad.exception.stage, high_bad.exception.outcome), ("submit", "unknown"))
+            self.assertEqual(high_bad.exception.reason, "inconsistent-operation")
+            self.assertIsNone(high_bad.exception.operation)
+            self.assertEqual(srv.rpc_count("WriteBound"), 1)
 
             # Next legitimate write still succeeds after rejections.
             srv.on_write_bound = None
@@ -609,13 +677,15 @@ class WriteReceiptUnitTest(unittest.TestCase):
             # Bind A first, then trigger peer invalidation while WriteBound is in flight (channel stays open):
             # post-reply check raises submit/unknown while preserving seq and verified intake operation.
             self.assertIsNotNone(c.snapshot(["A"]).peers["A"])
+            drift_reasons: List[Optional[str]] = []
 
             def _invalidate_mid_rpc(req: Any, _ctx: Any, s: _WriteReceiptMockServer) -> Any:
                 with s._lock:
                     s.peers["A"] = _PeerState(participant="A", connection_id=9, incarnation="inc-a9")
-                with self.assertRaises(ControlError) as drift:
+                try:
                     c.snapshot(["A"])
-                self.assertEqual(drift.exception.reason, "connection-changed")
+                except ControlError as drift:
+                    drift_reasons.append(drift.reason)
                 op_pb = pb.Operation(
                     seq=77,
                     request=req,
@@ -627,6 +697,7 @@ class WriteReceiptUnitTest(unittest.TestCase):
             srv.on_write_bound = _invalidate_mid_rpc
             with self.assertRaises(WriteError) as post_inv:
                 c.low.submit_write_receipt({"A": {"x": 1}})
+            self.assertEqual(drift_reasons, ["connection-changed"])
             self.assertEqual((post_inv.exception.stage, post_inv.exception.outcome), ("submit", "unknown"))
             self.assertEqual(post_inv.exception.reason, "connection-changed")
             self.assertEqual(post_inv.exception.seq, 77)
