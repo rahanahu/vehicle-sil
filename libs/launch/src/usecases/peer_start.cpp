@@ -974,7 +974,7 @@ IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartReque
             const auto& buses = request.run_config->networks;
             const auto selects_can = [&](const config::detail::BusAssignment& assignment) {
                 const auto bus = std::ranges::find(buses, assignment.simulation_bus, &config::NetworkConfig::name);
-                return bus != buses.end() && bus->valid && bus->kind == config::NetworkKind::Can;
+                return bus != buses.end() && bus->valid && bus->kind == NetworkKind::Can;
             };
             if (std::ranges::none_of(request.explicit_assignments, selects_can))
             {
