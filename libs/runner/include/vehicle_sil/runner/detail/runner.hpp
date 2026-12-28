@@ -53,6 +53,7 @@ public:
         {
             slots_.resize(slot + 1);
         }
+        occupant.slot = slot;
         slots_[slot] = std::move(occupant);
     }
 
@@ -72,6 +73,14 @@ public:
         {
             s.reset();
         }
+    }
+
+    /// Returns a slot-preserving copy of the occupant table (empty slots remain std::nullopt so
+    /// standby or reaped ECU slots never shift generated bridge slot indices).
+    [[nodiscard]] std::vector<std::optional<config::detail::ActiveOccupant>> snapshot_slots() const
+    {
+        const std::lock_guard lock(mutex_);
+        return slots_;
     }
 
     [[nodiscard]] std::vector<config::detail::ActiveOccupant> snapshot() const

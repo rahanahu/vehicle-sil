@@ -7,6 +7,7 @@ This reference describes what `vehicle_sil_launch run --connect` does at runtime
 | To find | See |
 |---|---|
 | `--time-policy` (`realtime` vs `free`) and time-command rules | [Time of a run that is connected outside (`--time-policy`)](#time-of-a-run-that-is-connected-outside---time-policy) |
+| Starting, stopping, and replacing SIL ECUs while CAN buses stay connected | [Starting and replacing SIL ECUs mid-run](#starting-and-replacing-sil-ecus-mid-run) |
 | Frame counts (`outside[]`) and `connect-nothing-received` | [Counting the frames to and from the bus](#counting-the-frames-to-and-from-the-bus) |
 | Link down, bus off, frame drops, and loop detection | [The state of the link and the bus](#the-state-of-the-link-and-the-bus) |
 | Shared devices across runs (`outside-device-shared`) | [A device that another run uses too](#a-device-that-another-run-uses-too) |
@@ -84,6 +85,25 @@ The commands during the run (stdin, a Control Server client, the GUI) follow the
 - `outside-time-changed` is written once, when the run ends: it names the first accepted command that paused or stepped the simulation or set a speed other than 1, where it came from and the virtual time it came at (the `command` events show every command). `resume`, a speed of 1 and `--start-paused` itself do not count.
 
 A real-time participant of your own does not stop either while the simulation is paused. In a run that has one (an ECU or a `role: test` participant whose `--describe` output has no step), the first such command gives the run the note `unsynchronized-time-changed` when it ends: what that participant sent and saw from then on does not fit the virtual time, and another run with the same commands can go differently. A participant with `describe: false`, and one that joins without being in the file, are not known to the launcher and get no note.
+
+## Starting and replacing SIL ECUs mid-run
+
+In a manual run with one or more connected CAN buses, you can start standby SIL ECUs (slots with `enabled: false`), stop an individual SIL ECU, or restart a stopped and reaped SIL ECU under the same name while the remaining ECUs and connected CAN buses keep running without pausing.
+
+| Item | Supported scope and behavior |
+|---|---|
+| Run mode | Manual runs without a static scenario (and not while a dynamic scenario is running), using a local SIL Kit registry (not an external or network registry), `--time-policy realtime` (default, real-time locked), simple CAN (not detailed CAN, not selective `faults:`, and not external LIN or Ethernet bridges), and launcher-managed, described virtual-time ECUs (`ecu_main` advertising `"autonomous-batch-start"`). `--time-policy free` is not supported for this mode. |
+| Connected buses | Any number of connected CAN buses (not limited to a fixed count), including all-bus, partial-bus, split-bus, and mixed external/virtual CAN topologies. Generated bridges (`bridge.<network>`) stay outside virtual-time synchronization, keep running across ECU start, stop, and restart, and are never added, stopped individually, or replaced mid-run. If a generated bridge exits during the run (even with exit code 0), the run aborts with `connect-lost`. |
+| Assignments and validation | Independent CAN buses are checked using each bus's own effective assignments, so the same CAN ID on separate independent buses is not treated as a global conflict. Mid-run start checks the run's generated-bridge provenance, active participants, and effective assignments both during preparation and immediately before spawning the child process, rejecting unknown origins, mismatches, or unknown active occupants without spawning. |
+| Joining and restarts | A participant is considered joined once the launcher confirms it is running, ready, connected with a new generation, matching the Hub, and alive with monitoring established—not from the first external frame, first step, or UI display. Same-name restart creates a new generation (`incarnation` / `connection_id`) distinct from a same-generation reconnect; stale writes or stops targeting an earlier generation are rejected rather than forwarded to the new generation. One-shot `initial_inputs` are applied once. Reuse is refused while cleanup of the previous process is unconfirmed (`peer-start-reap-unconfirmed`). |
+| Stopping the last virtual ECU | In a real-time locked run, stopping the last live virtual ECU closes intake for individual peer operations and dynamic scenarios and ends the run (via `StopPeer`, this requires `admin`; `operator` is refused with `admin-required`). Pure-SIL runs without external time lock keep 0-ECU pause and mid-run rejoin. |
+
+> [!WARNING]
+> **Prepare external transmission safety before calling Start.** Once a start operation begins, the ECU may transmit frames to the external bus before completion is reported. A failed or timed-out Start cannot undo frames that have already been transmitted. Start is never retried automatically. Inspect the target Run, the ECU generation and state, the cleanup result, and the reception or behavior on the connected bus.
+
+**The validity of special wiring and bus-to-bus forwarding designs is your responsibility.** If multiple channels share the same physical wiring, or if an ECU or external device forwards frames between buses, verify beforehand that transmitted frames cannot loop back to their original bus. Different channel numbers alone do not guarantee that buses are independent. Even if existing checks report no warning, they cannot verify every physical wire or forwarding path.
+
+**Standby (deferred) slots control only start timing.** Once joined, if any SIL ECU started from a standby slot (including a diagnostic ECU over SIL Kit) fails or exits abnormally, the entire Run stops. Heavy initialization after joining synchronization delays existing ECUs and communication on other buses as well. Finish heavy preparation before connecting, or start the ECU initially when needed.
 
 ## Counting the frames to and from the bus
 

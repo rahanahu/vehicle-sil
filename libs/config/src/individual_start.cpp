@@ -5,6 +5,7 @@
 
 #include "check_rules_internal.hpp"
 #include "config_reader.hpp"
+#include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
@@ -79,10 +80,325 @@ const NetworkConfig* find_bus_in_table(const std::vector<NetworkConfig>& table, 
     return it == table.end() ? nullptr : &*it;
 }
 
-/// Checks Run-level pure SIL constraints (aligned with runner's autonomous_batch_start / design §3)
+bool matches_provenance(const GeneratedBridgeProvenance& gb, const ActiveGeneratedBridge& agb) noexcept
+{
+    return gb.slot == agb.slot && gb.network == agb.network && gb.participant == agb.participant &&
+           gb.tool == agb.tool && gb.tool_path == agb.executable && gb.target == agb.target &&
+           gb.arguments == agb.arguments && gb.resolved_device == agb.resolved_device;
+}
+
+/// Verifies pure-SIL vs external-CAN bridge eligibility and strict 1:1 generated-bridge bijection.
+/// Returns a per-occupant mask where `mask[i]` is true ONLY for occupants proven to match a
+/// RunPlan-generated CAN bridge 1:1 on all provenance fields (never by name prefix or role alone).
+std::vector<bool> verify_external_bridges(const IndividualStartContext& ctx, const std::string& who,
+                                          std::vector<Finding>& findings)
+{
+    const auto reject = [&](std::string message, std::string network = {}, std::size_t line = 0) {
+        add_error(findings, "external-bus-connected", std::move(message), line, who, std::move(network));
+        return std::vector<bool>(ctx.occupants.size(), false);
+    };
+
+    std::vector<bool> verified_bridge_occupants(ctx.occupants.size(), false);
+
+    if (ctx.outside.empty())
+    {
+        if (!ctx.generated_bridges.empty())
+        {
+            return reject("individual Start received generated bridge provenance without active --connect networks",
+                          ctx.generated_bridges.front().network);
+        }
+        for (const ActiveOccupant& occ : ctx.occupants)
+        {
+            if (occ.generated_bridge.has_value())
+            {
+                return reject("individual Start is not supported while an unexpected generated bridge ('" +
+                                  occ.generated_bridge->participant + "') is active without --connect networks",
+                              occ.generated_bridge->network);
+            }
+            if (occ.effective_participant.role == ParticipantRole::Bridge)
+            {
+                const std::string bridge_label = occ.effective_participant.name.empty()
+                                                     ? std::string{}
+                                                     : " ('" + occ.effective_participant.name + "')";
+                return reject("individual Start is not supported while a bridge participant" + bridge_label +
+                              " is active in the run");
+            }
+        }
+        if (ctx.time_lock_realtime)
+        {
+            return reject(
+                "individual Start is not supported in a real-time locked run without verified external CAN bridges");
+        }
+        return verified_bridge_occupants;
+    }
+
+    const std::string primary_outside = ctx.outside.front();
+    if (!ctx.has_run || ctx.vehicle_config == nullptr)
+    {
+        return reject("individual Start with connected external CAN buses requires an active run with a vehicle "
+                      "configuration",
+                      primary_outside);
+    }
+    if (!ctx.time_lock_realtime)
+    {
+        return reject("individual Start with connected external CAN buses requires a real-time locked run",
+                      primary_outside);
+    }
+    if (ctx.detailed_can)
+    {
+        return reject("individual Start with connected external CAN buses is not supported with detailed CAN "
+                      "simulation",
+                      primary_outside);
+    }
+    for (const ParticipantConfig& p : ctx.vehicle_config->participants)
+    {
+        if (p.enabled && p.role == ParticipantRole::Bridge)
+        {
+            return reject("individual Start with connected external CAN buses does not allow enabled handwritten "
+                          "role: bridge participant '" +
+                              p.name + "' in the vehicle configuration",
+                          primary_outside, p.line);
+        }
+        if (p.valid && !p.left_out_by_variant && p.enabled && p.role != ParticipantRole::Bridge && !p.required)
+        {
+            return reject("individual Start with connected external CAN buses does not allow enabled required: false "
+                          "participant '" +
+                              p.name + "' in the vehicle configuration (all SIL ECUs must be required)",
+                          primary_outside, p.line);
+        }
+    }
+
+    std::set<std::string> outside_set;
+    for (const std::string& net : ctx.outside)
+    {
+        if (net.empty())
+        {
+            return reject("connected external bus list contains an empty network name");
+        }
+        if (!outside_set.insert(net).second)
+        {
+            return reject("connected external bus list contains duplicate network '" + net + "'", net);
+        }
+    }
+
+    if (ctx.generated_bridges.size() != ctx.outside.size())
+    {
+        return reject("generated bridge provenance count (" + std::to_string(ctx.generated_bridges.size()) +
+                          ") does not match connected external bus count (" + std::to_string(ctx.outside.size()) + ")",
+                      primary_outside);
+    }
+
+    std::set<std::string> matched_outside;
+    std::set<std::string> seen_gb_participants;
+    std::set<std::size_t> seen_gb_slots;
+    for (const GeneratedBridgeProvenance& gb : ctx.generated_bridges)
+    {
+        if (gb.network.empty() || !outside_set.contains(gb.network))
+        {
+            return reject("generated bridge provenance references unknown or empty external network '" + gb.network +
+                              "'",
+                          gb.network.empty() ? primary_outside : gb.network);
+        }
+        if (!matched_outside.insert(gb.network).second)
+        {
+            return reject("generated bridge provenance lists duplicate external network '" + gb.network + "'",
+                          gb.network);
+        }
+        const NetworkConfig* bus = find_bus_in_table(ctx.vehicle_config->networks, gb.network);
+        if (bus == nullptr || !bus->valid || bus->kind != NetworkKind::Can || gb.network_kind != NetworkKind::Can)
+        {
+            return reject("individual Start with external bridges supports only valid CAN networks (network '" +
+                              gb.network + "' is not a valid CAN bus)",
+                          gb.network, bus != nullptr ? bus->line : 0);
+        }
+        if (gb.participant.empty() || gb.participant != config::bridge_participant(gb.network) ||
+            !seen_gb_participants.insert(gb.participant).second)
+        {
+            return reject("generated bridge provenance has invalid or duplicate participant name '" + gb.participant +
+                              "'",
+                          gb.network);
+        }
+        if (find_registered_participant(ctx.vehicle_config, gb.participant) != nullptr)
+        {
+            return reject("generated bridge participant '" + gb.participant +
+                              "' collides with a participant in the vehicle configuration",
+                          gb.network);
+        }
+        if (!seen_gb_slots.insert(gb.slot).second)
+        {
+            return reject("generated bridge provenance has duplicate slot " + std::to_string(gb.slot), gb.network);
+        }
+        if (!config::is_can_bridge_tool(gb.tool))
+        {
+            return reject("generated bridge for network '" + gb.network + "' uses non-CAN or unknown bridge tool '" +
+                              gb.tool + "'",
+                          gb.network);
+        }
+        if (gb.tool_path.empty() || gb.target.empty() || gb.arguments.empty())
+        {
+            return reject("generated bridge provenance for network '" + gb.network +
+                              "' is incomplete (executable path, target, and arguments are required)",
+                          gb.network);
+        }
+    }
+
+    if (matched_outside.size() != outside_set.size())
+    {
+        return reject("generated bridge provenance does not cover every connected external network", primary_outside);
+    }
+
+    std::vector<bool> gb_matched(ctx.generated_bridges.size(), false);
+    std::set<std::size_t> seen_occ_slots;
+    for (std::size_t occ_idx = 0; occ_idx < ctx.occupants.size(); ++occ_idx)
+    {
+        const ActiveOccupant& occ = ctx.occupants[occ_idx];
+        if (occ.slot.has_value() && !seen_occ_slots.insert(*occ.slot).second)
+        {
+            return reject("active occupant table contains duplicate slot " + std::to_string(*occ.slot),
+                          primary_outside);
+        }
+        if (occ.generated_bridge.has_value())
+        {
+            const ActiveGeneratedBridge& agb = *occ.generated_bridge;
+            const std::string err_net = agb.network.empty() ? primary_outside : agb.network;
+            if (occ.effective_participant.role != ParticipantRole::Bridge || agb.participant.empty() ||
+                occ.effective_participant.name != agb.participant || agb.executable.empty() ||
+                occ.result.executable != agb.executable || (occ.slot.has_value() && *occ.slot != agb.slot))
+            {
+                return reject("active generated bridge occupant '" + occ.effective_participant.name +
+                                  "' does not match its recorded bridge identity, slot, or executable",
+                              err_net);
+            }
+            std::size_t match_idx = ctx.generated_bridges.size();
+            for (std::size_t gb_idx = 0; gb_idx < ctx.generated_bridges.size(); ++gb_idx)
+            {
+                if (matches_provenance(ctx.generated_bridges[gb_idx], agb))
+                {
+                    match_idx = gb_idx;
+                    break;
+                }
+            }
+            if (match_idx == ctx.generated_bridges.size())
+            {
+                return reject("active bridge occupant '" + agb.participant +
+                                  "' does not match any RunPlan-generated CAN bridge provenance",
+                              err_net);
+            }
+            if (gb_matched[match_idx])
+            {
+                return reject("duplicate active bridge occupant for generated CAN bridge '" + agb.participant + "'",
+                              agb.network);
+            }
+            gb_matched[match_idx] = true;
+            verified_bridge_occupants[occ_idx] = true;
+        }
+        else if (occ.effective_participant.role == ParticipantRole::Bridge)
+        {
+            const std::string bridge_label = occ.effective_participant.name.empty()
+                                                 ? std::string{}
+                                                 : " ('" + occ.effective_participant.name + "')";
+            return reject("active bridge participant" + bridge_label +
+                              " lacks verified generated bridge provenance and cannot be exempted",
+                          primary_outside);
+        }
+        else if (seen_gb_participants.contains(occ.effective_participant.name))
+        {
+            return reject("active non-bridge participant '" + occ.effective_participant.name +
+                              "' collides with a generated bridge participant name",
+                          primary_outside);
+        }
+        else if (occ.slot.has_value() && seen_gb_slots.contains(*occ.slot))
+        {
+            return reject("active non-bridge participant '" + occ.effective_participant.name +
+                              "' occupies generated bridge slot " + std::to_string(*occ.slot),
+                          primary_outside);
+        }
+        else if (!occ.effective_participant.required)
+        {
+            return reject("active non-bridge participant '" + occ.effective_participant.name +
+                              "' has required: false, which is not allowed while external CAN bridges are connected "
+                              "(all SIL ECUs must be required)",
+                          primary_outside);
+        }
+    }
+
+    for (std::size_t gb_idx = 0; gb_idx < ctx.generated_bridges.size(); ++gb_idx)
+    {
+        if (!gb_matched[gb_idx])
+        {
+            return reject("generated CAN bridge '" + ctx.generated_bridges[gb_idx].participant + "' for network '" +
+                              ctx.generated_bridges[gb_idx].network + "' is not active in the run",
+                          ctx.generated_bridges[gb_idx].network);
+        }
+    }
+
+    return verified_bridge_occupants;
+}
+
+void check_external_can_required_target(const IndividualStartContext& ctx, const ParticipantConfig& participant,
+                                        std::vector<Finding>& findings)
+{
+    if (!ctx.outside.empty() && participant.valid && !participant.left_out_by_variant &&
+        participant.role != ParticipantRole::Bridge && !participant.required)
+    {
+        add_error(findings, "ineligible-peer",
+                  check_rules::participant_prefix(participant.name) +
+                      "required: false participants cannot be started while external CAN bridges are connected "
+                      "(standby enabled: false controls start timing only; all SIL ECUs must be required)",
+                  participant.line, participant.name);
+    }
+}
+
+/// Preserves the existing single-ECU same-device connect-shared-loop rejection when a standby
+/// ECU spans two generated external CAN bridges sharing the same external device (without any
+/// multi-ECU or multi-shared-target cycle search).
+bool check_single_ecu_shared_external_device(const IndividualStartContext& ctx, const ParticipantConfig& base_candidate,
+                                             const std::string& prefix, const std::set<std::string>& assigned_bus_names,
+                                             std::vector<Finding>& findings)
+{
+    if (base_candidate.role != ParticipantRole::Ecu || ctx.generated_bridges.empty() || assigned_bus_names.size() < 2)
+    {
+        return true;
+    }
+    std::vector<const GeneratedBridgeProvenance*> target_bridges;
+    for (const GeneratedBridgeProvenance& gb : ctx.generated_bridges)
+    {
+        if (assigned_bus_names.contains(gb.network))
+        {
+            target_bridges.push_back(&gb);
+        }
+    }
+    const auto bridge_os = [](const GeneratedBridgeProvenance& gb) noexcept {
+        return gb.tool == config::bridge_tool(NetworkKind::Can, "xl") ? config::Os::Windows : config::Os::Linux;
+    };
+    for (std::size_t i = 0; i < target_bridges.size(); ++i)
+    {
+        const GeneratedBridgeProvenance& first = *target_bridges[i];
+        const std::string key_i = config::connect_device_key(NetworkKind::Can, first.target, bridge_os(first));
+        for (std::size_t j = i + 1; j < target_bridges.size(); ++j)
+        {
+            const GeneratedBridgeProvenance& second = *target_bridges[j];
+            const std::string key_j = config::connect_device_key(NetworkKind::Can, second.target, bridge_os(second));
+            const bool same_key = !key_i.empty() && key_i == key_j;
+            const bool same_resolved = !first.resolved_device.empty() && first.resolved_device == second.resolved_device;
+            if (same_key || same_resolved)
+            {
+                add_error(findings, "connect-shared-loop",
+                          prefix + "connects to both '" + first.network + "' and '" + second.network +
+                              "', whose external CAN bridges share the same device ('" + first.target + "' / '" +
+                              second.target + "'): connect them to different external devices",
+                          base_candidate.line, base_candidate.name, first.network);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Checks Run-level eligibility constraints (pure SIL or verified external CAN bridges)
 /// that block individual Start before or after describe.
-void check_run_level_eligibility(const IndividualStartContext& ctx, std::string_view participant_name,
-                                 std::vector<Finding>& findings)
+std::vector<bool> check_run_level_eligibility(const IndividualStartContext& ctx, std::string_view participant_name,
+                                              std::vector<Finding>& findings)
 {
     const std::string who(participant_name);
     if (ctx.has_fixed_scenario)
@@ -96,25 +412,7 @@ void check_run_level_eligibility(const IndividualStartContext& ctx, std::string_
                   "individual Start is not allowed while a scenario is running: wait for the scenario to finish", 0,
                   who);
     }
-    if (!ctx.outside.empty())
-    {
-        add_error(findings, "external-bus-connected",
-                  "individual Start is not supported while a network is connected to an external bus", 0, who,
-                  ctx.outside.front());
-    }
-    else if (const auto bridge = std::find_if(
-                 ctx.occupants.begin(), ctx.occupants.end(),
-                 [](const ActiveOccupant& occ) { return occ.effective_participant.role == ParticipantRole::Bridge; });
-             bridge != ctx.occupants.end())
-    {
-        const std::string bridge_label = bridge->effective_participant.name.empty()
-                                             ? std::string{}
-                                             : " ('" + bridge->effective_participant.name + "')";
-        add_error(findings, "external-bus-connected",
-                  "individual Start is not supported while a bridge participant" + bridge_label +
-                      " is active in the run",
-                  0, who);
-    }
+    std::vector<bool> verified_bridge_occupants = verify_external_bridges(ctx, who, findings);
     const bool config_has_registry =
         ctx.vehicle_config != nullptr && ctx.vehicle_config->registry_uri.has_value() &&
         !ctx.vehicle_config->registry_uri->empty();
@@ -129,6 +427,7 @@ void check_run_level_eligibility(const IndividualStartContext& ctx, std::string_
         add_error(findings, "faults-unsupported",
                   "individual Start is not supported when CAN communication faults are active", 0, who);
     }
+    return verified_bridge_occupants;
 }
 
 /// Checks participant-row static manageability flags.
@@ -382,7 +681,7 @@ TargetEligibility check_individual_target_eligibility(const IndividualStartConte
                                                       const IndividualStartTarget& target)
 {
     TargetEligibility out;
-    check_run_level_eligibility(ctx, target.name, out.findings);
+    (void)check_run_level_eligibility(ctx, target.name, out.findings);
 
     if (target.name.empty())
     {
@@ -401,6 +700,14 @@ TargetEligibility check_individual_target_eligibility(const IndividualStartConte
 
     if (target.unregistered != nullptr)
     {
+        if (!ctx.outside.empty())
+        {
+            add_error(out.findings, "ineligible-peer",
+                      "unregistered peer '" + target.name +
+                          "' cannot be started while external CAN bridges are connected: start a registered vehicle "
+                          "participant instead",
+                      target.unregistered->line, target.name);
+        }
         if (registered != nullptr)
         {
             add_error(out.findings, "name-conflict",
@@ -462,6 +769,7 @@ TargetEligibility check_individual_target_eligibility(const IndividualStartConte
                   registered->line, target.name);
     }
     check_participant_row_eligibility(*registered, out.findings);
+    check_external_can_required_target(ctx, *registered, out.findings);
     if (!has_any_error(out.findings))
     {
         out.candidate = *registered;
@@ -478,9 +786,11 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     IndividualStartEvaluation out;
     out.status = IndividualStartStatus::Rejected;
 
-    // 1. Re-check Run-level blockers, active name collision, and participant manageability
-    //    (protects direct pre-launch re-verification when Run state or occupancy has moved).
-    check_run_level_eligibility(ctx, base_candidate.name, out.findings);
+    // 1. Re-check Run-level blockers, generated-bridge bijection, active name collision, and
+    //    participant manageability (protects direct pre-launch re-verification when Run state or
+    //    occupancy has moved).
+    const std::vector<bool> verified_bridge_occupants =
+        check_run_level_eligibility(ctx, base_candidate.name, out.findings);
     if (base_candidate.name.empty() || (!target.name.empty() && base_candidate.name != target.name))
     {
         add_error(out.findings, "name-mismatch",
@@ -494,6 +804,14 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
                   base_candidate.line, base_candidate.name);
     }
     check_participant_row_eligibility(base_candidate, out.findings);
+    if (!ctx.outside.empty() && (!is_registered || target.unregistered != nullptr))
+    {
+        add_error(out.findings, "ineligible-peer",
+                  check_rules::participant_prefix(base_candidate.name) +
+                      "unregistered peers cannot be started while external CAN bridges are connected",
+                  base_candidate.line, base_candidate.name);
+    }
+    check_external_can_required_target(ctx, base_candidate, out.findings);
     if (described_target.status != ParticipantStatus::Described || !described_target.ecu)
     {
         add_error(out.findings, "target-not-described",
@@ -562,6 +880,28 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     if (has_any_error(out.findings))
     {
         return out;
+    }
+
+    // 2b. Unconditionally verify every non-bridge active occupant has a matching verified ECU
+    //     description (even when the target declares 0 ports or returns SelectionRequired).
+    //     Only 1:1 verified generated bridge occupants are excluded from ECU description matching.
+    for (std::size_t i = 0; i < ctx.occupants.size(); ++i)
+    {
+        if (verified_bridge_occupants[i])
+        {
+            continue;
+        }
+        const ActiveOccupant& occ = ctx.occupants[i];
+        if (occ.result.status != ParticipantStatus::Described || !occ.result.ecu ||
+            occ.effective_participant.name.empty() ||
+            SeenEcu(occ.effective_participant, *occ.result.ecu).name() != occ.effective_participant.name)
+        {
+            add_error(out.findings, "occupancy-unknown",
+                      prefix + "active participant '" + occ.effective_participant.name +
+                          "' has no matching verified description, so bus occupancy cannot be determined safely",
+                      base_candidate.line, base_candidate.name);
+            return out;
+        }
     }
 
     // 3. Extract logical ports strictly through seen_networks() with unmapped copy.
@@ -932,6 +1272,12 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
         }
     }
 
+    if (!check_single_ecu_shared_external_device(ctx, base_candidate, prefix, assigned_bus_names, out.findings))
+    {
+        out.status = IndividualStartStatus::Rejected;
+        return out;
+    }
+
     SimulationConfig scoped_config;
     if (ctx.vehicle_config != nullptr)
     {
@@ -942,18 +1288,13 @@ IndividualStartEvaluation evaluate_individual_start(const IndividualStartContext
     std::vector<ParticipantResult> scoped_results;
     if (!scoped_buses.empty())
     {
-        for (const ActiveOccupant& occ : ctx.occupants)
+        for (std::size_t i = 0; i < ctx.occupants.size(); ++i)
         {
-            if (occ.result.status != ParticipantStatus::Described || !occ.result.ecu ||
-                occ.effective_participant.name.empty() ||
-                SeenEcu(occ.effective_participant, *occ.result.ecu).name() != occ.effective_participant.name)
+            if (verified_bridge_occupants[i])
             {
-                add_error(out.findings, "occupancy-unknown",
-                          prefix + "active participant '" + occ.effective_participant.name +
-                              "' has no matching verified description, so bus occupancy cannot be determined safely",
-                          base_candidate.line, base_candidate.name);
-                return out;
+                continue;
             }
+            const ActiveOccupant& occ = ctx.occupants[i];
             const std::vector<SeenNetwork> occ_seen = seen_networks(occ.effective_participant, *occ.result.ecu);
             bool shares_bus = false;
             for (const SeenNetwork& sn : occ_seen)

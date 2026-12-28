@@ -7,6 +7,8 @@
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
 
+#include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,11 +26,47 @@ struct BusAssignment
     friend bool operator==(const BusAssignment&, const BusAssignment&) = default;
 };
 
+/// Immutable RunPlan-derived provenance for one generated `--connect` bridge participant.
+struct GeneratedBridgeProvenance
+{
+    std::size_t slot = 0;
+    std::string network{};
+    NetworkKind network_kind = NetworkKind::Can;
+    std::string participant{};
+    std::string tool{};
+    std::filesystem::path tool_path{};
+    std::string target{};
+    std::vector<std::string> arguments{};
+    std::string resolved_device{};
+
+    friend bool operator==(const GeneratedBridgeProvenance&, const GeneratedBridgeProvenance&) = default;
+};
+
+/// Authoritative live generated-bridge binding recorded on an ActiveOccupant when a RunPlan-generated
+/// `--connect` bridge is active (never derived from name prefixes or role alone).
+struct ActiveGeneratedBridge
+{
+    std::size_t slot = 0;
+    std::string network{};
+    std::string participant{};
+    std::string tool{};
+    std::filesystem::path executable{};
+    std::string target{};
+    std::vector<std::string> arguments{};
+    std::string resolved_device{};
+
+    friend bool operator==(const ActiveGeneratedBridge&, const ActiveGeneratedBridge&) = default;
+};
+
 /// Active (running, starting, or stopping) participant currently occupying buses in a Run.
 struct ActiveOccupant
 {
     ParticipantConfig effective_participant{};
     ParticipantResult result{};
+    std::optional<ActiveGeneratedBridge> generated_bridge{};
+    /// Authoritative fixed participant slot index in ActiveOccupantsTable when sourced from a
+    /// slot-preserving snapshot; empty when callers supply a synthetic occupant list directly.
+    std::optional<std::size_t> slot{};
 };
 
 /// Provenance and Run-fixed clean base definition recorded by 07 upon first acceptance of an
@@ -71,6 +109,12 @@ struct IndividualStartContext
     bool has_faults = false;
     /// Launcher version string for version-mismatch and unsupported-feature diagnostics.
     std::string_view launcher_version{};
+    /// Immutable RunPlan-derived provenance for generated `--connect` CAN bridges in this Run.
+    std::span<const GeneratedBridgeProvenance> generated_bridges{};
+    /// True when the Run is locked to real time (required when external CAN bridges are active).
+    bool time_lock_realtime = false;
+    /// True when detailed in-process CAN bus simulation is active (unsupported with external bridges).
+    bool detailed_can = false;
 };
 
 /// One individual Start target (either a registered participant name or an approved unregistered

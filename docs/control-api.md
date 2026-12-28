@@ -555,9 +555,11 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 | `SetSpeed` | Changes the speed. | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | Stops the simulation. | `sim.stop()` | `stop` | `admin` |
 
-> **Prepare external buses for transmission before calling `StartPeer`.** Once the operation begins, the ECU may transmit frames externally before completion is reported. If `StartPeer` fails or times out, frames that were already sent cannot be undone. `StartPeer` is never retried automatically. Check the target run, the ECU name, generation, and state, cleanup status, and external bus reception or behavior.
->
-> **Wait/standby slots control start timing only.** A diagnostic ECU or any other SIL ECU started from a standby slot stops the entire run if it exits abnormally after joining. Long initialization after joining synchronization delays existing ECUs and communication on other buses. Finish heavy initialization before connecting, and choose initial startup when needed.
+Notes for `StartPeer` and `StopPeer` (see [Starting and replacing SIL ECUs mid-run](simulation-connect.md#starting-and-replacing-sil-ecus-mid-run) for the full external-CAN scope):
+
+- **External transmission and no automatic retry**: Prepare external buses for safe transmission before calling `StartPeer`. Once the operation begins, the ECU may transmit frames externally before `StartPeer` reports completion, and a failed or timed-out `StartPeer` cannot undo frames already sent. `StartPeer` is never retried automatically; inspect the target Run, the ECU name, generation, and state, the cleanup result (reuse is refused on `peer-start-reap-unconfirmed`), and external bus reception or behavior.
+- **Wait/standby slots and post-join behavior**: Wait/standby slots control start timing only. Once joined, abnormal exit or failure of any SIL ECU (including a diagnostic ECU over SIL Kit) stops the entire Run; long or heavy initialization after joining synchronization delays existing ECUs and communication on other buses, so finish heavy initialization before connecting and choose initial startup when needed.
+- **Real-time locked runs and wiring responsibility**: Stopping the last live virtual ECU via `StopPeer` in a real-time locked run closes intake for individual peer operations and dynamic scenarios and ends the run (requires `admin`; `operator` is refused with `admin-required`), while pure-SIL runs keep 0-ECU pause and rejoin. The validity of special wiring, shared physical buses, and bus-to-bus forwarding is your responsibility; different channel numbers or the absence of config warnings do not guarantee the absence of loops.
 
 ## Python
 

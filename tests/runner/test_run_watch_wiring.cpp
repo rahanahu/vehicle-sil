@@ -369,9 +369,10 @@ struct WatchStack
 
     WatchStack(RunPlan plan_in, RunObservers& observers, RunEvents* events, SimulationController* attach_ctrl,
                HubBinding hub_binding, control::Hub* external_hub = nullptr,
-               std::function<std::chrono::steady_clock::time_point()> clock = {}, bool start_paused = true)
+               std::function<std::chrono::steady_clock::time_point()> clock = {}, bool start_paused = true,
+               bool allow_scenarios = false)
         : plan(std::move(plan_in)),
-          controls(stops, start_paused, {}, false),
+          controls(stops, start_paused, {}, false, allow_scenarios),
           init_controls(controls, attach_ctrl),
           outcome(make_outcome(plan)),
           ctx{plan.config(), plan.check, plan, observers, events, nullptr, controls, controls.time()},
@@ -3491,5 +3492,754 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
         CHECK(stack.outcome.end.failed_participant == "A");
         CHECK(observed_outcome.completion == PeerStopCompletion::Rejected);
         CHECK(watched.result.end == WatchEnd::Failed);
+    }
+}
+
+TEST_CASE(run_watch_time_locked_final_ecu_stop_closes_intake_and_ends_run)
+{
+    using vehicle_sil::test::scaled_timeout;
+
+    // Helper: install a dynamic scenario handler that counts prepare() invocations so tests can
+    // verify that detached closure refuses run_scenario before preparation runs.
+    const auto install_counting_dynamic_handler = [](RunControls& controls, std::atomic<int>& prepare_calls) {
+        RunControls::DynamicScenarioHandler handler;
+        handler.prepare = [&prepare_calls](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
+            prepare_calls.fetch_add(1, std::memory_order_acq_rel);
+            PreparedDynamicScenario out;
+            out.error = "unexpected prepare call";
+            return out;
+        };
+        controls.set_dynamic_scenario_handler(std::move(handler));
+    };
+
+    // Subcase 1: Time-locked run with an external CAN bridge slot plus two virtual ECUs ("A" and
+    // "DiagTester") — covers both orderings so stopping the non-final ECU keeps intake open and
+    // stopping the final ECU (regular or diagnostic-named) closes peer start, peer stop, and
+    // dynamic scenario intake before releasing peer_op_busy(), then ends with
+    // SimulationEnd::Ended + ended_without_virtual_ecus == true (not Interrupted).
+    for (const bool stop_diag_last : {false, true})
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        const auto options = make_autonomous_controller_options(registry.uri, {"A", "DiagTester"}, std::nullopt);
+        SimulationController controller(options);
+        auto peerA = make_autonomous_peer("A", registry.uri, options.participant_name);
+        auto peerDiag = make_autonomous_peer("DiagTester", registry.uri, options.participant_name);
+
+        const TempDir temp_dir("vehicle-sil-watch-final-stop-");
+        CheckReport check = make_base_check();
+        NetworkConfig net;
+        net.name = "CAN1";
+        net.kind = NetworkKind::Can;
+        check.config->networks.push_back(net);
+        check.outside = {NetworkOutside{
+            "CAN1", "vehicle_sil_vector_xl_bridge", "/t/xl", "virtual:1", "bridge.CAN1", std::nullopt}};
+        add_managed_helper_participant(check, ManagedHelperSpec{
+                                                  .name = "A",
+                                                  .command = stdin_exit_helper_cmd("a_ready"),
+                                                  .required = true,
+                                                  .describe = true,
+                                                  .with_silkit_control = true,
+                                              });
+        add_managed_helper_participant(check, ManagedHelperSpec{
+                                                  .name = "DiagTester",
+                                                  .command = stdin_exit_helper_cmd("diag_ready"),
+                                                  .required = true,
+                                                  .describe = true,
+                                                  .with_silkit_control = true,
+                                              });
+
+        ReadyLines ready({"[A] a_ready", "[DiagTester] diag_ready"});
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) { ready.on_line(line); };
+
+        RunPlan plan = make_autonomous_watch_plan(check, temp_dir.path, 20ms, std::nullopt);
+        plan.check.time_lock.locked = true;
+        WatchStack stack(std::move(plan), observers, nullptr, &controller, WatchStack::HubBinding::SharedHub,
+                         nullptr, {}, /*start_paused=*/true, /*allow_scenarios=*/true);
+        std::atomic<int> prepare_calls{0};
+        install_counting_dynamic_handler(stack.controls, prepare_calls);
+        const std::shared_ptr<control::Hub>& hub = stack.shared_hub;
+
+        CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+        CHECK(ready.wait(scaled_timeout(30s)));
+        vehicle_sil::unit::start_together(controller, {peerA.get(), peerDiag.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        const control::ConnectionId connA =
+            hub->agent_connected(make_peer_hello("A", "inc-a-1"), std::make_shared<DummyLink>());
+        const control::ConnectionId connDiag =
+            hub->agent_connected(make_peer_hello("DiagTester", "inc-diag-1"), std::make_shared<DummyLink>());
+        CHECK(connA != 0);
+        CHECK(connDiag != 0);
+        stack.participants.record_startup_incarnation(0, "inc-a-1");
+        stack.participants.record_startup_incarnation(1, "inc-diag-1");
+
+        stack.controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = stack.watch.watch(controller); });
+
+        const std::string first_name = stop_diag_last ? "A" : "DiagTester";
+        const control::ConnectionId first_conn = stop_diag_last ? connA : connDiag;
+        const std::string first_inc = stop_diag_last ? "inc-a-1" : "inc-diag-1";
+        auto& first_peer = stop_diag_last ? peerA : peerDiag;
+
+        const std::string last_name = stop_diag_last ? "DiagTester" : "A";
+        const control::ConnectionId last_conn = stop_diag_last ? connDiag : connA;
+        const std::string last_inc = stop_diag_last ? "inc-diag-1" : "inc-a-1";
+        auto& last_peer = stop_diag_last ? peerDiag : peerA;
+
+        // 1. Non-final ECU stop: intake must remain attached and open; run must not end.
+        {
+            std::promise<PeerStopDecision> dec_p;
+            std::promise<PeerStopOutcome> comp_p;
+            auto dec_f = dec_p.get_future();
+            auto comp_f = comp_p.get_future();
+            std::atomic<bool> detached_after_non_final{true};
+            PeerStopRequest req;
+            req.participant = first_name;
+            req.connection_id = first_conn;
+            req.incarnation = first_inc;
+            req.allow_run_end = false;
+            req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+            req.on_complete = [&](const PeerStopOutcome& o) {
+                detached_after_non_final.store(stack.controls.time().ended_refusal("start_peer").has_value(),
+                                               std::memory_order_release);
+                comp_p.set_value(o);
+            };
+            CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+            controller.runtime().wake_waiters();
+            CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            CHECK(dec_f.get().accepted);
+
+            hub->agent_disconnected(first_conn);
+            first_peer->stop("non-final cooperative stop");
+            first_peer.reset();
+            controller.runtime().wake_waiters();
+
+            CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            CHECK(comp_f.get().completion == PeerStopCompletion::Stopped);
+            CHECK(!detached_after_non_final.load(std::memory_order_acquire));
+            CHECK(!stack.controls.peer_op_busy());
+        }
+
+        // 2. Final ECU stop: detach must precede releasing peer_op_busy(), blocking all intakes
+        //    even inside on_complete before watch() finishes.
+        {
+            std::promise<PeerStopDecision> dec_p;
+            std::promise<PeerStopOutcome> comp_p;
+            auto dec_f = dec_p.get_future();
+            auto comp_f = comp_p.get_future();
+            std::atomic<bool> busy_in_cb{true};
+            std::atomic<bool> ended_refusal_in_cb{false};
+            std::atomic<bool> start_rejected_in_cb{false};
+            std::atomic<bool> stop_rejected_in_cb{false};
+            std::atomic<bool> scenario_rejected_in_cb{false};
+            PeerStopRequest req;
+            req.participant = last_name;
+            req.connection_id = last_conn;
+            req.incarnation = last_inc;
+            req.allow_run_end = true;
+            req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+            req.on_complete = [&](const PeerStopOutcome& o) {
+                busy_in_cb.store(stack.controls.peer_op_busy(), std::memory_order_release);
+                const auto ended = stack.controls.time().ended_refusal("start_peer");
+                ended_refusal_in_cb.store(
+                    ended.has_value() && ended->message.find("no virtual ECUs remained running") != std::string::npos,
+                    std::memory_order_release);
+
+                PeerStartRequest late_start;
+                late_start.participant = first_name;
+                const PeerStartIntake start_in = stack.controls.request_peer_start(std::move(late_start));
+                start_rejected_in_cb.store(
+                    !start_in.accepted_for_watch && start_in.rejection == PeerStartRejection::NotRunning,
+                    std::memory_order_release);
+
+                PeerStopRequest late_stop;
+                late_stop.participant = last_name;
+                late_stop.connection_id = last_conn;
+                const PeerStopIntake stop_in = stack.controls.request_peer_stop(std::move(late_stop));
+                stop_rejected_in_cb.store(
+                    !stop_in.accepted_for_watch && stop_in.rejection == PeerStopRejection::NotRunning,
+                    std::memory_order_release);
+
+                DynamicScenarioRequest dyn;
+                dyn.command_id = 1;
+                dyn.yaml = "steps: []";
+                const Command dyn_cmd = stack.controls.submit_dynamic_scenario(dyn, "api");
+                scenario_rejected_in_cb.store(!dyn_cmd.accepted && dyn_cmd.reason == reason::kNotRunning,
+                                              std::memory_order_release);
+
+                comp_p.set_value(o);
+            };
+            CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+            controller.runtime().wake_waiters();
+            CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            CHECK(dec_f.get().accepted);
+
+            hub->agent_disconnected(last_conn);
+            last_peer->stop("final cooperative stop");
+            last_peer.reset();
+            controller.runtime().wake_waiters();
+
+            CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+            CHECK(comp_f.get().completion == PeerStopCompletion::Stopped);
+            CHECK(!busy_in_cb.load(std::memory_order_acquire));
+            CHECK(ended_refusal_in_cb.load(std::memory_order_acquire));
+            CHECK(start_rejected_in_cb.load(std::memory_order_acquire));
+            CHECK(stop_rejected_in_cb.load(std::memory_order_acquire));
+            CHECK(scenario_rejected_in_cb.load(std::memory_order_acquire));
+            CHECK_EQ(prepare_calls.load(std::memory_order_acquire), 0);
+        }
+
+        watcher.join();
+        CHECK(watched.result.end == WatchEnd::Interrupted);
+        CHECK(watched.for_optional_exit);
+        static_cast<void>(stack.watch.settle(controller, watched));
+
+        std::exception_ptr cleanup_error;
+        stack.participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(stack.outcome.end.simulation == SimulationEnd::Ended);
+        CHECK(stack.outcome.end.ended_without_virtual_ecus);
+        CHECK(stack.outcome.end.interrupted_by.empty());
+        CHECK(stack.outcome.end.failed_participant.empty());
+        CHECK(end_reason(stack.outcome) == EndReason::Completed);
+    }
+
+    // Subcase 2: Time-locked final ECU ForcedStop also closes intake before releasing busy and
+    // ends with SimulationEnd::Ended + ended_without_virtual_ecus == true.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        const auto options = make_autonomous_controller_options(registry.uri, {"A"}, std::nullopt);
+        SimulationController controller(options);
+        auto peerA = make_autonomous_peer("A", registry.uri, options.participant_name);
+
+        const TempDir temp_dir("vehicle-sil-watch-final-forced-");
+        CheckReport check = make_base_check();
+        add_managed_helper_participant(
+            check, ManagedHelperSpec{
+                       .name = "A",
+                       .command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "a_ready\n", "--sleep-ms", "600000", "--uri",
+                                   "{registry_uri}"},
+                       .required = true,
+                       .describe = true,
+                       .with_silkit_control = true,
+                   });
+
+        ReadyLines ready({"[A] a_ready"});
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) { ready.on_line(line); };
+
+        const auto clock_origin = std::chrono::steady_clock::now();
+        std::atomic<std::int64_t> clock_advance_ms{0};
+        const auto synthetic_clock = [&] {
+            return clock_origin + std::chrono::milliseconds(clock_advance_ms.load(std::memory_order_acquire));
+        };
+
+        const int stop_timeout = static_cast<int>(scaled_timeout(10s).count());
+        RunPlan plan = make_autonomous_watch_plan(check, temp_dir.path, 20ms, std::nullopt, stop_timeout);
+        plan.check.time_lock.locked = true;
+        WatchStack stack(std::move(plan), observers, nullptr, &controller, WatchStack::HubBinding::SharedHub,
+                         nullptr, synthetic_clock, /*start_paused=*/true, /*allow_scenarios=*/true);
+        std::atomic<int> prepare_calls{0};
+        install_counting_dynamic_handler(stack.controls, prepare_calls);
+        const std::shared_ptr<control::Hub>& hub = stack.shared_hub;
+
+        CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+        CHECK(ready.wait(scaled_timeout(30s)));
+        vehicle_sil::unit::start_together(controller, {peerA.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        const control::ConnectionId connA =
+            hub->agent_connected(make_peer_hello("A", "inc-a-force"), std::make_shared<DummyLink>());
+        CHECK(connA != 0);
+        stack.participants.record_startup_incarnation(0, "inc-a-force");
+
+        stack.controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = stack.watch.watch(controller); });
+
+        std::promise<PeerStopDecision> dec_p;
+        std::promise<PeerStopOutcome> comp_p;
+        auto dec_f = dec_p.get_future();
+        auto comp_f = comp_p.get_future();
+        std::atomic<bool> start_rejected_in_cb{false};
+        std::atomic<bool> scenario_rejected_in_cb{false};
+        PeerStopRequest req;
+        req.participant = "A";
+        req.connection_id = connA;
+        req.incarnation = "inc-a-force";
+        req.allow_run_end = true;
+        req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            PeerStartRequest late_start;
+            late_start.participant = "A";
+            const PeerStartIntake start_in = stack.controls.request_peer_start(std::move(late_start));
+            start_rejected_in_cb.store(
+                !start_in.accepted_for_watch && start_in.rejection == PeerStartRejection::NotRunning,
+                std::memory_order_release);
+
+            DynamicScenarioRequest dyn;
+            dyn.command_id = 2;
+            dyn.yaml = "steps: []";
+            const Command dyn_cmd = stack.controls.submit_dynamic_scenario(dyn, "api");
+            scenario_rejected_in_cb.store(!dyn_cmd.accepted && dyn_cmd.reason == reason::kNotRunning,
+                                          std::memory_order_release);
+            comp_p.set_value(o);
+        };
+        CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        controller.runtime().wake_waiters();
+        CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+
+        // Advance synthetic clock past cooperative deadline to trigger forced termination, then
+        // disconnect the in-process SIL Kit/Hub side once forced termination is armed.
+        clock_advance_ms.store(stop_timeout + 500, std::memory_order_release);
+        controller.runtime().wake_waiters();
+        hub->agent_disconnected(connA);
+        peerA->stop("forced stop disconnect");
+        peerA.reset();
+        controller.runtime().wake_waiters();
+
+        CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        const PeerStopOutcome forced_out = comp_f.get();
+        CHECK(forced_out.completion == PeerStopCompletion::ForcedStop);
+        CHECK(start_rejected_in_cb.load(std::memory_order_acquire));
+        CHECK(scenario_rejected_in_cb.load(std::memory_order_acquire));
+        CHECK_EQ(prepare_calls.load(std::memory_order_acquire), 0);
+
+        watcher.join();
+        CHECK(watched.result.end == WatchEnd::Interrupted);
+        CHECK(watched.for_optional_exit);
+        static_cast<void>(stack.watch.settle(controller, watched));
+
+        std::exception_ptr cleanup_error;
+        stack.participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(stack.outcome.end.simulation == SimulationEnd::Ended);
+        CHECK(stack.outcome.end.ended_without_virtual_ecus);
+        CHECK(stack.outcome.participants[0].forced_individual_stop);
+        CHECK(end_reason(stack.outcome) == EndReason::Completed);
+    }
+
+    // Subcase 3: Pure-SIL contrast (!time_lock.locked) — stopping the last ECU keeps intake
+    // attached, pauses at 0 ECUs via pause_for_zero_ecus, and does NOT end the run until global
+    // Stop.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        auto options = make_autonomous_controller_options(registry.uri, {"A"}, std::nullopt);
+        if (!options.time_control)
+        {
+            options.time_control.emplace();
+        }
+        options.time_control->start_paused = false;
+        SimulationController controller(options);
+        auto peerA = make_autonomous_peer("A", registry.uri, options.participant_name);
+
+        const TempDir temp_dir("vehicle-sil-watch-puresil-zero-");
+        CheckReport check = make_base_check();
+        add_managed_helper_participant(check, ManagedHelperSpec{
+                                                  .name = "A",
+                                                  .command = stdin_exit_helper_cmd("a_ready"),
+                                                  .required = true,
+                                                  .describe = true,
+                                                  .with_silkit_control = true,
+                                              });
+
+        ReadyLines ready({"[A] a_ready"});
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) { ready.on_line(line); };
+
+        RunPlan plan = make_autonomous_watch_plan(check, temp_dir.path, 20ms, std::nullopt);
+        CHECK(!plan.check.time_lock.locked);
+        WatchStack stack(std::move(plan), observers, nullptr, &controller, WatchStack::HubBinding::SharedHub,
+                         nullptr, {}, /*start_paused=*/false, /*allow_scenarios=*/true);
+        const std::shared_ptr<control::Hub>& hub = stack.shared_hub;
+
+        CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+        CHECK(ready.wait(scaled_timeout(30s)));
+        vehicle_sil::unit::start_together(controller, {peerA.get()}, scaled_timeout(30s));
+
+        const control::ConnectionId connA =
+            hub->agent_connected(make_peer_hello("A", "inc-a-sil"), std::make_shared<DummyLink>());
+        CHECK(connA != 0);
+        stack.participants.record_startup_incarnation(0, "inc-a-sil");
+
+        stack.controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = stack.watch.watch(controller); });
+
+        std::promise<PeerStopDecision> dec_p;
+        std::promise<PeerStopOutcome> comp_p;
+        auto dec_f = dec_p.get_future();
+        auto comp_f = comp_p.get_future();
+        std::atomic<bool> detached_in_cb{true};
+        PeerStopRequest req;
+        req.participant = "A";
+        req.connection_id = connA;
+        req.incarnation = "inc-a-sil";
+        req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            detached_in_cb.store(stack.controls.time().ended_refusal("start_peer").has_value(),
+                                 std::memory_order_release);
+            comp_p.set_value(o);
+        };
+        CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        controller.runtime().wake_waiters();
+        CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+
+        hub->agent_disconnected(connA);
+        peerA->stop("pure-sil cooperative stop");
+        peerA.reset();
+        controller.runtime().wake_waiters();
+
+        CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(comp_f.get().completion == PeerStopCompletion::Stopped);
+        CHECK(!detached_in_cb.load(std::memory_order_acquire));
+        CHECK(controller.wait_until_paused(scaled_timeout(15s)).has_value());
+        CHECK(!stack.controls.time().ended_refusal("start_peer").has_value());
+
+        // Global Stop ends the paused pure-SIL run as Interrupted (not ended_without_virtual_ecus).
+        CHECK(stack.controls.time()
+                  .apply(Command::make("stop"), "api", [&] { stack.stops.request(stop_source::kStopCommand); })
+                  .accepted);
+        stack.controls.publish();
+        watcher.join();
+        CHECK(!watched.for_optional_exit);
+        static_cast<void>(stack.watch.settle(controller, watched));
+
+        std::exception_ptr cleanup_error;
+        stack.participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(stack.outcome.end.simulation == SimulationEnd::Interrupted);
+        CHECK(!stack.outcome.end.ended_without_virtual_ecus);
+    }
+}
+
+TEST_CASE(run_watch_peer_stop_failure_detaches_before_finish_and_preserves_fault)
+{
+    using vehicle_sil::test::scaled_timeout;
+
+    // Subcase 1: Unexpected exit code 42 during individual stop (tested under both time_lock.locked
+    // and pure SIL, for regular and diagnostic-named ECUs): complete_peer_stop() must detach intake
+    // before finish_peer_stop() so peer start, peer stop, and dynamic scenario are all refused even
+    // inside on_complete, while preserving WatchEnd::Failed and failed_participant.
+    for (const bool time_locked : {true, false})
+    {
+        const std::string ecu_name = time_locked ? "DiagTester" : "A";
+        vehicle_sil::unit::InProcessRegistry registry;
+        const auto options = make_autonomous_controller_options(registry.uri, {ecu_name}, std::nullopt);
+        SimulationController controller(options);
+        auto peer = make_autonomous_peer(ecu_name, registry.uri, options.participant_name);
+
+        const TempDir temp_dir("vehicle-sil-watch-stop-fail42-");
+        CheckReport check = make_base_check();
+        add_managed_helper_participant(
+            check, ManagedHelperSpec{
+                       .name = ecu_name,
+                       .command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "ecu_ready\n", "--read-stdin", "--exit", "42",
+                                   "--uri", "{registry_uri}"},
+                       .required = true,
+                       .describe = true,
+                       .with_silkit_control = true,
+                   });
+
+        ReadyLines ready({"[" + ecu_name + "] ecu_ready"});
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) { ready.on_line(line); };
+
+        RunPlan plan = make_autonomous_watch_plan(check, temp_dir.path, 20ms, std::nullopt);
+        plan.check.time_lock.locked = time_locked;
+        WatchStack stack(std::move(plan), observers, nullptr, &controller, WatchStack::HubBinding::SharedHub,
+                         nullptr, {}, /*start_paused=*/true, /*allow_scenarios=*/true);
+        std::atomic<int> prepare_calls{0};
+        {
+            RunControls::DynamicScenarioHandler handler;
+            handler.prepare = [&prepare_calls](const DynamicScenarioRequest&, std::int64_t,
+                                               std::optional<std::int64_t>) {
+                prepare_calls.fetch_add(1, std::memory_order_acq_rel);
+                PreparedDynamicScenario out;
+                out.error = "unexpected prepare call";
+                return out;
+            };
+            stack.controls.set_dynamic_scenario_handler(std::move(handler));
+        }
+        const std::shared_ptr<control::Hub>& hub = stack.shared_hub;
+
+        CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+        CHECK(ready.wait(scaled_timeout(30s)));
+        vehicle_sil::unit::start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        const control::ConnectionId conn =
+            hub->agent_connected(make_peer_hello(ecu_name, "inc-fail-42"), std::make_shared<DummyLink>());
+        CHECK(conn != 0);
+        stack.participants.record_startup_incarnation(0, "inc-fail-42");
+
+        stack.controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = stack.watch.watch(controller); });
+
+        std::promise<PeerStopDecision> dec_p;
+        std::promise<PeerStopOutcome> comp_p;
+        auto dec_f = dec_p.get_future();
+        auto comp_f = comp_p.get_future();
+        std::atomic<bool> busy_in_cb{true};
+        std::atomic<bool> ended_refusal_mentions_fault{false};
+        std::atomic<bool> start_rejected_in_cb{false};
+        std::atomic<bool> stop_rejected_in_cb{false};
+        std::atomic<bool> scenario_rejected_in_cb{false};
+        PeerStopRequest req;
+        req.participant = ecu_name;
+        req.connection_id = conn;
+        req.incarnation = "inc-fail-42";
+        req.allow_run_end = true;
+        req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+        req.on_complete = [&](const PeerStopOutcome& o) {
+            busy_in_cb.store(stack.controls.peer_op_busy(), std::memory_order_release);
+            const auto ended = stack.controls.time().ended_refusal("start_peer");
+            ended_refusal_mentions_fault.store(
+                ended.has_value() && ended->message.find(ecu_name) != std::string::npos &&
+                    ended->message.find("42") != std::string::npos,
+                std::memory_order_release);
+
+            PeerStartRequest late_start;
+            late_start.participant = ecu_name;
+            const PeerStartIntake start_in = stack.controls.request_peer_start(std::move(late_start));
+            start_rejected_in_cb.store(
+                !start_in.accepted_for_watch && start_in.rejection == PeerStartRejection::NotRunning,
+                std::memory_order_release);
+
+            PeerStopRequest late_stop;
+            late_stop.participant = ecu_name;
+            late_stop.connection_id = conn;
+            const PeerStopIntake stop_in = stack.controls.request_peer_stop(std::move(late_stop));
+            stop_rejected_in_cb.store(
+                !stop_in.accepted_for_watch && stop_in.rejection == PeerStopRejection::NotRunning,
+                std::memory_order_release);
+
+            DynamicScenarioRequest dyn;
+            dyn.command_id = 3;
+            dyn.yaml = "steps: []";
+            const Command dyn_cmd = stack.controls.submit_dynamic_scenario(dyn, "api");
+            scenario_rejected_in_cb.store(!dyn_cmd.accepted && dyn_cmd.reason == reason::kNotRunning,
+                                          std::memory_order_release);
+
+            comp_p.set_value(o);
+        };
+        CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        controller.runtime().wake_waiters();
+        CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+
+        CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        const PeerStopOutcome fail_out = comp_f.get();
+        CHECK(fail_out.completion == PeerStopCompletion::Failed);
+        CHECK(fail_out.exit.has_value() && !fail_out.exit->signal && fail_out.exit->code == 42);
+        CHECK(!busy_in_cb.load(std::memory_order_acquire));
+        CHECK(ended_refusal_mentions_fault.load(std::memory_order_acquire));
+        CHECK(start_rejected_in_cb.load(std::memory_order_acquire));
+        CHECK(stop_rejected_in_cb.load(std::memory_order_acquire));
+        CHECK(scenario_rejected_in_cb.load(std::memory_order_acquire));
+        CHECK_EQ(prepare_calls.load(std::memory_order_acquire), 0);
+
+        watcher.join();
+        peer->stop("cleanup");
+        peer.reset();
+        static_cast<void>(stack.watch.settle(controller, watched));
+
+        std::exception_ptr cleanup_error;
+        stack.participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(watched.result.end == WatchEnd::Failed);
+        CHECK(!watched.for_optional_exit);
+        CHECK(stack.outcome.end.simulation == SimulationEnd::Aborted);
+        CHECK(!stack.outcome.end.ended_without_virtual_ecus);
+        CHECK(stack.outcome.end.failed_participant == ecu_name);
+    }
+
+    // Subcase 2: Concurrent global Stop arriving while final-ECU individual stop is in flight
+    // under time_lock.locked hands over once to global recovery and is NOT overwritten as
+    // ended_without_virtual_ecus.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        const auto options = make_autonomous_controller_options(registry.uri, {"A"}, std::nullopt);
+        SimulationController controller(options);
+        auto peerA = make_autonomous_peer("A", registry.uri, options.participant_name);
+
+        const TempDir temp_dir("vehicle-sil-watch-final-global-stop-");
+        CheckReport check = make_base_check();
+        add_managed_helper_participant(
+            check, ManagedHelperSpec{
+                       .name = "A",
+                       .command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "a_ready\n", "--sleep-ms", "600000", "--uri",
+                                   "{registry_uri}"},
+                       .required = true,
+                       .describe = true,
+                       .with_silkit_control = true,
+                   });
+
+        ReadyLines ready({"[A] a_ready"});
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) { ready.on_line(line); };
+
+        RunPlan plan = make_autonomous_watch_plan(check, temp_dir.path, 20ms, std::nullopt);
+        plan.check.time_lock.locked = true;
+        WatchStack stack(std::move(plan), observers, nullptr, &controller, WatchStack::HubBinding::SharedHub);
+        const std::shared_ptr<control::Hub>& hub = stack.shared_hub;
+
+        CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+        CHECK(ready.wait(scaled_timeout(30s)));
+        vehicle_sil::unit::start_together(controller, {peerA.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        const control::ConnectionId connA =
+            hub->agent_connected(make_peer_hello("A", "inc-a-handover"), std::make_shared<DummyLink>());
+        CHECK(connA != 0);
+        stack.participants.record_startup_incarnation(0, "inc-a-handover");
+
+        stack.controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = stack.watch.watch(controller); });
+
+        std::promise<PeerStopDecision> dec_p;
+        std::promise<PeerStopOutcome> comp_p;
+        auto dec_f = dec_p.get_future();
+        auto comp_f = comp_p.get_future();
+        PeerStopRequest req;
+        req.participant = "A";
+        req.connection_id = connA;
+        req.incarnation = "inc-a-handover";
+        req.allow_run_end = true;
+        req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+        req.on_complete = [&](const PeerStopOutcome& o) { comp_p.set_value(o); };
+        CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        controller.runtime().wake_waiters();
+        CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+
+        // Request global Stop before individual stop completes -> HandedOver once, Interrupted.
+        CHECK(stack.controls.time()
+                  .apply(Command::make("stop"), "api", [&] { stack.stops.request(stop_source::kStopCommand); })
+                  .accepted);
+        stack.controls.publish();
+
+        CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(comp_f.get().completion == PeerStopCompletion::HandedOver);
+
+        watcher.join();
+        peerA->stop("cleanup");
+        peerA.reset();
+        static_cast<void>(stack.watch.settle(controller, watched));
+
+        std::exception_ptr cleanup_error;
+        stack.participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(watched.result.end == WatchEnd::Interrupted);
+        CHECK(!watched.for_optional_exit);
+        CHECK(stack.outcome.end.simulation == SimulationEnd::Interrupted);
+        CHECK(!stack.outcome.end.ended_without_virtual_ecus);
+    }
+
+    // Subcase 3: Concurrent failure of another required participant while an individual stop is
+    // in flight under time_lock.locked hands over once and preserves WatchEnd::Failed.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        const auto options = make_autonomous_controller_options(registry.uri, {"A", "B"}, std::nullopt);
+        SimulationController controller(options);
+        auto peerA = make_autonomous_peer("A", registry.uri, options.participant_name);
+        auto peerB = make_autonomous_peer("B", registry.uri, options.participant_name);
+
+        const TempDir temp_dir("vehicle-sil-watch-final-peer-fault-");
+        CheckReport check = make_base_check();
+        add_manual_participant(check, "A");
+        add_managed_helper_participant(
+            check, ManagedHelperSpec{
+                       .name = "B",
+                       .command = {VEHICLE_SIL_PROCESS_HELPER, "--out", "b_ready\n", "--sleep-ms", "600000", "--uri",
+                                   "{registry_uri}"},
+                       .required = true,
+                       .describe = true,
+                       .with_silkit_control = true,
+                   });
+
+        ReadyLines ready({"[B] b_ready"});
+        RunObservers observers;
+        observers.write_line = [&](std::string_view line) { ready.on_line(line); };
+
+        RunPlan plan = make_autonomous_watch_plan(check, temp_dir.path, 20ms, std::nullopt);
+        plan.check.time_lock.locked = true;
+        WatchStack stack(std::move(plan), observers, nullptr, &controller, WatchStack::HubBinding::SharedHub);
+        const std::shared_ptr<control::Hub>& hub = stack.shared_hub;
+
+        CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+        CHECK(ready.wait(scaled_timeout(30s)));
+        vehicle_sil::unit::start_together(controller, {peerA.get(), peerB.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+        const control::ConnectionId connB =
+            hub->agent_connected(make_peer_hello("B", "inc-b-fault"), std::make_shared<DummyLink>());
+        CHECK(connB != 0);
+        stack.participants.record_startup_incarnation(1, "inc-b-fault");
+
+        stack.controls.set_phase(Phase::Running);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
+
+        RunWatch::Watched watched;
+        std::thread watcher([&] { watched = stack.watch.watch(controller); });
+
+        std::promise<PeerStopDecision> dec_p;
+        std::promise<PeerStopOutcome> comp_p;
+        auto dec_f = dec_p.get_future();
+        auto comp_f = comp_p.get_future();
+        PeerStopRequest req;
+        req.participant = "B";
+        req.connection_id = connB;
+        req.incarnation = "inc-b-fault";
+        req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
+        req.on_complete = [&](const PeerStopOutcome& o) { comp_p.set_value(o); };
+        CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
+        controller.runtime().wake_waiters();
+        CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(dec_f.get().accepted);
+
+        peerA->report_failure("simulated concurrent required ECU failure");
+        controller.runtime().wake_waiters();
+
+        CHECK(comp_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+        CHECK(comp_f.get().completion == PeerStopCompletion::HandedOver);
+
+        watcher.join();
+        peerB->stop("cleanup");
+        peerB.reset();
+        peerA->stop("cleanup");
+        peerA.reset();
+        static_cast<void>(stack.watch.settle(controller, watched));
+
+        std::exception_ptr cleanup_error;
+        stack.participants.end_children(true, 0, cleanup_error);
+        CHECK(!cleanup_error);
+
+        CHECK(watched.result.end == WatchEnd::Failed);
+        CHECK(!watched.for_optional_exit);
+        CHECK(stack.outcome.end.simulation == SimulationEnd::Aborted);
+        CHECK(!stack.outcome.end.ended_without_virtual_ecus);
+        CHECK(stack.outcome.end.failed_participant == "A");
     }
 }

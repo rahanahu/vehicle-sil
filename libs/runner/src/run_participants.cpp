@@ -1215,7 +1215,25 @@ bool RunParticipants::start_children_with(
                         run.effective_participant ? *run.effective_participant : p;
                     const config::ParticipantResult res =
                         i < ctx_.check.participants.size() ? ctx_.check.participants[i] : config::ParticipantResult{};
-                    active_occupants_->set(i, config::detail::ActiveOccupant{effective_p, res});
+                    config::detail::ActiveOccupant occupant{effective_p, res};
+                    if (i < ctx_.plan.members.size() && ctx_.plan.members[i].outside.has_value())
+                    {
+                        const config::NetworkOutside& o = *ctx_.plan.members[i].outside;
+                        config::detail::ActiveGeneratedBridge agb;
+                        agb.slot = i;
+                        agb.network = o.network;
+                        agb.participant = o.participant;
+                        agb.tool = o.tool;
+                        agb.executable = res.executable;
+                        agb.target = o.target;
+                        if (o.arguments)
+                        {
+                            agb.arguments = *o.arguments;
+                        }
+                        agb.resolved_device = o.resolved_device;
+                        occupant.generated_bridge = std::move(agb);
+                    }
+                    active_occupants_->set(i, std::move(occupant));
                 }
                 const auto held = out_.hold();
                 gates_[i] = task.gate;
