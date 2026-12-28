@@ -528,7 +528,7 @@ private:
         std::set<std::pair<bool, config::XlExpectation>> channels;
         for (const auto& request : requests)
         {
-            const auto key = config::connect_device_key(config::NetworkKind::Can, request.target);
+            const auto key = config::connect_device_key(NetworkKind::Can, request.target);
             if (key.starts_with("xl:") != request.expect_xl.has_value())
             {
                 error("value", doc().line(node), "expect_xl must cover exactly the XL connections: check " + request.network);

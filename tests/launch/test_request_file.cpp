@@ -1587,7 +1587,7 @@ TEST_CASE(xl_selection_reaches_each_bridge_once_and_relisting_cannot_replace_it)
 {
     using namespace vehicle_sil::config::test::check_setup;
     Setup setup;
-    setup.network("A", NetworkKind::Can, 1).network("B", NetworkKind::Can, 2);
+    setup.network("A", vehicle_sil::NetworkKind::Can, 1).network("B", vehicle_sil::NetworkKind::Can, 2);
     FakeTools fake;
     fake.xl_virtual = XlVirtualResolution{{}, {{1, 100, 0, 0, 0}, {2, 100, 1, 0, 1}}};
     const auto tools = fake.tools();

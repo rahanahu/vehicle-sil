@@ -85,7 +85,7 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
             {
                 out.push_back(usage("--connect cannot override the expect_xl selection for " + r.network));
             }
-            else if (!r.expect_xl && config::connect_device_key(config::NetworkKind::Can, r.target).starts_with("xl:"))
+            else if (!r.expect_xl && config::connect_device_key(NetworkKind::Can, r.target).starts_with("xl:"))
             {
                 out.push_back(usage("expect_xl is missing the XL connection for " + r.network));
             }
