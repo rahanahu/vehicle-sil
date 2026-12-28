@@ -42,6 +42,7 @@ import {
   useFrontHarness,
 } from './testing/front-harness';
 import { Writable } from './values';
+import { WriteError } from './variables';
 
 const h = useFrontHarness();
 
@@ -2872,7 +2873,7 @@ describe('stale sample invalidation on peer incarnation change', () => {
     expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
     expect(brkVar.get()).toMatchObject({
       display_value: 10,
-      pending_value: 10,
+      pending_value: null,
       writing: true,
       write_phase: 'sending',
       problem: null,
@@ -2893,7 +2894,7 @@ describe('stale sample invalidation on peer incarnation change', () => {
     expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
     expect(brkVar.get()).toMatchObject({
       display_value: 10,
-      pending_value: 10,
+      pending_value: null,
       writing: true,
       write_phase: 'queued',
       write_status: { kind: 'queued', seq: 1, value: 10 },
@@ -2906,7 +2907,7 @@ describe('stale sample invalidation on peer incarnation change', () => {
     expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
     expect(brkVar.get()).toMatchObject({
       display_value: 10,
-      pending_value: 10,
+      pending_value: null,
       writing: true,
       write_phase: 'queued',
       write_status: { kind: 'queued', seq: 1, value: 10 },
@@ -3024,7 +3025,27 @@ describe('stale sample invalidation on peer incarnation change', () => {
     await cur13P;
     const silentStaleReq = rig.http.expectOne('api/write');
     silentStaleReq.flush(staleInvalidRecord(7, 'silent stale'));
-    await silentStaleP;
+    const silentStaleErr = await silentStaleP;
+    expect(silentStaleErr).toBeInstanceOf(WriteError);
+    expect(silentStaleErr).toMatchObject({
+      kind: 'failed',
+      code: 'invalid',
+      message: 'the write (operation 7) was not applied: Brake: invalid (silent stale)',
+      operation: {
+        run_id: '1',
+        seq: 7,
+        state: 'invalid',
+        done: true,
+        peers: {
+          Brake: {
+            state: 'invalid',
+            reason: 'silent stale',
+            applied_writes: 0,
+          },
+        },
+      },
+    });
+    expect((silentStaleErr as WriteError).phase).toBe('not-applied');
     await rig.deliver({
       type: 'operation',
       run_id: '1',

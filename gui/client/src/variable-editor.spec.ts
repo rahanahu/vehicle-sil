@@ -7,6 +7,7 @@ import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { launcherAllowed, refusal } from './testing/front-harness';
+import { buildProtocolExample } from './testing/protocol-fixtures';
 import {
   RUNNING_STATE,
   createStreamDeliver,
@@ -910,6 +911,8 @@ describe('createVariableEditor', () => {
   });
 
   it('defers Boolean terminal status consumption while writeLatest is buffered behind a hidden stale-pin write, avoids false waits on replacement, and prioritizes generation reset', async () => {
+    const appAnswer = (buildProtocolExample('app') as { response: unknown }).response;
+    http.expectOne('api/app').flush(appAnswer);
     await deliver(
       helloPeers([{ name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 }]),
       synced(1),
