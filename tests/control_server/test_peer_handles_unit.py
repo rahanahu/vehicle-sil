@@ -878,14 +878,9 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 with self.assertRaises(ControlError) as stop_r2:
                     c2.stop_peer(h_r1)
                 self.assertEqual(stop_r2.exception.reason, "run-changed")
-                for fn in (
-                    lambda: c2.write(updates={"A": {"x": 1}}, step=ms(10), targets={"A": h_r1}),
-                    lambda: c2.low.submit_write({"A": {"x": 1}}, targets={"A": h_r1}),
-                    lambda: c2.low.submit_write_receipt({"A": {"x": 1}}, targets={"A": h_r1}),
-                ):
-                    with self.assertRaises(WriteError) as w_r2:
-                        fn()
-                    self.assertEqual((w_r2.exception.stage, w_r2.exception.outcome, w_r2.exception.reason), ("preflight", "not-sent", "run-changed"))
+                self._assert_write_entries_fail_preflight(
+                    c2, "A", reason="run-changed", targets={"A": h_r1}, msg="cross-run"
+                )
                 self.assertEqual(srv2.rpc_names(), [])
 
                 # Run 2's own peer operations remain healthy.
@@ -953,16 +948,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
         srv1.on_start_peer = _hook_start
         with Control.for_current_run(srv1.address) as c:
             c.peer_handle("A")
-            outcome: Dict[str, Any] = {}
-
-            def _stale_start_worker() -> None:
-                try:
-                    c.start_peer("A")
-                except BaseException as exc:
-                    outcome["exc"] = exc
-
-            t = threading.Thread(target=_stale_start_worker, daemon=True)
-            t.start()
+            t, outcome = self._spawn_call(lambda: c.start_peer("A"))
             self.assertTrue(entered_stale_start.wait(timeout=scaled(10.0)))
             h3 = c.start_peer("A")
             self.assertEqual(h3.connection_id, 3)
@@ -992,22 +978,14 @@ class PeerHandlesUnitTest(unittest.TestCase):
         srv2.on_stop_peer = _hook_stop
         with Control.for_current_run(srv2.address) as c:
             h1 = c.peer_handle("A")
-            stop_outcome: Dict[str, Any] = {}
-
-            def _stale_stop_worker() -> None:
-                try:
-                    stop_outcome["res"] = h1.stop()
-                except BaseException as exc:
-                    stop_outcome["exc"] = exc
-
-            t = threading.Thread(target=_stale_stop_worker, daemon=True)
-            t.start()
+            t, stop_outcome = self._spawn_call(h1.stop)
             self.assertTrue(entered_stale_stop.wait(timeout=scaled(10.0)))
             h2 = c.start_peer("A")
             self.assertEqual(h2.connection_id, 2)
             release_stale_stop.set()
             t.join(timeout=scaled(10.0))
-            self.assertIsInstance(stop_outcome.get("res"), StopPeerResult)
+            self.assertNotIn("exc", stop_outcome)
+            self.assertIsInstance(stop_outcome.get("value"), StopPeerResult)
             # conn=2 MUST remain connected and usable!
             self.assertEqual(c.peer_handle("A").connection_id, 2)
             self.assertTrue(c.write(updates={"A": {"x": 12}}, step=ms(10)).ok)
@@ -1036,16 +1014,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
 
         srv3.on_list_peers = _hook_list
         with Control.for_current_run(srv3.address) as c:
-            list_outcome: Dict[str, Any] = {}
-
-            def _stale_list_worker() -> None:
-                try:
-                    c.values("A")
-                except BaseException as exc:
-                    list_outcome["exc"] = exc
-
-            t = threading.Thread(target=_stale_list_worker, daemon=True)
-            t.start()
+            t, list_outcome = self._spawn_call(lambda: c.values("A"))
             self.assertTrue(entered_stale_list.wait(timeout=scaled(10.0)))
             h2 = c.start_peer("A")
             self.assertEqual(h2.connection_id, 2)
@@ -1084,16 +1053,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
         srv4.on_get_snapshot = _hook_snap
         with Control.for_current_run(srv4.address) as c:
             c.peer_handle("A")
-            snap_outcome: Dict[str, Any] = {}
-
-            def _stale_snap_worker() -> None:
-                try:
-                    c.snapshot(["A"])
-                except BaseException as exc:
-                    snap_outcome["exc"] = exc
-
-            t = threading.Thread(target=_stale_snap_worker, daemon=True)
-            t.start()
+            t, snap_outcome = self._spawn_call(lambda: c.snapshot(["A"]))
             self.assertTrue(entered_snap.wait(timeout=scaled(10.0)))
             h2 = c.start_peer("A")
             self.assertEqual(h2.connection_id, 2)
@@ -1125,16 +1085,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
         srv5.on_start_peer = _hook_start_race
         with Control.for_current_run(srv5.address) as c:
             c.peer_handle("A")
-            race_outcome: Dict[str, Any] = {}
-
-            def _start_worker() -> None:
-                try:
-                    race_outcome["handle"] = c.start_peer("A")
-                except BaseException as exc:
-                    race_outcome["exc"] = exc
-
-            t = threading.Thread(target=_start_worker, daemon=True)
-            t.start()
+            t, race_outcome = self._spawn_call(lambda: c.start_peer("A"))
             self.assertTrue(entered_start_reply.wait(timeout=scaled(10.0)))
             # Observe conn=2 before StartPeer reply returns -> invalidates old conn=1 with observed_connection_id=2.
             with self.assertRaises(ControlError) as early_obs:
@@ -1143,7 +1094,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
             release_start_reply.set()
             t.join(timeout=scaled(10.0))
             self.assertNotIn("exc", race_outcome)
-            h2 = race_outcome["handle"]
+            h2 = race_outcome["value"]
             self.assertEqual((h2.connection_id, h2.incarnation), (2, "inc-2"))
             self.assertEqual(c.snapshot(["A"]).peers["A"].connection_id, 2)
 
@@ -1265,6 +1216,32 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 c.start_peer("A")
             self.assertEqual(rollback_err.exception.reason, "invalid-peer")
             srv.on_start_peer = None
+
+    def _assert_write_entries_fail_preflight(
+        self,
+        c: Control,
+        peer: str,
+        *,
+        reason: str,
+        targets: Optional[Dict[str, Any]] = None,
+        value: int = 1,
+        msg: Optional[str] = None,
+    ) -> None:
+        """Assert all 3 write entry points fail in preflight (`not-sent`) with the exact `reason`."""
+        entries = (
+            ("write", lambda: c.write(updates={peer: {"x": value}}, step=ms(10), targets=targets)),
+            ("submit_write", lambda: c.low.submit_write({peer: {"x": value}}, targets=targets)),
+            ("submit_write_receipt", lambda: c.low.submit_write_receipt({peer: {"x": value}}, targets=targets)),
+        )
+        for label, fn in entries:
+            ctx = f"{msg}:{label}" if msg else label
+            with self.assertRaises(WriteError, msg=ctx) as err:
+                fn()
+            self.assertEqual(
+                (err.exception.stage, err.exception.outcome, err.exception.reason),
+                ("preflight", "not-sent", reason),
+                msg=ctx,
+            )
 
     def _spawn_call(self, fn: Callable[[], Any]) -> Tuple[threading.Thread, Dict[str, Any]]:
         box: Dict[str, Any] = {}
@@ -1526,11 +1503,11 @@ class PeerHandlesUnitTest(unittest.TestCase):
             self.assertEqual(v4.values["x"], 40)
             self.assertTrue(h_pre.write({"x": 41}, step=ms(10)).ok)
 
-    def test_invalidation_watermark_incarnation_mismatch_and_unrelated_peer_isolation(self) -> None:
+    def test_invalidation_watermark_and_unrelated_peer_isolation(self) -> None:
         """Order-controlled tests for:
         1. Conflicting incarnation on concurrent first-bind AND on mid-RPC connection-changed(obs=2).
-        2. Monotonic _InvalidatedPeer watermark advancement on newer observations (conn=3 > obs=2
-           and conn=3 > incarnation-changed obs=1) preventing delayed StartPeerReply(conn=2) rollback.
+        2. Monotonic _InvalidatedPeer watermark advancement on newer observations (conn=3 > obs=2)
+           preventing delayed StartPeerReply(conn=2) rollback.
         3. Pre-existing connection-changed(obs=2) rejecting conn=2 while accepting conn=3.
         4. Unrelated invalidated peer B must NOT poison values("A") or snapshot(["A"]) after start_peer("A").
         """
@@ -1705,8 +1682,11 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 c.values("B")
             self.assertEqual(b_still.exception.reason, "connection-changed")
 
-        # 5. Unbound peer stopped via stop_peer(2, "inc-2") -> stale ListPeers MUST NOT
-        #    roll back to conn=1, bind conflicting inc, or resurrect connected=True on conn=2.
+    def test_stop_watermark_negative_and_positive_contrasts(self) -> None:
+        """Unbound stop_peer(2, inc-2) rejects stale/conflicting observations at <=2 and clamps
+        resurrected conn=2 to disconnected, while allowing genuine first observation at conn=3."""
+        # Negative contrast: unbound peer stopped via stop_peer(2, "inc-2") -> stale ListPeers MUST NOT
+        # roll back to conn=1, bind conflicting inc, or resurrect connected=True on conn=2.
         srv5 = self._start(
             peers=[_PeerState(participant="A", connection_id=2, incarnation="inc-2", x=20)],
             next_conn_id=3,
@@ -1779,6 +1759,9 @@ class PeerHandlesUnitTest(unittest.TestCase):
             stopped_a3 = h_a3.stop()
             self.assertEqual((stopped_a3.connection_id, stopped_a3.incarnation), (3, "inc-3"))
 
+    def test_stop_peer_newer_generation_and_incarnation_recovery(self) -> None:
+        """Explicit start_peer() recovery from incarnation-changed, plus stop_peer() confirming a newer
+        generation or same-conn incarnation mismatch invalidating Bound(1) and Pending(1) with 0 RPCs."""
         # 6. incarnation-changed(obs=1) -> in-flight start_peer("A") returning (2, "inc-2")
         #    while unrelated ListPeers observes A at (2, "inc-2") -> start_peer MUST succeed!
         srv6 = self._start(
@@ -1857,18 +1840,9 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 with self.assertRaises(ControlError, msg=mode) as val_err:
                     c.values("A")
                 self.assertEqual(val_err.exception.reason, "connection-changed", msg=mode)
-                for label, fn in (
-                    ("write", lambda: c.write(updates={"A": {"x": 21}}, step=ms(10))),
-                    ("submit_write", lambda: c.low.submit_write({"A": {"x": 21}})),
-                    ("submit_write_receipt", lambda: c.low.submit_write_receipt({"A": {"x": 21}})),
-                ):
-                    with self.assertRaises(WriteError, msg=f"{mode}:{label}") as w_err:
-                        fn()
-                    self.assertEqual(
-                        (w_err.exception.stage, w_err.exception.outcome, w_err.exception.reason),
-                        ("preflight", "not-sent", "connection-changed"),
-                        msg=f"{mode}:{label}",
-                    )
+                self._assert_write_entries_fail_preflight(
+                    c, "A", reason="connection-changed", value=21, msg=mode
+                )
                 self.assertEqual(srv7.rpc_names(), [], msg=mode)
 
                 # Explicit recovery via start_peer("A") -> conn=3 succeeds cleanly.
@@ -1896,11 +1870,8 @@ class PeerHandlesUnitTest(unittest.TestCase):
             with self.assertRaises(ControlError) as inc_ph:
                 c.peer_handle("A")
             self.assertEqual(inc_ph.exception.reason, "incarnation-changed")
-            with self.assertRaises(WriteError) as inc_w:
-                c.write(updates={"A": {"x": 12}}, step=ms(10))
-            self.assertEqual(
-                (inc_w.exception.stage, inc_w.exception.outcome, inc_w.exception.reason),
-                ("preflight", "not-sent", "incarnation-changed"),
+            self._assert_write_entries_fail_preflight(
+                c, "A", reason="incarnation-changed", value=12, msg="same-conn-inc"
             )
             self.assertEqual(srv7b.rpc_names(), [])
 
