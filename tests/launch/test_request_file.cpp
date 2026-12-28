@@ -1639,6 +1639,36 @@ TEST_CASE(xl_selection_checks_file_and_added_targets_by_network_kind_before_any_
     }
 }
 
+TEST_CASE(xl_selection_refusal_reports_the_time_lock_before_executable_lookup)
+{
+    const auto dir = project("xl_time_lock");
+    const vehicle_sil::config::test::InDirectory there(dir / "project");
+    std::ofstream("can.yaml", std::ios::binary)
+        << "vehicle_sil_simulation: 3\nnetworks:\n  - name: A\n    kind: can\n  - name: B\n    kind: can\n"
+           "participants:\n  - name: Engine\n    command: [missing/engine]\n";
+    const auto file = file_of(with(R"("connect":{"A":"virtual:1","B":"virtual:1"},"expect_xl":{"A":[1,2,3,4]})"));
+    RunRequest given;
+    given.host.config = "can.yaml";
+    for (const auto policy : {TimePolicy::Realtime, TimePolicy::Free})
+    {
+        auto request = with_request_file(given, file);
+        request.intent.time_policy = policy;
+        std::vector<TimeLock> notifications;
+        const auto result = check_file(request, {}, [&](const TimeLock& lock) { notifications.push_back(lock); });
+        CHECK(!result.passed() && result.config && result.errors() == 1);
+        check_text(codes(result, "connect-"), "connect-target ");
+        CHECK(result.time_lock.locked == (policy == TimePolicy::Realtime));
+        CHECK(result.time_lock.because() == list("A", "B"));
+        CHECK(notifications.size() == 1 && notifications.front() == result.time_lock);
+        CHECK(result.participant_base.empty() && result.participants.empty() && result.outside.empty());
+    }
+    given.intent.connect = {{"B", "none"}};
+    CheckOptions options;
+    options.file_only = true;
+    const auto corrected = check_file(with_request_file(given, file), options);
+    CHECK(corrected.passed() && corrected.time_lock.locked && corrected.time_lock.because() == list("A"));
+}
+
 TEST_CASE(xl_selection_reaches_each_bridge_once_and_relisting_cannot_replace_it)
 {
     using namespace vehicle_sil::config::test::check_setup;
