@@ -39,7 +39,13 @@ class _ExitAwareProtocol(asyncio.subprocess.SubprocessStreamProtocol):
         self.exited.set()
 
 
-async def start(argv: Sequence[str], cwd: str | os.PathLike | None, stdin: bool = True) -> asyncio.subprocess.Process:
+async def start(
+    argv: Sequence[str],
+    cwd: str | os.PathLike | None,
+    stdin: bool = True,
+    *,
+    no_window: bool = False,
+) -> asyncio.subprocess.Process:
     kwargs: dict = {
         "cwd": cwd,
         "stdin": asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
@@ -47,8 +53,12 @@ async def start(argv: Sequence[str], cwd: str | os.PathLike | None, stdin: bool 
         "stderr": asyncio.subprocess.PIPE,
     }
     if WINDOWS:
-        # No CREATE_NO_WINDOW: CTRL_BREAK_EVENT reaches only a child that shares this server's console.
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        # Default keeps console attachment so CTRL_BREAK_EVENT reaches console children;
+        # dedicated stdin-pipe children opt into no_window=True to avoid console creation.
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        if no_window:
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = flags
     else:
         kwargs["start_new_session"] = True
     if not _USE_EXIT_PROTOCOL:
@@ -234,9 +244,16 @@ def close_pipes(proc: asyncio.subprocess.Process) -> None:
         transport.close()
 
 
-async def lines(stream: asyncio.StreamReader, max_line: int) -> AsyncIterator[str | None]:
+async def lines(
+    stream: asyncio.StreamReader,
+    max_line: int,
+    *,
+    strict_eol: bool = False,
+) -> AsyncIterator[str | None]:
     """The lines of a stream, decoded as UTF-8 (a bad byte becomes U+FFFD), without the line end.
-    A line longer than max_line bytes is skipped, and None stands in its place."""
+    A line longer than max_line bytes is skipped, and None stands in its place.
+    When strict_eol is True, only LF/CRLF-terminated lines are yielded (at most one trailing CR is
+    removed before LF, and unterminated trailing bytes at EOF are discarded)."""
     buffer = bytearray()
     skipping = False
     while True:
@@ -260,8 +277,9 @@ async def lines(stream: asyncio.StreamReader, max_line: int) -> AsyncIterator[st
                     yield None
                 skipping = False
                 continue
-            yield line.rstrip(b"\r").decode("utf-8", "replace")
-    if buffer and not skipping:
+            raw = line.removesuffix(b"\r") if strict_eol else line.rstrip(b"\r")
+            yield raw.decode("utf-8", "replace")
+    if not strict_eol and buffer and not skipping:
         yield bytes(buffer).rstrip(b"\r").decode("utf-8", "replace")
 
 
