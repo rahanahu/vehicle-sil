@@ -1957,6 +1957,49 @@ TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
     CHECK(restart.ready());
     CHECK(restart.prepared->effective_participant.required);
     CHECK_EQ(spy.calls, std::size_t{2});
+
+    // Replacing a saved path by a link to another accepted definition must not redirect
+    // an already approved restart, regardless of the order in which the tools joined.
+    const fs::path other = root / "other";
+    const fs::path other_exe = copy_helper(other);
+    const fs::path other_path = other / "peer.yaml";
+    const std::string other_yaml = "vehicle_sil_peer: 1\nname: OtherDiag\ncommand: [./" +
+                                   other_exe.filename().string() + ", --out-file, desc.json]\n";
+    write_text(other_path, other_yaml);
+    write_text(other / "desc.json", make_can_ecu_json("OtherDiag", 10, "CAN0", std::nullopt, true, false, true,
+                                                     /*late_join=*/true));
+    auto other_req = req;
+    other_req.unregistered_peer_path = process::utf8_from_path(other_path);
+    other_req.expected_peer_resolved_path = canonical_inputs_path(fs::canonical(other_path));
+    other_req.expected_peer_sha256 = sha256_hex(other_yaml);
+    auto other_prep = prepare_mid_run_individual_start(other_req, opts);
+    CHECK(other_prep.ready());
+    history.push_back(*other_prep.prepared->unregistered_origin);
+    req.unregistered_history = history;
+    const auto check_restart = [&] {
+        for (int order = 0; order < 2; ++order)
+        {
+            std::reverse(history.begin(), history.end());
+            auto crossed = req;
+            crossed.expected_peer_resolved_path = other_req.expected_peer_resolved_path;
+            crossed.expected_peer_sha256 = other_req.expected_peer_sha256;
+            const auto calls = spy.calls;
+            CHECK(!prepare_mid_run_individual_start(crossed, opts).ready());
+            CHECK_EQ(spy.calls, calls);
+            auto correct = prepare_mid_run_individual_start(req, opts);
+            CHECK(correct.ready());
+            CHECK(correct.prepared->effective_participant.name == "Diag");
+            CHECK(fs::equivalent(correct.prepared->result.executable, exe));
+            CHECK_EQ(spy.calls, calls + 1);
+        }
+    };
+    fs::create_hard_link(other_path, path);
+    check_restart();
+#ifndef _WIN32
+    fs::remove(path);
+    fs::create_symlink(other_path, path);
+    check_restart();
+#endif
 }
 
 TEST_CASE(peer_start_initial_inputs_parity_with_control_agent_and_mapped_schema)

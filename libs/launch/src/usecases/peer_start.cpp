@@ -428,10 +428,19 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
         if (has_run)
         {
             const std::filesystem::path req_peer_path = process::path_from_utf8(request.unregistered_peer_path);
+            // Run-fixed paths are identities. Files at two approved locations may have
+            // become links to each other since acceptance, or may no longer exist.
+            const auto requested_path = canonical_inputs_path(req_peer_path);
+            if (mid_run && request.expected_peer_resolved_path && *request.expected_peer_resolved_path != requested_path)
+            {
+                add_error(findings, "peer-version-mismatch", "the requested peer path differs from the approved path");
+                return finish_rejected(std::move(findings));
+            }
             for (const config::detail::UnregisteredPeerOrigin& prev : request.unregistered_history)
             {
                 if (prev.definition && !prev.resolved_path.empty() &&
-                    same_file_path(req_peer_path, process::path_from_utf8(prev.resolved_path)))
+                    (mid_run ? requested_path == prev.resolved_path
+                             : same_file_path(req_peer_path, process::path_from_utf8(prev.resolved_path))))
                 {
                     fixed_origin = &prev;
                     break;
