@@ -18,6 +18,8 @@ from . import __version__
 from ._stubs import pb, rpc
 from ._time_plan import (
     AppliedTimeWindow,
+    FirstStepOriginName,
+    PeerScheduleInfo,
     TimePlan,
     TimePlanError,
     is_initial_hold as _is_initial_hold,
@@ -62,17 +64,30 @@ from .grpc_helpers import (
     to_proto_value,
     trailing_reason,
 )
+from ._peer_handles import (
+    StopPeerResult,
+    _PendingPeerGeneration,
+    _conn_drift_message,
+    _inc_drift_message,
+    _is_valid_run_id,
+    _snapshot_write_targets,
+    _validate_initial_inputs,
+    _validate_peer_handle_fields,
+    _validate_wire_incarnation,
+    _validate_wire_single_line_name,
+)
 from .protocol import REASON_RUN_CHANGED, REASON_RUN_REQUIRED
 from .sim_time import SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
-WriteTargetSpec = Union["Peer", "PeerSnapshot", Tuple[str, int], Mapping[str, Any]]
+WriteTargetSpec = Union["Peer", "PeerSnapshot", "PeerHandle", Tuple[str, int], Mapping[str, Any]]
 WriteStage = Literal["preflight", "submit", "queued", "advance", "stop", "done"]
 WriteOutcome = Literal["not-sent", "refused", "reported", "unknown"]
 _DEFAULT_WAIT_TIMEOUT_S: float = 30.0
 _UINT32_MAX: int = 0xFFFFFFFF
 _UINT64_MAX: int = (1 << 64) - 1
+_PEER_CONTROL_FEATURE: str = "peer-control-v1"
 _REFUSAL_CODES = frozenset((
     grpc.StatusCode.INVALID_ARGUMENT,
     grpc.StatusCode.FAILED_PRECONDITION,
@@ -297,6 +312,8 @@ class Peer:
     step: Optional[SimTime] = None  # fixed virtual-time step size (None: real-time, no agent, or unspecified)
     sample_period: Optional[SimTime] = None  # agent sampling period (SimTime(0): every step; None: no agent)
     connection_id: int = 0  # Hub's non-zero ConnectionId (0 for SIL-Kit-only placeholder rows)
+    first_step: Optional[SimTime] = None  # observed virtual time of actual first step (None if unobserved)
+    first_step_origin: FirstStepOriginName = "unspecified"  # "zero", "unknown", or "unspecified"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -560,6 +577,83 @@ class WriteReceipt:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class PeerHandle:
+    """Target-bound handle for one specific peer generation `(run, peer, connection_id, incarnation)`.
+
+    Returned by `Control.start_peer()` and `Control.peer_handle()`. Methods delegate directly to
+    the bound `Control` without requiring manual Run ID handling, pinning writes and `stop()` to
+    this exact peer generation.
+    """
+
+    run: str
+    peer: str
+    connection_id: int
+    incarnation: str
+    _control: Optional["Control"] = dataclasses.field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        exact_run, exact_peer, exact_conn, exact_inc = _validate_peer_handle_fields(
+            self.run, self.peer, self.connection_id, self.incarnation
+        )
+        object.__setattr__(self, "run", exact_run)
+        object.__setattr__(self, "peer", exact_peer)
+        object.__setattr__(self, "connection_id", exact_conn)
+        object.__setattr__(self, "incarnation", exact_inc)
+
+    def _require_control(self, *, write: bool) -> "Control":
+        if self._control is not None:
+            return self._control
+        msg = f"PeerHandle for peer {self.peer!r} (run={self.run!r}) is not bound to a Control client"
+        if write:
+            raise WriteError(
+                msg,
+                stage="preflight",
+                outcome="not-sent",
+                code=grpc.StatusCode.FAILED_PRECONDITION,
+                reason="unbound-handle",
+            )
+        raise ControlError(grpc.StatusCode.FAILED_PRECONDITION, msg, reason="unbound-handle")
+
+    def stop(self, *, timeout: Optional[float] = None) -> StopPeerResult:
+        """Stop this exact peer generation on its bound `Control`."""
+        return self._require_control(write=False).stop_peer(self, timeout=timeout)
+
+    def write(
+        self,
+        values: Mapping[str, WriteValue],
+        *,
+        step: Optional[SimTime] = None,
+        until: Optional[SimTime] = None,
+        timeout: Optional[float] = None,
+    ) -> Operation:
+        """Write variables to this exact peer generation and wait for verified application."""
+        return self._require_control(write=True).write(
+            updates={self.peer: values},
+            step=step,
+            until=until,
+            timeout=timeout,
+            targets={self.peer: self},
+        )
+
+    def submit_write(
+        self,
+        values: Mapping[str, WriteValue],
+        *,
+        at: Optional[SimTime] = None,
+        late: Literal["reject", "apply_next"] = "reject",
+        timeout: Optional[float] = None,
+    ) -> int:
+        """Submit a non-blocking write targeting this exact peer generation and return its Hub `seq`."""
+        return self._require_control(write=True).low.submit_write(
+            {self.peer: values},
+            at=at,
+            late=late,
+            timeout=timeout,
+            targets={self.peer: self},
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class _BoundPeerDefinition:
     """Authoritative immutable definition record bound to one (peer, incarnation, connection_id) in a Run."""
     peer: Peer
@@ -569,6 +663,15 @@ class _BoundPeerDefinition:
     schema_names: frozenset[str]
     enum_maps: Mapping[str, Mapping[int, str]]
     reports_availability: bool
+    claimed_by_start: bool = False
+
+    @property
+    def first_step(self) -> Optional[SimTime]:
+        return self.peer.first_step
+
+    @property
+    def first_step_origin(self) -> FirstStepOriginName:
+        return self.peer.first_step_origin
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -576,12 +679,16 @@ class _InvalidatedPeer:
     """Terminal per-peer generation mismatch stored in `_bound_peers` (no silent rebind)."""
     reason: str
     message: str
+    observed_connection_id: int = 0
+    observed_incarnation: str = ""
+    observed_disconnected: bool = False
+    observed_conflict: bool = False
 
     def to_error(self) -> ControlError:
         return ControlError(grpc.StatusCode.FAILED_PRECONDITION, self.message, reason=self.reason)
 
 
-_PeerBindingEntry = Union[_BoundPeerDefinition, _InvalidatedPeer]
+_PeerBindingEntry = Union[_BoundPeerDefinition, _PendingPeerGeneration, _InvalidatedPeer]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -655,9 +762,32 @@ def _variable(v) -> Variable:
     )
 
 
+_FIRST_STEP_ORIGIN_NAMES: Mapping[int, FirstStepOriginName] = MappingProxyType({
+    int(getattr(pb, "FIRST_STEP_ORIGIN_UNSPECIFIED", 0)): "unspecified",
+    int(getattr(pb, "FIRST_STEP_ORIGIN_ZERO", 1)): "zero",
+    int(getattr(pb, "FIRST_STEP_ORIGIN_UNKNOWN", 2)): "unknown",
+})
+
+
 def _peer(p) -> Peer:
     step = SimTime(p.step_ns) if p.step_ns > 0 else None
     sample_period = SimTime(p.sample_period_ns) if p.has_agent else None
+    first_step: Optional[SimTime] = None
+    has_first_step_field = hasattr(p, "HasField") and (
+        getattr(p, "DESCRIPTOR", None) is None
+        or "first_step_ns" in p.DESCRIPTOR.fields_by_name
+    )
+    if has_first_step_field and p.HasField("first_step_ns"):
+        raw_first_step_ns = int(p.first_step_ns)
+        if raw_first_step_ns < 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"invalid peer definition: peer {p.participant!r} has negative first_step_ns={raw_first_step_ns}",
+                reason="invalid-peer",
+            )
+        first_step = SimTime(raw_first_step_ns)
+    raw_origin = int(getattr(p, "first_step_origin", 0))
+    first_step_origin: FirstStepOriginName = _FIRST_STEP_ORIGIN_NAMES.get(raw_origin, "unspecified")
     return Peer(
         p.participant,
         p.incarnation,
@@ -669,6 +799,8 @@ def _peer(p) -> Peer:
         step,
         sample_period,
         int(getattr(p, "connection_id", 0)),
+        first_step,
+        first_step_origin,
     )
 
 
@@ -701,6 +833,72 @@ def _freeze_peer(p: Peer) -> Peer:
         step=p.step,
         sample_period=p.sample_period,
         connection_id=p.connection_id,
+        first_step=p.first_step,
+        first_step_origin=p.first_step_origin,
+    )
+
+
+def _peer_schedule_from_peer(peer: Peer) -> PeerScheduleInfo:
+    if not peer.virtual_time:
+        return PeerScheduleInfo()
+    return PeerScheduleInfo(
+        step=peer.step,
+        first_step=peer.first_step,
+        first_step_origin=peer.first_step_origin,
+    )
+
+
+def _needs_schedule_refresh(entry: Optional[_PeerBindingEntry]) -> bool:
+    if isinstance(entry, _PendingPeerGeneration):
+        return True
+    if isinstance(entry, _BoundPeerDefinition):
+        return (
+            entry.peer.virtual_time
+            and entry.peer.step is not None
+            and entry.peer.step.ns > 0
+            and entry.peer.first_step is None
+            and entry.peer.first_step_origin != "zero"
+        )
+    return False
+
+
+def _merge_bound_peer_monotonically(
+    existing: _BoundPeerDefinition,
+    *,
+    connected: bool,
+    first_step: Optional[SimTime],
+    first_step_origin: FirstStepOriginName,
+) -> _BoundPeerDefinition:
+    """Monotonically merge same-generation `(connected, first_step, first_step_origin)` onto `existing`.
+
+    `connected` transitions only `True -> False`, `first_step` transitions only `None -> Some(t)`,
+    and `first_step_origin` upgrades only from `"unspecified"` to a specific origin.
+    """
+    new_connected = existing.peer.connected and connected
+    new_first_step = (
+        first_step
+        if existing.peer.first_step is None and first_step is not None
+        else existing.peer.first_step
+    )
+    new_origin = (
+        first_step_origin
+        if existing.peer.first_step_origin == "unspecified" and first_step_origin != "unspecified"
+        else existing.peer.first_step_origin
+    )
+    if (
+        new_connected == existing.peer.connected
+        and new_first_step == existing.peer.first_step
+        and new_origin == existing.peer.first_step_origin
+    ):
+        return existing
+    return dataclasses.replace(
+        existing,
+        peer=dataclasses.replace(
+            existing.peer,
+            connected=new_connected,
+            first_step=new_first_step,
+            first_step_origin=new_origin,
+        ),
     )
 
 
@@ -1066,12 +1264,25 @@ def _resolve_wait_until(until: str) -> int:
 def _time_plan_error_code(reason: str) -> grpc.StatusCode:
     if reason == "out-of-range":
         return grpc.StatusCode.INVALID_ARGUMENT
+    if reason == "first-step-unknown":
+        return grpc.StatusCode.FAILED_PRECONDITION
     return grpc.StatusCode.FAILED_PRECONDITION
 
 
-def _is_valid_run_id(run: str) -> bool:
-    """Match C++ `ServerOptions.run` validation: 1..128 printable ASCII chars without spaces."""
-    return 1 <= len(run) <= 128 and all(0x21 <= ord(ch) <= 0x7E for ch in run)
+def _extract_write_targets(
+    targets: Optional[Mapping[str, WriteTargetSpec]],
+    *,
+    expected_peers: Sequence[str],
+) -> Tuple[Optional[Dict[str, Tuple[str, int]]], Dict[str, PeerHandle]]:
+    """Normalize explicit `targets` from one single-pass snapshot, checking `PeerHandle.peer == peer_key`."""
+    if targets is None:
+        return None, {}
+    snapshot, handle_targets = _snapshot_write_targets(targets, handle_cls=PeerHandle)
+    explicit_targets = {
+        p: (inc, conn)
+        for p, inc, conn in _normalize_write_targets(snapshot, expected_peers=expected_peers)
+    }
+    return explicit_targets, handle_targets
 
 
 class _Simulation:
@@ -1167,9 +1378,9 @@ class _LowLevel:
 
         `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
         `targets` optionally supplies explicit per-peer target bindings (`Peer`, `PeerSnapshot`,
-        `(incarnation, connection_id)`, or `{"incarnation", "connection_id"}`) captured when the
-        operation was created; when omitted, uses the peer's bound generation/connection on this
-        `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
+        `PeerHandle`, `(incarnation, connection_id)`, or `{"incarnation", "connection_id"}`) captured
+        when the operation was created; when omitted, uses the peer's bound generation/connection on
+        this `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
         Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
         (`stage="preflight"` or `"submit"`) if submission fails or the reply violates wire invariants.
         """
@@ -1180,12 +1391,7 @@ class _LowLevel:
         at_t = require_sim_time(at, name="at", allow_none=True)
         _resolve_late_policy_proto(late, pb, allow_gui_alias=False)
         target_peers = list(dict.fromkeys(peer for peer, _, _ in entries))
-        explicit_targets: Optional[Dict[str, Tuple[str, int]]] = None
-        if targets is not None:
-            explicit_targets = {
-                p: (inc, conn)
-                for p, inc, conn in _normalize_write_targets(targets, expected_peers=target_peers)
-            }
+        explicit_targets, handle_targets = _extract_write_targets(targets, expected_peers=target_peers)
         check_peers = None if explicit_targets is not None else target_peers
         try:
             self._c._prepare_rpc(
@@ -1194,7 +1400,11 @@ class _LowLevel:
                 check_peers=check_peers,
                 check_connected=(explicit_targets is None),
             )
+            if handle_targets:
+                self._c._check_peer_handle_runs(handle_targets)
             self._c._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            if handle_targets:
+                self._c._check_peer_handle_runs(handle_targets)
             self._c._require_bound_write_feature()
             resolved_targets, _ = self._c._resolve_write_targets(
                 target_peers,
@@ -1240,9 +1450,9 @@ class _LowLevel:
 
         `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
         `targets` optionally supplies explicit per-peer target bindings (`Peer`, `PeerSnapshot`,
-        `(incarnation, connection_id)`, or `{"incarnation", "connection_id"}`) captured when the
-        operation was created; when omitted, uses the peer's bound generation/connection on this
-        `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
+        `PeerHandle`, `(incarnation, connection_id)`, or `{"incarnation", "connection_id"}`) captured
+        when the operation was created; when omitted, uses the peer's bound generation/connection on
+        this `Control` (resolving once if not yet bound, never silently rebinding after restart/reconnect).
         Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
         (`stage="preflight"` or `"submit"`) if submission fails.
         """
@@ -1556,6 +1766,7 @@ class Control:
         self._closed = False
         self._defs_lock = threading.Lock()
         self._bound_peers: Dict[str, _PeerBindingEntry] = {}
+        self._stopped_peer_generations: Dict[str, Tuple[int, str]] = {}
         self._checked_no_agent: set[str] = set()
         self._all_peers_discovered = False
         self._prepared_peers: Mapping[str, Peer] = MappingProxyType({})
@@ -2162,27 +2373,191 @@ class Control:
                     f"incarnation={entry.incarnation!r})",
                     reason="peer-disconnected",
                 )
+            if isinstance(entry, _PendingPeerGeneration) and not entry.connected:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"target peer {name!r} is disconnected (connection_id={entry.connection_id}, "
+                    f"incarnation={entry.incarnation!r})",
+                    reason="peer-disconnected",
+                )
+
+    def _advance_invalidation_locked(
+        self,
+        name: str,
+        existing: _InvalidatedPeer,
+        *,
+        observed_connection_id: int = 0,
+        observed_incarnation: str = "",
+        observed_disconnected: bool = False,
+    ) -> _InvalidatedPeer:
+        """Monotonically advance an existing `_InvalidatedPeer`'s observed watermark.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        if observed_connection_id > existing.observed_connection_id:
+            updated = dataclasses.replace(
+                existing,
+                observed_connection_id=observed_connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+                observed_conflict=False,
+            )
+            self._bound_peers[name] = updated
+            return updated
+        if observed_connection_id > 0 and observed_connection_id == existing.observed_connection_id:
+            new_conflict = existing.observed_conflict
+            new_inc = existing.observed_incarnation
+            new_disc = existing.observed_disconnected or observed_disconnected
+            if observed_incarnation:
+                if existing.observed_incarnation and existing.observed_incarnation != observed_incarnation:
+                    new_conflict = True
+                elif not existing.observed_incarnation:
+                    new_inc = observed_incarnation
+            if (
+                new_conflict != existing.observed_conflict
+                or new_inc != existing.observed_incarnation
+                or new_disc != existing.observed_disconnected
+            ):
+                updated = dataclasses.replace(
+                    existing,
+                    observed_conflict=new_conflict,
+                    observed_incarnation=new_inc,
+                    observed_disconnected=new_disc,
+                )
+                self._bound_peers[name] = updated
+                return updated
+        return existing
+
+    def _mark_peer_id_disconnected_locked(
+        self,
+        name: str,
+        *,
+        connection_id: int,
+        incarnation: str,
+    ) -> None:
+        """Monotonically record `connected=False` for `(name, connection_id, incarnation)`.
+        Supports bound, pending, invalidated, and not-yet-bound entries without rolling back newer generations.
+        Forward generation drift on a bound or pending entry persistently invalidates `name` with
+        `observed_disconnected=True`.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        prev_stopped = self._stopped_peer_generations.get(name)
+        if prev_stopped is None or connection_id > prev_stopped[0]:
+            self._stopped_peer_generations[name] = (connection_id, incarnation)
+        elif connection_id == prev_stopped[0] and not prev_stopped[1] and incarnation:
+            self._stopped_peer_generations[name] = (connection_id, incarnation)
+        self._checked_no_agent.discard(name)
+
+        existing = self._bound_peers.get(name)
+        if isinstance(existing, (_BoundPeerDefinition, _PendingPeerGeneration)):
+            if connection_id > existing.connection_id:
+                self._bound_peers[name] = _InvalidatedPeer(
+                    reason="connection-changed",
+                    message=_conn_drift_message(name, existing.connection_id, connection_id),
+                    observed_connection_id=connection_id,
+                    observed_incarnation=incarnation,
+                    observed_disconnected=True,
+                    observed_conflict=False,
+                )
+            elif connection_id == existing.connection_id and existing.incarnation != incarnation:
+                self._bound_peers[name] = _InvalidatedPeer(
+                    reason="incarnation-changed",
+                    message=_inc_drift_message(name, existing.incarnation, incarnation),
+                    observed_connection_id=connection_id,
+                    observed_incarnation=incarnation,
+                    observed_disconnected=True,
+                    observed_conflict=True,
+                )
+            elif connection_id == existing.connection_id and existing.incarnation == incarnation:
+                if isinstance(existing, _BoundPeerDefinition) and existing.peer.connected:
+                    self._bound_peers[name] = dataclasses.replace(
+                        existing,
+                        peer=dataclasses.replace(existing.peer, connected=False),
+                    )
+                elif isinstance(existing, _PendingPeerGeneration) and existing.connected:
+                    self._bound_peers[name] = dataclasses.replace(existing, connected=False)
+        elif isinstance(existing, _InvalidatedPeer) and connection_id >= existing.observed_connection_id:
+            self._advance_invalidation_locked(
+                name,
+                existing,
+                observed_connection_id=connection_id,
+                observed_incarnation=incarnation,
+                observed_disconnected=True,
+            )
 
     def _mark_bound_peer_disconnected_locked(self, name: str, expected: _BoundPeerDefinition) -> None:
         """Monotonically record `connected=False` for `name` if still bound to `expected`.
         Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
-        existing = self._bound_peers.get(name)
-        if (
-            isinstance(existing, _BoundPeerDefinition)
-            and existing.connection_id == expected.connection_id
-            and existing.incarnation == expected.incarnation
-            and existing.peer.connected
-        ):
-            self._bound_peers[name] = dataclasses.replace(
-                existing,
-                peer=dataclasses.replace(existing.peer, connected=False),
-            )
+        self._mark_peer_id_disconnected_locked(
+            name,
+            connection_id=expected.connection_id,
+            incarnation=expected.incarnation,
+        )
 
     def _mark_bound_peer_disconnected(self, name: str, expected: _BoundPeerDefinition) -> None:
         """Monotonically record `connected=False` for `name` if still bound to `expected`."""
         with self._defs_lock:
             self._ensure_open()
             self._mark_bound_peer_disconnected_locked(name, expected)
+
+    def _apply_peer_observation_locked(
+        self,
+        name: str,
+        *,
+        observed_connection_id: int,
+        observed_incarnation: str = "",
+        observed_disconnected: bool = False,
+    ) -> Optional[ControlError]:
+        """Monotonically apply an observed `(connection_id, incarnation, disconnected)` to an
+        existing `_BoundPeerDefinition`, `_PendingPeerGeneration`, or `_InvalidatedPeer`.
+
+        Forward `connection_id` or same-connection incarnation conflict persistently promotes a
+        bound/pending entry to `_InvalidatedPeer`; same-connection disconnect monotonically marks
+        it disconnected; older observations (`observed_connection_id < existing.connection_id`)
+        never poison a healthy forward binding.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        existing = self._bound_peers.get(name)
+        if isinstance(existing, _InvalidatedPeer):
+            updated = self._advance_invalidation_locked(
+                name,
+                existing,
+                observed_connection_id=observed_connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+            )
+            return updated.to_error()
+        if not isinstance(existing, (_BoundPeerDefinition, _PendingPeerGeneration)):
+            return None
+        if observed_connection_id <= 0 or observed_connection_id < existing.connection_id:
+            return None
+        if observed_connection_id > existing.connection_id:
+            inv = _InvalidatedPeer(
+                reason="connection-changed",
+                message=_conn_drift_message(name, existing.connection_id, observed_connection_id),
+                observed_connection_id=observed_connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+                observed_conflict=False,
+            )
+            self._bound_peers[name] = inv
+            self._checked_no_agent.discard(name)
+            return inv.to_error()
+        if observed_incarnation and observed_incarnation != existing.incarnation:
+            inv = _InvalidatedPeer(
+                reason="incarnation-changed",
+                message=_inc_drift_message(name, existing.incarnation, observed_incarnation),
+                observed_connection_id=existing.connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+                observed_conflict=True,
+            )
+            self._bound_peers[name] = inv
+            self._checked_no_agent.discard(name)
+            return inv.to_error()
+        if observed_disconnected:
+            self._mark_peer_id_disconnected_locked(
+                name,
+                connection_id=existing.connection_id,
+                incarnation=existing.incarnation,
+            )
+        return None
 
     def _invalidate_peer_if_bound_locked(
         self,
@@ -2191,21 +2566,43 @@ class Control:
         *,
         reason: str,
         message: str,
+        observed_connection_id: int = 0,
+        observed_incarnation: str = "",
+        observed_disconnected: bool = False,
     ) -> ControlError:
-        """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`.
+        """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`,
+        monotonically advance an existing `_InvalidatedPeer`, or apply a forward/conflicting/
+        disconnect observation to a concurrent `_BoundPeerDefinition` / `_PendingPeerGeneration`
+        without letting older observations poison a newer healthy binding.
         Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
         existing = self._bound_peers.get(name)
-        if isinstance(existing, _InvalidatedPeer):
-            return existing.to_error()
         if existing is expected or (
             isinstance(existing, _BoundPeerDefinition)
             and existing.connection_id == expected.connection_id
             and existing.incarnation == expected.incarnation
         ):
-            inv = _InvalidatedPeer(reason=reason, message=message)
+            obs_id = max(expected.connection_id, observed_connection_id)
+            obs_inc = observed_incarnation if observed_connection_id > expected.connection_id else ""
+            obs_disc = observed_disconnected if observed_connection_id > expected.connection_id else False
+            inv = _InvalidatedPeer(
+                reason=reason,
+                message=message,
+                observed_connection_id=obs_id,
+                observed_incarnation=obs_inc,
+                observed_disconnected=obs_disc,
+                observed_conflict=(reason != "connection-changed"),
+            )
             self._bound_peers[name] = inv
             self._checked_no_agent.discard(name)
             return inv.to_error()
+        err = self._apply_peer_observation_locked(
+            name,
+            observed_connection_id=observed_connection_id,
+            observed_incarnation=observed_incarnation,
+            observed_disconnected=observed_disconnected,
+        )
+        if err is not None:
+            return err
         return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
 
     def _invalidate_peer_if_bound(
@@ -2215,16 +2612,29 @@ class Control:
         *,
         reason: str,
         message: str,
+        observed_connection_id: int = 0,
+        observed_incarnation: str = "",
+        observed_disconnected: bool = False,
     ) -> ControlError:
         """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`."""
         with self._defs_lock:
             self._ensure_open()
-            return self._invalidate_peer_if_bound_locked(name, expected, reason=reason, message=message)
+            return self._invalidate_peer_if_bound_locked(
+                name,
+                expected,
+                reason=reason,
+                message=message,
+                observed_connection_id=observed_connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+            )
 
     def _publish_bound_definitions(
         self,
         candidates: Mapping[str, _BoundPeerDefinition],
         *,
+        target_peers: Optional[frozenset[str]] = None,
+        invalidated_observations: Mapping[str, Tuple[int, str, bool]] = MappingProxyType({}),
         no_agent_rows: Sequence[str] = (),
         no_agent_names: Sequence[str] = (),
         mark_all_discovered: bool = False,
@@ -2233,22 +2643,64 @@ class Control:
     ) -> None:
         """Atomically validate and publish immutable peer definitions under minimal in-memory lock."""
         with self._acquire_defs_lock(deadline, label=label):
+            for name, (obs_conn, obs_inc, obs_disc) in invalidated_observations.items():
+                self._apply_peer_observation_locked(
+                    name,
+                    observed_connection_id=obs_conn,
+                    observed_incarnation=obs_inc,
+                    observed_disconnected=obs_disc,
+                )
+
             first_error: Optional[ControlError] = None
+            promotions: Dict[str, _BoundPeerDefinition] = {}
+            clamped_first_binds: Dict[str, _BoundPeerDefinition] = {}
             for name, cand in candidates.items():
                 existing = self._bound_peers.get(name)
                 if existing is None:
+                    stopped = self._stopped_peer_generations.get(name)
+                    if stopped is not None:
+                        if cand.connection_id < stopped[0]:
+                            if first_error is None:
+                                first_error = ControlError(
+                                    grpc.StatusCode.FAILED_PRECONDITION,
+                                    _conn_drift_message(name, stopped[0], cand.connection_id),
+                                    reason="connection-changed",
+                                )
+                            continue
+                        if cand.connection_id == stopped[0]:
+                            if stopped[1] and cand.incarnation != stopped[1]:
+                                if first_error is None:
+                                    first_error = ControlError(
+                                        grpc.StatusCode.FAILED_PRECONDITION,
+                                        _inc_drift_message(name, stopped[1], cand.incarnation),
+                                        reason="incarnation-changed",
+                                    )
+                                continue
+                            if cand.peer.connected:
+                                clamped_first_binds[name] = dataclasses.replace(
+                                    cand,
+                                    peer=dataclasses.replace(cand.peer, connected=False),
+                                )
                     continue
                 if isinstance(existing, _InvalidatedPeer):
-                    if first_error is None:
-                        first_error = existing.to_error()
+                    updated = self._advance_invalidation_locked(
+                        name,
+                        existing,
+                        observed_connection_id=cand.connection_id,
+                        observed_incarnation=cand.incarnation,
+                        observed_disconnected=(not cand.peer.connected),
+                    )
+                    if first_error is None and (target_peers is None or name in target_peers):
+                        first_error = updated.to_error()
                     continue
                 if cand.connection_id > existing.connection_id:
                     inv = _InvalidatedPeer(
                         reason="connection-changed",
-                        message=(
-                            f"peer {name!r} connection_id changed from {existing.connection_id} to "
-                            f"{cand.connection_id} within the same run; start a new run instead of reusing this Control"
-                        ),
+                        message=_conn_drift_message(name, existing.connection_id, cand.connection_id),
+                        observed_connection_id=cand.connection_id,
+                        observed_incarnation=cand.incarnation,
+                        observed_disconnected=(not cand.peer.connected),
+                        observed_conflict=False,
                     )
                     self._bound_peers[name] = inv
                     self._checked_no_agent.discard(name)
@@ -2256,28 +2708,37 @@ class Control:
                         first_error = inv.to_error()
                     continue
                 if cand.connection_id < existing.connection_id:
-                    # Stale late-arriving ListPeers from a concurrent first read (older connection_id):
+                    # Stale late-arriving ListPeers (older connection_id):
                     # fail ONLY this stale caller without poisoning the newer healthy binding.
                     if first_error is None:
                         first_error = ControlError(
                             grpc.StatusCode.FAILED_PRECONDITION,
-                            f"peer {name!r} connection_id changed from {existing.connection_id} to "
-                            f"{cand.connection_id} within the same run; start a new run instead of reusing this Control",
+                            _conn_drift_message(name, existing.connection_id, cand.connection_id),
                             reason="connection-changed",
                         )
                     continue
                 if existing.incarnation != cand.incarnation:
                     inv = _InvalidatedPeer(
                         reason="incarnation-changed",
-                        message=(
-                            f"peer {name!r} incarnation changed from {existing.incarnation!r} to "
-                            f"{cand.incarnation!r} within the same run; start a new run instead of reusing this Control"
-                        ),
+                        message=_inc_drift_message(name, existing.incarnation, cand.incarnation),
+                        observed_connection_id=existing.connection_id,
+                        observed_conflict=True,
                     )
                     self._bound_peers[name] = inv
                     self._checked_no_agent.discard(name)
                     if first_error is None:
                         first_error = inv.to_error()
+                    continue
+                if isinstance(existing, _PendingPeerGeneration):
+                    promotions[name] = dataclasses.replace(
+                        cand,
+                        claimed_by_start=True,
+                        peer=(
+                            dataclasses.replace(cand.peer, connected=False)
+                            if (not existing.connected and cand.peer.connected)
+                            else cand.peer
+                        ),
+                    )
                     continue
                 if existing.schema != cand.schema:
                     inv = _InvalidatedPeer(
@@ -2286,14 +2747,22 @@ class Control:
                             f"peer {name!r} schema changed within the same generation "
                             f"(incarnation={existing.incarnation!r}, connection_id={existing.connection_id})"
                         ),
+                        observed_connection_id=existing.connection_id,
+                        observed_conflict=True,
                     )
                     self._bound_peers[name] = inv
                     self._checked_no_agent.discard(name)
                     if first_error is None:
                         first_error = inv.to_error()
                     continue
-                if existing.peer.connected and not cand.peer.connected:
-                    self._bound_peers[name] = cand
+                merged = _merge_bound_peer_monotonically(
+                    existing,
+                    connected=cand.peer.connected,
+                    first_step=cand.peer.first_step,
+                    first_step_origin=cand.peer.first_step_origin,
+                )
+                if merged is not existing:
+                    self._bound_peers[name] = merged
             for name in no_agent_rows:
                 existing = self._bound_peers.get(name)
                 if existing is None:
@@ -2312,9 +2781,12 @@ class Control:
                     )
             if first_error is not None:
                 raise first_error
+            for name, promoted in promotions.items():
+                self._bound_peers[name] = promoted
+                self._checked_no_agent.discard(name)
             for name, cand in candidates.items():
                 if name not in self._bound_peers:
-                    self._bound_peers[name] = cand
+                    self._bound_peers[name] = clamped_first_binds.get(name, cand)
                 self._checked_no_agent.discard(name)
             for name in no_agent_names:
                 if name not in self._bound_peers:
@@ -2348,6 +2820,7 @@ class Control:
         target_set = set(target_peers) if target_peers is not None else None
         seen_names: set[str] = set()
         candidates: Dict[str, _BoundPeerDefinition] = {}
+        invalidated_observations: Dict[str, Tuple[int, str, bool]] = {}
         no_agent_rows: List[str] = []
         no_agent_found: List[str] = []
 
@@ -2370,7 +2843,14 @@ class Control:
                 continue
             has_agent_evidence = bool(raw_p.has_agent) or int(getattr(raw_p, "connection_id", 0)) != 0
             if name in invalidated_names:
-                no_agent_rows.append(name)
+                if has_agent_evidence:
+                    obs_conn = int(getattr(raw_p, "connection_id", 0))
+                    if obs_conn > 0:
+                        obs_inc = str(getattr(raw_p, "incarnation", "") or "")
+                        obs_disc = not bool(getattr(raw_p, "connected", False))
+                        invalidated_observations[name] = (obs_conn, obs_inc, obs_disc)
+                if target_set is None or name in target_set:
+                    no_agent_rows.append(name)
             elif name in existing_names:
                 if not has_agent_evidence:
                     no_agent_rows.append(name)
@@ -2390,6 +2870,8 @@ class Control:
 
         self._publish_bound_definitions(
             candidates,
+            target_peers=(frozenset(target_set) if target_set is not None else None),
+            invalidated_observations=invalidated_observations,
             no_agent_rows=no_agent_rows,
             no_agent_names=no_agent_found,
             mark_all_discovered=(target_peers is None),
@@ -2423,6 +2905,404 @@ class Control:
                 return p
         raise ControlError(grpc.StatusCode.NOT_FOUND, f"no peer {name}")
 
+    def _check_peer_handle_runs(self, handles: Mapping[str, PeerHandle]) -> None:
+        """Verify every `PeerHandle` in `handles` belongs to `self.run` once `self.run` is known."""
+        if self.run is None:
+            return
+        for peer_key, handle in handles.items():
+            if handle.run != self.run:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"PeerHandle for peer {peer_key!r} belongs to run {handle.run!r}, "
+                    f"but this Control is bound to run {self.run!r}",
+                    reason=REASON_RUN_CHANGED,
+                )
+
+    def _require_peer_control_feature(self) -> None:
+        """Require `_PEER_CONTROL_FEATURE` in `PingReply.features` before sending `StartPeer`/`StopPeer`."""
+        if _PEER_CONTROL_FEATURE not in self._server_features:
+            raise ControlError(
+                grpc.StatusCode.UNIMPLEMENTED,
+                f"control server does not advertise required feature {_PEER_CONTROL_FEATURE!r} "
+                "(individual peer start/stop is not supported by this server)",
+                reason="unsupported-server",
+            )
+
+    def _peer_handle_from_binding_locked(self, valid_peer: str) -> Optional[PeerHandle]:
+        """Build a `PeerHandle` from `_bound_peers[valid_peer]` if bound/pending, raise if invalidated/disconnected."""
+        assert self.run is not None
+        entry = self._bound_peers.get(valid_peer)
+        if isinstance(entry, _InvalidatedPeer):
+            raise entry.to_error()
+        if isinstance(entry, _BoundPeerDefinition):
+            connected = entry.peer.connected
+        elif isinstance(entry, _PendingPeerGeneration):
+            connected = entry.connected
+        else:
+            return None
+        if connected:
+            return PeerHandle(
+                run=self.run,
+                peer=valid_peer,
+                connection_id=entry.connection_id,
+                incarnation=entry.incarnation,
+                _control=self,
+            )
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"peer {valid_peer!r} is disconnected (connection_id={entry.connection_id}, "
+            f"incarnation={entry.incarnation!r})",
+            reason="peer-disconnected",
+        )
+
+    def peer_handle(self, peer: str, *, timeout: Optional[float] = None) -> PeerHandle:
+        """Return a target-bound `PeerHandle` for the currently live peer `peer` in this run.
+
+        Reuses an existing bound or pending peer generation with zero extra RPCs; otherwise resolves
+        once via `ListPeers`. Raises `ControlError` (`NOT_FOUND` if absent, `FAILED_PRECONDITION`
+        with `reason="peer-disconnected"` if disconnected or without an agent).
+        """
+        valid_peer = _validate_wire_single_line_name(peer, label="peer")
+        parsed_timeout = _validate_optional_timeout(timeout)
+        eff_timeout = self._timeout if parsed_timeout is None else parsed_timeout
+        deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+
+        self._ensure_open()
+        self._check_release(timeout=_remaining_from_deadline(deadline, label="peer_handle"), check_run=True)
+        assert self.run is not None
+
+        with self._acquire_defs_lock(deadline, label="peer_handle"):
+            _remaining_from_deadline(deadline, label="peer_handle")
+            handle = self._peer_handle_from_binding_locked(valid_peer)
+            if handle is not None:
+                return handle
+
+        listed = self._resolve_and_bind_peers(
+            [valid_peer],
+            deadline=deadline,
+            label="peer_handle",
+            scope_to_targets=True,
+        )
+        if valid_peer not in listed:
+            self._ensure_open()
+            _remaining_from_deadline(deadline, label="peer_handle")
+            raise ControlError(grpc.StatusCode.NOT_FOUND, f"no peer {valid_peer}")
+
+        with self._acquire_defs_lock(deadline, label="peer_handle"):
+            _remaining_from_deadline(deadline, label="peer_handle")
+            handle = self._peer_handle_from_binding_locked(valid_peer)
+            if handle is not None:
+                return handle
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"peer {valid_peer!r} has no connected agent in this run",
+            reason="peer-disconnected",
+        )
+
+    def start_peer(
+        self,
+        peer: str,
+        *,
+        initial_inputs: Optional[Mapping[str, Number]] = None,
+        timeout: Optional[float] = None,
+    ) -> PeerHandle:
+        """Start an individual peer mid-run via `StartPeer` and return its target-bound `PeerHandle`.
+
+        Sends one `StartPeer` RPC (never auto-retrying on timeout or transport error) and records
+        the returned `(connection_id, incarnation)` atomically without issuing an extra `ListPeers`.
+        """
+        valid_peer = _validate_wire_single_line_name(peer, label="peer")
+        validated_inputs = _validate_initial_inputs(initial_inputs)
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+
+        self._ensure_open()
+        self._check_release(timeout=_remaining_from_deadline(deadline, label="start_peer"), check_run=True)
+        self._require_peer_control_feature()
+        assert self.run is not None
+
+        with self._acquire_defs_lock(deadline, label="start_peer"):
+            pre_entry = self._bound_peers.get(valid_peer)
+            if isinstance(pre_entry, (_BoundPeerDefinition, _PendingPeerGeneration)):
+                pre_max_conn = pre_entry.connection_id
+            elif isinstance(pre_entry, _InvalidatedPeer):
+                pre_max_conn = pre_entry.observed_connection_id
+            else:
+                pre_max_conn = 0
+            stopped_pre = self._stopped_peer_generations.get(valid_peer)
+            if stopped_pre is not None and stopped_pre[0] > pre_max_conn:
+                pre_max_conn = stopped_pre[0]
+
+        rem = self._prepare_rpc(deadline=deadline, label="start_peer")
+        assert rem is not None
+        wait_ms = _deadline_wait_ms(rem, label="start_peer")
+        req = pb.StartPeerRequest(
+            peer=valid_peer,
+            initial_inputs=[
+                pb.PeerInput(name=key, value=_to_value(val))
+                for key, val in validated_inputs
+            ],
+            timeout_ms=wait_ms,
+        )
+        try:
+            reply = self._invoke(self._stub.StartPeer, req, timeout=rem)
+        except ControlError as err:
+            base_msg = _control_error_message(err)
+            hint = (
+                f"hint: StartPeer is never retried automatically; the ECU may already have "
+                f"transmitted externally before completion or on failure/timeout, and already-sent "
+                f"frames cannot be undone. Check target run ({self.run!r}), peer {valid_peer!r} "
+                f"name/generation/state (e.g. peers()), cleanup status, and external bus reception "
+                f"or behavior before acting again."
+            )
+            msg = f"{base_msg}\n{hint}" if base_msg else hint
+            raise ControlError(err.code, msg, reason=err.reason) from err
+        self._ensure_open()
+
+        if reply.peer != valid_peer:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"StartPeer reply peer {reply.peer!r} does not match requested peer {valid_peer!r}",
+                reason="invalid-peer",
+            )
+        raw_conn = reply.connection_id
+        if isinstance(raw_conn, bool) or not isinstance(raw_conn, int) or not (1 <= raw_conn <= _UINT64_MAX):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"StartPeer reply for {valid_peer!r} returned invalid connection_id {raw_conn!r}",
+                reason="invalid-peer",
+            )
+        conn_id = int(raw_conn)
+        try:
+            incarnation = _validate_wire_incarnation(reply.incarnation, label="StartPeerReply.incarnation")
+        except (TypeError, ValueError) as exc:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"StartPeer reply for {valid_peer!r} returned invalid incarnation: {exc}",
+                reason="invalid-peer",
+            ) from None
+
+        with self._defs_lock:
+            self._ensure_open()
+            if conn_id <= pre_max_conn:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"StartPeer reply for {valid_peer!r} returned non-advancing connection_id "
+                    f"{conn_id} (already known at {pre_max_conn} before StartPeer)",
+                    reason="invalid-peer",
+                )
+            stopped_now = self._stopped_peer_generations.get(valid_peer)
+            if stopped_now is not None:
+                if stopped_now[0] > conn_id:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"StartPeer reply for {valid_peer!r} returned stale connection_id "
+                        f"{conn_id} (already stopped generation {stopped_now[0]})",
+                        reason="invalid-peer",
+                    )
+                if stopped_now[0] == conn_id and stopped_now[1] and stopped_now[1] != incarnation:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"StartPeer reply for {valid_peer!r} returned incarnation {incarnation!r} "
+                        f"conflicting with stopped incarnation {stopped_now[1]!r} "
+                        f"for connection_id {conn_id}",
+                        reason="invalid-peer",
+                    )
+            existing = self._bound_peers.get(valid_peer)
+            if isinstance(existing, _PendingPeerGeneration):
+                if existing.connection_id >= conn_id:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"StartPeer reply for {valid_peer!r} returned non-advancing connection_id "
+                        f"{conn_id} (already pending at {existing.connection_id})",
+                        reason="invalid-peer",
+                    )
+            elif isinstance(existing, _BoundPeerDefinition):
+                if existing.connection_id > conn_id:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"StartPeer reply for {valid_peer!r} returned stale connection_id "
+                        f"{conn_id} (already bound to {existing.connection_id})",
+                        reason="invalid-peer",
+                    )
+                if existing.connection_id == conn_id:
+                    if existing.claimed_by_start:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"StartPeer reply for {valid_peer!r} returned duplicate connection_id "
+                            f"{conn_id} already claimed by an earlier start_peer()",
+                            reason="invalid-peer",
+                        )
+                    if existing.incarnation != incarnation:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"StartPeer reply for {valid_peer!r} returned incarnation {incarnation!r} "
+                            f"conflicting with bound incarnation {existing.incarnation!r} "
+                            f"for connection_id {conn_id}",
+                            reason="invalid-peer",
+                        )
+                    # A concurrent reader observed and first-bound this generation while our
+                    # StartPeer RPC was in flight (conn_id > pre_max_conn). Claim it in place
+                    # without downgrading schema or rolling back any concurrent disconnect.
+                    stopped_same = (
+                        stopped_now is not None
+                        and stopped_now[0] == conn_id
+                        and (not stopped_now[1] or stopped_now[1] == incarnation)
+                    )
+                    updated_peer = (
+                        dataclasses.replace(existing.peer, connected=False)
+                        if (stopped_same and existing.peer.connected)
+                        else existing.peer
+                    )
+                    self._bound_peers[valid_peer] = dataclasses.replace(
+                        existing,
+                        peer=updated_peer,
+                        claimed_by_start=True,
+                    )
+                    self._checked_no_agent.discard(valid_peer)
+                    return PeerHandle(
+                        run=self.run,
+                        peer=valid_peer,
+                        connection_id=conn_id,
+                        incarnation=incarnation,
+                        _control=self,
+                    )
+            elif isinstance(existing, _InvalidatedPeer):
+                if existing.observed_connection_id > conn_id or (
+                    existing.observed_conflict
+                    and existing.observed_connection_id >= conn_id
+                ):
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"StartPeer reply for {valid_peer!r} returned stale connection_id "
+                        f"{conn_id} (already observed {existing.observed_connection_id})",
+                        reason="invalid-peer",
+                    )
+                if (
+                    existing.observed_connection_id == conn_id
+                    and existing.observed_incarnation
+                    and existing.observed_incarnation != incarnation
+                ):
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"StartPeer reply for {valid_peer!r} returned incarnation {incarnation!r} "
+                        f"conflicting with observed incarnation {existing.observed_incarnation!r} "
+                        f"for connection_id {conn_id}",
+                        reason="invalid-peer",
+                    )
+            already_disconnected = (
+                (
+                    isinstance(existing, _InvalidatedPeer)
+                    and existing.observed_connection_id == conn_id
+                    and existing.observed_disconnected
+                )
+                or (
+                    stopped_now is not None
+                    and stopped_now[0] == conn_id
+                    and (not stopped_now[1] or stopped_now[1] == incarnation)
+                )
+            )
+            self._bound_peers[valid_peer] = _PendingPeerGeneration(
+                peer=valid_peer,
+                connection_id=conn_id,
+                incarnation=incarnation,
+                connected=(not already_disconnected),
+            )
+            self._checked_no_agent.discard(valid_peer)
+
+        return PeerHandle(
+            run=self.run,
+            peer=valid_peer,
+            connection_id=conn_id,
+            incarnation=incarnation,
+            _control=self,
+        )
+
+    def stop_peer(
+        self,
+        target: PeerHandle,
+        *,
+        timeout: Optional[float] = None,
+    ) -> StopPeerResult:
+        """Stop the exact peer generation identified by `target` (`PeerHandle`) via one `StopPeer` RPC.
+
+        Requires a `PeerHandle` belonging to this `Control`'s run (never accepts a bare peer name,
+        and never auto-retries on timeout or transport error).
+        """
+        if not isinstance(target, PeerHandle):
+            raise TypeError(f"target must be a PeerHandle, got {type(target).__name__}")
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+
+        self._ensure_open()
+        if self.run is not None and target.run != self.run:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"stop_peer target for {target.peer!r} belongs to run {target.run!r}, "
+                f"but this Control is bound to run {self.run!r}",
+                reason=REASON_RUN_CHANGED,
+            )
+        self._check_release(timeout=_remaining_from_deadline(deadline, label="stop_peer"), check_run=True)
+        assert self.run is not None
+        if target.run != self.run:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"stop_peer target for {target.peer!r} belongs to run {target.run!r}, "
+                f"but this Control is bound to run {self.run!r}",
+                reason=REASON_RUN_CHANGED,
+            )
+        self._require_peer_control_feature()
+
+        rem = self._prepare_rpc(deadline=deadline, label="stop_peer")
+        assert rem is not None
+        wait_ms = _deadline_wait_ms(rem, label="stop_peer")
+        req = pb.StopPeerRequest(
+            target=pb.WriteTarget(
+                peer=target.peer,
+                incarnation=target.incarnation,
+                connection_id=target.connection_id,
+            ),
+            timeout_ms=wait_ms,
+        )
+        reply = self._invoke(self._stub.StopPeer, req, timeout=rem)
+        self._ensure_open()
+
+        raw_conn = reply.connection_id
+        if isinstance(raw_conn, bool) or not isinstance(raw_conn, int):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"StopPeer reply for {target.peer!r} returned invalid connection_id {raw_conn!r}",
+                reason="invalid-peer",
+            )
+        reply_conn_id = int(raw_conn)
+        if (
+            reply.peer != target.peer
+            or reply_conn_id != target.connection_id
+            or reply.incarnation != target.incarnation
+        ):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"StopPeer reply ({reply.peer!r}, conn={reply_conn_id}, inc={reply.incarnation!r}) "
+                f"does not match target ({target.peer!r}, conn={target.connection_id}, inc={target.incarnation!r})",
+                reason="invalid-peer",
+            )
+
+        with self._defs_lock:
+            self._ensure_open()
+            self._mark_peer_id_disconnected_locked(
+                target.peer,
+                connection_id=target.connection_id,
+                incarnation=target.incarnation,
+            )
+
+        return StopPeerResult(
+            run=self.run,
+            peer=reply.peer,
+            connection_id=reply_conn_id,
+            incarnation=reply.incarnation,
+            forced=bool(reply.forced),
+        )
+
     def values(self, peer: str, builtin: bool = True) -> Optional[Values]:
         """The peer's latest sample, by variable name (None if there is none yet).
         With `builtin=False`, returns only application-declared variables (`not v.builtin`)."""
@@ -2441,7 +3321,9 @@ class Control:
             entry = self._bound_peers.get(peer)
             if isinstance(entry, _InvalidatedPeer):
                 raise entry.to_error()
-            bound: Optional[_BoundPeerDefinition] = entry
+            bound: Optional[_BoundPeerDefinition] = (
+                entry if isinstance(entry, _BoundPeerDefinition) else None
+            )
         if bound is None:
             listed = self._resolve_and_bind_peers([peer], deadline=deadline, label="values")
             if peer not in listed:
@@ -2453,7 +3335,7 @@ class Control:
                 entry = self._bound_peers.get(peer)
                 if isinstance(entry, _InvalidatedPeer):
                     raise entry.to_error()
-                bound = entry
+                bound = entry if isinstance(entry, _BoundPeerDefinition) else None
 
         reply = self._invoke(
             self._stub.GetValues,
@@ -2461,17 +3343,33 @@ class Control:
             timeout=_remaining_from_deadline(deadline, label="values"),
         )
         self._ensure_open()
+        obs_conn_id = int(getattr(reply, "connection_id", 0))
         if not reply.has_values:
-            if bound is not None and reply.incarnation and reply.incarnation != bound.incarnation:
-                raise self._invalidate_peer_if_bound(
-                    peer,
-                    bound,
-                    reason="incarnation-changed",
-                    message=(
-                        f"peer {peer!r} incarnation changed from {bound.incarnation!r} to "
-                        f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control"
-                    ),
-                )
+            if bound is not None:
+                if obs_conn_id > bound.connection_id:
+                    raise self._invalidate_peer_if_bound(
+                        peer,
+                        bound,
+                        reason="connection-changed",
+                        message=_conn_drift_message(peer, bound.connection_id, obs_conn_id),
+                        observed_connection_id=obs_conn_id,
+                        observed_incarnation=reply.incarnation,
+                    )
+                if 0 < obs_conn_id < bound.connection_id:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"stale GetValues reply for peer {peer!r}: observed connection_id={obs_conn_id} "
+                        f"< bound connection_id={bound.connection_id}",
+                        reason="stale-connection",
+                    )
+                if reply.incarnation and reply.incarnation != bound.incarnation:
+                    raise self._invalidate_peer_if_bound(
+                        peer,
+                        bound,
+                        reason="incarnation-changed",
+                        message=_inc_drift_message(peer, bound.incarnation, reply.incarnation),
+                        observed_connection_id=bound.connection_id,
+                    )
             with self._defs_lock:
                 self._ensure_open()
                 self._check_not_invalidated_locked((peer,))
@@ -2483,26 +3381,14 @@ class Control:
                 f"GetValues returned values for unbound peer {peer!r}",
                 reason="unbound-peer",
             )
-        if reply.incarnation != bound.incarnation:
-            raise self._invalidate_peer_if_bound(
-                peer,
-                bound,
-                reason="incarnation-changed",
-                message=(
-                    f"peer {peer!r} incarnation changed from {bound.incarnation!r} to "
-                    f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control"
-                ),
-            )
-        obs_conn_id = int(getattr(reply, "connection_id", 0))
         if obs_conn_id > bound.connection_id:
             raise self._invalidate_peer_if_bound(
                 peer,
                 bound,
                 reason="connection-changed",
-                message=(
-                    f"peer {peer!r} connection_id changed from {bound.connection_id} to "
-                    f"{obs_conn_id} within the same run; start a new run instead of reusing this Control"
-                ),
+                message=_conn_drift_message(peer, bound.connection_id, obs_conn_id),
+                observed_connection_id=obs_conn_id,
+                observed_incarnation=reply.incarnation,
             )
         if 0 < obs_conn_id < bound.connection_id:
             raise ControlError(
@@ -2510,6 +3396,14 @@ class Control:
                 f"stale GetValues reply for peer {peer!r}: observed connection_id={obs_conn_id} "
                 f"< bound connection_id={bound.connection_id}",
                 reason="stale-connection",
+            )
+        if reply.incarnation != bound.incarnation:
+            raise self._invalidate_peer_if_bound(
+                peer,
+                bound,
+                reason="incarnation-changed",
+                message=_inc_drift_message(peer, bound.incarnation, reply.incarnation),
+                observed_connection_id=bound.connection_id,
             )
         if not reply.HasField("snapshot"):
             raise ControlError(
@@ -2553,19 +3447,25 @@ class Control:
         if check_release:
             self._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
 
-        # Bind missing definitions strictly BEFORE GetSnapshot so steady-state reads issue 0 ListPeers.
+        # Bind missing or pending definitions strictly BEFORE GetSnapshot so steady-state reads issue 0 ListPeers.
         with self._acquire_defs_lock(deadline, label=label):
             self._check_not_invalidated_locked(expected_peers if explicit else None)
             if explicit:
                 missing_pre = [
                     name
                     for name in expected_peers
-                    if name not in self._bound_peers and name not in self._checked_no_agent
+                    if (
+                        (name not in self._bound_peers and name not in self._checked_no_agent)
+                        or isinstance(self._bound_peers.get(name), _PendingPeerGeneration)
+                    )
                 ]
                 need_all_pre = False
             else:
                 missing_pre = []
-                need_all_pre = not self._all_peers_discovered
+                need_all_pre = (
+                    not self._all_peers_discovered
+                    or any(isinstance(v, _PendingPeerGeneration) for v in self._bound_peers.values())
+                )
 
         if explicit and missing_pre:
             self._resolve_and_bind_peers(
@@ -2664,7 +3564,11 @@ class Control:
             # on attempt 1 (0 extra ListPeers); otherwise resolve via ListPeers first.
             with self._acquire_defs_lock(deadline, label=label):
                 self._check_not_invalidated_locked(expected_peers if explicit else None)
-                still_missing = [p for p in unbound_agents if p not in self._bound_peers]
+                still_missing = [
+                    p
+                    for p in unbound_agents
+                    if not isinstance(self._bound_peers.get(p), _BoundPeerDefinition)
+                ]
             if still_missing:
                 resolve_targets = [p for p in expected_peers if p not in bound_snapshot] if explicit else None
                 self._resolve_and_bind_peers(
@@ -2675,7 +3579,11 @@ class Control:
                 )
                 with self._acquire_defs_lock(deadline, label=label):
                     self._check_not_invalidated_locked(expected_peers if explicit else None)
-                    still_unbound = [p for p in unbound_agents if p not in self._bound_peers]
+                    still_unbound = [
+                        p
+                        for p in unbound_agents
+                        if not isinstance(self._bound_peers.get(p), _BoundPeerDefinition)
+                    ]
                 if still_unbound:
                     self._ensure_open()
                     _remaining_from_deadline(deadline, label=label)
@@ -2714,7 +3622,7 @@ class Control:
         values: Dict[str, Values] = {}
         peer_snapshots: Dict[str, PeerSnapshot] = {}
         newly_disconnected: List[Tuple[str, _BoundPeerDefinition]] = []
-        gen_invalidations: List[Tuple[str, _BoundPeerDefinition, str, str]] = []
+        gen_invalidations: List[Tuple[str, _BoundPeerDefinition, str, str, int, str, bool]] = []
         call_only_errors: List[ControlError] = []
 
         for v in reply.values:
@@ -2758,10 +3666,10 @@ class Control:
                         v.peer,
                         bound,
                         "connection-changed",
-                        (
-                            f"peer {v.peer!r} connection_id changed from {bound.connection_id} to "
-                            f"{obs_conn_id} within the same run; start a new run instead of reusing this Control"
-                        ),
+                        _conn_drift_message(v.peer, bound.connection_id, obs_conn_id),
+                        obs_conn_id,
+                        v.incarnation,
+                        not v.connected,
                     ))
                     continue
                 if 0 < obs_conn_id < bound.connection_id:
@@ -2779,10 +3687,10 @@ class Control:
                         v.peer,
                         bound,
                         "incarnation-changed",
-                        (
-                            f"peer {v.peer!r} incarnation changed from {bound.incarnation!r} to "
-                            f"{v.incarnation!r} within the same run; start a new run instead of reusing this Control"
-                        ),
+                        _inc_drift_message(v.peer, bound.incarnation, v.incarnation),
+                        bound.connection_id,
+                        "",
+                        False,
                     ))
                     continue
                 if require_connection_id and obs_conn_id <= 0 and (v.connected or not obs_time.ended):
@@ -2841,12 +3749,23 @@ class Control:
 
         first_gen_error: Optional[ControlError] = None
         with self._acquire_defs_lock(deadline, label=label):
-            for peer_name, expected_bound, inv_reason, inv_message in gen_invalidations:
+            for (
+                peer_name,
+                expected_bound,
+                inv_reason,
+                inv_message,
+                inv_obs_conn,
+                inv_obs_inc,
+                inv_obs_disc,
+            ) in gen_invalidations:
                 err = self._invalidate_peer_if_bound_locked(
                     peer_name,
                     expected_bound,
                     reason=inv_reason,
                     message=inv_message,
+                    observed_connection_id=inv_obs_conn,
+                    observed_incarnation=inv_obs_inc,
+                    observed_disconnected=inv_obs_disc,
                 )
                 if first_gen_error is None:
                     first_gen_error = err
@@ -3357,6 +4276,121 @@ class Control:
             ) from err
         return op
 
+    def _lookup_explicit_target_schedules(
+        self,
+        lookup_targets: Mapping[str, Tuple[str, int]],
+        *,
+        deadline: Optional[float],
+        label: str,
+    ) -> Dict[str, PeerScheduleInfo]:
+        """Fetch live `PeerInfo` once via `ListPeers` (outside `_defs_lock`) for explicit composite-write
+        targets whose local schedule/first_step is missing or undetermined.
+
+        Matches strictly on exact `(incarnation, connection_id)` so a newer server generation's
+        `first_step`/`step` is never applied to a stale old handle, disconnected old handles pass
+        through to atomic server `INVALID` rejection, and unrelated/unbound `_bound_peers` entries
+        are never silently bound or invalidated.
+        """
+        rem = _remaining_from_deadline(deadline, label=label)
+        reply = self._invoke(self._stub.ListPeers, pb.ListPeersRequest(), timeout=rem)
+        self._ensure_open()
+
+        seen_names: set[str] = set()
+        schedules: Dict[str, PeerScheduleInfo] = {name: PeerScheduleInfo() for name in lookup_targets}
+        matched_live: Dict[str, Tuple[Any, Peer]] = {}
+
+        for raw_p in reply.peers:
+            name = raw_p.participant
+            if not name:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "ListPeers returned a PeerInfo with an empty participant name",
+                    reason="invalid-peer",
+                )
+            if name in seen_names:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"ListPeers returned duplicate participant {name!r}",
+                    reason="invalid-peer",
+                )
+            seen_names.add(name)
+            expected = lookup_targets.get(name)
+            if expected is None:
+                continue
+            target_inc, target_conn = expected
+            if (
+                not bool(raw_p.has_agent)
+                or int(getattr(raw_p, "connection_id", 0)) != target_conn
+                or raw_p.incarnation != target_inc
+            ):
+                # Mismatched or absent generation: do not apply a newer generation's schedule to an
+                # old explicit handle (let server settle TARGET_STATUS_INVALID atomically).
+                continue
+            if raw_p.step_ns < 0:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"invalid peer definition: peer {name!r} has negative step_ns={raw_p.step_ns}",
+                    reason="invalid-peer",
+                )
+            peer_obj = _peer(raw_p)
+            if not peer_obj.connected:
+                # Already disconnected old handle: let server settle TARGET_STATUS_INVALID atomically.
+                continue
+            schedules[name] = _peer_schedule_from_peer(peer_obj)
+            matched_live[name] = (raw_p, peer_obj)
+
+        if matched_live:
+            with self._acquire_defs_lock(deadline, label=label):
+                for name, (raw_p, peer_obj) in matched_live.items():
+                    existing = self._bound_peers.get(name)
+                    if (
+                        isinstance(existing, _BoundPeerDefinition)
+                        and existing.connection_id == peer_obj.connection_id
+                        and existing.incarnation == peer_obj.incarnation
+                    ):
+                        merged = _merge_bound_peer_monotonically(
+                            existing,
+                            connected=peer_obj.connected,
+                            first_step=peer_obj.first_step,
+                            first_step_origin=peer_obj.first_step_origin,
+                        )
+                        if merged is not existing:
+                            self._bound_peers[name] = merged
+                        if not merged.peer.connected:
+                            schedules[name] = PeerScheduleInfo()
+                        else:
+                            schedules[name] = _peer_schedule_from_peer(merged.peer)
+                    elif (
+                        isinstance(existing, _PendingPeerGeneration)
+                        and existing.connection_id == peer_obj.connection_id
+                        and existing.incarnation == peer_obj.incarnation
+                    ):
+                        cand = _make_bound_definition(raw_p)
+                        stopped = self._stopped_peer_generations.get(name)
+                        stopped_same = (
+                            stopped is not None
+                            and stopped[0] == cand.connection_id
+                            and (not stopped[1] or stopped[1] == cand.incarnation)
+                        )
+                        is_disconnected = (not existing.connected) or stopped_same
+                        promoted = dataclasses.replace(
+                            cand,
+                            claimed_by_start=True,
+                            peer=(
+                                dataclasses.replace(cand.peer, connected=False)
+                                if (is_disconnected and cand.peer.connected)
+                                else cand.peer
+                            ),
+                        )
+                        self._bound_peers[name] = promoted
+                        self._checked_no_agent.discard(name)
+                        if not promoted.peer.connected:
+                            schedules[name] = PeerScheduleInfo()
+                        else:
+                            schedules[name] = _peer_schedule_from_peer(promoted.peer)
+        _remaining_from_deadline(deadline, label=label)
+        return schedules
+
     def _resolve_write_targets(
         self,
         target_peers: Sequence[str],
@@ -3365,17 +4399,24 @@ class Control:
         deadline: Optional[float],
         check_connected: bool = True,
         allow_unbound: bool = False,
-    ) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, Optional[SimTime]]]:
-        """Resolve per-peer write target bindings `(incarnation, connection_id)` and known peer step sizes.
+        need_schedule: bool = False,
+    ) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, PeerScheduleInfo]]:
+        """Resolve per-peer write target bindings `(incarnation, connection_id)` and scheduling metadata.
 
-        When `explicit_targets` is supplied, uses those exact caller-captured bindings without
-        consulting or mutating `_bound_peers`. Otherwise reuses bound peer definitions (0 ListPeers
-        on a prepared Control; resolves unbound peers once via ListPeers, never silently rebinding
-        an already-bound peer to a newer generation/connection).
+        When `explicit_targets` is supplied, preserves those exact caller-captured bindings without
+        silently binding or invalidating `_bound_peers`; for composite writes (`need_schedule=True`),
+        performs at most one `ListPeers` lookup for any target whose live schedule/`first_step` is
+        not already known locally (while letting proven stale/disconnected old handles flow to
+        atomic server `INVALID` rejection without misapplying a newer generation's `first_step`).
+        Otherwise reuses bound peer definitions (0 `ListPeers` when already bound and schedule-ready;
+        at most 1 batched `ListPeers` for missing, pending, or unobserved-origin peers).
         """
         if explicit_targets is not None:
+            if not need_schedule:
+                return dict(explicit_targets), {}
+            peer_schedules: Dict[str, PeerScheduleInfo] = {}
+            lookup_targets: Dict[str, Tuple[str, int]] = {}
             with self._acquire_defs_lock(deadline, label="write"):
-                peer_steps: Dict[str, Optional[SimTime]] = {}
                 for name in target_peers:
                     inc, conn = explicit_targets[name]
                     entry = self._bound_peers.get(name)
@@ -3383,25 +4424,56 @@ class Control:
                         isinstance(entry, _BoundPeerDefinition)
                         and entry.incarnation == inc
                         and entry.connection_id == conn
-                        and entry.peer.virtual_time
                     ):
-                        peer_steps[name] = entry.peer.step
+                        if not entry.peer.connected:
+                            peer_schedules[name] = PeerScheduleInfo()
+                        elif not _needs_schedule_refresh(entry):
+                            peer_schedules[name] = _peer_schedule_from_peer(entry.peer)
+                        else:
+                            lookup_targets[name] = (inc, conn)
+                    elif (
+                        isinstance(entry, _PendingPeerGeneration)
+                        and entry.incarnation == inc
+                        and entry.connection_id == conn
+                    ):
+                        if not entry.connected:
+                            peer_schedules[name] = PeerScheduleInfo()
+                        else:
+                            lookup_targets[name] = (inc, conn)
+                    elif isinstance(entry, (_BoundPeerDefinition, _PendingPeerGeneration)) and (
+                        conn < entry.connection_id
+                        or (conn == entry.connection_id and inc != entry.incarnation)
+                    ):
+                        # Locally proven older/mismatched handle: keep 0 extra ListPeers and let
+                        # server settle TARGET_STATUS_INVALID without applying newer gen's schedule.
+                        peer_schedules[name] = PeerScheduleInfo()
                     else:
-                        peer_steps[name] = None
-                return dict(explicit_targets), peer_steps
+                        # Unbound locally, invalidated, or newer than local cache: inspect server
+                        # once so live explicit targets cannot bypass step/first_step checks.
+                        lookup_targets[name] = (inc, conn)
+            if lookup_targets:
+                peer_schedules.update(
+                    self._lookup_explicit_target_schedules(
+                        lookup_targets,
+                        deadline=deadline,
+                        label="write",
+                    )
+                )
+            return dict(explicit_targets), peer_schedules
 
         with self._acquire_defs_lock(deadline, label="write"):
             self._check_not_invalidated_locked(target_peers)
             if check_connected:
                 self._check_write_targets_connected_locked(target_peers)
-            missing = [
+            to_fetch = [
                 name
                 for name in target_peers
-                if name not in self._bound_peers and name not in self._checked_no_agent
+                if (name not in self._bound_peers and name not in self._checked_no_agent)
+                or (need_schedule and _needs_schedule_refresh(self._bound_peers.get(name)))
             ]
-        if missing:
+        if to_fetch:
             self._resolve_and_bind_peers(
-                missing,
+                to_fetch,
                 deadline=deadline,
                 label="write",
             )
@@ -3410,21 +4482,31 @@ class Control:
             if check_connected:
                 self._check_write_targets_connected_locked(target_peers)
             resolved_targets: Dict[str, Tuple[str, int]] = {}
-            peer_steps = {}
+            peer_schedules = {}
             for name in target_peers:
                 entry = self._bound_peers.get(name)
-                if not isinstance(entry, _BoundPeerDefinition):
+                if isinstance(entry, _BoundPeerDefinition):
+                    resolved_targets[name] = (entry.incarnation, entry.connection_id)
+                    peer_schedules[name] = _peer_schedule_from_peer(entry.peer)
+                elif isinstance(entry, _PendingPeerGeneration):
+                    if need_schedule:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"target peer {name!r} has no PeerInfo definition in ListPeers",
+                            reason="peer-unbound",
+                        )
+                    resolved_targets[name] = (entry.incarnation, entry.connection_id)
+                    peer_schedules[name] = PeerScheduleInfo()
+                else:
                     if allow_unbound:
-                        peer_steps[name] = None
+                        peer_schedules[name] = PeerScheduleInfo()
                         continue
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"target peer {name!r} has no bound agent connection in this run",
                         reason="peer-unbound",
                     )
-                resolved_targets[name] = (entry.incarnation, entry.connection_id)
-                peer_steps[name] = entry.peer.step if entry.peer.virtual_time else None
-            return resolved_targets, peer_steps
+            return resolved_targets, peer_schedules
 
     def write(
         self,
@@ -3468,12 +4550,7 @@ class Control:
         peer_write_counts: Dict[str, int] = {}
         for peer, _, _ in entries:
             peer_write_counts[peer] = peer_write_counts.get(peer, 0) + 1
-        explicit_targets: Optional[Dict[str, Tuple[str, int]]] = None
-        if targets is not None:
-            explicit_targets = {
-                p: (inc, conn)
-                for p, inc, conn in _normalize_write_targets(targets, expected_peers=target_peers)
-            }
+        explicit_targets, handle_targets = _extract_write_targets(targets, expected_peers=target_peers)
         check_peers = None if explicit_targets is not None else target_peers
 
         # Stage 0/1: Preflight (single Ping if needed, peer target bindings, GetTime, plan).
@@ -3484,16 +4561,22 @@ class Control:
                 check_peers=check_peers,
                 check_connected=(explicit_targets is None),
             )
+            if handle_targets:
+                self._check_peer_handle_runs(handle_targets)
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            if handle_targets:
+                self._check_peer_handle_runs(handle_targets)
             self._require_bound_write_feature()
-            resolved_targets, bound_peer_steps = self._resolve_write_targets(
+            is_composite = step_t is not None or until_t is not None
+            resolved_targets, bound_peer_schedules = self._resolve_write_targets(
                 target_peers,
                 explicit_targets=explicit_targets,
                 deadline=deadline,
                 check_connected=(explicit_targets is None),
+                need_schedule=is_composite,
             )
-            peer_steps: Mapping[str, Optional[SimTime]] = (
-                bound_peer_steps if (step_t is not None or until_t is not None) else {}
+            peer_schedules: Mapping[str, PeerScheduleInfo] = (
+                bound_peer_schedules if is_composite else MappingProxyType({})
             )
             rem = self._prepare_rpc(
                 deadline=deadline,
@@ -3503,9 +4586,9 @@ class Control:
             )
             start_time = _time(self._invoke(self._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
             if step_t is not None:
-                plan = _plan_step(start_time, step_t, composite=True, peer_steps=peer_steps)
+                plan = _plan_step(start_time, step_t, composite=True, peer_schedules=peer_schedules)
             elif until_t is not None:
-                plan = _plan_run_until(start_time, until_t, composite=True, peer_steps=peer_steps)
+                plan = _plan_run_until(start_time, until_t, composite=True, peer_schedules=peer_schedules)
             else:
                 plan = _plan_running_write(start_time)
         except TimePlanError as err:

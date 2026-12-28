@@ -1654,6 +1654,7 @@ class ConversionTest(unittest.TestCase):
                             step_ns=10_000_000,
                             sample_period_ns=10_000_000,
                             connection_id=1,
+                            first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                             schema=[
                                 pb.VariableInfo(
                                     name="vcu.gear",
@@ -2518,6 +2519,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                             step_ns=10_000_000,
                             sample_period_ns=10_000_000,
                             connection_id=1,
+                            first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                             schema=[
                                 pb.VariableInfo(name="engine.throttle", type=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_INPUT),
                             ],
@@ -2637,6 +2639,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                             step_ns=ms(10).ns,
                             sample_period_ns=ms(10).ns,
                             connection_id=1,
+                            first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                             schema=[
                                 pb.VariableInfo(
                                     name="engine.throttle",
@@ -2905,6 +2908,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                         step_ns=p["step_ns"],
                         sample_period_ns=p["sample_period_ns"],
                         connection_id=p["connection_id"],
+                        first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO if p["has_agent"] else pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
                     )
                     for name, p in world.peers.items()
                 ]
@@ -3084,6 +3088,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                                 step_ns=world.get("time_step_ns", ms(10).ns),
                                 sample_period_ns=world.get("time_step_ns", ms(10).ns),
                                 connection_id=1,
+                                first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                             )
                         ]
                     )

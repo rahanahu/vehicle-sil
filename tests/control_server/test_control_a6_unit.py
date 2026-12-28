@@ -519,6 +519,7 @@ class _PeerState:
             step_ns=self.step_ns,
             sample_period_ns=self.sample_period_ns,
             connection_id=self.connection_id if self.has_agent else 0,
+            first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO if self.has_agent else pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
         )
 
     def to_peer_values_pb(self) -> Any:
@@ -2054,6 +2055,7 @@ class _InProcessA6Stub:
                     step_ns=self.grid_ns,
                     sample_period_ns=self.grid_ns,
                     connection_id=10,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                 )
             ]
         )

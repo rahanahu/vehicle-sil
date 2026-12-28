@@ -711,7 +711,8 @@ If a `TimeControl` is given, the Server reads it on one thread every `ServerOpti
 
 - The list is the connected Agents plus the controller's required participants (`SimulationControllerOptions::required_participants`; even without an Agent).
 - A participant that is not required appears only if it has an Agent (with an empty `simulation_state`).
-- Each peer carries whether it has an Agent (`has_agent`) and its SIL Kit lifecycle state (`simulation_state`; empty if not seen yet).
+- Each peer carries whether it has an Agent (`has_agent`), its SIL Kit lifecycle state (`simulation_state`; empty if not seen yet), and—when `has_agent` is true—its observed `optional sint64 first_step_ns` (explicit presence including `0 ns` once latched on `sequence == 1`; absent while unobserved) and `FirstStepOrigin first_step_origin` (`FIRST_STEP_ORIGIN_ZERO` or `FIRST_STEP_ORIGIN_UNKNOWN`; SIL-Kit-only placeholder rows leave `first_step_ns` absent and `first_step_origin == FIRST_STEP_ORIGIN_UNSPECIFIED`).
+- `Hub::agent_values()` does not add an extra `announce_peer(entry)` trigger when `first_step_latched` fires on `sequence == 1`, preserving existing `Watch` notification cadence and avoiding spurious same-connection reconnect signals; `ListPeers` and existing `Watch` `PeerInfo` updates (initial snapshot, disconnect, reconnect) carry the latched `first_step_ns`.
 - `Watch` builds its peers with the same conversion, so a peer arrives with the same content as in `ListPeers`.
 
 ### Reading time and values together (`GetSnapshot`)

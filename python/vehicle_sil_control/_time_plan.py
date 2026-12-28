@@ -20,6 +20,16 @@ TimePlanMode = Literal[
 ]
 TimeCommandKind = Literal["none", "step", "run_until", "pause"]
 WriteLateName = Literal["reject", "apply_next"]
+FirstStepOriginName = Literal["unspecified", "zero", "unknown"]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PeerScheduleInfo:
+    """Virtual-time scheduling metadata for one composite-write target."""
+
+    step: Optional[SimTime] = None
+    first_step: Optional[SimTime] = None
+    first_step_origin: FirstStepOriginName = "unspecified"
 
 
 class TimeStateLike(Protocol):
@@ -196,12 +206,13 @@ def _compute_composite_window(
     holding: bool,
     start_ns: int,
     target_ns: int,
-    peer_steps: Mapping[str, Optional[SimTime]],
+    peer_schedules: Mapping[str, PeerScheduleInfo] = MappingProxyType({}),
 ) -> tuple[Optional[int], WriteLateName, AppliedTimeWindow]:
     """Compute Owner Decision ③ write timestamp/policy and verify per-peer known-period reachability."""
     expected_peer_at: dict[str, int] = {}
     if holding:
-        for peer, period in peer_steps.items():
+        for peer, sched in peer_schedules.items():
+            period = sched.step
             if period is not None and period.ns > 0:
                 expected_peer_at[peer] = 0
         return (
@@ -221,16 +232,36 @@ def _compute_composite_window(
             f"cannot compute P + 1 ns from paused time {SimTime(start_ns)} without overflowing int64",
         )
     write_at_ns = start_ns + 1
-    for peer, period in peer_steps.items():
-        if period is not None and period.ns > 0:
-            first_due_ns = ((start_ns // period.ns) + 1) * period.ns
-            if first_due_ns > target_ns:
+    for peer, sched in peer_schedules.items():
+        period = sched.step
+        if period is None or period.ns <= 0:
+            continue
+        if sched.first_step is not None:
+            first_ns = sched.first_step.ns
+            if first_ns < 0:
                 raise TimePlanError(
-                    "unreachable-step",
-                    f"peer {peer!r} (step {period}) cannot apply after paused time {SimTime(start_ns)} "
-                    f"by target pause time {SimTime(target_ns)} (next due step is {SimTime(first_due_ns)})",
+                    "invalid-time-state",
+                    f"peer {peer!r} has negative observed first_step {sched.first_step}",
                 )
-            expected_peer_at[peer] = first_due_ns
+            if start_ns < first_ns:
+                first_due_ns = first_ns
+            else:
+                first_due_ns = first_ns + (((start_ns - first_ns) // period.ns) + 1) * period.ns
+        elif sched.first_step_origin == "zero":
+            first_due_ns = ((start_ns // period.ns) + 1) * period.ns
+        else:
+            raise TimePlanError(
+                "first-step-unknown",
+                f"peer {peer!r} (step {period}) has unobserved first_step with origin "
+                f"{sched.first_step_origin!r}; cannot plan or verify reachable step for composite write",
+            )
+        if first_due_ns > target_ns:
+            raise TimePlanError(
+                "unreachable-step",
+                f"peer {peer!r} (step {period}) cannot apply after paused time {SimTime(start_ns)} "
+                f"by target pause time {SimTime(target_ns)} (next due step is {SimTime(first_due_ns)})",
+            )
+        expected_peer_at[peer] = first_due_ns
     return (
         write_at_ns,
         "reject",
@@ -278,7 +309,7 @@ def plan_step(
     duration: SimTime,
     *,
     composite: bool = False,
-    peer_steps: Mapping[str, Optional[SimTime]] = (),  # type: ignore[assignment]
+    peer_schedules: Mapping[str, PeerScheduleInfo] = MappingProxyType({}),
 ) -> TimePlan:
     """Plan a relative `step(duration)` (standalone or composite write)."""
     op_label = "write(..., step=...)" if composite else "sim.step(...)"
@@ -312,7 +343,7 @@ def plan_step(
             holding=holding,
             start_ns=from_ns,
             target_ns=target_ns,
-            peer_steps=peer_steps,
+            peer_schedules=peer_schedules,
         )
     else:
         if rounded_dur_ns > INT64_MAX:
@@ -342,7 +373,7 @@ def plan_run_until(
     at: SimTime,
     *,
     composite: bool = False,
-    peer_steps: Mapping[str, Optional[SimTime]] = (),  # type: ignore[assignment]
+    peer_schedules: Mapping[str, PeerScheduleInfo] = MappingProxyType({}),
 ) -> TimePlan:
     """Plan an absolute `run_until(at)` (standalone or composite write)."""
     op_label = "write(..., until=...)" if composite else "sim.run_until(...)"
@@ -385,7 +416,7 @@ def plan_run_until(
                 holding=True,
                 start_ns=0,
                 target_ns=rounded_ns,
-                peer_steps=peer_steps,
+                peer_schedules=peer_schedules,
             )
         else:
             write_at_ns, write_late, window = None, "apply_next", None
@@ -420,7 +451,7 @@ def plan_run_until(
                 holding=False,
                 start_ns=start.now.ns,
                 target_ns=rounded_ns,
-                peer_steps=peer_steps,
+                peer_schedules=peer_schedules,
             )
         else:
             write_at_ns, write_late, window = None, "apply_next", None
