@@ -257,6 +257,10 @@ def validate_events_v4_event(ev: dict) -> None:
         envelope.add("t_ms")
     kind = ev["event"]
     if kind == "hello":
+        if "features" in ev:
+            features = ev["features"]
+            assert isinstance(features, list) and all(isinstance(f, str) and f for f in features), ev
+            envelope.add("features")
         assert set(ev.keys()) == envelope | {
             "vehicle_sil_events", "vehicle_sil", "pid", "file", "arguments", "launcher",
         }, ev

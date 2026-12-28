@@ -16,6 +16,8 @@
 // the server ever reaches a controller that has gone.
 #include "run_control_server.hpp"
 
+#include "usecases/peer_start_available.hpp"
+
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/can_log/j1939_messages.hpp"
 #include "vehicle_sil/control/hub.hpp"
@@ -841,6 +843,9 @@ public:
         if (peer_control_)
         {
             o.peer_control = std::make_shared<LaunchPeerControl>(peer_control_);
+            o.local_peer_start_available = [ops = peer_control_] {
+                return detail::local_peer_start_available(*ops);
+            };
         }
         server_ = std::make_unique<control_grpc::ControlServer>(std::move(o));
         runner::ControlServerInfo info;
