@@ -28,7 +28,7 @@ import { parseNumber, variableDraft, variableInput, type VariableInputPin } from
           <span class="unit">{{ unit() }}</span>
         }
       </p>
-      @for (scope of [sliderInput.scope()]; track scope.run) {
+      @for (scope of [sliderInput.scope()]; track scope.controlKey) {
         <mat-slider
           class="slider"
           [min]="min()"

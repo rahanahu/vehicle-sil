@@ -51,14 +51,32 @@ type EditContext = ReturnType<VariableBinding['editContext']>;
 export interface VariableInputPin {
   readonly run: RunInputPin;
   readonly context: EditContext;
+  /** Stable control identity that resets only on run/link change or peer generation/connection change. */
+  readonly controlKey: object;
 }
 
 export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
   const lifetime = inject(RunInputLifetime);
-  const capture = () => ({ run: lifetime.capture(), context: variable.editContext() });
   const isCurrent = (pin: VariableInputPin) => {
     const context = variable.editContext();
     return !context.blocked && pin.context === context && lifetime.isCurrent(pin.run);
+  };
+  let lastRun: RunInputPin | null = null;
+  let lastIncarnation: string | null = null;
+  let lastConnectionId: number | null = null;
+  let controlKey: object = {};
+  const capture = (): VariableInputPin => {
+    const run = lifetime.capture();
+    const context = variable.editContext();
+    const samePeerIdentity =
+      lastIncarnation === context.incarnation && lastConnectionId === context.connectionId;
+    if (!lastRun || !lifetime.isCurrent(lastRun) || !samePeerIdentity) {
+      controlKey = {};
+    }
+    lastRun = run;
+    lastIncarnation = context.incarnation;
+    lastConnectionId = context.connectionId;
+    return { run, context, controlKey };
   };
   // Key controls with native drag or popup state to this scope; callbacks recheck it before render.
   const scope = computed(capture, {

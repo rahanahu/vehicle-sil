@@ -135,7 +135,7 @@ export function splitSignalName(name: string): readonly string[] {
         } @else if (isNumeric() && item().info.writable) {
           <div class="grp">
             @if (item().hasRange) {
-              @for (scope of [inputScope.scope()]; track scope.run) {
+              @for (scope of [inputScope.scope()]; track scope.controlKey) {
                 <input
                   #slider
                   type="range"
@@ -190,7 +190,7 @@ export function splitSignalName(name: string): readonly string[] {
             }
           </div>
         } @else if (isWritableEnum()) {
-          @for (scope of [inputScope.scope()]; track scope.run) {
+          @for (scope of [inputScope.scope()]; track scope.controlKey) {
             <select
               #enumSelect
               class="enum-select pw-mono"

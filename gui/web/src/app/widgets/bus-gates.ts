@@ -333,6 +333,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                     [attr.aria-label]="modeButtonLabel(mode, row.gate)"
                     [attr.aria-describedby]="row.describedBy || null"
                     appRunAction
+                    [appRunActionContext]="peerContext(row.gate.peer)"
                     (click)="selectMode(row, mode)"
                   >
                     {{ modeLabel(mode) }}
@@ -713,6 +714,19 @@ export class BusGates {
   private nextToken = 0;
   private lastBoundaryKey: string | null = null;
   private alive = true;
+  private readonly peerContextFns = new Map<string, () => string>();
+
+  protected peerContext(peer: string): () => string {
+    let fn = this.peerContextFns.get(peer);
+    if (!fn) {
+      fn = () => {
+        const target = this.variables.peerTarget(peer);
+        return target ? `${target.incarnation}\u0000${target.connection_id}` : '';
+      };
+      this.peerContextFns.set(peer, fn);
+    }
+    return fn;
+  }
 
   /** Live values may be displayed only while synced online and the variable API is ready. */
   private readonly isDisplayLive = computed(() =>
