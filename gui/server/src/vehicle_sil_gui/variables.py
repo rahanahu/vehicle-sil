@@ -1702,6 +1702,8 @@ class Variables:
                         self._inflight_write_ops.get(op.seq), op
                     )
                 self._process_pending_kept_op(op)
+                if self._last_write_op is not None and self._last_write_op[0] == op.seq:
+                    self._last_write_op = (op.seq, self._merge_operation(self._last_write_op[1], op))
                 prev = self.operations.get(op.seq)
                 if prev is not None and prev["done"]:
                     continue

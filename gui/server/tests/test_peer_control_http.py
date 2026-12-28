@@ -293,10 +293,17 @@ def test_peer_control_request_contracts_and_openapi() -> None:
         {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": float("inf")}},
         {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": 1 << 63}},
         {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": -(1 << 63) - 1}},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": 1 << 100}},
         {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": "enum_str"}},
     ):
         with pytest.raises(Exception):
             C.RunRequest.model_validate(bad_run)
+
+    for bad_peer_val in (1 << 63, -(1 << 63) - 1, 1 << 100, float("nan"), float("inf")):
+        with pytest.raises(Exception):
+            C.PeerStartRequest.model_validate(
+                {"instance": "inst-1", "peer": "Engine", "initial_inputs": {"x": bad_peer_val}}
+            )
 
     # CheckFileRequest must reject peer and initial_inputs.
     with pytest.raises(Exception):

@@ -14,6 +14,7 @@ from .base import (
     CommandId,
     ContractModel,
     DEFAULT_WRITES_PER_REQUEST,
+    ExactFiniteFloat,
     ExactLiteral1,
     FiniteFloat,
     FiniteNumber,
@@ -380,7 +381,7 @@ class WriteRequest(WritePayload):
 PEER_CONTROL_TIMEOUT_MS_DEFAULT: int = 60_000
 PEER_CONTROL_TIMEOUT_MS_MAX: int = 120_000
 PeerControlTimeoutMs = Annotated[StrictInt, Field(ge=1, le=PEER_CONTROL_TIMEOUT_MS_MAX)]
-PeerStartInputValue = StrictBool | SignedInt64 | FiniteFloat | NonEmptyStr
+PeerStartInputValue = StrictBool | SignedInt64 | ExactFiniteFloat | NonEmptyStr
 
 
 class PeerStartRequest(ContractModel):

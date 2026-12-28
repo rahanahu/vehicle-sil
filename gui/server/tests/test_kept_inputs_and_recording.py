@@ -1723,7 +1723,7 @@ def test_full_open_operations_preserves_applied_write_recording_and_step_and_rea
             _emit_state(fake_run, rev=2, paused=True, paused_at_ms=1010, holding=False, time_epoch=2)
             step_code, step_body = await step_task
             assert step_code == 200, step_body
-            assert step_body["writes"]["Engine"]["engine.throttle"]["state"] == "applied"
+            assert step_body["writes"]["Engine"]["engine.throttle"]["status"] == "applied"
             assert list(v.operations) == [1, 2, 3, 4]
             assert run.recording._open == {}
 
@@ -1796,6 +1796,48 @@ def test_full_open_operations_preserves_applied_write_recording_and_step_and_rea
                 {"after_ms": 10, "set": {"Engine.engine.throttle": 45.0}},
             ]
             assert rec_final["recording"]["kept_inputs"]["Engine"]["engine.throttle"]["value"] == 45.0
+
+            # 6) _last_write_op advances monotonically on Watch updates so eviction never rewinds applied -> queued.
+            src.reply_op_fn = lambda seq, _w: OperationInfo(
+                seq=seq,
+                done=False,
+                targets=[TargetInfo(peer="Engine", status="queued")],
+            )
+            code, w15 = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 46}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200, w15
+            seq15 = w15["operation"]
+            v.on_operations(
+                [
+                    OperationInfo(
+                        seq=seq15,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1060 * MS, applied_writes=1)],
+                    )
+                ]
+            )
+            # Evict seq15 with newer done operations; operation_for_write(seq15) must stay applied (done=True).
+            v.on_operations(
+                [
+                    OperationInfo(
+                        seq=seq15 + offset,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=(1060 + offset) * MS, applied_writes=1)],
+                    )
+                    for offset in range(1, 6)
+                ]
+            )
+            assert seq15 not in v.operations
+            op15 = v.operation_for_write(seq15)
+            assert op15 is not None and op15["state"] == "applied" and op15["done"] is True
+            assert op15["peers"]["Engine"]["applied_at_ms"] == 1060
 
     asyncio.run(main())
 

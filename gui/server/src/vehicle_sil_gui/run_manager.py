@@ -1669,7 +1669,7 @@ class RunManager:
         if said is not None and said[0] == "scenario-running" and run.session.scenario_handed_over:
             said = None
         if said is None and run.session.scenario is not None and not run.session.scenario_handed_over:
-            if ls is None or (isinstance(ls, dict) and ls.get("scenario") is True and ls.get("handed_over") is not True):
+            if ls is None or not (isinstance(ls, dict) and ls.get("handed_over") is True):
                 said = (
                     "scenario-running",
                     f"run {run.session.id} is running scenario {run.session.scenario}: "

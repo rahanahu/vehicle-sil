@@ -280,9 +280,16 @@ def _list_to_tuple(value: Any) -> Any:
     return tuple(value) if isinstance(value, list) else value
 
 
+def _reject_int_for_float(value: Any) -> Any:
+    if isinstance(value, int):
+        raise ValueError("integer value is not a float")
+    return value
+
+
 FiniteFloat = Annotated[StrictFloat, Field(allow_inf_nan=False)]
+ExactFiniteFloat = Annotated[StrictFloat, BeforeValidator(_reject_int_for_float), Field(allow_inf_nan=False)]
 SignedInt64 = Annotated[StrictInt, Field(ge=INT64_MIN, le=INT64_MAX)]
-InitialInputValue = StrictBool | SignedInt64 | FiniteFloat
+InitialInputValue = StrictBool | SignedInt64 | ExactFiniteFloat
 FiniteNumber = StrictInt | FiniteFloat
 NonNegFiniteNumber = NonNegInt | Annotated[StrictFloat, Field(ge=0.0, allow_inf_nan=False)]
 CanId = Annotated[StrictInt, Field(ge=0, le=0x1FFFFFFF)]
