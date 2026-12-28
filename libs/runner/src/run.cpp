@@ -163,6 +163,7 @@
 #include "vehicle_sil/control/hub.hpp"
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 
 #include <silkit/config/IParticipantConfiguration.hpp>
 #include <silkit/services/orchestration/string_utils.hpp>

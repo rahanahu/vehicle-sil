@@ -13,6 +13,8 @@
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 
 #include <algorithm>
 #include <cmath>
