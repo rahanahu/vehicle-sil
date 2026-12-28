@@ -550,6 +550,8 @@ class StepCoordinator:
         from_ms = from_ns // NS_PER_MS
         parsed_writes: list[tuple[str, str, object]] = []
         parsed_targets: dict[str, tuple[str, int]] = {}
+        write_peer_generations: dict[str, int] = {}
+        write_enums: dict[tuple[str, str], list[dict] | None] = {}
         at_ns: int | None = None
         late: str = req.late
         if req.writes:
@@ -569,6 +571,9 @@ class StepCoordinator:
             except Rejected as exc:
                 _fail(exc.status, exc.code, str(exc),
                       mutated=False, phase="validate", instance=self._host.instance, run_id=run.session.id)
+            write_peer_generations, write_enums = run.variables.capture_write_recording_meta(
+                parsed_writes, parsed_targets
+            )
         parsed_reads = parse_read_refs(req.read)
         target_ns = (
             from_ns + req.step_ms * NS_PER_MS
@@ -602,6 +607,7 @@ class StepCoordinator:
             self._execute_step(
                 run, step, req,
                 parsed_writes=parsed_writes, parsed_targets=parsed_targets, at_ns=at_ns, late=late,
+                write_peer_generations=write_peer_generations, write_enums=write_enums,
                 parsed_reads=parsed_reads, from_ms=from_ms, from_ns=from_ns, initial_hold=initial_hold,
             ),
             name=f"step-coordinator:{run.session.id}",
@@ -628,6 +634,8 @@ class StepCoordinator:
         parsed_targets: dict[str, tuple[str, int]],
         at_ns: int | None,
         late: str,
+        write_peer_generations: dict[str, int],
+        write_enums: dict[tuple[str, str], list[dict] | None],
         parsed_reads: dict[str, tuple[str, str]],
         from_ms: int,
         from_ns: int,
@@ -653,7 +661,17 @@ class StepCoordinator:
 
             wrote_any = bool(parsed_writes)
             if wrote_any:
-                await self._run_stage_write(run, step, parsed_writes, parsed_targets, at_ns, late, req.timeout_ms)
+                await self._run_stage_write(
+                    run,
+                    step,
+                    parsed_writes,
+                    parsed_targets,
+                    at_ns,
+                    late,
+                    req.timeout_ms,
+                    write_peer_generations=write_peer_generations,
+                    write_enums=write_enums,
+                )
                 self._check_pre_step_interrupt(run, step, phase="write")
             else:
                 self._check_pre_step_interrupt(run, step, phase="validate")
@@ -780,6 +798,9 @@ class StepCoordinator:
         at_ns: int | None,
         late: str,
         timeout_ms: int,
+        *,
+        write_peer_generations: dict[str, int] | None = None,
+        write_enums: dict[tuple[str, str], list[dict] | None] | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         rem = step.deadline - loop.time()
@@ -788,11 +809,12 @@ class StepCoordinator:
                           f"step-and-read timed out after {timeout_ms} ms before submitting writes",
                           phase="write", mutated=False)
         step.stage = "write"
-
-        rec_ctx = run.variables.capture_write_recording_context(parsed_writes, parsed_targets)
+        if write_peer_generations is None or write_enums is None:
+            write_peer_generations, write_enums = run.variables.capture_write_recording_meta(
+                parsed_writes, parsed_targets
+            )
 
         def _before_dispatch() -> None:
-            nonlocal rec_ctx
             self._check_pre_step_interrupt(run, step, phase="write")
             if (
                 self._host.current is not run
@@ -807,7 +829,6 @@ class StepCoordinator:
                 self._fail_op(run, step, 504, "step-timeout",
                               f"step-and-read timed out after {timeout_ms} ms before submitting writes",
                               phase="write", mutated=False)
-            rec_ctx = run.variables.capture_write_recording_context(parsed_writes, parsed_targets)
             step.mutated = True
 
         def _on_wrote(seq: int) -> None:
@@ -818,9 +839,8 @@ class StepCoordinator:
                 run.variables.operations.get(seq),
                 requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
                 targets=parsed_targets,
-                peer_generations=rec_ctx[0],
-                generation_epoch=rec_ctx[1],
-                enums=rec_ctx[2],
+                peer_generations=write_peer_generations,
+                enums=write_enums,
             )
 
         assert step.stop_event is not None and step.shutdown_event is not None

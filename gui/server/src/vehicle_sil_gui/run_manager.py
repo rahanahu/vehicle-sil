@@ -1588,11 +1588,7 @@ class RunManager:
             raise Refused(e.status, e.code, str(e), e.detail) from None
         run_id = run.session.id
         self._normal_writes_in_flight[run_id] = self._normal_writes_in_flight.get(run_id, 0) + 1
-        rec_ctx = run.variables.capture_write_recording_context(writes, targets)
-
-        def _capture_rec_ctx() -> None:
-            nonlocal rec_ctx
-            rec_ctx = run.variables.capture_write_recording_context(writes, targets)
+        peer_generations, write_enums = run.variables.capture_write_recording_meta(writes, targets)
 
         try:
             seq = await run.variables.write(
@@ -1600,16 +1596,14 @@ class RunManager:
                 at_ns,
                 late,
                 targets=targets,
-                before_dispatch=_capture_rec_ctx,
                 on_wrote=lambda seq: run.recording.wrote(
                     seq,
                     writes,
                     run.variables.operations.get(seq),
                     requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
                     targets=targets,
-                    peer_generations=rec_ctx[0],
-                    generation_epoch=rec_ctx[1],
-                    enums=rec_ctx[2],
+                    peer_generations=peer_generations,
+                    enums=write_enums,
                 ),
                 on_unknown_write=run.recording.record_unknown_write,
             )

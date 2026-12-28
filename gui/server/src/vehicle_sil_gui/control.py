@@ -691,6 +691,7 @@ class GrpcSource:
         self._closed = False
         self._bound_write_verified = False
         self._write_dispatched = False
+        self._last_write_operation: OperationInfo | None = None
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
         # Ordered per-peer intermediate lifecycle transitions before final `_peers`/`_removed`
@@ -905,6 +906,7 @@ class GrpcSource:
         targets: Mapping[str, tuple[str, int]],
     ) -> int:
         self._write_dispatched = False
+        self._last_write_operation = None
         if getattr(self, "_closed", False):
             raise _unsent_error("unavailable", "the connection to the control server is closed")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -962,13 +964,11 @@ class GrpcSource:
             )
         seq = int(reply.seq)
         sink = self._sink
-        if (
-            not self._closed
-            and sink is not None
-            and reply.HasField("operation")
-            and int(reply.operation.seq) == seq
-        ):
-            sink.on_operations([self._operation(reply.operation)])
+        if reply.HasField("operation") and int(reply.operation.seq) == seq:
+            op = self._operation(reply.operation)
+            self._last_write_operation = op
+            if not self._closed and sink is not None:
+                sink.on_operations([op])
         return seq
 
     async def can_summary(self, *, timeout_s: float = 5.0) -> dict[str, Any] | None:

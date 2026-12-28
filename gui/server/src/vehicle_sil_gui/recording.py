@@ -44,6 +44,7 @@ PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]*)+$")
 
 _Priority = int | tuple[int, int, int]
 _Entry = tuple[int, _Priority, str, str, object]
+_GenKey = tuple[int, str] | None
 _FINAL_STATES = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
 
 
@@ -103,7 +104,6 @@ class _Open:
     writes: dict[str, dict[str, tuple[int, object]]]  # peer -> name -> (write_order, value)
     requested_at_ms: int | None = None
     done_peers: set[str] = field(default_factory=set)
-    epoch: int | None = None
     targets: dict[str, tuple[str, int]] | None = None
     peer_generations: dict[str, int] | None = None
     enums: dict[tuple[str, str], list[dict] | None] | None = None
@@ -117,10 +117,9 @@ class Recording:
     reason: str | None = None
     omitted: int = 0
     unknown_writes: int = 0
-    _entries: dict[tuple[int | None, int, str, str], tuple[tuple[int, int, int], object]] = field(default_factory=dict)
-    _entry_enums: dict[tuple[int | None, int, str, str], list[dict] | None] = field(default_factory=dict)
-    _epoch_peers: dict[int, dict[str, tuple[int, str]]] = field(default_factory=dict)
-    _epoch_omitted: dict[int, int] = field(default_factory=dict)
+    _entries: dict[tuple[str, _GenKey, int, str], tuple[tuple[int, int, int], object]] = field(default_factory=dict)
+    _entry_enums: dict[tuple[str, _GenKey, int, str], list[dict] | None] = field(default_factory=dict)
+    _gen_omitted: dict[tuple[str, _GenKey], int] = field(default_factory=dict)
     _open: dict[int, _Open] = field(default_factory=dict)
 
     def record_unknown_write(self) -> None:
@@ -137,7 +136,7 @@ class Recording:
         """Merged applied writes as `(applied_at_ms, priority, peer, name, value)` tuples."""
         return [
             (at_ms, priority, peer, name, value)
-            for (_epoch, at_ms, peer, name), (priority, value) in self._entries.items()
+            for (peer, _gen_key, at_ms, name), (priority, value) in self._entries.items()
         ]
 
     def wrote(
@@ -149,7 +148,6 @@ class Recording:
         *,
         targets: Mapping[str, tuple[str, int]] | None = None,
         peer_generations: Mapping[str, int] | None = None,
-        generation_epoch: int | None = None,
         enums: Mapping[tuple[str, str], list[dict] | None] | None = None,
     ) -> None:
         """A write the control server took (its operation's number), its operation as known now (its result
@@ -169,7 +167,6 @@ class Recording:
         self._open[seq] = _Open(
             by_peer,
             _valid_ms(requested_at_ms),
-            epoch=generation_epoch,
             targets=copied_targets,
             peer_generations=copied_gens,
             enums=copied_enums,
@@ -188,6 +185,7 @@ class Recording:
         if entry is None:
             return
         peers = operation.get("peers") or {}
+        tagged = entry.targets is not None or entry.peer_generations is not None
         for peer, result in peers.items():
             if peer in entry.done_peers or not isinstance(result, dict) or peer not in entry.writes:
                 continue
@@ -196,10 +194,12 @@ class Recording:
             if state == "applied" and at_ms is not None:
                 entry.done_peers.add(peer)
                 effective_at_ms = at_ms if entry.requested_at_ms is None else entry.requested_at_ms
-                if entry.epoch is not None:
+                if tagged:
                     gen_seq = entry.peer_generations.get(peer, 1) if entry.peer_generations is not None else 1
                     inc = entry.targets[peer][0] if (entry.targets is not None and peer in entry.targets) else ""
-                    self._epoch_peers.setdefault(entry.epoch, {})[peer] = (gen_seq, inc)
+                    gen_key: _GenKey = (gen_seq, inc)
+                else:
+                    gen_key = None
                 for name, (write_order, value) in entry.writes[peer].items():
                     has_enum_meta = entry.enums is not None and (peer, name) in entry.enums
                     enum_items = entry.enums.get((peer, name)) if has_enum_meta and entry.enums is not None else None
@@ -209,7 +209,7 @@ class Recording:
                         peer,
                         name,
                         value,
-                        epoch=entry.epoch,
+                        gen_key=gen_key,
                         has_enum_meta=has_enum_meta,
                         enum_items=enum_items,
                     )
@@ -226,11 +226,11 @@ class Recording:
         name: str,
         value: object,
         *,
-        epoch: int | None = None,
+        gen_key: _GenKey = None,
         has_enum_meta: bool = False,
         enum_items: list[dict] | None = None,
     ) -> None:
-        slot = (epoch, at_ms, peer, name)
+        slot = (peer, gen_key, at_ms, name)
         existing = self._entries.get(slot)
         if existing is not None:
             if priority >= existing[0]:
@@ -242,8 +242,8 @@ class Recording:
             return
         if len(self._entries) >= MAX_WRITES:
             self.omitted += 1
-            if epoch is not None:
-                self._epoch_omitted[epoch] = self._epoch_omitted.get(epoch, 0) + 1
+            if gen_key is not None:
+                self._gen_omitted[(peer, gen_key)] = self._gen_omitted.get((peer, gen_key), 0) + 1
             return
         self._entries[slot] = (priority, value)
         if has_enum_meta:
@@ -272,27 +272,41 @@ class Recording:
         final_end_ms = _valid_end_ms(end_ms) if self.available else None
         segments: list[dict[str, object]] | None = None
         if self.available:
-            tagged_epochs = sorted({ep for (ep, _, _, _) in self._entries if ep is not None})
-            if tagged_epochs:
+            tagged_peer_gens: dict[str, set[tuple[int, str]]] = {}
+            for peer, gk, _, _ in self._entries:
+                if gk is not None:
+                    tagged_peer_gens.setdefault(peer, set()).add(gk)
+            for peer, gk in self._gen_omitted:
+                if gk is not None:
+                    tagged_peer_gens.setdefault(peer, set()).add(gk)
+            if tagged_peer_gens:
+                ordered_gens = {peer: sorted(gens) for peer, gens in tagged_peer_gens.items()}
+                wave_count = max(len(gs) for gs in ordered_gens.values())
+                untagged_omitted = max(0, self.omitted - sum(self._gen_omitted.values()))
                 segments = []
-                for idx, ep in enumerate(tagged_epochs):
-                    is_last = idx == len(tagged_epochs) - 1
+                total_skipped = 0
+                for wave_idx in range(wave_count):
+                    is_last = wave_idx == wave_count - 1
                     seg_end_in = final_end_ms if is_last else None
-                    seg_merged = {
-                        (at_ms, peer, var): val
-                        for (e, at_ms, peer, var), val in self._entries.items()
-                        if e == ep
+                    wave_peer_gens = {
+                        peer: gs[wave_idx]
+                        for peer, gs in ordered_gens.items()
+                        if wave_idx < len(gs)
                     }
-                    seg_entry_enums = {
-                        (at_ms, peer, var): items
-                        for (e, at_ms, peer, var), items in self._entry_enums.items()
-                        if e == ep
-                    }
-                    seg_omitted_base = self._epoch_omitted.get(ep, 0)
+                    seg_merged: dict[tuple[int, str, str], tuple[tuple[int, int, int], object]] = {}
+                    seg_entry_enums: dict[tuple[int, str, str], list[dict] | None] = {}
+                    for (peer, gk, at_ms, var), val in self._entries.items():
+                        if (gk is not None and wave_peer_gens.get(peer) == gk) or (gk is None and wave_idx == 0):
+                            seg_merged[(at_ms, peer, var)] = val
+                            if (peer, gk, at_ms, var) in self._entry_enums:
+                                seg_entry_enums[(at_ms, peer, var)] = self._entry_enums[(peer, gk, at_ms, var)]
+                    seg_omitted_base = sum(
+                        self._gen_omitted.get((peer, gk), 0) for peer, gk in wave_peer_gens.items()
+                    ) + (untagged_omitted if wave_idx == 0 else 0)
                     seg_name = (
                         f"recorded from {file} (run {run_id})"
-                        if len(tagged_epochs) == 1
-                        else f"recorded from {file} (run {run_id}, generation {idx + 1})"
+                        if wave_count == 1
+                        else f"recorded from {file} (run {run_id}, generation {wave_idx + 1})"
                     )
                     seg_text, seg_steps, seg_skipped, seg_used_end = _render_scenario_yaml(
                         seg_merged,
@@ -303,14 +317,15 @@ class Recording:
                         unknown_writes=self.unknown_writes if is_last else 0,
                         entry_enums=seg_entry_enums,
                     )
+                    total_skipped += seg_skipped
                     seg_end_out = seg_used_end if seg_steps > 0 else seg_end_in
                     seg_peers = {
-                        peer: {"generation": gen_seq, "incarnation": inc}
-                        for peer, (gen_seq, inc) in self._epoch_peers.get(ep, {}).items()
+                        peer: {"generation": gk[0], "incarnation": gk[1]}
+                        for peer, gk in sorted(wave_peer_gens.items())
                     }
                     segments.append(
                         {
-                            "index": idx,
+                            "index": wave_idx,
                             "peers": seg_peers,
                             "writes": len(seg_merged) - seg_skipped,
                             "omitted": seg_omitted_base + seg_skipped,
@@ -341,12 +356,23 @@ class Recording:
                         reason = None
                 else:
                     text = None
-                    reason = (
-                        "writes were applied across multiple peer launch generations: "
-                        "save each generation separately from segments"
-                    )
+                    if any(s["yaml"] is not None for s in segments):
+                        reason = (
+                            "writes were applied across multiple peer launch generations: "
+                            "save each generation separately from segments"
+                        )
+                    elif self.unknown_writes > 0:
+                        reason = (
+                            f"no replayable applied write is recorded ({self.unknown_writes} write(s) had an unknown "
+                            "response and were not resent or recorded)"
+                        )
+                    else:
+                        reason = (
+                            "no replayable applied write is recorded across peer launch generations "
+                            "(all applied writes were omitted)"
+                        )
                     writes_count = sum(int(s["writes"]) for s in segments)  # type: ignore[arg-type]
-                    omitted_count = sum(int(s["omitted"]) for s in segments)  # type: ignore[arg-type]
+                    omitted_count = self.omitted + total_skipped
                     steps = sum(int(s["steps"]) for s in segments)  # type: ignore[arg-type]
                     final_end_ms = segments[-1]["end_ms"]  # type: ignore[assignment]
             else:
@@ -354,11 +380,11 @@ class Recording:
                 if self._entries:
                     legacy_merged = {
                         (at_ms, peer, var): val
-                        for (_e, at_ms, peer, var), val in self._entries.items()
+                        for (peer, _gk, at_ms, var), val in self._entries.items()
                     }
                     legacy_entry_enums = {
                         (at_ms, peer, var): items
-                        for (_e, at_ms, peer, var), items in self._entry_enums.items()
+                        for (peer, _gk, at_ms, var), items in self._entry_enums.items()
                     }
                     text, steps, skipped, used_end_ms = _render_scenario_yaml(
                         legacy_merged,

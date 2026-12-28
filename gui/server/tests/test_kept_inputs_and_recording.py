@@ -425,7 +425,7 @@ def test_kept_inputs_survives_limits_eviction_and_unavailable_recording() -> Non
         v.on_peers([_schema_peer("Engine", "e1", 1)], [])
         v.on_synced()
 
-        # Submit GUI write seq=1 stuck in `sent`, then flood 300 unrelated operations so seq=1 is evicted.
+        # Submit GUI write seq=1 stuck in `sent`, then flood open operations so seq=1 is genuinely evicted from v.operations.
         source.wait_results[1] = SourceError("timeout", "still sent")
         with pytest.raises(Rejected):
             await v.write([("Engine", "demand", 33.0)], None, "reject", targets={"Engine": ("e1", 1)})
@@ -433,11 +433,12 @@ def test_kept_inputs_survives_limits_eviction_and_unavailable_recording() -> Non
 
         v.on_operations(
             [
-                OperationInfo(seq=s, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=s * MS)])
-                for s in range(2, 305)
+                OperationInfo(seq=s, done=False, targets=[TargetInfo(peer="Engine", status="queued")])
+                for s in range(2, 12)
             ]
         )
         assert 1 not in v.operations
+        assert 1 in v._forgotten_open
         assert v._forgotten_max >= 1
 
         # Late applied notification for evicted seq=1 STILL commits into kept_inputs.
@@ -445,6 +446,7 @@ def test_kept_inputs_survives_limits_eviction_and_unavailable_recording() -> Non
             [OperationInfo(seq=1, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=500 * MS)])]
         )
         assert v.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 33.0
+        assert 1 not in v._pending_kept
 
         # Recording hitting MAX_OPEN=512 and MAX_WRITES=2000 does not affect kept_inputs on payload.
         rec = Recording()
@@ -809,75 +811,74 @@ def test_step_and_read_kept_inputs_and_exact_once_unknown_writes(control_env) ->
 
 
 def test_peer_generation_tracking_and_coalesced_transitions(control_env) -> None:
-    """Monotonic per-peer generation and run epoch survive reconnects/placeholders and track coalesced restarts."""
-    v = Variables("10", lambda _msgs: None)
-    assert v.generation_epoch == 0
+    """Monotonic per-peer generation survives reconnects/placeholders and tracks coalesced restarts."""
 
-    # Initial peers get gen=1 without bumping generation_epoch.
-    v.on_peers([_schema_peer("Engine", "e1", 1), _schema_peer("Body", "b1", 1)], [])
-    v.on_synced()
-    assert v.peer_generation("Engine", "e1") == 1
-    assert v.peer_generation("Body", "b1") == 1
-    assert v.generation_epoch == 0
+    async def main() -> None:
+        v = Variables("10", lambda _msgs: None)
 
-    # Empty-incarnation placeholder, same-incarnation reconnect, simulation_state update, and on_lost -> on_synced
-    # must NOT increment peer generation or generation_epoch.
-    v.on_peers([PeerInfo("Engine", "", False, [], connection_id=0, has_agent=False)], [])
-    v.on_peers([_schema_peer("Engine", "e1", 2)], [])
-    v.on_peers(
-        [
-            PeerInfo(
-                "Engine",
-                "e1",
-                True,
-                [],
-                simulation_state="Paused",
-                connection_id=2,
-                has_agent=True,
-                schema_included=False,
-            )
-        ],
-        [],
-    )
-    v.on_lost("transient disconnect", False)
-    v.on_peers([_schema_peer("Engine", "e1", 3), _schema_peer("Body", "b1", 2)], [])
-    v.on_synced()
-    assert v.peer_generation("Engine", "e1") == 1
-    assert v.generation_epoch == 0
+        # Initial peers get gen=1.
+        v.on_peers([_schema_peer("Engine", "e1", 1), _schema_peer("Body", "b1", 1)], [])
+        v.on_synced()
+        assert v.peer_generation("Engine", "e1") == 1
+        assert v.peer_generation("Body", "b1") == 1
 
-    # Direct replacement increments gen_seq and generation_epoch.
-    v.on_peers([_schema_peer("Engine", "e2", 4)], [])
-    assert v.peer_generation("Engine", "e2") == 2
-    assert v.generation_epoch == 1
-
-    # Remove then re-add with new incarnation increments gen_seq and generation_epoch.
-    v.on_peers([], ["Engine"])
-    v.on_peers([_schema_peer("Engine", "e3", 5)], [])
-    assert v.peer_generation("Engine", "e3") == 3
-    assert v.generation_epoch == 2
-
-    # Coalesced schema_included=False transitions through GrpcSource._follow + _take (A1 -> B2 -> A3).
-    lib = control.load()
-    pb = lib.pb
-    v_coal = Variables("11", lambda _msgs: None)
-    sink = _SpySink(v_coal)
-    src = _attach_source(lib, sink)
-    try:
-        src._follow(
+        # Empty-incarnation placeholder, same-incarnation reconnect, simulation_state update, and on_lost -> on_synced
+        # must NOT increment peer generation.
+        v.on_peers([PeerInfo("Engine", "", False, [], connection_id=0, has_agent=False)], [])
+        v.on_peers([_schema_peer("Engine", "e1", 2)], [])
+        v.on_peers(
             [
-                _peer_update(pb, "Engine", "A", 1),
-                pb.Update(initial_done=True),
-                _peer_update(pb, "Engine", "B", 2),
-                _peer_update(pb, "Engine", "A", 3),
+                PeerInfo(
+                    "Engine",
+                    "e1",
+                    True,
+                    [],
+                    simulation_state="Paused",
+                    connection_id=2,
+                    has_agent=True,
+                    schema_included=False,
+                )
             ],
-            _WATCHDOG,
+            [],
         )
-        src._take()
-        assert v_coal.peer_generation("Engine", "B") == 2
-        assert v_coal.peer_generation("Engine", "A") == 3
-        assert v_coal.generation_epoch == 2
-    finally:
-        src._channel.close()
+        v.on_lost("transient disconnect", False)
+        v.on_peers([_schema_peer("Engine", "e1", 3), _schema_peer("Body", "b1", 2)], [])
+        v.on_synced()
+        assert v.peer_generation("Engine", "e1") == 1
+
+        # Direct replacement increments gen_seq.
+        v.on_peers([_schema_peer("Engine", "e2", 4)], [])
+        assert v.peer_generation("Engine", "e2") == 2
+
+        # Remove then re-add with new incarnation increments gen_seq.
+        v.on_peers([], ["Engine"])
+        v.on_peers([_schema_peer("Engine", "e3", 5)], [])
+        assert v.peer_generation("Engine", "e3") == 3
+        await v.close()
+
+        # Coalesced schema_included=False transitions through GrpcSource._follow + _take (A1 -> B2 -> A3).
+        lib = control.load()
+        pb = lib.pb
+        v_coal = Variables("11", lambda _msgs: None)
+        sink = _SpySink(v_coal)
+        src = _attach_source(lib, sink)
+        try:
+            src._follow(
+                [
+                    _peer_update(pb, "Engine", "A", 1),
+                    pb.Update(initial_done=True),
+                    _peer_update(pb, "Engine", "B", 2),
+                    _peer_update(pb, "Engine", "A", 3),
+                ],
+                _WATCHDOG,
+            )
+            src._take()
+            assert v_coal.peer_generation("Engine", "A") == 3
+        finally:
+            await v_coal.close()
+            src._channel.close()
+
+    asyncio.run(main())
 
 
 def test_generation_separated_recording_same_ms_and_enum_fidelity() -> None:
@@ -1122,5 +1123,416 @@ def test_single_generation_with_cancelled_gen2_write_and_legacy_contract() -> No
         for omit_field in ("kept_inputs", "segments"):
             with pytest.raises(ValidationError):
                 RecordingResponse.model_validate({"recording": {**legacy_resp["recording"], omit_field: None}})
+
+    asyncio.run(main())
+
+
+def test_inflight_closing_and_eviction_races_preserve_kept_inputs_and_recording(control_env) -> None:
+    """In-flight Watch updates and WriteReply.operation survive real close() and Limits.operations eviction."""
+
+    async def main() -> None:
+        # 1) Real await v.close() while source.write() is suspended after Watch delivered `queued`.
+        src_close = _ScriptedWriteSource()
+        src_close.next_seq = 100
+        src_close.write_entered = asyncio.Event()
+        src_close.write_gate = asyncio.Event()
+        v_close = Variables("20", lambda _msgs: None)
+        v_close.connect(src_close)
+        v_close.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v_close.on_synced()
+
+        write_task = asyncio.create_task(
+            v_close.write([("Engine", "demand", 55.0)], None, "reject", targets={"Engine": ("e1", 1)})
+        )
+        await src_close.write_entered.wait()
+        v_close.on_operations([OperationInfo(seq=101, done=False, targets=[TargetInfo(peer="Engine", status="queued")])])
+        await v_close.close()
+        assert v_close.operations[101]["peers"]["Engine"]["state"] == "unknown"
+        src_close.write_gate.set()
+        assert await write_task == 101
+        assert v_close.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 55.0
+        assert v_close._pending_kept == {}
+
+        # 2) GrpcSource.write() returning WriteReply(seq=1, operation=applied @ 1010ms) right after close().
+        lib = control.load()
+        pb = lib.pb
+        grpc_src = control.GrpcSource(lib, "127.0.0.1:1", None)
+        grpc_src._bound_write_verified = True
+        rec_c = Recording()
+        v_grpc = Variables("21", lambda _msgs: None)
+        v_grpc.source = grpc_src
+        grpc_src._sink = v_grpc
+        v_grpc.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v_grpc.on_synced()
+
+        wb_entered = asyncio.Event()
+        wb_gate = asyncio.Event()
+
+        async def _wb_reply_after_close(method, request, timeout_s, *, on_dispatched=None, **kwargs):
+            if on_dispatched is not None:
+                on_dispatched()
+            wb_entered.set()
+            await wb_gate.wait()
+            return pb.WriteReply(
+                seq=1,
+                accepted_at_ns=1000 * MS,
+                operation=pb.Operation(
+                    seq=1,
+                    done=True,
+                    targets=[
+                        pb.TargetResult(
+                            peer="Engine",
+                            status=pb.TARGET_STATUS_APPLIED,
+                            applied_at_ns=1010 * MS,
+                            applied_writes=1,
+                        )
+                    ],
+                ),
+            )
+
+        grpc_src._unary = _wb_reply_after_close  # type: ignore[method-assign]
+        writes = [("Engine", "demand", 61.0)]
+        targets = {"Engine": ("e1", 1)}
+        peer_gens, write_enums = v_grpc.capture_write_recording_meta(writes, targets)
+        grpc_task = asyncio.create_task(
+            v_grpc.write(
+                writes,
+                None,
+                "reject",
+                targets=targets,
+                on_wrote=lambda s: rec_c.wrote(
+                    s, writes, v_grpc.operations.get(s), targets=targets, peer_generations=peer_gens, enums=write_enums
+                ),
+            )
+        )
+        await wb_entered.wait()
+        await v_grpc.close()
+        wb_gate.set()
+        assert await grpc_task == 1
+        assert v_grpc.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 61.0
+        assert [(e[0], e[2], e[3], e[4]) for e in rec_c.entries] == [(1010, "Engine", "demand", 61.0)]
+        assert v_grpc._pending_kept == {}
+
+        # 3) Limits(operations=4) eviction while source.write() is suspended -> kept_inputs + Recording + zero leak.
+        src_ev = _ScriptedWriteSource()
+        src_ev.write_entered = asyncio.Event()
+        src_ev.write_gate = asyncio.Event()
+        rec_ev = Recording()
+        v_ev = Variables("22", lambda _msgs: None, limits=Limits(operations=4))
+        v_ev.connect(src_ev)
+        v_ev.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v_ev.on_synced()
+
+        ev_writes = [("Engine", "demand", 72.0)]
+        ev_targets = {"Engine": ("e1", 1)}
+        ev_gens, ev_enums = v_ev.capture_write_recording_meta(ev_writes, ev_targets)
+        ev_task = asyncio.create_task(
+            v_ev.write(
+                ev_writes,
+                None,
+                "reject",
+                targets=ev_targets,
+                on_wrote=lambda s: rec_ev.wrote(
+                    s, ev_writes, v_ev.operations.get(s), targets=ev_targets, peer_generations=ev_gens, enums=ev_enums
+                ),
+            )
+        )
+        await src_ev.write_entered.wait()
+        v_ev.on_operations(
+            [
+                OperationInfo(
+                    seq=1, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS, applied_writes=1)]
+                ),
+                *[
+                    OperationInfo(
+                        seq=s, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=(1010 + s) * MS)]
+                    )
+                    for s in range(2, 12)
+                ],
+            ]
+        )
+        assert 1 not in v_ev.operations
+        src_ev.write_gate.set()
+        assert await ev_task == 1
+        assert v_ev.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 72.0
+        assert [(e[0], e[2], e[3], e[4]) for e in rec_ev.entries] == [(1010, "Engine", "demand", 72.0)]
+        assert v_ev._pending_kept == {}
+        await v_ev.close()
+
+    asyncio.run(main())
+
+
+def test_recording_max_writes_saturation_across_generations_and_all_omitted_reason() -> None:
+    """MAX_WRITES saturation across 2 and 3 generations preserves exact omitted totals and overflow-only segments."""
+    # 1) 2 generations: gen 1 saturates MAX_WRITES=2000, gen 2 overflows 5 writes.
+    rec = Recording()
+    for i in range(MAX_WRITES):
+        rec.wrote(
+            i + 1,
+            [("Engine", "demand", float(i % 100))],
+            {"seq": i + 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": i}}},
+            targets={"Engine": ("e1", 1)},
+            peer_generations={"Engine": 1},
+        )
+    for j in range(5):
+        seq = MAX_WRITES + j + 1
+        rec.wrote(
+            seq,
+            [("Engine", "demand", float(j))],
+            {"seq": seq, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": j}}},
+            targets={"Engine": ("e2", 2)},
+            peer_generations={"Engine": 2},
+        )
+    assert rec.omitted == 5
+    out = rec.to_json("30", "sim.yaml", "ended", {}, end_ms=5000)
+    RecordingResponse.model_validate({"recording": out})
+    assert out["yaml"] is None
+    assert out["omitted"] == 5
+    assert out["writes"] == MAX_WRITES
+    assert len(out["segments"]) == 2
+    assert out["segments"][0]["omitted"] == 0 and out["segments"][0]["yaml"] is not None
+    assert out["segments"][1]["omitted"] == 5 and out["segments"][1]["writes"] == 0 and out["segments"][1]["yaml"] is None
+
+    # 2) 3 generations: gen 1 = 1999 kept, gen 2 = 1 kept + 3 omitted, gen 3 = 0 kept + 4 omitted -> total omitted 7.
+    rec3 = Recording()
+    seq = 0
+    for i in range(MAX_WRITES - 1):
+        seq += 1
+        rec3.wrote(
+            seq,
+            [("Engine", "demand", float(i % 100))],
+            {"seq": seq, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": i}}},
+            targets={"Engine": ("e1", 1)},
+            peer_generations={"Engine": 1},
+        )
+    for j in range(4):
+        seq += 1
+        rec3.wrote(
+            seq,
+            [("Engine", "demand", float(j))],
+            {"seq": seq, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": j}}},
+            targets={"Engine": ("e2", 2)},
+            peer_generations={"Engine": 2},
+        )
+    for k in range(4):
+        seq += 1
+        rec3.wrote(
+            seq,
+            [("Engine", "demand", float(k))],
+            {"seq": seq, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": k}}},
+            targets={"Engine": ("e3", 3)},
+            peer_generations={"Engine": 3},
+        )
+    assert rec3.omitted == 7
+    out3 = rec3.to_json("31", "sim.yaml", "ended", {}, end_ms=5000)
+    RecordingResponse.model_validate({"recording": out3})
+    assert out3["omitted"] == 7
+    assert [s["omitted"] for s in out3["segments"]] == [0, 3, 4]
+
+    # 3) Multi-generation where ALL segments have yaml=None (dotted peer names) gives accurate reason.
+    rec_dot = Recording()
+    rec_dot.wrote(
+        1,
+        [("A.B", "x", 1.0)],
+        {"seq": 1, "done": True, "peers": {"A.B": {"state": "applied", "applied_at_ms": 10}}},
+        targets={"A.B": ("inc1", 1)},
+        peer_generations={"A.B": 1},
+    )
+    rec_dot.wrote(
+        2,
+        [("A.B", "x", 2.0)],
+        {"seq": 2, "done": True, "peers": {"A.B": {"state": "applied", "applied_at_ms": 20}}},
+        targets={"A.B": ("inc2", 2)},
+        peer_generations={"A.B": 2},
+    )
+    out_dot = rec_dot.to_json("32", "sim.yaml", "ended", {}, end_ms=50)
+    RecordingResponse.model_validate({"recording": out_dot})
+    assert out_dot["yaml"] is None
+    assert all(s["yaml"] is None for s in out_dot["segments"])
+    assert "save each generation separately" not in (out_dot["reason"] or "")
+
+
+def test_empty_schema_restart_pruning_and_superseded_incarnation_late_commit() -> None:
+    """Empty-schema restart prunes and blocks late ops; superseded incarnation is blocked after removal; normal stop commits."""
+
+    async def main() -> None:
+        source = _ScriptedWriteSource()
+        v = Variables("40", lambda _msgs: None)
+        v.connect(source)
+        v.on_peers([_schema_peer("Engine", "e1", 1)], [])
+        v.on_synced()
+
+        # 1) Empty-schema restart (`schema_included=True, variables=[]`, has_agent=True) prunes kept_inputs.
+        source.wait_results[1] = OperationInfo(seq=1, done=False, targets=[TargetInfo(peer="Engine", status="queued")])
+        await v.write([("Engine", "demand", 42.0)], None, "reject", targets={"Engine": ("e1", 1)})
+        assert v.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 42.0
+
+        # Queue another pending write on e1 before empty-schema restart.
+        source.wait_results[2] = SourceError("timeout", "stuck sent")
+        with pytest.raises(Rejected):
+            await v.write([("Engine", "demand", 43.0)], None, "reject", targets={"Engine": ("e1", 1)})
+
+        v.on_peers([_schema_peer("Engine", "e2", 2, variables=[], schema_included=True)], [])
+        assert v.kept_inputs_snapshot() == {}
+
+        # Late op for e1 (seq=2) after empty-schema restart e2 is blocked.
+        v.on_operations([OperationInfo(seq=2, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=10 * MS)])])
+        assert v.kept_inputs_snapshot() == {}
+
+        # 2) Superseded incarnation late op after incompatible newer incarnation is removed is blocked.
+        v.on_peers([_schema_peer("Engine", "e3", 3)], [])
+        source.wait_results[3] = SourceError("timeout", "stuck sent")
+        with pytest.raises(Rejected):
+            await v.write([("Engine", "demand", 50.0)], None, "reject", targets={"Engine": ("e3", 3)})
+        v.on_peers(
+            [
+                _schema_peer(
+                    "Engine",
+                    "e4",
+                    4,
+                    variables=[{"name": "demand", "type": "real", "role": "input", "min": 0.0, "max": 10.0}],
+                )
+            ],
+            [],
+        )
+        v.on_peers([], ["Engine"])
+        v.on_operations([OperationInfo(seq=3, done=True, targets=[TargetInfo(peer="Engine", status="cancelled")])])
+        assert v.kept_inputs_snapshot() == {}
+
+        # 3) Control: normal stop/removal of latest incarnation without replacement STILL allows late `cancelled` to commit.
+        v.on_peers([_schema_peer("Engine", "e5", 5)], [])
+        source.wait_results[4] = SourceError("timeout", "stuck sent")
+        with pytest.raises(Rejected):
+            await v.write([("Engine", "demand", 60.0)], None, "reject", targets={"Engine": ("e5", 5)})
+        v.on_peers([], ["Engine"])
+        v.on_operations([OperationInfo(seq=4, done=True, targets=[TargetInfo(peer="Engine", status="cancelled")])])
+        assert v.kept_inputs_snapshot()["Engine"]["demand"]["value"] == 60.0
+        await v.close()
+
+    asyncio.run(main())
+
+
+def test_lossless_on_dropped_pending_kept_refresh_and_reap() -> None:
+    """on_dropped() refreshes _pending_kept via read_operation, recovering admitted peers and reaping confirmed None."""
+
+    async def main() -> None:
+        source = _ScriptedWriteSource()
+        read_op_results: dict[int, OperationInfo | None] = {
+            1: OperationInfo(
+                seq=1,
+                done=False,
+                targets=[TargetInfo(peer="Engine", status="queued"), TargetInfo(peer="Body", status="sent")],
+            ),
+            2: None,
+        }
+        read_op_called: list[int] = []
+
+        async def _read_op(seq: int, timeout_s: float) -> OperationInfo | None:
+            read_op_called.append(seq)
+            return read_op_results.get(seq)
+
+        async def _read_peers(timeout_s: float) -> list[PeerInfo]:
+            return [_schema_peer("Engine", "e1", 1), _schema_peer("Body", "b1", 2)]
+
+        source.read_peers = _read_peers  # type: ignore[method-assign]
+        source.read_operation = _read_op  # type: ignore[method-assign]
+        v = Variables("50", lambda _msgs: None, limits=Limits(operations=2))
+        v.connect(source)
+        v.on_peers([_schema_peer("Engine", "e1", 1), _schema_peer("Body", "b1", 2)], [])
+        v.on_synced()
+
+        source.wait_results[1] = SourceError("timeout", "stuck sent")
+        source.wait_results[2] = SourceError("timeout", "stuck sent")
+        with pytest.raises(Rejected):
+            await v.write(
+                [("Engine", "demand", 21.0), ("Body", "demand", 22.0)],
+                None,
+                "reject",
+                targets={"Engine": ("e1", 1), "Body": ("b1", 2)},
+            )
+        with pytest.raises(Rejected):
+            await v.write([("Engine", "demand", 23.0)], None, "reject", targets={"Engine": ("e1", 1)})
+        # Evict seq=1 and seq=2 from v.operations with newer open ops so they exist ONLY in _pending_kept.
+        v.on_operations(
+            [
+                OperationInfo(seq=3, done=False, targets=[TargetInfo(peer="Engine", status="queued")]),
+                OperationInfo(seq=4, done=False, targets=[TargetInfo(peer="Engine", status="queued")]),
+            ]
+        )
+        assert 1 not in v.operations and 2 not in v.operations
+
+        v.on_dropped()
+        assert v._reconciling is not None
+        await v._reconciling
+        assert 1 in read_op_called and 2 in read_op_called
+        assert v.kept_inputs_snapshot() == {
+            "Engine": {"demand": {"value": 21.0, "seq": 1, "incarnation": "e1", "connection_id": 1}}
+        }
+        assert "Body" in v._pending_kept[1] and "Engine" not in v._pending_kept[1]
+        assert 2 not in v._pending_kept
+        await v.close()
+
+    asyncio.run(main())
+
+
+def test_cross_peer_restart_no_duplication_and_single_gen_yaml() -> None:
+    """Another peer restarting with 0 applied writes neither splits Engine's recording nor duplicates same-ms writes."""
+
+    async def main() -> None:
+        sources: list[_StepSource] = []
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append_source(sources)) as env:
+            run_id, inst, _fake_run, src = await _setup_paused_run(
+                env,
+                sources,
+                paused_at_ms=1000,
+                holding=False,
+                time_epoch=1,
+                extra_peers=[_schema_peer("Body", "b1", 2)],
+            )
+            assert src.sink is not None
+
+            # Engine (e1) writes 20 at 1010 ms (applied).
+            code, _ = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 20}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200
+            src.sink.on_operations(
+                [OperationInfo(seq=1, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS)])]
+            )
+
+            # Body restarts b1 -> b2 (0 applied writes to Body).
+            src.sink.on_peers([_schema_peer("Body", "b2", 3)], [])
+
+            # Engine (still e1) writes 30 at the SAME 1010 ms (applied).
+            code, _ = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 30}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200
+            src.sink.on_operations(
+                [OperationInfo(seq=2, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS)])]
+            )
+
+            code, rec = await env.client.get("api/recording")
+            assert code == 200
+            RecordingResponse.model_validate(rec)
+            summary = rec["recording"]
+            assert summary["yaml"] is not None
+            assert summary["reason"] is None
+            assert len(summary["segments"]) == 1
+            assert summary["writes"] == 1
+            doc = yaml.safe_load(summary["yaml"])
+            assert doc["steps"] == [{"at_ms": 1010, "set": {"Engine.engine.throttle": 30.0}}]
 
     asyncio.run(main())
