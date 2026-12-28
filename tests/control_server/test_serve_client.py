@@ -2170,15 +2170,15 @@ class ServeClientTest(unittest.TestCase):
             ) as run_bad:
                 res_bad = run_bad.wait(timeout=scaled(60.0))
                 self.assertEqual(res_bad["result"], "usage", res_bad)
-                usage_findings = res_bad.get("findings") or ()
+                check_findings = (res_bad.get("check") or {}).get("findings") or ()
                 self.assertTrue(
                     any(
                         f.get("severity") == "error"
                         and f.get("code") == "usage"
                         and f.get("message") == 'run: "peer" cannot be combined with a static scenario'
-                        for f in usage_findings
+                        for f in check_findings
                     ),
-                    usage_findings,
+                    res_bad,
                 )
 
             # Normal full launch (no peer=) still starts both Engine and Dashboard on the same Serve.
