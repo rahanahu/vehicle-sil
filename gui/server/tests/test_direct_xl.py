@@ -45,6 +45,10 @@ class Child:
 @pytest.fixture
 def children(monkeypatch):
     # No OS calls for these in-memory children.
+    async def kill_bounded(proc, timeout_s):
+        return delivery.kill_tree(proc)
+
+    monkeypatch.setattr(delivery, "kill_tree_bounded", kill_bounded)
     monkeypatch.setattr(delivery, "kill_tree", lambda proc: False)
     monkeypatch.setattr(delivery, "os_process_gone", lambda proc: proc.returncode is not None)
     return []
@@ -315,3 +319,79 @@ def test_no_window_is_opt_in_for_eof_children(monkeypatch):
     asyncio.run(process.start(["child"], None))
     asyncio.run(process.start(["child"], None, no_window=True))
     assert flags == [0x200, 0x8000200]
+
+
+def test_cancel_before_supervisor_runs_releases_only_the_unstarted_attempt(children):
+    async def run():
+        owner = make_owner(children)
+        existing = asyncio.all_tasks()
+        first = owner.start(ROW, "child", A)
+        supervisor, = asyncio.all_tasks() - existing
+        supervisor.cancel()
+        end = await first.wait_closed(2)
+        assert end.released and end.terminal_reason == "never-spawned"
+        assert not children
+        batch = owner.reserve_bridge([A])
+        assert owner.settle_bridge(batch, unsent=True)
+        next_handle = owner.start(ROW, "child", A)
+        assert await next_handle.wait_ready(2)
+        assert not owner.request_stop(first.target)
+        children[0].finish()
+        assert (await next_handle.wait_closed(2)).released
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["_read_stdout", "_read_stderr", "wait_exit", "cancel_exit", None])
+def test_manual_retry_after_failed_kill_with_or_without_exit_observer(children, monkeypatch, failure):
+    async def run():
+        owner = make_owner(children, kill_wait_s=0.01)
+        kills = []
+
+        def kill(proc):
+            if proc.returncode is not None:
+                return False
+            kills.append(proc)
+            if len(kills) == 1:
+                return False
+            proc.finish(-9)
+            return True
+
+        monkeypatch.setattr(delivery, "kill_tree", kill)
+        loop = asyncio.get_running_loop()
+        original = loop.get_task_factory()
+        injected = []
+
+        def factory(loop, coro, **kwargs):
+            name = coro.cr_code.co_name
+            if name == failure:
+                injected.append(name)
+                raise RuntimeError("child monitor unavailable")
+            task = asyncio.Task(coro, loop=loop, **kwargs)
+            if name == "wait_exit" and failure == "cancel_exit":
+                injected.append(name)
+                task.cancel()
+            return task
+
+        loop.set_task_factory(factory)
+        try:
+            handle = owner.start(ROW, "child", A)
+            if failure is None:
+                assert await handle.wait_ready(2)
+                owner.begin_stop(handle.target, hurry_grace_s=0)
+            assert (await owner.observe(handle.target, timeout_s=2)).release == "remaining"
+        finally:
+            loop.set_task_factory(original)
+        assert len(injected) == int(failure is not None)
+        assert len(kills) == 1 and handle.snapshot().allowed_stop
+        with pytest.raises(Refused):
+            owner.reserve_bridge([A, B])
+        stop = await owner.begin_stop(handle.target, hurry_grace_s=0).wait(2)
+        assert len(kills) == 2 and stop.release == "released"
+        assert not owner.reserved_channels()
+        retry = owner.start(ROW, "child", A)
+        assert await retry.wait_ready(2)
+        children[1].finish()
+        assert (await retry.wait_closed(2)).released
+
+    asyncio.run(run())

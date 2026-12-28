@@ -501,15 +501,21 @@ class DirectXlOwner:
             stop_grace_s=eff_grace, kill_wait_s=eff_kill, output_grace_s=eff_out, use_stdin_eof_stop=eff_eof,
         )
         self._records_by_target[target_id] = record
+
+        def retire_unstarted() -> None:
+            # Cancellation before the coroutine's first turn skips its finally block.
+            if (not record.spawn_started and not record.released
+                    and self._records_by_target.get(target_id) is record):
+                record.stop_reason = record.stop_reason or "monitor-unavailable"
+                self._retire_never_spawned(record)
+                self._finalize_and_release(record)
+
         try:
             record.task = _schedule(self._supervise(record, argv))
         except BaseException:
-            # Registration failed before dispatch. A nested start may already own another record.
-            if not record.spawn_started and not record.released:
-                record.stop_reason = record.stop_reason or "monitor-registration-failed"
-                self._retire_never_spawned(record)
-                self._finalize_and_release(record)
+            retire_unstarted()
             raise
+        record.task.add_done_callback(lambda _: retire_unstarted())
         self._safe_notify_state_changed()
         return DirectXlAccepted(self, record)
 
@@ -544,7 +550,12 @@ class DirectXlOwner:
         if shutdown_deadline is not None and (record.shutdown_deadline is None or shutdown_deadline < record.shutdown_deadline):
             record.shutdown_deadline, timing_updated = shutdown_deadline, True
         if record.escalation_exhausted and not record.released and not record.proc_exited():
-            record.escalation_exhausted = False
+            if record.terminal_reason == "reader-error":
+                # The supervisor may be waiting for exit itself, with no separate task to wake.
+                self._apply_kill_all_to_record(record)
+                record.escalation_exhausted = not record.proc_exited()
+            else:
+                record.escalation_exhausted = False
             self._notify_record(record, external=notify)
             return True
         if record.stop_reason is not None or record.proc_exited():
@@ -921,6 +932,11 @@ class DirectXlOwner:
                     self._deliver_cooperative_stop(record, proc)
                 await self._escalate_until_exit(record, proc, exit_task)
 
+            if not delivery.has_exited(proc) and exit_task.done():
+                # The observer can fail or be cancelled without the process having exited.
+                self._latch_internal_stop(record, "reader-error", error="exit monitor ended before child exit")
+                self._deliver_cooperative_stop(record, proc)
+                return
             record.exit_code, record.escalation_exhausted = await exit_task, False
             self._reconcile_force_kill(record)
             _pulse(record)
