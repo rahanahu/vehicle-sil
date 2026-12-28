@@ -490,6 +490,21 @@ public:
     /// Called when a step begins (status Running) and when it is decided (Passed, Failed, Skipped).
     using OnStep = std::function<void(const ScenarioStepRun& step)>;
 
+    /// Targeted virtual-time settle request returned by `tick_begin(p)` (and optionally by
+    /// `tick_after_settle(p, &next_settle)` when chained checks open at `<= p`) before any write
+    /// in `(p, p + tick]` is handed to `ScenarioPort::write()`.
+    struct SettleRequest
+    {
+        std::vector<std::size_t> participants{};   ///< Scenario::participants indices to wait_settled at p
+        std::vector<std::uint64_t> write_tickets{}; ///< sent_ tickets with applied_step(w) <= p to wait_done
+        bool can = false;                           ///< CanWatch at <= p gating a write in (p, p + tick]
+
+        [[nodiscard]] bool needed() const noexcept
+        {
+            return !participants.empty() || !write_tickets.empty() || can;
+        }
+    };
+
     /// `scenario`, `port` and `record` (may be null) must outlive the engine. `tick` > 0.
     /// `record_after_fail`: optional positive virtual-time window to keep recording samples into
     /// `record` after a normal assertion or wait-timeout failure (no writes or steps execute).
@@ -528,6 +543,28 @@ public:
     /// `expect_can` evaluation during `observe()` (never coalesced by timestamp).
     void can_observation(CanObservation obs);
     bool tick(SimTime p);
+    /// Phase 1 of targeted-settle tick at controller step `p`.
+    /// Runs `< p` judgment/observation/issuance; when `phase_ == Running`, a write is due in
+    /// `(p, p + tick]`, and an undecided check at `<= p` exists, returns a non-empty
+    /// `SettleRequest` without calling `submit()`. Otherwise submits immediately and returns
+    /// `std::nullopt` (zero extra waits; caller checks `over()`).
+    /// Pass `allow_can_settle = false` when the caller has no bus-level CAN step barrier at `p`
+    /// (keeping CAN observation/closure strictly `< p` while still settling control-agent peers
+    /// and write tickets at `p`).
+    [[nodiscard]] std::optional<SettleRequest> tick_begin(SimTime p, bool allow_can_settle = true);
+    /// Phase 2 of targeted-settle tick at controller step `p`, called after `tick_begin(p)` (or a
+    /// previous `tick_after_settle(p, &next_settle)`) returned a `SettleRequest` and the caller
+    /// settled those peers/tickets and drained `<= p` samples and CAN observations.
+    /// When `settled_participants` is non-null, only the participant indices present in
+    /// `*settled_participants` are marked settled at `p`; any requested participant omitted from
+    /// `*settled_participants` (e.g. a peer without a step-completion barrier at `p`) is recorded
+    /// as unsettleable for tick `p` so its observations stay strictly `< p`. When null, every
+    /// participant in the request is marked settled.
+    /// When `next_settle` is non-null and passing a check at `p` opens another unsettled check at
+    /// `<= p` before a write in `(p, p + tick]`, populates `*next_settle` and returns `false`
+    /// without calling `submit()`. Returns `true` once the scenario is over.
+    bool tick_after_settle(SimTime p, SettleRequest* next_settle = nullptr,
+                           const std::vector<std::size_t>* settled_participants = nullptr);
     void stopped_at(SimTime p);
     void cut_short();
     /// The simulation ended because a participant failed: a scenario that failed (possibly of
@@ -715,10 +752,17 @@ private:
     [[nodiscard]] SimTime applied_step(const Write& write) const;
     [[nodiscard]] bool can_settle_at(SimTime p) const;
     void settle_at(SimTime p);
-    void judge(SimTime p);
+    [[nodiscard]] bool has_write_in_window(SimTime from_exclusive, SimTime to_inclusive) const;
+    [[nodiscard]] SettleRequest collect_settle_request(SimTime p) const;
+    [[nodiscard]] bool watch_participants_settled(const Watch& watch) const noexcept;
+    [[nodiscard]] static bool watch_participants_in_mask(const Scenario& scenario, const Watch& watch,
+                                                         const std::vector<bool>& mask) noexcept;
+    [[nodiscard]] std::vector<bool> consumable_participants_at(SimTime p) const;
+    [[nodiscard]] bool has_settled_ready_watch_at(SimTime p) const;
+    void judge(SimTime p, bool inclusive = false);
     void judge_write(const Write& write, const std::optional<control::OperationResult>& result, SimTime p);
-    void observe(SimTime p, bool final_boundary = false);
-    void observe_extra(SimTime p);
+    void observe(SimTime p, bool final_boundary = false, bool inclusive_p = false);
+    void observe_extra(SimTime p, bool inclusive_p = false);
     void observe_tail(std::optional<SimTime> before_exclusive, SimTime max_inclusive);
     void record_tail_sample(std::size_t participant, bool extra_only, const control::Snapshot& sample, SimTime max_inclusive);
     void evaluate(Watch& watch, SimTime t);
@@ -793,6 +837,13 @@ private:
     std::optional<SimTime> tail_end_{};
     std::optional<SimTime> tail_last_seen_{};
     SimTime now_{};                  ///< the tick being handled
+    bool settled_at_now_ = false;
+    bool pending_settle_ = false;
+    bool allow_can_settle_at_p_ = true;
+    bool settled_can_at_p_ = false;
+    std::vector<bool> settled_participants_at_p_;
+    std::vector<bool> unsettleable_participants_at_p_;
+    SettleRequest last_settle_req_{};
     std::vector<bool> participants_read_; ///< participants whose samples scenario conditions or motions read
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
