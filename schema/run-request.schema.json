@@ -74,6 +74,18 @@
       "description": "Where each network is connected outside the simulation, by the network's name (--connect). --connect <network>=<target> replaces the target of that network, and --connect <network>=none takes it away for one run. A network that the configuration does not have is left out with the note connect-network-unused (one file serves several configurations).",
       "examples": [{ "ETH_EXT": "enp3s0", "CAN1": "physical:1" }]
     },
+    "expect_xl": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      },
+      "description": "Pin every Vector XL connection by network to [hw_type, hw_index, serial, hw_channel] from the channel list. Each channel may be used only once."
+    },
     "time_policy": {
       "enum": ["realtime", "free"],
       "description": "The time of a run that is connected outside the simulation (--time-policy). realtime (the default): it goes at speed 1. free: the speed and the time can be changed; everyone who uses this file then runs without that guard, and the notes of such a run name this file."

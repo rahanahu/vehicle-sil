@@ -8,7 +8,10 @@
 #include "vehicle_sil/config/detail/yaml_reader.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,7 +21,7 @@ namespace {
 
 const std::vector<std::string> kKeys{"vehicle_sil_run_request", "variant",      "params",      "scenario",
                                      "case",                    "disable",      "enable",      "manual",
-                                     "connect",                 "time_policy",  "speed",       "start_paused",
+                                     "connect",                 "expect_xl",    "time_policy",  "speed", "start_paused",
                                      "strict",                  "stop_at_ms",   "late_tolerance_ms", "after_scenario",
                                      "record",                  "record_after_fail_ms", "record_events", "record_can",
                                      "can_max_bytes",           "allow_scenarios",      "samples",       "faults"};
@@ -34,6 +37,7 @@ public:
         RunIntent& intent = out.intent;
         const ryml::id_type root = doc().root();
         bool version = false;
+        ryml::id_type expectations = ryml::NONE;
         std::vector<config::ParamValue> file_params;
         std::vector<config::ParamValue> cli_params;
         std::map<std::string, std::size_t> seen;
@@ -108,6 +112,10 @@ public:
             else if (key == "connect")
             {
                 connect(child, intent.connect);
+            }
+            else if (key == "expect_xl")
+            {
+                expectations = child; // bind by network after reading connect, in either key order
             }
             else if (key == "time_policy")
             {
@@ -245,6 +253,10 @@ public:
             {
                 out.fields.push_back(key);
             }
+        }
+        if (expectations != ryml::NONE)
+        {
+            expect_xl(expectations, intent.connect);
         }
         if (!version && require_version)
         {
@@ -464,6 +476,68 @@ private:
             config::ConnectRequest& request = out.emplace_back();
             request.network = network;
             request.target = config::detail::to_string(tree().val(child));
+        }
+    }
+
+    void expect_xl(ryml::id_type node, std::vector<config::ConnectRequest>& requests)
+    {
+        if (!tree().is_map(node) || tree().first_child(node) == ryml::NONE)
+        {
+            error("value", doc().line(node), "expect_xl must map each Vector XL network to four integers");
+            return;
+        }
+        std::map<std::string, std::size_t> seen;
+        for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+        {
+            const std::string network = config::detail::to_string(tree().key(child));
+            if (!first_occurrence(seen, network, child, "expect_xl: "))
+            {
+                continue;
+            }
+            auto request = std::find_if(requests.begin(), requests.end(),
+                                        [&](const auto& r) { return r.network == network; });
+            if (request == requests.end())
+            {
+                error("value", doc().line(child), "expect_xl: no connect target for " + network);
+                continue;
+            }
+            config::XlExpectation values{};
+            std::size_t count = 0;
+            if (tree().is_seq(child))
+            {
+                for (auto item = tree().first_child(child); item != ryml::NONE; item = tree().next_sibling(item))
+                {
+                    std::int64_t value = 0;
+                    if (count == values.size() || !plain_integer(item, value) || value < 0 ||
+                        value > std::numeric_limits<std::uint32_t>::max())
+                    {
+                        error("value", doc().line(item), "expect_xl: expected four unsigned 32-bit integers for " + network);
+                        return;
+                    }
+                    values[count++] = static_cast<std::uint32_t>(value);
+                }
+            }
+            if (count != values.size())
+            {
+                error("value", doc().line(child), "expect_xl: expected [hw_type, hw_index, serial, hw_channel] for " + network);
+                return;
+            }
+            request->expect_xl = values;
+        }
+        std::set<std::string> selectors;
+        std::set<std::pair<bool, config::XlExpectation>> channels;
+        for (const auto& request : requests)
+        {
+            const auto key = config::connect_device_key(config::NetworkKind::Can, request.target);
+            if (key.starts_with("xl:") != request.expect_xl.has_value())
+            {
+                error("value", doc().line(node), "expect_xl must cover exactly the XL connections: check " + request.network);
+            }
+            else if (request.expect_xl && (!selectors.insert(key).second ||
+                     !channels.emplace(key.starts_with("xl:virtual:"), *request.expect_xl).second))
+            {
+                error("value", doc().line(node), "expect_xl: duplicate XL channel for " + request.network);
+            }
         }
     }
 

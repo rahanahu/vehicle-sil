@@ -76,6 +76,21 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
     const std::string scenario = origin.named("scenario", "--scenario", "scenario");
     const std::string paused = origin.named("start_paused", "--start-paused", "start_paused");
     std::vector<config::Finding> out = validate_timing(request);
+    if (std::any_of(intent.connect.begin(), intent.connect.end(), [](const auto& r) { return r.expect_xl.has_value(); }))
+    {
+        for (const auto& r : intent.connect)
+        {
+            if (r.expect_xl && std::count_if(intent.connect.begin(), intent.connect.end(),
+                                             [&](const auto& other) { return other.network == r.network; }) > 1)
+            {
+                out.push_back(usage("--connect cannot override the expect_xl selection for " + r.network));
+            }
+            else if (!r.expect_xl && config::connect_device_key(config::NetworkKind::Can, r.target).starts_with("xl:"))
+            {
+                out.push_back(usage("expect_xl is missing the XL connection for " + r.network));
+            }
+        }
+    }
     // A test takes the scenarios of its own list: a parameter is for each of them.
     // The params of a request file wait for a run with a scenario: one file serves runs with and without.
     const bool typed = std::any_of(intent.params.begin(), intent.params.end(),
@@ -333,7 +348,8 @@ std::vector<config::ConnectRequest> merge_connect(std::span<const config::Connec
     {
         const bool given = std::any_of(arguments.begin(), arguments.end(),
                                        [&](const config::ConnectRequest& a) { return a.network == written.network; });
-        if (given || written.target == config::kNoTarget)
+        // Keep both sides of a conflict so validate_request can refuse a lost XL selection.
+        if ((given && !written.expect_xl) || written.target == config::kNoTarget)
         {
             continue;
         }

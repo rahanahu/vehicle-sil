@@ -399,6 +399,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `enable` | A list of participant names | `--enable` |
 | `manual` | A list of participant names | `--manual` |
 | `connect` | A mapping of network names to targets. A target is written as `--connect` takes it; `"none"` is the same as not writing the network. | `--connect` |
+| `expect_xl` | Optional mapping of every Vector XL network in `connect` to the selected channel's `[hw_type, hw_index, serial, hw_channel]` (four unsigned 32-bit integers, including serial 0). Each network must exist and use a distinct channel. The bridge checks this identity before opening the port. With this mapping, `--connect` cannot replace a pinned target or add another XL target. | — |
 | `time_policy` | `"realtime"` or `"free"` | `--time-policy` |
 | `speed` | A number from 0.000001 to 1000000, or `"max"` | `--speed` |
 | `start_paused` | `true` or `false`. `run` also needs `--stdin-commands` or `--control`, a way to go on. | `--start-paused[=true\|false]` |

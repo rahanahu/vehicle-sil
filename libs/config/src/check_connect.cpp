@@ -517,6 +517,12 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         NetworkOutside outside;
         outside.network = network->name;
         const ConnectTarget read = read_connect_target(network->kind, request->target, os);
+        if (request->expect_xl && (network->kind != NetworkKind::Can || read.backend != "xl"))
+        {
+            add(Severity::Error, "connect-target", network->line, prefix + "expect_xl requires a Vector XL CAN target",
+                "", network->name);
+            continue;
+        }
         outside.tool = std::string(bridge_tool(network->kind, read.backend));
         outside.target = request->target;
         outside.participant = bridge_participant(network->name);
@@ -613,6 +619,13 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         if (out.findings.size() == before && passKnown)
         {
             outside.arguments = bridgeArguments;
+            if (request->expect_xl)
+            {
+                const auto& [type, index, serial, channel] = *request->expect_xl;
+                outside.arguments->push_back("--expect-xl");
+                outside.arguments->push_back(std::to_string(type) + "," + std::to_string(index) + "," +
+                                             std::to_string(serial) + "," + std::to_string(channel));
+            }
         }
         const std::size_t outsideIndex = out.outside.size();
         out.outside.push_back(std::move(outside));
@@ -717,6 +730,16 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                                 "", entry.network->name);
                             continue;
                         }
+                        const auto& id = it->second;
+                        if (entry.request->expect_xl &&
+                            *entry.request->expect_xl != XlExpectation{id.hw_type, id.hw_index, id.serial, id.hw_channel})
+                        {
+                            resolution_ok = false;
+                            add(Severity::Error, "connect-target", entry.network->line,
+                                "network '" + entry.network->name + "': Vector XL channel changed since selection: "
+                                "list the current channels and select again", "", entry.network->name);
+                            continue;
+                        }
                         const std::size_t tuple_matches = static_cast<std::size_t>(std::count_if(
                             resolution.channels.begin(), resolution.channels.end(),
                             [&](const XlVirtualChannelIdentity& candidate) {
@@ -750,7 +773,7 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                     const XlVirtualChannelIdentity& id = xl_virtual_by_number.at(entry.number);
                     NetworkOutside& outside = out.outside[entry.outside_index];
                     outside.resolved_device = id.bus_scope();
-                    if (outside.arguments)
+                    if (outside.arguments && !entry.request->expect_xl)
                     {
                         outside.arguments->push_back("--expect-xl");
                         outside.arguments->push_back(id.expect_xl_argument());
