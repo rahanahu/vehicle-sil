@@ -639,6 +639,9 @@ struct ServerOptions
     /// Operator name designated by the launcher for local peer definitions in this run only.
     /// Empty means no designation. This is never a bearer token.
     std::string gui_operator{};
+    /// Optional read-only availability check for Ping. Leave unset unless this
+    /// backend supports local definitions. StartPeer always checks admission anew.
+    std::function<bool()> local_peer_start_available{};
 };
 
 class SimulationMonitor;

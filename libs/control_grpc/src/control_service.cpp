@@ -286,9 +286,27 @@ public:
                             "cannot " + std::string(call.rule->what) + ": " + refusal.message);
     }
 
+    bool local_peer_start_available(const Call& call) const
+    {
+        if (!options_.local_peer_start_available || options_.observe_only || stopping_.load() ||
+            !auth_.allows_local_peer(call.who, options_.gui_operator, options_.run, call.context->client_metadata()))
+        {
+            return false;
+        }
+        try
+        {
+            return (!options_.write_refusal || !options_.write_refusal()) && options_.local_peer_start_available();
+        }
+        catch (...)
+        {
+            // An unavailable backend must not prevent ordinary Ping discovery.
+            return false;
+        }
+    }
+
     grpc::Status Ping(grpc::ServerContext* context, const v1::PingRequest* request, v1::PingReply* reply) override
     {
-        return guarded(context, "Ping", [&](const Call&) -> grpc::Status {
+        return guarded(context, "Ping", [&](const Call& call) -> grpc::Status {
             reply->set_text(request->text());
             reply->set_server_version("vehicle-sil control v1");
             reply->set_vehicle_sil(vehicle_sil::version());
@@ -297,6 +315,10 @@ public:
             if (options_.peer_control != nullptr)
             {
                 reply->add_features("peer-control-v1");
+                if (local_peer_start_available(call))
+                {
+                    reply->add_features("local-peer-start-v1");
+                }
             }
             return grpc::Status::OK;
         });

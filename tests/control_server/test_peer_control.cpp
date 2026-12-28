@@ -227,6 +227,87 @@ TEST_CASE(control_server_peer_control_local_definition_requires_designated_opera
     CHECK_EQ(pc->start_calls.load(), 2);
 }
 
+TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each_time)
+{
+    constexpr const char* sdk = "sdk-operator-token-0123456789";
+    auto pc = std::make_shared<ScriptedPeerControl>();
+    control_grpc::ServerOptions options;
+    options.monitor_period = 0ms;
+    options.peer_control = pc;
+    options.run = "R";
+    options.gui_operator = "gui";
+    options.security.credentials = {{"gui", kOperator, Role::Operator}, {"sdk", sdk, Role::Operator},
+                                    {"admin", kAdmin, Role::Admin}};
+    std::atomic<int> probes{0};
+    std::atomic<bool> writable{true};
+    std::atomic<bool> attached{true};
+    std::atomic<bool> unavailable{false};
+    options.write_refusal = [&]() -> std::optional<control_grpc::WriteRefusal> {
+        ++probes;
+        if (!writable)
+        {
+            return control_grpc::WriteRefusal{"scenario-running", "scenario active"};
+        }
+        return std::nullopt;
+    };
+    const auto ping = [](auto& stub, const char* token, const char* run) {
+        grpc::ClientContext ctx;
+        prepare(ctx, token, run);
+        v1::PingReply reply;
+        CHECK(stub->Ping(&ctx, v1::PingRequest{}, &reply).ok());
+        CHECK(reply.run() == "R");
+        const auto& features = reply.features();
+        CHECK(std::find(features.begin(), features.end(), "peer-control-v1") != features.end());
+        return std::find(features.begin(), features.end(), "local-peer-start-v1") != features.end();
+    };
+    const auto connect = [](const control_grpc::ControlServer& server) {
+        return v1::ControlService::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()),
+                                                             grpc::InsecureChannelCredentials()));
+    };
+    {
+        control_grpc::ControlServer server(options);
+        auto stub = connect(server);
+        CHECK(!ping(stub, kOperator, "R"));
+    }
+    options.local_peer_start_available = [&] {
+        if (unavailable)
+        {
+            throw std::runtime_error("backend unavailable");
+        }
+        return attached.load();
+    };
+    {
+        auto read_only = options;
+        read_only.observe_only = control_grpc::ObserveOnly{"read-only", "read only"};
+        control_grpc::ControlServer server(std::move(read_only));
+        auto stub = connect(server);
+        CHECK(!ping(stub, kOperator, "R"));
+    }
+    control_grpc::ControlServer server(std::move(options));
+    auto stub = connect(server);
+    CHECK(!ping(stub, kOperator, "old"));
+    CHECK(!ping(stub, kOperator, nullptr));
+    CHECK(!ping(stub, sdk, "R"));
+    CHECK(!ping(stub, kAdmin, "R"));
+    CHECK_EQ(probes.load(), 0);
+    CHECK(ping(stub, kOperator, "R"));
+    writable = false;
+    grpc::ClientContext ctx;
+    prepare(ctx, kOperator, "R");
+    v1::StartPeerReply reply;
+    CHECK(stub->StartPeer(&ctx, local_start(), &reply).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(!ping(stub, kOperator, "R"));
+    writable = true;
+    attached = false;
+    CHECK(!ping(stub, kOperator, "R"));
+    attached = true;
+    unavailable = true;
+    CHECK(!ping(stub, kOperator, "R"));
+    unavailable = false;
+    CHECK(ping(stub, kOperator, "R"));
+    CHECK_EQ(pc->start_calls.load(), 0);
+}
+
 TEST_CASE(control_server_peer_control_features_and_unavailable_surface)
 {
     // Without peer_control: Ping omits "peer-control-v1"; StartPeer/StopPeer fail with
