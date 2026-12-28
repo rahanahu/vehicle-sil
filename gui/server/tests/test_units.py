@@ -1369,7 +1369,7 @@ def test_a_cancelled_command_is_killed_with_its_children(tmp_path: Path) -> None
     assert wait_until(lambda: not alive(parent) and not alive(child), 5)
 
 
-def test_kill_tree_windows_bounded_taskkill_fallback_and_skip_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_kill_tree_windows_bounded_taskkill_fallback_and_error_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
     import subprocess
 
     monkeypatch.setattr(process, "WINDOWS", True)
@@ -1400,7 +1400,7 @@ def test_kill_tree_windows_bounded_taskkill_fallback_and_skip_cases(monkeypatch:
     assert run_calls == []
     assert exited.kill_calls == 0
 
-    # 2. taskkill succeeds (rc == 0): uses KILL_WAIT_S timeout and skips redundant proc.kill().
+    # 2. taskkill succeeds (rc == 0) while returncode is still None: uses KILL_WAIT_S timeout and keeps direct kill.
     run_calls.clear()
 
     def taskkill_ok(argv, **kwargs):
@@ -1418,12 +1418,13 @@ def test_kill_tree_windows_bounded_taskkill_fallback_and_skip_cases(monkeypatch:
     assert kwargs["stderr"] is subprocess.DEVNULL
     assert kwargs["timeout"] == 1.25
     assert kwargs["check"] is False
-    assert ok_proc.kill_calls == 0
+    assert ok_proc.kill_calls == 1
 
-    # 3. taskkill timeout, launch failure (OSError), or non-zero rc while still running: falls back to proc.kill().
+    # 3. taskkill timeout, launch failure (FileNotFoundError / OSError), or non-zero rc: falls back to proc.kill().
     for outcome in (
         subprocess.TimeoutExpired(["taskkill"], 1.25),
         FileNotFoundError("taskkill"),
+        OSError("spawn failed"),
         subprocess.CompletedProcess(["taskkill"], 128),
     ):
         def make_run(result):
@@ -1439,10 +1440,11 @@ def test_kill_tree_windows_bounded_taskkill_fallback_and_skip_cases(monkeypatch:
         assert process.kill_tree(proc) is None
         assert proc.kill_calls == 1
 
-    # 4. Exit race during taskkill (returncode observed before fallback): skips proc.kill().
+    # 4. Exit race during taskkill (returncode observed before direct kill): skips proc.kill().
     for outcome in (
+        subprocess.CompletedProcess(["taskkill"], 0),
         subprocess.TimeoutExpired(["taskkill"], 1.25),
-        FileNotFoundError("taskkill"),
+        OSError("spawn failed"),
         subprocess.CompletedProcess(["taskkill"], 128),
     ):
         raced = FakeProc(4350)
@@ -1459,16 +1461,33 @@ def test_kill_tree_windows_bounded_taskkill_fallback_and_skip_cases(monkeypatch:
         assert process.kill_tree(raced) is None
         assert raced.kill_calls == 0
 
-    # 5. Exit race inside fallback proc.kill() (ProcessLookupError / PermissionError / OSError): suppressed cleanly.
-    monkeypatch.setattr(
-        process.subprocess,
-        "run",
-        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 128),
-    )
-    for exc in (ProcessLookupError("gone"), PermissionError("WinError 5"), OSError("closed")):
-        raced_kill = FakeProc(4400, kill_exc=exc)
-        assert process.kill_tree(raced_kill) is None
-        assert raced_kill.kill_calls == 1
+    # 5. Direct proc.kill() suppresses only ProcessLookupError; PermissionError and other OSError propagate.
+    for outcome in (
+        subprocess.CompletedProcess(["taskkill"], 0),
+        subprocess.TimeoutExpired(["taskkill"], 1.25),
+        subprocess.CompletedProcess(["taskkill"], 128),
+    ):
+        def make_outcome_run(result):
+            def _run(argv, **kwargs):
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return _run
+
+        monkeypatch.setattr(process.subprocess, "run", make_outcome_run(outcome))
+        gone = FakeProc(4400, kill_exc=ProcessLookupError("gone"))
+        assert process.kill_tree(gone) is None
+        assert gone.kill_calls == 1
+
+        denied = FakeProc(4401, kill_exc=PermissionError("WinError 5"))
+        with pytest.raises(PermissionError, match="WinError 5"):
+            process.kill_tree(denied)
+        assert denied.kill_calls == 1
+
+        other_err = FakeProc(4402, kill_exc=OSError("handle error"))
+        with pytest.raises(OSError, match="handle error"):
+            process.kill_tree(other_err)
+        assert other_err.kill_calls == 1
 
 
 # ---------------------------------------------------------------- the launcher's version

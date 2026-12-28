@@ -280,19 +280,20 @@ def ask_to_stop(proc: asyncio.subprocess.Process) -> None:
 
 def kill_tree(proc: asyncio.subprocess.Process) -> None:
     """Best-effort force-kill of the child and what it started: SIGKILL to its process group,
-    or synchronous `taskkill /T /F` (with `timeout=KILL_WAIT_S`, falling back to `proc.kill()`) on Windows.
+    or synchronous `taskkill /T /F` (with `timeout=KILL_WAIT_S`) followed by `proc.kill()` on Windows.
     On POSIX it also works after the child has exited, as long as others of its group are left.
     On Windows, `KILL_WAIT_S` is the `subprocess.run` timeout passed to wait for `taskkill` (not a
     wall-clock upper-bound guarantee including `taskkill` launch or teardown overhead) and is separate
-    from any subsequent exit wait (such as `wait_bounded`); the direct `proc.kill()` fallback only
-    targets the direct child and does not guarantee descendant reaping, and this function does not
-    wait for or confirm process exit; callers confirm exit separately."""
+    from any subsequent exit wait (such as `wait_bounded`); if `taskkill` times out, fails to launch,
+    or exits non-zero, the direct `proc.kill()` fallback only targets the direct child (does not
+    guarantee descendant reaping). Only `ProcessLookupError` from `proc.kill()` is suppressed (other
+    `OSError` such as `PermissionError` propagates). Does not wait for or confirm process exit;
+    callers confirm exit separately."""
     if WINDOWS:
         if proc.returncode is not None:
             return
-        taskkill_ok = False
         try:
-            res = subprocess.run(
+            subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -300,13 +301,12 @@ def kill_tree(proc: asyncio.subprocess.Process) -> None:
                 timeout=KILL_WAIT_S,
                 check=False,
             )
-            taskkill_ok = res.returncode == 0
         except (subprocess.TimeoutExpired, OSError):
             pass
-        if not taskkill_ok and proc.returncode is None:
+        if proc.returncode is None:
             try:
                 proc.kill()
-            except OSError:
+            except ProcessLookupError:
                 pass
         return
     try:
