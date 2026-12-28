@@ -562,6 +562,21 @@ class KeptInputEntry(ContractModel):
     connection_id: NonNegInt
 
 
+class RecordingPeerGeneration(ContractModel):
+    generation: PosInt
+    incarnation: StrictStr
+
+
+class RecordingSegment(ContractModel):
+    index: NonNegInt
+    peers: dict[StrictStr, RecordingPeerGeneration]
+    writes: NonNegInt
+    omitted: NonNegInt
+    steps: NonNegInt
+    end_ms: AtMs | None
+    yaml: StrictStr | None
+
+
 class RecordingSummary(ContractModel):
     run_id: NonEmptyStr
     file: NonEmptyStr
@@ -576,6 +591,7 @@ class RecordingSummary(ContractModel):
     yaml: StrictStr | None
     directory: OmitNonEmptyStr = None
     kept_inputs: Annotated[dict[StrictStr, dict[StrictStr, KeptInputEntry]] | None, OmitOnly] = None
+    segments: Annotated[list[RecordingSegment] | None, OmitOnly] = None
 
 
 class RecordingResponse(ContractModel):

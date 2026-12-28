@@ -36,7 +36,7 @@ import asyncio
 import contextlib
 import logging
 import math
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
@@ -197,6 +197,11 @@ class Variables:
         self._operation_writes: dict[int, list[tuple[str, str, object]]] = {}  # bounded to retained operations
         self._kept_inputs: dict[str, dict[str, KeptInput]] = {}  # GUI-admitted writes retained across disconnects/limits
         self._pending_kept: dict[int, dict[str, _PendingKeptTarget]] = {}  # GUI writes still in `sent`
+        # Monotonic per-peer generation tracking (ignoring empty-incarnation placeholders) and run epoch.
+        self._peer_gen_counts: dict[str, int] = {}
+        self._peer_last_incarnation: dict[str, str] = {}
+        self._peer_incarnation_gens: dict[tuple[str, str], int] = {}
+        self._generation_epoch = 0
         self.time: TimeInfo | None = None  # as the source last told by itself (the values' time comes with a read)
         self.schema_version = 0
         self.state_version = 0  # counts the changes of the state
@@ -650,6 +655,18 @@ class Variables:
                 self._peer_limit_omitted.discard(info.name)
                 if prev_conn_id > 0 and info_conn_id != prev_conn_id:
                     self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), prev_conn_id)
+                if info.incarnation:
+                    prev_gen_inc = self._peer_last_incarnation.get(info.name)
+                    if prev_gen_inc is None:
+                        self._peer_gen_counts[info.name] = 1
+                        self._peer_last_incarnation[info.name] = info.incarnation
+                        self._peer_incarnation_gens[(info.name, info.incarnation)] = 1
+                    elif prev_gen_inc != info.incarnation:
+                        gen = self._peer_gen_counts.get(info.name, 0) + 1
+                        self._peer_gen_counts[info.name] = gen
+                        self._peer_last_incarnation[info.name] = info.incarnation
+                        self._peer_incarnation_gens[(info.name, info.incarnation)] = gen
+                        self._generation_epoch += 1
                 same_incarnation = was_existing and peer.incarnation == info.incarnation
                 if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
                     peer.sample, peer.decoded, peer.read = None, None, None
@@ -795,6 +812,45 @@ class Variables:
             {t.peer: t.status for t in op.targets},
             done=op.done,
         )
+
+    @property
+    def generation_epoch(self) -> int:
+        """Monotonic run-level generation epoch incremented whenever any peer launches a new incarnation."""
+        return self._generation_epoch
+
+    def peer_generation(self, peer: str, incarnation: str) -> int:
+        """Returns the 1-based generation number assigned to `(peer, incarnation)` in this run."""
+        if incarnation:
+            gen = self._peer_incarnation_gens.get((peer, incarnation))
+            if gen is not None:
+                return gen
+        return self._peer_gen_counts.get(peer, 1)
+
+    def capture_write_recording_context(
+        self,
+        writes: Sequence[tuple[str, str, object]],
+        targets: Mapping[str, tuple[str, int]],
+    ) -> tuple[dict[str, int], int, dict[tuple[str, str], list[dict] | None]]:
+        """Snapshots `(peer_generations, generation_epoch, write_enums)` at write dispatch time."""
+        peer_generations = {
+            peer_name: self.peer_generation(peer_name, inc)
+            for peer_name, (inc, _conn_id) in targets.items()
+        }
+        write_enums: dict[tuple[str, str], list[dict] | None] = {}
+        for peer_name, var_name, _ in writes:
+            key = (peer_name, var_name)
+            if key in write_enums:
+                continue
+            peer = self.peers.get(peer_name)
+            target_inc = targets.get(peer_name, ("", 0))[0]
+            if peer is not None and (not target_inc or peer.incarnation == target_inc):
+                meta = peer.index.get(var_name)
+                if meta is not None:
+                    if meta.get("type") == "enum" and isinstance(meta.get("enum"), list):
+                        write_enums[key] = [dict(item) for item in meta["enum"]]
+                    else:
+                        write_enums[key] = None
+        return peer_generations, self._generation_epoch, write_enums
 
     def kept_inputs_snapshot(self) -> dict[str, dict[str, dict[str, object]]]:
         """Returns a read-only snapshot of GUI-admitted retained inputs per peer and variable."""

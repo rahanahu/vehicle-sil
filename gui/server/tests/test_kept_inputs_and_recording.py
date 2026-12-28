@@ -1,4 +1,4 @@
-"""Focused tests for GUI retained inputs (`kept_inputs`) and exact-once pre-`seq` `unknown_writes`."""
+"""Focused tests for GUI retained inputs (`kept_inputs`), exact-once `unknown_writes`, and generation-separated recording."""
 
 from __future__ import annotations
 
@@ -11,13 +11,15 @@ import pytest
 import yaml
 from conftest import CONFIGS
 from fake_runtime import in_process_gui
+from test_peer_transitions import _WATCHDOG, _SpySink, _attach_source, _peer_update
 from test_step_coordinator import _StepSource, _emit_command, _emit_state, _setup_paused_run, _wait_for
 
+from pydantic import ValidationError
 from vehicle_sil_gui import control
 from vehicle_sil_gui.contracts import RecordingResponse
 from vehicle_sil_gui.recording import MAX_OPEN, MAX_WRITES, Recording
 from vehicle_sil_gui.run_state import build_recording_payload
-from vehicle_sil_gui.source import OperationInfo, PeerInfo, SourceError, TargetInfo, TimeInfo
+from vehicle_sil_gui.source import ListSample, OperationInfo, PeerInfo, SourceError, TargetInfo, TimeInfo
 from vehicle_sil_gui.variables import Limits, Rejected, Variables
 
 MS = 1_000_000
@@ -802,5 +804,323 @@ def test_step_and_read_kept_inputs_and_exact_once_unknown_writes(control_env) ->
             )
         assert (e_closed.value.status, e_closed.value.code) == (502, "write-failed")
         assert unknown_calls == 2
+
+    asyncio.run(main())
+
+
+def test_peer_generation_tracking_and_coalesced_transitions(control_env) -> None:
+    """Monotonic per-peer generation and run epoch survive reconnects/placeholders and track coalesced restarts."""
+    v = Variables("10", lambda _msgs: None)
+    assert v.generation_epoch == 0
+
+    # Initial peers get gen=1 without bumping generation_epoch.
+    v.on_peers([_schema_peer("Engine", "e1", 1), _schema_peer("Body", "b1", 1)], [])
+    v.on_synced()
+    assert v.peer_generation("Engine", "e1") == 1
+    assert v.peer_generation("Body", "b1") == 1
+    assert v.generation_epoch == 0
+
+    # Empty-incarnation placeholder, same-incarnation reconnect, simulation_state update, and on_lost -> on_synced
+    # must NOT increment peer generation or generation_epoch.
+    v.on_peers([PeerInfo("Engine", "", False, [], connection_id=0, has_agent=False)], [])
+    v.on_peers([_schema_peer("Engine", "e1", 2)], [])
+    v.on_peers(
+        [
+            PeerInfo(
+                "Engine",
+                "e1",
+                True,
+                [],
+                simulation_state="Paused",
+                connection_id=2,
+                has_agent=True,
+                schema_included=False,
+            )
+        ],
+        [],
+    )
+    v.on_lost("transient disconnect", False)
+    v.on_peers([_schema_peer("Engine", "e1", 3), _schema_peer("Body", "b1", 2)], [])
+    v.on_synced()
+    assert v.peer_generation("Engine", "e1") == 1
+    assert v.generation_epoch == 0
+
+    # Direct replacement increments gen_seq and generation_epoch.
+    v.on_peers([_schema_peer("Engine", "e2", 4)], [])
+    assert v.peer_generation("Engine", "e2") == 2
+    assert v.generation_epoch == 1
+
+    # Remove then re-add with new incarnation increments gen_seq and generation_epoch.
+    v.on_peers([], ["Engine"])
+    v.on_peers([_schema_peer("Engine", "e3", 5)], [])
+    assert v.peer_generation("Engine", "e3") == 3
+    assert v.generation_epoch == 2
+
+    # Coalesced schema_included=False transitions through GrpcSource._follow + _take (A1 -> B2 -> A3).
+    lib = control.load()
+    pb = lib.pb
+    v_coal = Variables("11", lambda _msgs: None)
+    sink = _SpySink(v_coal)
+    src = _attach_source(lib, sink)
+    try:
+        src._follow(
+            [
+                _peer_update(pb, "Engine", "A", 1),
+                pb.Update(initial_done=True),
+                _peer_update(pb, "Engine", "B", 2),
+                _peer_update(pb, "Engine", "A", 3),
+            ],
+            _WATCHDOG,
+        )
+        src._take()
+        assert v_coal.peer_generation("Engine", "B") == 2
+        assert v_coal.peer_generation("Engine", "A") == 3
+        assert v_coal.generation_epoch == 2
+    finally:
+        src._channel.close()
+
+
+def test_generation_separated_recording_same_ms_and_enum_fidelity() -> None:
+    """Writes across peer restarts never collide at identical applied_at_ms and preserve write-time enum metadata."""
+
+    async def main() -> None:
+        sources: list[_StepSource] = []
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append_source(sources)) as env:
+            run_id, inst, fake_run, src = await _setup_paused_run(
+                env,
+                sources,
+                paused_at_ms=1000,
+                holding=False,
+                time_epoch=1,
+            )
+            assert src.sink is not None
+            # Equip Engine gen 1 (`e1`) with throttle (real), mode (enum {off: 0, on: 1}), and code (integer).
+            gen1_vars = [
+                {"name": "engine.throttle", "type": "real", "role": "input", "min": 0.0, "max": 100.0},
+                {"name": "engine.mode", "type": "enum", "role": "input", "enum": [("off", 0), ("on", 1)]},
+                {"name": "engine.code", "type": "integer", "role": "input", "min": 0, "max": 10},
+                {"name": "engine.speed", "type": "real", "role": "output", "availability": "active"},
+            ]
+            src.sink.on_peers([_schema_peer("Engine", "e1", 1, variables=gen1_vars)], [])
+            src.samples["Engine"] = ListSample("e1", 1000 * MS, 1, [0.0, 0, 0, 800.0])
+
+            # Gen 1 write via POST /api/write applied at 1010 ms: throttle=24, mode=1 ("on"), code=1 (int).
+            code, w1 = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 24, "engine.mode": 1, "engine.code": 1}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200 and w1["operation"] == 1
+            src.sink.on_operations(
+                [
+                    OperationInfo(
+                        seq=1,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS, applied_writes=3)],
+                    )
+                ]
+            )
+
+            # Restart Engine to Gen 2 (`e2`, conn=2): renumber mode ({off: 1, on: 0}) and turn code into enum!
+            gen2_vars = [
+                {"name": "engine.throttle", "type": "real", "role": "input", "min": 0.0, "max": 100.0},
+                {"name": "engine.mode", "type": "enum", "role": "input", "enum": [("off", 1), ("on", 0)]},
+                {"name": "engine.code", "type": "enum", "role": "input", "enum": [("idle", 0), ("active", 1)]},
+                {"name": "engine.speed", "type": "real", "role": "output", "availability": "active"},
+            ]
+            src.sink.on_peers([_schema_peer("Engine", "e2", 2, variables=gen2_vars)], [])
+            src.samples["Engine"] = ListSample("e2", 1000 * MS, 1, [0.0, 0, 0, 800.0])
+
+            # Gen 2 write via POST /api/runs/{run_id}/step-and-read applied at the SAME 1010 ms:
+            # throttle=35, mode=1 ("off" in gen 2!), code="active".
+            step_task = asyncio.create_task(
+                env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "writes": {"Engine": {"engine.throttle": 35, "engine.mode": 1, "engine.code": "active"}},
+                        "targets": {"Engine": {"incarnation": "e2", "connection_id": 2}},
+                        "read": {"rpm": "Engine.engine.speed"},
+                    },
+                )
+            )
+            await _wait_for(lambda: len(fake_run.time_commands) == 1)
+            cmd_id = fake_run.time_commands[0]["id"]
+            _emit_command(fake_run, command="step", cmd_id=cmd_id, accepted=True, time_epoch=2, ms=10)
+            src.time = TimeInfo(1010 * MS, True, True, False, holding=False, time_epoch=2)
+            src.samples["Engine"] = ListSample("e2", 1010 * MS, 2, [35.0, 1, 1, 1150.0])
+            src.operations[2] = OperationInfo(
+                seq=2,
+                done=True,
+                targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS, applied_writes=3)],
+            )
+            src.sink.on_operations([src.operations[2]])
+            _emit_state(fake_run, rev=2, paused=True, paused_at_ms=1010, holding=False, time_epoch=2)
+            step_code, step_body = await step_task
+            assert step_code == 200, step_body
+
+            # Drop engine.mode in a Gen 3 schema (without applying any Gen 3 write) to verify old-gen fidelity even
+            # after the variable disappears from live peer schemas.
+            src.sink.on_peers(
+                [
+                    _schema_peer(
+                        "Engine",
+                        "e3",
+                        3,
+                        variables=[{"name": "engine.throttle", "type": "real", "role": "input", "min": 0.0, "max": 100.0}],
+                    )
+                ],
+                [],
+            )
+
+            # Mark ended_sim_ms so only the last segment receives finalized end_ms.
+            assert env.server.runs.current is not None
+            env.server.runs.current.session.ended_sim_ms = 2000
+
+            code, rec = await env.client.get("api/recording")
+            assert code == 200
+            RecordingResponse.model_validate(rec)
+            summary = rec["recording"]
+            assert summary["yaml"] is None
+            assert summary["reason"] == (
+                "writes were applied across multiple peer launch generations: "
+                "save each generation separately from segments"
+            )
+            assert summary["writes"] == 6
+            assert summary["steps"] == 2
+            assert summary["omitted"] == 0
+            assert summary["end_ms"] == 2000
+            segments = summary["segments"]
+            assert len(segments) == 2
+
+            seg0, seg1 = segments
+            assert seg0["index"] == 0
+            assert seg0["peers"] == {"Engine": {"generation": 1, "incarnation": "e1"}}
+            assert seg0["end_ms"] is None
+            doc0 = yaml.safe_load(seg0["yaml"])
+            assert doc0["vehicle_sil_scenario"] == 2
+            assert doc0["steps"] == [
+                {
+                    "at_ms": 1010,
+                    "set": {
+                        "Engine.engine.throttle": 24.0,
+                        "Engine.engine.mode": "on",
+                        "Engine.engine.code": 1,
+                    },
+                }
+            ]
+
+            assert seg1["index"] == 1
+            assert seg1["peers"] == {"Engine": {"generation": 2, "incarnation": "e2"}}
+            assert seg1["end_ms"] == 2000
+            doc1 = yaml.safe_load(seg1["yaml"])
+            assert doc1["vehicle_sil_scenario"] == 2
+            assert doc1["end_ms"] == 2000
+            assert doc1["steps"] == [
+                {
+                    "at_ms": 1010,
+                    "set": {
+                        "Engine.engine.throttle": 35.0,
+                        "Engine.engine.mode": "off",
+                        "Engine.engine.code": "active",
+                    },
+                }
+            ]
+
+    asyncio.run(main())
+
+
+def test_single_generation_with_cancelled_gen2_write_and_legacy_contract() -> None:
+    """Cancelled gen-2 write preserves single top-level yaml; legacy Recording omits segments and OmitOnly rejects null."""
+
+    async def main() -> None:
+        sources: list[_StepSource] = []
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append_source(sources)) as env:
+            run_id, inst, _fake_run, src = await _setup_paused_run(
+                env, sources, paused_at_ms=1000, holding=False, time_epoch=1
+            )
+            assert src.sink is not None
+
+            # Gen 1 write applied at 1010 ms.
+            code, _ = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 40}},
+                    "targets": {"Engine": {"incarnation": "e1", "connection_id": 1}},
+                },
+            )
+            assert code == 200
+            src.sink.on_operations(
+                [
+                    OperationInfo(
+                        seq=1,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * MS, applied_writes=1)],
+                    )
+                ]
+            )
+
+            # Restart Engine to Gen 2, queue 50, then cancel before apply -> still only 1 applied generation.
+            src.sink.on_peers(
+                [
+                    _schema_peer(
+                        "Engine",
+                        "e2",
+                        2,
+                        variables=[{"name": "engine.throttle", "type": "real", "role": "input", "min": 0.0, "max": 100.0}],
+                    )
+                ],
+                [],
+            )
+            code, _ = await env.client.post(
+                "api/write",
+                {
+                    "instance": inst,
+                    "run_id": run_id,
+                    "writes": {"Engine": {"engine.throttle": 50}},
+                    "targets": {"Engine": {"incarnation": "e2", "connection_id": 2}},
+                },
+            )
+            assert code == 200
+            src.sink.on_operations(
+                [OperationInfo(seq=2, done=True, targets=[TargetInfo(peer="Engine", status="cancelled")])]
+            )
+
+            code, rec = await env.client.get("api/recording")
+            assert code == 200
+            RecordingResponse.model_validate(rec)
+            summary = rec["recording"]
+            assert summary["yaml"] is not None
+            assert summary["reason"] is None
+            assert len(summary["segments"]) == 1
+            assert summary["yaml"] == summary["segments"][0]["yaml"]
+            assert summary["kept_inputs"]["Engine"]["engine.throttle"] == {
+                "value": 50.0,
+                "seq": 2,
+                "incarnation": "e2",
+                "connection_id": 2,
+            }
+
+        # Legacy untagged Recording omits `segments`, and OmitOnly rejects explicit None for `kept_inputs` / `segments`.
+        legacy = Recording()
+        legacy.wrote(
+            1,
+            [("Engine", "demand", 12.5)],
+            {"seq": 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": 500}}},
+        )
+        legacy_resp = {"recording": legacy.to_json("9", "sim.yaml", "ended", {}, end_ms=1000)}
+        RecordingResponse.model_validate(legacy_resp)
+        assert "segments" not in legacy_resp["recording"]
+        assert "kept_inputs" not in legacy_resp["recording"]
+        for omit_field in ("kept_inputs", "segments"):
+            with pytest.raises(ValidationError):
+                RecordingResponse.model_validate({"recording": {**legacy_resp["recording"], omit_field: None}})
 
     asyncio.run(main())

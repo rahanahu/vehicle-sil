@@ -789,7 +789,10 @@ class StepCoordinator:
                           phase="write", mutated=False)
         step.stage = "write"
 
+        rec_ctx = run.variables.capture_write_recording_context(parsed_writes, parsed_targets)
+
         def _before_dispatch() -> None:
+            nonlocal rec_ctx
             self._check_pre_step_interrupt(run, step, phase="write")
             if (
                 self._host.current is not run
@@ -804,6 +807,7 @@ class StepCoordinator:
                 self._fail_op(run, step, 504, "step-timeout",
                               f"step-and-read timed out after {timeout_ms} ms before submitting writes",
                               phase="write", mutated=False)
+            rec_ctx = run.variables.capture_write_recording_context(parsed_writes, parsed_targets)
             step.mutated = True
 
         def _on_wrote(seq: int) -> None:
@@ -813,6 +817,10 @@ class StepCoordinator:
                 parsed_writes,
                 run.variables.operations.get(seq),
                 requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
+                targets=parsed_targets,
+                peer_generations=rec_ctx[0],
+                generation_epoch=rec_ctx[1],
+                enums=rec_ctx[2],
             )
 
         assert step.stop_event is not None and step.shutdown_event is not None
