@@ -4,6 +4,7 @@ builders shared between `vehicle_sil_control` and `vehicle_sil_gui` (`python -S`
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,10 @@ TIME_COMMANDS: tuple[str, ...] = ("pause", "resume", "step", "run_until", "speed
 MAX_COMMAND_ID: int = 1 << 53
 MAX_ID: int = MAX_COMMAND_ID
 MAX_COMMAND_LINE: int = 64 * 1024
+PEER_NAME_MAX_BYTES: int = 256
+INITIAL_INPUTS_MAX_ENTRIES: int = 4096
+INT64_MIN: int = -(1 << 63)
+INT64_MAX: int = (1 << 63) - 1
 
 NO_CONNECTION: str = "none"
 
@@ -84,6 +89,67 @@ def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "partic
         if not exact:
             raise ValueError(f"{name} elements must be non-empty strings")
         out.append(exact)
+    return out
+
+
+def _validate_single_line_utf8_name(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str, got {type(value).__name__}")
+    exact = value if type(value) is str else str.__str__(value)
+    if not exact:
+        raise ValueError(f"{name} must be a non-empty string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in exact):
+        raise ValueError(f"{name} must be UTF-8 text on one line without control characters")
+    try:
+        encoded = exact.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{name} must be valid UTF-8 (no lone surrogates)") from exc
+    if len(encoded) > PEER_NAME_MAX_BYTES:
+        raise ValueError(f"{name} exceeds {PEER_NAME_MAX_BYTES} bytes (got {len(encoded)})")
+    return exact
+
+
+def validate_peer_name(value: Any, name: str = "peer") -> str:
+    """Validate a single-peer participant name (non-empty single-line UTF-8, `<= PEER_NAME_MAX_BYTES` bytes)."""
+    return _validate_single_line_utf8_name(value, name)
+
+
+def validate_initial_inputs(
+    values: Any,
+    name: str = "initial_inputs",
+) -> dict[str, Union[bool, int, float]]:
+    """Validate `initial_inputs` mapping (variable names to `bool`, signed 64-bit `int`, or finite `float`)."""
+    if not isinstance(values, Mapping):
+        raise TypeError(f"{name} must be a mapping, got {type(values).__name__}")
+    if len(values) > INITIAL_INPUTS_MAX_ENTRIES:
+        raise ValueError(f"{name} supports at most {INITIAL_INPUTS_MAX_ENTRIES} entries (got {len(values)})")
+    out: dict[str, Union[bool, int, float]] = {}
+    for raw_key, raw_value in values.items():
+        if len(out) >= INITIAL_INPUTS_MAX_ENTRIES:
+            raise ValueError(f"{name} supports at most {INITIAL_INPUTS_MAX_ENTRIES} entries")
+        key = _validate_single_line_utf8_name(raw_key, f"{name} key")
+        if key in out:
+            raise ValueError(f"{name} contains duplicate key {key!r} after string normalization")
+        if isinstance(raw_value, bool):
+            out[key] = bool(raw_value)
+        elif isinstance(raw_value, int):
+            exact_int = raw_value if type(raw_value) is int else int.__int__(raw_value)
+            if exact_int < INT64_MIN or exact_int > INT64_MAX:
+                raise ValueError(
+                    f"{name} value for {key!r} must be in signed 64-bit range [{INT64_MIN}, {INT64_MAX}], "
+                    f"got {exact_int}"
+                )
+            out[key] = exact_int
+        elif isinstance(raw_value, float):
+            exact_float = raw_value if type(raw_value) is float else float.__float__(raw_value)
+            if not math.isfinite(exact_float):
+                raise ValueError(f"{name} value for {key!r} must be finite, got {exact_float!r}")
+            out[key] = exact_float
+        else:
+            raise TypeError(
+                f"{name} value for {key!r} must be a bool, int, or finite float, "
+                f"got {type(raw_value).__name__}"
+            )
     return out
 
 
@@ -213,8 +279,12 @@ def serve_run_payload(
     command_id: int | None = None,
     *,
     intent: Mapping[str, Any] | None = None,
+    peer: str | None = None,
+    initial_inputs: Mapping[str, Union[bool, int, float]] | None = None,
 ) -> dict[str, Any]:
     """Builds the dict payload for an Events v4 `run` command."""
+    if initial_inputs is not None and peer is None:
+        raise ValueError("initial_inputs requires peer")
     payload: dict[str, Any] = {"command": "run"}
     if command_id is not None:
         payload["id"] = validate_command_id(command_id)
@@ -224,6 +294,10 @@ def serve_run_payload(
         payload["intent"] = dict(intent)
     if timeline is not None:
         payload["timeline"] = os.fspath(timeline)
+    if peer is not None:
+        payload["peer"] = validate_peer_name(peer)
+    if initial_inputs is not None:
+        payload["initial_inputs"] = validate_initial_inputs(initial_inputs)
     return payload
 
 
@@ -233,9 +307,18 @@ def serve_run_command(
     command_id: int | None = None,
     *,
     intent: Mapping[str, Any] | None = None,
+    peer: str | None = None,
+    initial_inputs: Mapping[str, Union[bool, int, float]] | None = None,
 ) -> bytes:
     """Builds the NDJSON `run` command written to `vehicle_sil_launch serve` stdin."""
-    payload = serve_run_payload(request, timeline, command_id, intent=intent)
+    payload = serve_run_payload(
+        request,
+        timeline,
+        command_id,
+        intent=intent,
+        peer=peer,
+        initial_inputs=initial_inputs,
+    )
     return encode_ndjson(payload) + b"\n"
 
 

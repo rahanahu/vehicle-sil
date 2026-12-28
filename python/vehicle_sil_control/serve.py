@@ -51,9 +51,11 @@ from .protocol import (
     serve_run_scenario_payload,
     stop_command_line,
     validate_command_id,
+    validate_initial_inputs,
     validate_ms_int,
     validate_ms_or_sim_time,
     validate_name_sequence,
+    validate_peer_name,
     validate_record_after_fail_ms,
     validate_samples,
     write_request_file,
@@ -2957,6 +2959,8 @@ class Serve:
         allow_scenarios: Optional[bool] = None,
         samples: Optional[Union[Literal["every_step"], Sequence[str]]] = None,
         timeline: Optional[Union[str, os.PathLike]] = None,
+        peer: Optional[str] = None,
+        initial_inputs: Optional[Mapping[str, Union[bool, int, float]]] = None,
         id: Optional[int] = None,
         timeout: float = 60.0,
     ) -> RunHandle:
@@ -2970,6 +2974,12 @@ class Serve:
         self._check_not_reader_thread("start()")
         timeout_val, deadline = _make_deadline(timeout)
         explicit_id = validate_command_id(id) if id is not None else None
+        if initial_inputs is not None and peer is None:
+            raise ValueError("initial_inputs requires peer")
+        valid_peer = validate_peer_name(peer) if peer is not None else None
+        valid_initial_inputs = (
+            validate_initial_inputs(initial_inputs) if initial_inputs is not None else None
+        )
         has_request = request is not None
         intent_dict = _build_run_intent(
             request=request,
@@ -3021,14 +3031,26 @@ class Serve:
         temp_request_path: Optional[str] = None
         if has_request:
             try:
-                wire = serve_run_command(request=request, timeline=timeline, command_id=cmd_id)
+                wire = serve_run_command(
+                    request=request,
+                    timeline=timeline,
+                    command_id=cmd_id,
+                    peer=valid_peer,
+                    initial_inputs=valid_initial_inputs,
+                )
             except (TypeError, ValueError) as exc:
                 raise ServeError(f"invalid command payload: {exc}") from exc
             if len(wire) - 1 > MAX_COMMAND_LINE:
                 raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
         elif intent_dict is not None:
             try:
-                wire = serve_run_command(timeline=timeline, command_id=cmd_id, intent=intent_dict)
+                wire = serve_run_command(
+                    timeline=timeline,
+                    command_id=cmd_id,
+                    intent=intent_dict,
+                    peer=valid_peer,
+                    initial_inputs=valid_initial_inputs,
+                )
             except (TypeError, ValueError) as exc:
                 raise ServeError(f"invalid command payload: {exc}") from exc
             if len(wire) - 1 > MAX_COMMAND_LINE:
@@ -3041,7 +3063,13 @@ class Serve:
                 with self._changed:
                     self._temp_files.add(temp_request_path)
                 try:
-                    wire = serve_run_command(request=temp_request_path, timeline=timeline, command_id=cmd_id)
+                    wire = serve_run_command(
+                        request=temp_request_path,
+                        timeline=timeline,
+                        command_id=cmd_id,
+                        peer=valid_peer,
+                        initial_inputs=valid_initial_inputs,
+                    )
                 except (TypeError, ValueError) as exc:
                     self._unlink_temp(temp_request_path)
                     raise ServeError(f"invalid command payload: {exc}") from exc
@@ -3050,7 +3078,12 @@ class Serve:
                     raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
         else:
             try:
-                wire = serve_run_command(timeline=timeline, command_id=cmd_id)
+                wire = serve_run_command(
+                    timeline=timeline,
+                    command_id=cmd_id,
+                    peer=valid_peer,
+                    initial_inputs=valid_initial_inputs,
+                )
             except (TypeError, ValueError) as exc:
                 raise ServeError(f"invalid command payload: {exc}") from exc
             if len(wire) - 1 > MAX_COMMAND_LINE:
