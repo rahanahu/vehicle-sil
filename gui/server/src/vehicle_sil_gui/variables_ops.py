@@ -6,6 +6,7 @@ Contains only deterministic functions with no asyncio or I/O.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 import math
 
 from pydantic import ValidationError
@@ -31,6 +32,70 @@ from .variables_state import (
     peer_rank,
     peer_schema_complete,
 )
+
+ADMITTED_TARGET_STATES = frozenset({"queued", "disconnected", "applied", "cancelled"})
+
+
+@dataclass(frozen=True, slots=True)
+class KeptInput:
+    """Latest GUI-admitted write retained for a `(peer, variable)` pair."""
+
+    value: object
+    seq: int
+    write_order: int
+    incarnation: str
+    connection_id: int
+    var_type: str
+    role: str
+    enum_items: tuple[tuple[str, int], ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingKeptItem:
+    write_order: int
+    name: str
+    value: object
+    var_type: str
+    role: str
+    enum_items: tuple[tuple[str, int], ...] | None
+
+
+@dataclass(slots=True)
+class _PendingKeptTarget:
+    incarnation: str
+    connection_id: int
+    items: list[_PendingKeptItem]
+
+
+def is_kept_input_compatible(
+    peer_name: str,
+    live_meta: dict | None,
+    *,
+    value: object,
+    var_type: str,
+    role: str,
+    enum_items: tuple[tuple[str, int], ...] | None,
+) -> bool:
+    """Returns True iff a retained write remains type-, role-, enum-, and range-compatible with `live_meta`."""
+    if live_meta is None or not var_type:
+        return False
+    if live_meta.get("type") != var_type:
+        return False
+    live_role = live_meta.get("role")
+    if live_role != role or live_role == "output" or not live_meta.get("writable"):
+        return False
+    if var_type == "enum":
+        live_enum = live_meta.get("enum")
+        if enum_items is None or not isinstance(live_enum, list):
+            return False
+        live_pairs = tuple((i["name"], i["value"]) for i in live_enum)
+        if len(live_pairs) != len(enum_items) or sorted(live_pairs) != sorted(enum_items):
+            return False
+    try:
+        check_value(peer_name, live_meta, value, {})
+    except Rejected:
+        return False
+    return True
 
 
 def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | int | float | str:
