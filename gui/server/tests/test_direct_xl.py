@@ -395,3 +395,124 @@ def test_manual_retry_after_failed_kill_with_or_without_exit_observer(children, 
         assert (await retry.wait_closed(2)).released
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation", ["wait", "stop"])
+def test_cancelled_before_spawn_does_not_settle_before_callback(children, operation):
+    async def run():
+        owner = make_owner(children)
+        before = asyncio.all_tasks()
+        handle = owner.start(ROW, "child", A)
+        supervisor, = asyncio.all_tasks() - before
+        supervisor.cancel()
+        await asyncio.sleep(0)  # Task is done, its retirement callback is still queued.
+        assert supervisor.done()
+        if operation == "wait":
+            assert (await handle.wait_closed(2)).released
+        else:
+            assert (await owner.stop(handle.target, timeout_s=2)).release == "released"
+        assert not children and owner.reserve_bridge([A]).keys == {A.channel_key}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["startup-timeout", "running", "during-reap", "late-exit"])
+def test_interrupted_observer_preserves_reason_and_manual_retry(children, monkeypatch, when):
+    async def run():
+        now = [0.0]
+        owner = make_owner(children, clock=lambda: now[0], kill_wait_s=0.01)
+        kills = []
+
+        def kill(proc):
+            if proc.returncode is not None:
+                return False
+            kills.append(proc)
+            if len(kills) == 1:
+                return False
+            proc.finish(-9)
+            return True
+
+        monkeypatch.setattr(delivery, "kill_tree", kill)
+        before = asyncio.all_tasks()
+        handle = owner.start(ROW, "child", A, start_timeout_s=1)
+        supervisor, = asyncio.all_tasks() - before
+        if when in ("running", "late-exit"):
+            assert await handle.wait_ready(2)
+            supervisor.cancel()
+        else:
+            if when == "startup-timeout":
+                now[0] = 2.0
+            await asyncio.sleep(0)  # Exit observer registered, before its first turn.
+            exit_observer, = (t for t in asyncio.all_tasks() if t.get_coro().cr_code is process.wait_exit.__code__)
+            exit_observer.cancel()
+        await owner.observe(handle.target, timeout_s=2)
+        if when == "during-reap":
+            supervisor.cancel()
+            await asyncio.sleep(0)
+        assert len(kills) == 1 and handle.snapshot().allowed_stop
+        with pytest.raises(Refused):
+            owner.reserve_bridge([P, A])
+        if when == "late-exit":
+            # A non-cooperative child must not hold asyncio.run open forever.
+            done, _ = await asyncio.wait([supervisor], timeout=2)
+            assert supervisor in done
+            assert owner.reserved_channels() == {A.channel_key}
+            children[0].finish()
+            assert owner.reserve_bridge([A]).keys == {A.channel_key}
+            assert handle.snapshot().released
+            return
+        result = await owner.begin_stop(handle.target, hurry_grace_s=0).wait(2)
+        assert result.release == "released" and len(kills) == 2
+        if when == "startup-timeout":
+            assert result.reason == "startup-timeout"
+        assert owner.reserve_bridge([A]).keys == {A.channel_key}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["direct", "bridge", "stop", "observe", "snapshot", "shutdown"])
+def test_late_exit_after_cancel_reaps_once_before_reentrant_admission(children, action):
+    async def run():
+        completed = []
+        restarted = []
+
+        def terminal(snapshot):
+            completed.append(snapshot.target)
+            if len(completed) == 1 and action in ("direct", "bridge"):
+                restarted.append(owner.start(OTHER, "child", A))
+
+        owner = make_owner(children, kill_wait_s=0.01, on_terminal=terminal)
+        before = asyncio.all_tasks()
+        handle = owner.start(ROW, "child", A)
+        supervisor, = asyncio.all_tasks() - before
+        assert await handle.wait_ready(2)
+        supervisor.cancel()
+        done, _ = await asyncio.wait([supervisor], timeout=2)
+        assert supervisor in done and not completed
+        assert owner.reserved_channels() == {A.channel_key}
+        children[0].finish()
+        if action == "direct":
+            with pytest.raises(Refused):
+                owner.start(ROW, "child", A)
+        elif action == "bridge":
+            with pytest.raises(Refused):
+                owner.reserve_bridge([P, A])
+        elif action == "stop":
+            assert (await owner.stop(handle.target, timeout_s=2)).release == "released"
+        elif action == "observe":
+            assert (await owner.observe(handle.target, timeout_s=2)).release == "released"
+        elif action == "snapshot":
+            assert not owner.targets()
+        else:
+            assert not await owner.shutdown(timeout_s=2)
+        assert completed == [handle.target] and handle.snapshot().released
+        if restarted:
+            assert await restarted[0].wait_ready(2)
+            assert not owner.request_stop(handle.target)
+            assert owner.reserved_channels() == {A.channel_key}
+            children[1].finish()
+            assert (await restarted[0].wait_closed(2)).released
+            assert completed == [handle.target, restarted[0].target]
+        assert not owner.reserved_channels()
+
+    asyncio.run(run())
