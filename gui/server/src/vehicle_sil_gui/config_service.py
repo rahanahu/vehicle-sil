@@ -752,7 +752,15 @@ class ConfigService:
     async def connections(self, req: ConnectionsRequest, raw_file: object) -> dict:
         """Lists usable external connection targets for one network of the file."""
         network = req.network
-        config = self.resolve(raw_file)
+        try:
+            config = self.resolve(raw_file)
+        except Refused:
+            # resolve preserves the relative spelling. A failed refresh still supersedes
+            # both the cached list and an earlier request for exactly that file and network.
+            if isinstance(raw_file, str):
+                self._targets.pop((raw_file, network), None)
+                self._listing.pop((raw_file, network), None)
+            raise
         key = (config.relative, network)
         self._targets.pop(key, None)
         token = object()

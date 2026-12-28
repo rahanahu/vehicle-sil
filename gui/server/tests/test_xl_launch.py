@@ -295,6 +295,13 @@ def test_verified_routes_survive_relisting_for_cleanup_but_do_not_repin_a_new_ru
     asyncio.run(run())
 
 
+def xl_network(network, serial):
+    can = dict(target="virtual", number=1, hw_type=100, hw_index=0, serial=serial, hw_channel=0)
+    return dict(name=network, kind="can", backend="xl", list=dict(
+        vehicle_sil_targets=1, tool="vehicle_sil_vector_xl_bridge",
+        targets=[dict(value="virtual:1", usable=True, can=can)]))
+
+
 @pytest.mark.parametrize("outcome", ["success", "cancel", "failure", "third"])
 def test_only_the_latest_list_can_authorize_the_next_xl_reservation(tmp_path, monkeypatch, outcome):
     config = tmp_path / "sim.yaml"
@@ -311,11 +318,7 @@ def test_only_the_latest_list_can_authorize_the_next_xl_reservation(tmp_path, mo
         serial = await reply
         if serial is None:
             return 1, b"invalid", b""
-        can = dict(target="virtual", number=1, hw_type=100, hw_index=0, serial=serial, hw_channel=0)
-        row = dict(name=network, kind="can", backend="xl", list=dict(
-            vehicle_sil_targets=1, tool="vehicle_sil_vector_xl_bridge",
-            targets=[dict(value="virtual:1", usable=True, can=can)]))
-        return 0, json.dumps(dict(networks=[row])).encode(), b""
+        return 0, json.dumps(dict(networks=[xl_network(network, serial)])).encode(), b""
 
     monkeypatch.setattr(process, "run_to_end", listing)
 
@@ -390,6 +393,78 @@ def test_only_the_latest_list_can_authorize_the_next_xl_reservation(tmp_path, mo
             kept = service.validate_connect_targets(config.name, {"C": "virtual:1", "absent": "xl:logger"}, ["C"])
             assert set(kept) == {("C", "virtual:1")}
             assert kept["C", "virtual:1"].channels[0].serial == 7
+        finally:
+            await service.cleanup()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=scaled(10)))
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_missing_file_invalidates_only_its_requested_list_even_after_restore(tmp_path, monkeypatch, in_flight):
+    config = tmp_path / "sim.yaml"
+    config.write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+    service = ConfigService(tmp_path, FakeLauncher())
+    owner = DirectXlOwner(instance="server")
+    request = ConnectionsRequest(file=config.name, network="A")
+    connect = {"A": "virtual:1"}
+    started, resume = asyncio.Event(), asyncio.Event()
+    serial = 0
+
+    async def listing(argv, **kwargs):
+        network = argv[argv.index("--network") + 1]
+        if network == "A":
+            started.set()
+            await resume.wait()
+        return 0, json.dumps(dict(networks=[xl_network(network, serial)])).encode(), b""
+
+    monkeypatch.setattr(process, "run_to_end", listing)
+
+    def routes():
+        return service.validate_connect_targets(config.name, connect, ["A"])
+
+    async def run():
+        nonlocal serial
+        try:
+            await service.connections(ConnectionsRequest(file=config.name, network="C"), config.name)
+            resume.set()
+            other = tmp_path / "other.yaml"
+            other.write_bytes(config.read_bytes())
+            await service.connections(ConnectionsRequest(file=other.name, network="A"), other.name)
+            await service.connections(request, config.name)
+            original, = routes()["A", "virtual:1"].channels
+            with pytest.raises(Refused) as invalid:
+                await service.connections(request, [])
+            assert (invalid.value.status, invalid.value.code) == (400, "invalid-path")
+            assert routes()["A", "virtual:1"].channels == (original,)
+
+            if in_flight:
+                started.clear()
+                resume.clear()
+                earlier = asyncio.create_task(service.connections(request, config.name))
+                await started.wait()
+            saved = config.rename(tmp_path / "held.yaml")
+            try:
+                with pytest.raises(Refused) as missing:
+                    await service.connections(request, config.name)
+                assert (missing.value.status, missing.value.code) == (404, "file-not-found")
+            finally:
+                saved.rename(config)
+                resume.set()
+            if in_flight:
+                await earlier
+            with pytest.raises(Refused) as stale:
+                reserve_xl_bridges(owner, connect, {"A": original}, routes())
+            assert (stale.value.status, stale.value.code) == (400, "target-not-listed")
+            assert not owner.reserved_channels()
+            assert service.validate_connect_targets(config.name, {"C": "virtual:1"}, ["C"])
+            assert service.validate_connect_targets(other.name, connect, ["A"])
+
+            serial = 23
+            await service.connections(request, config.name)
+            current, = routes()["A", "virtual:1"].channels
+            plan = reserve_xl_bridges(owner, connect, {"A": current}, routes())
+            assert xl_expectations(plan) == {"A": [100, 0, 23, 0]}
+            assert owner.settle_bridge(plan.batch, unsent=True)
         finally:
             await service.cleanup()
 
