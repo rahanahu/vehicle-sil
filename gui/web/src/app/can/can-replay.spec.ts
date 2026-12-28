@@ -251,7 +251,8 @@ describe('can-replay', () => {
       expect(res.ok).toBe(true);
       expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
 
-      // Accepts format 4 timelines with peer_generations and series[].gaps while preserving CAN replay parsing.
+      // Accepts format 4 timelines with peer_generations, series[].gaps, events[].generation, and can_frames
+      // while keeping bus-observed timestamps untouched and never guessing a sender ECU.
       const resV4 = parseCanReplayTimeline(
         baseTimeline({
           vehicle_sil_timeline: 4,
@@ -291,6 +292,11 @@ describe('can-replay', () => {
               ],
             },
           ],
+          events: [
+            { at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'started' },
+            { at_ms: 50, participant: 'Engine', level: 'info', text: 'unattributed' },
+            { at_ms: 80, participant: 'Engine', generation: 2, level: 'info', text: 'restarted' },
+          ],
           steps: [{ index: 1, status: 'failed', failure: { at_ms: 85, code: 'scenario-failed' } }],
           can_frames: [
             {
@@ -317,12 +323,209 @@ describe('can-replay', () => {
         expect(resV4.model.recordingState).toBe('recorded');
         expect(resV4.model.failureAtMs).toBe(85);
         expect(resV4.model.frames).toHaveLength(2);
+        expect(resV4.model.frames[0].atMs).toBe(10);
+        expect(resV4.model.frames[1].atMs).toBe(80);
         expect(resV4.model.frames[1].deltaMs).toBe(70);
+        expect('participant' in resV4.model.frames[0]).toBe(false);
+        expect('generation' in resV4.model.frames[0]).toBe(false);
         expect(resV4.model.networks).toEqual(['J1939_CAN']);
       }
 
-      // Rejects v4-only peer_generations and series[].gaps on format 2 and 3 (both empty and non-empty), and non-array series.
+      // Validates events structure on all formats and events[].generation strictly on v4.
+      expect(
+        parseCanReplayTimeline(baseTimeline({ vehicle_sil_timeline: 4, events: null })),
+      ).toMatchObject({ ok: true });
+      for (const badEvents of ['not-array', 42, {}]) {
+        expect(
+          parseCanReplayTimeline(baseTimeline({ vehicle_sil_timeline: 4, events: badEvents })),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'events',
+        });
+      }
+      for (const badItem of [null, 42, 'str', []]) {
+        expect(
+          parseCanReplayTimeline(baseTimeline({ vehicle_sil_timeline: 4, events: [badItem] })),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'events[0]',
+        });
+      }
+      for (const badGen of [
+        null,
+        undefined,
+        0,
+        -1,
+        1.5,
+        '1',
+        true,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER + 1,
+      ]) {
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: 4,
+              events: [
+                {
+                  at_ms: 10,
+                  participant: 'Engine',
+                  generation: badGen,
+                  level: 'info',
+                  text: 'bad',
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'events[0].generation',
+        });
+      }
+
+      // Accepts valid v4 events[].generation_reset (1, MAX_SAFE_INTEGER, JSON 1.0, explicit undefined).
+      for (const validReset of [1, Number.MAX_SAFE_INTEGER, undefined]) {
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: 4,
+              events: [
+                {
+                  at_ms: 10,
+                  participant: 'Engine',
+                  generation: 1,
+                  generation_reset: validReset,
+                  level: 'info',
+                  text: 'reset',
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({ ok: true });
+      }
+      expect(
+        parseCanReplayTimeline(
+          JSON.stringify(
+            baseTimeline({
+              vehicle_sil_timeline: 4,
+              events: [
+                {
+                  at_ms: 10,
+                  participant: 'Engine',
+                  generation: 1,
+                  generation_reset: 1,
+                  level: 'info',
+                  text: 'reset-float-one',
+                },
+              ],
+            }),
+          ).replace('"generation_reset":1', '"generation_reset":1.0'),
+        ),
+      ).toMatchObject({ ok: true });
+
+      // Rejects invalid events[].generation_reset and generation_reset without generation on v4.
+      for (const badReset of [
+        null,
+        0,
+        -1,
+        1.5,
+        '1',
+        true,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER + 1,
+      ]) {
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: 4,
+              events: [
+                {
+                  at_ms: 10,
+                  participant: 'Engine',
+                  generation: 1,
+                  generation_reset: badReset,
+                  level: 'info',
+                  text: 'bad-reset',
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'events[0].generation_reset',
+        });
+      }
+      expect(
+        parseCanReplayTimeline(
+          baseTimeline({
+            vehicle_sil_timeline: 4,
+            events: [
+              {
+                at_ms: 10,
+                participant: 'Engine',
+                generation_reset: 1,
+                level: 'info',
+                text: 'missing-gen',
+              },
+            ],
+          }),
+        ),
+      ).toMatchObject({
+        ok: false,
+        code: 'invalid-structure',
+        detail: 'events[0].generation_reset',
+      });
+
+      // Rejects v4-only peer_generations, series[].gaps, and events[].generation on format 2 and 3, and non-array series.
       for (const oldFmt of [2, 3]) {
+        for (const oldGen of [1, null, undefined]) {
+          expect(
+            parseCanReplayTimeline(
+              baseTimeline({
+                vehicle_sil_timeline: oldFmt,
+                events: [
+                  {
+                    at_ms: 10,
+                    participant: 'Engine',
+                    generation: oldGen,
+                    level: 'info',
+                    text: 'boot',
+                  },
+                ],
+              }),
+            ),
+          ).toMatchObject({
+            ok: false,
+            code: 'invalid-structure',
+            detail: 'events[0].generation',
+          });
+        }
+        expect(
+          parseCanReplayTimeline(
+            baseTimeline({
+              vehicle_sil_timeline: oldFmt,
+              events: [
+                {
+                  at_ms: 10,
+                  participant: 'Engine',
+                  generation_reset: 1,
+                  level: 'info',
+                  text: 'boot',
+                },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          ok: false,
+          code: 'invalid-structure',
+          detail: 'events[0].generation_reset',
+        });
         expect(
           parseCanReplayTimeline(
             baseTimeline({

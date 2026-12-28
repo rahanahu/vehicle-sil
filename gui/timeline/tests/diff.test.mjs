@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { WALL_CLOCK_VARIABLES, diffTimelines, isWallClockVariable } from '../src/diff.ts';
+import {
+  WALL_CLOCK_VARIABLES,
+  diffTimelines,
+  earliestDivergenceMs,
+  isWallClockVariable,
+} from '../src/diff.ts';
 import { valueAt } from '../src/layout.ts';
 import { buildModel } from '../src/model.ts';
 import { readTimeline } from '../src/reader.ts';
@@ -583,4 +588,204 @@ test('diffTimelines matches Python Timeline.end_ms when recorded_to_ms is null (
   assert.equal(avDiff.endTimeDiffMs, 20);
   assert.equal(avDiff.availability.total, 1);
   assert.equal(avDiff.availability.items[0].firstDivergenceMs, 20);
+});
+
+test('diffTimelines distinguishes events[].generation (Gen 1 vs Gen 2, attributed vs unattributed) and sorts matching Python', () => {
+  const makeV4Ev = (events) =>
+    minimalTimeline({
+      vehicle_sil_timeline: 4,
+      recorded_to_ms: 100,
+      events,
+    });
+
+  // 1. Identical (at_ms, participant, level, text) with Gen 1 vs Gen 2 -> NOT identical
+  const gen1 = makeV4Ev([
+    { at_ms: 25, participant: 'Engine', generation: 1, level: 'info', text: 'ready' },
+  ]);
+  const gen2 = makeV4Ev([
+    { at_ms: 25, participant: 'Engine', generation: 2, level: 'info', text: 'ready' },
+  ]);
+  const diffGen = diffTimelines(gen1, gen2);
+  assert.equal(diffGen.identical, false);
+  assert.equal(diffGen.events.totalBefore, 1);
+  assert.equal(diffGen.events.totalAfter, 1);
+  assert.deepEqual(diffGen.events.onlyBefore, [
+    { atMs: 25, participant: 'Engine', generation: 1, level: 'info', text: 'ready' },
+  ]);
+  assert.deepEqual(diffGen.events.onlyAfter, [
+    { atMs: 25, participant: 'Engine', generation: 2, level: 'info', text: 'ready' },
+  ]);
+  assert.equal(earliestDivergenceMs(diffGen), 25);
+
+  // 2. Identical (at_ms, participant, generation, level, text) -> identical
+  assert.equal(diffTimelines(gen1, globalThis.structuredClone(gen1)).identical, true);
+
+  // 3. Attributed (Gen 1) vs legacy/unattributed (undefined) -> NOT identical; generation omitted when absent
+  const unattributed = makeV4Ev([
+    { at_ms: 25, participant: 'Engine', level: 'info', text: 'ready' },
+  ]);
+  const diffAttr = diffTimelines(unattributed, gen1);
+  assert.equal(diffAttr.identical, false);
+  assert.equal(diffAttr.events.totalBefore, 1);
+  assert.equal(diffAttr.events.totalAfter, 1);
+  assert.equal('generation' in diffAttr.events.onlyBefore[0], false);
+  assert.equal(diffAttr.events.onlyAfter[0].generation, 1);
+
+  // 4. Same-generation reconnect (two Gen 1 events) vs restart (Gen 1 + Gen 2) -> distinguished
+  const reconnect = makeV4Ev([
+    { at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'online' },
+    { at_ms: 80, participant: 'Engine', generation: 1, level: 'info', text: 'online' },
+  ]);
+  const restart = makeV4Ev([
+    { at_ms: 10, participant: 'Engine', generation: 1, level: 'info', text: 'online' },
+    { at_ms: 80, participant: 'Engine', generation: 2, level: 'info', text: 'online' },
+  ]);
+  const recVsRest = diffTimelines(reconnect, restart);
+  assert.equal(recVsRest.identical, false);
+  assert.deepEqual(recVsRest.events.onlyBefore, [
+    { atMs: 80, participant: 'Engine', generation: 1, level: 'info', text: 'online' },
+  ]);
+  assert.deepEqual(recVsRest.events.onlyAfter, [
+    { atMs: 80, participant: 'Engine', generation: 2, level: 'info', text: 'online' },
+  ]);
+  assert.equal(earliestDivergenceMs(recVsRest), 80);
+
+  // 5. Sort order matches Python (at_ms, participant, generation ?? 0, level, text)
+  const unsorted = makeV4Ev([
+    { at_ms: 40, participant: 'Engine', generation: 2, level: 'error', text: 'a' },
+    { at_ms: 40, participant: 'Engine', level: 'warning', text: 'z' },
+    { at_ms: 40, participant: 'Engine', generation: 1, level: 'info', text: 'm' },
+  ]);
+  const empty = makeV4Ev([]);
+  const sortDiff = diffTimelines(empty, unsorted);
+  assert.equal(sortDiff.identical, false);
+  assert.deepEqual(
+    sortDiff.events.onlyAfter.map((e) => [e.generation, e.level, e.text]),
+    [
+      [undefined, 'warning', 'z'],
+      [1, 'info', 'm'],
+      [2, 'error', 'a'],
+    ],
+  );
+  assert.equal('generation' in sortDiff.events.onlyAfter[0], false);
+});
+
+test('diffTimelines distinguishes events[].generation_reset, sorts deterministically, preserves unaffected peer, and validates input', () => {
+  const makeV4Ev = (events) =>
+    minimalTimeline({
+      vehicle_sil_timeline: 4,
+      recorded_to_ms: 100,
+      events,
+    });
+
+  // 1. Before removal (gen 1, reset omitted) vs after removal (gen 1, reset 1) -> NOT identical
+  const beforeReset = makeV4Ev([
+    { at_ms: 30, participant: 'TempA', generation: 1, level: 'info', text: 'joined' },
+  ]);
+  const afterReset = makeV4Ev([
+    {
+      at_ms: 30,
+      participant: 'TempA',
+      generation: 1,
+      generation_reset: 1,
+      level: 'info',
+      text: 'joined',
+    },
+  ]);
+  const resetDiff = diffTimelines(beforeReset, afterReset);
+  assert.equal(resetDiff.identical, false);
+  assert.equal(resetDiff.events.totalBefore, 1);
+  assert.equal(resetDiff.events.totalAfter, 1);
+  assert.equal('generationReset' in resetDiff.events.onlyBefore[0], false);
+  assert.deepEqual(resetDiff.events.onlyBefore, [
+    { atMs: 30, participant: 'TempA', generation: 1, level: 'info', text: 'joined' },
+  ]);
+  assert.deepEqual(resetDiff.events.onlyAfter, [
+    {
+      atMs: 30,
+      participant: 'TempA',
+      generation: 1,
+      generationReset: 1,
+      level: 'info',
+      text: 'joined',
+    },
+  ]);
+  assert.equal(earliestDivergenceMs(resetDiff), 30);
+
+  // 2. Identical (including generation_reset) -> identical
+  assert.equal(diffTimelines(afterReset, globalThis.structuredClone(afterReset)).identical, true);
+
+  // 3. First-time peer B (gen 1, reset omitted) is unaffected by A removal -> 0 diff when filtered to B
+  const withAWithoutReset = makeV4Ev([
+    { at_ms: 10, participant: 'TempA', generation: 1, level: 'info', text: 'joined' },
+    { at_ms: 20, participant: 'TempB', generation: 1, level: 'info', text: 'joined' },
+  ]);
+  const withAAfterReset = makeV4Ev([
+    {
+      at_ms: 10,
+      participant: 'TempA',
+      generation: 1,
+      generation_reset: 1,
+      level: 'info',
+      text: 'joined',
+    },
+    { at_ms: 20, participant: 'TempB', generation: 1, level: 'info', text: 'joined' },
+  ]);
+  const diffB = diffTimelines(withAWithoutReset, withAAfterReset, { participants: ['TempB'] });
+  assert.equal(diffB.identical, true);
+  assert.equal(diffB.events.total, 0);
+
+  // 4. Deterministic sort order: (atMs, participant, generation ?? 0, generationReset ?? 0, level, text)
+  const unsorted = makeV4Ev([
+    { at_ms: 40, participant: 'TempA', generation: 2, level: 'error', text: 'a' },
+    {
+      at_ms: 40,
+      participant: 'TempA',
+      generation: 1,
+      generation_reset: 2,
+      level: 'info',
+      text: 'r2',
+    },
+    { at_ms: 40, participant: 'TempA', level: 'warning', text: 'none' },
+    { at_ms: 40, participant: 'TempA', generation: 1, level: 'info', text: 'r0' },
+    {
+      at_ms: 40,
+      participant: 'TempA',
+      generation: 1,
+      generation_reset: 1,
+      level: 'info',
+      text: 'r1',
+    },
+  ]);
+  const sortDiff = diffTimelines(makeV4Ev([]), unsorted);
+  assert.equal(sortDiff.identical, false);
+  assert.deepEqual(
+    sortDiff.events.onlyAfter.map((e) => [e.generation, e.generationReset, e.text]),
+    [
+      [undefined, undefined, 'none'],
+      [1, undefined, 'r0'],
+      [1, 1, 'r1'],
+      [1, 2, 'r2'],
+      [2, undefined, 'a'],
+    ],
+  );
+  assert.equal('generationReset' in sortDiff.events.onlyAfter[0], false);
+  assert.equal('generationReset' in sortDiff.events.onlyAfter[1], false);
+
+  // 5. diffTimelines rejects generation_reset without generation and rejects 2^53
+  const missingGen = makeV4Ev([
+    { at_ms: 10, participant: 'TempA', generation_reset: 1, level: 'info', text: 'bad' },
+  ]);
+  const overSafe = makeV4Ev([
+    {
+      at_ms: 10,
+      participant: 'TempA',
+      generation: 1,
+      generation_reset: Number.MAX_SAFE_INTEGER + 1,
+      level: 'info',
+      text: 'over',
+    },
+  ]);
+  assert.throws(() => diffTimelines(missingGen, makeV4Ev([])), /events\[0\]\.generation_reset/);
+  assert.throws(() => diffTimelines(makeV4Ev([]), overSafe), /events\[0\]\.generation_reset/);
 });

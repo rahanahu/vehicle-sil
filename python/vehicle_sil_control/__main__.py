@@ -108,6 +108,18 @@ def _fmt_num_ms(ms_value: float | int | None) -> str:
     return "-" if ms_value is None else f"{float(ms_value):g} ms"
 
 
+def _fmt_event_participant(ev: Mapping[str, Any]) -> str:
+    participant = ev.get("participant")
+    part_s = "" if participant is None else str(participant)
+    gen = ev.get("generation")
+    if gen is not None:
+        gen_reset = ev.get("generation_reset")
+        if gen_reset is not None:
+            return f"{part_s} (gen {gen}, reset {gen_reset})"
+        return f"{part_s} (gen {gen})"
+    return part_s
+
+
 def _fmt_scalar(value: Any, text: str | None = None) -> str:
     if value is None:
         return "-"
@@ -433,7 +445,7 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
         print(f"events: {ev_block['total']} ({levels})")
         hl = ev_block.get("highlights", {})
         for ev in hl.get("items", []):
-            print(f"  [{_fmt_num_ms(ev.get('at_ms'))}] {ev.get('participant')} {ev.get('level')}: {ev.get('text')}")
+            print(f"  [{_fmt_num_ms(ev.get('at_ms'))}] {_fmt_event_participant(ev)} {ev.get('level')}: {ev.get('text')}")
         if hl.get("truncated"):
             print(f"  ... ({hl['total'] - len(hl['items'])} more warning/error events)")
     elif ev_recording == "enabled":
@@ -582,7 +594,7 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
             trunc = f" (showing {len(ev_block['items'])}/{ev_block['total']})" if ev_block.get("truncated") else ""
             print(f"  events ({ev_block['total']}){trunc}:")
             for ev in ev_block["items"]:
-                print(f"    {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
+                print(f"    {_fmt_num_ms(ev['at_ms'])}\t{_fmt_event_participant(ev)}\t{ev['level']}\t{ev['text']}")
         else:
             ev_recording = ev_block.get("recording", "unknown")
             if ev_recording == "disabled":
@@ -653,7 +665,7 @@ def _print_timeline_events(data: dict[str, Any]) -> None:
     else:
         print(f"events ({data['total']}){trunc}:")
     for ev in data.get("items", []):
-        print(f"  {_fmt_num_ms(ev['at_ms'])}\t{ev['participant']}\t{ev['level']}\t{ev['text']}")
+        print(f"  {_fmt_num_ms(ev['at_ms'])}\t{_fmt_event_participant(ev)}\t{ev['level']}\t{ev['text']}")
 
 
 def _print_timeline_export(report: Any, *, stream: Any) -> None:
@@ -1283,7 +1295,18 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                 )
     eblock = data.get("events", {})
     if eblock.get("total", 0) > 0:
-        print(f"event_diffs: -{eblock['total_before']} / +{eblock['total_after']}")
+        trunc = " [truncated]" if eblock.get("truncated") else ""
+        print(f"event_diffs: -{eblock['total_before']} / +{eblock['total_after']}{trunc}")
+        for ev in eblock.get("only_before", []):
+            print(
+                f"  - [{_fmt_num_ms(ev.get('at_ms'))}] {_fmt_event_participant(ev)} "
+                f"{ev.get('level')}: {ev.get('text')}"
+            )
+        for ev in eblock.get("only_after", []):
+            print(
+                f"  + [{_fmt_num_ms(ev.get('at_ms'))}] {_fmt_event_participant(ev)} "
+                f"{ev.get('level')}: {ev.get('text')}"
+            )
     cblock = data.get("can", {})
     if cblock.get("total", 0) > 0:
         print(f"can_diffs: -{cblock['total_before']} / +{cblock['total_after']}")

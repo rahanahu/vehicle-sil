@@ -253,6 +253,8 @@ export interface TimelinePeerGenerationDiff {
 export interface TimelineEventDiffEntry {
   readonly atMs: number;
   readonly participant: string;
+  readonly generation?: number;
+  readonly generationReset?: number;
   readonly level: string;
   readonly text: string;
 }
@@ -563,9 +565,22 @@ function parseEvents(doc: RawTimeline): TimelineEventDiffEntry[] {
   const out: TimelineEventDiffEntry[] = [];
   for (const ev of doc.events as RawEcuEvent[]) {
     if (!isObject(ev) || !isNum(ev.at_ms) || ev.at_ms < 0) continue;
+    const generation =
+      typeof ev.generation === 'number' && Number.isSafeInteger(ev.generation) && ev.generation >= 1
+        ? ev.generation
+        : undefined;
+    const generationReset =
+      generation !== undefined &&
+      typeof ev.generation_reset === 'number' &&
+      Number.isSafeInteger(ev.generation_reset) &&
+      ev.generation_reset >= 1
+        ? ev.generation_reset
+        : undefined;
     out.push({
       atMs: ev.at_ms === 0 ? 0 : ev.at_ms,
       participant: typeof ev.participant === 'string' ? ev.participant : '',
+      ...(generation !== undefined ? { generation } : {}),
+      ...(generationReset !== undefined ? { generationReset } : {}),
       level: typeof ev.level === 'string' && ev.level ? ev.level : 'info',
       text: typeof ev.text === 'string' ? ev.text : '',
     });
@@ -1859,7 +1874,14 @@ export function diffTimelines(
   for (const ev of eventsA) {
     if (ev.atMs < 0 || ev.atMs > commonEndMs) continue;
     if (partFilter !== null && !partFilter.has(ev.participant)) continue;
-    const key = JSON.stringify([ev.atMs, ev.participant, ev.level, ev.text]);
+    const key = JSON.stringify([
+      ev.atMs,
+      ev.participant,
+      ev.generation ?? null,
+      ev.generationReset ?? 0,
+      ev.level,
+      ev.text,
+    ]);
     const rec = evCountsA.get(key);
     if (rec) rec.count++;
     else evCountsA.set(key, { entry: ev, count: 1 });
@@ -1867,7 +1889,14 @@ export function diffTimelines(
   for (const ev of eventsB) {
     if (ev.atMs < 0 || ev.atMs > commonEndMs) continue;
     if (partFilter !== null && !partFilter.has(ev.participant)) continue;
-    const key = JSON.stringify([ev.atMs, ev.participant, ev.level, ev.text]);
+    const key = JSON.stringify([
+      ev.atMs,
+      ev.participant,
+      ev.generation ?? null,
+      ev.generationReset ?? 0,
+      ev.level,
+      ev.text,
+    ]);
     const rec = evCountsB.get(key);
     if (rec) rec.count++;
     else evCountsB.set(key, { entry: ev, count: 1 });
@@ -1885,6 +1914,8 @@ export function diffTimelines(
   const sortEvents = (a: TimelineEventDiffEntry, b: TimelineEventDiffEntry) =>
     a.atMs - b.atMs ||
     compareTextAsc(a.participant, b.participant) ||
+    (a.generation ?? 0) - (b.generation ?? 0) ||
+    (a.generationReset ?? 0) - (b.generationReset ?? 0) ||
     compareTextAsc(a.level, b.level) ||
     compareTextAsc(a.text, b.text);
   evOnlyBefore.sort(sortEvents);

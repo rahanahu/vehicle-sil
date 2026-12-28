@@ -483,6 +483,8 @@ if (parsed.timeline) {
   void [daVal, daHexVal, daKindVal];
   const evOpts: EcuEventFilterOptions = { participant: 'Engine', level: 'error' };
   const events: TimelineEcuEvent[] = filterEcuEvents(model.events, evOpts);
+  const docEventGen: number | undefined = doc.events?.[0]?.generation;
+  const modelEventGen: number | undefined = events[0]?.generation;
   const msgs: VehicleSilTimelineMessages = TIMELINE_MESSAGES;
 
   const el: VehicleSilTimelineElement = document.createElement('vehicle-sil-timeline');
@@ -545,12 +547,13 @@ if (parsed.timeline) {
 
   const diffOpts: TimelineDiffOptions = { atol: 1e-9, rtol: 0, excludeWallClock: true };
   const diffRes: TimelineDiffResult = diffTimelines(doc, doc, diffOpts);
+  const diffEvGen: number | undefined = diffRes.events.onlyBefore[0]?.generation;
   const docPeerGens: TimelineDocumentPeerGeneration[] | undefined = doc.peer_generations;
   const modelPeerGens: TimelineDocumentPeerGeneration[] | undefined = model.peerGenerations;
   const seriesUnobsGaps: TimelineDocumentSeriesGap[] | null | undefined = series?.gaps;
   const seriesGapDiffs: TimelineSeriesGapDiff[] | undefined = diffRes.seriesGapDiffs;
   const peerGenDiffs: TimelinePeerGenerationDiff[] | undefined = diffRes.peerGenerationDiffs;
-  void [docPeerGens, modelPeerGens, seriesUnobsGaps, seriesGapDiffs, peerGenDiffs];
+  void [docEventGen, modelEventGen, diffEvGen, docPeerGens, modelPeerGens, seriesUnobsGaps, seriesGapDiffs, peerGenDiffs];
   const divOpts: EarliestDivergenceOptions = { atol: 1e-9, rtol: 0 };
   const firstDiv: number | null = earliestDivergenceMs(diffRes, divOpts);
   const scFailDiff: TimelineScenarioFailureDiff | null = diffRes.scenarioFailureDiff;

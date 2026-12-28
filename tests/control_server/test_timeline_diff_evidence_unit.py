@@ -1290,6 +1290,182 @@ class TimelineV4GapAndGenerationDiffTest(unittest.TestCase):
             [1, 2],
         )
 
+    def test_event_generation_diff_and_cli_text_display(self) -> None:
+        # 1. Identical (at_ms, participant, level, text) across Gen 1 vs Gen 2 produces an event diff.
+        gen1 = self._v4_base(points=[[0.0, 42]])
+        gen1["recording"] = {"events": True}
+        gen1["events"] = [
+            {"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "ready", "generation": 1}
+        ]
+        gen2 = copy.deepcopy(gen1)
+        gen2["events"][0]["generation"] = 2
+
+        d_gen = diff_timelines(gen1, gen2)
+        self.assertFalse(d_gen["identical"])
+        self.assertEqual(d_gen["events"]["total"], 2)
+        self.assertEqual(
+            d_gen["events"]["only_before"],
+            [{"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "ready", "generation": 1}],
+        )
+        self.assertEqual(
+            d_gen["events"]["only_after"],
+            [{"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "ready", "generation": 2}],
+        )
+
+        # 2. Same-generation reconnect events match cleanly.
+        reconn_a = copy.deepcopy(gen1)
+        reconn_a["events"].append(
+            {"at_ms": 80.0, "participant": "Engine", "level": "info", "text": "reconnected", "generation": 1}
+        )
+        reconn_b = copy.deepcopy(reconn_a)
+        d_same = diff_timelines(reconn_a, reconn_b)
+        self.assertTrue(d_same["identical"])
+        self.assertEqual(d_same["events"]["total"], 0)
+
+        # 3. Legacy omitted generation vs generation=1 produces a diff without None < int TypeError,
+        #    even when one side has both omitted and integer generations at the same timestamp.
+        legacy = self._v4_base(points=[[0.0, 42]])
+        legacy["recording"] = {"events": True}
+        legacy["events"] = [
+            {"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "ready"},
+            {"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "boot", "generation": 1},
+        ]
+        tagged = self._v4_base(points=[[0.0, 42]])
+        tagged["recording"] = {"events": True}
+        tagged["events"] = [
+            {"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "ready", "generation": 1},
+        ]
+        d_mixed = diff_timelines(legacy, tagged)
+        self.assertFalse(d_mixed["identical"])
+        self.assertEqual(d_mixed["events"]["total_before"], 2)
+        self.assertEqual(d_mixed["events"]["total_after"], 1)
+        self.assertNotIn("generation", d_mixed["events"]["only_before"][0])
+        self.assertEqual(d_mixed["events"]["only_before"][0]["text"], "ready")
+        self.assertEqual(d_mixed["events"]["only_before"][1]["generation"], 1)
+        self.assertEqual(d_mixed["events"]["only_before"][1]["text"], "boot")
+        self.assertEqual(d_mixed["events"]["only_after"][0]["generation"], 1)
+
+        # 4. In-process and CLI text rendering of event_diffs shows (gen N) when present and omits when absent.
+        rendered_gen = _capture_print_diff(d_gen)
+        self.assertIn("event_diffs: -1 / +1", rendered_gen)
+        self.assertIn("- [50 ms] Engine (gen 1) info: ready", rendered_gen)
+        self.assertIn("+ [50 ms] Engine (gen 2) info: ready", rendered_gen)
+
+        rendered_mixed = _capture_print_diff(d_mixed)
+        self.assertIn("event_diffs: -2 / +1", rendered_mixed)
+        self.assertIn("- [50 ms] Engine info: ready", rendered_mixed)
+        self.assertIn("- [50 ms] Engine (gen 1) info: boot", rendered_mixed)
+        self.assertIn("+ [50 ms] Engine (gen 1) info: ready", rendered_mixed)
+
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "before.timeline.json"
+            pa = tmp_path / "after.timeline.json"
+            pb.write_text(json.dumps(legacy), encoding="utf-8")
+            pa.write_text(json.dumps(tagged), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("- [50 ms] Engine info: ready", proc.stdout)
+            self.assertIn("+ [50 ms] Engine (gen 1) info: ready", proc.stdout)
+
+    def test_event_generation_reset_diff_order_and_cli_text_display(self) -> None:
+        # 1. Identical (at_ms, participant, generation=1, level, text) differing only in generation_reset
+        #    is reported as a diff without fabricating generation_reset when omitted.
+        pre_reset = self._v4_base(points=[[0.0, 42]])
+        pre_reset["recording"] = {"events": True}
+        pre_reset["events"] = [
+            {"at_ms": 50.0, "participant": "TempPeer", "level": "info", "text": "joined", "generation": 1}
+        ]
+        post_reset1 = copy.deepcopy(pre_reset)
+        post_reset1["events"][0]["generation_reset"] = 1
+        post_reset2 = copy.deepcopy(pre_reset)
+        post_reset2["events"][0]["generation_reset"] = 2
+
+        d_omit_vs_1 = diff_timelines(pre_reset, post_reset1)
+        self.assertFalse(d_omit_vs_1["identical"])
+        self.assertEqual(d_omit_vs_1["events"]["total"], 2)
+        self.assertNotIn("generation_reset", d_omit_vs_1["events"]["only_before"][0])
+        self.assertEqual(d_omit_vs_1["events"]["only_after"][0]["generation_reset"], 1)
+
+        d_1_vs_2 = diff_timelines(post_reset1, post_reset2)
+        self.assertFalse(d_1_vs_2["identical"])
+        self.assertEqual(d_1_vs_2["events"]["total"], 2)
+        self.assertEqual(d_1_vs_2["events"]["only_before"][0]["generation_reset"], 1)
+        self.assertEqual(d_1_vs_2["events"]["only_after"][0]["generation_reset"], 2)
+
+        # 2. Deterministic sort order: omitted < gen 1 < gen 1, reset 1 < gen 1, reset 2 < gen 2.
+        unsorted = self._v4_base(points=[[0.0, 42]])
+        unsorted["recording"] = {"events": True}
+        unsorted["events"] = [
+            {"at_ms": 50.0, "participant": "TempPeer", "level": "info", "text": "same", "generation": 2},
+            {
+                "at_ms": 50.0,
+                "participant": "TempPeer",
+                "level": "info",
+                "text": "same",
+                "generation": 1,
+                "generation_reset": 2,
+            },
+            {"at_ms": 50.0, "participant": "TempPeer", "level": "info", "text": "same", "generation": 1},
+            {"at_ms": 50.0, "participant": "TempPeer", "level": "info", "text": "same"},
+            {
+                "at_ms": 50.0,
+                "participant": "TempPeer",
+                "level": "info",
+                "text": "same",
+                "generation": 1,
+                "generation_reset": 1,
+            },
+        ]
+        empty = self._v4_base(points=[[0.0, 42]])
+        empty["recording"] = {"events": True}
+        empty["events"] = []
+
+        d_order = diff_timelines(unsorted, empty)
+        self.assertFalse(d_order["identical"])
+        self.assertEqual(d_order["events"]["total_before"], 5)
+        self.assertEqual(
+            [(e.get("generation"), e.get("generation_reset")) for e in d_order["events"]["only_before"]],
+            [(None, None), (1, None), (1, 1), (1, 2), (2, None)],
+        )
+
+        # 3. In-process and CLI text output display (gen N, reset R) cleanly.
+        rendered = _capture_print_diff(d_order)
+        expected_lines = [
+            "- [50 ms] TempPeer info: same",
+            "- [50 ms] TempPeer (gen 1) info: same",
+            "- [50 ms] TempPeer (gen 1, reset 1) info: same",
+            "- [50 ms] TempPeer (gen 1, reset 2) info: same",
+            "- [50 ms] TempPeer (gen 2) info: same",
+        ]
+        positions = [rendered.index(line) for line in expected_lines]
+        self.assertEqual(positions, sorted(positions))
+
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "before.timeline.json"
+            pa = tmp_path / "after.timeline.json"
+            pb.write_text(json.dumps(pre_reset), encoding="utf-8")
+            pa.write_text(json.dumps(post_reset1), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("- [50 ms] TempPeer (gen 1) info: joined", proc.stdout)
+            self.assertIn("+ [50 ms] TempPeer (gen 1, reset 1) info: joined", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
