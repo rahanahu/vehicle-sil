@@ -553,7 +553,7 @@ def test_connection_target_in_use_by_integer_pids_and_openapi_schema() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 36
+    assert len(specs) == 38
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -1213,6 +1213,21 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 None,
             ],
         },
+        ("POST", "/api/runs/{run_id}/peers/start"): {
+            "instance": "0123456789abcdef",
+            "run_id": "1",
+            "peer": "Engine",
+            "connection_id": 2,
+            "incarnation": "inc-2",
+        },
+        ("POST", "/api/runs/{run_id}/peers/stop"): {
+            "instance": "0123456789abcdef",
+            "run_id": "1",
+            "peer": "Engine",
+            "connection_id": 2,
+            "incarnation": "inc-2",
+            "forced": False,
+        },
         ("POST", "/api/runs/{run_id}/can/exports"): {
             "instance": "0123456789abcdef",
             "run_id": "1",
@@ -1352,6 +1367,33 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                     {"kind": "j1939", "network": "CAN1", "pgn": 0xF004, "sa": 0x00, "da": None, "transport": "single", "status": "complete", "expected_length": 8, "data": "0000004006000000"},
                 ],
                 "max_signals": 8,
+            },
+        ],
+        ("POST", "/api/runs/{run_id}/peers/start"): [
+            {"instance": "0123456789abcdef", "peer": "Engine"},
+            {
+                "instance": "0123456789abcdef",
+                "peer": "Engine",
+                "keep_inputs": "all",
+                "reset_inputs": ["engine.enabled"],
+                "initial_inputs": {"engine.demand": 50.0, "engine.mode": "on"},
+                "timeout_ms": 5000,
+            },
+            {
+                "instance": "0123456789abcdef",
+                "peer": "Engine",
+                "keep_inputs": ["engine.demand"],
+            },
+        ],
+        ("POST", "/api/runs/{run_id}/peers/stop"): [
+            {
+                "instance": "0123456789abcdef",
+                "target": {"peer": "Engine", "incarnation": "1", "connection_id": 1},
+            },
+            {
+                "instance": "0123456789abcdef",
+                "target": {"peer": "Engine", "incarnation": "1", "connection_id": 1},
+                "timeout_ms": 5000,
             },
         ],
         ("POST", "/api/runs/{run_id}/can/exports"): [
@@ -1559,7 +1601,9 @@ def test_contracts_constants_and_request_fields_stay_in_sync() -> None:
     assert C.TIME_COMMANDS == protocol.TIME_COMMANDS
     assert set(C.REQUEST_FIELDS) == set(C.model_allowed_fields(C.CheckFileRequest))
     assert set(C.RUN_FIELDS) == set(C.model_allowed_fields(C.RunRequest))
-    assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {"if_current", "reset_from_current", "requires_step0"}
+    assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {
+        "if_current", "reset_from_current", "requires_step0", "peer", "initial_inputs",
+    }
     assert len(C.REQUEST_FIELDS) == len(set(C.REQUEST_FIELDS))
     assert len(C.RUN_FIELDS) == len(set(C.RUN_FIELDS))
     assert set(C.CHECK_FIELDS) == set(C.REQUEST_FIELDS) | {"text"}

@@ -5,6 +5,7 @@ Contains only deterministic data structures and functions with no asyncio, lock,
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
 import os
@@ -65,6 +66,8 @@ class RunSpec:
     enable: tuple[str, ...] = ()
     manual: tuple[str, ...] = ()
     hot_decision: HotDecision | None = None
+    peer: str | None = None
+    initial_inputs: Mapping[str, bool | int | float] | None = None
     requires_expect_xl: bool = False  # the request pins the selected XL channels
 
 

@@ -14,8 +14,12 @@ from .base import (
     CommandId,
     ContractModel,
     DEFAULT_WRITES_PER_REQUEST,
+    ExactFiniteFloat,
     ExactLiteral1,
+    FiniteFloat,
     FiniteNumber,
+    INITIAL_INPUTS_MAX_ENTRIES,
+    InitialInputValue,
     LatePolicy,
     NonEmptyStr,
     NonEmptyUtf8Str,
@@ -36,9 +40,11 @@ from .base import (
     OmitStepMs,
     OmitStr,
     OperationSeq,
+    PEER_NAME_MAX_BYTES,
     ParamScalar,
     PosInt,
     RunTarget,
+    SignedInt64,
     SpeedValue,
     StampStr,
     StepMs,
@@ -248,10 +254,53 @@ class RunStartCondition(ContractModel):
     run_id: NonEmptyStr | None
 
 
+def _validate_single_line_utf8_name(value: str, label: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{label} must be UTF-8 text on one line without control characters")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} must be valid UTF-8 (no lone surrogates)") from None
+    if len(encoded) > PEER_NAME_MAX_BYTES:
+        raise ValueError(f"{label} exceeds {PEER_NAME_MAX_BYTES} bytes")
+    return value
+
+
 class RunRequest(CheckFileRequest):
     reset_from_current: OmitBool = False
     requires_step0: OmitBool = False
     if_current: Annotated[RunStartCondition | None, OmitOnly] = None
+    peer: OmitNonEmptyStr = None
+    initial_inputs: Annotated[dict[NonEmptyStr, InitialInputValue] | None, OmitOnly] = None
+
+    @field_validator("peer")
+    @classmethod
+    def _check_peer_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            _validate_single_line_utf8_name(value, "peer")
+        return value
+
+    @field_validator("initial_inputs")
+    @classmethod
+    def _check_initial_inputs(
+        cls,
+        value: dict[str, bool | int | float] | None,
+    ) -> dict[str, bool | int | float] | None:
+        if value is None:
+            return None
+        if len(value) > INITIAL_INPUTS_MAX_ENTRIES:
+            raise ValueError(
+                f"initial_inputs supports at most {INITIAL_INPUTS_MAX_ENTRIES} entries (got {len(value)})"
+            )
+        for key in value:
+            _validate_single_line_utf8_name(key, "initial_inputs key")
+        return value
+
+    @model_validator(mode="after")
+    def _check_initial_inputs_requires_peer(self) -> RunRequest:
+        if self.initial_inputs is not None and self.peer is None:
+            raise ValueError("initial_inputs requires peer")
+        return self
 
 
 class CheckTextRequest(ContractModel):
@@ -327,6 +376,101 @@ class WritePayload(ContractModel):
 class WriteRequest(WritePayload):
     run_id: NonEmptyStr
     instance: NonEmptyStr
+
+
+PEER_CONTROL_TIMEOUT_MS_DEFAULT: int = 60_000
+PEER_CONTROL_TIMEOUT_MS_MAX: int = 120_000
+PeerControlTimeoutMs = Annotated[StrictInt, Field(ge=1, le=PEER_CONTROL_TIMEOUT_MS_MAX)]
+PeerStartInputValue = StrictBool | SignedInt64 | ExactFiniteFloat | NonEmptyStr
+
+
+class PeerStartRequest(ContractModel):
+    instance: NonEmptyStr
+    peer: NonEmptyStr
+    keep_inputs: Annotated[Literal["all"] | UniqueNameList | None, OmitOnly] = None
+    reset_inputs: Annotated[UniqueNameList | None, OmitOnly] = None
+    initial_inputs: Annotated[dict[NonEmptyStr, PeerStartInputValue] | None, OmitOnly] = None
+    timeout_ms: Annotated[PeerControlTimeoutMs | None, OmitOnly] = None
+
+    @field_validator("peer")
+    @classmethod
+    def _check_peer(cls, value: str) -> str:
+        return _validate_single_line_utf8_name(value, "peer")
+
+    @field_validator("keep_inputs")
+    @classmethod
+    def _check_keep_inputs(cls, value: Literal["all"] | list[str] | None) -> Literal["all"] | list[str] | None:
+        if isinstance(value, list):
+            if len(set(value)) != len(value):
+                raise ValueError("keep_inputs names a variable twice")
+            for name in value:
+                _validate_single_line_utf8_name(name, "keep_inputs entry")
+        return value
+
+    @field_validator("reset_inputs")
+    @classmethod
+    def _check_reset_inputs(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None:
+            if len(set(value)) != len(value):
+                raise ValueError("reset_inputs names a variable twice")
+            for name in value:
+                _validate_single_line_utf8_name(name, "reset_inputs entry")
+        return value
+
+    @field_validator("initial_inputs")
+    @classmethod
+    def _check_initial_inputs(
+        cls,
+        value: dict[str, bool | int | float | str] | None,
+    ) -> dict[str, bool | int | float | str] | None:
+        if value is None:
+            return None
+        if len(value) > INITIAL_INPUTS_MAX_ENTRIES:
+            raise ValueError(
+                f"initial_inputs supports at most {INITIAL_INPUTS_MAX_ENTRIES} entries (got {len(value)})"
+            )
+        for key in value:
+            _validate_single_line_utf8_name(key, "initial_inputs key")
+        return value
+
+    @model_validator(mode="after")
+    def _check_input_overlaps(self) -> PeerStartRequest:
+        reset_set = set(self.reset_inputs or ())
+        if not reset_set:
+            return self
+        if self.initial_inputs:
+            overlap = sorted(reset_set & set(self.initial_inputs))
+            if overlap:
+                names = ", ".join(repr(k) for k in overlap)
+                raise ValueError(f"reset_inputs and initial_inputs cannot both name {names}")
+        if isinstance(self.keep_inputs, list):
+            overlap = sorted(reset_set & set(self.keep_inputs))
+            if overlap:
+                names = ", ".join(repr(k) for k in overlap)
+                raise ValueError(f"reset_inputs and keep_inputs cannot both name {names}")
+        return self
+
+
+class PeerStopTarget(ContractModel):
+    peer: NonEmptyStr
+    incarnation: NonEmptyStr
+    connection_id: WriteConnectionId
+
+    @field_validator("peer")
+    @classmethod
+    def _check_target_peer(cls, value: str) -> str:
+        return _validate_single_line_utf8_name(value, "target.peer")
+
+    @field_validator("incarnation")
+    @classmethod
+    def _check_target_incarnation(cls, value: str) -> str:
+        return _validate_single_line_utf8_name(value, "target.incarnation")
+
+
+class PeerStopRequest(ContractModel):
+    instance: NonEmptyStr
+    target: PeerStopTarget
+    timeout_ms: Annotated[PeerControlTimeoutMs | None, OmitOnly] = None
 
 
 STEP_AND_READ_TIMEOUT_MS_DEFAULT: int = 10_000

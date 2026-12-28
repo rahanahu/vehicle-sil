@@ -137,6 +137,7 @@ class _FakeStub:
                     step_ns=10_000_000,
                     sample_period_ns=10_000_000,
                     connection_id=1,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                     schema=[
                         pb.VariableInfo(name="v", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
                         pb.VariableInfo(name="v0", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),

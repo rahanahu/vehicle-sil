@@ -162,6 +162,18 @@ inline LatePolicy late_of(v1::LatePolicy p)
     return p == v1::LATE_POLICY_APPLY_NEXT ? LatePolicy::ApplyNext : LatePolicy::Reject;
 }
 
+inline v1::FirstStepOrigin to_proto(FirstStepOrigin in) noexcept
+{
+    switch (in)
+    {
+    case FirstStepOrigin::Zero:
+        return v1::FIRST_STEP_ORIGIN_ZERO;
+    case FirstStepOrigin::Unknown:
+        return v1::FIRST_STEP_ORIGIN_UNKNOWN;
+    }
+    return v1::FIRST_STEP_ORIGIN_UNSPECIFIED;
+}
+
 /// A peer of the hub: it has (or had) an agent.
 inline void to_proto(const PeerInfo& in, v1::PeerInfo& out)
 {
@@ -182,6 +194,15 @@ inline void to_proto(const PeerInfo& in, v1::PeerInfo& out)
     out.set_step_ns(in.step.count());
     out.set_sample_period_ns(in.sample_period.count());
     out.set_connection_id(in.connection_id);
+    if (in.first_step.has_value())
+    {
+        out.set_first_step_ns(ns_of(*in.first_step));
+    }
+    else
+    {
+        out.clear_first_step_ns();
+    }
+    out.set_first_step_origin(to_proto(in.first_step_origin));
 }
 
 inline void to_proto(const StartCatalog& in, v1::StartCatalog& out)
@@ -356,6 +377,8 @@ inline void peer_to_proto(const std::string& participant, const PeerInfo* agent,
         out.set_participant(participant);
         out.set_has_agent(false);
         out.set_connection_id(0);
+        out.clear_first_step_ns();
+        out.set_first_step_origin(v1::FIRST_STEP_ORIGIN_UNSPECIFIED);
     }
     out.set_simulation_state(simulation != nullptr ? simulation->state_of(participant) : std::string());
 }

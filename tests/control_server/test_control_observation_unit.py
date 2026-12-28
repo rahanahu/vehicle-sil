@@ -106,6 +106,7 @@ def _peer_info(
         step_ns=step_ns,
         sample_period_ns=sample_period_ns,
         connection_id=connection_id,
+        first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO if has_agent else pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
     )
 
 

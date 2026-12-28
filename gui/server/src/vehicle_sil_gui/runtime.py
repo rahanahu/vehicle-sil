@@ -665,7 +665,13 @@ class ServeRuntime:
         )
         gui_credentials = spec.credentials is not None if resident.once else bool(resident.token)
         payload = _encode_serve_run(
-            serve_run_payload(spec.request, spec.timeline, handle._command_id),
+            serve_run_payload(
+                spec.request,
+                spec.timeline,
+                handle._command_id,
+                peer=spec.peer,
+                initial_inputs=spec.initial_inputs,
+            ),
             designate_gui=gui_credentials and "gui-operator-v1" in features,
         )
         resident.pending_run = handle
@@ -756,9 +762,20 @@ class ServeRuntime:
             reason="missing-run-start",
         )
 
+    @staticmethod
+    def _reject_single_run_peer(spec: RunSpec) -> None:
+        if spec.peer is not None or spec.initial_inputs is not None:
+            raise Refused(
+                409,
+                "launcher-unsupported",
+                "initial single-peer start requires persistent serve mode and cannot fall back to single-run serve --once",
+                {"mutated": False, "command": "run", "reason": "single-run-unsupported"},
+            )
+
     async def _start_once(self, spec: RunSpec) -> RunHandle:
         if self._closing:
             raise Refused(503, "shutting-down", "the GUI server is stopping")
+        self._reject_single_run_peer(spec)
         resident = await self._spawn_process(spec.config, once=True, credentials=spec.credentials)
         assert resident is not None
         try:
@@ -802,6 +819,7 @@ class ServeRuntime:
                 )
                 decision = inspection.hot
             if not decision.hot:
+                self._reject_single_run_peer(spec)
                 self._cold_status = (spec.config, decision.reason, decision.message)
                 if self._resident is not None:
                     await self._reset_resident(self._resident, spec.config)

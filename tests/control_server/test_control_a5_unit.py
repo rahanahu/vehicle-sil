@@ -37,6 +37,7 @@ from vehicle_sil_control import (
 )
 from vehicle_sil_control._stubs import pb, rpc
 from vehicle_sil_control._time_plan import (
+    PeerScheduleInfo,
     TimePlanError,
     plan_pause,
     plan_run_until,
@@ -209,6 +210,7 @@ class _A5MockServer:
                         step_ns=step_ns,
                         sample_period_ns=step_ns,
                         connection_id=idx + 1,
+                        first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                         schema=[
                             pb.VariableInfo(
                                 name="v0",
@@ -693,6 +695,56 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
         p_hold = plan_pause(hold0)
         self.assertIsNone(verify_stop(p_hold, hold0, TimeState(True, ms(0), True, None, 1.0, False, False, ms(10), True, 1)))
         self.assertIsNotNone(verify_stop(p_hold, hold0, TimeState(True, ms(0), True, None, 1.0, False, False, ms(10), True, 0)))
+
+    def test_pure_time_plan_first_step_and_origin_rules(self) -> None:
+        paused_809 = TimeState(True, ms(809), True, None, 1.0, True, False, ms(1), False, 5)
+
+        # Observed 805 ms + 10 ms period at P=809 ms: until=810 ms rejected, until=815 ms -> expected 815 ms.
+        sched_805 = {"Late": PeerScheduleInfo(step=ms(10), first_step=ms(805), first_step_origin="unknown")}
+        with self.assertRaises(TimePlanError) as unreach:
+            plan_run_until(paused_809, ms(810), composite=True, peer_schedules=sched_805)
+        self.assertEqual(unreach.exception.reason, "unreachable-step")
+        ok_815 = plan_run_until(paused_809, ms(815), composite=True, peer_schedules=sched_805)
+        assert ok_815.applied_window is not None
+        self.assertEqual(ok_815.applied_window.expected_peer_at_ns["Late"], ms(815).ns)
+
+        # start_ns < first_step (800 < 805) -> first due is 805 ms (k=0).
+        paused_800 = TimeState(True, ms(800), True, None, 1.0, True, False, ms(1), False, 4)
+        ok_805 = plan_run_until(paused_800, ms(805), composite=True, peer_schedules=sched_805)
+        assert ok_805.applied_window is not None
+        self.assertEqual(ok_805.applied_window.expected_peer_at_ns["Late"], ms(805).ns)
+
+        # Observed 0 ms vs unobserved origin="zero": both yield 810 ms at P=809 ms.
+        for label, sched in (
+            ("obs-0", PeerScheduleInfo(step=ms(10), first_step=ms(0), first_step_origin="zero")),
+            ("unobs-zero", PeerScheduleInfo(step=ms(10), first_step=None, first_step_origin="zero")),
+        ):
+            p = plan_run_until(paused_809, ms(810), composite=True, peer_schedules={"E": sched})
+            assert p.applied_window is not None
+            self.assertEqual(p.applied_window.expected_peer_at_ns["E"], ms(810).ns, msg=label)
+
+        # Unobserved origin="unknown" or "unspecified" (legacy server): never guessed as 0 -> first-step-unknown.
+        for origin in ("unknown", "unspecified"):
+            with self.assertRaises(TimePlanError, msg=origin) as unk:
+                plan_run_until(
+                    paused_809,
+                    ms(820),
+                    composite=True,
+                    peer_schedules={"E": PeerScheduleInfo(step=ms(10), first_step=None, first_step_origin=origin)},  # type: ignore[arg-type]
+                )
+            self.assertEqual(unk.exception.reason, "first-step-unknown", msg=origin)
+
+        # Initial hold stays at expected 0 ms regardless of unobserved first_step.
+        hold0 = TimeState(True, ms(0), True, None, 1.0, False, False, ms(10), True, 0)
+        p_hold = plan_step(
+            hold0,
+            ms(10),
+            composite=True,
+            peer_schedules={"E": PeerScheduleInfo(step=ms(10), first_step=None, first_step_origin="zero")},
+        )
+        assert p_hold.applied_window is not None
+        self.assertTrue(p_hold.applied_window.initial_hold)
+        self.assertEqual(p_hold.applied_window.expected_peer_at_ns["E"], 0)
 
     # ------------------------------------------------------------------
     # Owner Decision ③: Normal write while paused (initial hold vs P+1 ns)
@@ -1468,6 +1520,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 step_ns=step_ns,
                 sample_period_ns=step_ns,
                 connection_id=conn_id,
+                first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                 schema=[v0],
             )
 
@@ -1770,6 +1823,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 step_ns=step_ns,
                 sample_period_ns=step_ns,
                 connection_id=conn_id,
+                first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                 schema=[pb.VariableInfo(name="v0", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT)],
             )
 
@@ -2490,6 +2544,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                         virtual_time=True,
                         step_ns=ms(10).ns if name == "Engine" else ms(5).ns,
                         connection_id=cid,
+                        first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
                     )
                     for name, (inc, cid) in live.items()
                 ]

@@ -13,6 +13,7 @@
 #include "topics.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/launch/events.hpp"
@@ -4182,6 +4183,8 @@ void individual_stop_freerun_can_zero_ecu_pause_and_hold(const fs::path& ecu, co
         std::condition_variable hub_cv;
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = false;
+        asked.intent.record_events = true;
+        asked.host.timeline = process::utf8_from_path(sub / "forced.timeline.json");
         // Short stop timeout scoped exclusively to this unresponsive-child forced-stop case.
         asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
 
@@ -4801,6 +4804,8 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         std::condition_variable hub_cv;
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
+        asked.intent.record_events = true;
+        asked.host.timeline = process::utf8_from_path(sub / "forced.timeline.json");
         // Short stop timeout scoped exclusively to this unresponsive-child fault case.
         asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
 
@@ -4863,6 +4868,18 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         const std::string text = launch::format_run_text(report);
+        require(report.run && report.run->scenario.timeline_record, "missing forced-stop timeline");
+        const auto& events = report.run->scenario.timeline_record->events();
+        require(std::count_if(events.begin(), events.end(), [](const auto& e) {
+                    return e.participant == "B" && e.at == SimTime{} && e.level == control::EventLevel::Warning &&
+                           e.text == "Runner: forced ECU stop confirmed";
+                }) == 1, "expected one confirmed forced stop at 0 ms");
+        require(std::count_if(events.begin(), events.end(), [](const auto& e) {
+                    return e.text == "Runner: ECU stop confirmed";
+                }) == 1 && std::any_of(events.begin(), events.end(), [](const auto& e) {
+                    return e.participant == "C" && e.at == SimTime{} + 20ms && e.level == control::EventLevel::Info &&
+                           e.text == "Runner: ECU stop confirmed";
+                }), "only C stopped cooperatively, at 20 ms");
         require(report.errors() == 0 && report.warnings() == 1,
                 "forced stop must have 0 errors and 1 warning:\n" + text);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
@@ -7263,8 +7280,20 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::atomic<int> decision_calls{0};
             std::atomic<int> complete_calls{0};
             std::atomic<runner::PeerStopCompletion> got_completion{runner::PeerStopCompletion::Failed};
-            std::atomic<bool> probe_not_busy{false};
-            std::atomic<bool> probe_rejected_not_running{false};
+            std::atomic<bool> busy_before_probe{true};
+            std::atomic<bool> ended_refusal_before_probe{false};
+            std::atomic<bool> probe_accepted_for_watch{false};
+            std::atomic<runner::PeerStopRejection> probe_intake_rejection{runner::PeerStopRejection::None};
+            std::mutex probe_mu;
+            std::string probe_intake_detail;
+            std::string probe_decision_detail;
+            std::string probe_complete_detail;
+            std::atomic<int> probe_decision_calls{0};
+            std::atomic<int> probe_complete_calls{0};
+            std::atomic<int> probe_sync_decision_calls{-1};
+            std::atomic<int> probe_sync_complete_calls{-1};
+            std::atomic<bool> probe_decision_not_running{false};
+            std::atomic<bool> probe_complete_rejected_not_running{false};
             std::thread driver([&] {
                 {
                     std::unique_lock lock(state_mu);
@@ -7293,17 +7322,49 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                     static_cast<void>(guard);
                     complete_calls.fetch_add(1, std::memory_order_acq_rel);
                     got_completion.store(o.completion, std::memory_order_release);
-                    // Intake is still open here while watch() hasn't unwound: submitting a probe
-                    // proves peer_stop_busy_ == false (not Busy); unwind then rejects it NotRunning.
+                    // Both clean and failed stops clear peer_op_busy() before on_complete. On a
+                    // clean stop, TimeCommands stays attached until watch() unwinds so the probe is
+                    // accepted for watch and later rejected NotRunning during unwind. On a failed
+                    // stop, complete_peer_stop() detaches TimeCommands before releasing busy so the
+                    // probe is synchronously rejected NotRunning inside request_peer_stop().
+                    busy_before_probe.store(controls.peer_op_busy(), std::memory_order_release);
+                    ended_refusal_before_probe.store(controls.time().ended_refusal("stop_peer").has_value(),
+                                                     std::memory_order_release);
                     runner::PeerStopRequest probe;
                     probe.participant = "__busy_probe__";
                     probe.connection_id = 1;
                     probe.on_decision = [&](const runner::PeerStopDecision& pd) {
-                        probe_rejected_not_running.store(!pd.accepted && pd.rejection == runner::PeerStopRejection::NotRunning,
+                        probe_decision_calls.fetch_add(1, std::memory_order_acq_rel);
+                        probe_decision_not_running.store(!pd.accepted &&
+                                                             pd.rejection == runner::PeerStopRejection::NotRunning &&
+                                                             pd.participant == "__busy_probe__" &&
+                                                             pd.connection_id == 1,
                                                          std::memory_order_release);
+                        const std::lock_guard lock(probe_mu);
+                        probe_decision_detail = pd.detail;
+                    };
+                    probe.on_complete = [&](const runner::PeerStopOutcome& po) {
+                        probe_complete_calls.fetch_add(1, std::memory_order_acq_rel);
+                        probe_complete_rejected_not_running.store(
+                            po.completion == runner::PeerStopCompletion::Rejected && !po.decision.accepted &&
+                                po.decision.rejection == runner::PeerStopRejection::NotRunning &&
+                                po.decision.participant == "__busy_probe__" && po.decision.connection_id == 1 &&
+                                po.detail == po.decision.detail,
+                            std::memory_order_release);
+                        const std::lock_guard lock(probe_mu);
+                        probe_complete_detail = po.detail;
                     };
                     const auto intake = controls.request_peer_stop(std::move(probe));
-                    probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
+                    probe_accepted_for_watch.store(intake.accepted_for_watch, std::memory_order_release);
+                    probe_intake_rejection.store(intake.rejection, std::memory_order_release);
+                    {
+                        const std::lock_guard lock(probe_mu);
+                        probe_intake_detail = intake.detail;
+                    }
+                    probe_sync_decision_calls.store(probe_decision_calls.load(std::memory_order_acquire),
+                                                    std::memory_order_release);
+                    probe_sync_complete_calls.store(probe_complete_calls.load(std::memory_order_acquire),
+                                                    std::memory_order_release);
                 };
                 require(controls.request_peer_stop(std::move(req)).accepted_for_watch, "committed stop: intake rejected");
             });
@@ -7349,9 +7410,51 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                         got_completion.load(std::memory_order_acquire) ==
                             (failed ? runner::PeerStopCompletion::Failed : runner::PeerStopCompletion::Stopped),
                     "committed stop: committed outcome was lost or changed");
-            require(probe_not_busy.load(std::memory_order_acquire) &&
-                        probe_rejected_not_running.load(std::memory_order_acquire),
-                    "committed stop: busy must be cleared before on_complete");
+            require(!busy_before_probe.load(std::memory_order_acquire),
+                    "committed stop: peer_op_busy() must be cleared before on_complete");
+            require(ended_refusal_before_probe.load(std::memory_order_acquire) == failed,
+                    "committed stop: TimeCommands must be detached before on_complete iff stop failed");
+            require(probe_decision_calls.load(std::memory_order_acquire) == 1 &&
+                        probe_complete_calls.load(std::memory_order_acquire) == 1,
+                    "committed stop: probe must deliver on_decision and on_complete exactly once");
+            require(probe_decision_not_running.load(std::memory_order_acquire) &&
+                        probe_complete_rejected_not_running.load(std::memory_order_acquire),
+                    "committed stop: probe callbacks must report Rejected/NotRunning");
+            std::string intake_detail;
+            std::string decision_detail;
+            std::string complete_detail;
+            {
+                const std::lock_guard lock(probe_mu);
+                intake_detail = probe_intake_detail;
+                decision_detail = probe_decision_detail;
+                complete_detail = probe_complete_detail;
+            }
+            if (!failed)
+            {
+                require(probe_accepted_for_watch.load(std::memory_order_acquire) &&
+                            probe_intake_rejection.load(std::memory_order_acquire) == runner::PeerStopRejection::None &&
+                            intake_detail.empty(),
+                        "committed stop (clean): probe must be accepted for watch while run is still attached");
+                require(probe_sync_decision_calls.load(std::memory_order_acquire) == 0 &&
+                            probe_sync_complete_calls.load(std::memory_order_acquire) == 0,
+                        "committed stop (clean): probe rejection must happen on watch unwind, not synchronously");
+                require(decision_detail == "the simulation is stopping or has ended" &&
+                            complete_detail == decision_detail,
+                        "committed stop (clean): unexpected unwind rejection detail: " + decision_detail);
+            }
+            else
+            {
+                require(!probe_accepted_for_watch.load(std::memory_order_acquire) &&
+                            probe_intake_rejection.load(std::memory_order_acquire) ==
+                                runner::PeerStopRejection::NotRunning &&
+                            intake_detail == "the simulation is not running or a global stop has already been requested",
+                        "committed stop (failed): probe must be synchronously rejected NotRunning after fault detach");
+                require(probe_sync_decision_calls.load(std::memory_order_acquire) == 1 &&
+                            probe_sync_complete_calls.load(std::memory_order_acquire) == 1,
+                        "committed stop (failed): probe on_decision and on_complete must fire synchronously");
+                require(decision_detail == intake_detail && complete_detail == intake_detail,
+                        "committed stop (failed): probe callback details must match synchronous intake detail");
+            }
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
         }
@@ -7500,8 +7603,12 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             std::atomic<int> decision_calls{0};
             std::atomic<int> complete_calls{0};
             std::atomic<runner::PeerStopCompletion> got_completion{runner::PeerStopCompletion::Failed};
+            std::atomic<bool> busy_before_probe{true};
             std::atomic<bool> probe_not_busy{false};
+            std::atomic<int> probe_decision_calls{0};
+            std::atomic<int> probe_complete_calls{0};
             std::atomic<bool> probe_rejected_not_running{false};
+            std::atomic<bool> probe_complete_rejected_not_running{false};
             std::thread driver([&] {
                 {
                     std::unique_lock lock(state_mu);
@@ -7531,12 +7638,21 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 req.on_complete = [&](const runner::PeerStopOutcome& o) {
                     complete_calls.fetch_add(1, std::memory_order_acq_rel);
                     got_completion.store(o.completion, std::memory_order_release);
+                    busy_before_probe.store(controls.peer_op_busy(), std::memory_order_release);
                     runner::PeerStopRequest probe;
                     probe.participant = "__busy_probe__";
                     probe.connection_id = 1;
                     probe.on_decision = [&](const runner::PeerStopDecision& pd) {
+                        probe_decision_calls.fetch_add(1, std::memory_order_acq_rel);
                         probe_rejected_not_running.store(!pd.accepted && pd.rejection == runner::PeerStopRejection::NotRunning,
                                                          std::memory_order_release);
+                    };
+                    probe.on_complete = [&](const runner::PeerStopOutcome& po) {
+                        probe_complete_calls.fetch_add(1, std::memory_order_acq_rel);
+                        probe_complete_rejected_not_running.store(
+                            po.completion == runner::PeerStopCompletion::Rejected && !po.decision.accepted &&
+                                po.decision.rejection == runner::PeerStopRejection::NotRunning,
+                            std::memory_order_release);
                     };
                     const auto intake = controls.request_peer_stop(std::move(probe));
                     probe_not_busy.store(intake.accepted_for_watch, std::memory_order_release);
@@ -7587,8 +7703,12 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             require(complete_calls.load(std::memory_order_acquire) == 1 &&
                         got_completion.load(std::memory_order_acquire) == runner::PeerStopCompletion::ForcedStop,
                     tag + ": committed ForcedStop must NOT be lost or converted to HandedOver");
-            require(probe_not_busy.load(std::memory_order_acquire) &&
-                        probe_rejected_not_running.load(std::memory_order_acquire),
+            require(!busy_before_probe.load(std::memory_order_acquire) &&
+                        probe_not_busy.load(std::memory_order_acquire) &&
+                        probe_decision_calls.load(std::memory_order_acquire) == 1 &&
+                        probe_complete_calls.load(std::memory_order_acquire) == 1 &&
+                        probe_rejected_not_running.load(std::memory_order_acquire) &&
+                        probe_complete_rejected_not_running.load(std::memory_order_acquire),
                     tag + ": busy must be cleared before on_complete(ForcedStop)");
             wait_pid_gone(pidA.load(std::memory_order_acquire), 30s);
             wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);

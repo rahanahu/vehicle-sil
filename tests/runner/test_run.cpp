@@ -32,6 +32,7 @@
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 
 #include <silkit/SilKit.hpp>
 #include <silkit/config/IParticipantConfiguration.hpp>

@@ -623,6 +623,10 @@ public:
                     out.set_removed_peer(name);
                     return write(out);
                 }
+                if (agent != agents.end())
+                {
+                    detail::refresh_unobserved_first_step(hub_, agent->second);
+                }
                 detail::peer_to_proto(name, agent != agents.end() ? &agent->second : nullptr, known ? &*known : nullptr, *out.mutable_peer());
                 sent_states[name] = out.peer().simulation_state();
                 return write(out);

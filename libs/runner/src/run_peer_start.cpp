@@ -111,6 +111,21 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         return !controller.runtime().stop_requested() &&
                controller.runtime().state() == orch::ParticipantState::Running;
     };
+    const auto failed_bridge = [this]() -> std::optional<std::string> {
+        for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
+        {
+            const ParticipantRun& p = outcome_.participants[i];
+            if (!stops_run(p))
+            {
+                continue;
+            }
+            if (p.exit.has_value() || (i < children_.size() && children_[i] && children_[i]->poll().has_value()))
+            {
+                return p.name;
+            }
+        }
+        return std::nullopt;
+    };
 
     if (request.participant.empty())
     {
@@ -132,6 +147,12 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         out.failed_peer = *failed;
         return reject(PeerStartRejection::PrecedingFault,
                       "required participant '" + *failed + "' already left the simulation");
+    }
+    if (const auto bridge = failed_bridge())
+    {
+        out.failed_peer = *bridge;
+        return reject(PeerStartRejection::PrecedingFault,
+                      "bridge participant '" + *bridge + "' already left the simulation");
     }
 
     const auto slot_opt = find_participant_index(request.participant);
@@ -249,6 +270,12 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
             out.failed_peer = *failed;
             return reject(PeerStartRejection::PrecedingFault,
                           "required participant '" + *failed + "' already left the simulation");
+        }
+        if (const auto bridge = failed_bridge())
+        {
+            out.failed_peer = *bridge;
+            return reject(PeerStartRejection::PrecedingFault,
+                          "bridge participant '" + *bridge + "' already left the simulation");
         }
         if (!reval.ok)
         {

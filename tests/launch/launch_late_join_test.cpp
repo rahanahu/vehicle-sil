@@ -8,12 +8,38 @@
 #include "launch_late_join_support.hpp"
 #include "time_commands_internal.hpp"
 #include "usecases/sha256.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 
 namespace {
 
 using namespace std::chrono_literals;
 using namespace vehicle_sil;
 using namespace vehicle_sil::launch_late_join_test;
+
+launch::RunRequest recording(const fs::path& dir, bool paused = false)
+{
+    auto request = sim_of(dir, paused);
+    request.intent.record_events = true;
+    request.host.timeline = process::utf8_from_path(dir / "events.timeline.json");
+    return request;
+}
+
+std::vector<std::string> confirmations(const launch::RunReport& report, std::string_view participant)
+{
+    require(report.run && report.run->scenario.timeline_record, "missing ECU event recording");
+    std::vector<std::string> result;
+    for (const auto& event : report.run->scenario.timeline_record->events())
+    {
+        if (event.participant == participant && event.text.starts_with("Runner: "))
+        {
+            result.push_back(event.text);
+        }
+    }
+    return result;
+}
+
+constexpr auto started = "Runner: ECU start confirmed";
+constexpr auto stopped = "Runner: ECU stop confirmed";
 
 bool peer_healthy(const control::Hub& hub, const control::PeerInfo& expected, long pid)
 {
@@ -161,7 +187,9 @@ void freerun_simple_can_stop_and_same_name_restart(const fs::path& ecu, const fs
     const CheckedOccupants checked = check_sim_occupants(sub);
     const config::SimulationConfig& fixed_cfg = checked.config;
 
-    run_file_with_driver(sim_of(sub), "Part 1", [&](DriverContext& dctx) {
+    auto request = recording(sub);
+    request.intent.record = {"A.step_count", "B.step_count"};
+    const auto report = run_file_with_driver(request, "Part 1", [&](DriverContext& dctx) {
         const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
 
         // 1. Wait for initial bidirectional CAN between A and B.
@@ -362,6 +390,25 @@ void freerun_simple_can_stop_and_same_name_restart(const fs::path& ecu, const fs
 
         dctx.stop();
     });
+
+    require(confirmations(report, "A") == std::vector<std::string>{started, stopped, started},
+            "stale operations and whole-run stop must not produce extra A events");
+    require(confirmations(report, "B") == std::vector<std::string>{started}, "B must continue without a stop");
+    const auto& record = *report.run->scenario.timeline_record;
+    require(record.series().size() == 2, "both counters must be recorded");
+    const auto& a = record.series()[0];
+    const auto& b = record.series()[1];
+    require(a.gaps.size() == 1 && a.gaps.front().kind == "generation_changed" && a.gaps.front().before &&
+                a.gaps.front().after < *a.gaps.front().before, "A must have a restart gap");
+    require(b.gaps.empty() && b.first_sample == SimTime{} && b.last_sample >= a.gaps.front().before,
+            "B must continue across the entire restart gap");
+    for (std::size_t i = 0; i < b.samples.size(); ++i)
+    {
+        const auto& sample = b.samples[i];
+        const auto count = static_cast<std::int64_t>(i);
+        require(sample.first == SimTime{} + 10ms * count && std::get<std::int64_t>(sample.value) == count + 1,
+                "B counter must advance by one every 10 ms");
+    }
 
     // 7. Focused sub-step on a real control::Hub distinguishing same-generation reconnect vs new-generation restart.
     {
@@ -649,6 +696,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         init_req.describe_timeout = scaled_timeout(15s);
 
         launch::RunRequest run_req;
+        run_req.intent.record_events = true;
+        run_req.host.timeline = process::utf8_from_path(sub / "initial.timeline.json");
         run_req.intent.start_paused = false;
         run_req.host.log_dir = process::shown_path(sub / "logs");
 
@@ -851,6 +900,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 dctx.stop();
             });
         require(init_res.report.ok(), "initial individual A run failed: " + init_res.report.message());
+        require(confirmations(init_res.report, "A") == std::vector<std::string>{started, stopped, started},
+                "initial individual A, stop and restart");
+        require(confirmations(init_res.report, "B") == std::vector<std::string>{started, stopped, started, stopped},
+                "only confirmed B operations should be recorded");
     }
 
     // (d) Bidirectional mutual exclusion between dynamic scenarios and individual peer start/stop
@@ -1169,7 +1222,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
         const CheckedOccupants checked = check_sim_occupants(sub);
         const config::SimulationConfig& fixed_cfg = checked.config;
 
-        run_file_with_driver(sim_of(sub), "capability/retry", [&](DriverContext& dctx) {
+        const auto report = run_file_with_driver(recording(sub), "capability/retry", [&](DriverContext& dctx) {
             const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
             eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "cap/retry: B running");
             const control::PeerInfo init_b = connected_peer_of(*h, "B");
@@ -1273,6 +1326,8 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
 
             dctx.stop();
         });
+        require(confirmations(report, "Flaky") == std::vector<std::string>{started},
+                "failed starts must not produce an event before retry");
     }
 
     // (b4) Fault-scoped start_timeout_ms: stall-in-comm-ready locally reaps without hurting B, then retry succeeds.
@@ -1338,7 +1393,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
         const CheckedOccupants checked = check_sim_occupants(sub);
         const config::SimulationConfig& fixed_cfg = checked.config;
 
-        run_file_with_driver(sim_of(sub, /*start_paused=*/true), "paused/0-ECU pause", [&](DriverContext& dctx) {
+        const auto report = run_file_with_driver(recording(sub, /*start_paused=*/true), "paused/0-ECU pause", [&](DriverContext& dctx) {
             struct PeerHoldGuard
             {
                 std::atomic<bool> comm_ready{false};
@@ -1486,6 +1541,15 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
             hold_guard.release();
             dctx.stop();
         });
+        require(confirmations(report, "Late") == std::vector<std::string>{started, stopped, started, stopped, started},
+                "same-time starts and stops must survive in order, even without a first step");
+        for (const auto& event : report.run->scenario.timeline_record->events())
+        {
+            if (event.participant == "Late" && event.text.starts_with("Runner: "))
+            {
+                require(event.at == SimTime{} + 50ms, "paused confirmations must use the current virtual time");
+            }
+        }
     }
 
     // (d1) Whole-run Stop race: in-flight mid-run start -> HandedOver; post-stop request -> NotRunning.
@@ -1501,7 +1565,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
         const CheckedOccupants checked = check_sim_occupants(sub);
         const config::SimulationConfig& fixed_cfg = checked.config;
 
-        run_file_with_driver(sim_of(sub), "whole-run stop race", [&](DriverContext& dctx) {
+        const auto report = run_file_with_driver(recording(sub), "whole-run stop race", [&](DriverContext& dctx) {
             const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
             eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "stop race: B running");
             const auto occ_b = occupants_of(fixed_cfg, checked.results, {"B"});
@@ -1537,6 +1601,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
             require(!after_stop.accepted_for_watch && after_stop.rejection == runner::PeerStartRejection::NotRunning,
                     "post-stop peer start must reject with NotRunning");
         });
+        require(confirmations(report, "Late").empty(), "handed-over start must not create a confirmation");
     }
 
     // (d2) Preceding required-ECU fault (exit-on-file) -> PrecedingFault, 0 spawns of Late, failed_participant preserved.
@@ -1555,7 +1620,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
         const config::SimulationConfig& fixed_cfg = checked.config;
 
         const launch::RunReport report = run_file_with_driver(
-            sim_of(sub), "preceding fault",
+            recording(sub), "preceding fault",
             [&](DriverContext& dctx) {
                 const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
                 eventually([&] { return try_int_value(*h, "Req", "step_count").value_or(0) >= 3; },
@@ -1591,6 +1656,9 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
             },
             /*expect_ok=*/false);
         require(!report.ok() && report.run.has_value(), "preceding fault run must fail with RunOutcome");
+        require(confirmations(report, "Late").empty(), "rejected start must not create a confirmation");
+        require(confirmations(report, "Req") == std::vector<std::string>{started, "Runner: ECU failure confirmed"},
+                "required ECU failure must be recorded without a normal stop");
         require(report.run->end.failed_participant == "Req",
                 "preceding fault must preserve failed_participant == 'Req', got '" +
                     report.run->end.failed_participant + "'");

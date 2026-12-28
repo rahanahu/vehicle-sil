@@ -9,6 +9,7 @@
 
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/core/sim_time.hpp"
+#include "vehicle_sil/scenario/availability_reason.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include <array>
@@ -50,20 +51,6 @@ enum class WatchMode
 };
 /// "at", "always", "once", "during".
 [[nodiscard]] const char* watch_mode_name(WatchMode mode);
-
-/// Why the availability clause (or simultaneous observation) of a failed condition did not hold.
-enum class AvailabilityReason
-{
-    Mismatch,
-    NotReported,
-    NoSampleYet,
-    NoSampleInWindow,
-    NoValueSinceAvailability,
-    Disconnected,
-};
-/// "mismatch", "not_reported", "no_sample_yet", "no_sample_in_window",
-/// "no_value_since_availability", "disconnected".
-[[nodiscard]] const char* availability_reason_name(AvailabilityReason reason);
 
 /// A right-hand variable value of a condition that a failed step did not meet.
 struct TimelineComparedValue
@@ -347,6 +334,9 @@ public:
     void failed(std::size_t step, TimelineFailure failure);
     /// Enables opt-in bounded recording of virtual-timestamped structured ECU events.
     void enable_events() noexcept { events_enabled_ = true; }
+    /// Before the first tick, record confirmed initial ECUs once. A scenario already decided
+    /// by begin() at time zero can still receive these confirmations in its empty event section.
+    void record_initial_starts(std::span<const std::string> participants);
     /// Records one structured ECU control event (no-op unless enable_events() was called and record is open).
     void event(std::string participant, SimTime at, control::EventLevel level, std::string text);
     /// Notes events dropped inside an ECU's Agent before reaching the Hub.

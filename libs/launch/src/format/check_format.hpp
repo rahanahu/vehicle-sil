@@ -7,7 +7,7 @@
 #include "vehicle_sil/json/json_writer.hpp"
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/launch/checked.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/runner/traffic.hpp"
 
 #include <cstddef>
@@ -17,6 +17,8 @@
 
 namespace vehicle_sil::scenario {
 struct ScenarioCheck; // scenario_check.hpp
+struct ScenarioRun;
+struct ScenarioStepRun;
 } // namespace vehicle_sil::scenario
 
 namespace vehicle_sil::launch::detail {

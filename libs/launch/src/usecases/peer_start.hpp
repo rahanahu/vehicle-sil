@@ -169,6 +169,10 @@ struct IndividualStartRequest
     std::span<const config::detail::UnregisteredPeerOrigin> unregistered_history{};
     /// Bus names currently connected outside (e.g. --connect).
     std::span<const std::string> outside{};
+    /// Immutable RunPlan-derived provenance for generated `--connect` CAN bridges in this Run.
+    std::span<const config::detail::GeneratedBridgeProvenance> generated_bridges{};
+    bool time_lock_realtime = false;
+    bool detailed_can = false;
     bool has_fixed_scenario = false;
     bool scenario_running = false;
     bool has_external_registry = false;
@@ -258,6 +262,9 @@ struct IndividualRevalidationContext
     std::span<const config::detail::ActiveOccupant> occupants{};
     std::span<const config::detail::UnregisteredPeerOrigin> unregistered_history{};
     std::span<const std::string> outside{};
+    std::span<const config::detail::GeneratedBridgeProvenance> generated_bridges{};
+    bool time_lock_realtime = false;
+    bool detailed_can = false;
     /// Optional observer invoked immediately before scoped bus conflict evaluation.
     std::function<void()> on_bus_evaluation{};
 };
@@ -342,6 +349,9 @@ struct MidRunPeerContext
     std::filesystem::path run_participant_base{};
     std::string run_id{"run"};
     std::vector<std::string> outside{};
+    std::vector<config::detail::GeneratedBridgeProvenance> generated_bridges{};
+    bool time_lock_realtime = false;
+    bool detailed_can = false;
     bool has_fixed_scenario = false;
     bool has_external_registry = false;
     bool has_faults = false;

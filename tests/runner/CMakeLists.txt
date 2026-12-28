@@ -32,6 +32,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run_participants_parallel.cpp
     test_run_plan.cpp
     test_run_recorder.cpp
+    test_run_scenario_stop.cpp
     test_run_watch_wiring.cpp
     test_stop_requests.cpp
     test_traffic.cpp

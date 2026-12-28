@@ -268,11 +268,12 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
                     }
                 }
             }
-            // Known now, at the controller's step now_: the next step's writes can take effect from
-            // the step after it.
+            // Wait steps end at P + tick, where P is the first controller step strictly after the
+            // deciding sample timestamp t (invariant to whether settling occurred at p == t).
             const std::size_t index = watch.step;
             watch.step = run_.steps.size();
-            base_ = now_ + tick_;
+            const SimTime first_tick_after_t = (t < now_) ? now_ : (now_ + tick_);
+            base_ = first_tick_after_t + tick_;
             pass(index, t, *base_);
         }
         return;
@@ -682,39 +683,50 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
     }
 }
 
-void ScenarioEngine::observe(SimTime p, bool final_boundary)
+void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
 {
-    // The samples and peer disconnects before p, by time; at one time samples precede disconnects,
-    // and within each kind entries follow the order of Scenario::participants.
+    // The samples and peer disconnects before p (or <= p for settled participants that are not
+    // shared with an active mixed watch whose other peer is unsettled, when inclusive_p is true),
+    // by time; at one time samples precede disconnects, and within each kind entries follow the
+    // order of Scenario::participants.
+    const std::vector<bool> can_consume_at_p =
+        inclusive_p ? consumable_participants_at(p) : std::vector<bool>{};
+    const auto participant_time_eligible = [&](std::size_t participant, SimTime t) noexcept {
+        return t < p ||
+               (inclusive_p && t == p && participant < can_consume_at_p.size() && can_consume_at_p[participant]);
+    };
     std::vector<TakenEvent> batch;
     for (std::size_t i = 0; i < samples_.size(); ++i)
     {
         if (i >= participants_read_.size() || !participants_read_[i])
         {
-            while (i < availabilities_.size() && !availabilities_[i].empty() && availabilities_[i].front()->time < p)
+            while (i < availabilities_.size() && !availabilities_[i].empty() &&
+                   participant_time_eligible(i, availabilities_[i].front()->time))
             {
                 availabilities_[i].pop_front();
             }
-            while (i < disconnects_.size() && !disconnects_[i].empty() && disconnects_[i].front() < p)
+            while (i < disconnects_.size() && !disconnects_[i].empty() &&
+                   participant_time_eligible(i, disconnects_[i].front()))
             {
                 disconnects_[i].pop_front();
             }
             continue;
         }
-        while (!samples_[i].empty() && samples_[i].front()->time < p)
+        while (!samples_[i].empty() && participant_time_eligible(i, samples_[i].front()->time))
         {
             batch.push_back(TakenEvent{samples_[i].front()->time, EventKind::ValueSample, i,
                                        std::move(samples_[i].front()), {}});
             samples_[i].pop_front();
         }
         while (uses_availability_ && i < availabilities_.size() && !availabilities_[i].empty() &&
-               availabilities_[i].front()->time < p)
+               participant_time_eligible(i, availabilities_[i].front()->time))
         {
             batch.push_back(TakenEvent{availabilities_[i].front()->time, EventKind::Availability, i, {},
                                        std::move(availabilities_[i].front())});
             availabilities_[i].pop_front();
         }
-        while (i < disconnects_.size() && !disconnects_[i].empty() && disconnects_[i].front() < p)
+        while (i < disconnects_.size() && !disconnects_[i].empty() &&
+               participant_time_eligible(i, disconnects_[i].front()))
         {
             batch.push_back(TakenEvent{disconnects_[i].front(), EventKind::Disconnect, i, {}, {}});
             disconnects_[i].pop_front();
@@ -722,15 +734,16 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
     }
     std::stable_sort(batch.begin(), batch.end(), taken_event_before);
 
-    // Extract eligible CAN/J1939 observations (< p, or <= p on final_boundary) preserving exact
-    // arrival order within each timestamp (NEVER coalesce by timestamp).
+    // Extract eligible CAN/J1939 observations (< p, or <= p on final_boundary / settled CAN)
+    // preserving exact arrival order within each timestamp (NEVER coalesce by timestamp).
+    const bool can_inclusive = final_boundary || (inclusive_p && settled_can_at_p_);
     std::vector<QueuedCanObservation> can_batch;
     if (!can_observations_.empty())
     {
         std::deque<QueuedCanObservation> remaining;
         for (QueuedCanObservation& q : can_observations_)
         {
-            if (q.obs.observable_at < p || (final_boundary && q.obs.observable_at == p))
+            if (q.obs.observable_at < p || (can_inclusive && q.obs.observable_at == p))
             {
                 can_batch.push_back(std::move(q));
             }
@@ -778,7 +791,8 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         for (const Watch& w : watches_)
         {
             const std::optional<SimTime> at = !w.opened ? std::optional<SimTime>(w.from) : w.until;
-            if (at && (*at < p || (final_boundary && w.opened && *at == p)))
+            const bool watch_inc = inclusive_p && watch_participants_in_mask(scenario_, w, can_consume_at_p);
+            if (at && (*at < p || (final_boundary && w.opened && *at == p) || (watch_inc && *at == p)))
             {
                 consider(*at);
             }
@@ -786,7 +800,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         for (const CanWatch& cw : can_watches_)
         {
             const SimTime at = !cw.opened ? cw.from : cw.until;
-            if (at < p || (final_boundary && cw.opened && at == p))
+            if (at < p || (final_boundary && cw.opened && at == p) || (inclusive_p && settled_can_at_p_ && at == p))
             {
                 consider(at);
             }
@@ -1152,6 +1166,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                 {
                     continue;
                 }
+                if (inclusive_p && t == p && !watch_participants_in_mask(scenario_, watches_[i], can_consume_at_p))
+                {
+                    continue;
+                }
                 if (!watches_[i].opened && watches_[i].from <= t)
                 {
                     open_watch(watches_[i]);
@@ -1176,6 +1194,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                 {
                     continue;
                 }
+                if (inclusive_p && t == p && !watch_participants_in_mask(scenario_, watches_[i], can_consume_at_p))
+                {
+                    continue;
+                }
                 if (!watches_[i].opened && watches_[i].from == t && (!final_boundary || t < p))
                 {
                     open_watch(watches_[i]);
@@ -1196,6 +1218,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         // 2. Open CAN watches at `from == t` BEFORE feeding CAN observations at `t`.
         for (std::size_t i = 0; i < can_watches_.size() && phase_ == Phase::Running; ++i)
         {
+            if (inclusive_p && t == p && !settled_can_at_p_)
+            {
+                continue;
+            }
             if (!can_watches_[i].decided && !can_watches_[i].opened && can_watches_[i].from == t &&
                 (!final_boundary || t < p))
             {
@@ -1226,6 +1252,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
         // 4. Close CAN watches at `until == t` AFTER feeding all CAN observations at `t`.
         for (std::size_t i = 0; i < can_watches_.size() && phase_ == Phase::Running; ++i)
         {
+            if (inclusive_p && t == p && !settled_can_at_p_)
+            {
+                continue;
+            }
             if (!can_watches_[i].decided && can_watches_[i].opened && can_watches_[i].until == t)
             {
                 close_can_watch(can_watches_[i], t);
@@ -1278,7 +1308,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
     }
 }
 
-void ScenarioEngine::observe_extra(SimTime p)
+void ScenarioEngine::observe_extra(SimTime p, bool inclusive_p)
 {
     // Drain samples from written-only scenario participants (those not read by scenario conditions
     // or sample-based motions) without advancing last_seen_ or triggering watch evaluations.
@@ -1289,7 +1319,8 @@ void ScenarioEngine::observe_extra(SimTime p)
         {
             continue;
         }
-        while (!samples_[i].empty() && samples_[i].front()->time < p)
+        const bool inc = inclusive_p && i < settled_participants_at_p_.size() && settled_participants_at_p_[i];
+        while (!samples_[i].empty() && (samples_[i].front()->time < p || (inc && samples_[i].front()->time == p)))
         {
             if (record_ != nullptr)
             {

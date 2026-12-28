@@ -135,6 +135,15 @@ message PingReply {
   repeated string features = 5;
 }
 
+// Whether an incarnation's unobserved first step defaults to virtual time 0 or is unknown
+// (for example, a participant expected to late-join or restart mid-run). When PeerInfo.first_step_ns
+// is present, the observed first_step_ns always takes precedence.
+enum FirstStepOrigin {
+  FIRST_STEP_ORIGIN_UNSPECIFIED = 0; // no agent / placeholder row, or older server
+  FIRST_STEP_ORIGIN_ZERO = 1;        // unobserved first step defaults to virtual time 0
+  FIRST_STEP_ORIGIN_UNKNOWN = 2;     // unobserved first step is unknown (must not be assumed 0)
+}
+
 message PeerInfo {
   reserved 5; // was `status`, which no agent ever filled
   reserved "status";
@@ -156,6 +165,13 @@ message PeerInfo {
   // Hub's non-zero ConnectionId for this peer's agent connection (0 for SIL-Kit-only placeholder
   // rows where has_agent is false). Changes on every reconnect, including same-incarnation reconnects.
   uint64 connection_id = 11;
+  // Observed virtual time in nanoseconds of this incarnation's actual first step (latched on
+  // sequence == 1), or absent when not yet observed or when has_agent is false. Explicit presence
+  // distinguishes observed 0 ns from unobserved.
+  optional sint64 first_step_ns = 12;
+  // Unobserved first-step origin policy for this incarnation (FIRST_STEP_ORIGIN_UNSPECIFIED for
+  // SIL-Kit-only placeholder rows where has_agent is false, or older servers).
+  FirstStepOrigin first_step_origin = 13;
 }
 
 message ListPeersRequest {}

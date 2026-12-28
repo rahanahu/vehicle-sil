@@ -59,6 +59,9 @@ public:
     /// version of the messages (with variables or without).
     [[nodiscard]] bool offers_control(std::size_t i) const;
 
+    /// Standby ECUs retain their history. Disabled bridges and --connect bridges do not.
+    [[nodiscard]] bool retains_incarnation_history(std::size_t i) const;
+
     /// The enabled, required ECUs whose --describe offers a control agent in this launcher's
     /// version of the messages: their hello is waited for. Not a participant with describe: false
     /// (the launcher does not know whether it has an agent): note_links() looks again for it.

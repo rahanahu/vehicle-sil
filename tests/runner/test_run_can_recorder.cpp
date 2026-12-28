@@ -17,6 +17,7 @@
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/j1939/transfer_sniffer.hpp"
+#include "vehicle_sil/scenario/scenario_run.hpp"
 
 #include <silkit/services/can/ICanController.hpp>
 

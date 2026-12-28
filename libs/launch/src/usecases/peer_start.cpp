@@ -547,6 +547,9 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
     cfg_ctx.occupants = request.occupants;
     cfg_ctx.unregistered_history = request.unregistered_history;
     cfg_ctx.outside = request.outside;
+    cfg_ctx.generated_bridges = request.generated_bridges;
+    cfg_ctx.time_lock_realtime = request.time_lock_realtime;
+    cfg_ctx.detailed_can = request.detailed_can;
     cfg_ctx.strict = request.strict;
     cfg_ctx.has_fixed_scenario = request.has_fixed_scenario;
     cfg_ctx.scenario_running = request.scenario_running;
@@ -850,6 +853,9 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     cfg_ctx.occupants = ctx.occupants;
     cfg_ctx.unregistered_history = ctx.unregistered_history;
     cfg_ctx.outside = ctx.outside;
+    cfg_ctx.generated_bridges = ctx.generated_bridges;
+    cfg_ctx.time_lock_realtime = ctx.time_lock_realtime;
+    cfg_ctx.detailed_can = ctx.detailed_can;
     cfg_ctx.strict = prepared.strict;
     cfg_ctx.has_fixed_scenario = ctx.has_fixed_scenario;
     cfg_ctx.scenario_running = ctx.scenario_running;
@@ -1079,6 +1085,35 @@ MidRunPeerContext make_mid_run_peer_context(const runner::RunPlan& plan, std::st
     {
         ctx.outside.push_back(o.network);
     }
+    ctx.time_lock_realtime = plan.check.time_lock.locked;
+    ctx.detailed_can = plan.detailed_can;
+    for (std::size_t slot = 0; slot < plan.members.size(); ++slot)
+    {
+        if (!plan.members[slot].outside.has_value())
+        {
+            continue;
+        }
+        const config::NetworkOutside& o = *plan.members[slot].outside;
+        config::detail::GeneratedBridgeProvenance gb;
+        gb.slot = slot;
+        gb.network = o.network;
+        const auto net_it = std::find_if(ctx.run_fixed_config.networks.begin(), ctx.run_fixed_config.networks.end(),
+                                         [&o](const config::NetworkConfig& n) { return n.name == o.network; });
+        if (net_it != ctx.run_fixed_config.networks.end())
+        {
+            gb.network_kind = net_it->kind;
+        }
+        gb.participant = o.participant;
+        gb.tool = o.tool;
+        gb.tool_path = o.tool_path;
+        gb.target = o.target;
+        if (o.arguments)
+        {
+            gb.arguments = *o.arguments;
+        }
+        gb.resolved_device = o.resolved_device;
+        ctx.generated_bridges.push_back(std::move(gb));
+    }
     ctx.has_fixed_scenario = plan.scenario() != nullptr;
     ctx.has_external_registry = !plan.external_registry_uri.empty();
     ctx.has_faults = !plan.faults.empty();
@@ -1301,6 +1336,26 @@ std::string normalize_peer_control_reason(std::string code)
     return code;
 }
 
+/// Converts a slot-preserving snapshot from ActiveOccupantsTable into a compact occupant list
+/// while retaining each entry's authoritative table slot index (`occ.slot = idx`) so standby or
+/// reaped empty slots never shift generated bridge slot indices.
+std::vector<config::detail::ActiveOccupant> flatten_occupant_slots(
+    const std::vector<std::optional<config::detail::ActiveOccupant>>& slots)
+{
+    std::vector<config::detail::ActiveOccupant> out;
+    out.reserve(slots.size());
+    for (std::size_t idx = 0; idx < slots.size(); ++idx)
+    {
+        if (slots[idx].has_value())
+        {
+            config::detail::ActiveOccupant occ = *slots[idx];
+            occ.slot = idx;
+            out.push_back(std::move(occ));
+        }
+    }
+    return out;
+}
+
 PeerControlStartOutcome map_start_outcome(const runner::PeerStartOutcome& out, bool strict)
 {
     PeerControlStartOutcome res;
@@ -1481,7 +1536,22 @@ public:
             {
                 return refused("peer-op-busy", "another individual peer operation is already in progress");
             }
-            scenario_running = lease.controls->write_refusal().has_value();
+            if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
+            {
+                return refused("not-running", ended->message);
+            }
+            runner::ControlStage control_stage = runner::ControlStage::Detached;
+            bool control_stop_requested = false;
+            lease.controls->time().look([&](const runner::TimeFacts& facts) {
+                control_stage = facts.situation.stage;
+                control_stop_requested = facts.situation.stop_requested;
+                scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
+                                   facts.situation.dynamic_scenario_running;
+            });
+            if (control_stop_requested || control_stage != runner::ControlStage::Attached)
+            {
+                return refused("not-running", "the simulation is not running or a global stop has been requested");
+            }
         }
 
         // Snapshot occupants outside any RunControls access. Fail closed when occupant tracking
@@ -1490,7 +1560,8 @@ public:
         {
             return refused("occupancy-unknown", "active occupants tracking is unavailable for this run");
         }
-        const std::vector<config::detail::ActiveOccupant> initial_occupants = occupants_->snapshot();
+        const std::vector<config::detail::ActiveOccupant> initial_occupants =
+            flatten_occupant_slots(occupants_->snapshot_slots());
 
         const auto before_describe = std::chrono::steady_clock::now();
         if (ctx.cancelled())
@@ -1514,6 +1585,9 @@ public:
         prep_req.run_participant_base = context_->run_participant_base;
         prep_req.occupants = initial_occupants;
         prep_req.outside = context_->outside;
+        prep_req.generated_bridges = context_->generated_bridges;
+        prep_req.time_lock_realtime = context_->time_lock_realtime;
+        prep_req.detailed_can = context_->detailed_can;
         prep_req.has_fixed_scenario = context_->has_fixed_scenario;
         prep_req.scenario_running = scenario_running;
         prep_req.has_external_registry = context_->has_external_registry;
@@ -1595,8 +1669,8 @@ public:
         auto state_ptr = state_;
         auto ctx_ptr = context_;
         auto occ_table = occupants_;
-        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants, held_origins]() {
-            *held_occupants = occ_table->snapshot();
+        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants, held_origins]() -> IndividualRevalidationContext {
+            *held_occupants = flatten_occupant_slots(occ_table->snapshot_slots());
             IndividualRevalidationContext rctx;
             if (held_origins)
             {
@@ -1607,8 +1681,15 @@ public:
             rctx.current_run_id = ctx_ptr->run_id;
             if (auto lease = state_ptr->acquire_controls())
             {
-                rctx.run_stopping = lease.controls->stops().requested() ||
-                                    lease.controls->phase() != runner::Phase::Running;
+                runner::ControlStage control_stage = runner::ControlStage::Detached;
+                bool control_stop_requested = false;
+                lease.controls->time().look([&](const runner::TimeFacts& facts) {
+                    control_stage = facts.situation.stage;
+                    control_stop_requested = facts.situation.stop_requested;
+                });
+                rctx.run_stopping = lease.controls->stops().requested() || control_stop_requested ||
+                                    lease.controls->phase() != runner::Phase::Running ||
+                                    control_stage != runner::ControlStage::Attached;
                 rctx.scenario_running = lease.controls->write_refusal().has_value();
             }
             else
@@ -1622,6 +1703,9 @@ public:
             rctx.default_base = ctx_ptr->run_participant_base;
             rctx.occupants = *held_occupants;
             rctx.outside = ctx_ptr->outside;
+            rctx.generated_bridges = ctx_ptr->generated_bridges;
+            rctx.time_lock_realtime = ctx_ptr->time_lock_realtime;
+            rctx.detailed_can = ctx_ptr->detailed_can;
             return rctx;
         };
 

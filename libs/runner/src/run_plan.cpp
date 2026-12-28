@@ -5,13 +5,14 @@
 
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
+#include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
 #include "vehicle_sil/process/paths.hpp"
 
 #include <algorithm>
@@ -30,17 +31,39 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
     {
         return false;
     }
-    if (!plan.external_registry_uri.empty() || !plan.faults.empty() || !check.outside.empty())
+    if (!plan.external_registry_uri.empty() || !plan.faults.empty() || config::registry_on_network(*check.config) ||
+        (check.config->registry_uri.has_value() && !check.config->registry_uri->empty()))
     {
         return false;
     }
-    if (plan.detailed_can && !can::silkit_supports_netsim_departure())
+    if (check.outside.empty())
     {
-        return false;
+        if (plan.detailed_can && !can::silkit_supports_netsim_departure())
+        {
+            return false;
+        }
+        if (check.time_lock.locked)
+        {
+            return false;
+        }
     }
-    if (check.time_lock.locked || config::registry_on_network(*check.config))
+    else
     {
-        return false;
+        if (!check.time_lock.locked || plan.detailed_can)
+        {
+            return false;
+        }
+        for (const config::NetworkOutside& outside : check.outside)
+        {
+            const auto net =
+                std::find_if(check.config->networks.begin(), check.config->networks.end(),
+                             [&outside](const config::NetworkConfig& n) { return n.name == outside.network; });
+            if (net == check.config->networks.end() || !net->valid || net->kind != NetworkKind::Can ||
+                !config::is_can_bridge_tool(outside.tool))
+            {
+                return false;
+            }
+        }
     }
     bool any_enabled = false;
     bool any_required = false;
@@ -55,6 +78,10 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
         if (p.required)
         {
             any_required = true;
+        }
+        else if (!check.outside.empty())
+        {
+            return false;
         }
         if (p.manual || p.role != config::ParticipantRole::Ecu || !p.describe)
         {
@@ -237,6 +264,12 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
         }
     }
     RunPlan plan;
+    if (!check.outside.empty())
+    {
+        // Preserve the pre-bridge vehicle configuration so mid-run peer start sees the original
+        // file participants without synthetic `--connect` bridge rows.
+        plan.fixed_config = *check.config;
+    }
     plan.check = detail::with_bridges(check);
     if (scenario != nullptr)
     {
