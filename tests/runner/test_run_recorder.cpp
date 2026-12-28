@@ -1756,10 +1756,10 @@ TEST_CASE(run_recorder_confirmations_share_log_order_and_extend_manual_recording
     CHECK(rec->recorded_to() == at(20ms));
     CHECK(rec->series().front().last_sample == at(0ms));
     CHECK_EQ(rec->events().size(), std::size_t{4});
-    CHECK_EQ(rec->events()[0].text, "Runner: ECU start confirmed");
-    CHECK_EQ(rec->events()[1].text, "first step");
-    CHECK_EQ(rec->events()[2].text, "stop");
-    CHECK_EQ(rec->events()[3].text, "start");
+    CHECK(rec->events()[0].text == "Runner: ECU start confirmed");
+    CHECK(rec->events()[1].text == "first step");
+    CHECK(rec->events()[2].text == "stop");
+    CHECK(rec->events()[3].text == "start");
     fix.samples.record_ecu_event("A", {at(30ms), control::EventLevel::Info, "late"});
     CHECK(fix.samples.take_events().empty());
 }
