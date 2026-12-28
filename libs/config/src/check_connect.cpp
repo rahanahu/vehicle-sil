@@ -10,6 +10,7 @@
 
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
+#include "vehicle_sil/config/detail/xl_selection.hpp"
 
 #include <algorithm>
 #include <map>
@@ -457,11 +458,44 @@ std::optional<Finding> unknown_connect_network(const SimulationConfig& config, c
     return Finding{Severity::Error, "connect-network", std::move(message), 0, "", ""};
 }
 
+std::optional<Finding> detail::xl_selection_problem(const SimulationConfig& config,
+                                                    std::span<const ConnectRequest> requests, Os os)
+{
+    if (std::none_of(requests.begin(), requests.end(), [](const auto& r) { return r.expect_xl.has_value(); }))
+    {
+        return std::nullopt;
+    }
+    for (const auto& request : requests)
+    {
+        const auto network = std::find_if(config.networks.begin(), config.networks.end(),
+                                          [&](const NetworkConfig& n) { return n.name == request.network; });
+        if (network == config.networks.end())
+        {
+            return unknown_connect_network(config, request);
+        }
+        const bool xl = network->kind == NetworkKind::Can &&
+                        read_connect_target(network->kind, request.target, os).backend == "xl";
+        if (xl != request.expect_xl.has_value())
+        {
+            return Finding{Severity::Error, "connect-target",
+                           xl ? "expect_xl is missing the XL connection for " + network->name
+                              : "network '" + network->name + "': expect_xl requires a Vector XL CAN target",
+                           network->line, "", network->name};
+        }
+    }
+    return std::nullopt;
+}
+
 ConnectCheck check_connections(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
                                const std::vector<ConnectRequest>& requests, const ConnectTools* tools)
 {
     ConnectCheck out;
     const Os os = tools != nullptr ? tools->os : kThisOs;
+    if (auto problem = detail::xl_selection_problem(config, requests, os))
+    {
+        out.findings.push_back(std::move(*problem));
+        return out;
+    }
     const auto add = [&out](Severity severity, const char* code, std::size_t line, std::string message,
                             const std::string& participant, const std::string& network) {
         out.findings.push_back(Finding{severity, code, std::move(message), line, participant, network});
@@ -517,12 +551,6 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         NetworkOutside outside;
         outside.network = network->name;
         const ConnectTarget read = read_connect_target(network->kind, request->target, os);
-        if (request->expect_xl && (network->kind != NetworkKind::Can || read.backend != "xl"))
-        {
-            add(Severity::Error, "connect-target", network->line, prefix + "expect_xl requires a Vector XL CAN target",
-                "", network->name);
-            continue;
-        }
         outside.tool = std::string(bridge_tool(network->kind, read.backend));
         outside.target = request->target;
         outside.participant = bridge_participant(network->name);

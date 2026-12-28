@@ -1560,7 +1560,6 @@ TEST_CASE(xl_selection_requires_one_identity_for_each_channel_and_survives_reque
     for (const auto* invalid : {
              R"("connect":{"A":"none"},"expect_xl":{"A":[1,2,3,4]})",
              R"("connect":{"A":"socketcan:can0"},"expect_xl":{"A":[1,2,3,4]})",
-             R"("connect":{"A":"virtual:1","B":"physical:1"},"expect_xl":{"A":[1,2,3,4]})",
              R"("connect":{"A":"virtual:1","B":"virtual:2"},"expect_xl":{"A":[1,2,3,4],"B":[1,2,3,4]})",
              R"("connect":{"A":"virtual:1","B":"xl:virtual:01"},"expect_xl":{"A":[1,2,3,4],"B":[1,2,3,5]})"})
     {
@@ -1568,24 +1567,19 @@ TEST_CASE(xl_selection_requires_one_identity_for_each_channel_and_survives_reque
     }
     const auto file = file_of(with(R"("expect_xl":{"A":[1,2,0,4]},"connect":{"A":"virtual:1"})"));
     RunRequest cli;
-    for (const auto& conflict : std::vector<ConnectRequest>{{"A", "none"}, {"A", "virtual:2"}, {"A", "physical:2"},
-                                                           {"B", "xl:virtual:3"}})
+    for (const auto& conflict : std::vector<ConnectRequest>{{"A", "none"}, {"A", "virtual:2"}, {"A", "physical:2"}})
     {
         cli.intent.connect = {conflict};
         const auto merged = with_request_file(cli, file);
         for (const auto command : {RequestCommand::Run, RequestCommand::Check})
         {
             const auto errors = messages(merged, command);
-            CHECK(std::find(errors.begin(), errors.end(), conflict.network == "A"
-                ? "--connect cannot override the expect_xl selection for A"
-                : "expect_xl is missing the XL connection for B") != errors.end());
+            CHECK(std::find(errors.begin(), errors.end(),
+                            "--connect cannot override the expect_xl selection for A") != errors.end());
         }
-        if (conflict.network == "A")
-        {
-            std::vector<std::string> from_file;
-            CHECK(merge_connect(cli.intent.connect, file.intent.connect, &from_file) == cli.intent.connect);
-            CHECK(from_file.empty());
-        }
+        std::vector<std::string> from_file;
+        CHECK(merge_connect(cli.intent.connect, file.intent.connect, &from_file) == cli.intent.connect);
+        CHECK(from_file.empty());
     }
     cli.intent.connect = {{"B", "packet:eth0"}};
     CHECK(messages(with_request_file(cli, file)).empty());
@@ -1595,6 +1589,54 @@ TEST_CASE(xl_selection_requires_one_identity_for_each_channel_and_survives_reque
     const auto counted = connect_for_config(missing, request.intent.connect, request.origin);
     CHECK(counted.connect.size() == 1);
     CHECK(!check_connections(missing, {}, counted.connect, nullptr).findings.empty());
+}
+
+TEST_CASE(xl_selection_checks_file_and_added_targets_by_network_kind_before_any_tool_lookup)
+{
+    using namespace vehicle_sil::config::test::check_setup;
+    using vehicle_sil::NetworkKind;
+    const auto pinned = file_of(with(R"("connect":{"A":"virtual:1"},"expect_xl":{"A":[1,2,3,4]})"));
+    for (const std::string target : {"virtual:1", "physical:1", "xl:virtual:3", "xl:logger"})
+    {
+        RunRequest cli;
+        cli.intent.connect = {{"B", target}};
+        const auto both = file_of(with(R"("connect":{"A":"virtual:1","B":")" + target +
+                                       R"("},"expect_xl":{"A":[1,2,3,4]})"));
+        for (const auto& request : {with_request_file(RunRequest{}, both), with_request_file(cli, pinned)})
+        {
+            CHECK(messages(request, RequestCommand::Run).empty());
+            CHECK(messages(request, RequestCommand::Check).empty());
+            Setup setup;
+            setup.network("A", NetworkKind::Can, 1).network("B", NetworkKind::Can, 2);
+            const auto counted = connect_for_config(setup.config, request.intent.connect, request.origin);
+            FakeTools fake;
+            auto tools = fake.tools();
+            const auto find = tools.find;
+            int lookups = 0;
+            tools.find = [&](std::string_view name) {
+                ++lookups;
+                return find(name);
+            };
+            const auto missing = check_connections(setup.config, {}, counted.connect, &tools);
+            CHECK(missing.findings.size() == 1 && missing.findings.front().severity == Severity::Error &&
+                  missing.findings.front().message == "expect_xl is missing the XL connection for B");
+            CHECK(missing.outside.empty() && lookups == 0 && fake.runs.empty());
+
+            auto& b = setup.config.networks.back();
+            b.kind = NetworkKind::Ethernet;
+            b.external.emplace().all_frames = true;
+            const auto mixed = check_connections(setup.config, {}, counted.connect, &tools);
+            CHECK(mixed.findings.empty() && mixed.outside.size() == 2 && lookups == 2);
+            CHECK(mixed.outside.at(1).target == target && mixed.outside.at(1).tool == "vehicle_sil_ethernet_bridge");
+            CHECK(mixed.outside.at(1).arguments.has_value());
+            const auto& args = *mixed.outside.at(1).arguments;
+            CHECK(std::find(args.begin(), args.end(), "--expect-xl") == args.end());
+            setup.config.networks.front().kind = NetworkKind::Ethernet;
+            const auto wrong = check_connections(setup.config, {}, counted.connect, &tools);
+            CHECK(wrong.findings.size() == 1 && wrong.findings.front().severity == Severity::Error);
+            CHECK(wrong.outside.empty() && lookups == 2);
+        }
+    }
 }
 
 TEST_CASE(xl_selection_reaches_each_bridge_once_and_relisting_cannot_replace_it)

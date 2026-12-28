@@ -76,19 +76,12 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
     const std::string scenario = origin.named("scenario", "--scenario", "scenario");
     const std::string paused = origin.named("start_paused", "--start-paused", "start_paused");
     std::vector<config::Finding> out = validate_timing(request);
-    if (std::any_of(intent.connect.begin(), intent.connect.end(), [](const auto& r) { return r.expect_xl.has_value(); }))
+    for (const auto& r : intent.connect)
     {
-        for (const auto& r : intent.connect)
+        if (r.expect_xl && std::count_if(intent.connect.begin(), intent.connect.end(),
+                                         [&](const auto& other) { return other.network == r.network; }) > 1)
         {
-            if (r.expect_xl && std::count_if(intent.connect.begin(), intent.connect.end(),
-                                             [&](const auto& other) { return other.network == r.network; }) > 1)
-            {
-                out.push_back(usage("--connect cannot override the expect_xl selection for " + r.network));
-            }
-            else if (!r.expect_xl && config::connect_device_key(NetworkKind::Can, r.target).starts_with("xl:"))
-            {
-                out.push_back(usage("expect_xl is missing the XL connection for " + r.network));
-            }
+            out.push_back(usage("--connect cannot override the expect_xl selection for " + r.network));
         }
     }
     // A test takes the scenarios of its own list: a parameter is for each of them.

@@ -20,6 +20,7 @@
 #include "vehicle_sil/config/time_plan.hpp"
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
+#include "vehicle_sil/config/detail/xl_selection.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
@@ -1189,6 +1190,12 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         config::ConfigConnect counted = config::connect_for_config(*report.config, intent.connect, request.origin);
         connect = std::move(counted.connect);
         report.findings.insert(report.findings.end(), counted.notes.begin(), counted.notes.end());
+        if (auto problem = config::detail::xl_selection_problem(*report.config, connect))
+        {
+            report.findings.push_back(std::move(*problem));
+            finalize(report);
+            return report;
+        }
         // The file and the request decide it: before any executable is asked.
         report.time_lock = config::time_lock(*report.config, connect, intent.time_policy);
         const std::vector<config::Finding> time = config::time_lock_findings(

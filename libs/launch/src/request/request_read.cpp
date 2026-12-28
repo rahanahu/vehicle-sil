@@ -528,13 +528,19 @@ private:
         std::set<std::pair<bool, config::XlExpectation>> channels;
         for (const auto& request : requests)
         {
+            // An unpinned target such as virtual:1 may name an Ethernet interface.
+            // Only the simulation configuration can tell us whether it needs a pin.
+            if (!request.expect_xl)
+            {
+                continue;
+            }
             const auto key = config::connect_device_key(NetworkKind::Can, request.target);
-            if (key.starts_with("xl:") != request.expect_xl.has_value())
+            if (!key.starts_with("xl:"))
             {
                 error("value", doc().line(node), "expect_xl must cover exactly the XL connections: check " + request.network);
             }
-            else if (request.expect_xl && (!selectors.insert(key).second ||
-                     !channels.emplace(key.starts_with("xl:virtual:"), *request.expect_xl).second))
+            else if (!selectors.insert(key).second ||
+                     !channels.emplace(key.starts_with("xl:virtual:"), *request.expect_xl).second)
             {
                 error("value", doc().line(node), "expect_xl: duplicate XL channel for " + request.network);
             }
