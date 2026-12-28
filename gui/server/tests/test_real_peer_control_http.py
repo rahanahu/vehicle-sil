@@ -1193,6 +1193,7 @@ def test_real_launcher_peer_control_lifecycle_and_scenario_exclusion(tmp_path: P
             await ws.until(is_synced)
 
             # Start paused with Engine and Dashboard.
+            before_run = len(ws.received)
             st, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
             assert st == 200, started
             run_id, instance = started["run_id"], started["instance"]
@@ -1201,16 +1202,54 @@ def test_real_launcher_peer_control_lifecycle_and_scenario_exclusion(tmp_path: P
                 if not any(pred(m) for m in ws.received):
                     await ws.until(pred)
 
-            await _wait_ws(
-                lambda m: m["type"] == "variables"
-                and m["variables"]["state"] == "ready"
-                and len(m["variables"]["peers"]) == 2
-                and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
-            )
+            def _ready_and_holding_t0(_: dict[str, Any] | None = None) -> bool:
+                latest_vars = next(
+                    (
+                        m.get("variables")
+                        for m in reversed(ws.received[before_run:])
+                        if m.get("type") == "variables" and m.get("run_id") == run_id
+                    ),
+                    None,
+                )
+                latest_state = next(
+                    (
+                        m["event"]
+                        for m in reversed(ws.received[before_run:])
+                        if m.get("type") == "event"
+                        and m.get("run_id") == run_id
+                        and isinstance(m.get("event"), dict)
+                        and m["event"].get("event") == "state"
+                    ),
+                    None,
+                )
+                return (
+                    isinstance(latest_vars, dict)
+                    and latest_vars.get("state") == "ready"
+                    and isinstance(latest_vars.get("peers"), list)
+                    and len(latest_vars["peers"]) == 2
+                    and all(
+                        isinstance(p, dict) and p.get("connected") is True and p.get("variables")
+                        for p in latest_vars["peers"]
+                    )
+                    and isinstance(latest_state, dict)
+                    and latest_state.get("paused") is True
+                    and latest_state.get("holding") is True
+                    and type(latest_state.get("paused_at_ms")) is int
+                    and latest_state.get("paused_at_ms") == 0
+                )
+
+            await _wait_ws(_ready_and_holding_t0)
 
             # Discover Control Server address & credentials for direct SDK write.
             ctrl_ev = next(
-                (m["event"] for m in ws.received if m["type"] == "event" and m["event"].get("event") == "control_server"),
+                (
+                    m["event"]
+                    for m in ws.received[before_run:]
+                    if m.get("type") == "event"
+                    and m.get("run_id") == run_id
+                    and isinstance(m.get("event"), dict)
+                    and m["event"].get("event") == "control_server"
+                ),
                 None,
             )
             assert ctrl_ev is not None and isinstance(ctrl_ev.get("address"), str)

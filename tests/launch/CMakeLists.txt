@@ -800,6 +800,45 @@ if(TARGET vehicle_sil_launch_test_ecu)
                            TIMEOUT ${_launch_late_join_timeout})
       _vehicle_sil_tell_ctest_timeout_factor(launch_late_join.${part})
     endforeach()
+
+    if(TARGET vehicle_sil_launch_connect_tools AND TARGET vehicle_sil_diagnostic)
+      add_executable(vehicle_sil_launch_external_can_late_join_test launch_external_can_late_join_test.cpp)
+      target_link_libraries(vehicle_sil_launch_external_can_late_join_test PRIVATE
+                            vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
+                            vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
+      target_include_directories(vehicle_sil_launch_external_can_late_join_test PRIVATE
+                                 ${PROJECT_SOURCE_DIR}/tests/process
+                                 ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                                 ${PROJECT_SOURCE_DIR}/libs/core/src
+                                 ${PROJECT_SOURCE_DIR}/libs/launch/src
+                                 ${PROJECT_SOURCE_DIR}/libs/process/src
+                                 ${PROJECT_SOURCE_DIR}/libs/runner/src)
+      vehicle_sil_target_defaults(vehicle_sil_launch_external_can_late_join_test)
+      vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_external_can_late_join_test)
+      add_dependencies(vehicle_sil_launch_external_can_late_join_test
+                       vehicle_sil_launch_test_ecu
+                       vehicle_sil_launch_connect_tools
+                       vehicle_sil_diagnostic
+                       vehicle_sil_process_helper)
+      _vehicle_sil_scaled_ctest_timeout(_launch_external_can_late_join_timeout 300)
+      foreach(part IN ITEMS multi_bus_add_restart_swap_and_initial_inputs
+                            three_bus_mixed_virtual_and_heavy_first_step_contrast
+                            diagnostic_ecu_and_failure_recovery_boundaries
+                            final_ecu_stop_closure_scenario_exclusion_and_pure_sil_regression)
+        add_test(NAME launch_external_can_late_join.${part}
+                 COMMAND vehicle_sil_launch_external_can_late_join_test
+                         $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                         $<TARGET_FILE:vehicle_sil_diagnostic>
+                         ${_connect_tools}
+                         ${CMAKE_CURRENT_BINARY_DIR}/external_can_late_join
+                         $<TARGET_FILE:vehicle_sil_process_helper>
+                         ${part})
+        set_tests_properties(launch_external_can_late_join.${part}
+                             PROPERTIES LABELS "integration;launch;control;can"
+                             TIMEOUT ${_launch_external_can_late_join_timeout})
+        _vehicle_sil_tell_ctest_timeout_factor(launch_external_can_late_join.${part})
+      endforeach()
+    endif()
   endif()
 endif()
 

@@ -15,6 +15,7 @@
 #include "test_timeout_scale.hpp"
 
 #include "run_participants.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/runner/detail/run_words.hpp"
 
@@ -1278,4 +1279,167 @@ TEST_CASE(peer_reference_start_children_working_directories_and_manual_guidance)
     }
     CHECK(saw_direct_manual_dir);
     CHECK(saw_peer_manual_dir);
+}
+
+TEST_CASE(start_children_with_external_can_populates_slot_preserving_generated_bridge_occupants_and_flags)
+{
+    ScratchDir dir;
+    const fs::path vehicleDir = dir.path / "vehicle";
+    const fs::path bridgeDir = dir.path / "bridges";
+    fs::create_directories(vehicleDir);
+    fs::create_directories(bridgeDir);
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+
+    for (const char* bus : {"CAN1", "CAN2"})
+    {
+        NetworkConfig net;
+        net.name = bus;
+        net.kind = NetworkKind::Can;
+        net.valid = true;
+        check.config->networks.push_back(std::move(net));
+    }
+
+    // Slot 0: enabled required virtual-time ECU supporting autonomous-batch-start.
+    {
+        ParticipantConfig ecu_a = make_ecu("EcuA", true, true, false);
+        ecu_a.describe = true;
+        ecu_a.command = {"./ecu_a"};
+        check.config->participants.push_back(std::move(ecu_a));
+
+        ParticipantResult res_a = make_checked_result(vehicleDir / "ecu_a", ParticipantStatus::Described);
+        res_a.ecu.emplace();
+        res_a.ecu->description.name = "EcuA";
+        res_a.ecu->description.step = 10ms;
+        res_a.ecu->description.features = {std::string(ecu_executable::kFeatureAutonomousBatchStart)};
+        check.participants.push_back(std::move(res_a));
+    }
+
+    // Slot 1: disabled standby ECU (must remain an empty slot in ActiveOccupantsTable).
+    {
+        ParticipantConfig standby = make_ecu("StandbyB", true, false, false);
+        standby.describe = true;
+        standby.command = {"./ecu_b"};
+        check.config->participants.push_back(std::move(standby));
+        check.participants.push_back(make_checked_result("", ParticipantStatus::Disabled));
+    }
+
+    // Slots 2 and 3: RunPlan-generated external CAN bridges.
+    NetworkOutside b1;
+    b1.network = "CAN1";
+    b1.tool = "vehicle_sil_socketcan_bridge";
+    b1.tool_path = bridgeDir / "vehicle_sil_socketcan_bridge";
+    b1.target = "vcan0";
+    b1.participant = "bridge.CAN1";
+    b1.arguments = std::vector<std::string>{"--network", "CAN1", "--interface", "vcan0", "--bitrate", "500000"};
+
+    NetworkOutside b2;
+    b2.network = "CAN2";
+    b2.tool = "vehicle_sil_vector_xl_bridge";
+    b2.tool_path = bridgeDir / "vehicle_sil_vector_xl_bridge";
+    b2.target = "xl:virtual:2";
+    b2.participant = "bridge.CAN2";
+    b2.arguments = std::vector<std::string>{"--network", "CAN2", "--xl-target", "virtual", "--xl-channel", "2"};
+    b2.resolved_device = "xl-virtual-59-1";
+
+    check.outside = {b1, b2};
+    check.time_lock = TimeLock{true, {"CAN1", "CAN2"}, {}};
+
+    const RunPlan plan = plan_run(check, nullptr, vehicleDir, RunChoices{});
+    CHECK(plan.autonomous_batch_start);
+    CHECK_EQ(plan.run_fixed_config().participants.size(), std::size_t{2});
+    CHECK_EQ(plan.config().participants.size(), std::size_t{4});
+
+    RunObservers observers;
+    StopRequests stops;
+    RunControls controls(stops);
+    RecordingRunEvents events;
+    RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    const std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants = participants.enable_active_occupants();
+    CHECK(occupants != nullptr);
+
+    std::vector<std::optional<runner::detail::StartTask>> captured(plan.config().participants.size());
+    const runner::detail::StartTaskSpawner spawn = [&](std::size_t, const runner::detail::StartTask& task) -> long {
+        captured[task.participant_index] = task;
+        return static_cast<long>(9000 + task.participant_index);
+    };
+    const auto claim = [](std::size_t, std::size_t) {};
+
+    CHECK(participants.start_children_with("silkit://127.0.0.1:8500", RunParticipants::Which::Bridges, spawn, claim,
+                                           false, 1));
+    CHECK(participants.start_children_with("silkit://127.0.0.1:8500", RunParticipants::Which::Others, spawn, claim,
+                                           false, 1));
+
+    // Verify autonomous flags & cooperative stdin stop apply ONLY to EcuA (slot 0), never to bridges (slots 2, 3).
+    const auto has_arg = [](const std::vector<std::string>& args, std::string_view flag) {
+        return std::find(args.begin(), args.end(), flag) != args.end();
+    };
+    const auto env_value = [](const std::vector<std::pair<std::string, std::string>>& env,
+                              std::string_view key) -> std::string {
+        for (const auto& [k, v] : env)
+        {
+            if (k == key)
+            {
+                return v;
+            }
+        }
+        return {};
+    };
+
+    CHECK(captured[0].has_value());
+    CHECK(!captured[1].has_value());
+    CHECK(captured[2].has_value());
+    CHECK(captured[3].has_value());
+
+    CHECK(captured[0]->cooperative_stop_stdin);
+    CHECK(has_arg(captured[0]->arguments, ecu_executable::kAutonomousBatchStartArgument));
+    check_text(env_value(captured[0]->environment, "VEHICLE_SIL_COOPERATIVE_STOP_STDIN"), "1");
+
+    for (const std::size_t bslot : {std::size_t{2}, std::size_t{3}})
+    {
+        CHECK(!captured[bslot]->cooperative_stop_stdin);
+        CHECK(!has_arg(captured[bslot]->arguments, ecu_executable::kAutonomousBatchStartArgument));
+        CHECK(!has_arg(captured[bslot]->arguments, ecu_executable::kAutonomousLateJoinArgument));
+        CHECK(!has_arg(captured[bslot]->arguments, ecu_executable::kSampleEveryStepArgument));
+        check_text(env_value(captured[bslot]->environment, "VEHICLE_SIL_COOPERATIVE_STOP_STDIN"), "0");
+    }
+
+    // Verify ActiveOccupantsTable preserves empty slot 1 and records authoritative ActiveGeneratedBridge at slots 2, 3.
+    const auto slots = occupants->snapshot_slots();
+    CHECK_EQ(slots.size(), std::size_t{4});
+    CHECK(slots[0].has_value());
+    CHECK(!slots[1].has_value());
+    CHECK(slots[2].has_value());
+    CHECK(slots[3].has_value());
+
+    CHECK(slots[0]->slot == std::optional<std::size_t>{0});
+    check_text(slots[0]->effective_participant.name, "EcuA");
+    CHECK(!slots[0]->generated_bridge.has_value());
+
+    CHECK(slots[2]->slot == std::optional<std::size_t>{2});
+    CHECK(slots[2]->generated_bridge.has_value());
+    CHECK_EQ(slots[2]->generated_bridge->slot, std::size_t{2});
+    check_text(slots[2]->generated_bridge->network, "CAN1");
+    check_text(slots[2]->generated_bridge->participant, "bridge.CAN1");
+    check_text(slots[2]->generated_bridge->tool, "vehicle_sil_socketcan_bridge");
+    CHECK(slots[2]->generated_bridge->executable == b1.tool_path);
+    check_text(slots[2]->generated_bridge->target, "vcan0");
+    CHECK(slots[2]->generated_bridge->arguments == *b1.arguments);
+    CHECK(slots[2]->generated_bridge->resolved_device.empty());
+
+    CHECK(slots[3]->slot == std::optional<std::size_t>{3});
+    CHECK(slots[3]->generated_bridge.has_value());
+    CHECK_EQ(slots[3]->generated_bridge->slot, std::size_t{3});
+    check_text(slots[3]->generated_bridge->network, "CAN2");
+    check_text(slots[3]->generated_bridge->participant, "bridge.CAN2");
+    check_text(slots[3]->generated_bridge->tool, "vehicle_sil_vector_xl_bridge");
+    CHECK(slots[3]->generated_bridge->executable == b2.tool_path);
+    check_text(slots[3]->generated_bridge->target, "xl:virtual:2");
+    CHECK(slots[3]->generated_bridge->arguments == *b2.arguments);
+    check_text(slots[3]->generated_bridge->resolved_device, "xl-virtual-59-1");
 }

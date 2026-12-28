@@ -83,7 +83,7 @@ public:
     {
         WatchResult result;
         bool for_scenario = false;      ///< the scenario was over: the watch stopped the simulation for it
-        bool for_optional_exit = false; ///< sole active optional virtual ECU exited and was reaped without an active test
+        bool for_optional_exit = false; ///< no virtual ECUs remain running (sole optional exit or time-locked final ECU stop)
     };
 
     /// Watches until the simulation is over (stopping or aborting it if it has to).
@@ -111,7 +111,7 @@ public:
     void finish_live_can();
 
 private:
-    void complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller);
+    [[nodiscard]] bool complete_peer_stop(const RunParticipants::ActiveStopStep& step, SimulationController& controller);
     void complete_peer_start(const RunParticipants::ActiveStartStep& step, SimulationController& controller);
     /// The simulation is over: how its time went. The gate's numbers stopped when the run ended
     /// (a stop, an abort, stop_at_ms), so the shutdown is not in them.

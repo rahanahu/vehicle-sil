@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string_view>
 
 
@@ -77,7 +78,7 @@ struct State
     bool fail_open = false;
     bool queue_full = false;
     bool ignore_mode = false;
-    std::optional<unsigned> echo_channel;
+    std::set<unsigned> echo_channels;
     int driver_refs = 0;
     std::map<std::int64_t, Port> ports;
     std::int64_t next_port = 1;
@@ -211,7 +212,7 @@ void deliver_to_bus(unsigned channel, const Frame& frame, std::optional<std::int
     {
         s.node_cv.notify_all();
     }
-    if (s.echo_channel == channel && senderNode != kEchoNodeId)
+    if (s.echo_channels.count(channel) != 0 && senderNode != kEchoNodeId)
     {
         deliver_to_bus(channel, echo_reply(frame), std::nullopt, kEchoNodeId);
     }
@@ -273,7 +274,7 @@ void reset()
     s.fail_open = false;
     s.queue_full = false;
     s.ignore_mode = false;
-    s.echo_channel.reset();
+    s.echo_channels.clear();
     s.ports.clear();
     s.nodes.clear();
     s.chip_states.clear();
@@ -557,7 +558,24 @@ Status open_driver()
     }
     if (const char* echo = std::getenv("VEHICLE_SIL_FAKE_XL_ECHO"); echo != nullptr && *echo != '\0')
     {
-        s.echo_channel = static_cast<unsigned>(std::strtoul(echo, nullptr, 10));
+        s.echo_channels.clear();
+        std::string_view rest(echo);
+        while (!rest.empty())
+        {
+            const auto comma = rest.find(',');
+            const std::string_view token = comma == std::string_view::npos ? rest : rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            if (!token.empty())
+            {
+                const std::string copy(token);
+                char* end = nullptr;
+                const unsigned long idx = std::strtoul(copy.c_str(), &end, 10);
+                if (end != copy.c_str() && *end == '\0' && copy[0] >= '0' && copy[0] <= '9')
+                {
+                    s.echo_channels.insert(static_cast<unsigned>(idx));
+                }
+            }
+        }
     }
     if (const char* lose = std::getenv("VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS"); lose != nullptr && *lose != '\0')
     {
