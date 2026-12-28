@@ -10,11 +10,7 @@ import {
   type Reason,
   type VariablePeer,
 } from '../index';
-import {
-  createPeerOpTracker,
-  parseExplicitInitialInputs,
-  type PeerOpPhase,
-} from '../peer-control-state';
+import { createPeerOpTracker, parseExplicitInitialInputs, type PeerOpPhase } from '../ui';
 import type { PeerControlOutcome, VsilPeerEventMap } from './contracts';
 import { Part, h, isQuietReason, parseQuietAttr, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
@@ -66,9 +62,6 @@ function phaseStatusText(connected: boolean, phase: PeerOpPhase): string {
       return uiText('peer-starting');
     case 'stopping':
       return uiText('peer-stopping');
-    case 'confirming-start':
-    case 'confirming-stop':
-      return uiText('peer-confirming');
     case 'idle':
       return connected ? uiText('peer-connected') : uiText('peer-stopped');
   }

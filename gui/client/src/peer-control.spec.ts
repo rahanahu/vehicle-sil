@@ -1,6 +1,13 @@
 // Unit tests for peer-control protocol, RunHandle/FrontRun startPeer/stopPeer,
 // generation-change stale sample invalidation, and single-slot PeerOpTracker state machine.
-import { ActionError, type PeerStartResponse, type PeerStopResponse } from './index';
+import { tryGetLowClient } from './front-low';
+import {
+  ActionError,
+  type Front,
+  type FrontStatus,
+  type PeerStartResponse,
+  type PeerStopResponse,
+} from './index';
 import {
   buildPeerStartPath,
   buildPeerStopPath,
@@ -8,7 +15,17 @@ import {
   readPeerStopResponse,
 } from './protocol';
 import { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-state';
-import { ANSWER_MS, refusal, stateEvent, summary, useFrontHarness } from './testing/front-harness';
+import {
+  ANSWER_MS,
+  alreadyRunning,
+  helloMsg,
+  refusal,
+  serverAllowed,
+  stateEvent,
+  summary,
+  useFrontHarness,
+} from './testing/front-harness';
+import { Writable } from './values';
 
 const h = useFrontHarness();
 
@@ -369,18 +386,40 @@ describe('stale sample invalidation on peer incarnation change', () => {
 });
 
 describe('PeerOpTracker single-slot anti-spam state machine', () => {
-  it('suppresses rapid duplicate starts and early-HTTP-reply retries until WS confirms or link reconnects', async () => {
+  it('suppresses rapid duplicate Start/Stop while HTTP is in flight, releases immediately on HTTP 200 before WS, allows 1 manual re-click, and supports legitimate next operations symmetrically', async () => {
     const rig = await h.running();
-    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Brake', connected: false },
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+      ]),
+    );
     const tracker = createPeerOpTracker(rig.front);
     const target = rig.front.status.get().target!;
 
-    // Rapid double Start -> only 1 HTTP POST.
+    // Rapid double Start (and concurrent Stop on same peer) -> only 1 HTTP POST while in flight.
     const first = tracker.start('Brake', target, { keepInputs: 'all' });
-    const second = tracker.start('Brake', target, { keepInputs: 'all' });
-    expect(await second).toBeNull();
+    expect(await tracker.start('Brake', target, { keepInputs: 'all' })).toBeNull();
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'inc-0', connection_id: 1 }),
+    ).toBeNull();
     expect(tracker.get('Brake').phase).toBe('starting');
     expect(tracker.isBusy('Brake')).toBe(true);
+
+    // Other peer ('Engine') remains completely independent while 'Brake' is in flight.
+    const engStop = tracker.stop('Engine', target, { incarnation: 'eng-1', connection_id: 1 });
+    expect(tracker.get('Engine').phase).toBe('stopping');
+    rig.http.expectOne('api/runs/1/peers/stop').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Engine',
+      connection_id: 1,
+      incarnation: 'eng-1',
+      forced: false,
+    });
+    await engStop;
+    expect(tracker.get('Engine').phase).toBe('idle');
+    expect(tracker.get('Brake').phase).toBe('starting');
 
     const req = rig.http.expectOne('api/runs/1/peers/start');
     req.flush({
@@ -392,21 +431,49 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     });
     await first;
 
-    // Early HTTP 200 before WS peer update -> stays in confirming-start so second Start is blocked.
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-    expect(await tracker.start('Brake', target)).toBeNull();
+    // Early HTTP 200 before WS peer update -> returns immediately to idle with 0 automatic retries.
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
     expect(rig.http.requests).toHaveLength(0);
 
-    // WS confirms Brake is connected -> releases immediately to idle.
+    // Manual re-click before WS catches up IS allowed (1 HTTP POST); server enforces common admission order.
+    const manualStart = tracker.start('Brake', target);
+    expect(tracker.get('Brake').phase).toBe('starting');
+    rig.http.expectOne('api/runs/1/peers/start').flush(
+      {
+        error: {
+          code: 'already-active',
+          message: 'peer Brake is already active',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await expect(manualStart).rejects.toMatchObject({
+      code: 'already-active',
+      outcome: 'refused',
+    });
+    expect(tracker.get('Brake')).toEqual({
+      phase: 'idle',
+      busy: false,
+      problem: {
+        code: 'already-active',
+        message: 'peer Brake is already active',
+        outcome: 'refused',
+      },
+    });
+    expect(rig.http.requests).toHaveLength(0);
+
+    // WS confirms Brake is connected -> legitimate next Stop clears prior diagnostic and works cleanly.
     await rig.deliver(
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
     );
-    expect(tracker.get('Brake').phase).toBe('idle');
-    expect(tracker.isBusy('Brake')).toBe(false);
-
-    // Stop with early HTTP 200 enters confirming-stop until WS sees disconnect or reconnect.
     const stopP = tracker.stop('Brake', target, { incarnation: 'inc-2', connection_id: 5 });
-    expect(tracker.get('Brake').phase).toBe('stopping');
+    expect(tracker.get('Brake')).toEqual({ phase: 'stopping', busy: true, problem: null });
+    // Duplicate Stop and concurrent Start blocked while Stop HTTP is in flight.
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'inc-2', connection_id: 5 }),
+    ).toBeNull();
+    expect(await tracker.start('Brake', target)).toBeNull();
     rig.http.expectOne('api/runs/1/peers/stop').flush({
       instance: 'x',
       run_id: '1',
@@ -416,24 +483,65 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       forced: false,
     });
     await stopP;
-    expect(tracker.get('Brake').phase).toBe('confirming-stop');
 
-    // Disconnect + reconnect releases confirming-stop immediately without sticking.
-    rig.socket.close();
-    await vi.advanceTimersByTimeAsync(ANSWER_MS);
-    expect(tracker.get('Brake').phase).toBe('idle');
+    // Early HTTP 200 on Stop before WS disconnect -> idle immediately, 0 auto-retries.
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+    expect(rig.http.requests).toHaveLength(0);
+
+    // Manual Stop re-click before WS disconnect sends 1 HTTP POST pinned to old target; server refuses stale stop.
+    const manualStop = tracker.stop('Brake', target, { incarnation: 'inc-2', connection_id: 5 });
+    rig.http.expectOne('api/runs/1/peers/stop').flush(
+      {
+        error: {
+          code: 'unknown-participant',
+          message: 'participant is not running',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await expect(manualStop).rejects.toMatchObject({
+      code: 'unknown-participant',
+      outcome: 'refused',
+    });
+    expect(tracker.get('Brake')).toEqual({
+      phase: 'idle',
+      busy: false,
+      problem: {
+        code: 'unknown-participant',
+        message: 'participant is not running',
+        outcome: 'refused',
+      },
+    });
+    expect(rig.http.requests).toHaveLength(0);
+
+    // WS catches up with disconnect -> legitimate next Start succeeds.
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    const nextStart = tracker.start('Brake', target);
+    rig.http.expectOne('api/runs/1/peers/start').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 6,
+      incarnation: 'inc-3',
+    });
+    await nextStart;
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
     tracker.close();
   });
 
-  it('clears confirming state on run switch and reports refusal/unknown without auto-retry', async () => {
+  it('distinguishes refused vs unknown diagnostics on Start and Stop with zero auto-retry, and clears on explicit run switch/end/close without stale overwrite', async () => {
     const rig = await h.running(
       stateEvent(1, {}, { write: refusal('scenario-running', 'scenario is running') }),
     );
-    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 2 }]),
+    );
     const tracker = createPeerOpTracker(rig.front);
-    const target = rig.front.status.get().target!;
+    const target1 = rig.front.status.get().target!;
 
-    const failed = tracker.start('Brake', target);
+    // 1. Refused Start diagnostic.
+    const refusedStart = tracker.start('Brake', target1);
     rig.http.expectOne('api/runs/1/peers/start').flush(
       {
         error: {
@@ -444,7 +552,7 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       },
       { status: 409, statusText: 'Conflict' },
     );
-    await expect(failed).rejects.toBeInstanceOf(ActionError);
+    await expect(refusedStart).rejects.toBeInstanceOf(ActionError);
     expect(tracker.get('Brake')).toEqual({
       phase: 'idle',
       busy: false,
@@ -452,16 +560,202 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     });
     expect(rig.http.requests).toHaveLength(0);
 
-    // Run switch clears problem and slot cleanly.
+    // 2. Unknown Stop diagnostic (504 mutated:true).
+    const unknownStop = tracker.stop('Brake', target1, { incarnation: 'inc-1', connection_id: 2 });
+    rig.http.expectOne('api/runs/1/peers/stop').flush(
+      {
+        error: {
+          code: 'peer-stop-timeout',
+          message: 'peer stop timed out',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await expect(unknownStop).rejects.toMatchObject({
+      code: 'peer-stop-timeout',
+      outcome: 'unknown',
+    });
+    expect(tracker.get('Brake')).toEqual({
+      phase: 'idle',
+      busy: false,
+      problem: { code: 'peer-stop-timeout', message: 'peer stop timed out', outcome: 'unknown' },
+    });
+    expect(rig.http.requests).toHaveLength(0);
+
+    // 3. Explicit Run switch while Run 1 Start is in flight: old Run 1 error MUST NOT overwrite Run 2 op or diagnostic.
+    const oldStart = tracker.start('Brake', target1);
+    const oldReq = rig.http.expectOne('api/runs/1/peers/start');
+    expect(tracker.get('Brake').phase).toBe('starting');
+
     await rig.deliver({
       type: 'session',
       session: summary({ launcher_state: stateEvent(2) }, '2'),
     });
     expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+    const target2 = rig.front.status.get().target!;
+    expect(target2).toEqual({ instance: 'x', run_id: '2' });
+    const newStart = tracker.start('Brake', target2);
+    const newReq = rig.http.expectOne('api/runs/2/peers/start');
+    expect(tracker.get('Brake').phase).toBe('starting');
+
+    // Old Run 1 HTTP fails late with 504 -> Run 2's in-flight 'starting' slot stays untouched!
+    oldReq.flush(
+      {
+        error: {
+          code: 'peer-start-timeout',
+          message: 'stale run 1 timeout',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await expect(oldStart).rejects.toMatchObject({
+      code: 'peer-start-timeout',
+      outcome: 'unknown',
+    });
+    expect(tracker.get('Brake')).toEqual({ phase: 'starting', busy: true, problem: null });
+
+    // Run 2's own op settles with a refused diagnostic; then a stale Run 2 op cannot overwrite Run 3's diagnostic.
+    newReq.flush(
+      {
+        error: {
+          code: 'already-active',
+          message: 'run 2 active',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await expect(newStart).rejects.toMatchObject({ code: 'already-active', outcome: 'refused' });
+    expect(tracker.get('Brake')).toEqual({
+      phase: 'idle',
+      busy: false,
+      problem: { code: 'already-active', message: 'run 2 active', outcome: 'refused' },
+    });
+
+    // 4. Explicit Run switch where Run 3 already recorded a diagnostic before Run 2's late completion arrives.
+    const run2Stop = tracker.stop('Brake', target2, { incarnation: 'inc-2', connection_id: 3 });
+    const run2StopReq = rig.http.expectOne('api/runs/2/peers/stop');
+    await rig.deliver({
+      type: 'session',
+      session: summary({ launcher_state: stateEvent(3) }, '3'),
+    });
+    const target3 = rig.front.status.get().target!;
+    const run3Start = tracker.start('Brake', target3);
+    rig.http.expectOne('api/runs/3/peers/start').flush(
+      {
+        error: {
+          code: 'launcher-unsupported',
+          message: 'run 3 unsupported',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await expect(run3Start).rejects.toMatchObject({ code: 'launcher-unsupported' });
+    run2StopReq.flush({
+      instance: 'x',
+      run_id: '2',
+      peer: 'Brake',
+      connection_id: 3,
+      incarnation: 'inc-2',
+      forced: false,
+    });
+    await run2Stop;
+    // Run 3's diagnostic stays intact (not cleared by Run 2's late 200).
+    expect(tracker.get('Brake')).toEqual({
+      phase: 'idle',
+      busy: false,
+      problem: {
+        code: 'launcher-unsupported',
+        message: 'run 3 unsupported',
+        outcome: 'refused',
+      },
+    });
+
+    // 5. Run end clears slot and ignores late error from the ended run.
+    const endStart = tracker.start('Brake', target3);
+    const endReq = rig.http.expectOne('api/runs/3/peers/start');
+    await rig.deliver({
+      type: 'session',
+      session: summary(
+        {
+          state: 'ended',
+          phase: 'ended',
+          launcher: {
+            pid: 1,
+            running: false,
+            mode: 'cold',
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
+          result: {
+            end: 'stopped',
+            result: 'stopped',
+            ok: true,
+            message: 'stopped',
+            scenario: null,
+          },
+        },
+        '3',
+      ),
+    });
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+    endReq.flush(
+      {
+        error: {
+          code: 'peer-start-timeout',
+          message: 'late after end',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await expect(endStart).rejects.toMatchObject({ code: 'peer-start-timeout' });
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+    // 6. close() during in-flight op clears state and prevents late completion notifications/writes.
+    await rig.deliver({
+      type: 'session',
+      session: summary({ launcher_state: stateEvent(4) }, '4'),
+    });
+    const target4 = rig.front.status.get().target!;
+    let notifyCount = 0;
+    tracker.subscribe(() => {
+      notifyCount += 1;
+    });
+    const closeStart = tracker.start('Brake', target4);
+    const closeReq = rig.http.expectOne('api/runs/4/peers/start');
+    const beforeCloseNotifies = notifyCount;
     tracker.close();
+    closeReq.flush(
+      {
+        error: {
+          code: 'peer-start-timeout',
+          message: 'late after close',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await expect(closeStart).rejects.toMatchObject({ code: 'peer-start-timeout' });
+    expect(notifyCount).toBe(beforeCloseNotifies);
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+    // 7. Reentrant close() inside subscribe listener aborts before sending any HTTP request.
+    const tracker2 = createPeerOpTracker(rig.front);
+    tracker2.subscribe(() => {
+      tracker2.close();
+    });
+    expect(await tracker2.start('Brake', target4)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
   });
 
-  it('2-screen late Start 200 after B stopped inc-2/5 releases immediately instead of locking permanently, and next legitimate Start succeeds', async () => {
+  it('2-screen late Start 200 after B stopped inc-2/5 stays busy during in-flight HTTP, releases immediately on 200, and next legitimate Start succeeds', async () => {
     const rig = await h.running();
     await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
     const tracker = createPeerOpTracker(rig.front);
@@ -477,8 +771,12 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
     );
     await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    // Still in flight -> stays busy and suppresses duplicates (0 extra HTTP).
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
 
-    // Now Tab A's delayed HTTP 200 arrives for inc-2/5 -> must recognize inc-2/5 was already observed and unlock.
+    // Tab A's delayed HTTP 200 arrives for inc-2/5 -> immediately unlocks to idle.
     reqA.flush({
       instance: 'x',
       run_id: '1',
@@ -490,7 +788,7 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     expect(tracker.get('Brake').phase).toBe('idle');
     expect(tracker.isBusy('Brake')).toBe(false);
 
-    // Next legitimate Start on Brake succeeds cleanly.
+    // Next legitimate Start on Brake succeeds cleanly (and returns to idle immediately on HTTP 200).
     const startNext = tracker.start('Brake', target);
     const reqNext = rig.http.expectOne('api/runs/1/peers/start');
     reqNext.flush({
@@ -501,15 +799,12 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       incarnation: 'inc-3',
     });
     await startNext;
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-    await rig.deliver(
-      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-3', connection_id: 6 }]),
-    );
     expect(tracker.get('Brake').phase).toBe('idle');
+    expect(rig.http.requests).toHaveLength(0);
     tracker.close();
   });
 
-  it('2-screen delayed Start A ignores B older inc-1/3 WS connect/disconnect (no premature unlock or duplicate Start) until inc-2/5 is observed', async () => {
+  it('2-screen delayed Start A stays busy while in flight across B inc-1/3 connect/disconnect, releases on HTTP 200 with 0 auto-retries, allows 1 manual re-click, and next legitimate op works', async () => {
     const rig = await h.running();
     await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
     const tracker = createPeerOpTracker(rig.front);
@@ -524,8 +819,11 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 3 }]),
     );
     await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
 
-    // Tab A's Start succeeds with inc-2/5 and HTTP 200 arrives BEFORE WS delivers inc-2/5.
+    // Tab A's Start succeeds with inc-2/5 and HTTP 200 arrives BEFORE WS delivers inc-2/5 -> unlocks to idle immediately.
     reqA.flush({
       instance: 'x',
       run_id: '1',
@@ -534,30 +832,15 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       incarnation: 'inc-2',
     });
     await startA;
-
-    // Must remain confirming-start (inc-1/3 must NOT release inc-2/5) and block duplicate Start.
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(tracker.get('Brake').phase).toBe('idle');
+    expect(tracker.isBusy('Brake')).toBe(false);
     expect(rig.http.requests).toHaveLength(0);
 
-    // A stale WS batch with inc-1/3 connected -> disconnected also must NOT unlock confirming-start.
-    await rig.deliver(
-      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 3 }]),
-      makePeersVars([{ name: 'Brake', connected: false }]),
-    );
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-    expect(await tracker.start('Brake', target)).toBeNull();
-    expect(rig.http.requests).toHaveLength(0);
-
-    // Once WS observes inc-2/5 (even coalesced with an immediate disconnect in the same batch), unlock cleanly.
+    // WS later delivers inc-2/5 connected -> disconnected, and next legitimate Start works immediately.
     await rig.deliver(
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
       makePeersVars([{ name: 'Brake', connected: false }]),
     );
-    expect(tracker.get('Brake').phase).toBe('idle');
-    expect(tracker.isBusy('Brake')).toBe(false);
-
-    // Next legitimate Start works immediately.
     const nextStart = tracker.start('Brake', target);
     rig.http.expectOne('api/runs/1/peers/start').flush({
       instance: 'x',
@@ -567,10 +850,11 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       incarnation: 'inc-3',
     });
     await nextStart;
+    expect(tracker.get('Brake').phase).toBe('idle');
     tracker.close();
   });
 
-  it('handles same-batch start+stop during in-flight Start, superseding newer generation, reconnect during in-flight, and symmetric Stop races', async () => {
+  it('handles WS-before-HTTP same-batch races, symmetric Stop races, same-run WS reconnect without premature release, and instance-change reset', async () => {
     const rig = await h.running();
     await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
     const tracker = createPeerOpTracker(rig.front);
@@ -583,6 +867,8 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
       makePeersVars([{ name: 'Brake', connected: false }]),
     );
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', target)).toBeNull();
     req1.flush({
       instance: 'x',
       run_id: '1',
@@ -593,23 +879,10 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     await s1;
     expect(tracker.get('Brake').phase).toBe('idle');
 
-    // 2. Strictly newer generation inc-4/9 observed while confirming inc-3/7 unlocks confirming-start.
-    const s2 = tracker.start('Brake', target);
-    rig.http.expectOne('api/runs/1/peers/start').flush({
-      instance: 'x',
-      run_id: '1',
-      peer: 'Brake',
-      connection_id: 7,
-      incarnation: 'inc-3',
-    });
-    await s2;
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    // 2. Symmetric Stop: HTTP 200 early releases to idle immediately; WS delivers Tab B's restart inc-5/11; next Stop works.
     await rig.deliver(
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-4', connection_id: 9 }]),
     );
-    expect(tracker.get('Brake').phase).toBe('idle');
-
-    // 3. Symmetric Stop: HTTP 200 early -> confirming-stop stays locked on stale inc-4/9, unlocks when replaced by inc-5/11.
     const stop1 = tracker.stop('Brake', target, { incarnation: 'inc-4', connection_id: 9 });
     expect(
       await tracker.stop('Brake', target, { incarnation: 'inc-4', connection_id: 9 }),
@@ -623,27 +896,24 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       forced: false,
     });
     await stop1;
-    expect(tracker.get('Brake').phase).toBe('confirming-stop');
+    expect(tracker.get('Brake').phase).toBe('idle');
+    expect(rig.http.requests).toHaveLength(0);
 
-    // Stale WS still showing inc-4/9 keeps confirming-stop busy.
-    await rig.deliver(
-      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-4', connection_id: 9 }]),
-    );
-    expect(tracker.get('Brake').phase).toBe('confirming-stop');
-
-    // Tab B already restarted inc-5/11 -> confirms inc-4/9 is gone -> idle, and next Stop on inc-5/11 works.
+    // Tab B already restarted inc-5/11 -> next Stop on inc-5/11 works.
     await rig.deliver(
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-5', connection_id: 11 }]),
     );
-    expect(tracker.get('Brake').phase).toBe('idle');
-
-    // 4. Symmetric Stop late HTTP 200 after same-batch [disconnected, inc-6/12 connected] releases immediately.
     const stop2 = tracker.stop('Brake', target, { incarnation: 'inc-5', connection_id: 11 });
     const stopReq2 = rig.http.expectOne('api/runs/1/peers/stop');
+    // Same-batch [disconnected, inc-6/12 connected] while Stop is in flight keeps slot busy until HTTP 200.
     await rig.deliver(
       makePeersVars([{ name: 'Brake', connected: false }]),
       makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-6', connection_id: 12 }]),
     );
+    expect(tracker.get('Brake').phase).toBe('stopping');
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'inc-6', connection_id: 12 }),
+    ).toBeNull();
     stopReq2.flush({
       instance: 'x',
       run_id: '1',
@@ -655,14 +925,46 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     await stop2;
     expect(tracker.get('Brake').phase).toBe('idle');
 
-    // 5. Reconnect during in-flight Start releases to idle when HTTP 200 settles (never sticks on stale linkEpoch).
+    // 3. Server restart (`instance` changes 'x' -> 'y' even with same run_id '1') explicitly switches Run,
+    //    clears in-flight slot, and blocks stale completion from the old instance.
     await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
-    const s3 = tracker.start('Brake', target);
+    const s4 = tracker.start('Brake', target);
+    const req4 = rig.http.expectOne('api/runs/1/peers/start');
+    await rig.deliver(
+      helloMsg({
+        instance: 'y',
+        allowed: serverAllowed(5, alreadyRunning),
+        session: summary({ launcher_state: stateEvent(4) }, '1'),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 70 },
+    );
+    expect(rig.front.status.get().target).toEqual({ instance: 'y', run_id: '1' });
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+    req4.flush(
+      {
+        error: {
+          code: 'peer-start-timeout',
+          message: 'old instance timeout',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await expect(s4).rejects.toMatchObject({ code: 'peer-start-timeout', outcome: 'unknown' });
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+    // 4. WS disconnect during in-flight Start on SAME run does NOT prematurely release the in-flight slot.
+    const targetY = rig.front.status.get().target!;
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    const s3 = tracker.start('Brake', targetY);
     const req3 = rig.http.expectOne('api/runs/1/peers/start');
     rig.socket.close();
     await vi.advanceTimersByTimeAsync(ANSWER_MS);
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', targetY)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
     req3.flush({
-      instance: 'x',
+      instance: 'y',
       run_id: '1',
       peer: 'Brake',
       connection_id: 13,
@@ -673,15 +975,13 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     tracker.close();
   });
 
-  it('tracks single max (connection_id, incarnation) without cap at 64/65+ transitions, rejects same-cid mismatched incarnation, and unlocks after row disappearance', async () => {
+  it('stays busy across 64/65+ transitions and row disappearance while HTTP is in flight, and unlocks immediately on late HTTP 200 without sticking', async () => {
     const rig = await h.running();
     await rig.deliver(makePeersVars([]));
     const tracker = createPeerOpTracker(rig.front);
     const target = rig.front.status.get().target!;
 
-    // 1. Exact 65-item counterexample: initial [], A Start held, i=1..65 Brake (step0_eligible=false,
-    //    connection_id=100+i, incarnation=i===65?'new':'old') connect -> disconnect sequentially, [],
-    //    HTTP 200 new/165 arrives late, +60s elapsed -> unlocked and next Start dispatches (1 request).
+    // 1. 65-item two-screen churn + row disappearance [] while Start HTTP is held.
     const start65 = tracker.start('Brake', target);
     const req65 = rig.http.expectOne('api/runs/1/peers/start');
     for (let i = 1; i <= 65; i += 1) {
@@ -701,6 +1001,9 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       );
     }
     await rig.deliver(makePeersVars([]));
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
 
     req65.flush({
       instance: 'x',
@@ -717,7 +1020,7 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     const followReq65 = rig.http.expectOne('api/runs/1/peers/start');
     expect(tracker.get('Brake').phase).toBe('starting');
 
-    // 2. Exact 64-boundary: 64 transitions ending at new64/264 + row disappearance -> unlocks cleanly.
+    // 2. 64-boundary churn + row disappearance -> releases cleanly when HTTP 200 arrives.
     for (let i = 1; i <= 64; i += 1) {
       await rig.deliver(
         makePeersVars([
@@ -744,68 +1047,11 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     });
     await followUp65;
     expect(tracker.get('Brake').phase).toBe('idle');
-
-    // 3. Old-only (70 transitions with cid 301..370, all 'old') must NOT unlock expected new/371
-    //    AND equal connection_id with mismatched incarnation (old/370 vs new/370) must NOT unlock.
-    const startOldOnly = tracker.start('Brake', target);
-    const reqOldOnly = rig.http.expectOne('api/runs/1/peers/start');
-    for (let i = 1; i <= 70; i += 1) {
-      await rig.deliver(
-        makePeersVars([
-          {
-            name: 'Brake',
-            connected: true,
-            step0_eligible: false,
-            connection_id: 300 + i,
-            incarnation: 'old',
-          },
-        ]),
-      );
-      await rig.deliver(makePeersVars([]));
-    }
-    reqOldOnly.flush({
-      instance: 'x',
-      run_id: '1',
-      peer: 'Brake',
-      connection_id: 370,
-      incarnation: 'new-mismatch',
-    });
-    await startOldOnly;
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-    expect(await tracker.start('Brake', target)).toBeNull();
     expect(rig.http.requests).toHaveLength(0);
-
-    // Equal connection_id with wrong incarnation in confirming-start still stays locked;
-    // strictly greater successor (371) unlocks cleanly.
-    await rig.deliver(
-      makePeersVars([
-        {
-          name: 'Brake',
-          connected: true,
-          step0_eligible: false,
-          connection_id: 370,
-          incarnation: 'old',
-        },
-      ]),
-    );
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-
-    await rig.deliver(
-      makePeersVars([
-        {
-          name: 'Brake',
-          connected: true,
-          step0_eligible: false,
-          connection_id: 371,
-          incarnation: 'successor',
-        },
-      ]),
-    );
-    expect(tracker.get('Brake').phase).toBe('idle');
     tracker.close();
   });
 
-  it('observes started peer target in Control Watch connecting frame on online WS and unlocks late 200 while keeping old-ID anti-spam, Stop control, and same-socket resync recovery', async () => {
+  it('preserves in-flight Start and Stop across Control Watch connecting, same-socket resync with valid helloMsg (online/same Run), and temporary target absence', async () => {
     const failedWatchInitial = {
       state: 'failed',
       code: 'connection-changed',
@@ -844,10 +1090,9 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       },
     });
 
-    // 1. Control Watch closes right after seeing new/165 while WS stays online on same Run & Hub:
-    //    h.running() initial [] -> Start held -> connecting [Brake connected:false step0_eligible:false new/165]
-    //    -> ready [] -> late HTTP 200 new/165 -> +60s -> next Start dispatches 1 POST.
+    // 1. Control Watch connecting -> ready during in-flight Start keeps slot busy until HTTP 200, then unlocks cleanly.
     const rig = await h.running();
+    const low = tryGetLowClient(rig.front)!;
     const tracker = createPeerOpTracker(rig.front);
     const target = rig.front.status.get().target!;
 
@@ -865,7 +1110,11 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       ]),
     );
     expect(rig.front.status.get().link).toBe('online');
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', target)).toBeNull();
     await rig.deliver(makeControlWatchVars('ready', []));
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(rig.http.requests).toHaveLength(0);
 
     req1.flush({
       instance: 'x',
@@ -902,8 +1151,7 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     );
     expect(tracker.get('Brake').phase).toBe('idle');
 
-    // 2. Stop control across Control Watch blip: synthetic connected:false on `connecting` must NOT
-    //    falsely confirm stop when `ready` restores inc-166/166 still connected.
+    // 2. Control Watch connecting -> ready during in-flight Stop keeps slot busy until HTTP 200, then unlocks cleanly.
     const stop1 = tracker.stop('Brake', target, { incarnation: 'inc-166', connection_id: 166 });
     const stopReq1 = rig.http.expectOne('api/runs/1/peers/stop');
     await rig.deliver(
@@ -917,6 +1165,10 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
         },
       ]),
     );
+    expect(tracker.get('Brake').phase).toBe('stopping');
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'inc-166', connection_id: 166 }),
+    ).toBeNull();
     await rig.deliver(
       makeControlWatchVars('ready', [
         {
@@ -928,6 +1180,8 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
         },
       ]),
     );
+    expect(tracker.get('Brake').phase).toBe('stopping');
+    expect(rig.http.requests).toHaveLength(0);
     stopReq1.flush({
       instance: 'x',
       run_id: '1',
@@ -937,101 +1191,38 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       forced: false,
     });
     await stop1;
-    expect(tracker.get('Brake').phase).toBe('confirming-stop');
-    expect(
-      await tracker.stop('Brake', target, { incarnation: 'inc-166', connection_id: 166 }),
-    ).toBeNull();
+    expect(tracker.get('Brake').phase).toBe('idle');
     expect(rig.http.requests).toHaveLength(0);
-
     await rig.deliver(makeControlWatchVars('ready', []));
-    expect(tracker.get('Brake').phase).toBe('idle');
 
-    // 3. Negative control: older ID (old/169 or mismatched old/170) in Control Watch `connecting` frame
-    //    followed by `ready []` must NOT unlock early HTTP 200 for new/170 (0 duplicate POSTs).
-    const startOld = tracker.start('Brake', target);
-    const reqOld = rig.http.expectOne('api/runs/1/peers/start');
-    await rig.deliver(
-      makeControlWatchVars('connecting', [
-        {
-          name: 'Brake',
-          connected: false,
-          step0_eligible: false,
-          incarnation: 'old',
-          connection_id: 169,
-        },
-      ]),
-      makeControlWatchVars('connecting', [
-        {
-          name: 'Brake',
-          connected: false,
-          step0_eligible: false,
-          incarnation: 'old-mismatch',
-          connection_id: 170,
-        },
-      ]),
-      makeControlWatchVars('ready', []),
-    );
-    // Stray variables frame for another run_id must also be ignored.
-    await rig.deliver(
-      makeControlWatchVars(
-        'connecting',
-        [
-          {
-            name: 'Brake',
-            connected: false,
-            step0_eligible: false,
-            incarnation: 'new',
-            connection_id: 170,
-          },
-        ],
-        '999',
-      ),
-      makeControlWatchVars('ready', [], '1'),
-    );
-    reqOld.flush({
-      instance: 'x',
-      run_id: '1',
-      peer: 'Brake',
-      connection_id: 170,
-      incarnation: 'new',
-    });
-    await startOld;
-    expect(tracker.get('Brake').phase).toBe('confirming-start');
-    expect(await tracker.start('Brake', target)).toBeNull();
-    expect(rig.http.requests).toHaveLength(0);
-
-    await rig.deliver(
-      makeControlWatchVars('ready', [
-        {
-          name: 'Brake',
-          connected: true,
-          step0_eligible: false,
-          incarnation: 'new',
-          connection_id: 170,
-        },
-      ]),
-      makeControlWatchVars('ready', []),
-    );
-    expect(tracker.get('Brake').phase).toBe('idle');
-
-    // 4. Adjacent path: same-socket WS `resync` (`slow-client`) + `hello`/`synced` (`peers: []`) during
-    //    in-flight Start unlocks cleanly on late HTTP 200 even without a socket epoch increment.
+    // 3. Same-socket WS `resync` (`slow-client`) + valid `helloMsg` (with allowed/replay/runtime) + `synced`
+    //    on the same Run must stay on the same WS connection (epoch unchanged, online, same Run),
+    //    must NOT prematurely release in-flight Start or Stop, and must return to idle on HTTP 200.
+    const epochBeforeResync = low.connection.epoch.get();
     const startResync = tracker.start('Brake', target);
     const reqResync = rig.http.expectOne('api/runs/1/peers/start');
     await rig.deliver(
       { type: 'resync', message: 'slow-client' },
-      {
-        type: 'hello',
-        vehicle_sil_gui: 7,
-        version: '0.1.0',
-        instance: 'x',
+      helloMsg({
+        allowed: serverAllowed(3, alreadyRunning),
         session: summary({
           launcher_state: stateEvent(2),
           variables: makeControlWatchVars('ready', []).variables,
         }),
-      },
+      }),
       { type: 'synced', run_id: '1', last_seq: 50 },
     );
+    // Explicitly assert same WS connection (no restart), online link, and same Run target.
+    expect(low.connection.epoch.get()).toBe(epochBeforeResync);
+    expect(rig.socket.closedByClient).toBe(false);
+    expect(low.session.notices.get()).toEqual([]);
+    expect(rig.front.status.get().link).toBe('online');
+    expect(rig.front.status.get().target).toEqual({ instance: 'x', run_id: '1' });
+    // In-flight Start was NOT released by same-run resync; duplicate Start is still suppressed.
+    expect(tracker.get('Brake').phase).toBe('starting');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
     reqResync.flush({
       instance: 'x',
       run_id: '1',
@@ -1042,6 +1233,65 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     await startResync;
     expect(tracker.get('Brake').phase).toBe('idle');
 
+    // Symmetric Stop across same-socket WS `resync` + valid `helloMsg` + `synced`.
+    await rig.deliver(
+      makeControlWatchVars('ready', [
+        {
+          name: 'Brake',
+          connected: true,
+          step0_eligible: false,
+          incarnation: 'post-resync',
+          connection_id: 171,
+        },
+      ]),
+    );
+    const stopResync = tracker.stop('Brake', target, {
+      incarnation: 'post-resync',
+      connection_id: 171,
+    });
+    const stopReqResync = rig.http.expectOne('api/runs/1/peers/stop');
+    await rig.deliver(
+      { type: 'resync', message: 'slow-client' },
+      helloMsg({
+        allowed: serverAllowed(4, alreadyRunning),
+        session: summary({
+          launcher_state: stateEvent(3),
+          variables: makeControlWatchVars('ready', [
+            {
+              name: 'Brake',
+              connected: true,
+              step0_eligible: false,
+              incarnation: 'post-resync',
+              connection_id: 171,
+            },
+          ]).variables,
+        }),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 60 },
+    );
+    expect(low.connection.epoch.get()).toBe(epochBeforeResync);
+    expect(rig.socket.closedByClient).toBe(false);
+    expect(low.session.notices.get()).toEqual([]);
+    expect(rig.front.status.get().link).toBe('online');
+    expect(rig.front.status.get().target).toEqual({ instance: 'x', run_id: '1' });
+    expect(tracker.get('Brake').phase).toBe('stopping');
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'post-resync', connection_id: 171 }),
+    ).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
+    stopReqResync.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 171,
+      incarnation: 'post-resync',
+      forced: false,
+    });
+    await stopResync;
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // Next legitimate Start after resync succeeds.
     const afterResync = tracker.start('Brake', target);
     rig.http.expectOne('api/runs/1/peers/start').flush({
       instance: 'x',
@@ -1051,7 +1301,91 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       incarnation: 'next-ok',
     });
     await afterResync;
+    expect(tracker.get('Brake').phase).toBe('idle');
     tracker.close();
+
+    // 4. Temporary target absence (`target: null` while run stays active) MUST NOT release in-flight slot
+    //    on a non-low Front, and subsequent explicit switch to a different run_id or instance MUST clear
+    //    and block stale completion.
+    const statusCell = new Writable<FrontStatus>({
+      link: 'online',
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'inst-1', run_id: '1' },
+      file: 'sim.yaml',
+      result: null,
+      problem: null,
+    });
+    const startPeerSpy = vi.fn<Front['run']['startPeer']>();
+    const stopPeerSpy = vi.fn<Front['run']['stopPeer']>();
+    const stubFront = {
+      status: statusCell.readonly(),
+      run: {
+        startPeer: startPeerSpy,
+        stopPeer: stopPeerSpy,
+      },
+    } as unknown as Front;
+
+    let resolveStart!: (res: PeerStartResponse) => void;
+    startPeerSpy.mockImplementationOnce(
+      () =>
+        new Promise<PeerStartResponse>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    const stubTracker = createPeerOpTracker(stubFront);
+    const stubTarget1 = { instance: 'inst-1', run_id: '1' };
+    const pTemp = stubTracker.start('Brake', stubTarget1);
+    expect(stubTracker.get('Brake').phase).toBe('starting');
+
+    // Target becomes temporarily unavailable (`null`) during reconnect while run stays active.
+    statusCell.set({ ...statusCell.get(), link: 'connecting', target: null });
+    expect(stubTracker.get('Brake').phase).toBe('starting');
+    expect(await stubTracker.start('Brake', stubTarget1)).toBeNull();
+    expect(startPeerSpy).toHaveBeenCalledTimes(1);
+
+    // Same run target comes back -> still busy until HTTP settles.
+    statusCell.set({ ...statusCell.get(), link: 'online', target: stubTarget1 });
+    expect(stubTracker.get('Brake').phase).toBe('starting');
+    expect(await stubTracker.start('Brake', stubTarget1)).toBeNull();
+    expect(startPeerSpy).toHaveBeenCalledTimes(1);
+
+    resolveStart({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 8,
+      incarnation: 'inc-8',
+    });
+    await pTemp;
+    expect(stubTracker.get('Brake').phase).toBe('idle');
+
+    // Temporary target absence followed by explicit switch to run_id '2' MUST clear and reject stale overwrite.
+    let rejectOld!: (err: unknown) => void;
+    stopPeerSpy.mockImplementationOnce(
+      () =>
+        new Promise<PeerStopResponse>((_resolve, reject) => {
+          rejectOld = reject;
+        }),
+    );
+    const pOldAfterNull = stubTracker.stop('Brake', stubTarget1, {
+      incarnation: 'inc-8',
+      connection_id: 8,
+    });
+    statusCell.set({ ...statusCell.get(), link: 'connecting', target: null });
+    expect(stubTracker.get('Brake').phase).toBe('stopping');
+    statusCell.set({
+      ...statusCell.get(),
+      link: 'online',
+      run: 'running',
+      run_id: '2',
+      target: { instance: 'inst-1', run_id: '2' },
+    });
+    expect(stubTracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+    rejectOld(new ActionError('peer-stop-timeout', 'stale run 1 timeout', 'unknown'));
+    await expect(pOldAfterNull).rejects.toMatchObject({ code: 'peer-stop-timeout' });
+    expect(stubTracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+    stubTracker.close();
   });
 
   it('parses explicit initial inputs strictly', () => {

@@ -46,7 +46,6 @@ export const DEFAULT_UI_TEXT = {
   'no-bus-gates': 'No matching bus gates',
   'peer-starting': 'Starting…',
   'peer-stopping': 'Stopping…',
-  'peer-confirming': 'Confirming…',
   'peer-connected': 'Connected',
   'peer-stopped': 'Stopped',
   'peer-mode-reset': 'Reset inputs',

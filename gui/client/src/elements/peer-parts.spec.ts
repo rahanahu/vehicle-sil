@@ -99,7 +99,7 @@ describe('<vsil-peer-controls>', () => {
     });
   });
 
-  it('suppresses double-click spam and early-response re-submission, supports reset/keep/explicit modes, and disables during scenario while keeping global Stop active', async () => {
+  it('suppresses in-flight double-click spam, re-enables immediately after HTTP 200, supports reset/keep/explicit modes and refused/unknown diagnostics, and disables during scenario while keeping global Stop active', async () => {
     const front = fakeFront();
     front.cells.status.patch({
       link: 'online',
@@ -145,7 +145,7 @@ describe('<vsil-peer-controls>', () => {
     expect(btn.disabled).toBe(true);
     expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Starting…');
 
-    // Early HTTP 200 before WS peer connects keeps button disabled in Confirming…
+    // Early HTTP 200 before WS peer connects re-enables the button immediately (0 auto-retries).
     startDef.resolve({
       instance: 'inst-1',
       run_id: '1',
@@ -154,8 +154,19 @@ describe('<vsil-peer-controls>', () => {
       incarnation: 'inc-2',
     });
     await settle();
-    expect(btn.disabled).toBe(true);
-    expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Confirming…');
+    expect(btn.disabled).toBe(false);
+    expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Stopped');
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+
+    // One manual re-click before WS update is allowed and surfaces server refusal without auto-retry.
+    front.spies.startPeer.mockRejectedValueOnce(
+      new ActionError('already-active', 'peer Brake is already active', 'refused'),
+    );
+    btn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
+    expect(btn.disabled).toBe(false);
+    expect(el.querySelector('.vsil-note')!.textContent).toContain('peer Brake is already active');
 
     // WS peer update confirms connection -> button switches to Stop and enables.
     front.cells.peers.set([
@@ -171,6 +182,27 @@ describe('<vsil-peer-controls>', () => {
     await settle();
     expect(btn.disabled).toBe(false);
     expect(btn.textContent).toBe('Stop');
+
+    // Symmetric Stop: double-click suppressed while in flight, re-enabled on HTTP 200.
+    const stopDef = deferred<PeerStopResult>();
+    front.spies.stopPeer.mockImplementationOnce(() => stopDef.promise);
+    btn.click();
+    btn.click();
+    await settle();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
+    expect(btn.disabled).toBe(true);
+    expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Stopping…');
+    stopDef.resolve({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 4,
+      incarnation: 'inc-2',
+      forced: false,
+    });
+    await settle();
+    expect(btn.disabled).toBe(false);
+    expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Connected');
 
     // Scenario running disables individual peer toggle while leaving global Stop enabled.
     front.cells.controls.patch({
@@ -201,7 +233,7 @@ describe('<vsil-peer-controls>', () => {
     explicitInput.dispatchEvent(new Event('input', { bubbles: true }));
     btn.click();
     await settle();
-    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
     expect(el.querySelector('.vsil-note')!.textContent).toContain('variable=value');
 
     explicitInput.value = 'voltage=22, active=true';
@@ -211,12 +243,24 @@ describe('<vsil-peer-controls>', () => {
     );
     btn.click();
     await settle();
-    expect(front.spies.startPeer).toHaveBeenCalledTimes(2);
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(3);
     expect(front.spies.startPeer).toHaveBeenLastCalledWith('Brake', {
       initialInputs: { voltage: 22, active: true },
       target: { instance: 'inst-1', run_id: '1' },
     });
     expect(el.querySelector('.vsil-note')!.textContent).toContain('peer-control-v1 unsupported');
+    expect(el.querySelector('.vsil-note')!.textContent).not.toContain('Outcome unknown:');
+    expect(btn.disabled).toBe(false);
+
+    // Unknown outcome displays distinct "Outcome unknown:" prefix and keeps button operable.
+    front.spies.startPeer.mockRejectedValueOnce(
+      new ActionError('peer-start-timeout', 'peer start timed out', 'unknown'),
+    );
+    btn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(4);
+    expect(el.querySelector('.vsil-note')!.textContent).toContain('Outcome unknown:');
+    expect(el.querySelector('.vsil-note')!.textContent).toContain('peer start timed out');
     expect(btn.disabled).toBe(false);
   });
 
