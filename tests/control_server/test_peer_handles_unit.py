@@ -1875,6 +1875,140 @@ class PeerHandlesUnitTest(unittest.TestCase):
             )
             self.assertEqual(srv7b.rpc_names(), [])
 
+    def test_dynamic_targets_mapping_single_pass_across_write_entries(self) -> None:
+        """All 3 write entry points must read `targets.items()` once, keep validated peer/run
+        coupled to transmitted `(incarnation, connection_id)`, reject normalized duplicate keys
+        across mixed `PeerHandle`/tuple specs with 0 RPCs, and keep subsequent operations healthy."""
+
+        class _FlippingTargetsMapping(Mapping):
+            def __init__(self, first: Sequence[Tuple[Any, Any]], second: Sequence[Tuple[Any, Any]]) -> None:
+                self._first = tuple(first)
+                self._second = tuple(second)
+                self.items_calls = 0
+
+            def __getitem__(self, key: Any) -> Any:
+                for k, v in self._first:
+                    if k == key:
+                        return v
+                raise KeyError(key)
+
+            def __iter__(self):
+                return (k for k, _ in self._first)
+
+            def __len__(self) -> int:
+                return len(self._first)
+
+            def items(self):  # type: ignore[override]
+                self.items_calls += 1
+                return list(self._first if self.items_calls == 1 else self._second)
+
+        srv1 = self._start(
+            run_id="run-1",
+            peers=[
+                _PeerState(participant="A", connection_id=2, incarnation="inc-a2", x=10),
+                _PeerState(participant="B", connection_id=3, incarnation="inc-b3", x=20),
+            ],
+            next_conn_id=4,
+        )
+        h_r2_a = PeerHandle(run="run-2", peer="A", connection_id=9, incarnation="inc-r2-a")
+        h_r2_b = PeerHandle(run="run-2", peer="B", connection_id=8, incarnation="inc-r2-b")
+
+        with Control.for_current_run(srv1.address) as c1:
+            h_r1_a = c1.peer_handle("A")
+            h_r1_b = c1.peer_handle("B")
+
+            # 1. Pass 1 valid R1/A handle, pass 2 foreign R2/B handle -> 1 pass, transmits R1/A only.
+            for label, expected_x, invoke in (
+                ("write", 31, lambda t: c1.write(updates={"A": {"x": 31}}, step=ms(10), targets=t)),
+                ("submit_write", 32, lambda t: c1.low.wait(c1.low.submit_write({"A": {"x": 32}}, targets=t), until="done")),
+                ("submit_write_receipt", 33, lambda t: c1.low.wait(c1.low.submit_write_receipt({"A": {"x": 33}}, targets=t).seq, until="done")),
+            ):
+                flip_ok = _FlippingTargetsMapping([(_StrSub("A"), h_r1_a)], [("A", h_r2_b)])
+                srv1.clear_calls()
+                op = invoke(flip_ok)
+                self.assertEqual(flip_ok.items_calls, 1, msg=label)
+                self.assertTrue(op.ok, msg=label)
+                wb_reqs = [payload for name, payload, _ in srv1.calls if name == "WriteBound"]
+                self.assertEqual(len(wb_reqs), 1, msg=label)
+                self.assertEqual(
+                    [(t.peer, t.connection_id, t.incarnation) for t in wb_reqs[0].targets],
+                    [("A", 2, "inc-a2")],
+                    msg=label,
+                )
+                vals_step = c1.values("A")
+                self.assertIsNotNone(vals_step, msg=label)
+                assert vals_step is not None
+                self.assertEqual(vals_step.values["x"], expected_x, msg=label)
+
+            # 2. Pass 1 cross-run R2/A handle, pass 2 valid R1/A handle -> 1 pass, run-changed, 0 RPCs.
+            for label, invoke in (
+                ("write", lambda t: c1.write(updates={"A": {"x": 40}}, step=ms(10), targets=t)),
+                ("submit_write", lambda t: c1.low.submit_write({"A": {"x": 40}}, targets=t)),
+                ("submit_write_receipt", lambda t: c1.low.submit_write_receipt({"A": {"x": 40}}, targets=t)),
+            ):
+                flip_run = _FlippingTargetsMapping([("A", h_r2_a)], [("A", h_r1_a)])
+                srv1.clear_calls()
+                with self.assertRaises(WriteError, msg=label) as run_err:
+                    invoke(flip_run)
+                self.assertEqual(flip_run.items_calls, 1, msg=label)
+                self.assertEqual(
+                    (run_err.exception.stage, run_err.exception.outcome, run_err.exception.reason),
+                    ("preflight", "not-sent", "run-changed"),
+                    msg=label,
+                )
+                self.assertEqual(srv1.rpc_names(), [], msg=label)
+
+            # 3. Pass 1 mismatched peer R1/B under key "A", pass 2 valid R1/A -> 1 pass, ValueError, 0 RPCs.
+            for label, invoke in (
+                ("write", lambda t: c1.write(updates={"A": {"x": 41}}, step=ms(10), targets=t)),
+                ("submit_write", lambda t: c1.low.submit_write({"A": {"x": 41}}, targets=t)),
+                ("submit_write_receipt", lambda t: c1.low.submit_write_receipt({"A": {"x": 41}}, targets=t)),
+            ):
+                flip_peer = _FlippingTargetsMapping([("A", h_r1_b)], [("A", h_r1_a)])
+                srv1.clear_calls()
+                with self.assertRaises(ValueError, msg=label):
+                    invoke(flip_peer)
+                self.assertEqual(flip_peer.items_calls, 1, msg=label)
+                self.assertEqual(srv1.rpc_names(), [], msg=label)
+
+            # 4. Normalized duplicate keys across mixed PeerHandle + tuple specs (both orders) -> ValueError, 0 RPCs.
+            for order_label, pairs in (
+                ("handle-then-tuple", [(_StrSub("A"), h_r1_a), ("A", ("inc-a2", 2))]),
+                ("tuple-then-handle", [("A", ("inc-a2", 2)), (_StrSub("A"), h_r1_a)]),
+            ):
+                dup = _DupKeyMapping(pairs)
+                for label, invoke in (
+                    ("write", lambda t: c1.write(updates={"A": {"x": 42}}, step=ms(10), targets=t)),
+                    ("submit_write", lambda t: c1.low.submit_write({"A": {"x": 42}}, targets=t)),
+                    ("submit_write_receipt", lambda t: c1.low.submit_write_receipt({"A": {"x": 42}}, targets=t)),
+                ):
+                    srv1.clear_calls()
+                    with self.assertRaises(ValueError, msg=f"{order_label}:{label}") as dup_err:
+                        invoke(dup)
+                    self.assertIn("duplicate target peer", str(dup_err.exception))
+                    self.assertEqual(srv1.rpc_names(), [], msg=f"{order_label}:{label}")
+
+            # 5. Unpinned Control (post-Ping run check) still rejects cross-run flipping mapping with 0 WriteBound.
+            with Control(srv1.address) as c_unpinned:
+                flip_unpinned = _FlippingTargetsMapping([("A", h_r2_a)], [("A", h_r1_a)])
+                srv1.clear_calls()
+                with self.assertRaises(WriteError) as unp_err:
+                    c_unpinned.low.submit_write_receipt({"A": {"x": 43}}, targets=flip_unpinned)
+                self.assertEqual(flip_unpinned.items_calls, 1)
+                self.assertEqual(
+                    (unp_err.exception.stage, unp_err.exception.outcome, unp_err.exception.reason),
+                    ("preflight", "not-sent", "run-changed"),
+                )
+                self.assertEqual(srv1.rpc_count("WriteBound"), 0)
+
+            # 6. Next valid operations on c1 succeed cleanly after all rejections.
+            self.assertTrue(h_r1_a.write({"x": 45}, step=ms(10)).ok)
+            vals_after = c1.values("A")
+            self.assertIsNotNone(vals_after)
+            assert vals_after is not None
+            self.assertEqual(vals_after.values["x"], 45)
+            self.assertTrue(c1.sim.stop().ended)
+
 
 if __name__ == "__main__":
     unittest.main()

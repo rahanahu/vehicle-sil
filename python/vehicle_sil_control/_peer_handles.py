@@ -122,27 +122,31 @@ def _validate_peer_handle_fields(
 _H = TypeVar("_H")
 
 
-def _extract_peer_handle_targets(
+def _snapshot_write_targets(
     targets: Mapping[str, Any],
     *,
     handle_cls: Type[_H],
-) -> Dict[str, _H]:
-    """Extract and validate any `PeerHandle` entries from an explicit `targets` mapping."""
+) -> Tuple[Dict[str, Any], Dict[str, _H]]:
+    """Capture `targets` in one pass, rejecting duplicate normalized keys and validating `PeerHandle.peer`."""
     if not isinstance(targets, Mapping):
         raise TypeError(
             f"targets must be a mapping of {{peer: target}}, got {type(targets).__name__}"
         )
+    snapshot: Dict[str, Any] = {}
     handle_targets: Dict[str, _H] = {}
     for peer_key, spec in targets.items():
         if not isinstance(peer_key, str):
             raise TypeError(f"target peer name must be str, got {type(peer_key).__name__}")
         exact_key = peer_key if type(peer_key) is str else str.__str__(peer_key)
+        if not exact_key:
+            raise ValueError("target peer name must not be empty")
+        if exact_key in snapshot:
+            raise ValueError(f"duplicate target peer {exact_key!r}")
+        snapshot[exact_key] = spec
         if isinstance(spec, handle_cls):
             if getattr(spec, "peer") != exact_key:
                 raise ValueError(
                     f"PeerHandle target for peer {exact_key!r} is bound to peer {getattr(spec, 'peer')!r}"
                 )
-            if exact_key in handle_targets:
-                raise ValueError(f"duplicate target peer {exact_key!r}")
             handle_targets[exact_key] = spec
-    return handle_targets
+    return snapshot, handle_targets

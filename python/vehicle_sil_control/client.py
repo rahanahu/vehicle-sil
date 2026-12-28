@@ -66,9 +66,9 @@ from ._peer_handles import (
     StopPeerResult,
     _PendingPeerGeneration,
     _conn_drift_message,
-    _extract_peer_handle_targets,
     _inc_drift_message,
     _is_valid_run_id,
+    _snapshot_write_targets,
     _validate_initial_inputs,
     _validate_peer_handle_fields,
     _validate_wire_incarnation,
@@ -1169,13 +1169,13 @@ def _extract_write_targets(
     *,
     expected_peers: Sequence[str],
 ) -> Tuple[Optional[Dict[str, Tuple[str, int]]], Dict[str, PeerHandle]]:
-    """Normalize explicit `targets`, checking `PeerHandle.peer == peer_key` before any RPC."""
+    """Normalize explicit `targets` from one single-pass snapshot, checking `PeerHandle.peer == peer_key`."""
     if targets is None:
         return None, {}
-    handle_targets = _extract_peer_handle_targets(targets, handle_cls=PeerHandle)
+    snapshot, handle_targets = _snapshot_write_targets(targets, handle_cls=PeerHandle)
     explicit_targets = {
         p: (inc, conn)
-        for p, inc, conn in _normalize_write_targets(targets, expected_peers=expected_peers)
+        for p, inc, conn in _normalize_write_targets(snapshot, expected_peers=expected_peers)
     }
     return explicit_targets, handle_targets
 
