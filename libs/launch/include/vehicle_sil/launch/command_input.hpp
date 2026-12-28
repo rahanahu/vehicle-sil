@@ -5,6 +5,7 @@
 // commands: docs/simulation-events.md.
 #pragma once
 
+#include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/runner/command.hpp"
 #include "vehicle_sil/runner/run_controls.hpp"
 
@@ -20,6 +21,8 @@ namespace vehicle_sil::launch {
 
 /// The longest command line read; a longer one is not accepted.
 inline constexpr std::size_t kMaxCommandLine = 64 * 1024;
+/// Maximum number of entries in `run.initial_inputs` (matches gRPC StartPeer limit).
+inline constexpr std::size_t kMaxInitialInputs = 4096;
 
 /// Reads `line` (without its line end; a "\r" at its end is ignored) as a command: {"command":
 /// "stop"}, {"command":"pause"}, {"command":"resume"}, {"command":"step","ms":<1 to kMaxMillis>},
@@ -53,14 +56,19 @@ struct ServeCommand
     std::vector<std::string> manual{};
     /// run_scenario: dynamic scenario request (present when command.name == "run_scenario" and accepted).
     std::optional<runner::DynamicScenarioRequest> dynamic_scenario{};
+    /// run: optional registered participant name for an initial single-peer pure-SIL run.
+    std::optional<std::string> peer{};
+    /// run: optional initial input writes applied before step 0 of `peer` (requires `peer`).
+    std::vector<control::Write> initial_inputs{};
 };
 
 /// Reads `line` as serve does: as parse_command(), plus {"command":"run"} (with optional
-/// "request"/"intent" and "timeline"), {"command":"prepare"} (with optional "variant",
-/// "disable", "enable", "manual"), {"command":"status"}, {"command":"stop"} with optional boolean
-/// "force", and "run" (a non-empty string) on run-targeted commands (`stop`, `pause`, `resume`,
-/// `step`, `run_until`, `speed`). Unknown keys are rejected with `invalid-argument`.
-/// A line that is not accepted has its `reason` (its "run" too, if it could be read).
+/// "request"/"intent", "timeline", "peer", and "initial_inputs"), {"command":"prepare"} (with
+/// optional "variant", "disable", "enable", "manual"), {"command":"status"}, {"command":"stop"}
+/// with optional boolean "force", and "run" (a non-empty string) on run-targeted commands (`stop`,
+/// `pause`, `resume`, `step`, `run_until`, `speed`). Unknown keys are rejected with
+/// `invalid-argument`. A line that is not accepted has its `reason` (its "run" too, if it could be
+/// read).
 [[nodiscard]] std::optional<ServeCommand> parse_serve_command(std::string_view line);
 
 /// Cuts the bytes of standard input into lines and reads each as a command (parse_command()). A

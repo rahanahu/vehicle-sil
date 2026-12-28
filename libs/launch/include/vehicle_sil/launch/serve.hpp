@@ -24,6 +24,7 @@ namespace vehicle_sil::launch {
 /// How a run of serve is run: launch::run_file() unless a test gives another (it gets the run's
 /// request, observers and controls and window exactly as run_file() would).
 using ServeRunFunction = ExecutionRuntimeOptions::RunFunction;
+using ServeInitialPeerRunFunction = ExecutionRuntimeOptions::InitialPeerRunFunction;
 
 struct ServeOptions
 {
@@ -43,6 +44,8 @@ struct ServeOptions
     bool trace_enabled = false;
     /// Exit after 1 Run's result(launcher_ends: true) is written (`serve --once`).
     bool single_run = false;
+    /// Empty: run_initial_individual_peer().
+    ServeInitialPeerRunFunction run_initial_peer{};
 };
 
 /// How the launcher ends (Serve::run()).

@@ -4,17 +4,25 @@
 // Time commands, Status, Results, and Shutdown.
 #include "vehicle_sil/launch/execution_runtime.hpp"
 
+#include "usecases/peer_start.hpp"
+
+#include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/ecu/describe.hpp"
+#include "vehicle_sil/launch/command_input.hpp"
 #include "vehicle_sil/launch/error_result.hpp"
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/process/paths.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <random>
+#include <set>
 #include <thread>
 #include <utility>
+#include <variant>
 
 namespace vehicle_sil::launch {
 
@@ -65,6 +73,15 @@ runner::Allowed blocked_allowed(const char* reason, std::string message)
     out.reason = reason;
     out.message = std::move(message);
     return out;
+}
+
+bool is_single_line_utf8(std::string_view text) noexcept
+{
+    const bool has_control = std::any_of(text.begin(), text.end(), [](char c) {
+        const auto byte = static_cast<unsigned char>(c);
+        return byte < 0x20u || byte == 0x7Fu;
+    });
+    return !has_control && vehicle_sil::detail::is_utf8(text);
 }
 
 } // namespace
@@ -166,7 +183,113 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
     }
     // serve / ExecutionRuntime always accepts runtime commands (stdin / API), including run_scenario.
     out.request.host.stdin_commands = true;
+    out.initial_peer = submission.initial_peer;
+    out.initial_inputs = submission.initial_inputs;
     out.usage = validate_request(out.request, RequestCommand::Run);
+
+    const auto add_usage = [&out](std::string message) {
+        out.usage.push_back(config::Finding{config::Severity::Error, "usage", std::move(message), 0, "", ""});
+    };
+    if (!out.initial_peer.has_value())
+    {
+        if (!out.initial_inputs.empty())
+        {
+            add_usage("run: \"initial_inputs\" requires \"peer\"");
+        }
+    }
+    else
+    {
+        const std::string& peer = *out.initial_peer;
+        if (peer.empty())
+        {
+            add_usage("run: \"peer\" must be a non-empty participant name string");
+        }
+        else if (peer.size() > control::wire::kMaxNameBytes)
+        {
+            add_usage("run: \"peer\" exceeds " + std::to_string(control::wire::kMaxNameBytes) + " bytes");
+        }
+        else if (!is_single_line_utf8(peer))
+        {
+            add_usage("run: \"peer\" must be UTF-8 text on one line without control characters");
+        }
+        if (out.initial_inputs.size() > kMaxInitialInputs)
+        {
+            add_usage("run: \"initial_inputs\" supports at most " + std::to_string(kMaxInitialInputs) + " entries");
+        }
+        else
+        {
+            std::set<std::string_view> seen_inputs;
+            for (const control::Write& w : out.initial_inputs)
+            {
+                if (w.name.empty())
+                {
+                    add_usage("run: \"initial_inputs\" variable name must not be empty");
+                    continue;
+                }
+                if (w.name.size() > control::wire::kMaxNameBytes)
+                {
+                    add_usage("run: \"initial_inputs\" variable name exceeds " +
+                              std::to_string(control::wire::kMaxNameBytes) + " bytes");
+                    continue;
+                }
+                if (!is_single_line_utf8(w.name))
+                {
+                    add_usage("run: \"initial_inputs\" variable name must be UTF-8 text on one line without control "
+                              "characters");
+                    continue;
+                }
+                if (!seen_inputs.insert(w.name).second)
+                {
+                    add_usage("run: duplicate initial input \"" + w.name + "\"");
+                    continue;
+                }
+                if (std::holds_alternative<double>(w.value) && !std::isfinite(std::get<double>(w.value)))
+                {
+                    add_usage("run: \"initial_inputs\" value for \"" + w.name + "\" must be a finite number");
+                }
+            }
+        }
+        if (out.request.intent.scenario.has_value())
+        {
+            add_usage("run: \"peer\" cannot be combined with a static scenario");
+        }
+        if (out.request.intent.scenario_case.has_value())
+        {
+            add_usage("run: \"peer\" cannot be combined with \"case\"");
+        }
+        if (out.request.intent.after_scenario != config::AfterScenario::Stop)
+        {
+            add_usage("run: \"peer\" cannot be combined with \"after_scenario\"");
+        }
+        if (out.request.intent.record_after_fail_ms.has_value())
+        {
+            add_usage("run: \"peer\" cannot be combined with \"record_after_fail_ms\"");
+        }
+        if (!out.request.intent.params.empty() && !out.request.intent.allow_scenarios)
+        {
+            add_usage("run: \"peer\" cannot be combined with static scenario \"params\"");
+        }
+        if (!out.request.intent.disable.empty() || !out.request.intent.enable.empty() ||
+            !out.request.intent.manual.empty())
+        {
+            add_usage("run: \"peer\" cannot be combined with \"disable\", \"enable\", or \"manual\"");
+        }
+        const bool has_connect = std::any_of(
+            out.request.intent.connect.begin(), out.request.intent.connect.end(),
+            [](const config::ConnectRequest& cr) { return cr.target != config::kNoTarget; });
+        if (has_connect)
+        {
+            add_usage("run: \"peer\" cannot be combined with \"connect\"");
+        }
+        if (!out.request.intent.faults.empty())
+        {
+            add_usage("run: \"peer\" cannot be combined with \"faults\"");
+        }
+        if (!out.request.host.external_registry_uri.empty())
+        {
+            add_usage("run: \"peer\" cannot be combined with \"external_registry\"");
+        }
+    }
     return out;
 }
 
@@ -190,6 +313,24 @@ ExecutionRuntime::ExecutionRuntime(ExecutionSink& sink, LauncherEnd& end, Execut
     {
         options_.run = [](const RunRequest& request, const runner::RunObservers& observers, const RunLent& lent) {
             return run_file(request, observers, lent);
+        };
+    }
+    if (!options_.run_initial_peer)
+    {
+        const std::string manager_id = options_.instance;
+        options_.run_initial_peer = [manager_id](const std::string& peer,
+                                                 const std::vector<control::Write>& initial_inputs,
+                                                 const RunRequest& request, const runner::RunObservers& observers,
+                                                 const RunLent& lent) {
+            detail::IndividualStartRequest start_req;
+            start_req.expected_manager_id = manager_id;
+            start_req.current_manager_id = manager_id;
+            start_req.vehicle_config_path = request.host.config;
+            start_req.registered_name = peer;
+            start_req.initial_inputs = initial_inputs;
+            start_req.describe_timeout = request.host.describe_timeout;
+            start_req.strict = request.intent.strict;
+            return detail::run_initial_individual_peer(start_req, request, observers, lent).report;
         };
     }
     if (!options_.source_name)
@@ -767,7 +908,15 @@ ExecutionEnd ExecutionRuntime::run_loop()
             lent.refuse_fixed_registry = options_.refuse_fixed_registry && !options_.single_run;
             try
             {
-                report = options_.run(run->prepared.request, observers, lent);
+                if (run->prepared.initial_peer.has_value())
+                {
+                    report = options_.run_initial_peer(*run->prepared.initial_peer, run->prepared.initial_inputs,
+                                                       run->prepared.request, observers, lent);
+                }
+                else
+                {
+                    report = options_.run(run->prepared.request, observers, lent);
+                }
             }
             catch (const std::exception& e)
             {

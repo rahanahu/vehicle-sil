@@ -30,6 +30,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace vehicle_sil;
@@ -1783,4 +1784,291 @@ TEST_CASE(execution_runtime_publishes_effective_start_paused_to_open_run)
         {true, true}, {false, false}, {false, false}, {true, true}, {true, true}, {true, true}, {false, false},
     };
     CHECK(seen_runs == expected_seen);
+}
+
+TEST_CASE(execution_runtime_initial_peer_routing_failure_recovery_and_handle_release)
+{
+    const std::filesystem::path dir = scratch_dir("initial_peer_recovery");
+    const std::filesystem::path valid_cfg = dir / "valid.yaml";
+    write_text(valid_cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n  - name: CAN1\n    kind: can\n"
+               "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
+
+    MockExecutionSink sink;
+    LauncherEnd end;
+
+    std::weak_ptr<int> handle_observer;
+    bool handle_expired_on_ready = false;
+    sink.status_hook = [&](const ExecutionStatus& s) {
+        if (s.last_run_id == std::optional<std::string>("0a1b2c3d4e5f6071-1") &&
+            s.launcher_state == LauncherState::Ready)
+        {
+            handle_expired_on_ready = handle_observer.expired();
+        }
+    };
+
+    int ordinary_calls = 0;
+    int peer_calls = 0;
+    std::string seen_peer;
+    std::vector<control::Write> seen_inputs;
+
+    ExecutionRuntimeOptions opts;
+    opts.instance = "0a1b2c3d4e5f6071";
+    opts.base.host.config = valid_cfg.string();
+    opts.base.host.stdin_commands = true;
+    opts.run = [&](const RunRequest& req, const RunObservers&, const RunLent& lent) {
+        ++ordinary_calls;
+        lent.controls->set_phase(Phase::Ended);
+        return passed_report(req.host.config);
+    };
+    opts.run_initial_peer = [&](const std::string& peer, const std::vector<control::Write>& initial_inputs,
+                                const RunRequest& req, const RunObservers&, const RunLent& lent) {
+        const int call = ++peer_calls;
+        seen_peer = peer;
+        seen_inputs = initial_inputs;
+        if (call == 1)
+        {
+            // Simulate preparation/check failure while holding an ended_control_server handle;
+            // ExecutionRuntime must release the handle in Step 1 before returning to Ready.
+            RunReport failed;
+            failed.check.file = req.host.config;
+            failed.check.config.emplace();
+            failed.check.findings.push_back(
+                Finding{Severity::Error, "unknown-participant", "unknown peer", 0, peer, ""});
+            auto sentinel = std::make_shared<int>(42);
+            handle_observer = sentinel;
+            failed.ended_control_server = std::move(sentinel);
+            lent.controls->set_phase(Phase::Ended);
+            return failed;
+        }
+        lent.controls->set_phase(Phase::Ended);
+        return passed_report(req.host.config);
+    };
+
+    ExecutionRuntime rt(sink, end, std::move(opts));
+    const PrepareResult prep = rt.prepare(PrepareSpec{});
+    CHECK(prep.accepted);
+    CHECK(prep.status.launcher_state == LauncherState::Ready);
+
+    auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+
+    // 1. Failing initial_peer run releases handles and returns cleanly to Ready.
+    {
+        RunSubmission sub;
+        sub.initial_peer = "Missing";
+        sub.initial_inputs.push_back(control::Write{"throttle", 10.5});
+        const CommandReply r1 = rt.start_run(std::move(sub));
+        CHECK(r1.accepted);
+        CHECK(r1.run_id == std::optional<std::string>("0a1b2c3d4e5f6071-1"));
+        CHECK(sink.wait_last_run(*r1.run_id));
+        const auto f1 = sink.finished_run(*r1.run_id);
+        CHECK(f1.has_value());
+        CHECK(f1->report.result() == RunResult::CheckFailed);
+        CHECK(!f1->launcher_ends);
+        CHECK(f1->status.launcher_state == LauncherState::Ready);
+        CHECK(handle_expired_on_ready);
+        CHECK(handle_observer.expired());
+        CHECK(seen_peer == "Missing");
+        CHECK_EQ(seen_inputs.size(), std::size_t{1});
+        CHECK(seen_inputs[0].name == "throttle");
+        CHECK(std::holds_alternative<double>(seen_inputs[0].value));
+        CHECK(std::get<double>(seen_inputs[0].value) == 10.5);
+    }
+
+    // 2. Usage-error initial_peer combination (static scenario) invokes neither callback and returns to Ready.
+    {
+        RunSubmission bad;
+        bad.initial_peer = "Engine";
+        bad.intent.scenario = "drive.yaml";
+        const CommandReply r2 = rt.start_run(std::move(bad));
+        CHECK(r2.accepted);
+        CHECK(sink.wait_last_run(*r2.run_id));
+        const auto f2 = sink.finished_run(*r2.run_id);
+        CHECK(f2.has_value());
+        CHECK(f2->report.result() == RunResult::Usage);
+        CHECK(!f2->launcher_ends);
+        CHECK(f2->status.launcher_state == LauncherState::Ready);
+        CHECK_EQ(peer_calls, 1);
+        CHECK_EQ(ordinary_calls, 0);
+    }
+
+    // 3. Subsequent ordinary run still routes to options.run (unchanged).
+    {
+        const CommandReply r3 = rt.start_run(RunSubmission{});
+        CHECK(r3.accepted);
+        CHECK(sink.wait_last_run(*r3.run_id));
+        const auto f3 = sink.finished_run(*r3.run_id);
+        CHECK(f3.has_value());
+        CHECK(f3->report.result() == RunResult::Passed);
+        CHECK(f3->status.launcher_state == LauncherState::Ready);
+        CHECK_EQ(ordinary_calls, 1);
+        CHECK_EQ(peer_calls, 1);
+    }
+
+    // 4. Subsequent valid initial_peer run succeeds.
+    {
+        RunSubmission ok;
+        ok.initial_peer = "Engine";
+        ok.intent.allow_scenarios = true;
+        const CommandReply r4 = rt.start_run(std::move(ok));
+        CHECK(r4.accepted);
+        CHECK(sink.wait_last_run(*r4.run_id));
+        const auto f4 = sink.finished_run(*r4.run_id);
+        CHECK(f4.has_value());
+        CHECK(f4->report.result() == RunResult::Passed);
+        CHECK(f4->status.launcher_state == LauncherState::Ready);
+        CHECK_EQ(peer_calls, 2);
+        CHECK(seen_peer == "Engine");
+    }
+
+    rt.request_shutdown(stop_source::kEndOfInput);
+    const ExecutionEnd ended = loop_future.get();
+    CHECK_EQ(ended.code, 0);
+    CHECK(!ended.at_once);
+}
+
+TEST_CASE(execution_runtime_initial_peer_stop_shutdown_and_contamination)
+{
+    // 1. Operator stop during initial_peer run -> returns to idle, then shutdown during second initial_peer run ->
+    // ends cleanly with kExitInterrupted and launcher_ends: true.
+    {
+        MockExecutionSink sink;
+        LauncherEnd end;
+        std::mutex mu;
+        std::condition_variable cv;
+        int active_call = 0;
+        bool release_run1 = false;
+        bool release_run2 = false;
+        int run1_stops = 0;
+        bool run1_cut = false;
+        int run2_stops = 0;
+
+        ExecutionRuntimeOptions opts;
+        opts.instance = "1234abcd5678ef01";
+        opts.base.host.config = "sim.yaml";
+        opts.base.host.stdin_commands = true;
+        opts.run_initial_peer = [&](const std::string&, const std::vector<control::Write>&, const RunRequest&,
+                                    const RunObservers& obs, const RunLent& lent) {
+            int n = 0;
+            {
+                const std::lock_guard lock(mu);
+                n = ++active_call;
+            }
+            cv.notify_all();
+            if (n == 1)
+            {
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return release_run1; });
+                run1_stops = lent.controls->stops().count();
+                run1_cut = obs.close_cut(1);
+            }
+            else if (n == 2)
+            {
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return release_run2; });
+                run2_stops = lent.controls->stops().count();
+            }
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+
+        ExecutionRuntime rt(sink, end, std::move(opts));
+        auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+        struct LoopGuard
+        {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& r1;
+            bool& r2;
+            ExecutionRuntime& rt;
+            ~LoopGuard()
+            {
+                {
+                    const std::lock_guard lock(mu);
+                    r1 = true;
+                    r2 = true;
+                }
+                cv.notify_all();
+                rt.request_shutdown(stop_source::kEndOfInput);
+            }
+        } guard{mu, cv, release_run1, release_run2, rt};
+
+        RunSubmission s1;
+        s1.initial_peer = "Engine";
+        const CommandReply r1 = rt.start_run(std::move(s1));
+        CHECK(r1.accepted);
+        {
+            std::unique_lock lock(mu);
+            CHECK(cv.wait_for(lock, vehicle_sil::unit::scaled_timeout(std::chrono::seconds(5)),
+                              [&] { return active_call == 1; }));
+        }
+        CHECK_EQ(rt.stop_run(*r1.run_id, StopMode::Graceful).stop_requests, 1);
+        CHECK_EQ(rt.stop_run(*r1.run_id, StopMode::Force).stop_requests, 2);
+        {
+            const std::lock_guard lock(mu);
+            release_run1 = true;
+        }
+        cv.notify_all();
+        CHECK(sink.wait_last_run(*r1.run_id));
+        const auto f1 = sink.finished_run(*r1.run_id);
+        CHECK(f1.has_value());
+        CHECK(!f1->launcher_ends);
+        CHECK_EQ(run1_stops, 2);
+        CHECK(run1_cut);
+
+        // Second initial_peer run interrupted by shutdown (EOF).
+        RunSubmission s2;
+        s2.initial_peer = "Dash";
+        const CommandReply r2 = rt.start_run(std::move(s2));
+        CHECK(r2.accepted);
+        {
+            std::unique_lock lock(mu);
+            CHECK(cv.wait_for(lock, vehicle_sil::unit::scaled_timeout(std::chrono::seconds(5)),
+                              [&] { return active_call == 2; }));
+        }
+        rt.request_shutdown(stop_source::kEndOfInput);
+        {
+            const std::lock_guard lock(mu);
+            release_run2 = true;
+        }
+        cv.notify_all();
+
+        const ExecutionEnd ended = loop_future.get();
+        CHECK_EQ(ended.code, kExitInterrupted);
+        CHECK(!ended.at_once);
+        CHECK_EQ(run2_stops, 1);
+        const auto f2 = sink.finished_run(*r2.run_id);
+        CHECK(f2.has_value());
+        CHECK(f2->launcher_ends);
+        CHECK(f2->status.launcher_state == LauncherState::Ending);
+    }
+
+    // 2. Exception thrown by run_initial_peer contaminates the launcher identically to options.run.
+    {
+        MockExecutionSink sink;
+        LauncherEnd end;
+        ExecutionRuntimeOptions opts;
+        opts.instance = "9988776655443322";
+        opts.base.host.config = "sim.yaml";
+        opts.run_initial_peer = [](const std::string&, const std::vector<control::Write>&, const RunRequest&,
+                                   const RunObservers&, const RunLent&) -> RunReport {
+            throw std::runtime_error("simulated initial_peer failure");
+        };
+
+        ExecutionRuntime rt(sink, end, std::move(opts));
+        auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+        RunSubmission sub;
+        sub.initial_peer = "Engine";
+        const CommandReply r = rt.start_run(std::move(sub));
+        CHECK(r.accepted);
+
+        const ExecutionEnd ended = loop_future.get();
+        CHECK_EQ(ended.code, kExitContaminated);
+        CHECK(ended.at_once);
+        CHECK(rt.status().launcher_state == LauncherState::Contaminated);
+        const CommandReply after = rt.start_run(RunSubmission{});
+        CHECK(!after.accepted);
+        CHECK(after.reason == serve_reason::kContaminated);
+    }
 }
