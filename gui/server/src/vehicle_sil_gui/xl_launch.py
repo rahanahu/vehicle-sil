@@ -13,7 +13,7 @@ import stat
 from .direct_xl import DirectXlOwner, DirectXlRow
 from .launcher import _stat_identity
 from .refusal import Refused
-from .xl_channels import BridgeReservation, DirectXlSelection, list_xl_channels
+from .xl_channels import BridgeReservation, DirectXlSelection, ListedTarget, list_xl_channels
 
 
 def _executable_version(*paths: Path) -> str:
@@ -72,38 +72,51 @@ def resolve_xl_pair(row: DirectXlRow, *, sil: Path, features: list[str],
     return XlPair(row, sil, direct, bridge, _executable_version(sil, direct, bridge))
 
 
-def _xl_selector(target: str) -> str | None:
+def _xl_selector(target: str) -> str:
     """Match connect_device_key's optional xl: backend and up to nine decimal digits."""
-    if not target.startswith(("virtual:", "physical:", "xl:")):
-        return None
     match = re.fullmatch(r"(?:xl:)?(virtual|physical):([0-9]{1,9})", target)
     if not match or not 1 <= int(match[2]) <= 64:
         raise ValueError("invalid Vector XL selector")
     return f"{match[1]}:{int(match[2])}"
 
 
+@dataclass(frozen=True)
+class XlBridgePlan:
+    """Keep one attempt's network classification with its exact channel reservation."""
+    networks: tuple[str, ...]
+    batch: BridgeReservation
+    other_targets: frozenset[tuple[str, str]] = frozenset()
+
+
 def reserve_xl_bridges(
     owner: DirectXlOwner, connect: Mapping[str, str], selected: Mapping[str, DirectXlSelection],
-    current: Mapping[str, tuple[DirectXlSelection, ...]],
-) -> tuple[tuple[str, ...], BridgeReservation] | None:
+    routes: Mapping[tuple[str, str], ListedTarget],
+) -> XlBridgePlan | None:
     """Check the original selections against the current server lists and reserve every XL link.
 
-    The caller supplies the full connect mapping and server-verified selections for this
-    configuration. Keep the returned order and batch on the attempt, including across fallback.
+    routes maps (network, target) to the verified target from the server's connections listing
+    for this configuration version. Keep the returned plan on the handle across fallback.
     """
     pins: dict[str, DirectXlSelection] = {}
     selectors: set[str] = set()
+    other_targets: set[tuple[str, str]] = set()
     try:
         for network, target in connect.items():
-            if not isinstance(network, str) or not network or not isinstance(target, str):
+            if not isinstance(network, str) or not network or not isinstance(target, str) or not target:
                 raise ValueError("invalid network or target")
-            selector = _xl_selector(target)
-            if selector is None:
+            if target == "none":
                 continue
+            route = routes.get((network, target))
+            if route is None or not route.accepts(target):
+                raise ValueError("missing verified connection target")
+            if route.backend != "xl":
+                other_targets.add((network, target))
+                continue
+            selector = _xl_selector(target)
             choice = selected.get(network)
             if (not isinstance(choice, DirectXlSelection) or selector != choice.value
                     or selector != f"{choice.target}:{choice.number}" or selector in selectors
-                    or [c for c in current.get(network, ()) if c.value == selector] != [choice]):
+                    or [c for c in route.channels if c.value == selector] != [choice]):
                 raise ValueError("missing, duplicate or stale selection")
             pins[network] = choice
             selectors.add(selector)
@@ -114,20 +127,20 @@ def reserve_xl_bridges(
     if not pins:
         return None
     try:
-        return tuple(pins), owner.reserve_bridge(pins.values())
+        return XlBridgePlan(tuple(pins), owner.reserve_bridge(pins.values()), frozenset(other_targets))
     except Refused as exc:
         if exc.status != 409:
             raise
         raise Refused(409, exc.code, str(exc), {"mutated": False}) from exc
 
 
-def xl_expectations(networks: tuple[str, ...], batch: BridgeReservation) -> dict[str, list[int]]:
+def xl_expectations(plan: XlBridgePlan) -> dict[str, list[int]]:
     """Build request-file expect_xl from the exact keys owned by this attempt."""
-    return {name: list(choice.channel_key[1:]) for name, choice in zip(networks, batch.selections, strict=True)}
+    return {name: list(choice.channel_key[1:])
+            for name, choice in zip(plan.networks, plan.batch.selections, strict=True)}
 
 
-def bridge_children_reaped(event: object, *, run_id: str, networks: tuple[str, ...],
-                           batch: BridgeReservation) -> bool:
+def bridge_children_reaped(event: object, *, run_id: str, plan: XlBridgePlan) -> bool:
     """Check the original handle's result before display filtering. Networks follow reservation order.
 
     Only the holder of that handle and batch may pass this verdict to settle_bridge. A result
@@ -141,6 +154,7 @@ def bridge_children_reaped(event: object, *, run_id: str, networks: tuple[str, .
             or report["vehicle_sil_run"] != 3 or not isinstance(report.get("outside"), list)
             or not isinstance(report.get("participants"), list)):
         return False
+    networks, batch = plan.networks, plan.batch
     if (not isinstance(networks, tuple) or not networks or len(networks) != len(batch.selections)
             or not all(isinstance(n, str) and n for n in networks) or len(set(networks)) != len(networks)):
         return False
@@ -157,15 +171,17 @@ def bridge_children_reaped(event: object, *, run_id: str, networks: tuple[str, .
         target = link.get("target")
         if not isinstance(target, str) or not target:
             return False
-        try:
-            selector = _xl_selector(target)
-        except ValueError:
-            return False
-        if selector != (expected[network].value if network in expected else None):
+        if network in expected:
+            try:
+                if _xl_selector(target) != expected[network].value:
+                    return False
+            except ValueError:
+                return False
+        elif (network, target) not in plan.other_targets:
             return False
         names[network] = name
         bridges.add(name)
-    if not expected.keys() <= names.keys():
+    if expected.keys() | {network for network, _ in plan.other_targets} != names.keys():
         return False
 
     seen: set[str] = set()
@@ -190,4 +206,4 @@ def bridge_children_reaped(event: object, *, run_id: str, networks: tuple[str, .
                 or child.get("ended") not in ("exited", "stopped", "killed", "not_started")
                 or type(child.get("left_processes")) is not bool or "reap_unconfirmed" in child):
             return False
-    return expected.keys() <= seen
+    return names.keys() == seen
