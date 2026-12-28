@@ -1,6 +1,34 @@
-import { Component, LOCALE_ID, computed, inject, input, signal } from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  Injector,
+  LOCALE_ID,
+  OnInit,
+  computed,
+  effect,
+  inject,
+  input,
+  signal,
+} from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import type {
+  Front,
+  FrontControls,
+  FrontScenario,
+  FrontStatus,
+  PeerStartOptions,
+  RunTarget,
+} from '@vehicle-sil/gui-client';
 import type { ParticipantView } from '@vehicle-sil/gui-client/low';
+import {
+  createPeerOpTracker,
+  parseExplicitInitialInputs,
+  type PeerOpPhase,
+  type PeerOpTracker,
+} from '@vehicle-sil/gui-client/ui';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { GUI_FRONT } from '../core/session/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { controlLabel, failureReasonLabel, participantStateLabel } from './labels';
 
 /** 終わりが決まった状態。ほかの状態は、ランチャーが先に終わると、その後どうなったかわからない。 */
@@ -12,9 +40,57 @@ const SETTLED: ReadonlySet<string> = new Set([
   'failed',
 ]);
 
+/** 制御リンクを持たない／制御不能な participant の状態。 */
+const UNCONTROLLABLE_LINK_STATES: ReadonlySet<string> = new Set([
+  'not_offered',
+  'none',
+  'no_hello',
+  'version_mismatch',
+]);
+
+type RestartInputMode = 'reset' | 'keep' | 'explicit';
+
+interface PeerRowNote {
+  readonly text: string;
+  readonly outcome: 'local-error' | 'refused' | 'unknown' | 'blocked';
+  readonly alert: boolean;
+}
+
+interface PeerRowControl {
+  readonly op: 'start' | 'stop' | null;
+  readonly phase: PeerOpPhase;
+  readonly canAct: boolean;
+  readonly buttonLabel: string;
+  readonly buttonAriaLabel: string;
+  readonly showStartInputs: boolean;
+  readonly inputsDisabled: boolean;
+  readonly mode: RestartInputMode;
+  readonly modeAriaLabel: string;
+  readonly explicitText: string;
+  readonly explicitAriaLabel: string;
+  readonly note: PeerRowNote | null;
+  readonly actionContext: () => string;
+}
+
 export interface ParticipantIssueCounts {
   errors: number;
   warnings: number;
+}
+
+function isRunActiveStatus(run: string): boolean {
+  return run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
+}
+
+function isControllableParticipant(
+  p: ParticipantView,
+  livePeerNames: ReadonlySet<string>,
+  variablesReady: boolean,
+): boolean {
+  if (p.manual || p.state === 'disabled' || p.name === 'SimulationController') return false;
+  if (livePeerNames.has(p.name)) return true;
+  if (p.controlLink && UNCONTROLLABLE_LINK_STATES.has(p.controlLink.state)) return false;
+  if (variablesReady && (p.state === 'joined' || p.state === 'starting')) return false;
+  return true;
 }
 
 function classifyParticipantOutcome(
@@ -60,10 +136,10 @@ export function countParticipantIssues(
   return { errors, warnings };
 }
 
-/** 実行中の participant ごとの状態（起動、参加、終了と終了コード）。 */
+/** 実行中の participant ごとの状態（起動、参加、終了と終了コード）と、操作対象 peer の個別開始・停止。 */
 @Component({
   selector: 'app-participant-status',
-  imports: [MatButtonModule],
+  imports: [MatButtonModule, RunAction],
   template: `
     @if (hasUnknown()) {
       <p class="unknown-hint" data-testid="participants-unknown" i18n>
@@ -72,8 +148,13 @@ export function countParticipantIssues(
       </p>
     }
     <ul class="list" aria-label="participant の状態" i18n-aria-label>
-      @for (row of rows(); track row.name) {
-        <li class="item" [attr.data-state]="row.tone" [attr.data-testid]="'status-' + row.name">
+      @for (row of rows(); track row.name; let i = $index) {
+        <li
+          class="item"
+          [attr.data-state]="row.tone"
+          [attr.data-peer-op]="row.control?.phase ?? null"
+          [attr.data-testid]="'status-' + row.name"
+        >
           <span class="name">{{ row.name }}</span>
           <span class="state" [title]="row.raw">
             <span class="mark" aria-hidden="true">{{ row.mark }}</span>
@@ -91,7 +172,7 @@ export function countParticipantIssues(
           @if (row.lastKnown) {
             <span class="exit" i18n>最後の知らせ: {{ row.lastKnown }}</span>
           }
-          @if (row.control; as control) {
+          @if (row.controlLink; as control) {
             <span
               class="control"
               [class.trouble]="control.trouble"
@@ -106,6 +187,61 @@ export function countParticipantIssues(
           }
           @if (row.required === false) {
             <span class="optional" i18n>任意</span>
+          }
+          @if (row.control; as ctrl) {
+            <div class="peer-controls" [attr.data-testid]="'peer-controls-' + row.name">
+              <button
+                matButton="tonal"
+                type="button"
+                [attr.data-testid]="'peer-toggle-' + row.name"
+                [attr.data-action]="ctrl.op ?? 'none'"
+                [disabled]="!ctrl.canAct"
+                disabledInteractive
+                [attr.aria-label]="ctrl.buttonAriaLabel"
+                [attr.aria-describedby]="ctrl.note ? 'peer-note-' + i : null"
+                appRunAction
+                [appRunActionContext]="ctrl.actionContext"
+                (click)="onTogglePeer(row.name)"
+              >
+                {{ ctrl.buttonLabel }}
+              </button>
+              @if (ctrl.showStartInputs) {
+                <select
+                  class="peer-mode"
+                  [attr.data-testid]="'peer-mode-' + row.name"
+                  [attr.aria-label]="ctrl.modeAriaLabel"
+                  [value]="ctrl.mode"
+                  [disabled]="ctrl.inputsDisabled"
+                  (change)="onModeChange(row.name, $event)"
+                >
+                  <option value="reset">{{ modeResetLabel }}</option>
+                  <option value="keep">{{ modeKeepLabel }}</option>
+                  <option value="explicit">{{ modeExplicitLabel }}</option>
+                </select>
+                @if (ctrl.mode === 'explicit') {
+                  <input
+                    type="text"
+                    class="peer-inputs"
+                    [placeholder]="explicitPlaceholder"
+                    [attr.data-testid]="'peer-inputs-' + row.name"
+                    [attr.aria-label]="ctrl.explicitAriaLabel"
+                    [value]="ctrl.explicitText"
+                    [disabled]="ctrl.inputsDisabled"
+                    (input)="onExplicitInput(row.name, $event)"
+                  />
+                }
+              }
+              @if (ctrl.note; as note) {
+                <span
+                  class="peer-note"
+                  [id]="'peer-note-' + i"
+                  [attr.data-testid]="'peer-note-' + row.name"
+                  [attr.data-outcome]="note.outcome"
+                  [attr.role]="note.alert ? 'alert' : 'status'"
+                  >{{ note.text }}</span
+                >
+              }
+            </div>
           }
           @if (row.command; as command) {
             <div class="manual" [attr.data-testid]="'manual-command-' + row.name">
@@ -232,6 +368,34 @@ export function countParticipantIssues(
     .control.trouble {
       color: var(--mat-sys-error);
     }
+    .peer-controls {
+      flex-basis: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--app-space-1) var(--app-space-2);
+      margin-top: var(--app-space-1);
+    }
+    .peer-mode,
+    .peer-inputs {
+      font: var(--mat-sys-body-small);
+      padding: 2px var(--app-space-1);
+      border: 1px solid var(--mat-sys-outline-variant);
+      border-radius: var(--mat-sys-corner-extra-small);
+      background: var(--mat-sys-surface);
+      color: var(--mat-sys-on-surface);
+      max-inline-size: 100%;
+    }
+    .peer-note {
+      flex-basis: 100%;
+      font: var(--mat-sys-body-small);
+      color: var(--mat-sys-on-surface-variant);
+    }
+    .peer-note[data-outcome='refused'],
+    .peer-note[data-outcome='unknown'],
+    .peer-note[data-outcome='local-error'] {
+      color: var(--mat-sys-error);
+    }
     .omitted {
       flex-basis: 100%;
       font: var(--mat-sys-body-small);
@@ -266,8 +430,11 @@ export function countParticipantIssues(
     }
   `,
 })
-export class ParticipantStatus {
+export class ParticipantStatus implements OnInit {
   private readonly list = new Intl.ListFormat(inject(LOCALE_ID), { type: 'conjunction' });
+  private readonly injector = inject(Injector);
+  private readonly destroyRef = inject(DestroyRef);
+
   readonly participants = input.required<readonly ParticipantView[]>();
   /** 利用者が止めた実行か。止めたことによるシグナルや強制終了は、失敗の色にしない。 */
   readonly interrupted = input(false);
@@ -283,14 +450,228 @@ export class ParticipantStatus {
    * ランチャーのログの行へ）。
    */
   readonly stays = input<ReadonlyMap<string, string>>(new Map());
+  /** 実行中画面から有効化したときだけ、操作可能な participant に個別 Start/Stop を表示する。 */
+  readonly peerControls = input(false);
+
   /** 最後に押したコピーのボタン（copy の key）。 */
   protected readonly copied = signal<string | null>(null);
 
-  protected readonly rows = computed(() =>
-    this.participants().map((p) => {
+  protected readonly modeResetLabel = $localize`:@@peerControlModeReset:入力をリセット`;
+  protected readonly modeKeepLabel = $localize`:@@peerControlModeKeep:GUI の入力を保持`;
+  protected readonly modeExplicitLabel = $localize`:@@peerControlModeExplicit:初期値を明示指定`;
+  protected readonly explicitPlaceholder = $localize`:@@peerControlExplicitPlaceholder:var=value`;
+
+  private front: Front | null = null;
+  private ecuVariables: EcuVariables | null = null;
+  private opTracker: PeerOpTracker | null = null;
+  private readonly peerControlsReady = signal(false);
+  private readonly frontStatus = signal<FrontStatus | null>(null);
+  private readonly frontControls = signal<FrontControls | null>(null);
+  private readonly frontScenario = signal<FrontScenario | null>(null);
+  private readonly opVersion = signal(0);
+  private readonly modes = signal<ReadonlyMap<string, RestartInputMode>>(new Map());
+  private readonly explicitTexts = signal<ReadonlyMap<string, string>>(new Map());
+  private readonly localErrors = signal<ReadonlyMap<string, string>>(new Map());
+
+  constructor() {
+    effect(() => {
+      if (this.peerControls()) this.ensurePeerControls();
+    });
+  }
+
+  ngOnInit(): void {
+    if (this.peerControls()) this.ensurePeerControls();
+  }
+
+  private ensurePeerControls(): void {
+    if (this.opTracker) return;
+    const front = this.injector.get(GUI_FRONT);
+    const ecuVariables = this.injector.get(EcuVariables);
+    const tracker = createPeerOpTracker(front);
+    this.front = front;
+    this.ecuVariables = ecuVariables;
+    this.opTracker = tracker;
+    this.frontStatus.set(front.status.get());
+    this.frontControls.set(front.controls.get());
+    this.frontScenario.set(front.scenario.get());
+    this.peerControlsReady.set(true);
+
+    let lastTarget: RunTarget | null = isRunActiveStatus(front.status.get().run)
+      ? front.status.get().target
+      : null;
+    const onStatus = (status: FrontStatus) => {
+      this.frontStatus.set(status);
+      const active = isRunActiveStatus(status.run);
+      const switched =
+        !active ||
+        (lastTarget !== null &&
+          status.target !== null &&
+          (lastTarget.instance !== status.target.instance ||
+            lastTarget.run_id !== status.target.run_id));
+      if (active) {
+        if (status.target !== null) lastTarget = status.target;
+      } else {
+        lastTarget = null;
+      }
+      if (switched && this.localErrors().size > 0) {
+        this.localErrors.set(new Map());
+      }
+    };
+    const unsubs = [
+      front.status.subscribe(onStatus),
+      front.controls.subscribe((controls) => this.frontControls.set(controls)),
+      front.scenario.subscribe((scenario) => this.frontScenario.set(scenario)),
+      tracker.subscribe(() => this.opVersion.update((v) => v + 1)),
+    ];
+    this.destroyRef.onDestroy(() => {
+      for (const off of unsubs) off();
+      tracker.close();
+      this.opTracker = null;
+      this.front = null;
+      this.ecuVariables = null;
+      this.peerControlsReady.set(false);
+    });
+  }
+
+  private readonly globalBlockReason = computed<{ code: string; text: string } | null>(() => {
+    if (!this.peerControlsReady() || !this.ecuVariables) return null;
+    const status = this.frontStatus();
+    if (!status) return null;
+    if (status.link !== 'online') {
+      return {
+        code: status.link,
+        text:
+          status.link === 'connecting'
+            ? $localize`:@@peerControlBlockedConnecting:サーバーへ接続しているため操作できません`
+            : $localize`:@@peerControlBlockedOffline:サーバーとの接続が切れているため操作できません`,
+      };
+    }
+    if (this.ended() || this.launcherGone() || !isRunActiveStatus(status.run) || !status.target) {
+      return {
+        code: 'not-running',
+        text: $localize`:@@peerControlBlockedNotRunning:実行中のシミュレーションがありません`,
+      };
+    }
+    if (!this.ecuVariables.ready()) {
+      return {
+        code: 'not-ready',
+        text: $localize`:@@peerControlBlockedNotReady:変数の準備ができていないため個別の開始・停止はできません`,
+      };
+    }
+    const controls = this.frontControls();
+    const scenario = this.frontScenario();
+    const scenarioActive =
+      scenario !== null &&
+      !scenario.handed_over &&
+      (scenario.status === null || scenario.status === 'running');
+    if (scenarioActive || controls?.write.reason?.code === 'scenario-running') {
+      return {
+        code: 'scenario-running',
+        text: $localize`:@@peerControlBlockedScenario:シナリオ実行中は個別の開始・停止はできません（全体の停止は使えます）`,
+      };
+    }
+    return null;
+  });
+
+  private peerActionContext(peer: string): string {
+    if (!this.opTracker || !this.ecuVariables) return 'blocked';
+    if (this.globalBlockReason() !== null) return 'blocked';
+    if (this.opTracker.isBusy(peer)) return 'busy';
+    if (this.ecuVariables.peerConnected(peer)) {
+      const target = this.ecuVariables.peerTarget(peer);
+      return target ? `stop:${target.incarnation}:${target.connection_id}` : 'blocked';
+    }
+    return 'start';
+  }
+
+  private buildPeerControl(
+    p: ParticipantView,
+    livePeerNames: ReadonlySet<string>,
+    variablesReady: boolean,
+    blocked: { code: string; text: string } | null,
+  ): PeerRowControl | null {
+    if (
+      !this.peerControls() ||
+      !this.peerControlsReady() ||
+      !this.opTracker ||
+      !this.ecuVariables
+    ) {
+      return null;
+    }
+    if (this.ended() || this.launcherGone()) return null;
+    if (!isControllableParticipant(p, livePeerNames, variablesReady)) return null;
+
+    const connected = this.ecuVariables.peerConnected(p.name);
+    const peerTarget = this.ecuVariables.peerTarget(p.name);
+    const opState = this.opTracker.get(p.name);
+    const op: 'start' | 'stop' | null = connected ? (peerTarget ? 'stop' : null) : 'start';
+    const canAct = blocked === null && !opState.busy && op !== null;
+
+    let buttonLabel: string;
+    if (opState.phase === 'starting') {
+      buttonLabel = $localize`:@@peerControlStarting:起動中…`;
+    } else if (opState.phase === 'stopping') {
+      buttonLabel = $localize`:@@peerControlStopping:停止中…`;
+    } else if (connected) {
+      buttonLabel = $localize`:@@peerControlStop:停止`;
+    } else {
+      buttonLabel = $localize`:@@peerControlStart:開始`;
+    }
+
+    const buttonAriaLabel = connected
+      ? $localize`:@@peerControlStopAria:${p.name}:name: を停止`
+      : $localize`:@@peerControlStartAria:${p.name}:name: を開始`;
+
+    const mode = this.modes().get(p.name) ?? 'reset';
+    const explicitText = this.explicitTexts().get(p.name) ?? '';
+    const localError = this.localErrors().get(p.name) ?? null;
+
+    let note: PeerRowNote | null = null;
+    if (localError !== null) {
+      note = { text: localError, outcome: 'local-error', alert: true };
+    } else if (opState.problem !== null) {
+      const detail = opState.problem.message;
+      note =
+        opState.problem.outcome === 'unknown'
+          ? {
+              text: $localize`:@@peerControlOutcomeUnknown:成否不明: ${detail}:detail:`,
+              outcome: 'unknown',
+              alert: true,
+            }
+          : { text: detail, outcome: 'refused', alert: false };
+    } else if (blocked !== null) {
+      note = { text: blocked.text, outcome: 'blocked', alert: false };
+    }
+
+    return {
+      op,
+      phase: opState.phase,
+      canAct,
+      buttonLabel,
+      buttonAriaLabel,
+      showStartInputs: !connected,
+      inputsDisabled: blocked !== null || opState.busy,
+      mode,
+      modeAriaLabel: $localize`:@@peerControlModeAria:${p.name}:name: の再起動時の入力設定`,
+      explicitText,
+      explicitAriaLabel: $localize`:@@peerControlExplicitAria:${p.name}:name: の初期入力 (var=value)`,
+      note,
+      actionContext: () => this.peerActionContext(p.name),
+    };
+  }
+
+  protected readonly rows = computed(() => {
+    this.opVersion();
+    const controlsActive = this.peerControls() && this.peerControlsReady() && !!this.ecuVariables;
+    const livePeers = controlsActive ? this.ecuVariables!.peers() : [];
+    const livePeerNames = new Set(livePeers.map((peer) => peer.name));
+    const variablesReady = controlsActive ? this.ecuVariables!.ready() : false;
+    const blocked = controlsActive ? this.globalBlockReason() : null;
+
+    return this.participants().map((p) => {
       const omitted = p.omittedFields.length > 0 ? this.list.format(p.omittedFields) : null;
       // ECU の変数との接続（ランチャーの英語の状態は title に）
-      const control = p.controlLink
+      const controlLink = p.controlLink
         ? { ...controlLabel(p.controlLink), raw: p.controlLink.state }
         : null;
       const tone = classifyParticipantOutcome(p, this.interrupted(), this.launcherGone());
@@ -308,7 +689,8 @@ export class ParticipantStatus {
           raw: p.state ?? '',
           failure: null,
           failureRaw: null,
-          control,
+          controlLink,
+          control: null as PeerRowControl | null,
           command: null,
           stays: null,
         };
@@ -347,7 +729,8 @@ export class ParticipantStatus {
         // 理由は日本語で、ランチャーの英語（reason と message）は title に
         failure: decided ? (p.failure ? failureReasonLabel(p.failure) : null) : null,
         failureRaw: decided ? [p.failure, p.message].filter(Boolean).join(': ') : null,
-        control,
+        controlLink,
+        control: this.buildPeerControl(p, livePeerNames, variablesReady, blocked),
         command:
           waiting && !this.ended() && p.commandLine !== null
             ? {
@@ -364,8 +747,71 @@ export class ParticipantStatus {
             : null,
         stays: p.manual ? (this.stays().get(p.name) ?? null) : null,
       };
-    }),
-  );
+    });
+  });
+
+  protected onModeChange(peer: string, event: Event): void {
+    const value = (event.target as HTMLSelectElement).value as RestartInputMode;
+    this.modes.update((prev) => {
+      const next = new Map(prev);
+      next.set(peer, value);
+      return next;
+    });
+    this.clearLocalError(peer);
+  }
+
+  protected onExplicitInput(peer: string, event: Event): void {
+    const value = (event.target as HTMLInputElement).value;
+    this.explicitTexts.update((prev) => {
+      const next = new Map(prev);
+      next.set(peer, value);
+      return next;
+    });
+    this.clearLocalError(peer);
+  }
+
+  private clearLocalError(peer: string): void {
+    if (!this.localErrors().has(peer)) return;
+    this.localErrors.update((prev) => {
+      const next = new Map(prev);
+      next.delete(peer);
+      return next;
+    });
+  }
+
+  protected onTogglePeer(peer: string): void {
+    if (!this.front || !this.ecuVariables || !this.opTracker) return;
+    if (this.globalBlockReason() !== null) return;
+    if (this.opTracker.isBusy(peer)) return;
+    const runTarget = this.front.status.get().target;
+    if (!runTarget) return;
+
+    this.clearLocalError(peer);
+    if (this.ecuVariables.peerConnected(peer)) {
+      const peerTarget = this.ecuVariables.peerTarget(peer);
+      if (!peerTarget) return;
+      void this.opTracker.stop(peer, runTarget, peerTarget).catch(() => undefined);
+      return;
+    }
+
+    const mode = this.modes().get(peer) ?? 'reset';
+    let startOpts: PeerStartOptions | undefined;
+    if (mode === 'keep') {
+      startOpts = { keepInputs: 'all' };
+    } else if (mode === 'explicit') {
+      const parsed = parseExplicitInitialInputs(this.explicitTexts().get(peer) ?? '');
+      if (!parsed.ok) {
+        this.localErrors.update((prev) => {
+          const next = new Map(prev);
+          next.set(peer, parsed.message);
+          return next;
+        });
+        return;
+      }
+      startOpts = Object.keys(parsed.inputs).length > 0 ? { initialInputs: parsed.inputs } : {};
+    }
+    void this.opTracker.start(peer, runTarget, startOpts).catch(() => undefined);
+  }
 
   protected copyLabel(name: string): string {
     return $localize`${name}:name: を起動するコマンドをコピー`;
