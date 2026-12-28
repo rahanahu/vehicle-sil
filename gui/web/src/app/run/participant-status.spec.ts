@@ -443,13 +443,17 @@ describe('ParticipantStatus peer controls', () => {
     fixture = TestBed.createComponent(PeerControlHost);
     fixture.detectChanges();
     await fixture.whenStable();
+    http.expectOne('api/configs').flush({ root: '/root', files: [], truncated: false });
     fake.last().open();
   });
 
   afterEach(() => {
-    http.verify();
-    vi.useRealTimers();
-    sessionStorage.clear();
+    try {
+      http.verify();
+    } finally {
+      vi.useRealTimers();
+      sessionStorage.clear();
+    }
   });
 
   it('shows individual controls only for controllable participants and keeps manual copy intact', async () => {
