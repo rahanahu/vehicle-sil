@@ -1830,6 +1830,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 if mode == "bound":
                     self.assertEqual(c.peer_handle("A").connection_id, 1)
                 else:
+                    srv7.next_gen_seq = 1
                     h_p1 = c.start_peer("A")
                     self.assertEqual((h_p1.connection_id, h_p1.incarnation), (1, "inc-1"))
 
@@ -1844,6 +1845,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
                         sample_ns=ms(10).ns,
                     )
                     srv7.next_conn_id = 3
+                    srv7.next_gen_seq = 3
                 assert c.run is not None
                 h_ext2 = PeerHandle(run=c.run, peer="A", connection_id=2, incarnation="inc-2")
                 self.assertEqual(c.stop_peer(h_ext2).connection_id, 2)
