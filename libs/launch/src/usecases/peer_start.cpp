@@ -521,6 +521,11 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
     }
 
     const std::string target_name = has_registered ? request.registered_name : unregistered_participant->name;
+    if (request.expected_peer_name && *request.expected_peer_name != target_name)
+    {
+        add_error(findings, "peer-version-mismatch", "the peer name differs from the approved definition");
+        return finish_rejected(std::move(findings));
+    }
 
     // 4. Pre-describe selection prerequisite check (manager/run/config-base/config/overrides/peer/target).
     if (request.expected_selection)
@@ -1513,7 +1518,26 @@ public:
         prep_req.scenario_running = scenario_running;
         prep_req.has_external_registry = context_->has_external_registry;
         prep_req.has_faults = context_->has_faults;
-        prep_req.registered_name = request.peer;
+        std::vector<config::detail::UnregisteredPeerOrigin> origins;
+        if (request.approved_definition)
+        {
+            const auto& approved = *request.approved_definition;
+            if (request.peer.empty() || approved.resolved_path.empty() || approved.sha256.empty())
+            {
+                return refused("peer-version-mismatch", "an approved peer name, path and version are required");
+            }
+            origins = occupants_->origins();
+            prep_req.unregistered_history = origins;
+            prep_req.expected_peer_name = request.peer;
+            prep_req.unregistered_peer_path = approved.resolved_path;
+            prep_req.expected_peer_resolved_path = approved.resolved_path;
+            prep_req.expected_peer_sha256 = approved.sha256;
+            prep_req.explicit_assignments = approved.assignments;
+        }
+        else
+        {
+            prep_req.registered_name = request.peer;
+        }
         prep_req.initial_inputs = request.initial_inputs;
         prep_req.sample_every_step = should_sample_every_step_for_peer(*context_, request.peer);
         prep_req.strict = context_->strict;
@@ -1561,16 +1585,23 @@ public:
             return refused("not-running", "the simulation is no longer active");
         }
 
-        // Capture a heap-owned occupant snapshot buffer inside context_provider so the non-owning
-        // std::span<const ActiveOccupant> returned in IndividualRevalidationContext stays valid
-        // across revalidate_prepared_individual_start().
+        // The returned spans borrow both snapshots until revalidation completes,
+        // even if the initiating call has already timed out.
         auto held_occupants = std::make_shared<std::vector<config::detail::ActiveOccupant>>();
+        auto held_origins = request.approved_definition
+                                ? std::make_shared<std::vector<config::detail::UnregisteredPeerOrigin>>()
+                                : nullptr;
         auto state_ptr = state_;
         auto ctx_ptr = context_;
         auto occ_table = occupants_;
-        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants]() -> IndividualRevalidationContext {
+        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants, held_origins]() {
             *held_occupants = occ_table->snapshot();
             IndividualRevalidationContext rctx;
+            if (held_origins)
+            {
+                *held_origins = occ_table->origins();
+                rctx.unregistered_history = *held_origins;
+            }
             rctx.expected_run_id = ctx_ptr->run_id;
             rctx.current_run_id = ctx_ptr->run_id;
             if (auto lease = state_ptr->acquire_controls())

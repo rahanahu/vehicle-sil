@@ -196,6 +196,8 @@ struct IndividualStartRequest
 
     /// Timeout for live --describe execution.
     std::chrono::milliseconds describe_timeout{5000};
+    /// If supplied, check the approved target before running its executable.
+    std::optional<std::string> expected_peer_name{};
 };
 
 /// Optional dependency overrides for prepare_individual_start() (used in tests; production defaults

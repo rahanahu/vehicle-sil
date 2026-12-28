@@ -3055,6 +3055,45 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK_EQ(ok_out.connection_id, std::uint64_t{77});
         CHECK(ok_out.incarnation == "inc-77");
 
+        // An approval is for a particular definition. Mismatches must not run
+        // --describe, and a timeout must not freeze the approval snapshot.
+        auto vehicle = base_ctx;
+        vehicle.run_fixed_config.participants.front().name = "Base";
+        auto service = make_launch_peer_control_ops(vehicle, *controls, occupants, prep_opts);
+        const std::string text = "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + exe.filename().string() +
+                                 ", --out-file, desc.json]\n";
+        const auto path = peer_dir / "peer.yaml";
+        write_text(path, text);
+        PeerControlStartRequest diag{"OldName", {}};
+        diag.approved_definition = PeerControlStartRequest::ApprovedDefinition{
+            canonical_inputs_path(fs::canonical(path)), sha256_hex(text), {{"CAN0", "CAN0"}}};
+        const auto submit = [&] {
+            return service->start_peer(diag, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(200ms)});
+        };
+        const int before = describe_calls.load();
+        CHECK(submit().reason == "peer-version-mismatch");
+        diag.peer = "Diag";
+        diag.approved_definition->sha256.clear();
+        CHECK(submit().reason == "peer-version-mismatch");
+        diag.approved_definition->sha256 = sha256_hex(text);
+        diag.approved_definition->assignments.clear();
+        CHECK(submit().reason == "bus-selection-required");
+        CHECK_EQ(describe_calls.load(), before);
+        CHECK(!controls->peer_op_busy());
+        diag.approved_definition->assignments = {{"CAN0", "CAN0"}};
+        CHECK(submit().status == PeerControlStatus::TimedOut);
+        CHECK_EQ(describe_calls.load(), before + 1);
+        auto pending = RunControlsAccess::take_pending_peer_start(*controls);
+        CHECK(pending && pending->unregistered_origin && pending->before_spawn);
+        CHECK(pending->before_spawn().ok);
+        auto other = *pending->unregistered_origin;
+        other.sha256 = sha256_hex(text + "# different\n");
+        occupants->remember(std::move(other));
+        CHECK(!pending->before_spawn().ok);
+        RunControlsAccess::finish_peer_op(*controls);
+        CHECK(submit().reason == "peer-version-mismatch");
+        CHECK_EQ(describe_calls.load(), before + 1);
+        service->detach();
         ops->detach();
         controls->time().detach();
     }

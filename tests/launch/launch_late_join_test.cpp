@@ -439,6 +439,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         std::vector<SimTime> first_steps;
         struct Endpoint final : launch::ControlEndpoint
         {
+            std::shared_ptr<launch::PeerControlOps> ops;
+            void set_peer_control(std::shared_ptr<launch::PeerControlOps> value) override { ops = std::move(value); }
             runner::ControlServerInfo start(std::shared_ptr<control::Hub>) override { return {"inproc://test"}; }
             void end() override {}
         } endpoint;
@@ -448,6 +450,7 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         };
         const auto report = run_with_driver(false, /*control_server=*/true, run, [&](DriverContext& dctx) {
             const auto h = dctx.hub_latch.wait();
+            require(endpoint.ops != nullptr, "missing peer control endpoint");
             eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "vehicle steps");
             const auto b = connected_peer_of(*h, "B");
             const long pid = read_pid_file(sub / "B.pid");
@@ -471,16 +474,23 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             const auto denied = sync_peer_start(dctx.controls, std::move(refused));
             require(denied.decision && denied.decision->rejection == runner::PeerStartRejection::RevalidationFailed,
                     "failed revalidation should leave no slot");
+            launch::PeerControlStartRequest start{"Diag", {}};
+            start.approved_definition = launch::PeerControlStartRequest::ApprovedDefinition{
+                req.unregistered_peer_path, *req.expected_peer_sha256, req.explicit_assignments};
+            const auto submit = [&] {
+                return endpoint.ops->start_peer(start, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(30s)});
+            };
             const auto attach = [&] {
                 const auto heard = int_value_of(*h, "B", "heard_frames");
-                const auto started = sync_peer_start(dctx.controls, prepare());
-                require(started.outcome && started.outcome->completion == runner::PeerStartCompletion::Started,
-                        "failed to attach diagnostic: " + (started.outcome ? started.outcome->detail : "no result"));
+                const auto started = submit();
+                require(started.status == launch::PeerControlStatus::Ok, "failed to attach diagnostic: " + started.message);
                 eventually([&] {
                     return try_int_value(*h, "Diag", "heard_frames").value_or(0) >= 2 &&
                            int_value_of(*h, "B", "heard_frames") > heard;
                 }, "bidirectional traffic on selected CAN");
                 const auto peer = connected_peer_of(*h, "Diag");
+                require(started.peer == peer.participant && started.connection_id == peer.connection_id &&
+                            started.incarnation == peer.incarnation, "peer control returned a different diagnostic");
                 require(peer.generation == first_steps.size() + 1 && peer.first_step && *peer.first_step > SimTime{} &&
                             peer.first_step_origin == control::FirstStepOrigin::Unknown,
                         "missing diagnostic late-join generation or observed first step");
@@ -500,8 +510,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             const auto changed = sync_peer_start(dctx.controls, prepare());
             require(changed.decision && changed.decision->rejection == runner::PeerStartRejection::RevalidationFailed,
                     "stale preparation must not replace an accepted definition");
-            write_file_atomic(path, yaml);
-            req.expected_peer_sha256 = launch::detail::sha256_hex(yaml);
+            start.approved_definition->sha256 = *req.expected_peer_sha256;
+            require(submit().reason == "peer-version-mismatch", "replacement definition must be refused");
+            start.approved_definition->sha256 = launch::detail::sha256_hex(yaml);
+            // The approved origin remains usable even though the file changed after acceptance.
             const auto second = attach();
             require(second.incarnation != first.incarnation && second.connection_id > first.connection_id,
                     "diagnostic restart must create a new instance");
