@@ -433,6 +433,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         auto asked = sim_of(sub);
         asked.host.timeline = process::shown_path(sub / "diagnostic.timeline.json");
         asked.intent.record_events = true;
+        // The test ECUs emit no events. Record B across both joins so the timeline
+        // has an observed end and keeps first steps within the recorded interval.
+        asked.intent.record = {"B.step_count"};
+        std::vector<SimTime> first_steps;
         const auto report = run_file_with_driver(asked, "attach diagnostic", [&](DriverContext& dctx) {
             const auto h = dctx.hub_latch.wait();
             eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "vehicle steps");
@@ -467,7 +471,12 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                     return try_int_value(*h, "Diag", "heard_frames").value_or(0) >= 2 &&
                            int_value_of(*h, "B", "heard_frames") > heard;
                 }, "bidirectional traffic on selected CAN");
-                return connected_peer_of(*h, "Diag");
+                const auto peer = connected_peer_of(*h, "Diag");
+                require(peer.generation == first_steps.size() + 1 && peer.first_step && *peer.first_step > SimTime{} &&
+                            peer.first_step_origin == control::FirstStepOrigin::Unknown,
+                        "missing diagnostic late-join generation or observed first step");
+                first_steps.push_back(*peer.first_step);
+                return peer;
             };
             const auto stop = [&](const control::PeerInfo& peer) {
                 const auto stopped = sync_peer_stop(dctx.controls, "Diag", peer.connection_id, peer.incarnation);
@@ -498,12 +507,20 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         const auto& diag = report.run->participants.back();
         require(diag.name == "Diag" && diag.required && !diag.log.empty(), "missing diagnostic result or log");
         require(diag.observed_samples > 0 && report.run->scenario.timeline_record, "diagnostic samples missing");
+        const auto& record = *report.run->scenario.timeline_record;
+        require(record.series().size() == 1 && record.series().front().gaps.empty() &&
+                    record.series().front().first_sample &&
+                    record.series().front().first_sample < first_steps.front() &&
+                    record.series().front().last_sample > first_steps.back(),
+                "vehicle recording did not span both diagnostic generations");
         std::vector<std::uint64_t> generations;
-        for (const auto& peer : report.run->scenario.timeline_record->peer_generations())
+        for (const auto& peer : record.peer_generations())
         {
             if (peer.participant == "Diag")
             {
-                require(peer.first_step.has_value(), "diagnostic generation missing first step");
+                require(generations.size() < first_steps.size() && peer.first_step == first_steps[generations.size()] &&
+                            peer.first_step_origin == "unknown",
+                        "diagnostic generation differs from the observed first step");
                 generations.push_back(peer.generation);
             }
         }
