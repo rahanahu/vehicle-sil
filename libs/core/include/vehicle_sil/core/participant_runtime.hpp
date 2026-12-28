@@ -418,6 +418,9 @@ public:
     [[nodiscard]] SilKit::Services::Orchestration::ParticipantState state() const;
 
     [[nodiscard]] PeerStatus peer_status(const std::string& participant_name) const;
+    /// This runtime's virtual time at the first Running observation since the last status clear.
+    /// A short run can already have reached Shutdown when the startup result is recorded.
+    [[nodiscard]] std::optional<SimTime> peer_first_running(const std::string& participant_name) const;
     /// Whether SIL Kit's system monitor currently reports `participant_name` as connected.
     [[nodiscard]] bool is_peer_connected(const std::string& participant_name) const noexcept;
     /// Positive confirmation that `participant_name` is disconnected from SIL Kit: returns true
@@ -433,7 +436,7 @@ public:
     /// outside `peers_mutex_`, and re-validates under `peers_mutex_` before clearing. Refuses
     /// empty, self, non-terminal/active, monitor-connected, concurrently updated, or
     /// still-required (`must_stay_running`) peers without touching any other peer's state or
-    /// obligations; resets only `participant_name`'s cached `PeerStatus` and `enter_time`, bumps
+    /// obligations; resets only that name's status, Running observation and entry time, bumps
     /// `peer_generation_`, and notifies `peers_cv_` when non-empty state was cleared. Returns true
     /// if cleared, already empty, or absent.
     [[nodiscard]] bool clear_disconnected_peer_status(const std::string& participant_name);
@@ -588,6 +591,7 @@ private:
         PeerStatus status;
         std::chrono::system_clock::time_point enter_time{};
         bool must_stay_running = false;
+        std::optional<SimTime> first_running{};
     };
 
     [[nodiscard]] std::optional<SilKit::Services::Orchestration::ParticipantState> final_state() const;

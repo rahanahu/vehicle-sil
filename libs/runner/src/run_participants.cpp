@@ -1643,7 +1643,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
             if (!exited_before_start &&
                 (failed_exit(run) || run.optional_exit_warning != OptionalExitWarning::None))
             {
-                step.reaped_post_start_abnormal = true;
+                step.reaped_post_start_abnormal.push_back(i);
                 close_on_sole_optional_exit_ = !has_post_start_virtual_ecu();
             }
             continue;

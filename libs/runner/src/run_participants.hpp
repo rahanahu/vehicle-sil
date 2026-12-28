@@ -282,7 +282,7 @@ public:
     struct OptionalReapStep
     {
         std::optional<OptionalReapFailure> failure{};
-        bool reaped_post_start_abnormal = false;
+        std::vector<std::size_t> reaped_post_start_abnormal{};
     };
     [[nodiscard]] OptionalReapStep step_optional_child_reaps(
         SimulationController& controller, control::Hub& hub, std::chrono::steady_clock::time_point now,

@@ -11,6 +11,13 @@
 
 namespace vehicle_sil::runner::detail {
 
+bool RunControl::retains_incarnation_history(std::size_t i) const
+{
+    const auto& p = ctx_.config.participants[i];
+    return (i >= ctx_.plan.members.size() || !ctx_.plan.members[i].outside) &&
+           (p.role != config::ParticipantRole::Bridge || p.enabled);
+}
+
 const std::shared_ptr<control::Hub>& RunControl::shared_hub()
 {
     if (!maps_set_)
@@ -23,16 +30,11 @@ const std::shared_ptr<control::Hub>& RunControl::shared_hub()
         for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
         {
             const config::ParticipantConfig& p = ctx_.config.participants[i];
-            const bool is_connect_bridge =
-                i < ctx_.plan.members.size() && ctx_.plan.members[i].outside.has_value();
-            if (is_connect_bridge)
+            if (!retains_incarnation_history(i))
             {
                 continue;
             }
-            if (p.role != config::ParticipantRole::Bridge || p.enabled)
-            {
-                hub_->retain_incarnation_history(p.name);
-            }
+            hub_->retain_incarnation_history(p.name);
             if (p.enabled && !p.variables.empty())
             {
                 hub_->set_variable_map(p.name, p.variables);

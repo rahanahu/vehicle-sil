@@ -1315,7 +1315,7 @@
     },
     "events": {
       "type": "array",
-      "description": "Opt-in virtual-timestamped structured ECU control events (control::Agent::log / Ecu::log) recorded up to recorded_to_ms when --record-events (or \"record_events\": true) is set; omitted otherwise. Ordered by virtual time at_ms (then participant and emission order). Raw child stdout/stderr pipes carry wall-clock times only and are not included.",
+      "description": "Opt-in virtual-timestamped ECU logs and Runner confirmations of ECU startup, individual stop, or failure recorded up to recorded_to_ms when --record-events (or \"record_events\": true) is set; omitted otherwise. Ordered by virtual time at_ms (then participant and recording order). Raw child stdout/stderr pipes carry wall-clock times only and are not included.",
       "items": {
         "type": "object",
         "required": [
@@ -1327,11 +1327,11 @@
         "properties": {
           "at_ms": {
             "type": "number",
-            "description": "The ECU simulation step time in virtual milliseconds at which the event was logged."
+            "description": "Virtual time in milliseconds of the ECU log or Runner confirmation."
           },
           "participant": {
             "type": "string",
-            "description": "The participant whose control agent emitted the event."
+            "description": "The participant that logged the event or the ECU whose outcome the Runner confirmed."
           },
           "level": {
             "type": "string",

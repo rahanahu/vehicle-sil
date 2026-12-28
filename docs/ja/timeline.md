@@ -35,7 +35,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml -
 |---|---|---|
 | `--timeline <file>` のみ（`--scenario` 付き） | シナリオの手順、入力の線 `lines[]`、シナリオの指摘 `findings[]`、およびシナリオが読み書きする変数だけの `series[]`（`written` と `sampled`） | 標準のシナリオのグラフ表示、合否調査、シナリオで使う変数の推移確認 |
 | `--record <participant>.<var>`（複数回指定可） | 指定した変数の `series[]`（`sampled`、`recorded: true`）を追加 | シナリオが読み書きしない ECU 変数を記録したいとき、または `--scenario` なしの手動実行で変数を記録したいとき |
-| `--record-events` | `events[]` を追加: 仮想時刻付きの構造化 ECU イベント（`Ecu::log()` / `control::Agent::log()`、J1939 アドレス獲得や `ecu.connected` イベントを含む。生の `stdout`/`stderr` は対象外） | 仮想時間軸上で ECU のログイベントと信号の変化を突き合わせたいとき |
+| `--record-events` | Runner が確認した起動・停止・異常と仮想時刻付きの ECU ログを `events[]` に追加（`Ecu::log()` / `control::Agent::log()`、J1939 アドレス獲得や `ecu.connected` イベントを含む。生の `stdout`/`stderr` は対象外） | 仮想時間軸上で ECU のログイベントと信号の変化を突き合わせたいとき |
 | `--record-can` | `can_frames[]`（上限付き JSON プレビュー）を追加し、バイト予算付きの完全なリングログを `<timeline>.canlog` へ書き出す（あわせて最上位の `can_log` 要約メタデータを出力）。設定されたすべての `can` ネットワークの仮想時刻付き CAN フレームを受動的な受信専用 SIL Kit オブザーバーで記録 | 短時間から 15 分以上の実行まで J1939 や生の CAN バスのフレームを確認したいとき（特に `traffic:` が `not counted: J1939 only (raw CAN/non-J1939 traffic not counted)` のとき） |
 | `--can-max-bytes <bytes>` | C++ CAN リングバッファおよび併設 `.canlog` ファイルのバイト予算（`65536..4294967296`、既定 `67108864` = 64 MiB）を設定（`--record-can` / `"record_can": true` が必須） | 長時間実行でより多くの履歴（最大 4 GiB）またはより少ない履歴を保持したいとき |
 
@@ -369,7 +369,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 
 ## 仮想時刻付き ECU イベント（`events[]`）
 
-`--timeline` と一緒に `--record-events`（または要求ファイル・`serve` `intent` の `"record_events": true`）を指定すると、接続中のすべての制御エージェントが `Ecu::log()` / `control::Agent::log()` で発した構造化 ECU イベント（組み込みの J1939 アドレス獲得や `ecu.connected` の切断・再接続イベントを含み、`--record` に変数が含まれない participant の分も対象）をタイムラインへ記録します。`record_events` が `false`（既定）のときは、`events` と `limits.events_*` のキーを完全に省略し、既存のタイムラインファイルとバイト単位で同一にします。
+`--timeline` と一緒に `--record-events`（または要求ファイル・`serve` `intent` の `"record_events": true`）を指定すると、接続中のすべての制御エージェントが `Ecu::log()` / `control::Agent::log()` で発した構造化 ECU イベント（組み込みの J1939 アドレス獲得や `ecu.connected` の切断・再接続イベントを含み、`--record` に変数が含まれない participant の分も対象）と、Runner が確認した ECU の起動・個別停止・異常をタイムラインへ記録します。`record_events` が `false`（既定）のときは、`events` と `limits.events_*` のキーを完全に省略し、既存のタイムラインファイルとバイト単位で同一にします。
 
 ```json
 {
@@ -382,21 +382,23 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 
 | キー | 値 |
 |---|---|
-| `at_ms` | ECU の `control::Agent` がステップスレッド上で付与した仮想時刻（ms。終了時に `recorded_to_ms` で切り詰めます） |
-| `participant` | イベントを発した participant の名前 |
+| `at_ms` | ECU がログに付けた仮想時刻、または Runner が結果を確認した仮想時刻（ms） |
+| `participant` | ログを出した参加者または Runner が結果を確認した ECU の名前 |
 | `generation` | 省略可能（`integer >= 1`、Timeline v4 専用）: `participant` の 1 始まり世代（incarnation）番号。形式 2/3・不明時・およびイベント世代を出力しないランチャーでは省略されます（現行の `vehicle_sil_launch` の出力では省略）。形式 2/3 での指定は明示的に拒否され、形式 4 のラウンドトリップで保持されます（ライフサイクルおよび数値互換は下記参照） |
 | `generation_reset` | 省略可能（`integer >= 1`、Timeline v4 専用、`generation` 必須）: 未登録 peer の明示的な `ForgetPeer` 削除後に再参加した `generation: 1` を削除前の世代と区別する 1 始まりのリセット回数。`0` 時・不明時・形式 2/3（明示拒否）時・およびこのキーを出力しないランチャーでは省略されます（現行の `vehicle_sil_launch` の出力では省略）。旧入力への推測補完は行わず、形式 4 のラウンドトリップで保持されます |
 | `level` | 重大度の文字列（`"info"`、`"warning"`、`"error"`） |
 | `text` | イベント本文 |
 
-- **仮想時刻に根拠のあるイベントだけ:** ここに記録されるのは、時刻同期された制御リンク経由で運ばれる構造化 `control::Event`（`Ecu::log()` / `control::Agent::log()`）だけです。子プロセスの生の `stdout`/`stderr` パイプは実時間のみ（`--log-dir` や `serve` の `log` イベント）であり、仮想時刻軸には**決して**配置しません。
+- Runner は初期起動を確認した必須 ECU ごとに、実行開始の 0 ms に `Runner: ECU start confirmed` を記録します。ランチャーが起動した任意 ECU には、参加が遅れた場合も、コントローラーが最初に Running を観測した仮想時刻を使います。途中の起動も同じ文面で、成立を確認した時点の仮想時刻を使います。初回演算の時刻は `peer_generations[].first_step_ms` で確認できます。
+- 固定シナリオでは、初期起動を確認した時点で成立済みの 0 ms の起動は、シナリオが 0 ms で終了しても記録します。その後のイベントは、終了を判定するステップの時刻より前のものを取り込みます。
+- 個別停止が成立すると `Runner: ECU stop confirmed`、強制停止が成立すると警告 `Runner: forced ECU stop confirmed` が残ります。任意参加の ECU が予期せず終了したときは回収確認後に警告を、実行失敗の原因が ECU に確定したときはエラーを記録します。要求だけでは成立になりません。再接続で起動を重ねず、全体終了時に個別停止を補いません。子プロセスの標準出力と標準エラーは実時間のログに残ります。
 - **世代付与とライフサイクルの区別:** 現行の `vehicle_sil_launch` の出力では `events[].generation` と `events[].generation_reset` の双方を省略します。形式 4 のスキーマおよび読者（Python `Timeline`・CLI・diff・TypeScript `@vehicle-sil/timeline`・タイムラインビューア・CAN リプレイ）は、これらが付与されている入力を受理・検証・ラウンドトリップ保持・表示・比較します。この形式 4 契約では、登録済み・管理対象の participant は `ForgetPeer` や同一 incarnation の ABA 再利用をまたいで履歴が保持されるため再起動・新 incarnation ごとに `generation` が単調増加し（例: `1` -> `2`）、同一 incarnation の再接続では同じ `generation` が不変のまま維持され `generation`・`generation_reset` のいずれも増分しません（`generation_reset` は省略のまま）。未登録 peer も削除なしの通常再起動では `generation` が増加し、接続中の拒否された `ForgetPeer` 呼び出しでは履歴が消えず `generation_reset` も進みません。切断後に明示的な `ForgetPeer` で削除成功した場合に限り後続の同名再参加が `generation: 1` と `1` 始まりの `generation_reset` を持ちえます（無関係な別名 `B` の削除は `A` に影響せず、`A` の削除も初参加 `B` の `generation_reset` 省略を変えません）。読者は欠省を従来扱い（`0`）とし、旧入力の推測・補完は行いません。**旧版 4 リーダー**は未知の任意キー `events[].generation_reset`（および `events[].generation` 未対応版では `events[].generation` も）を無視してエラーなく読み込めますが、イベント世代や削除前後の `gen 1` を識別できません。また再保存の挙動は層ごとに異なり、Python `Timeline.to_dict()` のようにイベント辞書を再構築する層では再シリアライズ時に未知キーが消失する一方、TypeScript `@vehicle-sil/timeline`（旧 `readTimeline()` はメモリ上の `RawTimeline` へ未知イベントキーを素通ししつつ、`buildModel()` と `diffTimelines()` が無視する）・CAN リプレイ・JSON Schema にはファイル再保存 API がありません。切断から再起動までの観測不能区間は `series[].gaps[]` に記録され、`0` と仮定せず `limits.events_dropped` とも区別されます。
 - **世代番号の数値互換:** `events[].generation` と `events[].generation_reset` のいずれでも、生成側（emitter）の相互運用範囲は小数部なし JSON 整数 `1 .. 2^53 - 1`（`1 .. 9007199254740991`）であり、C++ / JSON Schema / Python / TypeScript の全層で情報損失なく往復します。各層読者の受理基準は完全一致を主張せず、既存 `peer_generations` 読者互換を維持した以下の差があります。
   - **JSON Schema（`schema/timeline.schema.json`）:** Draft-07 の `integer >= 1`（上限なし。既存 `peer_generations` 読者互換を維持し、JSON の `1.0` も Draft-07 `integer` 扱い）。`events[].generation_reset` は Draft-07 `dependencies` により `events[].generation` を必須とします。
   - **Python（`Timeline`）:** 厳密な `int >= 1`（`2^53` を含む任意精度整数を受理し、float の `1.0` と `bool` は拒否。`generation` 欠落および版 2/3 での `generation_reset` も拒否）。
   - **TypeScript（`@vehicle-sil/timeline` および CAN リプレイ）:** `events[].generation` と `events[].generation_reset` は JS 安全整数 `1 .. 2^53 - 1`（JSON の `1.0` は JS の `1` として受理、`2^53` は拒否）。一方、既存の `peer_generations[].generation` / `series[].gaps[].{from,to}_generation` 読者は後方互換のため `Number.isInteger(v) && v >= 1` を維持します（JSON の `1.0` および `2^53` を受理しますが、`>= 2^53` は IEEE-754 精度劣化域）。
 - **比較と表示:** イベント比較（`diff_timelines()` / `timeline diff` / ビューアの差分）は 6 タプル `(at_ms, participant, generation, generation_reset or 0, level, text)` で一致判定し、`(at_ms, participant, generation or 0, generation_reset or 0, level, text)` で決定的に整列します。そのため削除前後の `gen 1` イベント（および `generation_reset` / `generation` の有無）は差分として報告され、欠省エントリに `generation_reset` を捏造して出力しません。既存の表示（`timeline summary`・`window`・`events`・`diff`、およびタイムラインビューア）は `generation` のみのときに `(gen N)`、`generation_reset` もあるときに `(gen N, reset R)` を participant 名の横に表示します（新しい CLI フラグやフィルター引数は追加されません）。
-- イベントは `(at_ms, participant, 発行順)` で決定的に整列され、`recorded_to_ms`（`--record-after-fail-ms` の失敗後テールを含む）で切り詰められます。異なる世代や `generation_reset` 値の間での同一 `(at_ms, participant, level, text)` は重複除去されません。
+- イベントは仮想時刻、参加者名、記録順で整列し、失敗後の記録区間を含む `recorded_to_ms` までを保持します。同じ ECU が同時刻に停止・再起動した場合は、配列の保存順で確認できます。比較では上記の組み合わせごとに件数を数えるため、順序だけの違いは検出しません。
 - ECU のステップ（`on_step()`、`every()`、`at()`、受信ハンドラー）からイベントを送出するには、`ecu.log()` に `vehicle_sil::control::EventLevel::Info`、`Warning`、`Error` のいずれかを渡します（`vehicle_sil/simulation/ecu_main.hpp` 以外の `#include` は不要です）。
 
 ```cpp

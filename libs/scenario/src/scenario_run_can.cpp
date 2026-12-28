@@ -278,7 +278,8 @@ void ScenarioEngine::evaluate_can_observation(CanWatch& watch, const CanObservat
         ++watch.matched_count;
         run_.steps[index].can_evidence = make_evidence_header(target, obs, watch.matched_count);
         watch.decided = true;
-        base_ = now_ + tick_;
+        const SimTime first_tick_after_t = (obs.observable_at < now_) ? now_ : (now_ + tick_);
+        base_ = first_tick_after_t + tick_;
         pass(index, obs.observable_at, *base_);
         return;
     }
@@ -390,7 +391,8 @@ void ScenarioEngine::evaluate_can_observation(CanWatch& watch, const CanObservat
     {
         run_.steps[index].can_evidence = std::move(ev);
         watch.decided = true;
-        base_ = now_ + tick_;
+        const SimTime first_tick_after_t = (obs.observable_at < now_) ? now_ : (now_ + tick_);
+        base_ = first_tick_after_t + tick_;
         pass(index, obs.observable_at, *base_);
         return;
     }

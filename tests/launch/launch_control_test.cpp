@@ -13,6 +13,7 @@
 #include "topics.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/launch/events.hpp"
@@ -4182,6 +4183,8 @@ void individual_stop_freerun_can_zero_ecu_pause_and_hold(const fs::path& ecu, co
         std::condition_variable hub_cv;
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = false;
+        asked.intent.record_events = true;
+        asked.host.timeline = process::utf8_from_path(sub / "forced.timeline.json");
         // Short stop timeout scoped exclusively to this unresponsive-child forced-stop case.
         asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
 
@@ -4801,6 +4804,8 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         std::condition_variable hub_cv;
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
+        asked.intent.record_events = true;
+        asked.host.timeline = process::utf8_from_path(sub / "forced.timeline.json");
         // Short stop timeout scoped exclusively to this unresponsive-child fault case.
         asked.host.stop_timeout_ms = scaled_timeout(400ms).count();
 
@@ -4863,6 +4868,18 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         const std::string text = launch::format_run_text(report);
+        require(report.run && report.run->scenario.timeline_record, "missing forced-stop timeline");
+        const auto& events = report.run->scenario.timeline_record->events();
+        require(std::count_if(events.begin(), events.end(), [](const auto& e) {
+                    return e.participant == "B" && e.at == SimTime{} && e.level == control::EventLevel::Warning &&
+                           e.text == "Runner: forced ECU stop confirmed";
+                }) == 1, "expected one confirmed forced stop at 0 ms");
+        require(std::count_if(events.begin(), events.end(), [](const auto& e) {
+                    return e.text == "Runner: ECU stop confirmed";
+                }) == 1 && std::any_of(events.begin(), events.end(), [](const auto& e) {
+                    return e.participant == "C" && e.at == SimTime{} + 20ms && e.level == control::EventLevel::Info &&
+                           e.text == "Runner: ECU stop confirmed";
+                }), "only C stopped cooperatively, at 20 ms");
         require(report.errors() == 0 && report.warnings() == 1,
                 "forced stop must have 0 errors and 1 warning:\n" + text);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,

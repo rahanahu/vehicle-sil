@@ -4386,6 +4386,36 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
         self.assertEqual(dumped_v4["peer_generations"], [valid_pg])
         self.assertEqual(dumped_v4["series"][0]["gaps"], [valid_gap])
 
+    def test_confirmation_order_in_cli_views_and_roundtrip(self) -> None:
+        events = [
+            {"at_ms": 80.0, "participant": "Engine", "level": "info", "text": f"Runner: ECU {action} confirmed"}
+            for action in ("stop", "start", "stop")
+        ]
+        events.append({"at_ms": 80.0, "participant": "Engine", "level": "warning",
+                       "text": "Runner: forced ECU stop confirmed"})
+        tl = Timeline.from_dict(_minimal_timeline(
+            vehicle_sil_timeline=4, recorded_to_ms=80.0, recording={"events": True}, events=events,
+        ))
+        self.assertEqual(tl.to_dict()["events"], events)
+        restored = Timeline.from_dict(tl.to_dict())
+        self.assertEqual(restored.events()["items"], events)
+        self.assertTrue(diff_timelines(tl, restored)["identical"])
+        for display, data, expected in (
+            (_print_timeline_summary, tl.summary(), events[-1:]),
+            (_print_timeline_window, tl.window(from_ms=80.0, to_ms=80.0, include_events=True), events),
+            (_print_timeline_events, tl.events(participant="Engine"), events),
+        ):
+            with self.subTest(display=display.__name__):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    display(data)
+                rows = [line for line in buf.getvalue().splitlines() if "Runner: " in line]
+                self.assertEqual([line[line.index("Runner: "):] for line in rows], [e["text"] for e in expected])
+                for row, event in zip(rows, expected, strict=True):
+                    self.assertIn("80 ms", row)
+                    self.assertIn("Engine", row)
+                    self.assertIn(event["level"], row)
+
     def test_event_generation_roundtrip_validation_and_v4_preservation(self) -> None:
         # Timeline.events() must not introduce a new generation filter parameter.
         self.assertNotIn("generation", inspect.signature(Timeline.events).parameters)

@@ -1290,6 +1290,41 @@ class TimelineV4GapAndGenerationDiffTest(unittest.TestCase):
             [1, 2],
         )
 
+    def test_repeated_events_diff_and_cli_text_display(self) -> None:
+        before = self._v4_base(points=[[0.0, 42]])
+        before["recording"] = {"events": True}
+        stop = {"at_ms": 50.0, "participant": "Engine", "level": "info", "text": "stop confirmed"}
+        before["events"] = [stop, stop.copy()]
+        after = copy.deepcopy(before)
+        after["events"][1]["text"] = "start confirmed"
+        diff = diff_timelines(before, after)
+        self.assertFalse(diff["identical"])
+        self.assertEqual(diff["events"]["only_before"], [stop])
+        self.assertEqual(diff["events"]["only_after"], after["events"][1:])
+        rendered = _capture_print_diff(diff)
+        self.assertIn("event_diffs: -1 / +1", rendered)
+        self.assertIn("- [50 ms] Engine info: stop confirmed", rendered)
+        self.assertIn("+ [50 ms] Engine info: start confirmed", rendered)
+        self.assertIn("[truncated]", _capture_print_diff(diff_timelines(before, after, max_events=0)))
+
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            pb = tmp_path / "before.timeline.json"
+            pa = tmp_path / "after.timeline.json"
+            pb.write_text(json.dumps(before), encoding="utf-8")
+            pa.write_text(json.dumps(after), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(pb), str(pa)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("- [50 ms] Engine info: stop confirmed", proc.stdout)
+            self.assertIn("+ [50 ms] Engine info: start confirmed", proc.stdout)
+
     def test_event_generation_diff_and_cli_text_display(self) -> None:
         # 1. Identical (at_ms, participant, level, text) across Gen 1 vs Gen 2 produces an event diff.
         gen1 = self._v4_base(points=[[0.0, 42]])

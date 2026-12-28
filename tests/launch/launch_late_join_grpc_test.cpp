@@ -1773,6 +1773,10 @@ void real_grpc_peer_control_rejections_timeout_and_scenario_exclusion(const fs::
         require(report.result() == launch::RunResult::Incomplete,
                 "scenario-exclusion: Admin global Stop during dynamic scenario must end cleanly as Incomplete, got: " +
                     report.message());
+        require(report.run && report.run->scenario.dynamic_results.size() == 2 &&
+                    report.run->scenario.dynamic_results[0].result.status == scenario::ScenarioStatus::Passed &&
+                    report.run->scenario.dynamic_results[1].result.status == scenario::ScenarioStatus::Incomplete,
+                "scenario-exclusion: expected one result each for the completed and interrupted scenarios");
     }
 
     // ------------------------------------------------------------------------

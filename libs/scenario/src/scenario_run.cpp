@@ -980,8 +980,371 @@ void ScenarioEngine::extra_sample(std::size_t extra_participant, std::shared_ptr
     }
 }
 
+bool ScenarioEngine::has_write_in_window(SimTime from_exclusive, SimTime to_inclusive) const
+{
+    const auto in_range = [&](SimTime t) {
+        return t > from_exclusive && t <= to_inclusive && (!stop_at_ || t < *stop_at_);
+    };
+    for (const Write& w : to_send_)
+    {
+        if (in_range(w.due_at))
+        {
+            return true;
+        }
+    }
+    for (const std::size_t i : lines_->active_motions)
+    {
+        const Motion& motion = motions_[i];
+        const SimTime end = motion.from_time + std::chrono::milliseconds(motion.motion.length_ms);
+        constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+        const auto offset_ns = parallel_conflict::checked_mul(motion.next, motion.period.count(), kMax);
+        const auto regular_ns =
+            offset_ns ? parallel_conflict::checked_add(to_ns(motion.from_time), *offset_ns, kMax) : std::nullopt;
+        const bool last = !regular_ns || *regular_ns >= to_ns(end);
+        const SimTime at = last ? end : SimTime{SimDuration{*regular_ns}};
+        const SimTime due_at = variable_applied_step(at, motion.motion.variable);
+        if (in_range(due_at))
+        {
+            return true;
+        }
+    }
+    const std::int64_t to_ns_limit = to_ns(to_inclusive);
+    for (const std::size_t v : lines_->dithered)
+    {
+        const detail::Line& line = lines_->lines[v];
+        if (!line.overlay())
+        {
+            continue;
+        }
+        const auto first_step_ns = variable_first_step_ns(v);
+        if (!first_step_ns)
+        {
+            continue;
+        }
+        const std::int64_t step = step_of(v).count();
+        auto next_ns = detail::checked_first_step_after_ns(to_ns(from_exclusive), *first_step_ns, step, to_ns_limit);
+        while (next_ns)
+        {
+            const SimTime at = SimTime{SimDuration{*next_ns}};
+            if (at >= origin_)
+            {
+                if (!in_range(at) || (end_ms_ && at >= *end_ms_))
+                {
+                    break;
+                }
+                if (!(line.motion() && at <= line.motion()->from + line.motion()->length) &&
+                    line.written_value(at).has_value())
+                {
+                    return true;
+                }
+            }
+            if (*next_ns > to_ns_limit - step)
+            {
+                break;
+            }
+            *next_ns += step;
+        }
+    }
+    return false;
+}
+
+ScenarioEngine::SettleRequest ScenarioEngine::collect_settle_request(SimTime p) const
+{
+    SettleRequest req;
+    const auto add_participant = [&](std::size_t participant) {
+        if (participant >= scenario_.participants.size())
+        {
+            return;
+        }
+        if (participant < settled_participants_at_p_.size() && settled_participants_at_p_[participant])
+        {
+            return;
+        }
+        if (participant < unsettleable_participants_at_p_.size() && unsettleable_participants_at_p_[participant])
+        {
+            return;
+        }
+        if (std::find(req.participants.begin(), req.participants.end(), participant) == req.participants.end())
+        {
+            req.participants.push_back(participant);
+        }
+    };
+    for (const Watch& w : watches_)
+    {
+        if (w.step >= run_.steps.size())
+        {
+            continue;
+        }
+        const bool point_due = !w.until && w.from <= p;
+        const bool hold_active = w.hold && w.from <= p && (!w.until || p <= *w.until);
+        const bool wait_timeout_due = !w.hold && w.until && *w.until <= p;
+        if (!point_due && !hold_active && !wait_timeout_due)
+        {
+            continue;
+        }
+        const ScenarioStep& step = scenario_.steps[w.step];
+        for (const ScenarioCondition& cond : step.conditions)
+        {
+            add_participant(scenario_.variables[cond.variable].participant);
+            for (const ScenarioComparison& comp : cond.all)
+            {
+                if (comp.rhs_variable)
+                {
+                    add_participant(scenario_.variables[*comp.rhs_variable].participant);
+                }
+            }
+        }
+    }
+    // Symmetric closure with consumable_participants_at(p): if an active undecided watch at p
+    // overlaps any participant already settled or being requested (and has no participant already
+    // marked unsettleable), request its remaining peers too so connected settleable components
+    // settle atomically (preserving stop-on-failure at p without dropping t == p samples).
+    bool expanded = true;
+    while (expanded)
+    {
+        expanded = false;
+        for (const Watch& w : watches_)
+        {
+            if (w.step >= run_.steps.size() || w.step >= scenario_.steps.size())
+            {
+                continue;
+            }
+            if (w.from > p || (w.until && p > *w.until))
+            {
+                continue;
+            }
+            const ScenarioStep& step = scenario_.steps[w.step];
+            bool overlaps = false;
+            bool has_unsettleable = false;
+            const auto inspect = [&](std::size_t participant) {
+                if (participant >= scenario_.participants.size())
+                {
+                    return;
+                }
+                if (participant < unsettleable_participants_at_p_.size() &&
+                    unsettleable_participants_at_p_[participant])
+                {
+                    has_unsettleable = true;
+                    return;
+                }
+                const bool already_settled =
+                    participant < settled_participants_at_p_.size() && settled_participants_at_p_[participant];
+                const bool already_requested =
+                    std::find(req.participants.begin(), req.participants.end(), participant) != req.participants.end();
+                if (already_settled || already_requested)
+                {
+                    overlaps = true;
+                }
+            };
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                inspect(scenario_.variables[cond.variable].participant);
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (comp.rhs_variable)
+                    {
+                        inspect(scenario_.variables[*comp.rhs_variable].participant);
+                    }
+                }
+            }
+            if (!overlaps || has_unsettleable)
+            {
+                continue;
+            }
+            const std::size_t before_size = req.participants.size();
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                add_participant(scenario_.variables[cond.variable].participant);
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (comp.rhs_variable)
+                    {
+                        add_participant(scenario_.variables[*comp.rhs_variable].participant);
+                    }
+                }
+            }
+            if (req.participants.size() != before_size)
+            {
+                expanded = true;
+            }
+        }
+    }
+    for (const Write& w : sent_)
+    {
+        if (!w.writes.empty() && applied_step(w) <= p)
+        {
+            if (std::find(req.write_tickets.begin(), req.write_tickets.end(), w.ticket) == req.write_tickets.end())
+            {
+                req.write_tickets.push_back(w.ticket);
+            }
+        }
+    }
+    if (allow_can_settle_at_p_ && !settled_can_at_p_)
+    {
+        for (const CanWatch& cw : can_watches_)
+        {
+            if (cw.decided || cw.from > p)
+            {
+                continue;
+            }
+            const ScenarioStep& step = scenario_.steps[cw.step];
+            if (cw.until <= p || (step.can_expect && step.can_expect->match == CanMatchMode::First))
+            {
+                req.can = true;
+                break;
+            }
+        }
+    }
+    return req;
+}
+
+bool ScenarioEngine::watch_participants_in_mask(const Scenario& scenario, const Watch& watch,
+                                                const std::vector<bool>& mask) noexcept
+{
+    if (watch.step >= scenario.steps.size())
+    {
+        return true;
+    }
+    const auto allowed = [&](std::size_t participant) noexcept {
+        return participant < mask.size() && mask[participant];
+    };
+    const ScenarioStep& step = scenario.steps[watch.step];
+    for (const ScenarioCondition& cond : step.conditions)
+    {
+        if (!allowed(scenario.variables[cond.variable].participant))
+        {
+            return false;
+        }
+        for (const ScenarioComparison& comp : cond.all)
+        {
+            if (comp.rhs_variable && !allowed(scenario.variables[*comp.rhs_variable].participant))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ScenarioEngine::watch_participants_settled(const Watch& watch) const noexcept
+{
+    if (watch.step >= scenario_.steps.size())
+    {
+        return true;
+    }
+    const auto is_settled = [&](std::size_t participant) noexcept {
+        return participant >= settled_participants_at_p_.size() || settled_participants_at_p_[participant];
+    };
+    const ScenarioStep& step = scenario_.steps[watch.step];
+    for (const ScenarioCondition& cond : step.conditions)
+    {
+        if (!is_settled(scenario_.variables[cond.variable].participant))
+        {
+            return false;
+        }
+        for (const ScenarioComparison& comp : cond.all)
+        {
+            if (comp.rhs_variable && !is_settled(scenario_.variables[*comp.rhs_variable].participant))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::vector<bool> ScenarioEngine::consumable_participants_at(SimTime p) const
+{
+    std::vector<bool> can = settled_participants_at_p_;
+    if (can.size() < scenario_.participants.size())
+    {
+        can.resize(scenario_.participants.size(), false);
+    }
+    // Fixed-point closure: if any active undecided watch at `p` references an unsettled (or
+    // blocked) participant, do not consume ANY of that watch's participants' `t == p` events so
+    // `observe(p + tick)` still sees the settled peer's `t == p` event and evaluates the watch.
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (const Watch& w : watches_)
+        {
+            if (w.step >= run_.steps.size() || w.step >= scenario_.steps.size())
+            {
+                continue;
+            }
+            if (w.from > p || (w.until && p > *w.until))
+            {
+                continue;
+            }
+            if (watch_participants_in_mask(scenario_, w, can))
+            {
+                continue;
+            }
+            const auto block = [&](std::size_t participant) {
+                if (participant < can.size() && can[participant])
+                {
+                    can[participant] = false;
+                    changed = true;
+                }
+            };
+            const ScenarioStep& step = scenario_.steps[w.step];
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                block(scenario_.variables[cond.variable].participant);
+                for (const ScenarioComparison& comp : cond.all)
+                {
+                    if (comp.rhs_variable)
+                    {
+                        block(scenario_.variables[*comp.rhs_variable].participant);
+                    }
+                }
+            }
+        }
+    }
+    return can;
+}
+
+bool ScenarioEngine::has_settled_ready_watch_at(SimTime p) const
+{
+    const std::vector<bool> can = consumable_participants_at(p);
+    for (const Watch& w : watches_)
+    {
+        if (w.step >= run_.steps.size() || !watch_participants_in_mask(scenario_, w, can))
+        {
+            continue;
+        }
+        if ((!w.opened && w.from <= p) || (w.opened && w.until && *w.until <= p))
+        {
+            return true;
+        }
+    }
+    if (settled_can_at_p_)
+    {
+        for (const CanWatch& cw : can_watches_)
+        {
+            if (cw.decided)
+            {
+                continue;
+            }
+            if ((!cw.opened && cw.from <= p) || (cw.opened && cw.until <= p))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool ScenarioEngine::tick(SimTime p)
 {
+    settled_at_now_ = false;
+    pending_settle_ = false;
+    allow_can_settle_at_p_ = true;
+    settled_can_at_p_ = false;
+    settled_participants_at_p_.clear();
+    unsettleable_participants_at_p_.clear();
+    last_settle_req_ = {};
     if (!begun_ || (stop_at_ && p >= *stop_at_))
     {
         return false;
@@ -1055,8 +1418,249 @@ bool ScenarioEngine::tick(SimTime p)
     return phase_ == Phase::Over;
 }
 
+std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime p, bool allow_can_settle)
+{
+    settled_at_now_ = false;
+    pending_settle_ = false;
+    allow_can_settle_at_p_ = allow_can_settle;
+    settled_can_at_p_ = false;
+    settled_participants_at_p_.assign(scenario_.participants.size(), false);
+    unsettleable_participants_at_p_.assign(scenario_.participants.size(), false);
+    last_settle_req_ = {};
+    if (!begun_ || (stop_at_ && p >= *stop_at_))
+    {
+        return std::nullopt;
+    }
+    now_ = p;
+    if (phase_ == Phase::FailingTail)
+    {
+        observe_tail(p, *tail_end_);
+        if (p > *tail_end_)
+        {
+            finish_failing_tail(*tail_end_);
+        }
+        return std::nullopt;
+    }
+    if (phase_ == Phase::Over)
+    {
+        if (!run_.over_at)
+        {
+            run_.over_at = p;
+        }
+        close_record();
+        return std::nullopt;
+    }
+    judge(p, /*inclusive=*/false);
+    if (phase_ == Phase::Running)
+    {
+        observe(p, /*final_boundary=*/false, /*inclusive_p=*/false);
+    }
+    if (phase_ == Phase::Running)
+    {
+        observe_extra(p, /*inclusive_p=*/false);
+    }
+    if (phase_ == Phase::Running)
+    {
+        issue(p + tick_);
+    }
+    if (phase_ == Phase::Running && can_settle_at(p))
+    {
+        settle_at(p);
+    }
+    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_) &&
+        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
+        (!max_parallel_join_ || p >= *max_parallel_join_) &&
+        done_ == run_.steps.size() && to_send_.empty() &&
+        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
+        next_ == scenario_.steps.size() && lines_->active_motions.empty())
+    {
+        finish(ScenarioStatus::Passed);
+    }
+    if (phase_ == Phase::Running && has_write_in_window(p, p + tick_))
+    {
+        SettleRequest req = collect_settle_request(p);
+        if (req.needed())
+        {
+            last_settle_req_ = req;
+            pending_settle_ = true;
+            return req;
+        }
+    }
+    if (phase_ == Phase::Running)
+    {
+        submit(p, p + tick_, false);
+    }
+    if (phase_ == Phase::FailingTail)
+    {
+        observe_tail(p, *tail_end_);
+        if (p > *tail_end_)
+        {
+            finish_failing_tail(*tail_end_);
+        }
+        return std::nullopt;
+    }
+    if (phase_ == Phase::Over && !run_.over_at)
+    {
+        run_.over_at = p;
+    }
+    close_record();
+    return std::nullopt;
+}
+
+bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle,
+                                       const std::vector<std::size_t>* settled_participants)
+{
+    if (next_settle != nullptr)
+    {
+        *next_settle = {};
+    }
+    if (!begun_ || (stop_at_ && p >= *stop_at_))
+    {
+        return false;
+    }
+    if (phase_ == Phase::Over)
+    {
+        if (!run_.over_at)
+        {
+            run_.over_at = p;
+        }
+        close_record();
+        return true;
+    }
+    if (!pending_settle_ || now_ != p)
+    {
+        return phase_ == Phase::Over;
+    }
+    pending_settle_ = false;
+    if (settled_participants_at_p_.size() != scenario_.participants.size())
+    {
+        settled_participants_at_p_.assign(scenario_.participants.size(), false);
+    }
+    if (unsettleable_participants_at_p_.size() != scenario_.participants.size())
+    {
+        unsettleable_participants_at_p_.assign(scenario_.participants.size(), false);
+    }
+    bool any_settled = last_settle_req_.can || !last_settle_req_.write_tickets.empty();
+    for (const std::size_t idx : last_settle_req_.participants)
+    {
+        if (idx >= settled_participants_at_p_.size())
+        {
+            continue;
+        }
+        const bool was_settled =
+            settled_participants == nullptr ||
+            std::find(settled_participants->begin(), settled_participants->end(), idx) != settled_participants->end();
+        if (was_settled)
+        {
+            settled_participants_at_p_[idx] = true;
+            any_settled = true;
+        }
+        else
+        {
+            unsettleable_participants_at_p_[idx] = true;
+        }
+    }
+    settled_can_at_p_ = settled_can_at_p_ || last_settle_req_.can;
+    settled_at_now_ = settled_at_now_ || any_settled;
+    last_settle_req_ = {};
+
+    if (phase_ == Phase::Running)
+    {
+        judge(p, /*inclusive=*/true);
+    }
+    while (phase_ == Phase::Running)
+    {
+        observe(p, /*final_boundary=*/false, /*inclusive_p=*/true);
+        if (phase_ != Phase::Running)
+        {
+            break;
+        }
+        observe_extra(p, /*inclusive_p=*/true);
+        issue(p + tick_);
+        if (phase_ != Phase::Running)
+        {
+            break;
+        }
+        if (has_write_in_window(p, p + tick_))
+        {
+            SettleRequest more = collect_settle_request(p);
+            if (more.needed())
+            {
+                if (next_settle != nullptr)
+                {
+                    last_settle_req_ = more;
+                    pending_settle_ = true;
+                    *next_settle = std::move(more);
+                    return false;
+                }
+                for (const std::size_t idx : more.participants)
+                {
+                    if (idx < settled_participants_at_p_.size())
+                    {
+                        settled_participants_at_p_[idx] = true;
+                        settled_at_now_ = true;
+                    }
+                }
+                if (more.can)
+                {
+                    settled_can_at_p_ = true;
+                    settled_at_now_ = true;
+                }
+                continue;
+            }
+        }
+        if (has_settled_ready_watch_at(p))
+        {
+            continue;
+        }
+        break;
+    }
+    if (phase_ == Phase::Running && can_settle_at(p))
+    {
+        settle_at(p);
+    }
+    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_) &&
+        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
+        (!max_parallel_join_ || p >= *max_parallel_join_) &&
+        done_ == run_.steps.size() && to_send_.empty() &&
+        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
+        next_ == scenario_.steps.size() && lines_->active_motions.empty())
+    {
+        finish(ScenarioStatus::Passed);
+    }
+    if (phase_ == Phase::Running)
+    {
+        submit(p, p + tick_, false);
+    }
+    if (phase_ == Phase::FailingTail)
+    {
+        // Keep FailingTail draining strictly `< p` so unsettled peers' and extra participants'
+        // `t == p` samples are deferred until the next tick (`p + tick`) and recorded together.
+        observe_tail(p, *tail_end_);
+        if (p > *tail_end_)
+        {
+            finish_failing_tail(*tail_end_);
+            return true;
+        }
+        return false;
+    }
+    if (phase_ == Phase::Over && !run_.over_at)
+    {
+        run_.over_at = p;
+    }
+    close_record();
+    return phase_ == Phase::Over;
+}
+
 void ScenarioEngine::stopped_at(SimTime p)
 {
+    settled_at_now_ = false;
+    pending_settle_ = false;
+    allow_can_settle_at_p_ = true;
+    settled_can_at_p_ = false;
+    settled_participants_at_p_.assign(scenario_.participants.size(), false);
+    unsettleable_participants_at_p_.assign(scenario_.participants.size(), false);
+    last_settle_req_ = {};
     if (phase_ == Phase::Over || !begun_)
     {
         return;
@@ -1107,6 +1711,8 @@ void ScenarioEngine::stopped_at(SimTime p)
 
 void ScenarioEngine::cut_short()
 {
+    pending_settle_ = false;
+    last_settle_req_ = {};
     if (!begun_ || phase_ == Phase::Over)
     {
         return;
