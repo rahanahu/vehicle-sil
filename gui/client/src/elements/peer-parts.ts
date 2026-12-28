@@ -718,7 +718,9 @@ export class VsilPeerControlsElement extends Part {
                     ? 'joined'
                     : null;
               if (state !== null) {
-                transientLaunching.set(msg.event.name, state);
+                if (state === 'started' || transientLaunching.get(msg.event.name) !== 'started') {
+                  transientLaunching.set(msg.event.name, state);
+                }
                 sawLaunching = true;
               }
             }

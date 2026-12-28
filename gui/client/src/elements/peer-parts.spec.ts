@@ -1287,7 +1287,7 @@ describe('<vsil-peer-controls>', () => {
     expect(front.spies.startPeer).toHaveBeenCalledTimes(5);
   });
 
-  it('invalidates held pointer and Space Start presses on real SessionFeed same-batch participant started->ended and joined->ended without over-invalidating unrelated peers, contrasted with separate batches and detached DOM', async () => {
+  it('invalidates held pointer and Space Start/Stop presses on real SessionFeed same-batch participant transitions without over-invalidating standalone joined or unrelated peers/runs, contrasted with separate batches and detached DOM', async () => {
     vi.useFakeTimers();
     const http = new FakeHttp();
     const sockets = new FakeWebSockets();
@@ -1526,6 +1526,121 @@ describe('<vsil-peer-controls>', () => {
         peer: 'Brake',
         connection_id: 5,
         incarnation: 'inc-real-2',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      // 6. Held pointer and Space Stop presses on connected Brake are invalidated by same-batch
+      //    started->joined while old variables.peers still reports connected, without over-invalidating
+      //    standalone joined, other peers, or other runs, and keeping the next normal Stop operable.
+      await sendBatch({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          ...varsPayload(true),
+          peers: [
+            {
+              name: 'Brake',
+              connected: true,
+              step0_eligible: true,
+              incarnation: 'inc-real-2',
+              connection_id: 5,
+              variables: [],
+            },
+            {
+              name: 'Engine',
+              connected: true,
+              step0_eligible: true,
+              incarnation: 'eng-1',
+              connection_id: 3,
+              variables: [],
+            },
+            {
+              name: 'NoAgent',
+              connected: true,
+              step0_eligible: true,
+              incarnation: 'na-1',
+              connection_id: 2,
+              variables: [],
+            },
+          ],
+        },
+      });
+      expect(brakeBtn.textContent).toBe('Stop');
+      expect(brakeBtn.disabled).toBe(false);
+
+      // Same-batch same-Run same-peer started->joined invalidates held pointer Stop (0 POSTs).
+      brakeBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 50, bubbles: true }),
+      );
+      await sendBatch(partEv('1', 'Brake', 'started'), partEv('1', 'Brake', 'joined'));
+      expect(brakeBtn.isConnected).toBe(true);
+      expect(brakeBtn.disabled).toBe(false);
+      brakeBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 50, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(http.requests).toHaveLength(0);
+
+      // Same-batch same-Run same-peer started->joined invalidates held Space Stop (0 POSTs).
+      brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      await sendBatch(partEv('1', 'Brake', 'started'), partEv('1', 'Brake', 'joined'));
+      expect(brakeBtn.isConnected).toBe(true);
+      expect(brakeBtn.disabled).toBe(false);
+      brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(http.requests).toHaveLength(0);
+
+      // Standalone joined on Brake + started->joined on Engine / other Run '999' do NOT invalidate held pointer Stop.
+      brakeBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 51, bubbles: true }),
+      );
+      await sendBatch(
+        partEv('1', 'Brake', 'joined'),
+        partEv('1', 'Engine', 'started'),
+        partEv('1', 'Engine', 'joined'),
+        partEv('999', 'Brake', 'started'),
+        partEv('999', 'Brake', 'joined'),
+      );
+      expect(brakeBtn.isConnected).toBe(true);
+      brakeBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 51, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const stopReq1 = http.expectOne('api/runs/1/peers/stop');
+      expect(stopReq1.request.body).toEqual({
+        instance: 'inst-1',
+        target: { peer: 'Brake', incarnation: 'inc-real-2', connection_id: 5 },
+      });
+      stopReq1.flush({
+        instance: 'inst-1',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 5,
+        incarnation: 'inc-real-2',
+        forced: false,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(brakeBtn.disabled).toBe(false);
+
+      // Standalone joined on Brake does NOT invalidate held Space Stop, and next normal Stop works.
+      brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      await sendBatch(partEv('1', 'Brake', 'joined'));
+      expect(brakeBtn.isConnected).toBe(true);
+      brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      const stopReq2 = http.expectOne('api/runs/1/peers/stop');
+      expect(stopReq2.request.body).toEqual({
+        instance: 'inst-1',
+        target: { peer: 'Brake', incarnation: 'inc-real-2', connection_id: 5 },
+      });
+      stopReq2.flush({
+        instance: 'inst-1',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 5,
+        incarnation: 'inc-real-2',
+        forced: false,
       });
       await vi.advanceTimersByTimeAsync(0);
       http.verify();
