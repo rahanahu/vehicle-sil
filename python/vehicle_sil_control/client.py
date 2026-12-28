@@ -2392,6 +2392,68 @@ class Control:
             self._ensure_open()
             self._mark_bound_peer_disconnected_locked(name, expected)
 
+    def _apply_peer_observation_locked(
+        self,
+        name: str,
+        *,
+        observed_connection_id: int,
+        observed_incarnation: str = "",
+        observed_disconnected: bool = False,
+    ) -> Optional[ControlError]:
+        """Monotonically apply an observed `(connection_id, incarnation, disconnected)` to an
+        existing `_BoundPeerDefinition`, `_PendingPeerGeneration`, or `_InvalidatedPeer`.
+
+        Forward `connection_id` or same-connection incarnation conflict persistently promotes a
+        bound/pending entry to `_InvalidatedPeer`; same-connection disconnect monotonically marks
+        it disconnected; older observations (`observed_connection_id < existing.connection_id`)
+        never poison a healthy forward binding.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        existing = self._bound_peers.get(name)
+        if isinstance(existing, _InvalidatedPeer):
+            updated = self._advance_invalidation_locked(
+                name,
+                existing,
+                observed_connection_id=observed_connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+            )
+            return updated.to_error()
+        if not isinstance(existing, (_BoundPeerDefinition, _PendingPeerGeneration)):
+            return None
+        if observed_connection_id <= 0 or observed_connection_id < existing.connection_id:
+            return None
+        if observed_connection_id > existing.connection_id:
+            inv = _InvalidatedPeer(
+                reason="connection-changed",
+                message=_conn_drift_message(name, existing.connection_id, observed_connection_id),
+                observed_connection_id=observed_connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+                observed_conflict=False,
+            )
+            self._bound_peers[name] = inv
+            self._checked_no_agent.discard(name)
+            return inv.to_error()
+        if observed_incarnation and observed_incarnation != existing.incarnation:
+            inv = _InvalidatedPeer(
+                reason="incarnation-changed",
+                message=_inc_drift_message(name, existing.incarnation, observed_incarnation),
+                observed_connection_id=existing.connection_id,
+                observed_incarnation=observed_incarnation,
+                observed_disconnected=observed_disconnected,
+                observed_conflict=True,
+            )
+            self._bound_peers[name] = inv
+            self._checked_no_agent.discard(name)
+            return inv.to_error()
+        if observed_disconnected:
+            self._mark_peer_id_disconnected_locked(
+                name,
+                connection_id=existing.connection_id,
+                incarnation=existing.incarnation,
+            )
+        return None
+
     def _invalidate_peer_if_bound_locked(
         self,
         name: str,
@@ -2404,18 +2466,11 @@ class Control:
         observed_disconnected: bool = False,
     ) -> ControlError:
         """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`,
-        or advance an existing `_InvalidatedPeer`'s observed watermark monotonically.
+        monotonically advance an existing `_InvalidatedPeer`, or apply a forward/conflicting/
+        disconnect observation to a concurrent `_BoundPeerDefinition` / `_PendingPeerGeneration`
+        without letting older observations poison a newer healthy binding.
         Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
         existing = self._bound_peers.get(name)
-        if isinstance(existing, _InvalidatedPeer):
-            updated = self._advance_invalidation_locked(
-                name,
-                existing,
-                observed_connection_id=observed_connection_id,
-                observed_incarnation=observed_incarnation,
-                observed_disconnected=observed_disconnected,
-            )
-            return updated.to_error()
         if existing is expected or (
             isinstance(existing, _BoundPeerDefinition)
             and existing.connection_id == expected.connection_id
@@ -2435,6 +2490,14 @@ class Control:
             self._bound_peers[name] = inv
             self._checked_no_agent.discard(name)
             return inv.to_error()
+        err = self._apply_peer_observation_locked(
+            name,
+            observed_connection_id=observed_connection_id,
+            observed_incarnation=observed_incarnation,
+            observed_disconnected=observed_disconnected,
+        )
+        if err is not None:
+            return err
         return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
 
     def _invalidate_peer_if_bound(
@@ -2476,15 +2539,12 @@ class Control:
         """Atomically validate and publish immutable peer definitions under minimal in-memory lock."""
         with self._acquire_defs_lock(deadline, label=label):
             for name, (obs_conn, obs_inc, obs_disc) in invalidated_observations.items():
-                existing = self._bound_peers.get(name)
-                if isinstance(existing, _InvalidatedPeer):
-                    self._advance_invalidation_locked(
-                        name,
-                        existing,
-                        observed_connection_id=obs_conn,
-                        observed_incarnation=obs_inc,
-                        observed_disconnected=obs_disc,
-                    )
+                self._apply_peer_observation_locked(
+                    name,
+                    observed_connection_id=obs_conn,
+                    observed_incarnation=obs_inc,
+                    observed_disconnected=obs_disc,
+                )
 
             first_error: Optional[ControlError] = None
             promotions: Dict[str, _BoundPeerDefinition] = {}

@@ -2009,6 +2009,583 @@ class PeerHandlesUnitTest(unittest.TestCase):
             self.assertEqual(vals_after.values["x"], 45)
             self.assertTrue(c1.sim.stop().ended)
 
+    def test_forward_generation_invalidation_no_rollback_on_pending_and_bound(self) -> None:
+        """Late-arriving snapshot/values observing a forward generation, same-conn disconnect, or
+        incarnation conflict must monotonically invalidate/disconnect concurrent Pending(2)/Bound(2)
+        without letting delayed start_peer(3) roll back behind observed conn=4 or letting stale
+        obs_conn < existing.connection_id poison a healthy generation."""
+        for read_path in ("snapshot", "values"):
+            for target_state in ("pending", "bound"):
+                srv = self._start(
+                    peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10)],
+                    next_conn_id=2,
+                )
+                r1_entered = threading.Event()
+                r1_release = threading.Event()
+
+                def _gated_read(_req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                    r1_entered.set()
+                    self.assertTrue(r1_release.wait(timeout=scaled(10.0)))
+                    with s._lock:
+                        st = s.peers["A"]
+                        if read_path == "snapshot":
+                            return pb.GetSnapshotReply(
+                                time=s._time_pb(),
+                                consistent=True,
+                                settled=True,
+                                values=[_peer_values_pb(st)],
+                            )
+                        return pb.GetValuesReply(
+                            has_values=True,
+                            incarnation=st.incarnation,
+                            connection_id=st.connection_id,
+                            snapshot=_snapshot_pb(st),
+                        )
+
+                with Control.for_current_run(srv.address) as c:
+                    self.assertEqual(c.peer_handle("A").connection_id, 1)
+                    if read_path == "snapshot":
+                        srv.on_get_snapshot = _gated_read
+                    else:
+                        srv.on_get_values = _gated_read
+
+                    th_r1, box_r1 = self._spawn_call(
+                        (lambda: c.snapshot(["A"])) if read_path == "snapshot" else (lambda: c.values("A"))
+                    )
+                    self.assertTrue(r1_entered.wait(timeout=scaled(10.0)))
+                    srv.on_get_snapshot = None
+                    srv.on_get_values = None
+
+                    # T1 advances A to Pending(2) (and optionally promotes to Bound(2)).
+                    srv.next_gen_seq = 2
+                    h_a2 = c.start_peer("A", initial_inputs={"x": 20})
+                    self.assertEqual((h_a2.connection_id, h_a2.incarnation), (2, "inc-2"))
+                    if target_state == "bound":
+                        v2 = c.values("A")
+                        assert v2 is not None
+                        self.assertEqual(v2.values["x"], 20)
+
+                    # T2 starts A -> conn=3 but pauses before returning to Control.
+                    t2_entered, t2_release = self._install_gated_start(
+                        srv, connection_id=3, incarnation="inc-3", x=30
+                    )
+                    th_t2, box_t2 = self._spawn_call(lambda: c.start_peer("A"))
+                    self.assertTrue(t2_entered.wait(timeout=scaled(10.0)))
+
+                    # Server advances A further to conn=4 before R1 observes it.
+                    with srv._lock:
+                        srv.peers["A"] = _PeerState(
+                            participant="A",
+                            connection_id=4,
+                            incarnation="inc-4",
+                            connected=True,
+                            x=40,
+                            sample_ns=ms(10).ns,
+                        )
+                        srv.next_conn_id = 5
+                        srv.next_gen_seq = 5
+
+                    r1_release.set()
+                    th_r1.join(timeout=scaled(10.0))
+                    self.assertIn("exc", box_r1, msg=f"{read_path}:{target_state}")
+                    self.assertEqual(box_r1["exc"].reason, "connection-changed", msg=f"{read_path}:{target_state}")
+
+                    # Immediate peer_handle / implicit write fail with 0 RPCs (no stale conn=2!).
+                    srv.clear_calls()
+                    with self.assertRaises(ControlError, msg=f"{read_path}:{target_state}") as ph_err:
+                        c.peer_handle("A")
+                    self.assertEqual(ph_err.exception.reason, "connection-changed")
+                    self._assert_write_entries_fail_preflight(
+                        c, "A", reason="connection-changed", value=41, msg=f"{read_path}:{target_state}"
+                    )
+                    self.assertEqual(srv.rpc_names(), [], msg=f"{read_path}:{target_state}")
+
+                    # Delayed T2(conn=3) MUST be rejected rather than rolling back behind conn=4.
+                    t2_release.set()
+                    th_t2.join(timeout=scaled(10.0))
+                    self.assertIn("exc", box_t2, msg=f"{read_path}:{target_state}")
+                    self.assertEqual(box_t2["exc"].reason, "invalid-peer", msg=f"{read_path}:{target_state}")
+
+                    # Fresh start_peer("A") advancing to conn=5 recovers cleanly.
+                    srv.on_start_peer = None
+                    h_a5 = c.start_peer("A", initial_inputs={"x": 55})
+                    self.assertEqual(h_a5.connection_id, 5)
+                    self.assertTrue(h_a5.write({"x": 56}, step=ms(10)).ok)
+
+        # Same-conn disconnect and incarnation conflict observed by late snapshot on Pending(2)/Bound(2),
+        # plus stale obs_conn=1 < 2 leaving healthy Pending(2)/Bound(2) unpoisoned.
+        for target_state in ("pending", "bound"):
+            # (a) Same-conn disconnect (conn=2, "inc-2", connected=False) -> peer-disconnected (0 RPCs).
+            srv_disc = self._start(
+                peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10)],
+                next_conn_id=2,
+            )
+            e_d = threading.Event()
+            g_d = threading.Event()
+
+            def _disc_snap(_req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                e_d.set()
+                self.assertTrue(g_d.wait(timeout=scaled(10.0)))
+                return pb.GetSnapshotReply(
+                    time=s._time_pb(),
+                    consistent=True,
+                    settled=True,
+                    values=[
+                        _peer_values_pb(
+                            _PeerState(
+                                participant="A",
+                                connection_id=2,
+                                incarnation="inc-2",
+                                connected=False,
+                            ),
+                            include_snapshot=False,
+                        )
+                    ],
+                )
+
+            with Control.for_current_run(srv_disc.address) as c:
+                self.assertEqual(c.peer_handle("A").connection_id, 1)
+                srv_disc.on_get_snapshot = _disc_snap
+                th_d, box_d = self._spawn_call(lambda: c.snapshot(["A"]))
+                self.assertTrue(e_d.wait(timeout=scaled(10.0)))
+                srv_disc.on_get_snapshot = None
+
+                srv_disc.next_gen_seq = 2
+                h2 = c.start_peer("A", initial_inputs={"x": 20})
+                self.assertEqual(h2.connection_id, 2)
+                if target_state == "bound":
+                    self.assertIsNotNone(c.values("A"))
+
+                g_d.set()
+                th_d.join(timeout=scaled(10.0))
+                self.assertIn("exc", box_d)
+                self.assertEqual(box_d["exc"].reason, "connection-changed")
+
+                srv_disc.clear_calls()
+                with self.assertRaises(ControlError, msg=target_state) as pd_err:
+                    c.peer_handle("A")
+                self.assertEqual(pd_err.exception.reason, "peer-disconnected")
+                self._assert_write_entries_fail_preflight(
+                    c, "A", reason="peer-disconnected", value=22, msg=target_state
+                )
+                self.assertEqual(srv_disc.rpc_names(), [], msg=target_state)
+
+                h3 = c.start_peer("A", initial_inputs={"x": 33})
+                self.assertEqual(h3.connection_id, 3)
+                self.assertTrue(h3.write({"x": 34}, step=ms(10)).ok)
+
+            # (b) Same-conn incarnation conflict (conn=2, "inc-2-corrupt") -> incarnation-changed (0 RPCs).
+            srv_inc = self._start(
+                peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10)],
+                next_conn_id=2,
+            )
+            e_i = threading.Event()
+            g_i = threading.Event()
+
+            def _inc_snap(_req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                e_i.set()
+                self.assertTrue(g_i.wait(timeout=scaled(10.0)))
+                return pb.GetSnapshotReply(
+                    time=s._time_pb(),
+                    consistent=True,
+                    settled=True,
+                    values=[
+                        _peer_values_pb(
+                            _PeerState(
+                                participant="A",
+                                connection_id=2,
+                                incarnation="inc-2-corrupt",
+                                connected=True,
+                                x=99,
+                            )
+                        )
+                    ],
+                )
+
+            with Control.for_current_run(srv_inc.address) as c:
+                self.assertEqual(c.peer_handle("A").connection_id, 1)
+                srv_inc.on_get_snapshot = _inc_snap
+                th_i, box_i = self._spawn_call(lambda: c.snapshot(["A"]))
+                self.assertTrue(e_i.wait(timeout=scaled(10.0)))
+                srv_inc.on_get_snapshot = None
+
+                srv_inc.next_gen_seq = 2
+                c.start_peer("A", initial_inputs={"x": 20})
+                if target_state == "bound":
+                    self.assertIsNotNone(c.values("A"))
+
+                g_i.set()
+                th_i.join(timeout=scaled(10.0))
+                self.assertIn("exc", box_i)
+                self.assertEqual(box_i["exc"].reason, "incarnation-changed")
+
+                srv_inc.clear_calls()
+                with self.assertRaises(ControlError, msg=target_state) as ic_err:
+                    c.peer_handle("A")
+                self.assertEqual(ic_err.exception.reason, "incarnation-changed")
+                self.assertEqual(srv_inc.rpc_names(), [], msg=target_state)
+
+            # (c) Older stale observation (obs_conn=1, incarnation conflict on gen 1) MUST NOT poison gen 2.
+            srv_stale = self._start(
+                peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10)],
+                next_conn_id=2,
+            )
+            e_s = threading.Event()
+            g_s = threading.Event()
+
+            def _stale_snap(_req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                e_s.set()
+                self.assertTrue(g_s.wait(timeout=scaled(10.0)))
+                return pb.GetSnapshotReply(
+                    time=s._time_pb(),
+                    consistent=True,
+                    settled=True,
+                    values=[
+                        _peer_values_pb(
+                            _PeerState(
+                                participant="A",
+                                connection_id=1,
+                                incarnation="inc-1-corrupt",
+                                connected=True,
+                                x=11,
+                            )
+                        )
+                    ],
+                )
+
+            with Control.for_current_run(srv_stale.address) as c:
+                self.assertEqual(c.peer_handle("A").connection_id, 1)
+                srv_stale.on_get_snapshot = _stale_snap
+                th_s, box_s = self._spawn_call(lambda: c.snapshot(["A"]))
+                self.assertTrue(e_s.wait(timeout=scaled(10.0)))
+                srv_stale.on_get_snapshot = None
+
+                srv_stale.next_gen_seq = 2
+                h2_ok = c.start_peer("A", initial_inputs={"x": 25})
+                if target_state == "bound":
+                    self.assertIsNotNone(c.values("A"))
+
+                g_s.set()
+                th_s.join(timeout=scaled(10.0))
+                self.assertIn("exc", box_s)
+                self.assertEqual(box_s["exc"].reason, "incarnation-changed")
+
+                # Healthy gen 2 remains completely unpoisoned!
+                self.assertEqual(c.peer_handle("A"), h2_ok)
+                self.assertTrue(c.write(updates={"A": {"x": 26}}, step=ms(10)).ok)
+
+    def test_invalidated_observations_no_rollback_monotonic_and_non_monotonic(self) -> None:
+        """D1-twin regression: `_publish_bound_definitions` `invalidated_observations` loop must
+        apply forward observations against concurrent `Pending(2)`/`Bound(2)` in both real Hub
+        monotonic reply order and abnormal non-monotonic reply order, while sibling B succeeds."""
+        # 1. Real Hub monotonic order: A invalidated at conn=1 -> start_peer("A") gets conn=2
+        #    (held before commit) -> server monotonically advances A to conn=3 -> B's ListPeers
+        #    captures A(conn=3) in invalidated_observations and pauses before _publish_bound_definitions
+        #    -> start_peer("A") commits Pending(2) -> B resumes _publish_bound_definitions ->
+        #    A is invalidated at conn=3 (not left as stale Pending(2)) AND B succeeds cleanly.
+        srv_mono = self._start(
+            peers=[
+                _PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10),
+                _PeerState(participant="B", connection_id=10, incarnation="inc-b1", x=5),
+            ],
+            next_conn_id=2,
+        )
+        start_a_entered, start_a_release = self._install_gated_start(
+            srv_mono, connection_id=2, incarnation="inc-2", x=20
+        )
+        with Control.for_current_run(srv_mono.address) as c:
+            self.assertEqual(c.peer_handle("A").connection_id, 1)
+            # Invalidate A at conn=1 via incarnation conflict.
+            with srv_mono._lock:
+                srv_mono.peers["A"].incarnation = "inc-1-corrupt"
+            with self.assertRaises(ControlError) as inv_err:
+                c.values("A")
+            self.assertEqual(inv_err.exception.reason, "incarnation-changed")
+
+            # Launch start_peer("A") -> receives conn=2 on server, pauses before committing Pending(2).
+            th_start, box_start = self._spawn_call(lambda: c.start_peer("A"))
+            self.assertTrue(start_a_entered.wait(timeout=scaled(10.0)))
+
+            # Server monotonically advances A to conn=3 while start_peer("A") reply is in flight.
+            with srv_mono._lock:
+                srv_mono.peers["A"] = _PeerState(
+                    participant="A",
+                    connection_id=3,
+                    incarnation="inc-3",
+                    connected=True,
+                    x=30,
+                    sample_ns=ms(10).ns,
+                )
+                srv_mono.next_conn_id = 4
+                srv_mono.next_gen_seq = 4
+
+            # Gate B's _publish_bound_definitions right after ListPeers captures A(conn=3) in invalidated_observations.
+            b_pub_entered = threading.Event()
+            b_pub_release = threading.Event()
+            orig_publish = c._publish_bound_definitions
+
+            def _gated_publish(*args: Any, **kwargs: Any) -> Any:
+                if "A" in kwargs.get("invalidated_observations", {}):
+                    b_pub_entered.set()
+                    self.assertTrue(b_pub_release.wait(timeout=scaled(10.0)))
+                return orig_publish(*args, **kwargs)
+
+            c._publish_bound_definitions = _gated_publish  # type: ignore[method-assign]
+            try:
+                th_b, box_b = self._spawn_call(lambda: c.values("B"))
+                self.assertTrue(b_pub_entered.wait(timeout=scaled(10.0)))
+
+                # Now release start_peer("A") so _bound_peers["A"] becomes Pending(2).
+                start_a_release.set()
+                th_start.join(timeout=scaled(10.0))
+                self.assertNotIn("exc", box_start)
+                self.assertEqual(box_start["value"].connection_id, 2)
+
+                # Release B's _publish_bound_definitions with invalidated_observations={"A": (3, "inc-3", False)}.
+                b_pub_release.set()
+                th_b.join(timeout=scaled(10.0))
+            finally:
+                c._publish_bound_definitions = orig_publish  # type: ignore[method-assign]
+
+            # B's operation MUST succeed cleanly.
+            self.assertNotIn("exc", box_b)
+            self.assertIsNotNone(box_b["value"])
+            self.assertEqual(box_b["value"].values["x"], 5)
+
+            # A MUST NOT remain stale Pending(2): invalidated to conn=3 with 0 RPCs on peer_handle/write.
+            srv_mono.clear_calls()
+            with self.assertRaises(ControlError) as ph_mono:
+                c.peer_handle("A")
+            self.assertEqual(ph_mono.exception.reason, "connection-changed")
+            self._assert_write_entries_fail_preflight(
+                c, "A", reason="connection-changed", value=31, msg="d1-twin-monotonic"
+            )
+            self.assertEqual(srv_mono.rpc_names(), [])
+
+            # Next valid start_peer("A") -> conn=4 recovers cleanly.
+            srv_mono.on_start_peer = None
+            h_a4 = c.start_peer("A", initial_inputs={"x": 44})
+            self.assertEqual(h_a4.connection_id, 4)
+            self.assertTrue(h_a4.write({"x": 45}, step=ms(10)).ok)
+
+        # 2. Abnormal/non-monotonic reply order contrast: Pending(2) + held T2(conn=3) while
+        #    B's invalidated_observations carries conn=4 -> advances watermark to 4 so delayed
+        #    T2(conn=3) is rejected instead of rolling back behind 4, while B still succeeds.
+        srv_abn = self._start(
+            peers=[
+                _PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10),
+                _PeerState(participant="B", connection_id=10, incarnation="inc-b1", x=5),
+            ],
+            next_conn_id=2,
+        )
+        with Control.for_current_run(srv_abn.address) as c:
+            self.assertEqual(c.peer_handle("A").connection_id, 1)
+            with srv_abn._lock:
+                srv_abn.peers["A"].incarnation = "inc-1-corrupt"
+            with self.assertRaises(ControlError):
+                c.values("A")
+
+            # Advance server to conn=4 so B captures A(conn=4) in invalidated_observations while A is Invalidated(1).
+            with srv_abn._lock:
+                srv_abn.peers["A"] = _PeerState(
+                    participant="A",
+                    connection_id=4,
+                    incarnation="inc-4",
+                    connected=True,
+                    x=40,
+                    sample_ns=ms(10).ns,
+                )
+
+            b_pub_entered2 = threading.Event()
+            b_pub_release2 = threading.Event()
+            orig_publish2 = c._publish_bound_definitions
+
+            def _gated_publish2(*args: Any, **kwargs: Any) -> Any:
+                if "A" in kwargs.get("invalidated_observations", {}):
+                    b_pub_entered2.set()
+                    self.assertTrue(b_pub_release2.wait(timeout=scaled(10.0)))
+                return orig_publish2(*args, **kwargs)
+
+            c._publish_bound_definitions = _gated_publish2  # type: ignore[method-assign]
+            try:
+                th_b2, box_b2 = self._spawn_call(lambda: c.values("B"))
+                self.assertTrue(b_pub_entered2.wait(timeout=scaled(10.0)))
+
+                # While B is paused before publish, start_peer("A") commits Pending(2), then a
+                # second start_peer("A") (T2) gets conn=3 and pauses before commit.
+                e_s2, g_s2 = self._install_gated_start(srv_abn, connection_id=2, incarnation="inc-2", x=20)
+                g_s2.set()
+                self.assertEqual(c.start_peer("A").connection_id, 2)
+
+                e_t2, g_t2 = self._install_gated_start(srv_abn, connection_id=3, incarnation="inc-3", x=30)
+                th_t2, box_t2 = self._spawn_call(lambda: c.start_peer("A"))
+                self.assertTrue(e_t2.wait(timeout=scaled(10.0)))
+
+                # Release B's publish with invalidated_observations={"A": (4, "inc-4", False)}.
+                b_pub_release2.set()
+                th_b2.join(timeout=scaled(10.0))
+            finally:
+                c._publish_bound_definitions = orig_publish2  # type: ignore[method-assign]
+
+            self.assertNotIn("exc", box_b2)
+            self.assertEqual(box_b2["value"].values["x"], 5)
+
+            # Delayed T2(conn=3) MUST fail rather than rolling back behind observed conn=4.
+            g_t2.set()
+            th_t2.join(timeout=scaled(10.0))
+            self.assertIn("exc", box_t2)
+            self.assertEqual(box_t2["exc"].reason, "invalid-peer")
+
+    def test_unpinned_cross_run_evil_subclasses_malformed_replies_and_closed_control(self) -> None:
+        """Cover unpinned Control cross-run rejection across stop_peer + all write entries,
+        malicious str/int subclasses, mid-iteration targets.items() exceptions (0 side effects),
+        malformed StartPeerReply/StopPeerReply rejection, and post-close rejections."""
+
+        class _EvilStr(str):
+            def __str__(self) -> str:
+                return "EVIL"
+
+            def __eq__(self, other: object) -> bool:
+                return False
+
+            def __hash__(self) -> int:
+                return 0
+
+        class _EvilInt(int):
+            def __int__(self) -> int:
+                return 999999
+
+        class _ExplodingTargetsMapping(Mapping):
+            def __getitem__(self, key: Any) -> Any:
+                raise KeyError(key)
+
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self) -> int:
+                return 2
+
+            def items(self):  # type: ignore[override]
+                yield ("A", ("inc-a1", 1))
+                raise RuntimeError("boom mid-iteration")
+
+        # 1. Malicious str/int subclasses normalize to exact built-in str/int values.
+        h_evil = PeerHandle(
+            run=_EvilStr("run-1"),
+            peer=_EvilStr("A"),
+            connection_id=_EvilInt(7),
+            incarnation=_EvilStr("inc-7"),
+        )
+        self.assertIs(type(h_evil.run), str)
+        self.assertIs(type(h_evil.peer), str)
+        self.assertIs(type(h_evil.connection_id), int)
+        self.assertIs(type(h_evil.incarnation), str)
+        self.assertEqual((h_evil.run, h_evil.peer, h_evil.connection_id, h_evil.incarnation), ("run-1", "A", 7, "inc-7"))
+
+        srv = self._start(
+            run_id="run-1",
+            peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-a1", x=10)],
+            next_conn_id=2,
+        )
+        h_foreign = PeerHandle(run="run-2", peer="A", connection_id=1, incarnation="inc-a1")
+
+        # 2. Unpinned Control rejects cross-run handles on stop_peer AND all 3 write entries with 0 mutating RPCs.
+        for label, call in (
+            ("stop_peer", lambda c: c.stop_peer(h_foreign)),
+            ("write", lambda c: c.write(updates={"A": {"x": 11}}, step=ms(10), targets={"A": h_foreign})),
+            ("submit_write", lambda c: c.low.submit_write({"A": {"x": 11}}, targets={"A": h_foreign})),
+            ("submit_write_receipt", lambda c: c.low.submit_write_receipt({"A": {"x": 11}}, targets={"A": h_foreign})),
+        ):
+            srv.clear_calls()
+            with Control(srv.address) as c_unp:
+                expected_exc = ControlError if label == "stop_peer" else WriteError
+                with self.assertRaises(expected_exc, msg=label) as err_ctx:
+                    call(c_unp)
+                self.assertEqual(err_ctx.exception.reason, "run-changed", msg=label)
+                if label != "stop_peer":
+                    self.assertEqual(
+                        (err_ctx.exception.stage, err_ctx.exception.outcome),
+                        ("preflight", "not-sent"),
+                        msg=label,
+                    )
+            self.assertEqual(srv.rpc_count("StopPeer"), 0, msg=label)
+            self.assertEqual(srv.rpc_count("WriteBound"), 0, msg=label)
+
+        with Control.for_current_run(srv.address) as c:
+            h_a1 = c.peer_handle("A")
+
+            # 3. _EvilStr duplicate target key collapses to exact str and rejects with 0 RPCs.
+            dup_evil = _DupKeyMapping([(_EvilStr("A"), h_a1), ("A", ("inc-a1", 1))])
+            srv.clear_calls()
+            with self.assertRaises(ValueError) as dup_e:
+                c.write(updates={"A": {"x": 12}}, step=ms(10), targets=dup_evil)
+            self.assertIn("duplicate target peer", str(dup_e.exception))
+            self.assertEqual(srv.rpc_names(), [])
+
+            # 4. Mid-iteration targets.items() exception causes 0 RPCs and 0 state mutation.
+            exploding = _ExplodingTargetsMapping()
+            for label, invoke in (
+                ("write", lambda: c.write(updates={"A": {"x": 13}}, step=ms(10), targets=exploding)),
+                ("submit_write", lambda: c.low.submit_write({"A": {"x": 13}}, targets=exploding)),
+                ("submit_write_receipt", lambda: c.low.submit_write_receipt({"A": {"x": 13}}, targets=exploding)),
+            ):
+                srv.clear_calls()
+                with self.assertRaisesRegex(RuntimeError, "boom mid-iteration", msg=label):
+                    invoke()
+                self.assertEqual(srv.rpc_names(), [], msg=label)
+            self.assertTrue(h_a1.write({"x": 14}, step=ms(10)).ok)
+
+            # 5. Malformed StartPeerReply / StopPeerReply rejected cleanly.
+            bad_starts = (
+                pb.StartPeerReply(peer="", connection_id=2, incarnation="inc-2"),
+                pb.StartPeerReply(peer="B", connection_id=2, incarnation="inc-2"),
+                pb.StartPeerReply(peer="A", connection_id=0, incarnation="inc-2"),
+                pb.StartPeerReply(peer="A", connection_id=2, incarnation=""),
+            )
+            for idx, bad_reply in enumerate(bad_starts):
+                srv.on_start_peer = lambda _req, _ctx, _s, r=bad_reply: r
+                with self.assertRaises(ControlError, msg=f"bad-start-{idx}") as bs_err:
+                    c.start_peer("A")
+                self.assertEqual(bs_err.exception.reason, "invalid-peer", msg=f"bad-start-{idx}")
+            srv.on_start_peer = None
+
+            bad_stops = (
+                pb.StopPeerReply(peer="", connection_id=1, incarnation="inc-a1", forced=False),
+                pb.StopPeerReply(peer="B", connection_id=1, incarnation="inc-a1", forced=False),
+                pb.StopPeerReply(peer="A", connection_id=0, incarnation="inc-a1", forced=False),
+                pb.StopPeerReply(peer="A", connection_id=9, incarnation="inc-a1", forced=False),
+                pb.StopPeerReply(peer="A", connection_id=1, incarnation="", forced=False),
+                pb.StopPeerReply(peer="A", connection_id=1, incarnation="inc-wrong", forced=False),
+            )
+            for idx, bad_reply in enumerate(bad_stops):
+                srv.on_stop_peer = lambda _req, _ctx, _s, r=bad_reply: r
+                with self.assertRaises(ControlError, msg=f"bad-stop-{idx}") as bsp_err:
+                    c.stop_peer(h_a1)
+                self.assertEqual(bsp_err.exception.reason, "invalid-peer", msg=f"bad-stop-{idx}")
+            srv.on_stop_peer = None
+
+            # Healthy operations still work after malformed replies.
+            self.assertEqual(c.peer_handle("A"), h_a1)
+            self.assertTrue(h_a1.write({"x": 15}, step=ms(10)).ok)
+
+        # 6. Operations after Control.close() are rejected with 0 RPCs.
+        srv.clear_calls()
+        for label, invoke in (
+            ("peer_handle", lambda: c.peer_handle("A")),
+            ("start_peer", lambda: c.start_peer("A")),
+            ("stop_peer", lambda: c.stop_peer(h_a1)),
+            ("handle.stop", lambda: h_a1.stop()),
+            ("write", lambda: c.write(updates={"A": {"x": 16}}, step=ms(10))),
+            ("handle.write", lambda: h_a1.write({"x": 16}, step=ms(10))),
+            ("submit_write", lambda: c.low.submit_write({"A": {"x": 16}})),
+            ("handle.submit_write", lambda: h_a1.submit_write({"x": 16})),
+            ("submit_write_receipt", lambda: c.low.submit_write_receipt({"A": {"x": 16}})),
+        ):
+            with self.assertRaises(ControlError, msg=label) as cl_err:
+                invoke()
+            self.assertEqual(cl_err.exception.code, grpc.StatusCode.CANCELLED, msg=label)
+        self.assertEqual(srv.rpc_names(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
