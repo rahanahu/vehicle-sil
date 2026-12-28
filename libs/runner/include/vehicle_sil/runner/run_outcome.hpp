@@ -7,7 +7,8 @@
 
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/config/check.hpp"
-#include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/control/agent.hpp"
+#include "vehicle_sil/control/connection_id.hpp"
 #include "vehicle_sil/scenario/scenario_result.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 #include "vehicle_sil/runner/time_commands.hpp"

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "vehicle_sil/control/agent.hpp"
+#include "vehicle_sil/control/connection_id.hpp"
 #include "vehicle_sil/control/variable_map.hpp"
 
 #include <atomic>
@@ -44,8 +45,6 @@ public:
     /// commands handed to it and not yet queued). An exception from it is ignored.
     virtual void close() {}
 };
-
-using ConnectionId = std::uint64_t;
 
 /// What an agent says about itself when it connects. Build it from a complete schema
 /// (Agent::complete_schema(): a Peer adds its monitoring outputs then).
