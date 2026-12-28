@@ -3476,9 +3476,9 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
         std::to_string(control::wire::kVersion) + ",\"wire_revision\":0}}";
     write_text(diag_dir / "desc.json", diag_desc_json);
     write_text(unreg_dir / "desc.json", make_can_ecu_json("Unreg", 10, "CAN1"));
-    write_text(unreg_dir / "peer.yaml",
-               "vehicle_sil_peer: 1\nname: Unreg\ncommand: [./" + unreg_exe.filename().string() +
-                   ", --out-file, desc.json]\n");
+    const std::string unregistered_yaml = "vehicle_sil_peer: 1\nname: Unreg\ncommand: [./" +
+                                          unreg_exe.filename().string() + ", --out-file, desc.json]\n";
+    write_text(unreg_dir / "peer.yaml", unregistered_yaml);
 
     SimulationConfig run_cfg;
     run_cfg.networks = {
@@ -3557,6 +3557,11 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
         bad = base_req;
         bad.registered_name.clear();
         bad.unregistered_peer_path = process::utf8_from_path(unreg_dir / "peer.yaml");
+        expect_zero_describe_rejection(bad, "bus-selection-required");
+        bad.explicit_assignments = {{"CAN1", "VirtCAN"}};
+        expect_zero_describe_rejection(bad, "peer-version-mismatch");
+        bad.expected_peer_resolved_path = canonical_inputs_path(fs::canonical(unreg_dir / "peer.yaml"));
+        bad.expected_peer_sha256 = sha256_hex(unregistered_yaml);
         expect_zero_describe_rejection(bad, "ineligible-peer");
     }
 
