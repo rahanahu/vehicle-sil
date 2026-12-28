@@ -287,6 +287,7 @@ export class VsilPeerControlsElement extends Part {
     const peerModes = new Map<string, RestartInputMode>();
     const peerExplicitTexts = new Map<string, string>();
     const peerLocalErrors = new Map<string, string>();
+    const transientLaunching = new Map<string, 'started' | 'joined'>();
 
     const currentRunTarget = (): RunTarget | null =>
       low?.session.currentTarget() ?? client.status.get().target;
@@ -422,10 +423,12 @@ export class VsilPeerControlsElement extends Part {
       const { checkByName, participantByName } = sessionMaps(session);
       if (!isPeerControllable(peerName, peers, checkByName, participantByName)) return null;
       const entry = peers.get(peerName);
+      const launchingEvent = transientLaunching.get(peerName);
       if (entry?.connected) {
+        if (launchingEvent === 'started') return null;
         return hasValidStopTarget(entry) ? 'stop' : null;
       }
-      if (isLaunchingBeforeLive(peerName)) return null;
+      if (launchingEvent !== undefined || isLaunchingBeforeLive(peerName)) return null;
       return 'start';
     };
 
@@ -696,6 +699,39 @@ export class VsilPeerControlsElement extends Part {
     if (client.peers) this.own(watch(client.peers, render));
     if (low?.variables.state) this.own(low.variables.state.subscribe(render));
     if (low?.session.session) this.own(low.session.session.subscribe(render));
+    if (typeof low?.session.onMessages === 'function') {
+      this.own(
+        low.session.onMessages((batch) => {
+          if (!alive()) return;
+          const activeRunId = low.session.session.get()?.id ?? null;
+          let sawLaunching = false;
+          for (const msg of batch) {
+            if (
+              msg.type === 'event' &&
+              (activeRunId === null || msg.run_id === activeRunId) &&
+              msg.event.event === 'participant'
+            ) {
+              const state =
+                msg.event.state === 'started'
+                  ? 'started'
+                  : msg.event.state === 'joined'
+                    ? 'joined'
+                    : null;
+              if (state !== null) {
+                transientLaunching.set(msg.event.name, state);
+                sawLaunching = true;
+              }
+            }
+          }
+          if (!sawLaunching) return;
+          try {
+            pinTracker.notify();
+          } finally {
+            transientLaunching.clear();
+          }
+        }),
+      );
+    }
     this.own(opTracker.subscribe(render));
     this.own(onReasonTextChange(render));
     this.own(onUiTextChange(render));

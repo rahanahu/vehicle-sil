@@ -1,5 +1,6 @@
 // Browser unit tests for `<vsil-peer-controls>` and press-time peer identity pinning across
 // same-name peer restarts on `<vsil-peer-controls>`, `<vsil-write>`, `<vsil-switch>`, `<vsil-select>`, and `<vsil-number>`.
+import { createFrontWithTransport } from '../front';
 import {
   ActionError,
   type PeerStartResult,
@@ -7,7 +8,10 @@ import {
   type VariableInfo,
   type VariablePeer,
 } from '../index';
-import type { SessionView } from '../low';
+import { BATCH_MS, type SessionView } from '../low';
+import { FakeHttp } from '../testing/fake-http';
+import { FakeWebSockets } from '../testing/fake-web-socket';
+import { helloMsg } from '../testing/front-harness';
 import { fakeFront, ok, refused, viewOf, type FakeFront } from './fake-front';
 import { snapshotPeerTarget } from './target-pin';
 import { scope } from './test-scope';
@@ -1281,5 +1285,253 @@ describe('<vsil-peer-controls>', () => {
     retryBtn.click();
     await settle();
     expect(front.spies.startPeer).toHaveBeenCalledTimes(5);
+  });
+
+  it('invalidates held pointer and Space Start presses on real SessionFeed same-batch participant started->ended and joined->ended without over-invalidating unrelated peers, contrasted with separate batches and detached DOM', async () => {
+    vi.useFakeTimers();
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://test.invalid/',
+      token: 'tok',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: BATCH_MS,
+    });
+    try {
+      const el = document.createElement('vsil-peer-controls');
+      scope(front).append(el);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 0;
+      let evSeq = 10;
+      const sendBatch = async (...msgs: Record<string, unknown>[]) => {
+        for (const msg of msgs) {
+          ws.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
+        }
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+      };
+      const partEv = (runId: string, name: string, state: string) => ({
+        type: 'event',
+        run_id: runId,
+        event: {
+          event: 'participant',
+          seq: ++evSeq,
+          t_ms: evSeq * 10,
+          name,
+          state,
+          pid: state === 'ended' ? null : evSeq,
+          ...(state === 'ended' ? { exit_code: 0, signal: null } : {}),
+        },
+      });
+      const okAllowed = { ok: true, reason: null, message: null, caution: null };
+      const varsPayload = (noAgentConnected: boolean) => ({
+        state: 'ready',
+        reason: null,
+        initial: { state: 'ready' },
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+        peers: [
+          { name: 'Brake', connected: false, step0_eligible: true, variables: [] },
+          { name: 'Engine', connected: false, step0_eligible: true, variables: [] },
+          noAgentConnected
+            ? {
+                name: 'NoAgent',
+                connected: true,
+                step0_eligible: true,
+                incarnation: 'na-1',
+                connection_id: 2,
+                variables: [],
+              }
+            : { name: 'NoAgent', connected: false, step0_eligible: true, variables: [] },
+        ],
+      });
+      await sendBatch(
+        helloMsg({
+          instance: 'inst-1',
+          session: {
+            id: '1',
+            file: 'sim.yaml',
+            state: 'running',
+            launcher: {
+              pid: 1,
+              running: true,
+              mode: 'cold',
+              process_alive: true,
+              exit_code: null,
+              signal: null,
+              silent_s: null,
+            },
+            stop: 'none',
+            phase: 'running',
+            launcher_state: {
+              event: 'state',
+              seq: 1,
+              t_ms: 100,
+              rev: 1,
+              phase: 'running',
+              paused: false,
+              paused_at_ms: null,
+              holding: false,
+              speed: 1,
+              pacing: 'on-time',
+              stop: { requests: 0, by: null },
+              scenario: false,
+              allowed: {
+                pause: okAllowed,
+                resume: { ok: false, reason: 'not-paused', message: 'not paused', caution: null },
+                step: {
+                  ok: false,
+                  reason: 'not-paused',
+                  message: 'not paused',
+                  caution: null,
+                  min_ms: 10,
+                  max_ms: 5000,
+                },
+                speed: { ...okAllowed, min: 0.5, max: 100 },
+                run_until: okAllowed,
+                stop: okAllowed,
+                write: okAllowed,
+              },
+              outside: [],
+            },
+            participants: [
+              { name: 'Brake', state: 'ended', pid: null, exit_code: 0, stop_requested: true },
+              { name: 'Engine', state: 'ended', pid: null, exit_code: 0, stop_requested: true },
+              {
+                name: 'NoAgent',
+                state: 'ended',
+                pid: null,
+                exit_code: 0,
+                control_link: { state: 'not_offered', variables: null, version: null },
+              },
+            ],
+            variables: varsPayload(true),
+          },
+        }),
+        { type: 'synced', run_id: '1', last_seq: 1 },
+      );
+
+      const brakeBtn = el.querySelector<HTMLButtonElement>(
+        'li.vsil-peer-row[data-peer="Brake"] button.vsil-peer-toggle',
+      )!;
+      expect(brakeBtn.textContent).toBe('Start');
+      expect(brakeBtn.disabled).toBe(false);
+
+      // 1. Same-batch started->ended and joined->ended invalidate held pointer and Space on the same connected DOM node.
+      for (const firstState of ['started', 'joined'] as const) {
+        brakeBtn.dispatchEvent(
+          new PointerEvent('pointerdown', { button: 0, pointerId: 40, bubbles: true }),
+        );
+        await sendBatch(partEv('1', 'Brake', firstState), partEv('1', 'Brake', 'ended'));
+        expect(brakeBtn.isConnected).toBe(true);
+        brakeBtn.dispatchEvent(
+          new PointerEvent('click', { button: 0, detail: 1, pointerId: 40, bubbles: true }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(http.requests).toHaveLength(0);
+
+        brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        await sendBatch(partEv('1', 'Brake', firstState), partEv('1', 'Brake', 'ended'));
+        expect(brakeBtn.isConnected).toBe(true);
+        brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+        brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(http.requests).toHaveLength(0);
+      }
+
+      // 2. Separate-batch started -> ended also invalidates held pointer on the same connected DOM node.
+      brakeBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 41, bubbles: true }),
+      );
+      await sendBatch(partEv('1', 'Brake', 'started'));
+      expect(brakeBtn.disabled).toBe(true);
+      await sendBatch(partEv('1', 'Brake', 'ended'));
+      expect(brakeBtn.isConnected).toBe(true);
+      expect(brakeBtn.disabled).toBe(false);
+      brakeBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 41, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(http.requests).toHaveLength(0);
+
+      // 3. Contrast: row teardown detaches old DOM button (`NoAgent` not_offered disconnect); reconnect mounts new DOM.
+      const oldNoAgentBtn = el.querySelector<HTMLButtonElement>(
+        'li.vsil-peer-row[data-peer="NoAgent"] button.vsil-peer-toggle',
+      )!;
+      oldNoAgentBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 43, bubbles: true }),
+      );
+      await sendBatch({ type: 'variables', run_id: '1', variables: varsPayload(false) });
+      expect(oldNoAgentBtn.isConnected).toBe(false);
+      oldNoAgentBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 43, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(http.requests).toHaveLength(0);
+
+      await sendBatch({ type: 'variables', run_id: '1', variables: varsPayload(true) });
+      const newNoAgentBtn = el.querySelector<HTMLButtonElement>(
+        'li.vsil-peer-row[data-peer="NoAgent"] button.vsil-peer-toggle',
+      )!;
+      expect(newNoAgentBtn).not.toBe(oldNoAgentBtn);
+      expect(newNoAgentBtn.isConnected).toBe(true);
+
+      // 4. Unrelated peer (Engine), other Run (999), and log event in the same batch do NOT invalidate Brake.
+      brakeBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 42, bubbles: true }),
+      );
+      await sendBatch(
+        partEv('1', 'Engine', 'started'),
+        partEv('1', 'Engine', 'ended'),
+        partEv('999', 'Brake', 'started'),
+        partEv('999', 'Brake', 'ended'),
+        {
+          type: 'event',
+          run_id: '1',
+          event: { event: 'log', seq: ++evSeq, t_ms: evSeq * 10, source: 'launcher', line: 'ok' },
+        },
+      );
+      expect(brakeBtn.isConnected).toBe(true);
+      brakeBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 42, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const startReq1 = http.expectOne('api/runs/1/peers/start');
+      startReq1.flush({
+        instance: 'inst-1',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 4,
+        incarnation: 'inc-real-1',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(brakeBtn.disabled).toBe(false);
+
+      // 5. Held Space on Brake survives Engine joined->ended in the same batch and succeeds (manual re-click before WS allowed).
+      brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      await sendBatch(partEv('1', 'Engine', 'joined'), partEv('1', 'Engine', 'ended'));
+      expect(brakeBtn.isConnected).toBe(true);
+      brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      const startReq2 = http.expectOne('api/runs/1/peers/start');
+      startReq2.flush({
+        instance: 'inst-1',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 5,
+        incarnation: 'inc-real-2',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      http.verify();
+    } finally {
+      front.close();
+      vi.useRealTimers();
+    }
   });
 });

@@ -19,6 +19,7 @@ import type {
   FrontStatus,
   PeerStartOptions,
   RunTarget,
+  WriteTargetRef,
 } from '@vehicle-sil/gui-client';
 import {
   getLowClient,
@@ -63,7 +64,9 @@ interface PeerRowNote {
 }
 
 interface PeerRowControl {
+  readonly runTarget: RunTarget | null;
   readonly op: 'start' | 'stop' | null;
+  readonly peerTarget: WriteTargetRef | null;
   readonly phase: PeerOpPhase;
   readonly canAct: boolean;
   readonly buttonLabel: string;
@@ -253,7 +256,7 @@ export function countParticipantIssues(
                 [attr.aria-describedby]="ctrl.note ? 'peer-note-' + i : null"
                 appRunAction
                 [appRunActionContext]="ctrl.actionContext"
-                (click)="onTogglePeer(row.name)"
+                (click)="onTogglePeer(row.name, ctrl)"
               >
                 {{ ctrl.buttonLabel }}
               </button>
@@ -629,6 +632,24 @@ export class ParticipantStatus implements OnInit {
         checkRunBoundary();
         this.invalidateChangedPeerContexts();
       }),
+      low.session.onMessages((batch) => {
+        if (this.peerContextTokens.size === 0) return;
+        const activeRunId = low.session.session.get()?.id ?? null;
+        for (const msg of batch) {
+          if (
+            msg.type !== 'event' ||
+            (activeRunId !== null && msg.run_id !== activeRunId) ||
+            msg.event.event !== 'participant' ||
+            !isParticipantLaunching(msg.event.state)
+          ) {
+            continue;
+          }
+          const token = this.peerContextTokens.get(msg.event.name);
+          if (token && (token.value === 'start' || msg.event.state === 'started')) {
+            this.peerContextTokens.delete(msg.event.name);
+          }
+        }
+      }),
       low.variables.state.subscribe(() => {
         this.invalidateChangedPeerContexts();
       }),
@@ -857,8 +878,19 @@ export class ParticipantStatus implements OnInit {
       note = { text: blocked.text, outcome: 'blocked', alert: false };
     }
 
+    const statusTarget = this.frontStatus()?.target ?? null;
+    const renderedRunTarget = statusTarget
+      ? { instance: statusTarget.instance, run_id: statusTarget.run_id }
+      : null;
+    const renderedPeerTarget =
+      connected && peerTarget
+        ? { incarnation: peerTarget.incarnation, connection_id: peerTarget.connection_id }
+        : null;
+
     return {
+      runTarget: renderedRunTarget,
       op,
+      peerTarget: renderedPeerTarget,
       phase: opState.phase,
       canAct,
       buttonLabel,
@@ -1000,18 +1032,57 @@ export class ParticipantStatus implements OnInit {
     });
   }
 
-  protected onTogglePeer(peer: string): void {
-    if (!this.front || !this.ecuVariables || !this.opTracker) return;
+  protected onTogglePeer(
+    peer: string,
+    rendered?: Pick<PeerRowControl, 'runTarget' | 'op' | 'peerTarget'>,
+  ): void {
+    if (!this.front || !this.low || !this.ecuVariables || !this.opTracker) return;
     if (this.isLiveBlocked()) return;
     if (this.opTracker.isBusy(peer)) return;
     const runTarget = this.front.status.get().target;
     if (!runTarget) return;
 
-    this.clearLocalError(peer);
-    if (this.ecuVariables.peerConnected(peer)) {
-      const peerTarget = this.ecuVariables.peerTarget(peer);
-      if (!peerTarget) return;
-      void this.opTracker.stop(peer, runTarget, peerTarget).catch(() => undefined);
+    if (rendered !== undefined) {
+      if (rendered.op === null || rendered.runTarget === null) return;
+      if (
+        rendered.runTarget.instance !== runTarget.instance ||
+        rendered.runTarget.run_id !== runTarget.run_id
+      ) {
+        return;
+      }
+    }
+
+    const livePeer = this.low.variables.state.get().peers.find((entry) => entry.name === peer);
+    const liveConnected = livePeer?.connected === true;
+    const livePeerTarget: WriteTargetRef | null =
+      liveConnected &&
+      typeof livePeer?.incarnation === 'string' &&
+      livePeer.incarnation.length > 0 &&
+      typeof livePeer.connection_id === 'number' &&
+      Number.isSafeInteger(livePeer.connection_id) &&
+      livePeer.connection_id >= 1
+        ? { incarnation: livePeer.incarnation, connection_id: livePeer.connection_id }
+        : null;
+
+    if (rendered?.op === 'stop') {
+      if (!liveConnected || !livePeerTarget || !rendered.peerTarget) return;
+      if (
+        livePeerTarget.incarnation !== rendered.peerTarget.incarnation ||
+        livePeerTarget.connection_id !== rendered.peerTarget.connection_id
+      ) {
+        return;
+      }
+      this.clearLocalError(peer);
+      void this.opTracker.stop(peer, runTarget, livePeerTarget).catch(() => undefined);
+      return;
+    }
+
+    if (rendered?.op === 'start') {
+      if (liveConnected) return;
+    } else if (liveConnected) {
+      if (!livePeerTarget) return;
+      this.clearLocalError(peer);
+      void this.opTracker.stop(peer, runTarget, livePeerTarget).catch(() => undefined);
       return;
     }
 
@@ -1019,6 +1090,8 @@ export class ParticipantStatus implements OnInit {
 
     const part = this.liveParticipantOf(peer);
     if (part && isParticipantLaunching(part.state)) return;
+
+    this.clearLocalError(peer);
 
     const mode = this.modes().get(peer) ?? 'reset';
     let startOpts: PeerStartOptions | undefined;

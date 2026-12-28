@@ -1706,4 +1706,255 @@ describe('ParticipantStatus peer controls', () => {
     await vi.advanceTimersByTimeAsync(0);
     http.verify();
   });
+
+  it('rejects stale pre-render button clicks across Stop->Start, Start->Stop, Stop target swap, and Run switch for pointer, keyboard, and standalone clicks, then accepts the next post-render op', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
+    ]);
+    await deliver(
+      makeHello('1', [{ name: 'Brake', connected: true, incarnation: 'inc-e2', connection_id: 7 }]),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    const clickAllWays = async (button: HTMLButtonElement, pointerId: number) => {
+      button.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId, bubbles: true }),
+      );
+      button.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId, bubbles: true }),
+      );
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      button.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      button.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      button.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      button.click();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+
+    // 1. Rendered Stop (inc-e2:7) -> WS disconnects Brake BEFORE render -> all activations send 0 HTTP.
+    const stopBtn = toggleButton('Brake')!;
+    expect(stopBtn.getAttribute('data-action')).toBe('stop');
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([{ name: 'Brake', connected: false }]),
+    });
+    await clickAllWays(stopBtn, 21);
+    http.verify();
+
+    // After render, Start succeeds once.
+    fixture.detectChanges();
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('start');
+    toggleButton('Brake')!.click();
+    const startAfterRender = http.expectOne('api/runs/1/peers/start');
+    expect(startAfterRender.request.body).toEqual({ instance: 'inst-1', peer: 'Brake' });
+    startAfterRender.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 7,
+      incarnation: 'inc-e2',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+
+    // 2. Rendered Start -> WS connects Brake (inc-e2:7) BEFORE render -> all activations send 0 HTTP.
+    const startBtn = toggleButton('Brake')!;
+    expect(startBtn.getAttribute('data-action')).toBe('start');
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: true, incarnation: 'inc-e2', connection_id: 7 },
+      ]),
+    });
+    await clickAllWays(startBtn, 22);
+    http.verify();
+
+    // After render, Stop (inc-e2:7) succeeds once.
+    fixture.detectChanges();
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('stop');
+    toggleButton('Brake')!.click();
+    const stopE2 = http.expectOne('api/runs/1/peers/stop');
+    expect(stopE2.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Brake', incarnation: 'inc-e2', connection_id: 7 },
+    });
+    stopE2.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 7,
+      incarnation: 'inc-e2',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+
+    // 3. Rendered Stop (inc-e2:7) -> WS swaps Brake to inc-e3:8 BEFORE render -> all activations send 0 HTTP.
+    const staleStopBtn = toggleButton('Brake')!;
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: true, incarnation: 'inc-e3', connection_id: 8 },
+      ]),
+    });
+    await clickAllWays(staleStopBtn, 23);
+    http.verify();
+
+    // After render, Stop targets inc-e3:8.
+    fixture.detectChanges();
+    toggleButton('Brake')!.click();
+    const stopE3 = http.expectOne('api/runs/1/peers/stop');
+    expect(stopE3.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Brake', incarnation: 'inc-e3', connection_id: 8 },
+    });
+    stopE3.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 8,
+      incarnation: 'inc-e3',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+
+    // 4. Rendered Stop on Run 1 -> WS switches to Run 2 (even same inc-e3:8) BEFORE render -> 0 HTTP.
+    const run1StopBtn = toggleButton('Brake')!;
+    await deliverWithoutRender(
+      makeHello('2', [{ name: 'Brake', connected: true, incarnation: 'inc-e3', connection_id: 8 }]),
+      { type: 'synced', run_id: '2', last_seq: 1 },
+    );
+    await clickAllWays(run1StopBtn, 24);
+    http.verify();
+
+    // After render on Run 2, Stop hits api/runs/2/peers/stop.
+    fixture.detectChanges();
+    toggleButton('Brake')!.click();
+    const run2Stop = http.expectOne('api/runs/2/peers/stop');
+    expect(run2Stop.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Brake', incarnation: 'inc-e3', connection_id: 8 },
+    });
+    run2Stop.flush({
+      instance: 'inst-1',
+      run_id: '2',
+      peer: 'Brake',
+      connection_id: 8,
+      incarnation: 'inc-e3',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+  });
+
+  it('invalidates held pointer and Space Start presses on same-batch SessionFeed participant started->ended and joined->ended without over-invalidating unrelated peers or events', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
+      participant('Engine', { state: 'ended', stopRequested: true, controlLink: null }),
+    ]);
+    await deliver(
+      makeHello('1', [
+        { name: 'Brake', connected: false },
+        { name: 'Engine', connected: false },
+      ]),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    const brakeBtn = toggleButton('Brake')!;
+    let evSeq = 40;
+    const partEv = (runId: string, name: string, state: string) => ({
+      type: 'event',
+      run_id: runId,
+      event: {
+        event: 'participant',
+        seq: ++evSeq,
+        t_ms: evSeq * 10,
+        name,
+        state,
+        pid: state === 'ended' ? null : evSeq,
+        ...(state === 'ended' ? { exit_code: 0, signal: null } : {}),
+      },
+    });
+
+    // 1. Same-batch started -> ended on Brake invalidates held pointer and Space on the same connected DOM node.
+    for (const firstState of ['started', 'joined'] as const) {
+      brakeBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 30, bubbles: true }),
+      );
+      await deliverWithoutRender(partEv('1', 'Brake', firstState), partEv('1', 'Brake', 'ended'));
+      expect(toggleButton('Brake')).toBe(brakeBtn);
+      expect(brakeBtn.isConnected).toBe(true);
+      brakeBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 30, bubbles: true }),
+      );
+      http.verify();
+
+      brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      await deliverWithoutRender(partEv('1', 'Brake', firstState), partEv('1', 'Brake', 'ended'));
+      expect(toggleButton('Brake')).toBe(brakeBtn);
+      expect(brakeBtn.isConnected).toBe(true);
+      brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      http.verify();
+    }
+
+    // 2. Unrelated peer (Engine), other Run (run 999), and unrelated log event in the same batch
+    // must NOT invalidate held pointer or Space on Brake.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 31, bubbles: true }),
+    );
+    await deliverWithoutRender(
+      partEv('1', 'Engine', 'started'),
+      partEv('1', 'Engine', 'ended'),
+      partEv('999', 'Brake', 'started'),
+      partEv('999', 'Brake', 'ended'),
+      {
+        type: 'event',
+        run_id: '1',
+        event: { event: 'log', seq: ++evSeq, t_ms: evSeq * 10, source: 'launcher', line: 'ok' },
+      },
+    );
+    expect(toggleButton('Brake')).toBe(brakeBtn);
+    expect(brakeBtn.isConnected).toBe(true);
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 31, bubbles: true }),
+    );
+    const okPointer = http.expectOne('api/runs/1/peers/start');
+    expect(okPointer.request.body).toEqual({ instance: 'inst-1', peer: 'Brake' });
+    okPointer.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 12,
+      incarnation: 'inc-s1',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+
+    // 3. Held Space on Brake also survives Engine joined -> ended in the same batch and dispatches once.
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender(partEv('1', 'Engine', 'joined'), partEv('1', 'Engine', 'ended'));
+    expect(toggleButton('Brake')).toBe(brakeBtn);
+    expect(brakeBtn.isConnected).toBe(true);
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    const okSpace = http.expectOne('api/runs/1/peers/start');
+    expect(okSpace.request.body).toEqual({ instance: 'inst-1', peer: 'Brake' });
+    okSpace.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 13,
+      incarnation: 'inc-s2',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+  });
 });
