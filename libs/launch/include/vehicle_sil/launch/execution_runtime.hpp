@@ -209,6 +209,8 @@ struct RunSubmission
     std::optional<std::string> initial_peer{};
     /// Optional initial input writes for `initial_peer` (requires `initial_peer`).
     std::vector<control::Write> initial_inputs{};
+    /// Supplied by the launcher owner, outside the reusable run intent.
+    std::string gui_operator{};
 };
 
 [[nodiscard]] PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& submission,

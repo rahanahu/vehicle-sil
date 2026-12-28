@@ -180,6 +180,7 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
     {
         out.request.host.control->run_id = run_id;
         out.request.host.control->run_id_required = !single_run;
+        out.request.host.control->gui_operator = submission.gui_operator;
     }
     // serve / ExecutionRuntime always accepts runtime commands (stdin / API), including run_scenario.
     out.request.host.stdin_commands = true;

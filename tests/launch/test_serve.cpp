@@ -377,6 +377,7 @@ RunSubmission submission_of(const ServeCommand& c)
     sub.intent_json = c.intent_json;
     sub.initial_peer = c.peer;
     sub.initial_inputs = c.initial_inputs;
+    sub.gui_operator = c.gui_operator;
     return sub;
 }
 
@@ -418,6 +419,14 @@ TEST_CASE(serve_parse_command_reads_run_and_fields)
     CHECK(r->request == "bench.json");
     CHECK(r->timeline == "tl.json");
     CHECK(!r->run.has_value());
+    CHECK(r->gui_operator.empty());
+
+    CHECK(!cmd(R"({"command":"run","gui_operator":true})").command.accepted);
+    CHECK(!cmd(R"({"command":"run","gui_operator":""})").command.accepted);
+    CHECK(!cmd(R"({"command":"run","gui_operator":"a b"})").command.accepted);
+    CHECK(!cmd(R"({"command":"run","gui_operator":"a\nb"})").command.accepted);
+    CHECK(!cmd(R"({"command":"run","gui_operator":"a","gui_operator":"b"})").command.accepted);
+    CHECK(!cmd(R"({"command":"stop","run":"R","gui_operator":"a"})").command.accepted);
 
     const auto s = parse_serve_command(R"({"command":"stop","run":"0123456789abcdef-2","id":9})");
     CHECK(s.has_value());
@@ -474,6 +483,27 @@ TEST_CASE(serve_prepare_run_applies_request_log_dir_timeline_and_control_binding
     CHECK(prepared.request.host.control.has_value());
     CHECK(prepared.request.host.control->run_id == "deadbeef01234567-3");
     CHECK(prepared.request.host.control->run_id_required);
+    CHECK(prepared.request.host.control->gui_operator.empty());
+
+    // A stored intent cannot designate the GUI. The trusted run envelope can,
+    // including for a single-run launcher.
+    const auto embedded = cmd(R"({"command":"run","intent":{"gui_operator":"gui"}})");
+    CHECK(!prepare_execution_run(base, submission_of(embedded), "R").usage.empty());
+    const auto owned = cmd(R"({"command":"run","gui_operator":"gui"})");
+    CHECK(owned.command.accepted);
+    const auto once = prepare_execution_run(base, submission_of(owned), "R", true);
+    CHECK(once.usage.empty());
+    CHECK(once.request.host.control->gui_operator == "gui");
+    CHECK(!once.request.host.control->run_id_required);
+    const auto individual = cmd(R"({"command":"run","peer":"Engine","gui_operator":"gui"})");
+    CHECK(individual.command.accepted);
+    const auto peer_run = prepare_execution_run(base, submission_of(individual), "P");
+    CHECK(peer_run.usage.empty());
+    CHECK(peer_run.initial_peer == "Engine");
+    CHECK(peer_run.request.host.control->gui_operator == "gui");
+    const auto next = prepare_execution_run(once.request, RunSubmission{}, "S");
+    CHECK(next.usage.empty());
+    CHECK(next.request.host.control->gui_operator.empty());
 
     // Scenario + timeline in request/run command.
     const std::filesystem::path scen_req = dir / "scen_req.json";
@@ -501,15 +531,19 @@ TEST_CASE(serve_sequential_runs_numbering_busy_and_idle_eof)
     std::condition_variable gate_cv;
     int started = 0;
     int allow_finish = 0;
+    std::vector<std::string> operators;
 
     ServeOptions options;
     options.instance = instance;
     options.base.host.config = "sim.yaml";
     options.base.host.stdin_commands = true;
-    options.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
+    options.base.host.control = ControlHost{};
+    options.base.host.control->listen = "0";
+    options.run = [&](const RunRequest& request, const RunObservers&, const RunLent& lent) {
         int n = 0;
         {
             std::unique_lock lock(gate_mu);
+            operators.push_back(request.host.control.value().gui_operator);
             n = ++started;
             gate_cv.notify_all();
             gate_cv.wait(lock, [&] { return allow_finish >= n; });
@@ -522,7 +556,7 @@ TEST_CASE(serve_sequential_runs_numbering_busy_and_idle_eof)
     auto done = std::async(std::launch::async, [&] { return serve.run(); });
 
     cap.wait_for([](const JsonLine& l) { return l.event == "status" && l.launcher_state == "unprepared"; });
-    serve.command(cmd(R"({"command":"run","id":10})"));
+    serve.command(cmd(R"({"command":"run","id":10,"gui_operator":"gui"})"));
     const JsonLine rs1 = cap.wait_for([](const JsonLine& l) { return l.event == "run_start"; });
     CHECK(rs1.run == instance + "-1");
     CHECK(rs1.id == 10);
@@ -563,6 +597,7 @@ TEST_CASE(serve_sequential_runs_numbering_busy_and_idle_eof)
     const ServeEnd ended = done.get();
     CHECK(ended.code == 0);
     CHECK(!ended.at_once);
+    CHECK(operators == (std::vector<std::string>{"gui", ""}));
 
     const auto all = cap.lines();
     for (std::size_t i = 0; i < all.size(); ++i)

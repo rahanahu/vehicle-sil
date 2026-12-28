@@ -168,7 +168,7 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
         return {};
     }
     static constexpr std::string_view kRun[] = {"command",  "id",   "request",       "intent",
-                                                "timeline", "peer", "initial_inputs"};
+                                                "timeline", "peer", "initial_inputs", "gui_operator"};
     static constexpr std::string_view kPrepare[] = {"command", "id", "variant", "disable", "enable", "manual"};
     static constexpr std::string_view kStatus[] = {"command", "id"};
     static constexpr std::string_view kStop[] = {"command", "id", "run", "force"};
@@ -562,6 +562,15 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
         {
             bool request_given = false;
             bool timeline_given = false;
+            bool operator_given = false;
+            if (!text("gui_operator", serve.gui_operator, operator_given) ||
+                (operator_given && (!is_single_line_utf8(serve.gui_operator) ||
+                                    serve.gui_operator.find(' ') != std::string::npos)))
+            {
+                out.message = "run: \"gui_operator\" must be a non-empty Operator name without whitespace";
+                out.reason = runner::reason::kInvalidArgument;
+                return serve;
+            }
             if (!text("request", serve.request, request_given))
             {
                 out.message = "run: \"request\" must be the path of a file as a string, such as "

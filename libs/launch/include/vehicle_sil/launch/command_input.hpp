@@ -60,10 +60,12 @@ struct ServeCommand
     std::optional<std::string> peer{};
     /// run: optional initial input writes applied before step 0 of `peer` (requires `peer`).
     std::vector<control::Write> initial_inputs{};
+    /// run: the owning GUI's Operator name for this run only, never a token.
+    std::string gui_operator{};
 };
 
 /// Reads `line` as serve does: as parse_command(), plus {"command":"run"} (with optional
-/// "request"/"intent", "timeline", "peer", and "initial_inputs"), {"command":"prepare"} (with
+/// "request"/"intent", "timeline", "peer", "initial_inputs" and "gui_operator"), {"command":"prepare"} (with
 /// optional "variant", "disable", "enable", "manual"), {"command":"status"}, {"command":"stop"}
 /// with optional boolean "force", and "run" (a non-empty string) on run-targeted commands (`stop`,
 /// `pause`, `resume`, `step`, `run_until`, `speed`). Unknown keys are rejected with
