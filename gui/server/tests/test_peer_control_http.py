@@ -1175,13 +1175,13 @@ def test_real_launcher_peer_control_lifecycle_and_scenario_exclusion(tmp_path: P
             op50 = next(m for m in reversed(ws.received) if m["type"] == "operation" and m["seq"] == seq50)
             assert op50["peers"]["Engine"]["state"] == "cancelled"
 
-            # 4. Stale Stop while Engine is stopped is rejected with mutated=False.
+            # 4. Double-stop of an already-stopped ECU is rejected with unknown-participant and mutated=False.
             st_stale_stop, err_stale_stop = await c.post(f"api/runs/{run_id}/peers/stop", {
                 "instance": instance,
                 "target": {"peer": "Engine", "incarnation": inc1, "connection_id": conn1},
             })
             assert st_stale_stop == 409
-            assert err_stale_stop["error"]["code"] in ("connection-mismatch", "target-not-running")
+            assert err_stale_stop["error"]["code"] == "unknown-participant"
             assert err_stale_stop["error"]["detail"]["mutated"] is False
 
             # 5. Restart Engine with keep_inputs="all" -> 50 applied on step 0 of restarted ECU!
