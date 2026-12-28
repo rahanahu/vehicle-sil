@@ -6,6 +6,7 @@
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "exit_codes.hpp"
 #include "vehicle_sil/launch/run.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
 
 #include <algorithm>
 #include <string>

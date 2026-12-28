@@ -16,7 +16,7 @@
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
 
 #include <algorithm>
 #include <chrono>

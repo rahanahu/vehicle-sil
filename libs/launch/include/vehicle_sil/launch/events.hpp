@@ -11,7 +11,6 @@
 #include "vehicle_sil/runner/command.hpp"
 #include "vehicle_sil/runner/run_controls.hpp"
 #include "vehicle_sil/runner/run_events.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/process/process.hpp"
 
 #include <array>

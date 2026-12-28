@@ -27,6 +27,7 @@
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 
 #include <silkit/SilKit.hpp>
 #include <silkit/config/IParticipantConfiguration.hpp>

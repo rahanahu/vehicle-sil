@@ -11,7 +11,7 @@
 #include "vehicle_sil/launch/timeline_format.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
-#include "vehicle_sil/scenario/scenario_run.hpp"
+#include "vehicle_sil/scenario/scenario_result.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 
 #include <rapidyaml.hpp>
