@@ -665,7 +665,8 @@ describe('ParticipantStatus peer controls', () => {
     btn.click();
     http.verify();
 
-    // Exit scenario, disconnect Brake, test explicit syntax validation (0 HTTP) + 504 unknown diagnostic.
+    // Exit scenario and disconnect variables while Brake is still `joined`:
+    // until launcher reports `ended`, Start stays disabled and clicking sends 0 HTTP requests.
     await deliver(
       { type: 'event', run_id: '1', event: makeLauncherState(3) },
       {
@@ -674,6 +675,32 @@ describe('ParticipantStatus peer controls', () => {
         variables: makeVarsPayload([{ name: 'Brake', connected: false }]),
       },
     );
+    expect(btn.getAttribute('data-action')).toBe('none');
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    expect(modeSelect('Brake')).toBeNull();
+    btn.click();
+    http.verify();
+
+    // Once the launcher delivers participant `ended` on the same Run, Start and input modes re-enable.
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', exitCode: 0, stopRequested: true }),
+    ]);
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: {
+        event: 'participant',
+        seq: 14,
+        t_ms: 350,
+        name: 'Brake',
+        state: 'ended',
+        exit_code: 0,
+        signal: null,
+      },
+    });
+    expect(btn.getAttribute('data-action')).toBe('start');
+    expect(btn.getAttribute('aria-disabled')).not.toBe('true');
+
     const selectAfter = modeSelect('Brake')!;
     selectAfter.value = 'explicit';
     selectAfter.dispatchEvent(new Event('change'));
