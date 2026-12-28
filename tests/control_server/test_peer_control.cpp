@@ -154,7 +154,78 @@ struct AuditRecorder
     }
 };
 
+v1::StartPeerRequest local_start()
+{
+    v1::StartPeerRequest req;
+    auto* local = req.mutable_local_definition();
+    local->set_peer("Diag");
+    local->set_resolved_path("/vehicle/peer.yaml");
+    local->set_sha256(std::string(64, 'a'));
+    auto* assignment = local->add_assignments();
+    assignment->set_executable_port("Port");
+    assignment->set_simulation_bus("CAN0");
+    return req;
+}
+
 } // namespace
+
+TEST_CASE(control_server_peer_control_local_definition_requires_designated_operator_and_current_run)
+{
+    constexpr const char* sdk = "sdk-operator-token-0123456789";
+    auto pc = std::make_shared<ScriptedPeerControl>();
+    pc->on_start = [](const control_grpc::StartPeerRequest& req, const control_grpc::PeerOpContext& ctx) {
+        CHECK(ctx.local_peer_authorized == req.local_definition.has_value());
+        if (req.local_definition)
+        {
+            const auto& d = *req.local_definition;
+            CHECK(req.peer.empty());
+            CHECK(d.peer == "Diag" && d.resolved_path == "/vehicle/peer.yaml" && d.sha256 == std::string(64, 'a'));
+            CHECK(d.assignments.size() == 1 && d.assignments.front().executable_port == "Port" &&
+                  d.assignments.front().simulation_bus == "CAN0");
+        }
+        else
+        {
+            CHECK(req.peer == "Diag");
+        }
+        return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::Ok, "Diag", 1, "inc-1", {}};
+    };
+    control_grpc::ServerOptions o;
+    o.monitor_period = 0ms;
+    o.peer_control = pc;
+    o.run = "R";
+    o.gui_operator = "gui";
+    o.security.credentials = {{"gui", kOperator, Role::Operator}, {"sdk", sdk, Role::Operator},
+                              {"admin", kAdmin, Role::Admin}};
+    control_grpc::ControlServer server(std::move(o));
+    auto ch = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(ch);
+    const auto start = [&](const v1::StartPeerRequest& req, const char* token, const char* run) {
+        grpc::ClientContext ctx;
+        prepare(ctx, token, run);
+        v1::StartPeerReply reply;
+        return stub->StartPeer(&ctx, req, &reply).error_code();
+    };
+    const auto local = local_start();
+    CHECK(start(local, kOperator, "previous") == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(start(local, kOperator, nullptr) == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(start(local, sdk, "R") == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(start(local, kAdmin, "R") == grpc::StatusCode::PERMISSION_DENIED);
+    auto mixed = local;
+    mixed.set_peer("Diag");
+    CHECK(start(mixed, kOperator, "R") == grpc::StatusCode::INVALID_ARGUMENT);
+    auto invalid = local;
+    invalid.mutable_local_definition()->clear_assignments();
+    CHECK(start(invalid, kOperator, "R") == grpc::StatusCode::INVALID_ARGUMENT);
+    invalid = local;
+    invalid.mutable_local_definition()->set_sha256("stale");
+    CHECK(start(invalid, kOperator, "R") == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(pc->start_calls.load(), 0);
+    CHECK(start(local, kOperator, "R") == grpc::StatusCode::OK);
+    CHECK_EQ(pc->start_calls.load(), 1);
+    mixed.clear_local_definition();
+    CHECK(start(mixed, sdk, nullptr) == grpc::StatusCode::OK);
+    CHECK_EQ(pc->start_calls.load(), 2);
+}
 
 TEST_CASE(control_server_peer_control_features_and_unavailable_surface)
 {
@@ -699,6 +770,15 @@ TEST_CASE(control_server_peer_control_cancel_waiting_limit_global_stop_and_shutd
         return entered >= 1;
     }, 10s));
 
+    // Even the default anonymous Admin cannot use a local definition. Refusal
+    // must precede the waiting limit and leave the registered operation alone.
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx);
+        v1::StartPeerReply rep;
+        CHECK(stub->StartPeer(&ctx, local_start(), &rep).error_code() == grpc::StatusCode::PERMISSION_DENIED);
+        CHECK_EQ(pc->start_calls.load(), 1);
+    }
     // 2. Second StartPeer hits max_waiting_calls -> RESOURCE_EXHAUSTED + audited.
     {
         const auto before = audit.count();

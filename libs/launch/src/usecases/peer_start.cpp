@@ -1522,6 +1522,7 @@ public:
         if (request.approved_definition)
         {
             const auto& approved = *request.approved_definition;
+            prep_req.authorized = approved.authorized;
             if (request.peer.empty() || approved.resolved_path.empty() || approved.sha256.empty())
             {
                 return refused("peer-version-mismatch", "an approved peer name, path and version are required");

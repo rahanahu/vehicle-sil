@@ -477,6 +477,20 @@ struct StartPeerRequest
 {
     std::string peer{};
     std::vector<PeerInputValue> initial_inputs{};
+    /// Only for the run's designated GUI Operator. The registered peer field stays empty.
+    struct LocalDefinition
+    {
+        struct Assignment
+        {
+            std::string executable_port;
+            std::string simulation_bus;
+        };
+        std::string peer;
+        std::string resolved_path;
+        std::string sha256;
+        std::vector<Assignment> assignments;
+    };
+    std::optional<LocalDefinition> local_definition{};
 };
 
 struct StartPeerResult
@@ -510,6 +524,8 @@ struct PeerOpContext
 {
     std::chrono::steady_clock::time_point deadline{};
     std::function<bool()> is_cancelled{};
+    /// Result of this call's local peer authorization, never supplied by the client.
+    bool local_peer_authorized = false;
 
     [[nodiscard]] bool cancelled() const { return is_cancelled && is_cancelled(); }
 };

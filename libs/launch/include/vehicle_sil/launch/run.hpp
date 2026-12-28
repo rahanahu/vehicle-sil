@@ -137,13 +137,13 @@ struct PeerControlStartRequest
 {
     std::string peer{};
     std::vector<control::Write> initial_inputs{};
-    /// Supplied only by an in-process caller after approval. The RPC adapter
-    /// leaves this empty and continues to accept registered names only.
+    /// A local definition and its authorization for this call only.
     struct ApprovedDefinition
     {
         std::string resolved_path{};
         std::string sha256{};
         std::vector<config::detail::BusAssignment> assignments{};
+        bool authorized = false;
     };
     std::optional<ApprovedDefinition> approved_definition{};
 };

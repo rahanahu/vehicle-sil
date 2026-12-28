@@ -711,6 +711,27 @@ public:
         }
         PeerControlStartRequest lreq;
         lreq.peer = req.peer;
+        if (req.local_definition)
+        {
+            if (!ctx.local_peer_authorized || !req.peer.empty())
+            {
+                throw control_grpc::PermissionDenied("not-authorized", "cannot start a local peer definition");
+            }
+            const auto& local = *req.local_definition;
+            if (!process::path_from_utf8(local.resolved_path).is_absolute())
+            {
+                throw std::invalid_argument("a local peer definition requires an absolute resolved path");
+            }
+            lreq.peer = local.peer;
+            auto& approved = lreq.approved_definition.emplace();
+            approved.authorized = ctx.local_peer_authorized;
+            approved.resolved_path = local.resolved_path;
+            approved.sha256 = local.sha256;
+            for (const auto& a : local.assignments)
+            {
+                approved.assignments.push_back({a.executable_port, a.simulation_bus});
+            }
+        }
         lreq.initial_inputs.reserve(req.initial_inputs.size());
         for (const auto& input : req.initial_inputs)
         {

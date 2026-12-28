@@ -3064,13 +3064,18 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
                                  ", --out-file, desc.json]\n";
         const auto path = peer_dir / "peer.yaml";
         write_text(path, text);
-        PeerControlStartRequest diag{"OldName", {}};
+        PeerControlStartRequest diag{"Diag", {}};
         diag.approved_definition = PeerControlStartRequest::ApprovedDefinition{
             canonical_inputs_path(fs::canonical(path)), sha256_hex(text), {{"CAN0", "CAN0"}}};
         const auto submit = [&] {
             return service->start_peer(diag, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(200ms)});
         };
         const int before = describe_calls.load();
+        CHECK(submit().reason == "not-authorized");
+        CHECK_EQ(describe_calls.load(), before);
+        CHECK(!controls->peer_op_busy());
+        diag.approved_definition->authorized = true;
+        diag.peer = "OldName";
         CHECK(submit().reason == "peer-version-mismatch");
         diag.peer = "Diag";
         diag.approved_definition->sha256.clear();

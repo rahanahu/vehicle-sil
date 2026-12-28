@@ -796,6 +796,13 @@ public:
                                     "this server does not support individual peer control");
             }
             control_grpc::StartPeerRequest req;
+            const bool local_authorized = request->has_local_definition() &&
+                auth_.allows_local_peer(call.who, options_.gui_operator, options_.run, context->client_metadata());
+            if (request->has_local_definition() && !local_authorized)
+            {
+                audit(call, what, "refused (local peer definition)");
+                return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "cannot start a local peer definition");
+            }
             std::string parse_error;
             if (!detail::from_proto(*request, req, options_.max_writes_per_request, kMaxWriteTargetStringBytes,
                                     &parse_error))
@@ -813,6 +820,7 @@ public:
                                      ? options_.max_wait
                                      : std::min(options_.max_wait, std::chrono::milliseconds(request->timeout_ms()));
             PeerOpContext op_ctx;
+            op_ctx.local_peer_authorized = local_authorized;
             op_ctx.deadline = std::chrono::steady_clock::now() + timeout;
             op_ctx.is_cancelled = [context, this] {
                 return context->IsCancelled() || stopping_.load(std::memory_order_acquire);

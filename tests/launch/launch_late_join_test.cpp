@@ -476,7 +476,7 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                     "failed revalidation should leave no slot");
             launch::PeerControlStartRequest start{"Diag", {}};
             start.approved_definition = launch::PeerControlStartRequest::ApprovedDefinition{
-                req.unregistered_peer_path, *req.expected_peer_sha256, req.explicit_assignments};
+                req.unregistered_peer_path, *req.expected_peer_sha256, req.explicit_assignments, true};
             const auto submit = [&] {
                 return endpoint.ops->start_peer(start, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(30s)});
             };
