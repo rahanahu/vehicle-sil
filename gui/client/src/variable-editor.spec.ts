@@ -34,16 +34,63 @@ const SCHEMA = [
   }),
 ];
 
+const BRAKE_SCHEMA = [makeVarDef('enabled', { type: 'bool' })];
+
+type PeerSpec = {
+  name: string;
+  connected: boolean;
+  incarnation?: string;
+  connection_id?: number;
+  variables?: ReturnType<typeof makeVarDef>[];
+};
+
 const runningState = RUNNING_STATE;
 const variablesSummary = (state = 'ready', connected = true) =>
   makeVariablesSummary([{ name: 'Engine', connected, variables: SCHEMA }], state);
+const peersVariablesSummary = (peers: readonly PeerSpec[], state = 'ready') => ({
+  state,
+  reason: null,
+  initial: { state: 'ready' },
+  peers: peers.map((p) => ({
+    name: p.name,
+    connected: p.connected,
+    step0_eligible: true,
+    ...(p.incarnation !== undefined ? { incarnation: p.incarnation } : {}),
+    ...(p.connection_id !== undefined ? { connection_id: p.connection_id } : {}),
+    variables: p.variables ?? (p.name === 'Brake' ? BRAKE_SCHEMA : SCHEMA),
+  })),
+  peers_omitted: 0,
+  variables_omitted: 0,
+  operations: [],
+  operations_from_seq: 0,
+  operations_open_omitted: 0,
+});
 const hello = (runId = 1, launcherState: object = runningState) =>
   makeVarHello(
     makeVarSession(runId, { launcher_state: launcherState, variables: variablesSummary('ready') }),
   );
+const helloPeers = (peers: readonly PeerSpec[], runId = 1) =>
+  makeVarHello(
+    makeVarSession(runId, {
+      launcher_state: runningState,
+      variables: peersVariablesSummary(peers),
+    }),
+  );
+const variablesPeers = (peers: readonly PeerSpec[], runId = 1) => ({
+  type: 'variables',
+  run_id: String(runId),
+  variables: peersVariablesSummary(peers),
+});
 const synced = (runId = 1) => makeSynced(runId);
 const values = (sampleMs: number, map: Record<string, number | boolean>, runId = 1) =>
   makeValuesMsg(1, sampleMs, false, { Engine: { sample_ms: sampleMs, values: map } }, runId);
+const peerValues = (
+  sampleMs: number,
+  peerName: string,
+  map: Record<string, number | boolean>,
+  runId = 1,
+) =>
+  makeValuesMsg(1, sampleMs, false, { [peerName]: { sample_ms: sampleMs, values: map } }, runId);
 const operation = (seq: number, state: string, done: boolean, runId = 1) =>
   makeOperationMsg(seq, state, done, { applied_at_ms: state === 'applied' ? 20 : null }, runId);
 
@@ -407,5 +454,458 @@ describe('createVariableEditor', () => {
     expect(editor.state.get().view.write_status).toMatchObject({ kind: 'applied' });
 
     editor.close();
+  });
+
+  it('clears Boolean readback awaiting and its timer on direct peer generation replacement without disconnect', async () => {
+    await deliver(
+      helloPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 },
+      ]),
+      synced(1),
+    );
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    expect(editor.write(true)).toBe(true);
+    const req1 = http.expectOne('api/write');
+    expect(req1.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+    });
+    req1.flush({ run_id: '1', operation: 1 });
+    await deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 20 }, 1, 'Brake'));
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+      view: { value: false, write_status: { kind: 'applied' } },
+    });
+
+    // Direct generation switch (brk-1 -> brk-2) without an intervening disconnect clears awaiting immediately.
+    await deliver(
+      variablesPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
+      ]),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: null,
+      waiting: false,
+      canWrite: true,
+      view: { value: null, write_status: { kind: 'idle' }, problem: null },
+    });
+
+    await deliver(peerValues(20, 'Brake', { enabled: false }));
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'idle' }, problem: null },
+    });
+
+    // Next write on brk-2 is accepted and its readback timer is unaffected by the cancelled brk-1 timer.
+    expect(editor.write(true)).toBe(true);
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+    await deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+      view: { value: false, write_status: { kind: 'applied' } },
+    });
+
+    await deliver(peerValues(30, 'Brake', { enabled: true }));
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied' } },
+    });
+
+    editor.close();
+  });
+
+  it('clears pending Boolean requested state when old invalid settlement is hidden across direct peer replacement', async () => {
+    await deliver(
+      helloPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 },
+      ]),
+      synced(1),
+    );
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    expect(editor.write(true)).toBe(true);
+    const req1 = http.expectOne('api/write');
+    expect(req1.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+    });
+    req1.flush({ run_id: '1', operation: 1 });
+
+    // Direct generation switch hides the old stale-target invalid settlement on read.
+    await deliver(
+      variablesPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
+      ]),
+    );
+    await deliver(
+      makeOperationMsg(
+        1,
+        'invalid',
+        true,
+        { reason: 'target connection changed', applied_writes: 0 },
+        1,
+        'Brake',
+      ),
+      peerValues(20, 'Brake', { enabled: false }),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'idle' }, problem: null },
+    });
+
+    // A new-generation false write must not inherit brk-1's leaked requested=true into awaiting.
+    const brk2Write = front.variable('Brake.enabled').write(false);
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: false } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+    await deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'));
+    await brk2Write;
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'applied' }, problem: null },
+    });
+
+    // Next editor write on brk-2 succeeds cleanly.
+    expect(editor.write(true)).toBe(true);
+    const req3 = http.expectOne('api/write');
+    expect(req3.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req3.flush({ run_id: '1', operation: 3 });
+    await deliver(makeOperationMsg(3, 'applied', true, { applied_at_ms: 40 }, 1, 'Brake'));
+    editor.close();
+  });
+
+  it('clears Boolean readback wait when a peer disconnects before reconnecting on a new generation', async () => {
+    await deliver(
+      helloPeers([{ name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 }]),
+      synced(1),
+    );
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    expect(editor.write(true)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 20 }, 1, 'Brake'));
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    await deliver(variablesPeers([{ name: 'Brake', connected: false }]));
+    expect(editor.state.get()).toMatchObject({ waiting: false, canWrite: false });
+
+    await deliver(
+      variablesPeers([{ name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 }]),
+      peerValues(20, 'Brake', { enabled: false }),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'idle' } },
+    });
+
+    expect(editor.write(true)).toBe(true);
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+    await deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'));
+    editor.close();
+  });
+
+  it('preserves Boolean readback and requested state across same-generation reconnects, temporary incarnation omission, and unrelated peer restarts until normal readback arrives', async () => {
+    await deliver(
+      helloPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 },
+      ]),
+      synced(1),
+    );
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    // Case 1: awaiting survives temporary incarnation omission and same-generation connection_id change.
+    expect(editor.write(true)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 20 }, 1, 'Brake'));
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    await deliver(
+      variablesPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, connection_id: 2 },
+      ]),
+    );
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    await deliver(
+      variablesPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-2', connection_id: 5 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 3 },
+      ]),
+      peerValues(20, 'Brake', { enabled: false }),
+    );
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    // Same-generation normal readback clears awaiting before the 500 ms timeout.
+    await deliver(peerValues(30, 'Brake', { enabled: true }));
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied' } },
+    });
+
+    // Case 2: queued requested also survives temporary omission and same-generation connection_id change.
+    expect(editor.write(false)).toBe(true);
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: false } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 3 } },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+
+    await deliver(
+      variablesPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-2', connection_id: 5 },
+        { name: 'Brake', connected: true, connection_id: 3 },
+      ]),
+    );
+    await deliver(
+      variablesPeers([
+        { name: 'Engine', connected: true, incarnation: 'eng-3', connection_id: 6 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 4 },
+      ]),
+      makeOperationMsg(2, 'applied', true, { applied_at_ms: 40 }, 1, 'Brake'),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: true,
+      canWrite: false,
+      view: { value: true, write_status: { kind: 'applied' } },
+    });
+
+    await deliver(peerValues(40, 'Brake', { enabled: false }));
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'applied' } },
+    });
+
+    editor.close();
+  });
+
+  it('does not reuse a superseded Boolean request when an earlier subscriber writes the same value on direct peer replacement', async () => {
+    await deliver(
+      helloPeers([{ name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 }]),
+      synced(1),
+    );
+
+    const earlyWrites: Promise<unknown>[] = [];
+    const stopEarly = getLowClient(front).variables.state.subscribe((vars) => {
+      const brake = vars.peers.find((p) => p.name === 'Brake');
+      if (brake?.incarnation === 'brk-2' && earlyWrites.length === 0) {
+        earlyWrites.push(front.variable('Brake.enabled').write(true));
+      }
+    });
+
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    // Hold old true request pending on brk-1.
+    expect(editor.write(true)).toBe(true);
+    const req1 = http.expectOne('api/write');
+    expect(req1.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+    });
+    req1.flush({ run_id: '1', operation: 1 });
+
+    // Direct generation switch triggers the earlier subscriber to write the same value (true) on brk-2
+    // before the editor's own subscription runs.
+    await deliver(
+      variablesPeers([{ name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 }]),
+    );
+    expect(earlyWrites).toHaveLength(1);
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+
+    await deliver(
+      peerValues(20, 'Brake', { enabled: false }),
+      makeOperationMsg(
+        1,
+        'invalid',
+        true,
+        { reason: 'target connection changed', applied_writes: 0 },
+        1,
+        'Brake',
+      ),
+      makeOperationMsg(2, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'),
+    );
+    await earlyWrites[0];
+
+    // Even though brk-2 applied the visually identical value true, brk-1's old requested=true must not be reused.
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'applied' }, problem: null },
+    });
+
+    expect(editor.write(false)).toBe(true);
+    const req3 = http.expectOne('api/write');
+    expect(req3.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: false } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req3.flush({ run_id: '1', operation: 3 });
+    await deliver(makeOperationMsg(3, 'applied', true, { applied_at_ms: 40 }, 1, 'Brake'));
+
+    stopEarly();
+    editor.close();
+  });
+
+  it('accepts an immediate editor.write() from an earlier subscriber on direct peer replacement while old awaiting was active', async () => {
+    await deliver(
+      helloPeers([{ name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 }]),
+      synced(1),
+    );
+
+    const earlyResults: boolean[] = [];
+    let editorRef: ReturnType<typeof createVariableEditor> | null = null;
+    const stopEarly = getLowClient(front).variables.state.subscribe((vars) => {
+      const brake = vars.peers.find((p) => p.name === 'Brake');
+      if (brake?.incarnation === 'brk-2' && earlyResults.length === 0 && editorRef !== null) {
+        earlyResults.push(editorRef.write(true));
+      }
+    });
+
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    editorRef = editor;
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    expect(editor.write(true)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 20 }, 1, 'Brake'));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    // Earlier subscriber invokes editor.write(true) directly on brk-2 before editor's subscription fires.
+    await deliver(
+      variablesPeers([{ name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 }]),
+    );
+    expect(earlyResults).toEqual([true]);
+    const req2 = http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req2.flush({ run_id: '1', operation: 2 });
+
+    await deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'));
+    // Past brk-1's original 500 ms deadline, brk-2's fresh readback wait remains active until brk-2 reports true.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    await deliver(peerValues(30, 'Brake', { enabled: true }));
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied' } },
+    });
+
+    stopEarly();
+    editor.close();
+  });
+
+  it('cancels Boolean readback timer and ignores late notifications after close()', async () => {
+    await deliver(
+      helloPeers([{ name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 }]),
+      synced(1),
+    );
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    expect(editor.write(true)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 20 }, 1, 'Brake'));
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+
+    const seenAfterClose: unknown[] = [];
+    const stop = editor.state.subscribe((s) => seenAfterClose.push(s));
+    editor.close();
+    const countAtClose = seenAfterClose.length;
+
+    expect(editor.state.get()).toMatchObject({ waiting: false, canWrite: false });
+    expect(editor.write(false)).toBe(false);
+    http.expectNone('api/write');
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await deliver(
+      variablesPeers([{ name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 }]),
+      peerValues(20, 'Brake', { enabled: true }),
+    );
+    expect(seenAfterClose).toHaveLength(countAtClose);
+    expect(editor.state.get()).toMatchObject({ waiting: false, canWrite: false });
+
+    stop();
   });
 });
