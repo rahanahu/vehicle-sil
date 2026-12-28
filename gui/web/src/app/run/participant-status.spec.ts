@@ -2,6 +2,7 @@ import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import { BATCH_MS, type ParticipantView } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
@@ -344,6 +345,43 @@ describe('ParticipantStatus peer controls', () => {
   let fixture: ComponentFixture<PeerControlHost>;
   let streamSeq: number;
 
+  function makeCheckParticipant(
+    name: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      name,
+      line: 1,
+      required: true,
+      enabled: true,
+      manual: false,
+      step_ms: 10,
+      status: 'ok',
+      variables: [],
+      control: null,
+      role: 'ecu',
+      describe: true,
+      command: [`/ecu/${name.toLowerCase()}`],
+      ...overrides,
+    };
+  }
+
+  function makeCheck(participants: Record<string, unknown>[]): Record<string, unknown> {
+    return {
+      vehicle_sil_check: 2,
+      file: 'sim.yaml',
+      result: 'passed',
+      errors: 0,
+      warnings: 0,
+      notes: 0,
+      stop_at_ms: null,
+      participants,
+      networks: [],
+      findings: [],
+      scenario: null,
+    };
+  }
+
   function makeHello(
     runId: string,
     peers: { name: string; connected: boolean; incarnation?: string; connection_id?: number }[],
@@ -351,6 +389,8 @@ describe('ParticipantStatus peer controls', () => {
       instance?: string;
       launcherState?: Record<string, unknown>;
       scenario?: Record<string, unknown> | null;
+      check?: Record<string, unknown> | null;
+      participants?: Record<string, unknown>[];
     } = {},
   ) {
     const allowed = {
@@ -389,16 +429,22 @@ describe('ParticipantStatus peer controls', () => {
         intent: {},
         variables: makeVarsPayload(peers),
         ...(options.scenario !== undefined ? { scenario: options.scenario } : {}),
+        ...(options.check !== undefined ? { check: options.check } : {}),
+        ...(options.participants !== undefined ? { participants: options.participants } : {}),
       },
     };
   }
 
-  async function deliver(...messages: Record<string, unknown>[]): Promise<void> {
+  async function deliverWithoutRender(...messages: Record<string, unknown>[]): Promise<void> {
     const sock = fake.last();
     for (const msg of messages) {
       sock.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
     }
     await vi.advanceTimersByTimeAsync(BATCH_MS);
+  }
+
+  async function deliver(...messages: Record<string, unknown>[]): Promise<void> {
+    await deliverWithoutRender(...messages);
     fixture.detectChanges();
     await fixture.whenStable();
   }
@@ -772,5 +818,563 @@ describe('ParticipantStatus peer controls', () => {
     await vi.advanceTimersByTimeAsync(0);
     fixture.detectChanges();
     expect(btn.getAttribute('aria-disabled')).not.toBe('true');
+  });
+
+  it('keeps busy state and 504 unknown / 409 refused diagnostics visible while starting/joined precedes live variables without enabling a new Start', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
+    ]);
+    await deliver(makeHello('1', []), { type: 'synced', run_id: '1', last_seq: 1 });
+
+    // Trigger Start POST while Brake is not in variables.peers yet.
+    const btn = toggleButton('Brake')!;
+    expect(btn.getAttribute('data-action')).toBe('start');
+    btn.click();
+    fixture.detectChanges();
+    const firstReq = http.expectOne('api/runs/1/peers/start');
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    expect(btn.textContent?.trim()).toBe('起動中…');
+
+    // Launcher reports starting, then joined, BEFORE variables.peers connects Brake.
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'starting', controlLink: null }),
+    ]);
+    fixture.detectChanges();
+    expect(toggleButton('Brake')).not.toBeNull();
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
+    expect(toggleButton('Brake')?.textContent?.trim()).toBe('起動中…');
+    toggleButton('Brake')!.click();
+    http.verify();
+
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'joined', controlLink: null }),
+    ]);
+    fixture.detectChanges();
+    expect(toggleButton('Brake')).not.toBeNull();
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
+
+    // Start POST fails with 504 (unknown outcome) while still joined without live variables:
+    // diagnostic must stay visible and a new Start must NOT be enabled.
+    firstReq.flush(
+      {
+        error: {
+          code: 'peer-start-timeout',
+          message: 'peer start timed out',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('none');
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
+    expect(modeSelect('Brake')).toBeNull();
+    expect(peerNote('Brake')?.getAttribute('data-outcome')).toBe('unknown');
+    expect(peerNote('Brake')?.textContent).toContain('成否不明:');
+    expect(peerNote('Brake')?.textContent).toContain('peer start timed out');
+    toggleButton('Brake')!.click();
+    http.verify();
+
+    // Process exits -> Start re-enables; next Start hits 409 while starting precedes live variables.
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
+    ]);
+    fixture.detectChanges();
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('start');
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).not.toBe('true');
+
+    toggleButton('Brake')!.click();
+    fixture.detectChanges();
+    const secondReq = http.expectOne('api/runs/1/peers/start');
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'starting', controlLink: null }),
+    ]);
+    fixture.detectChanges();
+    secondReq.flush(
+      { error: { code: 'already-active', message: 'Brake already starting' } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('none');
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
+    expect(peerNote('Brake')?.getAttribute('data-outcome')).toBe('refused');
+    expect(peerNote('Brake')?.textContent).toContain('Brake already starting');
+    expect(peerNote('Brake')?.textContent).not.toContain('成否不明:');
+    toggleButton('Brake')!.click();
+    http.verify();
+
+    // Live variables arrive -> transitions cleanly to pinned Stop.
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'joined', controlLink: link('connected', { variables: 2 }) }),
+    ]);
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: true, incarnation: 'inc-3', connection_id: 9 },
+      ]),
+    });
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).not.toBe('true');
+    toggleButton('Brake')!.click();
+    fixture.detectChanges();
+    const stopReq = http.expectOne('api/runs/1/peers/stop');
+    expect(stopReq.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Brake', incarnation: 'inc-3', connection_id: 9 },
+    });
+    stopReq.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 9,
+      incarnation: 'inc-3',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('offers Start for defined enabled:false standby ECUs with positive check evidence, excludes known ineligible roles, and surfaces 409 refusal for indistinguishable control:null entries', async () => {
+    const check = makeCheck([
+      makeCheckParticipant('Engine'),
+      makeCheckParticipant('Standby', { enabled: false, status: 'disabled' }),
+      makeCheckParticipant('DisabledNoEvidence', {
+        enabled: false,
+        status: 'disabled',
+        describe: false,
+      }),
+      makeCheckParticipant('VariantExcluded'),
+      makeCheckParticipant('ManualEcu', { manual: true }),
+      makeCheckParticipant('BridgePeer', { role: 'bridge' }),
+      makeCheckParticipant('TestPeer', { role: 'test' }),
+      makeCheckParticipant('NoDescEcu', { describe: false }),
+      makeCheckParticipant('EmptyCmdEcu', { command: [] }),
+      makeCheckParticipant('FailedEcu', { status: 'failed' }),
+      makeCheckParticipant('SkippedEcu', { status: 'skipped' }),
+    ]);
+
+    fixture.componentInstance.participants.set([
+      participant('Engine', { controlLink: link('connected', { variables: 2 }) }),
+      participant('Standby', { state: 'disabled', pid: null, controlLink: null }),
+      participant('DisabledNoCheck', { state: 'disabled', pid: null, controlLink: null }),
+      participant('DisabledNoEvidence', { state: 'disabled', pid: null, controlLink: null }),
+      participant('VariantExcluded', { state: 'ended', controlLink: null }),
+      participant('ManualEcu', { state: 'manual', pid: null, manual: true, commandLine: '/m' }),
+      participant('BridgePeer', { state: 'joined', controlLink: null }),
+      participant('TestPeer', { state: 'joined', controlLink: null }),
+      participant('NoDescEcu', { state: 'joined', controlLink: null }),
+      participant('EmptyCmdEcu', { state: 'ended', controlLink: null }),
+      participant('FailedEcu', { state: 'failed', controlLink: null }),
+      participant('SkippedEcu', { state: 'not_started', controlLink: null }),
+    ]);
+
+    await deliver(
+      makeHello(
+        '1',
+        [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }],
+        {
+          check,
+        },
+      ),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('Standby')?.getAttribute('data-action')).toBe('start');
+    expect(toggleButton('Standby')?.getAttribute('aria-disabled')).not.toBe('true');
+    expect(modeSelect('Standby')).not.toBeNull();
+    expect(toggleButton('VariantExcluded')?.getAttribute('data-action')).toBe('start');
+
+    // Ineligible roles and disabled entries without positive check evidence remain hidden.
+    for (const hidden of [
+      'DisabledNoCheck',
+      'DisabledNoEvidence',
+      'ManualEcu',
+      'BridgePeer',
+      'TestPeer',
+      'NoDescEcu',
+      'EmptyCmdEcu',
+      'FailedEcu',
+      'SkippedEcu',
+    ]) {
+      expect(toggleButton(hidden), `expected no toggle for ${hidden}`).toBeNull();
+    }
+
+    // Starting the defined standby ECU dispatches Start and transitions to pinned Stop when live.
+    toggleButton('Standby')!.click();
+    fixture.detectChanges();
+    const standbyReq = http.expectOne('api/runs/1/peers/start');
+    expect(standbyReq.request.body).toEqual({ instance: 'inst-1', peer: 'Standby' });
+    standbyReq.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Standby',
+      connection_id: 4,
+      incarnation: 'sb-1',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Standby', connected: true, incarnation: 'sb-1', connection_id: 4 },
+      ]),
+    });
+    expect(toggleButton('Standby')?.getAttribute('data-action')).toBe('stop');
+
+    // Indistinguishable control:null entry surfaces server 409 refusal with 0 retries, and next valid op works.
+    toggleButton('VariantExcluded')!.click();
+    fixture.detectChanges();
+    http
+      .expectOne('api/runs/1/peers/start')
+      .flush(
+        { error: { code: 'ineligible-peer', message: 'excluded by active variant' } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+    expect(peerNote('VariantExcluded')?.getAttribute('data-outcome')).toBe('refused');
+    expect(peerNote('VariantExcluded')?.textContent).toContain('excluded by active variant');
+    http.verify();
+
+    toggleButton('Engine')!.click();
+    fixture.detectChanges();
+    const stopEngine = http.expectOne('api/runs/1/peers/stop');
+    expect(stopEngine.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Engine', incarnation: 'eng-1', connection_id: 1 },
+    });
+    stopEngine.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Engine',
+      connection_id: 1,
+      incarnation: 'eng-1',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('keeps held presses valid across unrelated updates while discarding pre-render round-trips and tracker busy round-trips, then accepting the next fresh operation', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', stopRequested: true }),
+      participant('Engine', { controlLink: link('connected', { variables: 1 }) }),
+    ]);
+    await deliver(
+      makeHello('1', [
+        { name: 'Brake', connected: false },
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+      ]),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    const brakeBtn = toggleButton('Brake')!;
+
+    // 1. Unrelated peer update (Engine disconnects) while holding pointer on Brake -> Brake click succeeds.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
+    );
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: false },
+        { name: 'Engine', connected: false },
+      ]),
+    });
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
+    );
+    const req1 = http.expectOne('api/runs/1/peers/start');
+    expect(req1.request.body).toEqual({ instance: 'inst-1', peer: 'Brake' });
+    req1.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 2,
+      incarnation: 'inc-1',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+
+    // 2. Unrelated peer update (Engine reconnects) while holding Space on Brake -> Brake click succeeds.
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: false },
+        { name: 'Engine', connected: true, incarnation: 'eng-2', connection_id: 3 },
+      ]),
+    });
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    const req2 = http.expectOne('api/runs/1/peers/start');
+    req2.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 3,
+      incarnation: 'inc-1b',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+
+    // 3. Pre-render round-trip on same Run: Start -> connected -> Start (pointer + Space both discarded).
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 2, bubbles: true }),
+    );
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 },
+      ]),
+    });
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([{ name: 'Brake', connected: false }]),
+    });
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 2, bubbles: true }),
+    );
+    http.verify();
+
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: true, incarnation: 'inc-3', connection_id: 6 },
+      ]),
+    });
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([{ name: 'Brake', connected: false }]),
+    });
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+
+    // Fresh Start press after round-trip succeeds.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
+    );
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
+    );
+    const freshStart = http.expectOne('api/runs/1/peers/start');
+    freshStart.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 8,
+      incarnation: 'inc-4',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 4. Pre-render round-trip on same Run: Stop (inc-4/8) -> scenario-running -> same Stop (pointer + Space).
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Brake', connected: true, incarnation: 'inc-4', connection_id: 8 },
+      ]),
+    });
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 4, bubbles: true }),
+    );
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: makeLauncherState(
+        2,
+        { scenario: true },
+        { write: refusalAllowed('scenario-running', 'scenario is running') },
+      ),
+    });
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: makeLauncherState(3),
+    });
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 4, bubbles: true }),
+    );
+    http.verify();
+
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: makeLauncherState(
+        4,
+        { scenario: true },
+        { write: refusalAllowed('scenario-running', 'scenario is running') },
+      ),
+    });
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: makeLauncherState(5),
+    });
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+
+    // Fresh Space press after scenario round-trip sends pinned Stop to inc-4/8.
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    const freshStop = http.expectOne('api/runs/1/peers/stop');
+    expect(freshStop.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Brake', incarnation: 'inc-4', connection_id: 8 },
+    });
+    freshStop.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 8,
+      incarnation: 'inc-4',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 5. Tracker own busy round-trip (idle -> starting -> idle) while pointer is held -> old release discarded.
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([{ name: 'Brake', connected: false }]),
+    });
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 5, bubbles: true }),
+    );
+    const comp = fixture.debugElement.query(By.directive(ParticipantStatus))
+      .componentInstance as unknown as { onTogglePeer(peer: string): void };
+    comp.onTogglePeer('Brake');
+    const busyReq = http.expectOne('api/runs/1/peers/start');
+    busyReq.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 9,
+      incarnation: 'inc-5',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 5, bubbles: true }),
+    );
+    http.verify();
+
+    // Fresh press after tracker busy round-trip succeeds.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 6, bubbles: true }),
+    );
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 6, bubbles: true }),
+    );
+    const afterBusyReq = http.expectOne('api/runs/1/peers/start');
+    afterBusyReq.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 10,
+      incarnation: 'inc-6',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 6. Pre-render WS session.participants round-trip (ended -> starting -> ended) discards held press.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 7, bubbles: true }),
+    );
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: { event: 'participant', seq: 30, t_ms: 300, name: 'Brake', state: 'starting', pid: 9 },
+    });
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: {
+        event: 'participant',
+        seq: 31,
+        t_ms: 310,
+        name: 'Brake',
+        state: 'ended',
+        exit_code: 0,
+      },
+    });
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 7, bubbles: true }),
+    );
+    http.verify();
+
+    // Fresh press after session.participants round-trip succeeds.
+    brakeBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 8, bubbles: true }),
+    );
+    brakeBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 8, bubbles: true }),
+    );
+    const afterPartRoundTrip = http.expectOne('api/runs/1/peers/start');
+    afterPartRoundTrip.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 11,
+      incarnation: 'inc-7',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it('preserves mode and explicit inputs across same-Run reconnect but clears them on Run switch', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'ended', stopRequested: true }),
+    ]);
+    await deliver(makeHello('1', [{ name: 'Brake', connected: false }]), {
+      type: 'synced',
+      run_id: '1',
+      last_seq: 1,
+    });
+
+    const select = modeSelect('Brake')!;
+    select.value = 'explicit';
+    select.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    const input = explicitInput('Brake')!;
+    input.value = 'voltage=22';
+    input.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+
+    // Same-Run disconnect + reconnect preserves mode and explicit input text.
+    fake.last().close();
+    await vi.advanceTimersByTimeAsync(2000);
+    fake.last().open();
+    await deliver(makeHello('1', [{ name: 'Brake', connected: false }]), {
+      type: 'synced',
+      run_id: '1',
+      last_seq: 2,
+    });
+    expect(modeSelect('Brake')?.value).toBe('explicit');
+    expect(explicitInput('Brake')?.value).toBe('voltage=22');
+
+    // True Run switch clears mode and explicit input text back to default reset.
+    await deliver(makeHello('2', [{ name: 'Brake', connected: false }]), {
+      type: 'synced',
+      run_id: '2',
+      last_seq: 1,
+    });
+    expect(modeSelect('Brake')?.value).toBe('reset');
+    expect(explicitInput('Brake')).toBeNull();
   });
 });

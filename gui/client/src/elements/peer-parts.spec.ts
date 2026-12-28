@@ -438,4 +438,222 @@ describe('<vsil-peer-controls>', () => {
       }),
     );
   });
+
+  it('auto-enumerates defined enabled:false standby ECUs without reviving ineligible entries across sources, and guards launching-before-live', async () => {
+    const front = fakeFront();
+    const checkParticipant = (name: string, extra: Record<string, unknown> = {}) => {
+      const raw = {
+        name,
+        enabled: true,
+        manual: false,
+        role: 'ecu',
+        status: 'ok',
+        describe: true,
+        command: [`/ecu/${name.toLowerCase()}`],
+        control: null,
+        ...extra,
+      };
+      return {
+        name,
+        line: 1,
+        required: true,
+        enabled: raw.enabled,
+        manual: raw.manual,
+        step_ms: 10,
+        status: raw.status,
+        variables: [],
+        control: null,
+        role: raw.role,
+        raw,
+      };
+    };
+    const partView = (name: string, extra: Record<string, unknown> = {}) => ({
+      name,
+      state: 'joined',
+      required: true,
+      pid: 1,
+      exitCode: null,
+      signal: null,
+      failure: null,
+      message: null,
+      stopRequested: false,
+      omittedFields: [],
+      controlLink: null,
+      manual: false,
+      commandLine: null,
+      workingDirectory: null,
+      environment: {},
+      ...extra,
+    });
+
+    const check = {
+      file: 'sim.yaml',
+      result: 'passed',
+      errors: 0,
+      warnings: 0,
+      notes: 0,
+      stop_at_ms: null,
+      participants: [
+        checkParticipant('Engine'),
+        checkParticipant('Standby', { enabled: false, status: 'disabled' }),
+        checkParticipant('DisabledNoEvidence', {
+          enabled: false,
+          status: 'disabled',
+          describe: false,
+        }),
+        checkParticipant('ManualEcu', { manual: true }),
+        checkParticipant('BridgePeer', { role: 'bridge' }),
+        checkParticipant('TestPeer', { role: 'test' }),
+        checkParticipant('NoDescEcu', { describe: false }),
+        checkParticipant('EmptyCmdEcu', { command: [] }),
+        checkParticipant('FailedEcu', { status: 'failed' }),
+        checkParticipant('SkippedEcu', { status: 'skipped' }),
+      ],
+      networks: [],
+      findings: [],
+      scenario: null,
+      raw: {},
+    };
+
+    const setSessionParticipants = (participants: readonly Record<string, unknown>[]) => {
+      front.cells.status.patch({
+        link: 'online',
+        run: 'running',
+        run_id: '1',
+        target: { instance: 'inst-1', run_id: '1' },
+      });
+      front.cells.session.set({
+        id: '1',
+        state: 'running',
+        launcher: {
+          running: true,
+          mode: 'cold',
+          processAlive: true,
+          exitCode: null,
+          signal: null,
+          silentSeconds: null,
+        },
+        participants,
+        check,
+        stopRequests: 0,
+        result: null,
+        lastCommand: null,
+        launcherState: { paused: false, paused_at_ns: null, time_epoch: 1, holding: false },
+      } as unknown as SessionView);
+    };
+
+    const initialParticipants = [
+      partView('Engine'),
+      partView('Standby', { state: 'disabled', pid: null }),
+      partView('DisabledNoCheck', { state: 'disabled', pid: null }),
+      partView('DisabledNoEvidence', { state: 'disabled', pid: null }),
+      partView('ManualEcu', { state: 'manual', pid: null, manual: true }),
+      partView('BridgePeer'),
+      partView('TestPeer'),
+      partView('NoDescEcu'),
+      partView('EmptyCmdEcu', { state: 'ended' }),
+      partView('FailedEcu', { state: 'failed' }),
+      partView('SkippedEcu', { state: 'not_started' }),
+      partView('NoAgent', {
+        controlLink: { state: 'not_offered', variables: null, version: null, late_messages: null },
+      }),
+    ];
+    setSessionParticipants(initialParticipants);
+    // Deliberately include SimulationController and BridgePeer in live peers too:
+    // neither may be revived by the variables.peers loop.
+    setLivePeers(front, [
+      {
+        name: 'SimulationController',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'sim-1',
+        connection_id: 1,
+        variables: [],
+      },
+      {
+        name: 'BridgePeer',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'br-1',
+        connection_id: 2,
+        variables: [],
+      },
+      {
+        name: 'Engine',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'eng-1',
+        connection_id: 3,
+        variables: [],
+      },
+    ]);
+
+    const el = document.createElement('vsil-peer-controls');
+    scope(front).append(el);
+    await settle();
+
+    const rowPeers = [...el.querySelectorAll<HTMLLIElement>('li.vsil-peer-row')].map(
+      (li) => li.dataset['peer'],
+    );
+    expect(rowPeers).toEqual(['Engine', 'Standby']);
+
+    const standbyRow = el.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Standby"]')!;
+    const standbyBtn = standbyRow.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    expect(standbyBtn.textContent).toBe('Start');
+    expect(standbyBtn.disabled).toBe(false);
+
+    // Trigger Start on Standby; participant transitions to starting before live variables arrive,
+    // and POST fails with 504 (unknown) -> diagnostic stays visible and new Start stays disabled.
+    const startDef = deferred<PeerStartResult>();
+    front.spies.startPeer.mockImplementationOnce(() => startDef.promise);
+    standbyBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+    expect(front.spies.startPeer).toHaveBeenCalledWith('Standby', {
+      target: { instance: 'inst-1', run_id: '1' },
+    });
+
+    setSessionParticipants(
+      initialParticipants.map((p) => (p.name === 'Standby' ? { ...p, state: 'starting' } : p)),
+    );
+    startDef.reject(new ActionError('peer-start-timeout', 'peer start timed out', 'unknown'));
+    await settle();
+    expect(standbyRow.querySelector('.vsil-note')!.textContent).toContain('Outcome unknown:');
+    expect(standbyRow.querySelector('.vsil-note')!.textContent).toContain('peer start timed out');
+    expect(standbyBtn.disabled).toBe(true);
+    expect(standbyBtn.dataset['action']).toBe('none');
+    standbyBtn.click();
+    await settle();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+
+    // Live variables arrive for Standby -> flips to pinned Stop and succeeds.
+    setLivePeers(front, [
+      {
+        name: 'Engine',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'eng-1',
+        connection_id: 3,
+        variables: [],
+      },
+      {
+        name: 'Standby',
+        connected: true,
+        step0_eligible: true,
+        incarnation: 'sb-1',
+        connection_id: 4,
+        variables: [],
+      },
+    ]);
+    await settle();
+    expect(standbyBtn.disabled).toBe(false);
+    expect(standbyBtn.textContent).toBe('Stop');
+    standbyBtn.click();
+    await settle();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
+    expect(front.spies.stopPeer).toHaveBeenCalledWith('Standby', {
+      target: { instance: 'inst-1', run_id: '1' },
+      peerTarget: { incarnation: 'sb-1', connection_id: 4 },
+    });
+  });
 });

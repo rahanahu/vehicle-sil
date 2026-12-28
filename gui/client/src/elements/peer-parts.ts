@@ -5,6 +5,7 @@ import { tryGetLowClient } from '../front-low';
 import {
   ActionError,
   watch,
+  type CheckParticipant,
   type Front,
   type PeerStartOptions,
   type Reason,
@@ -29,28 +30,90 @@ function isRunActive(run: string): boolean {
   return run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
 }
 
+function rawRecordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function isIneligibleCheckParticipant(cp: CheckParticipant): boolean {
+  if (cp.name === 'SimulationController') return true;
+  if (cp.manual) return true;
+  if (cp.role === 'bridge' || cp.role === 'test') return true;
+  if (cp.status === 'failed' || cp.status === 'skipped') return true;
+  const raw = rawRecordOf(cp.raw);
+  if (raw?.['describe'] === false) return true;
+  if (Array.isArray(raw?.['command']) && raw['command'].length === 0) return true;
+  return false;
+}
+
+function isPositiveStandbyCheckParticipant(cp: CheckParticipant): boolean {
+  if (!cp.name || cp.name === 'SimulationController') return false;
+  if (cp.enabled !== false || cp.status !== 'disabled') return false;
+  if (cp.manual || cp.role !== 'ecu') return false;
+  const raw = rawRecordOf(cp.raw);
+  if (raw?.['describe'] !== true) return false;
+  const cmd = raw['command'];
+  return (
+    Array.isArray(cmd) &&
+    cmd.length > 0 &&
+    cmd.every((word) => typeof word === 'string' && word.length > 0)
+  );
+}
+
+const UNCONTROLLABLE_LINK_STATES: ReadonlySet<string> = new Set([
+  'not_offered',
+  'none',
+  'version_mismatch',
+]);
+
 function collectPeerNames(client: Front, filterPeer: string | null): string[] {
   if (filterPeer) return [filterPeer];
   const seen = new Set<string>();
   const out: string[] = [];
-  const add = (name: string | null | undefined) => {
-    if (!name || seen.has(name)) return;
+  const low = tryGetLowClient(client);
+  const session = low?.session.session.get();
+  const checkByName = new Map<string, CheckParticipant>();
+  for (const cp of session?.check?.participants ?? []) {
+    if (cp.name) checkByName.set(cp.name, cp);
+  }
+  const participantByName = new Map((session?.participants ?? []).map((p) => [p.name, p] as const));
+  const isExcluded = (name: string, inLivePeers: boolean): boolean => {
+    if (name === 'SimulationController') return true;
+    const part = participantByName.get(name);
+    if (part?.manual) return true;
+    const cp = checkByName.get(name);
+    if (cp) {
+      if (isIneligibleCheckParticipant(cp)) return true;
+      if (cp.enabled === false || cp.status === 'disabled') {
+        return !isPositiveStandbyCheckParticipant(cp);
+      }
+    } else if (part?.state === 'disabled') {
+      return true;
+    }
+    if (
+      !inLivePeers &&
+      part?.controlLink &&
+      UNCONTROLLABLE_LINK_STATES.has(part.controlLink.state)
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const add = (name: string | null | undefined, inLivePeers: boolean) => {
+    if (!name || seen.has(name) || isExcluded(name, inLivePeers)) return;
     seen.add(name);
     out.push(name);
   };
-  const low = tryGetLowClient(client);
   for (const p of low?.variables.state.get().peers ?? client.peers?.get() ?? []) {
-    add(p.name);
+    add(p.name, true);
   }
-  const session = low?.session.session.get();
   if (session) {
     for (const p of session.participants) {
-      if (p.state !== 'disabled') add(p.name);
+      add(p.name, false);
     }
-    for (const p of session.check?.participants ?? []) {
-      if (p.enabled !== false && p.status !== 'disabled' && p.status !== 'skipped') {
-        add(p.name);
-      }
+    for (const cp of session.check?.participants ?? []) {
+      add(cp.name, false);
     }
   }
   return out;
@@ -230,6 +293,14 @@ export class VsilPeerControlsElement extends Part {
       return null;
     };
 
+    const isLaunchingBeforeLive = (peerName: string): boolean => {
+      if (peerMap().get(peerName)?.connected === true) return false;
+      const part = low?.session.session
+        .get()
+        ?.participants.find((entry) => entry.name === peerName);
+      return part !== undefined && (part.state === 'starting' || part.state === 'joined');
+    };
+
     const currentOpFor = (peerName: string): 'start' | 'stop' | null => {
       if (globalBlockReason() !== null) return null;
       if (opTracker.isBusy(peerName)) return null;
@@ -237,6 +308,7 @@ export class VsilPeerControlsElement extends Part {
       if (entry?.connected) {
         return entry.incarnation && entry.connection_id && entry.connection_id >= 1 ? 'stop' : null;
       }
+      if (isLaunchingBeforeLive(peerName)) return null;
       return 'start';
     };
 
@@ -413,16 +485,24 @@ export class VsilPeerControlsElement extends Part {
         }
         const entry = peers.get(name);
         const connected = entry?.connected === true;
+        const launchingBeforeLive = isLaunchingBeforeLive(name);
         const opState = opTracker.get(name);
         const canAct = blocked === null && !opState.busy && currentOpFor(name) !== null;
 
-        row.li.dataset['state'] = connected ? 'connected' : 'stopped';
+        row.li.dataset['state'] = connected
+          ? 'connected'
+          : launchingBeforeLive
+            ? 'starting'
+            : 'stopped';
         row.li.dataset['op'] = opState.phase;
-        row.stateEl.textContent = phaseStatusText(connected, opState.phase);
+        row.stateEl.textContent =
+          launchingBeforeLive && opState.phase === 'idle'
+            ? uiText('peer-starting')
+            : phaseStatusText(connected, opState.phase);
         row.button.textContent = connected
           ? this.text('label-stop', uiText('stop'))
           : this.text('label-start', uiText('start'));
-        row.button.dataset['action'] = connected ? 'stop' : 'start';
+        row.button.dataset['action'] = connected ? 'stop' : launchingBeforeLive ? 'none' : 'start';
         row.button.disabled = !canAct;
         row.button.setAttribute('aria-disabled', String(!canAct));
 
@@ -432,7 +512,7 @@ export class VsilPeerControlsElement extends Part {
           row.modeSelect.options[1]!.textContent = uiText('peer-mode-keep');
           row.modeSelect.options[2]!.textContent = uiText('peer-mode-explicit');
         }
-        const disableInputs = connected || blocked !== null || opState.busy;
+        const disableInputs = connected || launchingBeforeLive || blocked !== null || opState.busy;
         row.modeSelect.disabled = disableInputs;
         row.explicitInput.disabled = disableInputs;
         row.explicitInput.hidden = row.modeSelect.value !== 'explicit';
