@@ -1,6 +1,7 @@
 // Pure, synchronous decision core for LaunchDraft (zero timers, zero Promises, zero Front, zero DOM).
 // Owns atomic field invalidation, file/scenario confirmation, free-run exclusion, mutual-exclusion rules,
 // real-time lock derivation, and canonical check/start request synthesis.
+import { parseXlTargetValue, sameXlExpectation, validateXlExpectation } from './front-outside';
 import { assertParameterMeta, parameterMetaFromCheck, parseStagedParameters } from './front-staged';
 import {
   ActionError,
@@ -8,6 +9,7 @@ import {
   type Intent,
   type Reason,
   type StagedParameterInput,
+  type XlExpectation,
 } from './front-types';
 import type {
   AfterScenario,
@@ -90,6 +92,8 @@ export interface LaunchDraftSelection {
   readonly late_tolerance_ms: number | null;
   readonly strict: boolean;
   readonly connect: Readonly<Record<string, string>>;
+  /** Explicit Vector XL 4-tuple pins bound to `connect` entries on the active file (omitted from `POST api/check`). */
+  readonly expect_xl: Readonly<Record<string, XlExpectation>>;
   readonly time_policy: Open<'realtime' | 'free'> | null;
   readonly freeRun: boolean;
   /** Step-0 ECU `role: parameter` writes (distinct from scenario `params`). */
@@ -133,8 +137,14 @@ export interface LaunchDraftPatch {
   readonly late_tolerance_ms?: number | null | undefined;
   readonly strict?: boolean | undefined;
   readonly connect?: Readonly<Record<string, string>> | undefined;
+  readonly expect_xl?: Readonly<Record<string, XlExpectation>> | undefined;
   readonly time_policy?: Open<'realtime' | 'free'> | null | undefined;
   readonly freeRun?: boolean | undefined;
+}
+
+/** Optional explicit Vector XL pin passed to `LaunchDraft.setConnect()`. */
+export interface SetConnectOptions {
+  readonly expect_xl?: XlExpectation | null | undefined;
 }
 
 /** Discriminated action union accepted by `reduceLaunchDraft()`. */
@@ -144,7 +154,12 @@ export type LaunchDraftAction =
   | { readonly type: 'clear-file-scoped' }
   | { readonly type: 'update'; readonly patch: LaunchDraftPatch }
   | { readonly type: 'set-free-run'; readonly enabled: boolean }
-  | { readonly type: 'set-connect'; readonly network: string; readonly target: string | 'none' }
+  | {
+      readonly type: 'set-connect';
+      readonly network: string;
+      readonly target: string | 'none';
+      readonly expect_xl?: XlExpectation | null | undefined;
+    }
   | { readonly type: 'stage-parameters'; readonly writes: StagedParameterInput }
   | {
       readonly type: 'clear-staged-parameters';
@@ -237,6 +252,7 @@ export interface CanonicalCheckRequest {
 export interface CanonicalStartRequest {
   readonly file: string;
   readonly intent: Intent;
+  readonly expect_xl?: Readonly<Record<string, XlExpectation>>;
   readonly parameters?: readonly StagedParameterEntry[];
   readonly key: string;
 }
@@ -296,6 +312,7 @@ export const FILE_SCOPED_FIELDS = [
   'manual',
   'record',
   'connect',
+  'expect_xl',
   'parameters',
 ] as const;
 
@@ -327,6 +344,7 @@ export const DEFAULT_LAUNCH_DRAFT_SELECTION: LaunchDraftSelection = Object.freez
   late_tolerance_ms: null,
   strict: false,
   connect: Object.freeze({}),
+  expect_xl: Object.freeze({}),
   time_policy: null,
   freeRun: false,
   parameters: Object.freeze([]),
@@ -391,6 +409,50 @@ function normalizeConnect(
   return count === 0 ? DEFAULT_LAUNCH_DRAFT_SELECTION.connect : Object.freeze(out);
 }
 
+function normalizeExpectXl(
+  raw: Readonly<Record<string, XlExpectation>>,
+  connect: Readonly<Record<string, string>>,
+): Readonly<Record<string, XlExpectation>> {
+  if (!isObject(raw)) {
+    throw new ActionError('invalid-argument', 'expect_xl must be an object', 'refused');
+  }
+  const keys = Object.keys(raw).sort();
+  const out: Record<string, XlExpectation> = {};
+  let count = 0;
+  for (const key of keys) {
+    if (key.length === 0) {
+      throw new ActionError(
+        'invalid-argument',
+        'expect_xl network keys must be non-empty',
+        'refused',
+      );
+    }
+    const validated = validateXlExpectation(raw[key]);
+    if (validated === null) {
+      throw new ActionError(
+        'invalid-argument',
+        `expect_xl['${key}'] must be a 4-tuple of uint32 integers`,
+        'refused',
+      );
+    }
+    const target = connect[key];
+    if (target === undefined || parseXlTargetValue(target) === null) continue;
+    out[key] = validated;
+    count += 1;
+  }
+  return count === 0 ? DEFAULT_LAUNCH_DRAFT_SELECTION.expect_xl : Object.freeze(out);
+}
+
+function sameExpectXlMap(
+  a: Readonly<Record<string, XlExpectation>>,
+  b: Readonly<Record<string, XlExpectation>>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((k) => Object.hasOwn(b, k) && sameXlExpectation(a[k]!, b[k]!));
+}
+
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
@@ -444,6 +506,7 @@ function sameSelection(a: LaunchDraftSelection, b: LaunchDraftSelection): boolea
     Object.is(a.late_tolerance_ms, b.late_tolerance_ms) &&
     a.strict === b.strict &&
     sameRecord(a.connect, b.connect) &&
+    sameExpectXlMap(a.expect_xl, b.expect_xl) &&
     a.time_policy === b.time_policy &&
     a.freeRun === b.freeRun &&
     sameStagedParameters(a.parameters, b.parameters)
@@ -585,16 +648,47 @@ export function reduceLaunchDraft(
         throw new ActionError('invalid-argument', 'network must be a non-empty string', 'refused');
       }
       const copy: Record<string, string> = { ...prevSelection.connect };
+      const expectCopy: Record<string, XlExpectation> = { ...prevSelection.expect_xl };
       if (action.target === 'none' || action.target.length === 0) {
         delete copy[action.network];
+        delete expectCopy[action.network];
       } else {
         copy[action.network] = action.target;
+        if (action.expect_xl !== undefined && action.expect_xl !== null) {
+          if (parseXlTargetValue(action.target) === null) {
+            throw new ActionError(
+              'invalid-argument',
+              `expect_xl requires a Vector XL target (virtual:<n> or physical:<n>), got '${action.target}'`,
+              'refused',
+            );
+          }
+          const validated = validateXlExpectation(action.expect_xl);
+          if (validated === null) {
+            throw new ActionError(
+              'invalid-argument',
+              `expect_xl['${action.network}'] must be a 4-tuple of uint32 integers`,
+              'refused',
+            );
+          }
+          expectCopy[action.network] = validated;
+        } else {
+          // Changing or rewriting a target without an explicit new XL pin must never retain an old pin.
+          delete expectCopy[action.network];
+        }
       }
       const normalized = normalizeConnect(copy);
-      if (sameRecord(prevSelection.connect, normalized)) {
+      const normalizedExpect = normalizeExpectXl(expectCopy, normalized);
+      if (
+        sameRecord(prevSelection.connect, normalized) &&
+        sameExpectXlMap(prevSelection.expect_xl, normalizedExpect)
+      ) {
         return { state, changed: false, fileChanged: false };
       }
-      nextSelection = Object.freeze({ ...prevSelection, connect: normalized });
+      nextSelection = Object.freeze({
+        ...prevSelection,
+        connect: normalized,
+        expect_xl: normalizedExpect,
+      });
       break;
     }
     case 'stage-parameters': {
@@ -756,6 +850,29 @@ export function reduceLaunchDraft(
         afterScenario = scenario === null ? 'stop' : patch.after_scenario!;
       }
 
+      const nextConnect =
+        'connect' in patch && patch.connect !== undefined
+          ? normalizeConnect(patch.connect)
+          : prevSelection.connect;
+      const nextExpectXl = (() => {
+        if ('expect_xl' in patch && patch.expect_xl !== undefined) {
+          return normalizeExpectXl(patch.expect_xl, nextConnect);
+        }
+        if ('connect' in patch && patch.connect !== undefined) {
+          const retained: Record<string, XlExpectation> = {};
+          for (const [net, pin] of Object.entries(prevSelection.expect_xl)) {
+            if (
+              Object.hasOwn(nextConnect, net) &&
+              nextConnect[net] === prevSelection.connect[net]
+            ) {
+              retained[net] = pin;
+            }
+          }
+          return normalizeExpectXl(retained, nextConnect);
+        }
+        return prevSelection.expect_xl;
+      })();
+
       const candidateSelection: LaunchDraftSelection = Object.freeze({
         file: prevSelection.file,
         variant,
@@ -808,10 +925,8 @@ export function reduceLaunchDraft(
           'strict' in patch && patch.strict !== undefined
             ? Boolean(patch.strict)
             : prevSelection.strict,
-        connect:
-          'connect' in patch && patch.connect !== undefined
-            ? normalizeConnect(patch.connect)
-            : prevSelection.connect,
+        connect: nextConnect,
+        expect_xl: nextExpectXl,
         time_policy:
           'time_policy' in patch && patch.time_policy !== undefined
             ? patch.time_policy
@@ -1302,12 +1417,15 @@ export function buildCanonicalLaunchRequest(
   const checkRequest: CanonicalCheckRequest | null =
     canBuildCheck && key !== null ? Object.freeze({ file: fileEval.file!, intent, key }) : null;
 
+  const activeExpectXl = normalizeExpectXl(selection.expect_xl, selection.connect);
+  const hasExpectXl = Object.keys(activeExpectXl).length > 0;
   const startRefusal = blockingReasons[0] ?? null;
   const startRequest: CanonicalStartRequest | null =
     checkRequest !== null && startRefusal === null
       ? Object.freeze({
           file: checkRequest.file,
           intent: checkRequest.intent,
+          ...(hasExpectXl ? { expect_xl: activeExpectXl } : {}),
           ...(!hasActiveScenario && selection.parameters.length > 0
             ? { parameters: selection.parameters }
             : {}),

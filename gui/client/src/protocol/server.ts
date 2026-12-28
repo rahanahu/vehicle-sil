@@ -143,6 +143,7 @@ export type {
   WriteAnswer,
   WriteScalarValue,
   WriteTargetRef,
+  XlExpectation,
 } from './server-http';
 
 export {

@@ -215,6 +215,52 @@ describe('OutsideChoice', () => {
     expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
   });
 
+  it('pins Vector XL 4-tuple on explicit choice in Angular LaunchDraft and reverts on re-list serial change without backfill', async () => {
+    fixture.componentInstance.check.set(checkWith([network('CAN1', 'can')]));
+    await fixture.whenStable();
+    fake.connections
+      .mockResolvedValueOnce([
+        {
+          value: 'virtual:1',
+          label: 'virtual:1',
+          detail: 'SN 10',
+          usable: true,
+          reason: null,
+          backend: 'xl',
+          xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          value: 'virtual:1',
+          label: 'virtual:1',
+          detail: 'SN 23',
+          usable: true,
+          reason: null,
+          backend: 'xl',
+          xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 23, 0] },
+        },
+      ]);
+
+    const select = part('CAN1')!.querySelector('select')!;
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    await vi.waitFor(() =>
+      expect(select.querySelector('option[value="virtual:1"]')).not.toBeNull(),
+    );
+
+    select.value = 'virtual:1';
+    select.dispatchEvent(new Event('change'));
+    expect(draft.get().selection.connect).toEqual({ CAN1: 'virtual:1' });
+    expect(draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 10, 0] });
+
+    // Re-opening after serial changed reverts to SIL Kit only (no backfill)
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    await vi.waitFor(() => expect(select.value).toBe('none'));
+    expect(draft.get().selection.connect).toEqual({});
+    expect(draft.get().selection.expect_xl).toEqual({});
+  });
+
   it('surfaces unusable target remediation commands in wrappable code blocks', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();

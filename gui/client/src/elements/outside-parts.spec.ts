@@ -799,6 +799,79 @@ describe('<vsil-connect>', () => {
     );
   }
 
+  it('pins Vector XL 4-tuple on explicit selection, reverts on changed serial without backfill, and disables unverified XL options', async () => {
+    const front = fakeFront();
+    const xl10: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 10',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      },
+      {
+        backend: 'xl',
+        value: 'virtual:2',
+        label: 'virtual:2',
+        detail: 'corrupt',
+        usable: true,
+        reason: null,
+      },
+    ];
+    const xl23: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 23',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 23, 0] },
+      },
+    ];
+    front.spies.connections.mockResolvedValueOnce(xl10).mockResolvedValueOnce(xl23);
+    const part = await mount('vsil-connect', front, { network: 'CAN1' });
+    const select = part.querySelector('select')!;
+
+    await open(select);
+    expect(select.querySelector<HTMLOptionElement>('option[value="virtual:1"]')?.disabled).toBe(
+      false,
+    );
+    expect(select.querySelector<HTMLOptionElement>('option[value="virtual:2"]')?.disabled).toBe(
+      true,
+    );
+
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'virtual:1' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 10, 0] });
+
+    // Re-list with changed serial=23 reverts to SIL Kit only instead of backfilling
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await open(select);
+    expect(select.value).toBe('none');
+    expect(scope(front).draft.get().selection.connect).toEqual({});
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({});
+    expect(part.dataset['reverted']).toBe('virtual:1');
+
+    // Explicit re-selection picks up serial=23
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 23, 0] });
+    expect(part.dataset['reverted']).toBeUndefined();
+
+    // Disconnect/reconnect resets `opened` so target-not-listed does not silently auto-relist
+    front.cells.status.patch({ link: 'offline' });
+    front.cells.status.patch({ link: 'online' });
+    front.spies.connections.mockClear();
+    front.spies.check.mockRejectedValueOnce(
+      new ActionError('target-not-listed', 'list it again.', 'refused'),
+    );
+    scope(front).draft.update({ time_policy: 'free' });
+    await settleCheck();
+    expect(front.spies.connections).not.toHaveBeenCalled();
+  });
+
   it('does not re-fetch when clicking an open select to close it, and re-fetches fresh candidates on reopen (PR-8 Path A)', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce([
