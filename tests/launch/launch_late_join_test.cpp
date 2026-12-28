@@ -822,12 +822,74 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 // After peer start finishes: next dynamic scenario is accepted again, and global Stop
                 // remains allowed while that dynamic scenario is running.
                 apply_time_cmd(dctx.controls, runner::Command::make("pause"), "dynamic exclusion: pause #2");
-                eventually([&] { return dctx.controls.time().wait_paused(200ms).has_value(); },
-                           "dynamic exclusion: wait paused #2");
-                dyn.command_id = 3;
-                const runner::Command dyn2 = dctx.controls.submit_dynamic_scenario(dyn, "api");
+                std::optional<SimTime> paused_at;
+                eventually(
+                    [&] {
+                        paused_at = dctx.controls.time().wait_paused(200ms);
+                        return paused_at.has_value();
+                    },
+                    "dynamic exclusion: wait paused #2");
+
+                control::SubscriptionOptions dyn2_sub_opts;
+                dyn2_sub_opts.peers = {"A"};
+                dyn2_sub_opts.values = false;
+                dyn2_sub_opts.events = false;
+                dyn2_sub_opts.operations = true;
+                auto dyn2_sub = h->subscribe(std::move(dyn2_sub_opts));
+
+                runner::DynamicScenarioRequest dyn2_req;
+                dyn2_req.command_id = 3;
+                dyn2_req.yaml = "vehicle_sil_scenario: 2\n"
+                                "steps:\n"
+                                "  - set: { A.u: 17 }\n"
+                                "  - at_ms: 20\n"
+                                "    expect: { A.u: 17 }\n";
+                const runner::Command dyn2 = dctx.controls.submit_dynamic_scenario(dyn2_req, "api");
                 require(dyn2.accepted, "dynamic scenario #2 after peer op refused: " + dyn2.reason + " " + dyn2.message);
                 require(dctx.controls.state().scenario, "dynamic scenario #2 must be running before global stop");
+
+                // Synchronize on dynamic scenario #2's own unique write (distinct value A.u=17 and
+                // scheduled strictly after pause #2) being queued by A before issuing global Stop.
+                bool dyn2_write_queued = false;
+                const auto dyn2_deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+                while (!dyn2_write_queued && std::chrono::steady_clock::now() < dyn2_deadline)
+                {
+                    for (const control::Update& upd : dyn2_sub->poll(0, 50ms))
+                    {
+                        const auto* op_upd = std::get_if<control::OperationUpdate>(&upd);
+                        if (op_upd == nullptr)
+                        {
+                            continue;
+                        }
+                        const control::OperationResult& op = op_upd->operation;
+                        if (op.request.client != runner::kScenarioClient || !op.request.at.has_value() ||
+                            *op.request.at <= *paused_at || op.request.writes.size() != 1)
+                        {
+                            continue;
+                        }
+                        const control::PeerWrite& w = op.request.writes[0];
+                        if (w.peer != "A" || w.name != "u" || w.value != control::Value{std::int64_t{17}})
+                        {
+                            continue;
+                        }
+                        require(op.targets.size() == 1 && op.targets[0].peer == "A",
+                                "dynamic scenario #2 write must target only A");
+                        const control::TargetStatus st = op.targets[0].status;
+                        if (st == control::TargetStatus::Queued)
+                        {
+                            dyn2_write_queued = true;
+                            break;
+                        }
+                        require(!control::is_final(st),
+                                "dynamic scenario #2 unique write settled unexpectedly before global stop: " +
+                                    op.targets[0].reason);
+                    }
+                }
+                dyn2_sub->close();
+                require(dyn2_write_queued,
+                        "timed out waiting for dynamic scenario #2 unique write (A.u=17) to be queued");
+                require(dctx.controls.state().scenario,
+                        "dynamic scenario #2 must still be running after its initial write is queued");
 
                 dctx.stop();
             },
@@ -836,6 +898,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 "global stop during dynamic scenario must interrupt the run cleanly: " + report.message());
         require(report.result() == launch::RunResult::Incomplete,
                 "stopping during an active dynamic scenario must end Incomplete, got: " + report.message());
+        require(report.run->scenario.dynamic_results.size() == 2 &&
+                    report.run->scenario.dynamic_results[0].result.status == scenario::ScenarioStatus::Passed &&
+                    report.run->scenario.dynamic_results[1].result.status == scenario::ScenarioStatus::Incomplete,
+                "dynamic scenario #1 must be Passed and #2 must be Incomplete: " + report.message());
     }
 
     // (c) Unregistered initial individual Diag -> stop Diag -> same-name restart Diag -> steps cleanly.
