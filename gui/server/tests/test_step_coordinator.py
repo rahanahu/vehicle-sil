@@ -1082,19 +1082,21 @@ def test_step_and_read_timeout_504_and_shutdown_clean_exit() -> None:
                 src.read_operation_gate = None
 
             # 3. Active step + begin_shutdown() wakes immediately with 503 shutting-down well within 1.0s
-            async with accepted_step(ms=100, epoch=3, timeout_ms=60_000) as sh_task:
-                await _wait_for(
-                    lambda: sh_task.done() or (coord.active_step is not None and coord.active_step.stage == "wait-pause")
-                )
-                assert not sh_task.done(), sh_task.result()
-                async with asyncio.timeout(1.0):
-                    assert env.server.runs.begin_shutdown() is True
-                    sh_code, sh_err = await sh_task
-            assert sh_code == 503 and sh_err["error"]["code"] == "shutting-down", (sh_code, sh_err)
-            assert sh_err["error"]["detail"]["mutated"] is True
-            assert sh_err["error"]["detail"]["phase"] == "wait-pause"
-            assert env.server.runs.step_coord.active_step is None
-            await fake_run.finish()
+            try:
+                async with accepted_step(ms=100, epoch=3, timeout_ms=60_000) as sh_task:
+                    await _wait_for(
+                        lambda: sh_task.done() or (coord.active_step is not None and coord.active_step.stage == "wait-pause")
+                    )
+                    assert not sh_task.done(), sh_task.result()
+                    async with asyncio.timeout(1.0):
+                        assert env.server.runs.begin_shutdown() is True
+                        sh_code, sh_err = await sh_task
+                assert sh_code == 503 and sh_err["error"]["code"] == "shutting-down", (sh_code, sh_err)
+                assert sh_err["error"]["detail"]["mutated"] is True
+                assert sh_err["error"]["detail"]["phase"] == "wait-pause"
+                assert env.server.runs.step_coord.active_step is None
+            finally:
+                await fake_run.finish()
 
     asyncio.run(scenario())
 
