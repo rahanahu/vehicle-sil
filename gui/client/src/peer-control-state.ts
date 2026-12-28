@@ -61,39 +61,24 @@ interface ActiveSlot {
   runTarget: RunTarget | null;
   linkEpoch: number;
   expectedTarget: WriteTargetRef | null;
-  /** Exact `${incarnation}\0${connection_id}` identities observed on WS during this active `starting` request only. */
-  observedTargets: Set<string> | null;
-  /** Highest `connection_id` observed on WS for this peer during this active `starting` request only. */
-  maxObservedConnectionId: number;
+  /** Highest `(connection_id, incarnation)` observed on WS for this peer during this active `starting` request only. */
+  latestObservedTarget: WriteTargetRef | null;
   /** True when the pinned stop target was already observed gone on WS during this active `stopping` request. */
   sawTargetGone: boolean;
   problem: PeerOpProblem | null;
   generation: number;
 }
 
-const MAX_INFLIGHT_OBSERVED_TARGETS = 64;
-
-function peerTargetKey(target: WriteTargetRef): string {
-  return `${target.incarnation}\u0000${target.connection_id}`;
-}
-
 function isTargetObservedOrSuperseded(
-  live: WriteTargetRef | null,
+  observed: WriteTargetRef | null,
   expected: WriteTargetRef,
-  observedTargets: ReadonlySet<string> | null,
-  maxObservedConnectionId: number,
 ): boolean {
-  if (
-    live !== null &&
-    ((live.incarnation === expected.incarnation && live.connection_id === expected.connection_id) ||
-      live.connection_id > expected.connection_id)
-  ) {
-    return true;
-  }
-  if (observedTargets !== null && observedTargets.has(peerTargetKey(expected))) {
-    return true;
-  }
-  return maxObservedConnectionId > expected.connection_id;
+  if (observed === null) return false;
+  if (observed.connection_id > expected.connection_id) return true;
+  return (
+    observed.connection_id === expected.connection_id &&
+    observed.incarnation === expected.incarnation
+  );
 }
 
 const IDLE_STATE: PeerOpState = Object.freeze({
@@ -220,8 +205,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         runTarget: null,
         linkEpoch: currentLinkEpoch(),
         expectedTarget: null,
-        observedTargets: null,
-        maxObservedConnectionId: 0,
+        latestObservedTarget: null,
         sawTargetGone: false,
         problem: null,
         generation: runGeneration,
@@ -233,8 +217,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
 
   const resetInFlightTracking = (slot: ActiveSlot): void => {
     slot.expectedTarget = null;
-    slot.observedTargets = null;
-    slot.maxObservedConnectionId = 0;
+    slot.latestObservedTarget = null;
     slot.sawTargetGone = false;
   };
 
@@ -277,13 +260,12 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       if (slot.phase === 'starting') {
         if (linkOk && slot.linkEpoch === linkEpoch && sameRunTarget(slot.runTarget, target)) {
           const live = capturePeerTarget(peers, peer);
-          if (live !== null) {
-            if (slot.observedTargets && slot.observedTargets.size < MAX_INFLIGHT_OBSERVED_TARGETS) {
-              slot.observedTargets.add(peerTargetKey(live));
-            }
-            if (live.connection_id > slot.maxObservedConnectionId) {
-              slot.maxObservedConnectionId = live.connection_id;
-            }
+          if (
+            live !== null &&
+            (slot.latestObservedTarget === null ||
+              live.connection_id >= slot.latestObservedTarget.connection_id)
+          ) {
+            slot.latestObservedTarget = copyWriteTargetRef(live);
           }
         }
       } else if (slot.phase === 'stopping') {
@@ -300,12 +282,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         const confirmed =
           slot.expectedTarget === null
             ? live !== null
-            : isTargetObservedOrSuperseded(
-                live,
-                slot.expectedTarget,
-                slot.observedTargets,
-                slot.maxObservedConnectionId,
-              );
+            : isTargetObservedOrSuperseded(live, slot.expectedTarget);
         if (
           !linkOk ||
           slot.linkEpoch !== linkEpoch ||
@@ -376,8 +353,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.runTarget = targetCopy;
       slot.linkEpoch = linkEpoch;
       slot.expectedTarget = null;
-      slot.observedTargets = new Set<string>();
-      slot.maxObservedConnectionId = 0;
+      slot.latestObservedTarget = null;
       slot.sawTargetGone = false;
       slot.problem = null;
       slot.generation = gen;
@@ -399,20 +375,16 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           currentLinkEpoch() === linkEpoch &&
           sameRunTarget(currentRunTarget(), targetCopy);
         const live = capturePeerTarget(currentPeers(), peer);
-        const alreadyObserved = isTargetObservedOrSuperseded(
-          live,
-          expected,
-          slot.observedTargets,
-          slot.maxObservedConnectionId,
-        );
+        const alreadyObserved =
+          isTargetObservedOrSuperseded(live, expected) ||
+          isTargetObservedOrSuperseded(slot.latestObservedTarget, expected);
         if (!stillSameContext || alreadyObserved) {
           slot.phase = 'idle';
           resetInFlightTracking(slot);
         } else {
           slot.phase = 'confirming-start';
           slot.expectedTarget = expected;
-          slot.observedTargets = null;
-          slot.maxObservedConnectionId = 0;
+          slot.latestObservedTarget = null;
         }
         slot.problem = null;
         emit();
@@ -446,8 +418,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.runTarget = targetCopy;
       slot.linkEpoch = linkEpoch;
       slot.expectedTarget = pinnedPeer;
-      slot.observedTargets = null;
-      slot.maxObservedConnectionId = 0;
+      slot.latestObservedTarget = null;
       slot.sawTargetGone = false;
       slot.problem = null;
       slot.generation = gen;

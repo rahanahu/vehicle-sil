@@ -16,6 +16,7 @@ function makePeersVars(
   peers: Array<{
     name: string;
     connected: boolean;
+    step0_eligible?: boolean;
     incarnation?: string;
     connection_id?: number;
     variables?: Array<Record<string, unknown>>;
@@ -36,7 +37,7 @@ function makePeersVars(
       peers: peers.map((p) => ({
         name: p.name,
         connected: p.connected,
-        step0_eligible: true,
+        step0_eligible: p.step0_eligible ?? true,
         ...(p.incarnation !== undefined ? { incarnation: p.incarnation } : {}),
         ...(p.connection_id !== undefined ? { connection_id: p.connection_id } : {}),
         variables: p.variables ?? [
@@ -668,6 +669,138 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       incarnation: 'inc-7',
     });
     await s3;
+    expect(tracker.get('Brake').phase).toBe('idle');
+    tracker.close();
+  });
+
+  it('tracks single max (connection_id, incarnation) without cap at 64/65+ transitions, rejects same-cid mismatched incarnation, and unlocks after row disappearance', async () => {
+    const rig = await h.running();
+    await rig.deliver(makePeersVars([]));
+    const tracker = createPeerOpTracker(rig.front);
+    const target = rig.front.status.get().target!;
+
+    // 1. Exact 65-item counterexample: initial [], A Start held, i=1..65 Brake (step0_eligible=false,
+    //    connection_id=100+i, incarnation=i===65?'new':'old') connect -> disconnect sequentially, [],
+    //    HTTP 200 new/165 arrives late, +60s elapsed -> unlocked and next Start dispatches (1 request).
+    const start65 = tracker.start('Brake', target);
+    const req65 = rig.http.expectOne('api/runs/1/peers/start');
+    for (let i = 1; i <= 65; i += 1) {
+      await rig.deliver(
+        makePeersVars([
+          {
+            name: 'Brake',
+            connected: true,
+            step0_eligible: false,
+            connection_id: 100 + i,
+            incarnation: i === 65 ? 'new' : 'old',
+          },
+        ]),
+      );
+      await rig.deliver(
+        makePeersVars([{ name: 'Brake', connected: false, step0_eligible: false }]),
+      );
+    }
+    await rig.deliver(makePeersVars([]));
+
+    req65.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 165,
+      incarnation: 'new',
+    });
+    await start65;
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const followUp65 = tracker.start('Brake', target);
+    const followReq65 = rig.http.expectOne('api/runs/1/peers/start');
+    expect(tracker.get('Brake').phase).toBe('starting');
+
+    // 2. Exact 64-boundary: 64 transitions ending at new64/264 + row disappearance -> unlocks cleanly.
+    for (let i = 1; i <= 64; i += 1) {
+      await rig.deliver(
+        makePeersVars([
+          {
+            name: 'Brake',
+            connected: true,
+            step0_eligible: false,
+            connection_id: 200 + i,
+            incarnation: i === 64 ? 'new64' : 'old64',
+          },
+        ]),
+      );
+      await rig.deliver(
+        makePeersVars([{ name: 'Brake', connected: false, step0_eligible: false }]),
+      );
+    }
+    await rig.deliver(makePeersVars([]));
+    followReq65.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 264,
+      incarnation: 'new64',
+    });
+    await followUp65;
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 3. Old-only (70 transitions with cid 301..370, all 'old') must NOT unlock expected new/371
+    //    AND equal connection_id with mismatched incarnation (old/370 vs new/370) must NOT unlock.
+    const startOldOnly = tracker.start('Brake', target);
+    const reqOldOnly = rig.http.expectOne('api/runs/1/peers/start');
+    for (let i = 1; i <= 70; i += 1) {
+      await rig.deliver(
+        makePeersVars([
+          {
+            name: 'Brake',
+            connected: true,
+            step0_eligible: false,
+            connection_id: 300 + i,
+            incarnation: 'old',
+          },
+        ]),
+      );
+      await rig.deliver(makePeersVars([]));
+    }
+    reqOldOnly.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 370,
+      incarnation: 'new-mismatch',
+    });
+    await startOldOnly;
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
+    // Equal connection_id with wrong incarnation in confirming-start still stays locked;
+    // strictly greater successor (371) unlocks cleanly.
+    await rig.deliver(
+      makePeersVars([
+        {
+          name: 'Brake',
+          connected: true,
+          step0_eligible: false,
+          connection_id: 370,
+          incarnation: 'old',
+        },
+      ]),
+    );
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+
+    await rig.deliver(
+      makePeersVars([
+        {
+          name: 'Brake',
+          connected: true,
+          step0_eligible: false,
+          connection_id: 371,
+          incarnation: 'successor',
+        },
+      ]),
+    );
     expect(tracker.get('Brake').phase).toBe('idle');
     tracker.close();
   });
