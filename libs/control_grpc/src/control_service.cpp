@@ -295,7 +295,8 @@ public:
         }
         try
         {
-            return (!options_.write_refusal || !options_.write_refusal()) && options_.local_peer_start_available();
+            return (!options_.write_refusal || !options_.write_refusal()) &&
+                   options_.local_peer_start_available() && !stopping_.load();
         }
         catch (...)
         {

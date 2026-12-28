@@ -2841,6 +2841,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         auto detach_fut = std::async(std::launch::async, [&] { ops->detach(); });
         CHECK(detach_fut.wait_for(scaled_timeout(5s)) == std::future_status::ready);
         detach_fut.get();
+        CHECK(!local_peer_start_available(*ops));
 
         CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
         CHECK(!controls->peer_op_busy());
@@ -2970,6 +2971,17 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         auto occupants = std::make_shared<ActiveOccupantsTable>(2);
         auto ops = make_launch_peer_control_ops(base_ctx, *controls, occupants, prep_opts);
 
+        CHECK(local_peer_start_available(*ops));
+        auto fixed_registry = base_ctx;
+        fixed_registry.run_fixed_config.registry_uri = "silkit://127.0.0.1:8500";
+        CHECK(!local_peer_start_available(*make_launch_peer_control_ops(fixed_registry, *controls, occupants)));
+        ActiveOccupant bridge;
+        bridge.effective_participant.role = ParticipantRole::Bridge;
+        occupants->set(1, bridge);
+        CHECK(!local_peer_start_available(*ops));
+        occupants->clear(1);
+        CHECK(local_peer_start_available(*ops));
+
         // 3a. Submit start_peer with short timeout while nobody consumes RunControls pending op.
         {
             PeerControlStartRequest req;
@@ -2982,6 +2994,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
             CHECK(controls->peer_op_busy());
         }
 
+        CHECK(!local_peer_start_available(*ops));
         // 3b. While busy, a second start_peer fails fast with peer-op-busy and 0 extra describes.
         {
             PeerControlStartRequest req;
@@ -3030,6 +3043,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         RunControlsAccess::finish_peer_op(*controls);
         CHECK(!controls->peer_op_busy());
 
+        CHECK(local_peer_start_available(*ops));
         // 3d. Next start_peer succeeds when RunWatch consumes and completes it.
         auto start_fut = std::async(std::launch::async, [&] {
             PeerControlStartRequest req;
@@ -3579,6 +3593,7 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
         occupants->set(3, b2.occupant);
 
         auto ops = make_launch_peer_control_ops(mid_ctx, *controls, occupants);
+        CHECK(!local_peer_start_available(*ops));
 
         const auto run_before_spawn_with_mutation = [&](auto mutate_before_reval) -> runner::PeerStartRevalidation {
             auto start_fut = std::async(std::launch::async, [&] {

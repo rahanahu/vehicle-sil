@@ -371,6 +371,10 @@ struct MidRunPeerContext
 /// RunPlan settings (allow_scenarios, sample_every_step_all, member flag, or recorded timeline var).
 [[nodiscard]] bool should_sample_every_step_for_peer(const MidRunPeerContext& ctx, std::string_view peer_name);
 
+/// True only for live Launch operations on a Run eligible for a local CAN peer.
+/// This snapshot reserves nothing. Start still validates the selected definition and buses.
+[[nodiscard]] bool local_peer_start_available(const PeerControlOps& ops);
+
 /// Builds thread-safe PeerControlOps bridging ControlEndpoint StartPeer/StopPeer RPCs to
 /// prepare_mid_run_individual_start(), RunControls::request_peer_start()/request_peer_stop(),
 /// and ActiveOccupantsTable. Holds `context` and `occupants` via shared_ptr and gates every

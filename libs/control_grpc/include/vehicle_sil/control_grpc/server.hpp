@@ -608,7 +608,8 @@ struct ServerOptions
     /// so is Stop (a simulation can always be ended).
     std::optional<ObserveOnly> observe_only{};
     /// Optional dynamic refusal checked for Effect::Write RPCs (Write, ForgetPeer) before reaching
-    /// the hub. Evaluated under the caller's own synchronization; empty permits the write.
+    /// the hub, and for eligible Ping calls before checking local peer availability.
+    /// Evaluated under the caller's own synchronization; empty permits the write.
     std::function<std::optional<WriteRefusal>()> write_refusal{};
     /// The ID of the run the server belongs to: an opaque string of printable ASCII without spaces,
     /// at most 128 bytes (std::invalid_argument otherwise). When empty, ControlServer generates
@@ -640,7 +641,8 @@ struct ServerOptions
     /// Empty means no designation. This is never a bearer token.
     std::string gui_operator{};
     /// Optional read-only availability check for Ping. Leave unset unless this
-    /// backend supports local definitions. StartPeer always checks admission anew.
+    /// backend supports local definitions. Check current admission including scenario
+    /// restrictions in one snapshot. StartPeer always checks admission anew.
     std::function<bool()> local_peer_start_available{};
 };
 

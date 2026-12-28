@@ -269,7 +269,16 @@ TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each
         auto stub = connect(server);
         CHECK(!ping(stub, kOperator, "R"));
     }
+    std::atomic<bool> stopping_probe{false};
+    std::promise<void> probing;
+    std::promise<void> cancelled;
+    auto cancelled_event = cancelled.get_future();
     options.local_peer_start_available = [&] {
+        if (stopping_probe)
+        {
+            probing.set_value();
+            return cancelled_event.wait_for(scaled_timeout(10s)) == std::future_status::ready;
+        }
         if (unavailable)
         {
             throw std::runtime_error("backend unavailable");
@@ -306,6 +315,33 @@ TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each
     unavailable = false;
     CHECK(ping(stub, kOperator, "R"));
     CHECK_EQ(pc->start_calls.load(), 0);
+
+    // Hold a positive availability result until another RPC observes server shutdown.
+    std::promise<void> started;
+    pc->on_start = [&](const control_grpc::StartPeerRequest&, const control_grpc::PeerOpContext& op) {
+        started.set_value();
+        if (eventually([&] { return op.cancelled(); }, 10s))
+        {
+            cancelled.set_value();
+        }
+        return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::Cancelled, {}, 0, {}, "shutdown"};
+    };
+    auto pending = std::async(std::launch::async, [&] {
+        grpc::ClientContext start_ctx;
+        prepare(start_ctx, kOperator, "R");
+        v1::StartPeerRequest req;
+        req.set_peer("Registered");
+        v1::StartPeerReply rep;
+        return stub->StartPeer(&start_ctx, req, &rep);
+    });
+    CHECK(started.get_future().wait_for(scaled_timeout(10s)) == std::future_status::ready);
+    stopping_probe = true;
+    auto discovery = std::async(std::launch::async, [&] { return ping(stub, kOperator, "R"); });
+    CHECK(probing.get_future().wait_for(scaled_timeout(10s)) == std::future_status::ready);
+    server.shutdown();
+    CHECK(!pending.get().ok());
+    CHECK(!discovery.get());
+    CHECK(cancelled_event.wait_for(0s) == std::future_status::ready);
 }
 
 TEST_CASE(control_server_peer_control_features_and_unavailable_surface)

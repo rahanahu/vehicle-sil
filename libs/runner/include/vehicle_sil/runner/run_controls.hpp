@@ -507,6 +507,9 @@ public:
     /// intake once global stop/end arrives. Never holds the intake lock during callbacks. Thread safe.
     PeerStartIntake request_peer_start(PeerStartRequest request);
 
+    /// Read-only indication for discovery. Does not reserve the operation or check a target.
+    [[nodiscard]] bool peer_start_available();
+
     /// True while a single individual peer start or stop operation is pending or in flight.
     /// Lock-free atomic snapshot for fast pre-check before expensive preparation work.
     [[nodiscard]] bool peer_op_busy() const noexcept
@@ -516,6 +519,8 @@ public:
 
 private:
     friend struct detail::RunControlsAccess;
+    /// Shared by discovery and admission under TimeCommands' mutex.
+    [[nodiscard]] PeerStartIntake check_peer_start(const TimeFacts& facts) const;
     /// The state of `facts`, the phase, the pacing and the stop requests, without `rev`. Under
     /// TimeCommands' mutex.
     [[nodiscard]] RunState compose(const TimeFacts& facts) const;

@@ -1492,6 +1492,30 @@ public:
 
     ~LaunchPeerControlOps() override { detach(); }
 
+    [[nodiscard]] bool local_peer_start_available() const
+    {
+        const auto& cfg = context_->run_fixed_config;
+        if (!occupants_ || context_->has_fixed_scenario || context_->has_external_registry ||
+            (cfg.registry_uri && !cfg.registry_uri->empty()) || context_->has_faults || !cfg.faults.empty() ||
+            !context_->outside.empty() || !context_->generated_bridges.empty() || context_->time_lock_realtime ||
+            std::none_of(cfg.networks.begin(), cfg.networks.end(), [](const auto& network) {
+                return network.valid && network.kind == NetworkKind::Can;
+            }))
+        {
+            return false;
+        }
+        // No occupant-table lock or copy under the controls lease.
+        for (const auto& occupant : occupants_->snapshot())
+        {
+            if (occupant.generated_bridge || occupant.effective_participant.role == config::ParticipantRole::Bridge)
+            {
+                return false;
+            }
+        }
+        auto lease = state_->acquire_controls();
+        return lease && lease.controls->peer_start_available() && !state_->is_detached();
+    }
+
     PeerControlStartOutcome start_peer(const PeerControlStartRequest& request,
                                        const PeerControlCallContext& ctx) override
     {
@@ -1858,6 +1882,12 @@ private:
 };
 
 } // namespace
+
+bool local_peer_start_available(const PeerControlOps& ops)
+{
+    const auto* launch = dynamic_cast<const LaunchPeerControlOps*>(&ops);
+    return launch && launch->local_peer_start_available();
+}
 
 std::shared_ptr<PeerControlOps> make_launch_peer_control_ops(
     MidRunPeerContext context,
