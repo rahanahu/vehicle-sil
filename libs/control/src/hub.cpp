@@ -1097,6 +1097,10 @@ void Hub::agent_values(ConnectionId id, Snapshot snapshot)
         }
     }
     values_changed_.notify_all();
+    if (first_step_latched)
+    {
+        announce_peer(entry);
+    }
     if (first_step_latched && lifecycle_tap_)
     {
         lifecycle_tap_(PeerLifecycleEvent{

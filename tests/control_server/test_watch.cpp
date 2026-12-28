@@ -376,3 +376,191 @@ TEST_CASE(control_server_watch_start_catalog_and_peer_connection_id)
         static_cast<void>(reader->Finish());
     }
 }
+
+TEST_CASE(control_server_watch_and_list_peers_expose_first_step_latch)
+{
+    struct NoopLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0"});
+    const auto stub = v1::ControlService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+    server.hub().retain_incarnation_history("Late");
+    CHECK(server.hub().expect_late_join("Late"));
+
+    control::VariableInfo rpm_var;
+    rpm_var.name = "rpm";
+    rpm_var.type = control::ValueType::Real;
+    rpm_var.causality = control::Causality::Output;
+
+    control::PeerHello late;
+    late.participant = "Late";
+    late.incarnation = "late-inc-1";
+    late.schema = {rpm_var};
+    late.virtual_time = true;
+    late.step = 10ms;
+    const auto c1 = server.hub().agent_connected(late, std::make_shared<NoopLink>());
+    CHECK(c1 != 0);
+
+    control::PeerHello zero_peer;
+    zero_peer.participant = "OriginZero";
+    zero_peer.incarnation = "zero-inc-1";
+    zero_peer.schema = {rpm_var};
+    zero_peer.virtual_time = true;
+    zero_peer.step = 10ms;
+    const auto z1 = server.hub().agent_connected(zero_peer, std::make_shared<NoopLink>());
+    CHECK(z1 != 0);
+
+    // Before first sample: ListPeers reports unobserved first_step_ns with distinct origins.
+    {
+        grpc::ClientContext ctx;
+        v1::ListPeersReply reply;
+        CHECK(stub->ListPeers(&ctx, v1::ListPeersRequest{}, &reply).ok());
+        CHECK_EQ(reply.peers_size(), 2);
+        for (const auto& p : reply.peers())
+        {
+            CHECK(!p.has_first_step_ns());
+            if (p.participant() == "Late")
+            {
+                CHECK(p.first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+            }
+            else
+            {
+                CHECK(p.participant() == "OriginZero");
+                CHECK(p.first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
+            }
+        }
+    }
+
+    // Open Watch with values=true and drain initial updates.
+    grpc::ClientContext watch_ctx;
+    watch_ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+    v1::WatchRequest req;
+    req.set_values(true);
+    auto reader = stub->Watch(&watch_ctx, req);
+    v1::Update u;
+    while (reader->Read(&u) && !u.has_initial_done())
+    {
+        if (u.has_peer() && u.peer().participant() == "Late")
+        {
+            CHECK(!u.peer().has_first_step_ns());
+            CHECK(u.peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+        }
+    }
+
+    // First sample (seq == 1) at 805 ms latches first_step and triggers one PeerInfo update on Watch
+    // with unchanged connection_id, incarnation, and connected=true.
+    server.hub().agent_values(c1, control::Snapshot{SimTime{} + 805ms, 1, {control::Value{100.0}}});
+    bool saw_late_peer_update = false;
+    bool saw_late_seq1_values = false;
+    while (!(saw_late_peer_update && saw_late_seq1_values) && reader->Read(&u))
+    {
+        if (u.has_peer() && u.peer().participant() == "Late")
+        {
+            CHECK(!saw_late_peer_update);
+            CHECK(u.peer().has_first_step_ns());
+            CHECK_EQ(u.peer().first_step_ns(), std::int64_t{805'000'000});
+            CHECK(u.peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+            CHECK_EQ(u.peer().connection_id(), c1);
+            CHECK(u.peer().incarnation() == "late-inc-1");
+            CHECK(u.peer().connected());
+            saw_late_peer_update = true;
+        }
+        else if (u.has_values() && u.values().peer() == "Late" && u.values().snapshot().sequence() == 1)
+        {
+            saw_late_seq1_values = true;
+        }
+    }
+    CHECK(saw_late_peer_update);
+    CHECK(saw_late_seq1_values);
+
+    // Subsequent sample (seq == 2) delivers PeerValues without emitting a duplicate PeerInfo update.
+    server.hub().agent_values(c1, control::Snapshot{SimTime{} + 815ms, 2, {control::Value{200.0}}});
+    bool saw_late_seq2_values = false;
+    while (!saw_late_seq2_values && reader->Read(&u))
+    {
+        CHECK(!(u.has_peer() && u.peer().participant() == "Late"));
+        if (u.has_values() && u.values().peer() == "Late" && u.values().snapshot().sequence() == 2)
+        {
+            CHECK_EQ(u.values().snapshot().time_ns(), std::int64_t{815'000'000});
+            saw_late_seq2_values = true;
+        }
+    }
+    CHECK(saw_late_seq2_values);
+
+    // Observed 0 ns on OriginZero latches first_step_ns == 0 with presence.
+    server.hub().agent_values(z1, control::Snapshot{SimTime{}, 1, {control::Value{10.0}}});
+    bool saw_zero_peer_update = false;
+    bool saw_zero_seq1_values = false;
+    while (!(saw_zero_peer_update && saw_zero_seq1_values) && reader->Read(&u))
+    {
+        if (u.has_peer() && u.peer().participant() == "OriginZero")
+        {
+            CHECK(u.peer().has_first_step_ns());
+            CHECK_EQ(u.peer().first_step_ns(), std::int64_t{0});
+            CHECK(u.peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
+            CHECK_EQ(u.peer().connection_id(), z1);
+            saw_zero_peer_update = true;
+        }
+        else if (u.has_values() && u.values().peer() == "OriginZero" && u.values().snapshot().sequence() == 1)
+        {
+            saw_zero_seq1_values = true;
+        }
+    }
+    CHECK(saw_zero_peer_update);
+    CHECK(saw_zero_seq1_values);
+
+    // Same-incarnation reconnect preserves observed first_step_ns across the new connection_id on
+    // both Watch and ListPeers.
+    const auto c2 = server.hub().agent_connected(late, std::make_shared<NoopLink>());
+    CHECK(c2 != 0 && c2 != c1);
+    bool saw_reconnect = false;
+    while (!saw_reconnect && reader->Read(&u))
+    {
+        if (u.has_peer() && u.peer().participant() == "Late")
+        {
+            CHECK_EQ(u.peer().connection_id(), c2);
+            CHECK(u.peer().incarnation() == "late-inc-1");
+            CHECK(u.peer().connected());
+            CHECK(u.peer().has_first_step_ns());
+            CHECK_EQ(u.peer().first_step_ns(), std::int64_t{805'000'000});
+            CHECK(u.peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+            saw_reconnect = true;
+        }
+    }
+    CHECK(saw_reconnect);
+
+    {
+        grpc::ClientContext ctx;
+        v1::ListPeersReply reply;
+        CHECK(stub->ListPeers(&ctx, v1::ListPeersRequest{}, &reply).ok());
+        bool found_late = false;
+        bool found_zero = false;
+        for (const auto& p : reply.peers())
+        {
+            if (p.participant() == "Late")
+            {
+                CHECK_EQ(p.connection_id(), c2);
+                CHECK(p.has_first_step_ns());
+                CHECK_EQ(p.first_step_ns(), std::int64_t{805'000'000});
+                CHECK(p.first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+                found_late = true;
+            }
+            else if (p.participant() == "OriginZero")
+            {
+                CHECK(p.has_first_step_ns());
+                CHECK_EQ(p.first_step_ns(), std::int64_t{0});
+                CHECK(p.first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
+                found_zero = true;
+            }
+        }
+        CHECK(found_late && found_zero);
+    }
+
+    watch_ctx.TryCancel();
+    while (reader->Read(&u)) {}
+    static_cast<void>(reader->Finish());
+}
