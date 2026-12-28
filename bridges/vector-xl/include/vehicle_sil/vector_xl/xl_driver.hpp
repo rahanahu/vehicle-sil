@@ -9,10 +9,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vehicle_sil::vector_xl {
@@ -106,6 +108,10 @@ struct XlCanPortOptions
     ///  - Relies on the controller's state: bus_state_interval, or what the driver reports by
     ///    itself. 0 disables the restarts.
     std::chrono::milliseconds bus_off_restart{1000};
+    /// Optional one-shot callback invoked with the single-line XL failure reason when the initial
+    /// controller chip-state query is refused before any query was ever answered (monitoring is
+    /// unsupported on this channel; ExternalEventKind::Warning is still emitted and queries stop).
+    std::function<void(std::string_view)> on_monitor_unavailable{};
 };
 
 /// One Vector XL CAN channel opened as an ExternalCanPort.

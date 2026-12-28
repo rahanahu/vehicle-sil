@@ -93,8 +93,10 @@ struct State
     bool chip_state_refused = false;
     unsigned chip_state_refusals = 0; // the next requests that fail, then the answers come again
     std::optional<std::chrono::steady_clock::time_point> lose_device_at;
+    std::optional<unsigned> lose_device_after_chip_state_accepts;
     std::optional<std::chrono::steady_clock::time_point> bus_off_at; ///< from then on every channel answers bus off
     unsigned chip_state_requests = 0;
+    unsigned chip_state_accepts = 0;
 };
 
 // Caller holds state().mutex.
@@ -170,6 +172,10 @@ void enqueue(Port& port, backend::ReceivedEvent event)
 
 Frame echo_reply(const Frame& frame)
 {
+    if (!frame.extended && !frame.remote && frame.id == 0x701u && frame.dlc == 1u && !frame.data.empty())
+    {
+        return Frame{0x709u, false, false, 1u, {frame.data[0]}};
+    }
     Frame reply = frame;
     reply.remote = false;
     const std::size_t length = std::min<std::size_t>(frame.dlc, backend::kMaxDataBytes);
@@ -280,8 +286,10 @@ void reset()
     s.chip_state_refused = false;
     s.chip_state_refusals = 0;
     s.lose_device_at.reset();
+    s.lose_device_after_chip_state_accepts.reset();
     s.bus_off_at.reset();
     s.chip_state_requests = 0;
+    s.chip_state_accepts = 0;
 }
 
 void set_activate_fails(bool fails)
@@ -306,6 +314,21 @@ void set_chip_state_refused(bool refused)
 {
     const std::lock_guard lock(state().mutex);
     state().chip_state_refused = refused;
+}
+
+void set_lose_device_after_chip_state_accepts(unsigned count)
+{
+    auto& s = state();
+    const std::lock_guard lock(s.mutex);
+    s.chip_state_accepts = 0;
+    if (count == 0)
+    {
+        s.lose_device_after_chip_state_accepts.reset();
+    }
+    else
+    {
+        s.lose_device_after_chip_state_accepts = count;
+    }
 }
 
 void refuse_next_chip_state_requests(unsigned count)
@@ -540,9 +563,26 @@ Status open_driver()
     {
         s.lose_device_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::strtoul(lose, nullptr, 10));
     }
+    if (const char* loseAfterAccepts = std::getenv("VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_CHIP_STATE_ACCEPTS");
+        loseAfterAccepts != nullptr && *loseAfterAccepts != '\0')
+    {
+        char* end = nullptr;
+        const unsigned long count = std::strtoul(loseAfterAccepts, &end, 10);
+        if (end != loseAfterAccepts && *end == '\0' && count > 0 && loseAfterAccepts[0] >= '0' &&
+            loseAfterAccepts[0] <= '9')
+        {
+            s.lose_device_after_chip_state_accepts = static_cast<unsigned>(std::min<unsigned long>(count, 0xFFFF'FFFFul));
+            s.chip_state_accepts = 0;
+        }
+    }
     if (const char* off = std::getenv("VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS"); off != nullptr && *off != '\0')
     {
         s.bus_off_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::strtoul(off, nullptr, 10));
+    }
+    if (const char* refuse = std::getenv("VEHICLE_SIL_FAKE_XL_REFUSE_CHIP_STATE");
+        refuse != nullptr && std::string_view(refuse) == "1")
+    {
+        s.chip_state_refused = true;
     }
     // Optional test-only channel table override:
     // "name,hwType,isVirtual(0|1),canCapable(0|1),hwIndex,hwChannel,serial,transceiver;..."
@@ -865,6 +905,12 @@ Status request_chip_state(PortHandle handle, ChannelMask channels)
         answer.chip_state = ChipState{ChipLevel::BusOff, 0, 0};
     }
     fake_xl::enqueue(*port, answer);
+    ++s.chip_state_accepts;
+    if (s.lose_device_after_chip_state_accepts && s.chip_state_accepts >= *s.lose_device_after_chip_state_accepts)
+    {
+        s.device_lost = true;
+        s.lose_device_after_chip_state_accepts.reset();
+    }
     return status(fake_xl::kStatusOk);
 }
 

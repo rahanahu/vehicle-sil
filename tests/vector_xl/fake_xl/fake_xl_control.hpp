@@ -18,12 +18,18 @@
 //  - Environment (read by open_driver, for process level tests):
 //      VEHICLE_SIL_FAKE_XL_FAIL_OPEN=1   open_driver fails with kStatusDriverUnavailable
 //      VEHICLE_SIL_FAKE_XL_IGNORE_CHANNEL_MODE=1  like set_ignore_channel_mode(true)
-//      VEHICLE_SIL_FAKE_XL_ECHO=<index>  an echo node on that channel answers every data frame
-//                                        with the same identifier and inverted data bytes, and
-//                                        every remote frame with a data frame of DLC bytes 0,1,2...
+//      VEHICLE_SIL_FAKE_XL_ECHO=<index>  an echo node on that channel answers standard 1-byte
+//                                        diagnostic request 0x701 with 0x709 (same correlation
+//                                        byte), every other data frame with the same identifier
+//                                        and inverted data bytes, and every remote frame with a
+//                                        data frame of DLC bytes 0,1,2...
 //      VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS=<ms>  like set_device_lost(true), <ms> after open_driver
+//      VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_CHIP_STATE_ACCEPTS=<n>  like set_lose_device_after_chip_state_accepts(n):
+//                                        after <n> accepted request_chip_state calls (n >= 1), sets device_lost(true)
+//                                        deterministically without a wall-clock race against initial monitoring
 //      VEHICLE_SIL_FAKE_XL_BUS_OFF_AFTER_MS=<ms>  from <ms> after open_driver, request_chip_state answers bus off
 //                                        on every channel, whatever set_chip_state says and activations do
+//      VEHICLE_SIL_FAKE_XL_REFUSE_CHIP_STATE=1  like set_chip_state_refused(true)
 //  - mark_identity (the device mark, read at each call): "<identity>@<scope>", the scope
 //    VEHICLE_SIL_FAKE_DEVICE_SCOPE where it is set, else "pid<this process>", so that tests that
 //    run at the same time on the same fake channel do not find each other.
@@ -92,6 +98,9 @@ void inject_overrun(unsigned channel_index);
 void set_chip_state(unsigned channel_index, vehicle_sil::vector_xl::detail::backend::ChipState state);
 /// The hardware disappears (true) or comes back (false) for every channel.
 void set_device_lost(bool lost);
+/// The hardware disappears right after `count` accepted request_chip_state calls (`count == 0` disables).
+/// Deterministic alternative to VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS so monitoring is established first.
+void set_lose_device_after_chip_state_accepts(unsigned count);
 /// request_chip_state fails with kStatusNoAccess while set (a setup without the query).
 void set_chip_state_refused(bool refused);
 /// The next `count` calls of request_chip_state (any port) fail with kStatusNoAccess, then they
