@@ -1830,8 +1830,10 @@ TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
         CHECK(full->initial_inputs[3].name == "neg");
         CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[3].value), std::int64_t{-42});
         CHECK(full->initial_inputs[4].name == "imax");
+        CHECK(std::holds_alternative<std::int64_t>(full->initial_inputs[4].value));
         CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[4].value), std::numeric_limits<std::int64_t>::max());
         CHECK(full->initial_inputs[5].name == "imin");
+        CHECK(std::holds_alternative<std::int64_t>(full->initial_inputs[5].value));
         CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[5].value), std::numeric_limits<std::int64_t>::min());
         CHECK(full->initial_inputs[6].name == "throttle");
         CHECK(std::holds_alternative<double>(full->initial_inputs[6].value));
@@ -1842,6 +1844,18 @@ TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
         CHECK(full->initial_inputs[8].name == "sci");
         CHECK(std::holds_alternative<double>(full->initial_inputs[8].value));
         CHECK(std::get<double>(full->initial_inputs[8].value) == 0.015);
+    }
+
+    // Integer range boundary: INT64_MIN / INT64_MAX stay int64_t, +2^63 parses as double,
+    // and out-of-range negatives that round into INT64_MIN are rejected.
+    {
+        const auto pos_overflow = parse_serve_command(
+            R"({"command":"run","id":5,"peer":"Engine","initial_inputs":{"over_pos":9223372036854775808}})");
+        CHECK(pos_overflow.has_value());
+        CHECK(pos_overflow->command.accepted);
+        CHECK_EQ(pos_overflow->initial_inputs.size(), std::size_t{1});
+        CHECK(std::holds_alternative<double>(pos_overflow->initial_inputs[0].value));
+        CHECK(std::get<double>(pos_overflow->initial_inputs[0].value) == 9223372036854775808.0);
     }
 
     // Exact boundary lengths (256B peer, 256B variable name, 4096 entries) succeed; +1 fails.
@@ -1929,6 +1943,8 @@ TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":[1]}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":{"nested":1}}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":1e309}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":-9223372036854775809}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":-9223372036854776832}})",
         R"({"command":"run","peer":"Engine","peer":"Dash"})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":1,"a":2}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"\u0061":1,"a":2}})",
@@ -2084,6 +2100,17 @@ TEST_CASE(serve_prepare_execution_run_initial_peer_combination_rules)
         CHECK(ok.request.intent.allow_scenarios);
         CHECK(ok.request.intent.variant == std::optional<std::string>("fast"));
         CHECK(ok.request.intent.start_paused);
+
+        // Request file path with allow_scenarios: true and explicit after_scenario: "stop".
+        const std::filesystem::path allow_req = dir / "allow_peer.json";
+        write_text(allow_req, R"({"vehicle_sil_run_request":1,"allow_scenarios":true,"after_scenario":"stop"})");
+        ServeCommand via_req = cmd(std::string(R"({"command":"run","peer":"Engine","request":")") +
+                                   allow_req.generic_string() + R"("})");
+        const PreparedRun ok_req = prepare_execution_run(base, submission_of(via_req), "0123456789abcdef-3");
+        CHECK(ok_req.usage.empty());
+        CHECK(ok_req.initial_peer == std::optional<std::string>("Engine"));
+        CHECK(ok_req.request.intent.allow_scenarios);
+        CHECK(ok_req.request.intent.after_scenario == config::AfterScenario::Stop);
     }
 }
 

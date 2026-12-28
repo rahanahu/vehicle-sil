@@ -138,6 +138,13 @@ bool parse_json_input_value(std::string_view raw, control::Value& out)
     const auto [ptr, ec] = std::from_chars(begin, end, dv);
     if (ec == std::errc{} && ptr == end && std::isfinite(dv))
     {
+        // Reject out-of-range integer literals that IEEE 754 rounds into [INT64_MIN, 2^63)
+        // (e.g., [-2^63-1024, -2^63-1] rounding to -2^63 / INT64_MIN).
+        constexpr double kTwoPow63 = 9223372036854775808.0;
+        if (!is_float && dv >= -kTwoPow63 && dv < kTwoPow63)
+        {
+            return false;
+        }
         out = dv;
         return true;
     }
