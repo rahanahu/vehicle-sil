@@ -159,6 +159,13 @@ std::vector<bool> verify_external_bridges(const IndividualStartContext& ctx, con
                               p.name + "' in the vehicle configuration",
                           primary_outside, p.line);
         }
+        if (p.valid && !p.left_out_by_variant && p.enabled && p.role != ParticipantRole::Bridge && !p.required)
+        {
+            return reject("individual Start with connected external CAN buses does not allow enabled required: false "
+                          "participant '" +
+                              p.name + "' in the vehicle configuration (all SIL ECUs must be required)",
+                          primary_outside, p.line);
+        }
     }
 
     std::set<std::string> outside_set;
@@ -304,6 +311,13 @@ std::vector<bool> verify_external_bridges(const IndividualStartContext& ctx, con
         {
             return reject("active non-bridge participant '" + occ.effective_participant.name +
                               "' occupies generated bridge slot " + std::to_string(*occ.slot),
+                          primary_outside);
+        }
+        else if (!occ.effective_participant.required)
+        {
+            return reject("active non-bridge participant '" + occ.effective_participant.name +
+                              "' has required: false, which is not allowed while external CAN bridges are connected "
+                              "(all SIL ECUs must be required)",
                           primary_outside);
         }
     }

@@ -5,6 +5,7 @@
 
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/can_netsim/can_bus_simulator.hpp"
+#include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
@@ -30,7 +31,8 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
     {
         return false;
     }
-    if (!plan.external_registry_uri.empty() || !plan.faults.empty() || config::registry_on_network(*check.config))
+    if (!plan.external_registry_uri.empty() || !plan.faults.empty() || config::registry_on_network(*check.config) ||
+        (check.config->registry_uri.has_value() && !check.config->registry_uri->empty()))
     {
         return false;
     }
@@ -56,7 +58,8 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
             const auto net =
                 std::find_if(check.config->networks.begin(), check.config->networks.end(),
                              [&outside](const config::NetworkConfig& n) { return n.name == outside.network; });
-            if (net == check.config->networks.end() || !net->valid || net->kind != NetworkKind::Can)
+            if (net == check.config->networks.end() || !net->valid || net->kind != NetworkKind::Can ||
+                !config::is_can_bridge_tool(outside.tool))
             {
                 return false;
             }
@@ -75,6 +78,10 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
         if (p.required)
         {
             any_required = true;
+        }
+        else if (!check.outside.empty())
+        {
+            return false;
         }
         if (p.manual || p.role != config::ParticipantRole::Ecu || !p.describe)
         {

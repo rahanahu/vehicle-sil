@@ -1055,6 +1055,31 @@ TEST_CASE(plan_run_autonomous_batch_start_external_can_matrix)
         CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
     }
     {
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        g.report.config->registry_uri = "silkit://127.0.0.1:18500";
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+        g.report.config->registry_uri = "silkit://127.0.0.1:0";
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        // Enabled required: false participant in an external CAN run must stay on coordinated start.
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        ParticipantConfig opt = g.report.config->participants[0];
+        opt.name = "OptEcu";
+        opt.required = false;
+        g.report.config->participants.push_back(opt);
+        ParticipantResult opt_res = g.report.participants[0];
+        opt_res.ecu->description.name = "OptEcu";
+        g.report.participants.push_back(std::move(opt_res));
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        // Synthetic non-CAN bridge tool on a CAN bus must not enable autonomous batch start.
+        Given g = make_can_run({"CAN1"}, {"CAN1"});
+        g.report.outside[0].tool = "vehicle_sil_ethernet_bridge";
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
         const Given g = make_can_run({"CAN1"}, {"CAN1"});
         RunChoices with_faults;
         with_faults.faults.push_back(vehicle_sil::config::CanFaultConfig{});

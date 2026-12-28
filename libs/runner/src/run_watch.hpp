@@ -83,7 +83,7 @@ public:
     {
         WatchResult result;
         bool for_scenario = false;      ///< the scenario was over: the watch stopped the simulation for it
-        bool for_optional_exit = false; ///< sole active optional virtual ECU exited and was reaped without an active test
+        bool for_optional_exit = false; ///< no virtual ECUs remain running (sole optional exit or time-locked final ECU stop)
     };
 
     /// Watches until the simulation is over (stopping or aborting it if it has to).

@@ -1739,4 +1739,24 @@ TEST_CASE(peer_start_config_external_can_slot_indexed_provenance_and_zero_port_c
         CHECK(has_code(check_individual_target_eligibility(ctx, IndividualStartTarget{"StandbyB"}).findings,
                        "external-bus-connected", Severity::Error));
     }
+
+    // 6. Enabled required: false participant in vehicle config or active occupants is rejected on external CAN.
+    {
+        SimulationConfig vehicle_with_opt = vehicle;
+        ParticipantConfig opt_row = make_row("OptEcu", true);
+        opt_row.required = false;
+        vehicle_with_opt.participants.push_back(opt_row);
+        const std::vector<ActiveOccupant> occs_only_a = {occ_a, b1.occupant, b2.occupant};
+        const IndividualStartContext ctx_cfg = make_external_can_ctx(vehicle_with_opt, occs_only_a, outside, bridges);
+        CHECK(has_code(check_individual_target_eligibility(ctx_cfg, IndividualStartTarget{"StandbyB"}).findings,
+                       "external-bus-connected", Severity::Error));
+
+        ActiveOccupant opt_occ{opt_row,
+                               make_described("OptEcu", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})};
+        opt_occ.slot = 5;
+        const std::vector<ActiveOccupant> occs_with_opt = {occ_a, b1.occupant, b2.occupant, opt_occ};
+        const IndividualStartContext ctx_occ = make_external_can_ctx(vehicle, occs_with_opt, outside, bridges);
+        CHECK(has_code(check_individual_target_eligibility(ctx_occ, IndividualStartTarget{"StandbyB"}).findings,
+                       "external-bus-connected", Severity::Error));
+    }
 }

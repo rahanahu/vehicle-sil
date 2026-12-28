@@ -364,7 +364,8 @@ bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
     }
     else if ((result.completion == PeerStopCompletion::Stopped ||
               result.completion == PeerStopCompletion::ForcedStop) &&
-             ctx_.scenario == nullptr && !participants_.has_post_start_virtual_ecu() && ctx_.check.time_lock.locked)
+             ctx_.scenario == nullptr && !participants_.has_other_live_virtual_ecu(step.slot) &&
+             ctx_.check.time_lock.locked)
     {
         detached_for_no_virtual_ecus =
             TimeCommandsAccess::try_detach_for_no_virtual_ecus(ctx_.commands, error);
