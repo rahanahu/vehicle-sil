@@ -678,7 +678,8 @@ TEST_CASE(control_server_watch_simulation_state_carries_latched_first_step)
     options.monitor_period = 0ms;
     control_grpc::ControlServer server(options);
 
-    static_cast<void>(server.hub().expect_late_join("Engine"));
+    server.hub().retain_incarnation_history("Engine");
+    CHECK(server.hub().expect_late_join("Engine"));
     control::VariableInfo rpm;
     rpm.name = "rpm";
     rpm.type = control::ValueType::Real;
@@ -800,7 +801,6 @@ TEST_CASE(control_server_watch_does_not_leak_first_step_across_forget_peer_aba)
     // identical incarnation, capture unobserved c2 snapshot, then latch 805 ms on c2.
     server.hub().agent_disconnected(c1);
     CHECK(server.hub().forget_peer("Engine"));
-    static_cast<void>(server.hub().expect_late_join("Engine"));
     const auto c2 = server.hub().agent_connected(hello, std::make_shared<NullLink>());
     CHECK(c2 != 0 && c2 != c1);
     const auto peers_c2 = server.hub().peers();
@@ -842,7 +842,7 @@ TEST_CASE(control_server_watch_does_not_leak_first_step_across_forget_peer_aba)
             CHECK(u->peer().incarnation() == "same-inc");
             CHECK(u->peer().has_first_step_ns());
             CHECK_EQ(u->peer().first_step_ns(), std::int64_t{805'000'000});
-            CHECK(u->peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+            CHECK(u->peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
             saw_c2_connect = true;
         }
     }
