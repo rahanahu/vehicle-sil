@@ -26,6 +26,23 @@ class SimulationMonitor;
 
 namespace vehicle_sil::control_grpc::detail {
 
+/// Refreshes an unobserved `cached.first_step` from `hub` only when the live peer has the exact
+/// same `(connection_id, incarnation)`, avoiding full peer/schema copies and preventing ABA leakage
+/// across `forget_peer()` re-registration where `generation` resets while `connection_id` stays unique.
+inline void refresh_unobserved_first_step(const control::Hub& hub, control::PeerInfo& cached)
+{
+    if (cached.first_step.has_value() || cached.connection_id == 0)
+    {
+        return;
+    }
+    const auto latest = hub.latest_of({cached.participant});
+    if (!latest.empty() && latest[0].connection_id == cached.connection_id
+        && latest[0].incarnation == cached.incarnation && latest[0].first_step.has_value())
+    {
+        cached.first_step = latest[0].first_step;
+    }
+}
+
 /// The monitor's snapshots a Watch holds until its stream takes them, in order. Beyond
 /// `capacity`, the oldest is dropped and counted (Update.dropped). Thread safe.
 class SnapshotQueue

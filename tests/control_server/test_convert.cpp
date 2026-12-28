@@ -342,3 +342,85 @@ TEST_CASE(control_convert_peer_connection_id_and_start_catalog)
     CHECK(empty_update.has_initial());
     CHECK_EQ(empty_update.initial().rows_size(), 0);
 }
+
+TEST_CASE(control_convert_peer_first_step_and_origin)
+{
+    // 1. Observed 0 ns keeps explicit presence across wire serialization.
+    {
+        PeerInfo zero_obs;
+        zero_obs.participant = "Engine";
+        zero_obs.incarnation = "inc-0";
+        zero_obs.connected = true;
+        zero_obs.connection_id = 1;
+        zero_obs.first_step = SimTime{};
+        zero_obs.first_step_origin = FirstStepOrigin::Zero;
+        v1::PeerInfo wire;
+        to_proto(zero_obs, wire);
+        v1::PeerInfo roundtrip;
+        CHECK(roundtrip.ParseFromString(wire.SerializeAsString()));
+        CHECK(roundtrip.has_agent());
+        CHECK(roundtrip.has_first_step_ns());
+        CHECK_EQ(roundtrip.first_step_ns(), std::int64_t{0});
+        CHECK(roundtrip.first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
+    }
+
+    // 2. Observed non-zero 805 ms on a late-join Unknown-origin peer.
+    {
+        PeerInfo late_obs;
+        late_obs.participant = "Late";
+        late_obs.incarnation = "inc-late";
+        late_obs.connected = true;
+        late_obs.connection_id = 2;
+        late_obs.first_step = SimTime{} + std::chrono::milliseconds(805);
+        late_obs.first_step_origin = FirstStepOrigin::Unknown;
+        v1::PeerInfo wire;
+        to_proto(late_obs, wire);
+        v1::PeerInfo roundtrip;
+        CHECK(roundtrip.ParseFromString(wire.SerializeAsString()));
+        CHECK(roundtrip.has_first_step_ns());
+        CHECK_EQ(roundtrip.first_step_ns(), std::int64_t{805'000'000});
+        CHECK(roundtrip.first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+    }
+
+    // 3. Unobserved Zero origin leaves first_step_ns absent while setting FIRST_STEP_ORIGIN_ZERO.
+    {
+        PeerInfo unobs_zero;
+        unobs_zero.participant = "Engine";
+        unobs_zero.incarnation = "inc-1";
+        unobs_zero.connected = true;
+        unobs_zero.connection_id = 3;
+        unobs_zero.first_step = std::nullopt;
+        unobs_zero.first_step_origin = FirstStepOrigin::Zero;
+        v1::PeerInfo wire;
+        wire.set_first_step_ns(123);
+        to_proto(unobs_zero, wire);
+        CHECK(!wire.has_first_step_ns());
+        CHECK(wire.first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
+    }
+
+    // 4. Unobserved Unknown origin leaves first_step_ns absent while setting FIRST_STEP_ORIGIN_UNKNOWN.
+    {
+        PeerInfo unobs_unknown;
+        unobs_unknown.participant = "Late";
+        unobs_unknown.incarnation = "inc-2";
+        unobs_unknown.connected = true;
+        unobs_unknown.connection_id = 4;
+        unobs_unknown.first_step = std::nullopt;
+        unobs_unknown.first_step_origin = FirstStepOrigin::Unknown;
+        v1::PeerInfo wire;
+        to_proto(unobs_unknown, wire);
+        CHECK(!wire.has_first_step_ns());
+        CHECK(wire.first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+    }
+
+    // 5. SIL-Kit-only placeholder row (agent == nullptr) clears first_step_ns and sets UNSPECIFIED.
+    {
+        v1::PeerInfo placeholder;
+        placeholder.set_first_step_ns(805'000'000);
+        placeholder.set_first_step_origin(v1::FIRST_STEP_ORIGIN_UNKNOWN);
+        peer_to_proto("Synthetic", nullptr, nullptr, placeholder);
+        CHECK(!placeholder.has_agent());
+        CHECK(!placeholder.has_first_step_ns());
+        CHECK(placeholder.first_step_origin() == v1::FIRST_STEP_ORIGIN_UNSPECIFIED);
+    }
+}
