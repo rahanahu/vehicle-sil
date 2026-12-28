@@ -2,7 +2,7 @@
 // show the networks that the run connected. They have no rules: the sentences are the launcher's, the bridges' and the
 // GUI server's, and whether a target can be chosen is the launcher's `usable`.
 import { onUiTextChange, uiText } from './ui-text';
-import { reconcileConnectChoice, selectConnectChoice, stepConnectLink } from '../front-outside';
+import { reconcileConnectChoice, selectConnectChoice, stepConnectLink } from '../front-low';
 import { watch } from '../index';
 import type {
   CheckResult,
