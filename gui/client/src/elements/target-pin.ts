@@ -1,5 +1,6 @@
 // The core owns the run and link lifetime. These bindings preserve each DOM gesture's start point.
 import { tryGetLowClient } from '../front-low';
+import { capturePeerTarget, copyWriteTargetRef } from '../front-variable';
 import type {
   Front,
   FrontStatus,
@@ -9,7 +10,6 @@ import type {
   WriteTargetRef,
 } from '../index';
 import { watch } from '../index';
-import { capturePeerTarget, copyWriteTargetRef } from '../variables';
 import { quietly } from './part';
 
 export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {

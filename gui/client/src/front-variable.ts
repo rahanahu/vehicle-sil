@@ -71,6 +71,8 @@ import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variabl
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
+export { capturePeerTarget, copyWriteTargetRef } from './variables';
+
 const FRONT_WRITE_OPTION_FIELDS = new Set([
   'target',
   'targets',
