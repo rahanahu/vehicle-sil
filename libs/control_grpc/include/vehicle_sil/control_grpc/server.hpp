@@ -620,6 +620,9 @@ struct ServerOptions
     /// simulation()->poll() is called), and the grace of its failure check (SimulationMonitor).
     std::chrono::milliseconds monitor_period{50};
     std::chrono::steady_clock::duration leave_grace = kDefaultLeaveGrace;
+    /// Operator name designated by the launcher for local peer definitions in this run only.
+    /// Empty means no designation. This is never a bearer token.
+    std::string gui_operator{};
 };
 
 class SimulationMonitor;

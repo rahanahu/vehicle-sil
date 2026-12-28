@@ -933,6 +933,7 @@ control_grpc::ServerOptions read_control_options(const ControlHost& asked)
     // run that names it cannot act on this one, and with serve every call must name it.
     options.run = asked.run_id;
     options.run_required = asked.run_id_required;
+    options.gui_operator = asked.gui_operator;
     if (asked.tls_cert.empty() != asked.tls_key.empty())
     {
         throw Refused("--control-tls-cert and --control-tls-key go together: TLS needs the certificate chain and "
