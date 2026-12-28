@@ -2101,15 +2101,16 @@ class ServeClientTest(unittest.TestCase):
         """Real-launcher integration tests for initial single-peer Serve.start() and Launch()
         (initial_inputs readback at step 0, unstarted sibling peer, usage/validation refusals,
         and normal full-run recovery on the same resident Serve)."""
-        cfg = EXAMPLE_DIR / "simulation.yaml"
-        scenario = self._write_scenario(
-            "initial_single_peer_disallowed.yaml",
+        cfg = _config("initial_single_peer")
+        scenario = SCRATCH / "initial_single_peer_disallowed.yaml"
+        scenario.write_text(
             "vehicle_sil_scenario: 2\n"
             "steps:\n"
             "  - at_ms: 10\n"
             "    set:\n"
             "      Engine:\n"
             "        engine.throttle: 10.0\n",
+            encoding="utf-8",
         )
 
         # 1. Resident Serve: initial single-peer run, refusals, then normal full run.
