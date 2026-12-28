@@ -33,18 +33,24 @@
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
 
+#include <silkit/services/orchestration/string_utils.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2235,6 +2241,7 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
     control_silkit::AgentTransportOptions agent_opts;
     agent_opts.step = 10ms;
     auto agent_tx1 = std::make_unique<control_silkit::AgentTransport>(agentB1, *peerB1, agent_opts);
+    const std::uint64_t b1_session = agent_tx1->session();
 
     control::Agent agentB2;
     agentB2.output("x", [] { return 2.0; });
@@ -2262,6 +2269,15 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
     std::string replaced_inc;
     control::ConnectionId frozen_conn = 0;
     control::ConnectionId replaced_conn = 0;
+    std::uint64_t b2_session = 0;
+    std::atomic<const char*> stage{"before-window"};
+    // Records observed failure order only: 1=before_start, 2=peerA, 3=controller, 4=post_start.
+    std::atomic<int> first_failure{0};
+    const auto record_first = [&](int tag) noexcept {
+        int expected = 0;
+        first_failure.compare_exchange_strong(expected, tag, std::memory_order_acq_rel);
+    };
+    std::exception_ptr before_start_error;
 
     RunObservers observers;
     observers.write_line = [&](std::string_view line) { ready.on_line(line); };
@@ -2274,41 +2290,57 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
     // advance to replaced_conn/replaced_inc, leaving ControlStart::links as the sole source of
     // frozen_conn/frozen_inc.
     observers.before_start = [&](const std::shared_ptr<control::Hub>& hub) {
-        CHECK(hub != nullptr);
-        const auto link = transport_ptr->link("B");
-        CHECK(link.has_value());
-        CHECK(link->state == control_silkit::LinkState::Connected);
-        CHECK(link->ready);
-        CHECK(link->connection_id != 0);
-        CHECK(!link->incarnation.empty());
-        frozen_conn = link->connection_id;
-        frozen_inc = link->incarnation;
+        try
+        {
+            stage.store("before_start:b1-check", std::memory_order_release);
+            CHECK(hub != nullptr);
+            const auto link = transport_ptr->link("B");
+            CHECK(link.has_value());
+            CHECK(link->state == control_silkit::LinkState::Connected);
+            CHECK(link->ready);
+            CHECK(link->connection_id != 0);
+            CHECK(!link->incarnation.empty());
+            frozen_conn = link->connection_id;
+            frozen_inc = link->incarnation;
 
-        agent_tx1.reset();
-        peerB1->stop("replace before note_control");
-        peerB1.reset();
-        CHECK(vehicle_sil::unit::eventually(
-            [&] {
-                const auto l = transport_ptr->link("B");
-                return l && l->state == control_silkit::LinkState::Ended;
-            },
-            30s));
+            stage.store("before_start:b1-stop", std::memory_order_release);
+            agent_tx1.reset();
+            peerB1->stop("replace before note_control");
+            peerB1.reset();
+            stage.store("before_start:wait-b1-ended", std::memory_order_release);
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    const auto l = transport_ptr->link("B");
+                    return l && l->state == control_silkit::LinkState::Ended;
+                },
+                30s));
 
-        peerB2 = make_peer_b();
-        agent_tx2 = std::make_unique<control_silkit::AgentTransport>(agentB2, *peerB2, agent_opts);
-        peerB2->start(scaled_timeout(30s));
-        CHECK(vehicle_sil::unit::eventually(
-            [&] {
-                const auto l = transport_ptr->link("B");
-                return l && l->state == control_silkit::LinkState::Connected && l->ready && l->connection_id != 0 &&
-                       l->connection_id != frozen_conn && !l->incarnation.empty() && l->incarnation != frozen_inc;
-            },
-            30s));
-        const auto replaced = transport_ptr->link("B");
-        CHECK(replaced.has_value());
-        replaced_conn = replaced->connection_id;
-        replaced_inc = replaced->incarnation;
-        hub_ptr = hub.get();
+            stage.store("before_start:b2-start", std::memory_order_release);
+            peerB2 = make_peer_b();
+            agent_tx2 = std::make_unique<control_silkit::AgentTransport>(agentB2, *peerB2, agent_opts);
+            b2_session = agent_tx2->session();
+            peerB2->start(scaled_timeout(30s));
+            stage.store("before_start:wait-b2-ready", std::memory_order_release);
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    const auto l = transport_ptr->link("B");
+                    return l && l->state == control_silkit::LinkState::Connected && l->ready && l->connection_id != 0 &&
+                           l->connection_id != frozen_conn && !l->incarnation.empty() && l->incarnation != frozen_inc;
+                },
+                30s));
+            const auto replaced = transport_ptr->link("B");
+            CHECK(replaced.has_value());
+            replaced_conn = replaced->connection_id;
+            replaced_inc = replaced->incarnation;
+            hub_ptr = hub.get();
+            stage.store("before_start:done", std::memory_order_release);
+        }
+        catch (...)
+        {
+            before_start_error = std::current_exception();
+            record_first(1);
+            throw;
+        }
     };
 
     WatchStack stack(std::move(plan), observers, nullptr, nullptr, WatchStack::HubBinding::External, nullptr);
@@ -2321,19 +2353,218 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
 
     peerB1->start(scaled_timeout(30s));
     controller.set_start_window([&](const StartWindow& window) { stack.start.window(transport, controller, window); });
-    std::thread start_peer([&] { peerA->start(scaled_timeout(30s)); });
-    CHECK(stack.start.wait_for_start(controller, transport));
+
+    struct JoinGuard
+    {
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            if (thread.joinable())
+            {
+                thread.join();
+            }
+        }
+    };
+
+    std::exception_ptr peer_a_error;
+    std::string peer_a_state;
+    std::thread start_peer([&] {
+        try
+        {
+            peerA->start(scaled_timeout(30s));
+        }
+        catch (...)
+        {
+            peer_a_error = std::current_exception();
+            record_first(2);
+        }
+        try
+        {
+            peer_a_state = SilKit::Services::Orchestration::to_string(peerA->state());
+        }
+        catch (...)
+        {
+            peer_a_state = "unavailable";
+        }
+    });
+    const JoinGuard join_peer{start_peer};
+
+    bool wait_started = false;
+    std::exception_ptr controller_error;
+    try
+    {
+        wait_started = stack.start.wait_for_start(controller, transport);
+        if (!wait_started)
+        {
+            controller_error = std::make_exception_ptr(
+                vehicle_sil::unit::Failure("wait_for_start(controller, transport) returned false"));
+            record_first(3);
+        }
+    }
+    catch (...)
+    {
+        controller_error = std::current_exception();
+        record_first(3);
+    }
     start_peer.join();
 
-    // Even though BOTH HubTransport::links() and Hub::peers() now hold replaced_conn/replaced_inc,
-    // RunStart::note_control() deterministically recovered frozen_inc from ControlStart::links.
-    CHECK(hub_ptr != nullptr);
-    const auto live_link = transport.link("B");
-    CHECK(live_link.has_value());
-    CHECK_EQ(live_link->connection_id, replaced_conn);
-    CHECK(live_link->incarnation == replaced_inc);
-    CHECK_EQ(stack.outcome.participants[1].startup_connection_id, frozen_conn);
-    CHECK(stack.participants.active_incarnation(1) == frozen_inc);
+    // Both start_peer and RunStartWindow have finished on every path above, so reading the
+    // single-writer non-atomic state below is race-free.
+    std::exception_ptr post_start_error;
+    if (wait_started && !before_start_error && !peer_a_error && !controller_error)
+    {
+        try
+        {
+            // Even though BOTH HubTransport::links() and Hub::peers() now hold replaced_conn/replaced_inc,
+            // RunStart::note_control() deterministically recovered frozen_inc from ControlStart::links.
+            CHECK(hub_ptr != nullptr);
+            const auto live_link = transport.link("B");
+            CHECK(live_link.has_value());
+            CHECK_EQ(live_link->connection_id, replaced_conn);
+            CHECK(live_link->incarnation == replaced_inc);
+            CHECK_EQ(stack.outcome.participants[1].startup_connection_id, frozen_conn);
+            CHECK(stack.participants.active_incarnation(1) == frozen_inc);
+        }
+        catch (...)
+        {
+            post_start_error = std::current_exception();
+            record_first(4);
+        }
+    }
+
+    const auto exception_text = [](const std::exception_ptr& err) noexcept -> std::string {
+        if (!err)
+        {
+            return "none";
+        }
+        try
+        {
+            std::rethrow_exception(err);
+        }
+        catch (const std::exception& e)
+        {
+            return *e.what() != '\0' ? std::string(e.what()) : std::string("exception without message");
+        }
+        catch (...)
+        {
+            return "unknown exception";
+        }
+    };
+
+    const int first = first_failure.load(std::memory_order_acquire);
+    std::exception_ptr primary;
+    if (first == 1)
+    {
+        primary = before_start_error;
+    }
+    else if (first == 2)
+    {
+        primary = peer_a_error;
+    }
+    else if (first == 3)
+    {
+        primary = controller_error;
+    }
+    else if (first == 4)
+    {
+        primary = post_start_error;
+    }
+    if (!primary)
+    {
+        primary = before_start_error ? before_start_error
+                  : peer_a_error     ? peer_a_error
+                  : controller_error ? controller_error
+                                     : post_start_error;
+    }
+
+    if (primary)
+    {
+        try
+        {
+            const auto link_state_name = [](control_silkit::LinkState s) noexcept -> const char* {
+                switch (s)
+                {
+                case control_silkit::LinkState::Connected:
+                    return "Connected";
+                case control_silkit::LinkState::VersionMismatch:
+                    return "VersionMismatch";
+                case control_silkit::LinkState::Ended:
+                    return "Ended";
+                }
+                return "Unknown";
+            };
+            const auto peer_state_name = [](const PeerStatus& s) -> std::string {
+                return s.state ? SilKit::Services::Orchestration::to_string(*s.state) : std::string("none");
+            };
+            const auto hex_session = [](std::uint64_t session) -> std::string {
+                if (session == 0)
+                {
+                    return "none";
+                }
+                std::ostringstream out;
+                out << std::hex << std::setfill('0') << std::setw(16) << session;
+                return out.str();
+            };
+            const char* first_name = first == 1   ? "before_start"
+                                     : first == 2 ? "peerA"
+                                     : first == 3 ? "controller"
+                                     : first == 4 ? "post_start"
+                                                  : "none";
+            std::ostringstream diag;
+            diag << "FAIL reconnect-start first=" << first_name << " stage=" << stage.load(std::memory_order_acquire)
+                 << " b1_session=" << hex_session(b1_session) << " frozen=(conn=" << frozen_conn
+                 << ",inc=" << (frozen_inc.empty() ? "none" : frozen_inc) << ")"
+                 << " b2_session=" << hex_session(b2_session) << " replaced=(conn=" << replaced_conn
+                 << ",inc=" << (replaced_inc.empty() ? "none" : replaced_inc) << ")"
+                 << " peerB1_present=" << (peerB1 ? 1 : 0)
+                 << " peerB2_state="
+                 << (peerB2 ? SilKit::Services::Orchestration::to_string(peerB2->state()) : std::string("null"));
+            if (const auto l = transport.link("B"))
+            {
+                diag << " linkB=(present=1,state=" << link_state_name(l->state) << ",ready=" << (l->ready ? 1 : 0)
+                     << ",conn=" << l->connection_id << ",inc=" << (l->incarnation.empty() ? "none" : l->incarnation)
+                     << ",ver=" << l->version << ")";
+            }
+            else
+            {
+                diag << " linkB=(present=0)";
+            }
+            const auto stats = transport.stats();
+            diag << " hub_stats=(hellos=" << stats.hellos << ",last_words=" << stats.last_words
+                 << ",unknown=" << stats.unknown << ",refused=" << stats.refused_hellos
+                 << ",undecodable=" << stats.undecodable << ")"
+                 << " startup_conn=" << stack.outcome.participants[1].startup_connection_id
+                 << " active_inc="
+                 << (stack.participants.active_incarnation(1).empty() ? "none"
+                                                                      : stack.participants.active_incarnation(1))
+                 << " ctrl=(wait_for_start=" << (wait_started ? 1 : 0)
+                 << ",before_start_failed=" << (stack.start.before_start_failed() ? 1 : 0)
+                 << ",timed_out=" << (stack.outcome.start.timed_out ? 1 : 0)
+                 << ",state=" << SilKit::Services::Orchestration::to_string(controller.runtime().state())
+                 << ",peerA=" << peer_state_name(controller.runtime().peer_status("A"))
+                 << ",peerB=" << peer_state_name(controller.runtime().peer_status("B"))
+                 << ",start_err=" << (stack.outcome.start.error.empty() ? "none" : stack.outcome.start.error)
+                 << ",before_start_err="
+                 << (stack.outcome.start.before_start_error.empty() ? "none" : stack.outcome.start.before_start_error)
+                 << ",failed_participant="
+                 << (stack.outcome.end.failed_participant.empty() ? "none" : stack.outcome.end.failed_participant)
+                 << ",err=" << exception_text(controller_error) << ")"
+                 << " peerA=(state=" << (peer_a_state.empty() ? "unknown" : peer_a_state)
+                 << ",err=" << exception_text(peer_a_error) << ")"
+                 << " before_start_err=" << exception_text(before_start_error);
+            if (post_start_error)
+            {
+                diag << " post_start_err=" << exception_text(post_start_error);
+            }
+            std::fprintf(stderr, "%s\n", diag.str().c_str());
+            std::fflush(stderr);
+        }
+        catch (...)
+        {
+            std::fprintf(stderr, "FAIL reconnect-start diagnostic unavailable\n");
+            std::fflush(stderr);
+        }
+    }
 
     agent_tx2.reset();
     if (peerB2)
@@ -2341,10 +2572,25 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
         peerB2->stop("done");
         peerB2.reset();
     }
+    agent_tx1.reset();
+    if (peerB1)
+    {
+        peerB1->stop("done");
+        peerB1.reset();
+    }
     peerA->stop("done");
     controller.stop("done");
     std::exception_ptr cleanup_error;
     stack.participants.end_children(false, 0, cleanup_error);
+    if (primary)
+    {
+        if (cleanup_error)
+        {
+            std::fprintf(stderr, "reconnect-start cleanup_error=%s\n", exception_text(cleanup_error).c_str());
+            std::fflush(stderr);
+        }
+        std::rethrow_exception(primary);
+    }
     CHECK(!cleanup_error);
 }
 
