@@ -348,8 +348,7 @@ std::vector<config::ConnectRequest> merge_connect(std::span<const config::Connec
     {
         const bool given = std::any_of(arguments.begin(), arguments.end(),
                                        [&](const config::ConnectRequest& a) { return a.network == written.network; });
-        // Keep both sides of a conflict so validate_request can refuse a lost XL selection.
-        if ((given && !written.expect_xl) || written.target == config::kNoTarget)
+        if (given || written.target == config::kNoTarget)
         {
             continue;
         }
@@ -470,6 +469,15 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
         origin.fields.emplace_back("params");
     }
     intent.connect = merge_connect(given.connect, written.connect, &origin.connected);
+    // A run or check must reject an override that would drop a pinned channel. Preserve
+    // both sides for validate_request without changing the effective targets of connections.
+    for (const auto& link : written.connect)
+    {
+        if (link.expect_xl && !has(origin.connected, link.network))
+        {
+            intent.connect.push_back(link);
+        }
+    }
     if (!origin.connected.empty())
     {
         origin.fields.emplace_back("connect");

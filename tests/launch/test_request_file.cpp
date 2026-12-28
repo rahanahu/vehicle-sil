@@ -1568,10 +1568,24 @@ TEST_CASE(xl_selection_requires_one_identity_for_each_channel_and_survives_reque
     }
     const auto file = file_of(with(R"("expect_xl":{"A":[1,2,0,4]},"connect":{"A":"virtual:1"})"));
     RunRequest cli;
-    for (const auto& conflict : std::vector<ConnectRequest>{{"A", "none"}, {"A", "physical:2"}, {"B", "xl:virtual:3"}})
+    for (const auto& conflict : std::vector<ConnectRequest>{{"A", "none"}, {"A", "virtual:2"}, {"A", "physical:2"},
+                                                           {"B", "xl:virtual:3"}})
     {
         cli.intent.connect = {conflict};
-        CHECK(!messages(with_request_file(cli, file)).empty());
+        const auto merged = with_request_file(cli, file);
+        for (const auto command : {RequestCommand::Run, RequestCommand::Check})
+        {
+            const auto errors = messages(merged, command);
+            CHECK(std::find(errors.begin(), errors.end(), conflict.network == "A"
+                ? "--connect cannot override the expect_xl selection for A"
+                : "expect_xl is missing the XL connection for B") != errors.end());
+        }
+        if (conflict.network == "A")
+        {
+            std::vector<std::string> from_file;
+            CHECK(merge_connect(cli.intent.connect, file.intent.connect, &from_file) == cli.intent.connect);
+            CHECK(from_file.empty());
+        }
     }
     cli.intent.connect = {{"B", "packet:eth0"}};
     CHECK(messages(with_request_file(cli, file)).empty());

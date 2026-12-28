@@ -1132,11 +1132,16 @@ ConnectionsReport list_connections_for(const config::SimulationConfig& config, c
     if (has_request)
     {
         std::vector<std::string> from_file;
-        const std::vector<config::ConnectRequest> merged = merge_connect(
+        std::vector<config::ConnectRequest> merged = merge_connect(
             options.connect,
             options.request ? std::span<const config::ConnectRequest>(options.request->intent.connect)
                             : std::span<const config::ConnectRequest>{},
             &from_file);
+        // Listing uses only connect. A pin must not turn an unused file network into an error.
+        for (auto& link : merged)
+        {
+            link.expect_xl.reset();
+        }
         if (options.request)
         {
             origin.file = options.request->shown;
