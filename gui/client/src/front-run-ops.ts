@@ -1839,6 +1839,30 @@ function validatePeerTimeoutMs(raw: unknown, label: string): number | undefined 
   return raw;
 }
 
+function checkPeerControlPreSend(
+  ctx: RunOpsContext,
+  opLabel: 'startPeer' | 'stopPeer',
+): ActionError | null {
+  if (ctx.isClosed()) {
+    return new ActionError(
+      'closed',
+      `the client was closed before ${opLabel} was sent`,
+      'refused',
+    );
+  }
+  const snap = ctx.snapshot();
+  const link = linkOf(snap);
+  if (link === 'rejected' || link === 'incompatible') {
+    const why = linkProblem(snap);
+    return new ActionError(link, why?.message ?? link, 'refused');
+  }
+  if (link !== 'online') {
+    const why = linkProblem(snap);
+    return new ActionError('offline', why?.message ?? 'offline', 'refused');
+  }
+  return ctx.guardActiveMutation();
+}
+
 /**
  * Starts or restarts one registered participant inside a pinned run (`POST api/runs/{run_id}/peers/start`).
  * Never auto-retries or speculatively mutates local peer state.
@@ -1963,7 +1987,7 @@ export async function runStartPeer(
     throw abortedActionError(signal, 'startPeer was aborted before sending', 'refused');
   }
 
-  const guardErr = ctx.guardActiveMutation();
+  const guardErr = checkPeerControlPreSend(ctx, 'startPeer');
   if (guardErr) throw guardErr;
 
   const body: PeerStartRequest = {
@@ -1987,7 +2011,7 @@ export async function runStartPeer(
     signal,
     `startPeer('${peerName}')`,
     {
-      preSendCheck: () => ctx.guardActiveMutation(),
+      preSendCheck: () => checkPeerControlPreSend(ctx, 'startPeer'),
     },
   );
 }
@@ -2052,7 +2076,7 @@ export async function runStopPeer(
     throw abortedActionError(signal, 'stopPeer was aborted before sending', 'refused');
   }
 
-  const guardErr = ctx.guardActiveMutation();
+  const guardErr = checkPeerControlPreSend(ctx, 'stopPeer');
   if (guardErr) throw guardErr;
 
   if (pinnedPeerTarget === null) {
@@ -2085,7 +2109,7 @@ export async function runStopPeer(
     signal,
     `stopPeer('${peerName}')`,
     {
-      preSendCheck: () => ctx.guardActiveMutation(),
+      preSendCheck: () => checkPeerControlPreSend(ctx, 'stopPeer'),
     },
   );
 }

@@ -382,10 +382,6 @@ export interface Intent {
   connect?: Record<string, string>;
   /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
   time_policy?: Open<'realtime' | 'free'>;
-  /** Optional single participant to start initially on a persistent serve resident. */
-  peer?: string;
-  /** Optional initial inputs for `peer` (requires `peer`). */
-  initial_inputs?: Record<string, number | boolean>;
 }
 
 /** A place where a network can be connected, as the bridge of one backend listed it. */

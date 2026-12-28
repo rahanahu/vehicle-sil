@@ -1,27 +1,40 @@
 // Unit tests for peer-control protocol, RunHandle/FrontRun startPeer/stopPeer,
 // generation-change stale sample invalidation, and single-slot PeerOpTracker state machine.
+import { BATCH_MS } from './connection';
+import { connectWithTransport } from './front';
 import { tryGetLowClient } from './front-low';
 import {
   ActionError,
   type Front,
   type FrontStatus,
+  type Intent,
+  type PeerStartOptions,
   type PeerStartResponse,
   type PeerStopResponse,
 } from './index';
 import {
+  type RunRequest,
   buildPeerStartPath,
   buildPeerStopPath,
   readPeerStartResponse,
   readPeerStopResponse,
 } from './protocol';
-import { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-state';
+import {
+  type PeerOpState,
+  createPeerOpTracker,
+  parseExplicitInitialInputs,
+} from './peer-control-state';
 import { runOutcome } from './session-state';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets } from './testing/fake-web-socket';
 import {
   ANSWER_MS,
   alreadyRunning,
   helloMsg,
+  notRunning,
   refusal,
   serverAllowed,
+  startOk,
   stateEvent,
   summary,
   useFrontHarness,
@@ -295,6 +308,238 @@ describe('RunHandle and FrontRun startPeer / stopPeer', () => {
     });
     await expect(run1.startPeer('Brake')).rejects.toMatchObject({
       code: 'session-changed',
+      outcome: 'refused',
+    });
+    expect(rig.http.requests).toHaveLength(0);
+  });
+
+  it('refuses startPeer/stopPeer on FrontRun and RunHandle when non-online (rejected, incompatible, offline, connecting) including right before physical send, then succeeds once online', async () => {
+    // 1. Initial connecting before hello -> FrontRun refuses with 0 POST.
+    const rigInit = await h.open();
+    expect(rigInit.front.status.get().link).toBe('connecting');
+    await expect(rigInit.front.run.startPeer('Brake')).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
+    await expect(
+      rigInit.front.run.stopPeer('Brake', {
+        peerTarget: { incarnation: 'inc-0', connection_id: 1 },
+      }),
+    ).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
+    expect(rigInit.http.requests).toHaveLength(0);
+
+    // 2. Active run -> resync (connecting) refuses both RunHandle and FrontRun, then recovers on online.
+    const rigConn = await h.running();
+    await rigConn.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 2 }]),
+    );
+    const runConn = rigConn.front.run.current()!;
+    const targetConn = rigConn.front.status.get().target!;
+    await rigConn.deliver({ type: 'resync', message: 'slow-client' });
+    expect(rigConn.front.status.get().link).toBe('connecting');
+
+    await expect(runConn.startPeer('Brake')).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
+    await expect(runConn.stopPeer('Brake')).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
+    await expect(rigConn.front.run.startPeer('Brake')).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
+    await expect(rigConn.front.run.startPeer('Brake', { target: targetConn })).rejects.toMatchObject(
+      {
+        code: 'offline',
+        outcome: 'refused',
+      },
+    );
+    await expect(
+      rigConn.front.run.stopPeer('Brake', {
+        target: targetConn,
+        peerTarget: { incarnation: 'inc-1', connection_id: 2 },
+      }),
+    ).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
+    expect(rigConn.http.requests).toHaveLength(0);
+
+    // Return to online on the same run -> next legitimate startPeer & stopPeer succeed (1 POST each).
+    await rigConn.deliver(
+      helloMsg({
+        allowed: serverAllowed(3, alreadyRunning),
+        session: summary({ launcher_state: stateEvent(2) }),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 50 },
+    );
+    expect(rigConn.front.status.get().link).toBe('online');
+
+    const okStart = rigConn.front.run.startPeer('Brake');
+    rigConn.http.expectOne('api/runs/1/peers/start').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 3,
+      incarnation: 'inc-2',
+    });
+    await expect(okStart).resolves.toMatchObject({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 3,
+      incarnation: 'inc-2',
+    });
+
+    const okStop = runConn.stopPeer('Brake', {
+      peerTarget: { incarnation: 'inc-2', connection_id: 3 },
+    });
+    rigConn.http.expectOne('api/runs/1/peers/stop').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 3,
+      incarnation: 'inc-2',
+      forced: false,
+    });
+    await expect(okStop).resolves.toMatchObject({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 3,
+      incarnation: 'inc-2',
+      forced: false,
+    });
+    expect(rigConn.http.requests).toHaveLength(0);
+
+    // 3. Synchronous WS drop right before physical dispatch (inside signal.addEventListener) and steady offline.
+    for (const op of ['start', 'stop'] as const) {
+      const rigOff = await h.running();
+      await rigOff.deliver(
+        makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 2 }]),
+      );
+      const runOff = rigOff.front.run.current()!;
+      const dropOnListenSignal = {
+        aborted: false,
+        addEventListener: () => {
+          rigOff.socket.fail();
+        },
+        removeEventListener: () => undefined,
+      };
+      await expect(
+        op === 'start'
+          ? runOff.startPeer('Brake', { signal: dropOnListenSignal })
+          : runOff.stopPeer('Brake', { signal: dropOnListenSignal }),
+      ).rejects.toMatchObject({ code: 'offline', outcome: 'refused' });
+      expect(rigOff.front.status.get().link).toBe('offline');
+      await expect(rigOff.front.run.startPeer('Brake')).rejects.toMatchObject({
+        code: 'offline',
+        outcome: 'refused',
+      });
+      await expect(rigOff.front.run.stopPeer('Brake')).rejects.toMatchObject({
+        code: 'offline',
+        outcome: 'refused',
+      });
+      expect(rigOff.http.requests).toHaveLength(0);
+    }
+
+    // 4. Auth rejected -> refuses both RunHandle and FrontRun with 0 POST.
+    const rigRej = await h.running();
+    await rigRej.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 2 }]),
+    );
+    const runRej = rigRej.front.run.current()!;
+    await rigRej.deliver({
+      type: 'error',
+      run_id: null,
+      code: 'unauthorized',
+      message: 'bad token',
+      detail: null,
+    });
+    expect(rigRej.front.status.get().link).toBe('rejected');
+    await expect(runRej.startPeer('Brake')).rejects.toMatchObject({
+      code: 'rejected',
+      outcome: 'refused',
+    });
+    await expect(runRej.stopPeer('Brake')).rejects.toMatchObject({
+      code: 'rejected',
+      outcome: 'refused',
+    });
+    await expect(rigRej.front.run.startPeer('Brake')).rejects.toMatchObject({
+      code: 'rejected',
+      outcome: 'refused',
+    });
+    await expect(rigRej.front.run.stopPeer('Brake')).rejects.toMatchObject({
+      code: 'rejected',
+      outcome: 'refused',
+    });
+    expect(rigRej.http.requests).toHaveLength(0);
+
+    // 5. Protocol incompatible -> refuses both RunHandle and FrontRun with 0 POST.
+    const rigInc = await h.running();
+    await rigInc.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 2 }]),
+    );
+    const runInc = rigInc.front.run.current()!;
+    await rigInc.deliver({
+      type: 'hello',
+      vehicle_sil_gui: 99,
+      version: '9.0.0',
+      instance: 'x',
+      session: null,
+      replay: null,
+    });
+    expect(rigInc.front.status.get().link).toBe('incompatible');
+    await expect(runInc.startPeer('Brake')).rejects.toMatchObject({
+      code: 'incompatible',
+      outcome: 'refused',
+    });
+    await expect(runInc.stopPeer('Brake')).rejects.toMatchObject({
+      code: 'incompatible',
+      outcome: 'refused',
+    });
+    await expect(rigInc.front.run.startPeer('Brake')).rejects.toMatchObject({
+      code: 'incompatible',
+      outcome: 'refused',
+    });
+    await expect(rigInc.front.run.stopPeer('Brake')).rejects.toMatchObject({
+      code: 'incompatible',
+      outcome: 'refused',
+    });
+    expect(rigInc.http.requests).toHaveLength(0);
+  });
+
+  it('keeps peer and initial_inputs off Intent while preserving low-level RunRequest and PeerStartOptions.initialInputs', async () => {
+    const noIntentPeer: 'peer' extends keyof Intent ? never : true = true;
+    const noIntentInitialInputs: 'initial_inputs' extends keyof Intent ? never : true = true;
+    const lowRunReq: RunRequest = {
+      file: 'sim.yaml',
+      peer: 'Brake',
+      initial_inputs: { u: 1 },
+    };
+    const startOpts: PeerStartOptions = { initialInputs: { u: 1 } };
+    expect(noIntentPeer && noIntentInitialInputs).toBe(true);
+    expect(lowRunReq.peer).toBe('Brake');
+    expect(startOpts.initialInputs).toEqual({ u: 1 });
+
+    const rig = await h.open();
+    await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+      type: 'synced',
+      run_id: null,
+      last_seq: null,
+    });
+    const badIntent = { peer: 'Brake', initial_inputs: { u: 1 } } as unknown as Intent;
+    await expect(rig.front.run.start(badIntent, { file: 'sim.yaml' })).rejects.toMatchObject({
+      code: 'unknown-field',
+      outcome: 'refused',
+    });
+    await expect(rig.front.check(badIntent, { file: 'sim.yaml' })).rejects.toMatchObject({
+      code: 'unknown-field',
       outcome: 'refused',
     });
     expect(rig.http.requests).toHaveLength(0);
@@ -1610,6 +1855,251 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       rig.http.verify();
       tracker.close();
       rig.front.close();
+    }
+  });
+
+  it('ignores stale-run start/stop before touching the current run slot, preserves diagnostics with zero HTTP, and lets the next legitimate operation run once', async () => {
+    const rig = await h.running();
+    const target1 = rig.front.status.get().target!;
+
+    // Switch to Run 2 and record a Run 2 diagnostic on Brake.
+    await rig.deliver({
+      type: 'session',
+      session: summary({ launcher_state: stateEvent(2) }, '2'),
+    });
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 22 }], '2'),
+    );
+    const target2 = rig.front.status.get().target!;
+    expect(target2).toEqual({ instance: 'x', run_id: '2' });
+
+    const tracker = createPeerOpTracker(rig.front);
+    const failRun2 = tracker.start('Brake', target2);
+    rig.http.expectOne('api/runs/2/peers/start').flush(
+      {
+        error: {
+          code: 'already-active',
+          message: 'run 2 active',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await expect(failRun2).rejects.toMatchObject({ code: 'already-active', outcome: 'refused' });
+    const expectedDiagnostic: PeerOpState = {
+      phase: 'idle',
+      busy: false,
+      problem: { code: 'already-active', message: 'run 2 active', outcome: 'refused' },
+    };
+    expect(tracker.get('Brake')).toEqual(expectedDiagnostic);
+
+    let notifyCount = 0;
+    tracker.subscribe(() => {
+      notifyCount += 1;
+    });
+
+    // Stale Run 1 or mismatched-instance start/stop must NOT enter Run 2's slot, clobber its diagnostic,
+    // emit notifications, suppress legitimate Run 2 operations, or send HTTP.
+    expect(await tracker.start('Brake', target1)).toBeNull();
+    expect(
+      await tracker.stop('Brake', target1, { incarnation: 'inc-1', connection_id: 1 }),
+    ).toBeNull();
+    expect(await tracker.start('Brake', { instance: 'other', run_id: '2' })).toBeNull();
+    expect(
+      await tracker.stop(
+        'Brake',
+        { instance: 'other', run_id: '2' },
+        { incarnation: 'inc-2', connection_id: 22 },
+      ),
+    ).toBeNull();
+    expect(notifyCount).toBe(0);
+    expect(rig.http.requests).toHaveLength(0);
+    expect(tracker.get('Brake')).toEqual(expectedDiagnostic);
+
+    // Next legitimate Run 2 operation executes immediately (1 HTTP POST) and clears the diagnostic on 200.
+    const nextStop = tracker.stop('Brake', target2, { incarnation: 'inc-2', connection_id: 22 });
+    expect(tracker.get('Brake').phase).toBe('stopping');
+    rig.http.expectOne('api/runs/2/peers/stop').flush({
+      instance: 'x',
+      run_id: '2',
+      peer: 'Brake',
+      connection_id: 22,
+      incarnation: 'inc-2',
+      forced: false,
+    });
+    await expect(nextStop).resolves.toMatchObject({
+      instance: 'x',
+      run_id: '2',
+      peer: 'Brake',
+      connection_id: 22,
+      incarnation: 'inc-2',
+      forced: false,
+    });
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+    // Once Run 2 ends, stale-target calls still do not allocate busy state or send HTTP.
+    await rig.deliver({
+      type: 'session',
+      session: summary(
+        {
+          state: 'ended',
+          phase: 'ended',
+          launcher: {
+            ...summary().launcher,
+            running: false,
+            process_alive: false,
+            exit_code: 0,
+          },
+          result: { end: 'stopped', result: 'stopped', ok: true, message: 'stopped', scenario: null },
+        },
+        '2',
+      ),
+    });
+    expect(await tracker.start('Brake', target2)).toBeNull();
+    expect(
+      await tracker.stop('Brake', target2, { incarnation: 'inc-2', connection_id: 22 }),
+    ).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+    expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+    tracker.close();
+  });
+
+  it('isolates throwing tracker subscribers via ErrorSink so busy never sticks, HTTP 200 never turns unknown, and subsequent subscribers and operations keep working', async () => {
+    const fakeSockets = new FakeWebSockets();
+    const http = new FakeHttp();
+    const sinkErrors: unknown[] = [];
+    const frontP = connectWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      waitForSync: false,
+      http: http.transport,
+      socket: fakeSockets.factory,
+      answerTimeoutMs: ANSWER_MS,
+      onError: (err) => {
+        sinkErrors.push(err);
+      },
+    });
+    http.expectOne('api/app').flush(h.app());
+    const front = await frontP;
+    const socket = fakeSockets.last();
+    socket.open();
+    let streamSeq = 0;
+    const deliver = async (...messages: Record<string, unknown>[]) => {
+      for (const msg of messages) {
+        socket.send({ ...msg, stream_seq: ++streamSeq });
+      }
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+    };
+
+    try {
+      await deliver(
+        helloMsg({ session: summary(), allowed: serverAllowed(3, alreadyRunning) }),
+        h.event(stateEvent(1)),
+        { type: 'synced', run_id: '1', last_seq: 40 },
+        makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 5 }]),
+      );
+
+      const tracker = createPeerOpTracker(front);
+      const target = front.status.get().target!;
+      const observed: PeerOpState[] = [];
+      tracker.subscribe(() => {
+        throw new Error('subscriber-boom');
+      });
+      tracker.subscribe(() => {
+        observed.push(tracker.get('Brake'));
+      });
+
+      // 1. Start: throwing subscriber on busy and HTTP 200 idle does not stick busy or flip success to unknown.
+      const startP = tracker.start('Brake', target);
+      expect(tracker.get('Brake')).toEqual({ phase: 'starting', busy: true, problem: null });
+      expect(observed).toEqual([{ phase: 'starting', busy: true, problem: null }]);
+      expect(sinkErrors).toHaveLength(1);
+      http.expectOne('api/runs/1/peers/start').flush({
+        instance: 'x',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 6,
+        incarnation: 'inc-2',
+      });
+      await expect(startP).resolves.toMatchObject({
+        instance: 'x',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 6,
+        incarnation: 'inc-2',
+      });
+      expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+      expect(observed).toEqual([
+        { phase: 'starting', busy: true, problem: null },
+        { phase: 'idle', busy: false, problem: null },
+      ]);
+      expect(sinkErrors).toHaveLength(2);
+
+      // 2. Symmetric Stop: throwing subscriber still lets subsequent listener observe transitions and resolves cleanly.
+      const stopP = tracker.stop('Brake', target, { incarnation: 'inc-2', connection_id: 6 });
+      expect(tracker.get('Brake')).toEqual({ phase: 'stopping', busy: true, problem: null });
+      http.expectOne('api/runs/1/peers/stop').flush({
+        instance: 'x',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 6,
+        incarnation: 'inc-2',
+        forced: false,
+      });
+      await expect(stopP).resolves.toMatchObject({
+        instance: 'x',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 6,
+        incarnation: 'inc-2',
+        forced: false,
+      });
+      expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+      expect(observed.slice(-2)).toEqual([
+        { phase: 'stopping', busy: true, problem: null },
+        { phase: 'idle', busy: false, problem: null },
+      ]);
+      expect(sinkErrors).toHaveLength(4);
+
+      // 3. Error transition + clearProblem + next legitimate op keep working with throwing subscriber.
+      const refusedP = tracker.start('Brake', target);
+      http.expectOne('api/runs/1/peers/start').flush(
+        {
+          error: {
+            code: 'already-active',
+            message: 'still active',
+            detail: { mutated: false },
+          },
+        },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await expect(refusedP).rejects.toMatchObject({ code: 'already-active', outcome: 'refused' });
+      expect(observed.at(-1)).toEqual({
+        phase: 'idle',
+        busy: false,
+        problem: { code: 'already-active', message: 'still active', outcome: 'refused' },
+      });
+
+      tracker.clearProblem('Brake');
+      expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+      expect(observed.at(-1)).toEqual({ phase: 'idle', busy: false, problem: null });
+
+      const nextP = tracker.start('Brake', target);
+      http.expectOne('api/runs/1/peers/start').flush({
+        instance: 'x',
+        run_id: '1',
+        peer: 'Brake',
+        connection_id: 7,
+        incarnation: 'inc-3',
+      });
+      await expect(nextP).resolves.toMatchObject({ connection_id: 7, incarnation: 'inc-3' });
+      expect(sinkErrors.every((e) => e instanceof Error && e.message === 'subscriber-boom')).toBe(
+        true,
+      );
+      http.verify();
+      tracker.close();
+    } finally {
+      front.close();
     }
   });
 

@@ -1,6 +1,7 @@
 // DOM-free single-slot per-peer Start/Stop operation tracker shared by custom Web Components and Angular UI.
 // Scoped strictly to each active HTTP request's lifetime (zero cross-tab locks, zero timers, zero persistent state,
 // zero automatic retries, zero post-response WebSocket confirmation lock).
+import { clientErrorSink } from './client';
 import { tryGetLowClient } from './front-low';
 import {
   ActionError,
@@ -12,6 +13,7 @@ import {
 } from './front-types';
 import { sameRunTarget, type RunTarget } from './session';
 import { runOutcome } from './session-state';
+import { callEach, rethrowLater, type ErrorSink } from './values';
 import type { WriteValue } from './variable-state';
 import { copyWriteTargetRef, type WriteTargetRef } from './variables';
 
@@ -152,11 +154,13 @@ export function parseExplicitInitialInputs(
  */
 export function createPeerOpTracker(front: Front): PeerOpTracker {
   const low = tryGetLowClient(front);
+  const onError: ErrorSink = (low ? clientErrorSink(low) : undefined) ?? rethrowLater;
   const slots = new Map<string, ActiveSlot>();
   const listeners = new Set<() => void>();
   let closed = false;
   let runGeneration = 0;
   let opSeq = 0;
+  let emitVersion = 0;
 
   const currentRunTarget = (): RunTarget | null =>
     low?.session.currentTarget() ?? front.status.get().target;
@@ -168,6 +172,11 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
     }
     return isRunActiveState(front.status.get().run);
   };
+  const isCurrentActiveTarget = (target: RunTarget): boolean => {
+    if (!isCurrentRunActive()) return false;
+    const activeTarget = currentRunTarget();
+    return activeTarget !== null && sameRunTarget(activeTarget, target);
+  };
 
   let lastObservedTarget: RunTarget | null = isCurrentRunActive()
     ? copyRunTarget(currentRunTarget())
@@ -175,9 +184,8 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
   let lastObservedSwitchSeq: number | null = currentSwitchSeq();
 
   const emit = (): void => {
-    for (const listener of [...listeners]) {
-      if (listeners.has(listener)) listener();
-    }
+    const version = ++emitVersion;
+    callEach(listeners, [], onError, () => !closed && emitVersion === version);
   };
 
   const ensureSlot = (peer: string): ActiveSlot => {
@@ -265,9 +273,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       if (existing && existing.phase !== 'idle') return null;
 
       const targetCopy: RunTarget = { instance: target.instance, run_id: target.run_id };
-      if (lastObservedTarget === null && isCurrentRunActive()) {
-        lastObservedTarget = { instance: targetCopy.instance, run_id: targetCopy.run_id };
-      }
+      if (!isCurrentActiveTarget(targetCopy)) return null;
 
       const slot = ensureSlot(peer);
       const gen = runGeneration;
@@ -277,19 +283,15 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.opId = opId;
       emit();
 
+      reconcile();
       if (!isCurrentSlot(peer, gen, slot, opId)) return null;
 
+      let result: PeerStartResult;
       try {
-        const result = await front.run.startPeer(peer, {
+        result = await front.run.startPeer(peer, {
           ...options,
           target: targetCopy,
         });
-        reconcile();
-        if (!isCurrentSlot(peer, gen, slot, opId)) return result;
-        slot.phase = 'idle';
-        slot.problem = null;
-        emit();
-        return result;
       } catch (error) {
         reconcile();
         if (isCurrentSlot(peer, gen, slot, opId)) {
@@ -299,6 +301,12 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         }
         throw error;
       }
+      reconcile();
+      if (!isCurrentSlot(peer, gen, slot, opId)) return result;
+      slot.phase = 'idle';
+      slot.problem = null;
+      emit();
+      return result;
     },
     async stop(
       peer: string,
@@ -312,10 +320,9 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       if (existing && existing.phase !== 'idle') return null;
 
       const targetCopy: RunTarget = { instance: target.instance, run_id: target.run_id };
+      if (!isCurrentActiveTarget(targetCopy)) return null;
+
       const pinnedPeer = copyWriteTargetRef(peerTarget);
-      if (lastObservedTarget === null && isCurrentRunActive()) {
-        lastObservedTarget = { instance: targetCopy.instance, run_id: targetCopy.run_id };
-      }
 
       const slot = ensureSlot(peer);
       const gen = runGeneration;
@@ -325,20 +332,16 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.opId = opId;
       emit();
 
+      reconcile();
       if (!isCurrentSlot(peer, gen, slot, opId)) return null;
 
+      let result: PeerStopResult;
       try {
-        const result = await front.run.stopPeer(peer, {
+        result = await front.run.stopPeer(peer, {
           ...options,
           target: targetCopy,
           peerTarget: pinnedPeer,
         });
-        reconcile();
-        if (!isCurrentSlot(peer, gen, slot, opId)) return result;
-        slot.phase = 'idle';
-        slot.problem = null;
-        emit();
-        return result;
       } catch (error) {
         reconcile();
         if (isCurrentSlot(peer, gen, slot, opId)) {
@@ -348,6 +351,12 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         }
         throw error;
       }
+      reconcile();
+      if (!isCurrentSlot(peer, gen, slot, opId)) return result;
+      slot.phase = 'idle';
+      slot.problem = null;
+      emit();
+      return result;
     },
     clearProblem(peer?: string): void {
       let changed = false;

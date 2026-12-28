@@ -2204,7 +2204,6 @@ export class RunHandleRegistry {
       if (pinned.record) pinned.record = [...pinned.record];
       if (pinned.params) pinned.params = { ...pinned.params };
       if (pinned.connect) pinned.connect = { ...pinned.connect };
-      if (pinned.initial_inputs) pinned.initial_inputs = { ...pinned.initial_inputs };
       return this.executeNewStart(
         pinned,
         { ...options },
@@ -3687,15 +3686,25 @@ export class RunHandleRegistry {
     if (this.deps.isClosed()) {
       return new ActionError('closed', `client is closed: cannot ${opName}`, 'refused');
     }
+    if (rawOptions !== undefined && !isPlainObject(rawOptions)) {
+      return new ActionError('invalid-argument', `${opName} options must be an object`, 'refused');
+    }
+    const snap = this.deps.snapshot();
+    const link = linkOf(snap);
+    if (link === 'rejected' || link === 'incompatible') {
+      const why = linkProblem(snap);
+      return new ActionError(link, why?.message ?? link, 'refused');
+    }
+    if (link !== 'online') {
+      const why = linkProblem(snap);
+      return new ActionError('offline', why?.message ?? 'offline', 'refused');
+    }
     if (rawOptions === undefined) {
       const active = this.current();
       if (!active) {
         return new ActionError('not-running', 'no active run to control a peer', 'refused');
       }
       return { handle: active, forwarded: undefined };
-    }
-    if (!isPlainObject(rawOptions)) {
-      return new ActionError('invalid-argument', `${opName} options must be an object`, 'refused');
     }
     const { target, ...rest } = rawOptions;
     const forwarded = Object.keys(rest).length > 0 ? rest : undefined;
