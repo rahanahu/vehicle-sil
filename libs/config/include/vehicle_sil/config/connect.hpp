@@ -9,6 +9,8 @@
 
 #include "vehicle_sil/config/config.hpp"
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -17,11 +19,15 @@
 
 namespace vehicle_sil::config {
 
+/// Selected XL channel, in --expect-xl order: hw_type, hw_index, serial, hw_channel.
+using XlExpectation = std::array<std::uint32_t, 4>;
+
 /// One --connect <network>=<target>.
 struct ConnectRequest
 {
     std::string network;
     std::string target;
+    std::optional<XlExpectation> expect_xl{};
 
     friend bool operator==(const ConnectRequest&, const ConnectRequest&) = default;
 };

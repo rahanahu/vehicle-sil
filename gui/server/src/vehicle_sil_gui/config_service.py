@@ -45,6 +45,7 @@ from .refusal import Refused
 from .runtime_protocol import ConfigInspection, HotDecision, parse_file_only_check, pre_launch_hot_guard
 from .scenarios import (ensure_real_scenario_directory, list_scenarios_detailed, relative_to_config,
                         resolve_scenario, resolve_scenario_save_target)
+from .xl_channels import ListedTarget, parse_xl_targets
 
 MAX_BODY = 64 * 1024
 # The text of a configuration file: `text` of api/check and of POST api/config (as UTF-8), the file of GET api/config
@@ -215,6 +216,34 @@ def usable_text(usable: tuple[str, ...]) -> str:
     return f"the usable ones: {shown}" + (f" and {more} more" if more > 0 else "")
 
 
+def _usable_targets(rows: list, network: str, basis: str | None) -> dict[str, ListedTarget | None]:
+    """Keep allowlist order, but never choose a route from ambiguous or unverified rows."""
+    usable: dict[str, ListedTarget | None] = {}
+    matching = [row for row in rows if isinstance(row, dict) and row.get("name") == network]
+    if any(row.get("kind") != matching[0].get("kind") for row in matching):
+        basis = None
+    for row in matching:
+        listing = row.get("list")
+        if not isinstance(listing, dict) or not isinstance(listing.get("targets"), list):
+            continue
+        kind, backend = row.get("kind"), row.get("backend")
+        route = None
+        if basis is not None and isinstance(kind, str) and isinstance(backend, str):
+            if (kind, backend) == ("can", "xl"):
+                try:
+                    channels = parse_xl_targets(listing, selection_basis=basis)
+                except Refused:
+                    pass  # Still show the list. An invalid XL identity cannot authorize a launch.
+                else:
+                    route = ListedTarget(kind, backend, channels)
+            else:
+                route = ListedTarget(kind, backend)
+        for item in listing["targets"]:
+            if isinstance(item, dict) and item.get("usable") is True and isinstance(value := item.get("value"), str):
+                usable[value] = route if value not in usable and route and route.accepts(value) else None
+    return usable
+
+
 def network_names(result: dict) -> list[str]:
     """The networks of a check result (none when the check could not say: a usage error, a file not read)."""
     networks = result.get("networks")
@@ -381,6 +410,8 @@ class ConfigService:
         # file's stamp, SHA-256, and verified ConfigVersion (including referenced peer_files) then: the only targets
         # that a check or a run passes on (see validate_connect_targets).
         self._targets: dict[tuple[str, str], tuple] = {}
+        # Only the newest in-flight request for a key may publish its list.
+        self._listing: dict[tuple[str, str], object] = {}
 
     @property
     def checks(self) -> set[asyncio.subprocess.Process]:
@@ -721,11 +752,26 @@ class ConfigService:
     async def connections(self, req: ConnectionsRequest, raw_file: object) -> dict:
         """Lists usable external connection targets for one network of the file."""
         network = req.network
-        config = self.resolve(raw_file)
-        await self._ensure_usable()
-        # Asking for a new list ends the last one at once: no run starts with it while this one waits or runs
-        self._targets.pop((config.relative, network), None)
-        code, result = await self._in_check_queue(lambda: self._list_targets(config.relative, network))
+        try:
+            config = self.resolve(raw_file)
+        except Refused:
+            # resolve preserves the relative spelling. A failed refresh still supersedes
+            # both the cached list and an earlier request for exactly that file and network.
+            if isinstance(raw_file, str):
+                self._targets.pop((raw_file, network), None)
+                self._listing.pop((raw_file, network), None)
+            raise
+        key = (config.relative, network)
+        self._targets.pop(key, None)
+        token = object()
+        self._listing[key] = token
+        try:
+            await self._ensure_usable()
+            code, result = await self._in_check_queue(lambda: self._list_targets(config.relative, network, token))
+        finally:
+            # Cancellation or failure leaves no list and never restores an older publisher.
+            if self._listing.get(key) is token:
+                del self._listing[key]
         if code == USAGE_EXIT_CODE:  # the only usage error of this command line: a network the file lacks
             findings = [f for f in result.get("findings", []) if isinstance(f, dict)]
             said = "; ".join(f["message"] for f in findings if isinstance(f.get("message"), str))
@@ -1404,11 +1450,12 @@ class ConfigService:
         checked_stamp: tuple | None = None,
         checked_sha256: str | None = None,
         checked_version: ConfigVersion | None = None,
-    ) -> None:
-        """Enforces the TOCTOU connect-target allowlist populated by POST api/connections."""
+    ) -> dict[tuple[str, str], ListedTarget]:
+        """Validate the allowlist and return the routes verified by this same check."""
+        routes: dict[tuple[str, str], ListedTarget] = {}
         external = [(network, target) for network, target in connect.items() if target != NO_CONNECTION]
         if not external:
-            return
+            return routes
         try:
             resolved = self.root.resolve(relative).absolute
             st = resolved.stat()
@@ -1466,14 +1513,20 @@ class ConfigService:
                 why = f"{relative} has changed since {network!r} was listed"
             elif target not in listed[2]:
                 why = (f"the last list of {network!r} of {relative} does not have {target!r} as usable "
-                       f"({usable_text(listed[2])})")
+                       f"({usable_text(tuple(listed[2]))})")
             else:
+                route = listed[2].get(target) if isinstance(listed[2], dict) else None
+                if route is not None:
+                    routes[network, target] = route
+                elif target.startswith(("virtual:", "physical:", "xl:")):
+                    raise Refused(409, "selection-stale", "list the connection targets again", {"mutated": False})
                 continue
             raise Refused(400, "target-not-listed",
                           f"{why}: ask POST api/connections {{\"file\": {json.dumps(relative)}, \"network\": "
                           f"{json.dumps(network)}}} and give a value that it lists with usable: true, exactly as "
                           "written there, or \"none\" to keep the network on SIL Kit only",
                           {"network": network, "target": target})
+        return routes
 
     def cancel_checks(self) -> None:
         for proc in list(self._checks):
@@ -2512,9 +2565,8 @@ class ConfigService:
                                                   "check object", tail)
         return code, result
 
-    async def _list_targets(self, relative: str, network: str) -> tuple[int, dict]:
+    async def _list_targets(self, relative: str, network: str, token: object) -> tuple[int, dict]:
         stamp, before_version = await self._snapshot_version_or_404(relative)
-        self._targets.pop((relative, network), None)
         preflight_sha, preflight_peers, preflight_inputs_sha = await self._preflight_peer_boundary(
             relative, version=before_version,
         )
@@ -2546,13 +2598,9 @@ class ConfigService:
             tail = err.decode("utf-8", "replace").strip().splitlines()[-10:]
             raise Refused(502, "launcher-output", f"connections --json exited with code {code} and did not write "
                                                   "the connections object", tail)
-        usable = tuple(dict.fromkeys(
-            t["value"] for n in result["networks"]
-            if isinstance(n, dict) and n.get("name") == network and isinstance(n.get("list"), dict)
-            and isinstance(n["list"].get("targets"), list)
-            for t in n["list"]["targets"]
-            if isinstance(t, dict) and t.get("usable") is True and isinstance(t.get("value"), str)))
-        if code != USAGE_EXIT_CODE and (not preflight_peers or effective_version is not None):
+        if (self._listing.get((relative, network)) is token and code != USAGE_EXIT_CODE
+                and (not preflight_peers or effective_version is not None)):
             sha256 = effective_version.sha256 if effective_version is not None else None
+            usable = _usable_targets(result["networks"], network, preflight_inputs_sha if preflight_peers else sha256)
             remember(self._targets, (relative, network), (stamp, sha256, usable, effective_version))
         return code, result

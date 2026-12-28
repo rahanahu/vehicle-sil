@@ -399,6 +399,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `enable` | participant の名前の一覧 | `--enable` |
 | `manual` | participant の名前の一覧 | `--manual` |
 | `connect` | ネットワークの名前から、つなぐ先への対応。先は `--connect` と同じ書き方で、`"none"` はそのネットワークを書かないのと同じです。 | `--connect` |
+| `expect_xl` | 省略できます。指定するときは `connect` の全 Vector XL ネットワーク名に、一覧で選んだチャンネルの `[hw_type, hw_index, serial, hw_channel]`（符号なし32ビット整数4個、serial は0も可）を対応させます。設定にあるネットワークごとに異なるチャンネルを指定します。ブリッジはポートを開く前に4値を照合します。指定時は `--connect` で固定した接続先を上書きしたり、XL の接続先を追加したりできません。 | — |
 | `time_policy` | `"realtime"` か `"free"` | `--time-policy` |
 | `speed` | 0.000001 から 1000000 の数か `"max"` | `--speed` |
 | `start_paused` | `true` か `false`。`run` では、続ける手段として `--stdin-commands` か `--control` も要ります。 | `--start-paused[=true\|false]` |

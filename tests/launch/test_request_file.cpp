@@ -5,6 +5,7 @@
 // time name a value that the file gave, and what the check does with the file's connect and
 // scenario. No process.
 
+#include "check_setup.hpp"
 #include "launch_test_util.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
@@ -152,7 +153,7 @@ TEST_CASE(a_request_file_with_a_mistake_is_refused_with_the_file_and_the_line)
 {
     check_text(errors_of("{\n  \"vehicle_sil_run_request\": 1,\n  \"conect\": {}\n}"),
                "bench.json, line 3: unknown key 'conect': did you mean 'connect'? (the keys here: vehicle_sil_run_request, "
-               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, samples, faults)\n");
+               "variant, params, scenario, case, disable, enable, manual, connect, expect_xl, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, samples, faults)\n");
     // What the caller decides is not in the file.
     CHECK(errors_of(with("\"timeline\": \"t.json\"")).find("unknown key 'timeline'") != std::string::npos);
     CHECK(errors_of(with("\"file\": \"sim.yaml\"")).find("unknown key 'file'") != std::string::npos);
@@ -1545,4 +1546,163 @@ TEST_CASE(samples_request_file_parsing_merge_validation_and_check)
             CHECK(it != res.findings.end() && it->message.find(expected_substr) != std::string::npos);
         }
     }
+}
+
+TEST_CASE(xl_selection_requires_one_identity_for_each_channel_and_survives_request_merge)
+{
+    for (const std::string invalid : {"null", "{}", R"({"A":[1,2,3]})", R"({"A":[1,2,3,4,5]})",
+                                       R"({"A":[true,2,3,4]})", R"({"A":[1,"2",3,4]})", R"({"A":[1,2,-1,4]})",
+                                       R"({"A":[1,2,3,4294967296]})", R"({"B":[1,2,3,4]})",
+                                       R"({"A":[1,2,3,4],"A":[1,2,3,4]})"})
+    {
+        CHECK(!read_request_intent(R"({"connect":{"A":"virtual:1"},"expect_xl":)" + invalid + "}", "intent").file);
+    }
+    for (const auto* invalid : {
+             R"("connect":{"A":"none"},"expect_xl":{"A":[1,2,3,4]})",
+             R"("connect":{"A":"socketcan:can0"},"expect_xl":{"A":[1,2,3,4]})",
+             R"("connect":{"A":"virtual:1","B":"virtual:2"},"expect_xl":{"A":[1,2,3,4],"B":[1,2,3,4]})",
+             R"("connect":{"A":"virtual:1","B":"xl:virtual:01"},"expect_xl":{"A":[1,2,3,4],"B":[1,2,3,5]})"})
+    {
+        CHECK(!read_request_file(with(invalid), "request").file);
+    }
+    const auto file = file_of(with(R"("expect_xl":{"A":[1,2,0,4]},"connect":{"A":"virtual:1"})"));
+    RunRequest cli;
+    for (const auto& conflict : std::vector<ConnectRequest>{{"A", "none"}, {"A", "virtual:2"}, {"A", "physical:2"}})
+    {
+        cli.intent.connect = {conflict};
+        const auto merged = with_request_file(cli, file);
+        for (const auto command : {RequestCommand::Run, RequestCommand::Check})
+        {
+            const auto errors = messages(merged, command);
+            CHECK(std::find(errors.begin(), errors.end(),
+                            "--connect cannot override the expect_xl selection for A") != errors.end());
+        }
+        std::vector<std::string> from_file;
+        CHECK(merge_connect(cli.intent.connect, file.intent.connect, &from_file) == cli.intent.connect);
+        CHECK(from_file.empty());
+    }
+    cli.intent.connect = {{"B", "packet:eth0"}};
+    CHECK(messages(with_request_file(cli, file)).empty());
+    const auto request = with_request_file(RunRequest{}, file);
+    CHECK(messages(request).empty());
+    const SimulationConfig missing;
+    const auto counted = connect_for_config(missing, request.intent.connect, request.origin);
+    CHECK(counted.connect.size() == 1);
+    CHECK(!check_connections(missing, {}, counted.connect, nullptr).findings.empty());
+}
+
+TEST_CASE(xl_selection_checks_file_and_added_targets_by_network_kind_before_any_tool_lookup)
+{
+    using namespace vehicle_sil::config::test::check_setup;
+    using vehicle_sil::NetworkKind;
+    const auto pinned = file_of(with(R"("connect":{"A":"virtual:1"},"expect_xl":{"A":[1,2,3,4]})"));
+    for (const std::string target : {"virtual:1", "physical:1", "xl:virtual:3", "xl:logger"})
+    {
+        RunRequest cli;
+        cli.intent.connect = {{"B", target}};
+        const auto both = file_of(with(R"("connect":{"A":"virtual:1","B":")" + target +
+                                       R"("},"expect_xl":{"A":[1,2,3,4]})"));
+        for (const auto& request : {with_request_file(RunRequest{}, both), with_request_file(cli, pinned)})
+        {
+            CHECK(messages(request, RequestCommand::Run).empty());
+            CHECK(messages(request, RequestCommand::Check).empty());
+            Setup setup;
+            setup.network("A", NetworkKind::Can, 1).network("B", NetworkKind::Can, 2);
+            const auto counted = connect_for_config(setup.config, request.intent.connect, request.origin);
+            FakeTools fake;
+            auto tools = fake.tools();
+            const auto find = tools.find;
+            int lookups = 0;
+            tools.find = [&](std::string_view name) {
+                ++lookups;
+                return find(name);
+            };
+            const auto missing = check_connections(setup.config, {}, counted.connect, &tools);
+            CHECK(missing.findings.size() == 1 && missing.findings.front().severity == Severity::Error &&
+                  missing.findings.front().message == "expect_xl is missing the XL connection for B");
+            CHECK(missing.outside.empty() && lookups == 0 && fake.runs.empty());
+
+            auto& b = setup.config.networks.back();
+            b.kind = NetworkKind::Ethernet;
+            b.external.emplace().all_frames = true;
+            const auto mixed = check_connections(setup.config, {}, counted.connect, &tools);
+            CHECK(mixed.findings.empty() && mixed.outside.size() == 2 && lookups == 2);
+            CHECK(mixed.outside.at(1).target == target && mixed.outside.at(1).tool == "vehicle_sil_ethernet_bridge");
+            CHECK(mixed.outside.at(1).arguments.has_value());
+            const auto& args = *mixed.outside.at(1).arguments;
+            CHECK(std::find(args.begin(), args.end(), "--expect-xl") == args.end());
+            setup.config.networks.front().kind = NetworkKind::Ethernet;
+            const auto wrong = check_connections(setup.config, {}, counted.connect, &tools);
+            CHECK(wrong.findings.size() == 1 && wrong.findings.front().severity == Severity::Error);
+            CHECK(wrong.outside.empty() && lookups == 2);
+        }
+    }
+}
+
+TEST_CASE(xl_selection_refusal_reports_the_time_lock_before_executable_lookup)
+{
+    const auto dir = project("xl_time_lock");
+    const vehicle_sil::config::test::InDirectory there(dir / "project");
+    std::ofstream("can.yaml", std::ios::binary)
+        << "vehicle_sil_simulation: 3\nnetworks:\n  - name: A\n    kind: can\n  - name: B\n    kind: can\n"
+           "participants:\n  - name: Engine\n    command: [missing/engine]\n";
+    const auto file = file_of(with(R"("connect":{"A":"virtual:1","B":"virtual:1"},"expect_xl":{"A":[1,2,3,4]})"));
+    RunRequest given;
+    given.host.config = "can.yaml";
+    for (const auto policy : {TimePolicy::Realtime, TimePolicy::Free})
+    {
+        auto request = with_request_file(given, file);
+        request.intent.time_policy = policy;
+        std::vector<TimeLock> notifications;
+        const auto result = check_file(request, {}, [&](const TimeLock& lock) { notifications.push_back(lock); });
+        CHECK(!result.passed() && result.config && result.errors() == 1);
+        check_text(codes(result, "connect-"), "connect-target ");
+        CHECK(result.time_lock.locked == (policy == TimePolicy::Realtime));
+        CHECK(result.time_lock.because() == list("A", "B"));
+        CHECK(notifications.size() == 1 && notifications.front() == result.time_lock);
+        CHECK(result.participant_base.empty() && result.participants.empty() && result.outside.empty());
+    }
+    given.intent.connect = {{"B", "none"}};
+    CheckOptions options;
+    options.file_only = true;
+    const auto corrected = check_file(with_request_file(given, file), options);
+    CHECK(corrected.passed() && corrected.time_lock.locked && corrected.time_lock.because() == list("A"));
+}
+
+TEST_CASE(xl_selection_reaches_each_bridge_once_and_relisting_cannot_replace_it)
+{
+    using namespace vehicle_sil::config::test::check_setup;
+    Setup setup;
+    setup.network("A", vehicle_sil::NetworkKind::Can, 1).network("B", vehicle_sil::NetworkKind::Can, 2);
+    FakeTools fake;
+    fake.xl_virtual = XlVirtualResolution{{}, {{1, 100, 0, 0, 0}, {2, 100, 1, 0, 1}}};
+    const auto tools = fake.tools();
+    const auto check = [&](const std::string& members) {
+        const auto request = with_request_file(RunRequest{}, file_of(with(members)));
+        CHECK(messages(request).empty());
+        return check_connections(setup.config, {}, request.intent.connect, &tools);
+    };
+    const auto expect = [](const NetworkOutside& outside, const std::string& tuple) {
+        CHECK(outside.arguments.has_value());
+        const auto& args = *outside.arguments;
+        CHECK(std::count(args.begin(), args.end(), "--expect-xl") == 1);
+        CHECK(args.size() >= 2 && args[args.size() - 2] == "--expect-xl" && args.back() == tuple);
+    };
+    const auto single = check(R"("connect":{"A":"virtual:1"},"expect_xl":{"A":[100,0,0,0]})");
+    CHECK(single.findings.empty());
+    expect(single.outside.at(0), "100,0,0,0");
+    const auto physical = check(R"("connect":{"A":"xl:physical:01"},"expect_xl":{"A":[200,1,4294967295,2]})");
+    CHECK(physical.findings.empty());
+    expect(physical.outside.at(0), "200,1,4294967295,2");
+    CHECK(fake.xl_virtual_calls == 0);
+    const auto changed = check(R"("connect":{"A":"virtual:1","B":"virtual:2"},"expect_xl":{"B":[100,1,23,1],"A":[100,0,0,0]})");
+    CHECK(!changed.findings.empty());
+    CHECK(!changed.outside.at(0).arguments && !changed.outside.at(1).arguments);
+    const auto valid = check(R"("expect_xl":{"B":[100,1,0,1],"A":[100,0,0,0]},"connect":{"A":"xl:virtual:01","B":"virtual:2"})");
+    CHECK(valid.findings.empty());
+    expect(valid.outside.at(0), "100,0,0,0");
+    expect(valid.outside.at(1), "100,1,0,1");
+    CHECK(fake.xl_virtual_calls == 2);
+    const auto old = check(R"("connect":{"A":"virtual:1"})");
+    CHECK(outside_text(old).find("--expect-xl") == std::string::npos);
 }

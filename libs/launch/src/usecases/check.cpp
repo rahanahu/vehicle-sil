@@ -20,6 +20,7 @@
 #include "vehicle_sil/config/time_plan.hpp"
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
+#include "vehicle_sil/config/detail/xl_selection.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
@@ -1198,6 +1199,12 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         if (on_time_lock)
         {
             on_time_lock(report.time_lock);
+        }
+        if (auto problem = config::detail::xl_selection_problem(*report.config, connect))
+        {
+            report.findings.push_back(std::move(*problem));
+            finalize(report);
+            return report;
         }
         const HotEligibility hot =
             evaluate_hot_eligibility(report, options.trace_enabled, /*refuse_fixed_registry=*/true);
