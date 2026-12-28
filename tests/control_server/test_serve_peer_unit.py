@@ -457,6 +457,26 @@ class ServePeerUnitTest(unittest.TestCase):
             b'{"command":"run","request":"req.json","peer":"ecu_a","initial_inputs":{"on":true}}\n',
         )
 
+    def test_gui_designation_respects_encoded_run_size(self) -> None:
+        inputs = {f"v{i:026}": 0 for i in range(2041)}
+        field = b',"gui_operator":"vehicle-sil-gui"'
+        # The launcher counts the encoded bytes before LF. An already oversized
+        # command still takes the existing rejection path.
+        for n, size, omit in (
+            (83, MAX_COMMAND_LINE - len(field), False),
+            (84, MAX_COMMAND_LINE - len(field) + 1, True),
+            (116, MAX_COMMAND_LINE, True),
+            (117, MAX_COMMAND_LINE + 1, False),
+        ):
+            with self.subTest(size=size):
+                payload = serve_run_payload("/tmp/r.json", "/tmp/t", 1, peer="Engine",
+                                            initial_inputs={**inputs, "x" * n: 0})
+                plain = protocol.encode_ndjson(payload)
+                self.assertEqual(len(plain), size)
+                expected = plain if omit else plain[:-1] + field + b"}"
+                self.assertEqual(protocol._encode_serve_run(payload, designate_gui=True), expected + b"\n")
+                self.assertEqual(protocol._encode_serve_run(payload), plain + b"\n")
+
     def test_serve_start_validates_and_preserves_mutual_exclusion_before_sending(self) -> None:
         procs: list[_FakeProcess] = []
         handler = _make_run_handler([2])

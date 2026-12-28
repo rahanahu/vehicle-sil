@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from vehicle_sil_control.protocol import serve_run_command
+from vehicle_sil_control.protocol import MAX_COMMAND_LINE, serve_run_command
 from vehicle_sil_gui.launcher import Launcher
 from vehicle_sil_gui.refusal import Refused
 from vehicle_sil_gui.runtime import HotDecision, RunSpec, ServeRuntime
@@ -47,10 +47,16 @@ SPEC = RunSpec("sim.yaml", Path("request.json"), credentials=Path("credentials")
 
 @pytest.mark.parametrize("once", [False, True])
 @pytest.mark.parametrize("features", [[], ["expect-xl-v1"], ["gui-operator-v1"], ["gui-operator-v1", "expect-xl-v1"]])
-def test_run_features_belong_to_the_receiving_child(once, features):
+@pytest.mark.parametrize("full_line", [False, True])
+def test_run_features_belong_to_the_receiving_child(once, features, full_line):
     resident = child(once=once, features=features)
     runtime = runtime_for(resident, resident)
     spec = replace(SPEC, hot_decision=HotDecision(not once))
+    if full_line:
+        # Use an escaped non-ASCII path so the limit must be checked on wire bytes.
+        name = "車" * 10_000
+        padding = MAX_COMMAND_LINE - len(serve_run_command(name, command_id=1).removesuffix(b"\n"))
+        spec = replace(spec, request=Path(name + "x" * padding))
     if "expect-xl-v1" not in features:
         with pytest.raises(Refused) as exc:
             asyncio.run(runtime.start_run(replace(spec, requires_expect_xl=True)))
@@ -63,9 +69,20 @@ def test_run_features_belong_to_the_receiving_child(once, features):
         spec = replace(spec, requires_expect_xl=True)
     assert asyncio.run(runtime.start_run(spec)).run_id == "child-run"
     expected = serve_run_command(spec.request, command_id=1)
-    if "gui-operator-v1" in features:
+    if full_line:
+        assert len(expected) == MAX_COMMAND_LINE + 1  # includes LF
+    elif "gui-operator-v1" in features:
         expected = expected[:-2] + b',"gui_operator":"vehicle-sil-gui"}\n'
     resident.proc.stdin.write.assert_called_once_with(expected)
+
+    if full_line and not once:
+        handle_resident_stdout_line(resident, json.dumps({"event": "result", "run": "child-run"}))
+        asyncio.run(runtime.start_run(replace(spec, request=SPEC.request)))
+        assert resident.proc.stdin.write.call_count == 2
+        next_run = json.loads(resident.proc.stdin.write.call_args.args[0])
+        assert next_run["id"] == 2 and next_run["request"] == str(SPEC.request)
+        assert ("gui_operator" in next_run) == ("gui-operator-v1" in features)
+        runtime._spawn_process.assert_not_called()
 
 
 @pytest.mark.parametrize("change", [
