@@ -2297,13 +2297,23 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
         peerB2 = make_peer_b();
         agent_tx2 = std::make_unique<control_silkit::AgentTransport>(agentB2, *peerB2, agent_opts);
         peerB2->start(scaled_timeout(30s));
+        // B2 is a non-stepping autonomous ParticipantRuntime started after wait_for_hellos() has
+        // already returned. Match RunParticipants mid-run start (run_peer_start.cpp) by re-probing
+        // the new unready connection if the initial on_hello() probe raced with SIL Kit command
+        // topic matching.
         CHECK(vehicle_sil::unit::eventually(
             [&] {
                 const auto l = transport_ptr->link("B");
-                return l && l->state == control_silkit::LinkState::Connected && l->ready && l->connection_id != 0 &&
-                       l->connection_id != frozen_conn && !l->incarnation.empty() && l->incarnation != frozen_inc;
+                const bool new_link = l && l->state == control_silkit::LinkState::Connected && l->connection_id != 0 &&
+                                      l->connection_id != frozen_conn && !l->incarnation.empty() &&
+                                      l->incarnation != frozen_inc;
+                if (new_link && !l->ready)
+                {
+                    static_cast<void>(transport_ptr->probe("B"));
+                }
+                return new_link && l->ready;
             },
-            30s));
+            30s, 10ms));
         const auto replaced = transport_ptr->link("B");
         CHECK(replaced.has_value());
         replaced_conn = replaced->connection_id;
