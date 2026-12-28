@@ -1,4 +1,5 @@
-import { ActionError } from './front-types';
+import { selectConnectChoice, stepConnectLink } from './front-outside';
+import { ActionError, type ConnectTarget } from './front-types';
 import { httpExample } from './testing/protocol-examples';
 import {
   alreadyRunning,
@@ -601,6 +602,127 @@ describe('the front door: connecting outside', () => {
         { type: 'synced', run_id: '1', last_seq: 40 },
       );
       expect(rig.front.outside.get().map((o) => o.network)).toEqual(['ETH_EXT']);
+    });
+
+    it('reverts unlisted, ambiguous, unusable, or unverified-XL choices in selectConnectChoice while keeping valid XL and non-XL choices', () => {
+      const xl10: ConnectTarget = {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 10',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      };
+      const xlBusy: ConnectTarget = { ...xl10, usable: false, reason: 'in use' };
+      const xlUnverified: ConnectTarget = {
+        backend: 'xl',
+        value: 'virtual:2',
+        label: 'virtual:2',
+        detail: 'corrupt',
+        usable: true,
+        reason: null,
+      };
+      const nonXlUsable: ConnectTarget = {
+        backend: 'packet',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      };
+      const nonXlUnusable: ConnectTarget = {
+        backend: 'tap',
+        value: 'tap:lo',
+        label: 'tap:lo',
+        detail: '',
+        usable: false,
+        reason: 'not Ethernet',
+      };
+
+      expect(selectConnectChoice('none', undefined)).toEqual({ target: 'none', expect_xl: null });
+      expect(selectConnectChoice('', undefined)).toEqual({ target: 'none', expect_xl: null });
+      expect(selectConnectChoice('virtual:2', undefined)).toEqual({
+        revert: "'virtual:2' is not in the list of this computer: back to SIL Kit only",
+      });
+      expect(selectConnectChoice('virtual:2', xl10)).toEqual({
+        revert: "'virtual:2' is not in the list of this computer: back to SIL Kit only",
+      });
+      expect(selectConnectChoice('virtual:1', undefined, { ambiguous: true })).toEqual({
+        revert: "'virtual:1' is ambiguous in the list of this computer: back to SIL Kit only",
+      });
+      expect(selectConnectChoice('virtual:1', xlBusy)).toEqual({
+        revert: "'virtual:1' cannot be used (in use): back to SIL Kit only",
+      });
+      expect(selectConnectChoice('tap:lo', nonXlUnusable)).toEqual({
+        revert: "'tap:lo' cannot be used (not Ethernet): back to SIL Kit only",
+      });
+      expect(selectConnectChoice('virtual:2', xlUnverified)).toEqual({
+        revert: "'virtual:2' has no verified Vector XL channel identity: back to SIL Kit only",
+      });
+      expect(selectConnectChoice('virtual:1', xl10)).toEqual({
+        target: 'virtual:1',
+        expect_xl: [100, 0, 10, 0],
+      });
+      expect(selectConnectChoice('virtual:1', nonXlUsable)).toEqual({
+        target: 'virtual:1',
+        expect_xl: null,
+      });
+    });
+
+    it('preserves initial connecting -> online while invalidating reconnects and server instance changes in stepConnectLink', () => {
+      // Initial connecting -> connecting -> online does not invalidate startup listing.
+      let cursor = {
+        link: 'connecting' as const,
+        instance: null as string | null,
+        initialConnecting: true,
+      };
+      let step = stepConnectLink(cursor, { link: 'connecting', instance: null });
+      expect(step.invalidate).toBe(false);
+      expect(step.cursor.initialConnecting).toBe(true);
+
+      step = stepConnectLink(step.cursor, { link: 'online', instance: 'inst-A' });
+      expect(step.invalidate).toBe(false);
+      expect(step.cursor).toEqual({ link: 'online', instance: 'inst-A', initialConnecting: false });
+
+      // Normal online status update on same instance does not invalidate.
+      step = stepConnectLink(step.cursor, { link: 'online', instance: 'inst-A' });
+      expect(step.invalidate).toBe(false);
+
+      // Subsequent online -> connecting -> online (reconnect) invalidates on both transitions.
+      step = stepConnectLink(step.cursor, { link: 'connecting', instance: 'inst-A' });
+      expect(step.invalidate).toBe(true);
+      expect(step.cursor.initialConnecting).toBe(false);
+      step = stepConnectLink(step.cursor, { link: 'online', instance: 'inst-A' });
+      expect(step.invalidate).toBe(true);
+
+      // Online inst-A -> null -> inst-B detects instance switch across null target.
+      step = stepConnectLink(step.cursor, { link: 'online', instance: null });
+      expect(step.invalidate).toBe(false);
+      expect(step.cursor.instance).toBe('inst-A');
+      step = stepConnectLink(step.cursor, { link: 'online', instance: 'inst-B' });
+      expect(step.invalidate).toBe(true);
+      expect(step.cursor.instance).toBe('inst-B');
+
+      // Initial connecting -> offline -> connecting -> online invalidates throughout recovery.
+      cursor = { link: 'connecting', instance: null, initialConnecting: true };
+      step = stepConnectLink(cursor, { link: 'offline', instance: null });
+      expect(step.invalidate).toBe(true);
+      expect(step.cursor.initialConnecting).toBe(false);
+      step = stepConnectLink(step.cursor, { link: 'connecting', instance: null });
+      expect(step.invalidate).toBe(true);
+      step = stepConnectLink(step.cursor, { link: 'online', instance: null });
+      expect(step.invalidate).toBe(true);
+
+      // Initial connecting with an instance switch invalidates immediately.
+      cursor = { link: 'connecting', instance: 'inst-A', initialConnecting: true };
+      step = stepConnectLink(cursor, { link: 'connecting', instance: 'inst-B' });
+      expect(step.invalidate).toBe(true);
+      expect(step.cursor).toEqual({
+        link: 'connecting',
+        instance: 'inst-B',
+        initialConnecting: false,
+      });
     });
   });
 });

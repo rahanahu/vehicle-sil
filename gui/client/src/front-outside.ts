@@ -7,6 +7,7 @@ import type { CheckResult, Connections, ServerMessage } from './protocol';
 import type {
   ConnectEntry,
   ConnectTarget,
+  Link,
   Outside,
   XlChannelIdentity,
   XlExpectation,
@@ -223,19 +224,32 @@ export type ExplicitConnectSelection =
 
 /**
  * Resolves an explicit operator choice against the rendered `offered` entry.
+ * Unlisted, ambiguous, or unusable targets revert to `'none'` without committing an unpinned selection.
  * Vector XL targets require a verified `entry.xl` 4-tuple; non-XL targets clear any prior `expect_xl`.
  */
 export function selectConnectChoice(
   value: string,
   offered: ConnectTarget | undefined,
+  options?: { readonly ambiguous?: boolean | undefined },
 ): ExplicitConnectSelection {
   if (value === 'none' || value === '') return { target: 'none', expect_xl: null };
-  if (offered?.backend === 'xl') {
-    if (
-      !offered.usable ||
-      !offered.xl ||
-      offered.value !== `${offered.xl.target}:${offered.xl.number}`
-    ) {
+  if (options?.ambiguous === true) {
+    return {
+      revert: `'${value}' is ambiguous in the list of this computer: back to SIL Kit only`,
+    };
+  }
+  if (!offered || offered.value !== value) {
+    return {
+      revert: `'${value}' is not in the list of this computer: back to SIL Kit only`,
+    };
+  }
+  if (!offered.usable) {
+    return {
+      revert: `'${value}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: back to SIL Kit only`,
+    };
+  }
+  if (offered.backend === 'xl') {
+    if (!offered.xl || offered.value !== `${offered.xl.target}:${offered.xl.number}`) {
       return {
         revert: `'${value}' has no verified Vector XL channel identity: back to SIL Kit only`,
       };
@@ -243,6 +257,37 @@ export function selectConnectChoice(
     return { target: value, expect_xl: offered.xl.expect_xl };
   }
   return { target: value, expect_xl: null };
+}
+
+/** Tracks link and server instance across `Front.status` updates for `<vsil-connect>` invalidation. */
+export interface ConnectLinkCursor {
+  readonly link: Link;
+  readonly instance: string | null;
+  readonly initialConnecting: boolean;
+}
+
+/**
+ * Advances the `<vsil-connect>` link/instance cursor and reports whether cached candidates and in-flight
+ * listing requests must be invalidated. Initial `connecting -> online` preserves a listing obtained during
+ * startup; any disconnect, reconnect, or server instance switch invalidates.
+ */
+export function stepConnectLink(
+  prev: ConnectLinkCursor,
+  next: { readonly link: Link; readonly instance: string | null },
+): { readonly cursor: ConnectLinkCursor; readonly invalidate: boolean } {
+  const instanceChanged =
+    prev.instance !== null && next.instance !== null && next.instance !== prev.instance;
+  const isInitialConnect =
+    prev.initialConnecting && (next.link === 'connecting' || next.link === 'online');
+  const linkChanged = !isInitialConnect && (next.link !== 'online' || prev.link !== 'online');
+  return {
+    cursor: {
+      link: next.link,
+      instance: next.instance ?? prev.instance,
+      initialConnecting: prev.initialConnecting && next.link === 'connecting' && !instanceChanged,
+    },
+    invalidate: linkChanged || instanceChanged,
+  };
 }
 
 /** The counts of the `outside` events of one run. */
