@@ -789,3 +789,18 @@ test('diffTimelines distinguishes events[].generation_reset, sorts deterministic
   assert.throws(() => diffTimelines(missingGen, makeV4Ev([])), /events\[0\]\.generation_reset/);
   assert.throws(() => diffTimelines(makeV4Ev([]), overSafe), /events\[0\]\.generation_reset/);
 });
+
+test('diffTimelines preserves counts and times for repeated ECU events', () => {
+  const stop = { at_ms: 25, participant: 'Engine', level: 'info', text: 'stop confirmed' };
+  const start = { ...stop, text: 'start confirmed' };
+  const run = (events) => minimalTimeline({ vehicle_sil_timeline: 4, events });
+  const before = run([stop, start, stop]);
+  assert.equal(diffTimelines(before, before).identical, true);
+  const diff = diffTimelines(before, run([stop, start, { ...stop, at_ms: 30 }]));
+  assert.equal(diff.identical, false);
+  assert.equal(earliestDivergenceMs(diff), 25);
+  assert.deepEqual(diff.events.onlyBefore, [
+    { atMs: 25, participant: 'Engine', level: 'info', text: 'stop confirmed' },
+  ]);
+  assert.deepEqual(diff.events.onlyAfter, [{ ...diff.events.onlyBefore[0], atMs: 30 }]);
+});

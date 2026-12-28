@@ -594,6 +594,37 @@ TimelineRecord::ParticipantEvents& TimelineRecord::participant_events_for(std::s
     return added;
 }
 
+void TimelineRecord::record_initial_starts(std::span<const std::string> participants)
+{
+    if (!events_enabled_ || participants.empty() || next_event_seq_ != 0 || !events_dropped_.empty())
+    {
+        return;
+    }
+    const auto fill = [participants](TimelineRecord& record) {
+        for (const auto& name : participants)
+        {
+            record.event(name, SimTime{}, control::EventLevel::Info, "Runner: ECU start confirmed");
+        }
+    };
+    if (!closed_)
+    {
+        fill(*this);
+    }
+    else if (recorded_to_ == SimTime{})
+    {
+        // begin() can decide every step before startup is confirmed. Apply exactly the
+        // same event limits and ordering without reopening the closed scenario record.
+        TimelineRecord initial(std::span<const RecordedVariable>{}, limits_);
+        initial.enable_events();
+        fill(initial);
+        initial.close(SimTime{});
+        events_ = std::move(initial.events_);
+        events_dropped_ = std::move(initial.events_dropped_);
+        events_total_ = initial.events_total_;
+        next_event_seq_ = initial.next_event_seq_;
+    }
+}
+
 void TimelineRecord::event(std::string participant, SimTime at, control::EventLevel level, std::string text)
 {
     if (closed_ || !events_enabled_)

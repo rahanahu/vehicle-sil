@@ -116,6 +116,8 @@ struct ModelEcu
     std::vector<Command> queue{};
     std::optional<SimTime> last_step{};
     SimTime next_step{};
+    /// Observed first step passed to ScenarioEngine (nullopt: unobserved late-join peer).
+    std::optional<SimTime> first_step = SimTime{};
     std::uint64_t sequence = 0;
 };
 
@@ -158,6 +160,13 @@ public:
     /// The results of the writes for this time are forgotten by the time the engine has waited
     /// (as a hub that keeps too few).
     std::optional<SimTime> forgets{};
+    /// When true, run() / run_at() drive ScenarioEngine via two-phase tick_begin() +
+    /// targeted settle + tick_after_settle() instead of legacy tick().
+    bool settle_before_write = false;
+    /// Virtual timestamps at which tick_begin() / tick_after_settle() requested a targeted settle.
+    std::vector<SimTime> settled_ticks{};
+
+    [[nodiscard]] std::size_t write_calls() const noexcept { return static_cast<std::size_t>(tickets_); }
 
     World()
     {
@@ -303,8 +312,13 @@ public:
         for (const auto& p : s.participants)
         {
             EnginePeer peer;
-            peer.connected = std::any_of(ecus.begin(), ecus.end(), [&p](const ModelEcu& m) { return m.name == p.name; });
+            const auto it = std::find_if(ecus.begin(), ecus.end(), [&p](const ModelEcu& m) { return m.name == p.name; });
+            peer.connected = it != ecus.end();
             peer.schema = model_variables();
+            if (it != ecus.end())
+            {
+                peer.first_step = it->first_step;
+            }
             peers.push_back(std::move(peer));
         }
         if (!e.extra_participants().empty())
@@ -324,13 +338,13 @@ public:
         for (SimTime p{}; p <= at(limit); p += tick)
         {
             // Everything of the steps before p is there, in any order.
-            run_steps([p](const ModelEcu& m) { return m.next_step < p; });
+            run_steps([p](const ModelEcu& m) { return m.first_step.has_value() && m.next_step < p; });
             deliver([p](SimTime t) { return t < p; });
             // The steps at p itself: as the policy says.
             for (std::size_t i = 0; i < ecus.size(); ++i)
             {
                 const std::size_t index = reverse ? ecus.size() - 1 - i : i;
-                if (ecus[index].next_step == p && policy(index, p) != 2)
+                if (ecus[index].first_step.has_value() && ecus[index].next_step == p && policy(index, p) != 2)
                 {
                     const bool now = policy(index, p) == 0;
                     step(index);
@@ -347,7 +361,65 @@ public:
                 break;
             }
             current_p_ = p;
-            if (e.tick(p))
+            if (settle_before_write)
+            {
+                auto req = e.tick_begin(p);
+                if (!req)
+                {
+                    if (e.over())
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    bool finished = false;
+                    const std::size_t max_rounds = s.participants.size() + 2;
+                    for (std::size_t round = 0; round < max_rounds && req && req->needed(); ++round)
+                    {
+                        settled_ticks.push_back(p);
+                        const auto ecu_requested = [&](const ModelEcu& m) {
+                            for (const std::size_t idx : req->participants)
+                            {
+                                if (idx < s.participants.size() && s.participants[idx].name == m.name)
+                                {
+                                    return true;
+                                }
+                            }
+                            for (const std::uint64_t ticket : req->write_tickets)
+                            {
+                                if (std::any_of(m.queue.begin(), m.queue.end(),
+                                                [ticket](const ModelEcu::Command& c) { return c.ticket == ticket; }))
+                                {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+                        run_steps([p, &ecu_requested](const ModelEcu& m) {
+                            return m.first_step.has_value() && m.next_step <= p && ecu_requested(m);
+                        });
+                        deliver([p](SimTime t) { return t <= p; });
+                        ScenarioEngine::SettleRequest next_req;
+                        ScenarioEngine::SettleRequest* next_ptr = (round + 1 < max_rounds) ? &next_req : nullptr;
+                        if (e.tick_after_settle(p, next_ptr))
+                        {
+                            finished = true;
+                            break;
+                        }
+                        if (next_ptr == nullptr || !next_req.needed())
+                        {
+                            break;
+                        }
+                        req = std::move(next_req);
+                    }
+                    if (finished)
+                    {
+                        break;
+                    }
+                }
+            }
+            else if (e.tick(p))
             {
                 break;
             }
@@ -395,6 +467,10 @@ public:
             auto it = std::find_if(ecus.begin(), ecus.end(), [&p](const ModelEcu& m) { return m.name == p.name; });
             peer.connected = it != ecus.end();
             peer.schema = model_variables();
+            if (it != ecus.end())
+            {
+                peer.first_step = it->first_step;
+            }
             peers.push_back(std::move(peer));
             if (explicit_seeds.empty())
             {
@@ -411,12 +487,12 @@ public:
         {
             for (SimTime p = guard_p + tick; p <= at(limit); p += tick)
             {
-                run_steps([p](const ModelEcu& m) { return m.next_step < p; });
+                run_steps([p](const ModelEcu& m) { return m.first_step.has_value() && m.next_step < p; });
                 deliver([p](SimTime t) { return t < p; });
                 for (std::size_t i = 0; i < ecus.size(); ++i)
                 {
                     const std::size_t index = reverse ? ecus.size() - 1 - i : i;
-                    if (ecus[index].next_step == p && policy(index, p) != 2)
+                    if (ecus[index].first_step.has_value() && ecus[index].next_step == p && policy(index, p) != 2)
                     {
                         const bool now = policy(index, p) == 0;
                         step(index);
@@ -433,7 +509,65 @@ public:
                     break;
                 }
                 current_p_ = p;
-                if (e.tick(p))
+                if (settle_before_write)
+                {
+                    auto req = e.tick_begin(p);
+                    if (!req)
+                    {
+                        if (e.over())
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        bool finished = false;
+                        const std::size_t max_rounds = s.participants.size() + 2;
+                        for (std::size_t round = 0; round < max_rounds && req && req->needed(); ++round)
+                        {
+                            settled_ticks.push_back(p);
+                            const auto ecu_requested = [&](const ModelEcu& m) {
+                                for (const std::size_t idx : req->participants)
+                                {
+                                    if (idx < s.participants.size() && s.participants[idx].name == m.name)
+                                    {
+                                        return true;
+                                    }
+                                }
+                                for (const std::uint64_t ticket : req->write_tickets)
+                                {
+                                    if (std::any_of(m.queue.begin(), m.queue.end(),
+                                                    [ticket](const ModelEcu::Command& c) { return c.ticket == ticket; }))
+                                    {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            };
+                            run_steps([p, &ecu_requested](const ModelEcu& m) {
+                                return m.first_step.has_value() && m.next_step <= p && ecu_requested(m);
+                            });
+                            deliver([p](SimTime t) { return t <= p; });
+                            ScenarioEngine::SettleRequest next_req;
+                            ScenarioEngine::SettleRequest* next_ptr = (round + 1 < max_rounds) ? &next_req : nullptr;
+                            if (e.tick_after_settle(p, next_ptr))
+                            {
+                                finished = true;
+                                break;
+                            }
+                            if (next_ptr == nullptr || !next_req.needed())
+                            {
+                                break;
+                            }
+                            req = std::move(next_req);
+                        }
+                        if (finished)
+                        {
+                            break;
+                        }
+                    }
+                }
+                else if (e.tick(p))
                 {
                     break;
                 }
@@ -569,7 +703,9 @@ private:
         m.pulse = now == at(200ms);
         const double target = 10.0 * static_cast<double>(m.level);
         m.speed += std::clamp(target - m.speed, -50.0, 50.0);
-        if (m.sample_period <= SimDuration::zero() || to_ns(now) % m.sample_period.count() == 0)
+        const std::int64_t origin_ns = m.first_step ? to_ns(*m.first_step) : 0;
+        if (m.sample_period <= SimDuration::zero() ||
+            (to_ns(now) >= origin_ns && (to_ns(now) - origin_ns) % m.sample_period.count() == 0))
         {
             control::Snapshot sample;
             sample.time = now;
