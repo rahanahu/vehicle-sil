@@ -1511,3 +1511,152 @@ TEST_CASE(diagnostic_xl_deterministic_device_loss_after_chip_state_accepts)
         CHECK(!fake_xl::port_state(kPhysical1Idx).open);
     }
 }
+
+TEST_CASE(diagnostic_xl_fault_precedence_over_concurrent_stop_and_recovery)
+{
+    using detail::backend::ChipLevel;
+    using detail::backend::ChipState;
+
+    // 1. Deterministic Fault-over-Stop precedence with --stop-on-stdin-eof (poll_stdin_eof() == true)
+    //    and a produced diagnostic result:
+    //    While the owner thread is flushing "[diagnostic] result=timed_out correlation=0x01\n"
+    //    (state.mutex unlocked), inject a non-recoverable bus-off restart failure
+    //    (set_activate_fails(true) + BusOff) and wait until !fake_xl::port_state(kPhysical1Idx).active
+    //    confirms XlCanPort::Impl::restart_channel() has deactivated the port and is committed to
+    //    delivering ExternalEventKind::Fault before receive_thread can exit (and therefore before
+    //    teardown() can finish joining it). Arm poll_stdin_eof() to return true on the immediately
+    //    following loop iteration so both state.failure_reason and stopRequested() (via stdinEofStop)
+    //    are guaranteed active at the post-teardown exit-code decision. Fault must win (exit 1).
+    {
+        fake_xl::reset();
+        DirectXlOptions opts = physical1_options();
+        opts.stop_on_stdin_eof = true;
+        CapturedIo io;
+        std::atomic<bool> eofActive{false};
+        std::atomic<bool> eofReturned{false};
+        bool resultObserved = false;
+
+        auto cfg = io.make_config(10ms);
+        cfg.port_options.bitrate = std::uint32_t{500000u};
+        cfg.port_options.bus_off_restart = 10ms;
+        cfg.stdin_is_pipe = [] { return true; };
+        cfg.poll_stdin_eof = [&] {
+            if (eofActive.load(std::memory_order_acquire))
+            {
+                eofReturned.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        };
+        const auto baseWriteStdout = std::move(cfg.write_stdout);
+        cfg.write_stdout = [&](std::string_view text) {
+            const bool ok = baseWriteStdout(text);
+            if (text.find("[diagnostic] result=") == 0)
+            {
+                resultObserved = true;
+                CHECK(fake_xl::port_state(kPhysical1Idx).open);
+                CHECK(fake_xl::port_state(kPhysical1Idx).active);
+                CHECK(fake_xl::port_state(kPhysical1Idx).init_access);
+                fake_xl::set_bus_off_persists(kPhysical1Idx, true);
+                fake_xl::set_activate_fails(true);
+                fake_xl::set_chip_state(kPhysical1Idx, ChipState{ChipLevel::BusOff, 255, 0});
+                CHECK(vehicle_sil::unit::eventually(
+                    [] { return !fake_xl::port_state(kPhysical1Idx).active; }, 5s));
+                eofActive.store(true, std::memory_order_release);
+            }
+            return ok;
+        };
+
+        const int exitCode = run_direct_xl(opts, cfg);
+        CHECK(resultObserved);
+        CHECK(eofReturned.load(std::memory_order_acquire));
+        CHECK_EQ(exitCode, kExitFailed);
+        CHECK_EQ(io.ready_count, 1u);
+        CHECK_EQ(io.result_count(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 0u);
+        CHECK(io.all_stdout() == "vector-xl-ready\n[diagnostic] result=timed_out correlation=0x01\n");
+        CHECK(io.all_stderr().find("error: ") == 0u);
+        CHECK(io.all_stderr().find("could not be restarted") != std::string::npos);
+        CHECK(io.all_stderr().find(kMonitorUnavailablePrefix) == std::string::npos);
+        CHECK(!fake_xl::port_state(kPhysical1Idx).open);
+
+        // Clean recovery on the same channel once the bus and controller recover.
+        fake_xl::set_activate_fails(false);
+        fake_xl::set_bus_off_persists(kPhysical1Idx, false);
+        fake_xl::set_chip_state(kPhysical1Idx, ChipState{ChipLevel::ErrorActive, 0, 0});
+
+        fake_xl::TestNode responder(kPhysical1Idx);
+        CapturedIo ioRecovery;
+        std::atomic<bool> pipeClosed{false};
+        auto cfgRecovery = ioRecovery.make_config(20ms);
+        cfgRecovery.stdin_is_pipe = [] { return true; };
+        cfgRecovery.poll_stdin_eof = [&] { return pipeClosed.load(std::memory_order_acquire); };
+        int exitRecovery = -1;
+        std::thread runnerRecovery([&] { exitRecovery = run_direct_xl(opts, cfgRecovery); });
+
+        CHECK(ioRecovery.wait_ready());
+        const auto req = responder.receive(scaled_timeout(3000ms));
+        CHECK(req.has_value());
+        if (req)
+        {
+            responder.send(fake_xl::Frame{kResponseId, false, false, 1, {req->data[0]}});
+        }
+        const auto diagLine = ioRecovery.wait_result_line();
+        CHECK(diagLine.has_value());
+        if (diagLine)
+        {
+            CHECK(*diagLine == "[diagnostic] result=succeeded correlation=0x01\n");
+        }
+        pipeClosed.store(true, std::memory_order_release);
+        runnerRecovery.join();
+        CHECK_EQ(exitRecovery, kExitOk);
+        CHECK_EQ(ioRecovery.ready_count, 1u);
+        CHECK_EQ(ioRecovery.result_count(), 1u);
+        CHECK_EQ(ioRecovery.monitor_unavailable_count(), 0u);
+        CHECK(ioRecovery.all_stderr().empty());
+        CHECK(!fake_xl::port_state(kPhysical1Idx).open);
+    }
+
+    // 2. Deterministic Fault-over-Stop precedence via external stop_requested flag
+    //    (without --stop-on-stdin-eof), verifying Fault still wins over stopRequested().
+    {
+        fake_xl::reset();
+        CapturedIo io;
+        std::atomic<bool> stop{false};
+        bool resultObserved = false;
+
+        auto cfg = io.make_config(10ms, &stop);
+        cfg.port_options.bitrate = std::uint32_t{500000u};
+        cfg.port_options.bus_off_restart = 10ms;
+        const auto baseWriteStdout = std::move(cfg.write_stdout);
+        cfg.write_stdout = [&](std::string_view text) {
+            const bool ok = baseWriteStdout(text);
+            if (text.find("[diagnostic] result=") == 0)
+            {
+                resultObserved = true;
+                CHECK(fake_xl::port_state(kPhysical1Idx).active);
+                fake_xl::set_bus_off_persists(kPhysical1Idx, true);
+                fake_xl::set_activate_fails(true);
+                fake_xl::set_chip_state(kPhysical1Idx, ChipState{ChipLevel::BusOff, 255, 0});
+                CHECK(vehicle_sil::unit::eventually(
+                    [] { return !fake_xl::port_state(kPhysical1Idx).active; }, 5s));
+                stop.store(true, std::memory_order_release);
+            }
+            return ok;
+        };
+
+        const int exitCode = run_direct_xl(physical1_options(), cfg);
+        CHECK(resultObserved);
+        CHECK(stop.load(std::memory_order_acquire));
+        CHECK_EQ(exitCode, kExitFailed);
+        CHECK_EQ(io.ready_count, 1u);
+        CHECK_EQ(io.result_count(), 1u);
+        CHECK_EQ(io.monitor_unavailable_count(), 0u);
+        CHECK(io.all_stdout() == "vector-xl-ready\n[diagnostic] result=timed_out correlation=0x01\n");
+        CHECK(io.all_stderr().find("error: ") == 0u);
+        CHECK(io.all_stderr().find("could not be restarted") != std::string::npos);
+        CHECK(io.all_stderr().find(kMonitorUnavailablePrefix) == std::string::npos);
+        CHECK(!fake_xl::port_state(kPhysical1Idx).open);
+        fake_xl::reset();
+    }
+}
