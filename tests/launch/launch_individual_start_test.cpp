@@ -5,6 +5,7 @@
 #include "usecases/peer_start.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/scenario/timeline.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
@@ -4383,6 +4384,8 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         checked.config->participants.at(1).required = false;
 
         runner::RunChoices choices = run_choices(check_req);
+        choices.record_events = true;
+        choices.timeline = process::utf8_from_path(sub / "optional.timeline.json");
         runner::RunPlan plan = runner::plan_run(checked, nullptr, sub, choices, {}, /*control_server=*/false);
         require(plan.autonomous_batch_start,
                 "multi-peer optional-exit test must run with plan.autonomous_batch_start == true");
@@ -4496,6 +4499,12 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
         hub_cv.notify_all();
         driver.join(format_run_text(rep));
         require(stream.wait_written(scaled_timeout(20s)) && stream.shutdown(), "batch A+B stream shutdown failed");
+        require(rep.run->scenario.timeline_record != nullptr, "missing optional-exit timeline");
+        const auto& events = rep.run->scenario.timeline_record->events();
+        require(std::count_if(events.begin(), events.end(), [](const auto& e) {
+                    return e.participant == "B" && e.level == control::EventLevel::Warning &&
+                           e.text == "Runner: ECU process failed";
+                }) == 1, "expected one warning for B's confirmed process failure");
 
         const auto lines = cap.snapshot();
         const std::size_t exit_code_events = static_cast<std::size_t>(std::count_if(

@@ -621,6 +621,26 @@ test('reader strictly validates peer_generations[] and series[].gaps[] and expos
   assert.match(JSON.stringify(resetFloatOneRes.timeline), /"generation_reset":1,/);
 });
 
+test('same-time confirmations keep their recording order and repeated entries on reload', () => {
+  const events = ['stop confirmed', 'start confirmed', 'start confirmed'].map((text) => ({
+    at_ms: 80,
+    participant: 'Engine',
+    level: 'info',
+    text,
+  }));
+  const input = makeV4Timeline({ events });
+  const eventRead = readTimeline(input);
+  assert.equal(eventRead.error, undefined);
+  const saved = readTimeline(JSON.stringify(eventRead.timeline));
+  assert.deepEqual(saved.timeline.events, events);
+  assert.deepEqual(
+    buildModel(saved.timeline).events.map((ev) => ev.text),
+    events.map((ev) => ev.text),
+  );
+  eventRead.timeline.events[0].text = 'mutated';
+  assert.equal(input.events[0].text, 'stop confirmed');
+});
+
 test('unregistered peer gen 1 rejoin ordering, safe-integer JSON round-trip, and per-layer numeric contracts', () => {
   const maxSafe = Number.MAX_SAFE_INTEGER; // 9007199254740991 (2^53 - 1)
   const aboveSafe = maxSafe + 1; // 9007199254740992 (2^53)

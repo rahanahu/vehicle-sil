@@ -1320,3 +1320,32 @@ test('ECU events generation_reset: formatEventParticipant, model propagation, (g
     assert.equal(readoutReset.textContent, 'Engine (gen 1, reset 1) [warning]: boot');
   });
 });
+
+test('ECU confirmations retain recording order in the drawer, tooltip and search', async () => {
+  await withMockDom(async ({ Element: MockElement }) => {
+    const tl = globalThis.structuredClone(fixture('ecu_events'));
+    tl.vehicle_sil_timeline = 4;
+    tl.events = ['stop', 'start'].map((action) => ({
+      at_ms: 80,
+      participant: 'Engine',
+      level: 'info',
+      text: 'Runner: ECU ' + action + ' confirmed',
+    }));
+    const el = await mount(MockElement, tl);
+    const rows = el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
+    assert.equal(rows.length, 2);
+    assert.match(rows[0].textContent, /Engine.*stop confirmed/);
+    assert.match(rows[1].textContent, /Engine.*start confirmed/);
+    const ticks = el._shadow.querySelectorAll('[data-testid=ecu-event-tick]');
+    assert.equal(ticks.length, 1);
+    const tip = findNodes(ticks[0], (n) => n.tagName === 'title')[0];
+    assert.match(tip.textContent, /stop confirmed.*start confirmed/s);
+    const input = el._shadow.getElementById('ecu-events-search');
+    input.value = 'start confirmed';
+    input.dispatchEvent({ type: 'input', target: input });
+    const filtered = el._shadow.querySelectorAll('[data-testid=ecu-event-row]');
+    assert.equal(filtered.length, 1);
+    assert.match(filtered[0].textContent, /start confirmed/);
+    assert.equal(el.pinCursor(80), true);
+  });
+});

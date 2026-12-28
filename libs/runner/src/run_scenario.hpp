@@ -93,6 +93,9 @@ public:
     /// window's thread after begin(), the main thread after the controller's start (as engine_).
     [[nodiscard]] bool refused() const { return !not_observed_.empty(); }
 
+    /// Main thread, after the start window has returned and before the scenario thread starts.
+    void record_initial_starts(const std::vector<std::string>& names);
+
     /// The simulation runs: the static scenario's thread takes the steps from here. Main thread.
     void start(SimulationController& controller, RunOutcome& outcome);
 

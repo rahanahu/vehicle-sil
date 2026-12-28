@@ -1233,6 +1233,8 @@ void timeline_events(const Options& o)
             require(contains(evDiscText, "  \"events\": [\n") &&
                         contains(evSection, "\"participant\": \"Engine\"") &&
                         contains(evSection, "\"at_ms\": 0,") &&
+                        contains(evSection, "Runner: ECU start confirmed") &&
+                        !contains(evSection, "ECU stop confirmed") &&
                         contains(evSection, "claiming at address 0") &&
                         contains(evSection, "\"at_ms\": 250,") &&
                         contains(evSection, "claimed at address 0") &&
