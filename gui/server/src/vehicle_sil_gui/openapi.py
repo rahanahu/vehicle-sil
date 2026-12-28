@@ -131,6 +131,8 @@ SUCCESS_DESCRIPTIONS: dict[str, str] = {
         "(without host filesystem paths), and download paths."
     ),
     "downloadRunCanExport": "Staged Vector ASC (`.asc`) UTF-8 text payload streamed with exact `Content-Length`.",
+    "startRunPeer": "Individual participant started or restarted (`{instance, run_id, peer, connection_id, incarnation}`).",
+    "stopRunPeer": "Pinned individual participant stopped (`{instance, run_id, peer, connection_id, incarnation, forced}`).",
 }
 
 ERROR_DESCRIPTIONS: dict[int, str] = {
@@ -148,7 +150,54 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     504: "Launcher check, run-start confirmation, Control Server wait/read, coordinated step, or awaited time command timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`, `step-timeout`, `command-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`; `step-timeout` and step-phase `snapshot-timeout` include `StepAndReadErrorDetail`; `command-timeout` includes `detail: {mutated: true, ..., command, reason: \"command-timeout\"}`).",
 }
 
-OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {}
+OPERATION_ERROR_DESCRIPTIONS: dict[tuple[str, int], str] = {
+    ("startRunPeer", 403): (
+        "Forbidden `Host`/`Origin` header or Control Server `PERMISSION_DENIED` "
+        "(`admin-required`, `permission-denied`; `detail.mutated: false`)."
+    ),
+    ("startRunPeer", 409): (
+        "Run/peer state or capability conflict: `session-changed`, `not-running`, `scenario-running`, "
+        "`step-in-progress`, `variables-not-ready`, `launcher-unsupported`, `already-active`, `peer-op-busy`, "
+        "`unknown-participant`, `revalidation-failed`, `peer-op-refused` (`detail.mutated: false`), or post-dispatch "
+        "ambiguous/mutating outcomes `peer-start-failed`, `peer-start-reap-unconfirmed`, `peer-start-cancelled` "
+        "(`detail.mutated: true`; never auto-retried)."
+    ),
+    ("startRunPeer", 502): (
+        "Control Server transport failure (`peer-start-failed`; `detail.mutated: false` if closed before RPC "
+        "dispatch, `detail.mutated: true` if transport failed after dispatch; never auto-retried)."
+    ),
+    ("startRunPeer", 503): (
+        "Server is shutting down (`shutting-down`) or Control Server rejected due to concurrency limit "
+        "(`peer-op-busy`; `detail.mutated: false`)."
+    ),
+    ("startRunPeer", 504): (
+        "Individual peer start timed out (`peer-start-timeout`; `detail.mutated: true` after RPC dispatch, "
+        "`detail.mutated: false` if deadline expired before dispatch; never auto-retried)."
+    ),
+    ("stopRunPeer", 403): (
+        "Forbidden `Host`/`Origin` header or Control Server `PERMISSION_DENIED` "
+        "(`admin-required`, `permission-denied`; `detail.mutated: false`)."
+    ),
+    ("stopRunPeer", 409): (
+        "Run/peer state or capability conflict: `session-changed`, `not-running`, `scenario-running`, "
+        "`step-in-progress`, `variables-not-ready`, `launcher-unsupported`, `connection-mismatch`, "
+        "`target-not-running`, `peer-op-busy`, `unknown-participant`, `peer-op-refused` (`detail.mutated: false`), "
+        "or post-dispatch ambiguous/mutating outcomes `peer-stop-failed`, `peer-stop-rejected`, "
+        "`peer-stop-cancelled` (`detail.mutated: true`; never auto-retried)."
+    ),
+    ("stopRunPeer", 502): (
+        "Control Server transport failure (`peer-stop-failed`; `detail.mutated: false` if closed before RPC "
+        "dispatch, `detail.mutated: true` if transport failed after dispatch; never auto-retried)."
+    ),
+    ("stopRunPeer", 503): (
+        "Server is shutting down (`shutting-down`) or Control Server rejected due to concurrency limit "
+        "(`peer-op-busy`; `detail.mutated: false`)."
+    ),
+    ("stopRunPeer", 504): (
+        "Individual peer stop timed out (`peer-stop-timeout`; `detail.mutated: true` after RPC dispatch, "
+        "`detail.mutated: false` if deadline expired before dispatch; never auto-retried)."
+    ),
+}
 
 QUERY_PARAM_DESCRIPTIONS: dict[str, str] = {
     "file": "Root-relative configuration path using `/` separators (must stay inside `--root`).",

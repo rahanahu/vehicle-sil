@@ -1,0 +1,1286 @@
+"""HTTP, GrpcSource, ServeRuntime, and real-launcher E2E tests for individual peer start/stop."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent import futures
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+from typing import Any
+
+import pytest
+import yaml
+
+from conftest import Client, is_ended, is_synced, run_stub_gui
+from fake_control import load as load_control_stubs
+from fake_runtime import FakeLauncher, FakeRun, in_process_gui
+from real_configs import examples_dir, usable, write as write_real_configs
+from vehicle_sil_gui import contracts as C
+from vehicle_sil_gui.control import GrpcSource, Library, PEER_CONTROL_FEATURE
+from vehicle_sil_gui.openapi import build_openapi_document
+from vehicle_sil_gui.refusal import Refused
+from vehicle_sil_gui.runtime import HotDecision, RunSpec, ServeRuntime, _Resident
+from vehicle_sil_gui.source import (
+    ListSample,
+    OperationInfo,
+    PeerControlError,
+    PeerInfo,
+    Sink,
+    SnapshotInfo,
+    StartCatalogInfo,
+    StartCatalogRow,
+    StartPeerResult,
+    StopPeerResult,
+    TargetInfo,
+    TimeInfo,
+)
+
+NS_PER_MS = 1_000_000
+
+
+def _engine_vars() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "ecu.connected",
+            "type": "bool",
+            "role": "input",
+            "unit": "",
+            "min": None,
+            "max": None,
+            "step": None,
+            "description": "",
+            "enum": [],
+            "builtin": True,
+            "availability": None,
+        },
+        {
+            "name": "engine.demand",
+            "type": "real",
+            "role": "input",
+            "unit": "%",
+            "min": 0.0,
+            "max": 100.0,
+            "step": None,
+            "description": "",
+            "enum": [],
+            "builtin": False,
+            "availability": None,
+        },
+        {
+            "name": "engine.enabled",
+            "type": "bool",
+            "role": "input",
+            "unit": "",
+            "min": None,
+            "max": None,
+            "step": None,
+            "description": "",
+            "enum": [],
+            "builtin": False,
+            "availability": None,
+        },
+        {
+            "name": "engine.mode",
+            "type": "enum",
+            "role": "parameter",
+            "unit": "",
+            "min": None,
+            "max": None,
+            "step": None,
+            "description": "",
+            "enum": [("off", 0), ("on", 1), ("boost", 2)],
+            "builtin": False,
+            "availability": None,
+        },
+        {
+            "name": "engine.speed",
+            "type": "integer",
+            "role": "output",
+            "unit": "rpm",
+            "min": None,
+            "max": None,
+            "step": None,
+            "description": "",
+            "enum": [],
+            "builtin": False,
+            "availability": None,
+        },
+    ]
+
+
+class _FakePeerSource:
+    """In-process Source stand-in with programmable start_peer / stop_peer and WriteBound."""
+
+    def __init__(self, *, support_peer_control: bool = True) -> None:
+        self.sink: Sink | None = None
+        self.peers: dict[str, PeerInfo] = {
+            "Engine": PeerInfo(
+                name="Engine",
+                incarnation="inc-1",
+                connected=True,
+                variables=_engine_vars(),
+                virtual_time=True,
+                step_ns=10 * NS_PER_MS,
+                sample_period_ns=10 * NS_PER_MS,
+                connection_id=1,
+                has_agent=True,
+            ),
+        }
+        self.time = TimeInfo(now_ns=0, paused=True, running=True, ended=False, holding=True, time_epoch=1)
+        self.seq = 0
+        self.operations: dict[int, OperationInfo] = {}
+        self.write_calls: list[dict[str, Any]] = []
+        self.start_calls: list[dict[str, Any]] = []
+        self.stop_calls: list[dict[str, Any]] = []
+        self.start_handler = None
+        self.stop_handler = None
+        self.closed = False
+        if not support_peer_control:
+            # Remove optional peer control methods on this instance.
+            self.start_peer = None  # type: ignore[assignment]
+            self.stop_peer = None  # type: ignore[assignment]
+
+    def start(self, sink: Sink) -> None:
+        self.sink = sink
+        sink.on_peers(list(self.peers.values()), [])
+        sink.on_time(self.time)
+        sink.on_initial_catalog(
+            StartCatalogInfo(rows=tuple(StartCatalogRow(p.name, p.connection_id, "") for p in self.peers.values()))
+        )
+        sink.on_synced()
+
+    async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+        return list(self.peers.values())
+
+    async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+        samples = {
+            name: ListSample(self.peers[name].incarnation, self.time.now_ns, 1, [True, 0.0, False, 0, 0])
+            if name in self.peers
+            else None
+            for name in peers
+        }
+        return SnapshotInfo(
+            time=self.time,
+            samples=samples,
+            consistent=self.time.paused and not self.time.ended,
+            settled=True,
+            peer_settled={name: True for name in peers},
+            peer_incarnation={name: self.peers[name].incarnation for name in peers if name in self.peers},
+            peer_connected={name: self.peers[name].connected for name in peers if name in self.peers},
+            peer_virtual_time={name: self.peers[name].virtual_time for name in peers if name in self.peers},
+        )
+
+    async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        return self.operations.get(seq)
+
+    async def wait_queued(self, seq: int, timeout_s: float) -> OperationInfo | None:
+        return self.operations.get(seq)
+
+    async def write(
+        self,
+        writes: list[tuple[str, str, object]],
+        at_ns: int | None,
+        late: str,
+        timeout_s: float,
+        *,
+        targets: dict[str, tuple[str, int]],
+    ) -> int:
+        self.seq += 1
+        seq = self.seq
+        self.write_calls.append({"seq": seq, "writes": list(writes), "at_ns": at_ns, "late": late, "targets": dict(targets)})
+        target_results = []
+        for peer_name, (inc, conn_id) in targets.items():
+            live = self.peers.get(peer_name)
+            if live is None or not live.connected or live.incarnation != inc or live.connection_id != conn_id:
+                target_results.append(
+                    TargetInfo(peer=peer_name, status="invalid", reason="connection-mismatch", applied_writes=0)
+                )
+            else:
+                target_results.append(TargetInfo(peer=peer_name, status="queued"))
+        done = all(t.status == "invalid" for t in target_results)
+        op = OperationInfo(seq=seq, done=done, targets=target_results)
+        self.operations[seq] = op
+        if self.sink is not None:
+            self.sink.on_operations([op])
+        return seq
+
+    async def start_peer(
+        self,
+        peer: str,
+        initial_inputs: dict[str, bool | int | float] | None = None,
+        timeout_s: float = 60.0,
+    ) -> StartPeerResult:
+        call = {"peer": peer, "initial_inputs": dict(initial_inputs or {}), "timeout_s": timeout_s}
+        self.start_calls.append(call)
+        if self.start_handler is not None:
+            return await self.start_handler(call)
+        return StartPeerResult(peer=peer, connection_id=2, incarnation="inc-2")
+
+    async def stop_peer(
+        self,
+        peer: str,
+        incarnation: str,
+        connection_id: int,
+        timeout_s: float = 60.0,
+    ) -> StopPeerResult:
+        call = {"peer": peer, "incarnation": incarnation, "connection_id": connection_id, "timeout_s": timeout_s}
+        self.stop_calls.append(call)
+        if self.stop_handler is not None:
+            return await self.stop_handler(call)
+        return StopPeerResult(peer=peer, connection_id=connection_id, incarnation=incarnation, forced=False)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _run_async(coro):
+    return asyncio.run(coro)
+
+
+async def _start_running_session(
+    gui,
+    *,
+    scenario: str | None = None,
+    after_scenario: str | None = None,
+    launcher_state: dict[str, Any] | None = None,
+) -> tuple[str, str, FakeRun]:
+    body: dict[str, Any] = {"file": "simulation.yaml", "start_paused": scenario is None}
+    if scenario is not None:
+        body["scenario"] = scenario
+    if after_scenario is not None:
+        body["after_scenario"] = after_scenario
+    status, started = await gui.client.post("api/run", body)
+    assert status == 200, started
+    run_id, instance = started["run_id"], started["instance"]
+    fake_run = gui.runtime.runs[-1]
+    await fake_run.started.wait()
+    fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials=True)
+    if launcher_state is not None:
+        fake_run.emit("state", **launcher_state)
+    return run_id, instance, fake_run
+
+
+# ------------------------------------------------------------ 1. Contracts & OpenAPI
+
+
+def test_peer_control_request_contracts_and_openapi() -> None:
+    # RunRequest: peer + initial_inputs accepted; initial_inputs without peer rejected.
+    req = C.RunRequest.model_validate({
+        "file": "simple.yaml",
+        "peer": "Engine",
+        "initial_inputs": {
+            "ecu.connected": True,
+            "engine.min_i64": -(1 << 63),
+            "engine.max_i64": (1 << 63) - 1,
+            "engine.demand": 42.5,
+        },
+    })
+    assert req.peer == "Engine"
+    assert req.initial_inputs is not None and req.initial_inputs["engine.demand"] == 42.5
+
+    for bad_run in (
+        {"file": "simple.yaml", "initial_inputs": {"engine.demand": 1.0}},
+        {"file": "simple.yaml", "initial_inputs": {}},
+        {"file": "simple.yaml", "peer": None},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": None},
+        {"file": "simple.yaml", "peer": ""},
+        {"file": "simple.yaml", "peer": "Engine\n"},
+        {"file": "simple.yaml", "peer": "a" * 257},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": float("nan")}},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": float("inf")}},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": 1 << 63}},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": -(1 << 63) - 1}},
+        {"file": "simple.yaml", "peer": "Engine", "initial_inputs": {"x": "enum_str"}},
+    ):
+        with pytest.raises(Exception):
+            C.RunRequest.model_validate(bad_run)
+
+    # CheckFileRequest must reject peer and initial_inputs.
+    with pytest.raises(Exception):
+        C.CheckFileRequest.model_validate({"file": "simple.yaml", "peer": "Engine"})
+    with pytest.raises(Exception):
+        C.CheckFileRequest.model_validate({"file": "simple.yaml", "initial_inputs": {"x": 1}})
+
+    # PeerStartRequest overlaps & bounds.
+    ok_start = C.PeerStartRequest.model_validate({
+        "instance": "inst-1",
+        "peer": "Engine",
+        "keep_inputs": "all",
+        "reset_inputs": ["engine.enabled"],
+        "initial_inputs": {"engine.demand": 50.0, "engine.mode": "on"},
+        "timeout_ms": 120_000,
+    })
+    assert ok_start.timeout_ms == 120_000
+
+    for bad_start in (
+        {"instance": "inst-1", "peer": "Engine", "reset_inputs": ["a"], "initial_inputs": {"a": 1}},
+        {"instance": "inst-1", "peer": "Engine", "keep_inputs": ["a"], "reset_inputs": ["a"]},
+        {"instance": "inst-1", "peer": "Engine", "keep_inputs": ["a", "a"]},
+        {"instance": "inst-1", "peer": "Engine", "reset_inputs": ["a", "a"]},
+        {"instance": "inst-1", "peer": "Engine", "timeout_ms": 0},
+        {"instance": "inst-1", "peer": "Engine", "timeout_ms": 120_001},
+        {"instance": "inst-1", "peer": "Engine", "keep_inputs": None},
+        {"instance": "inst-1", "peer": "Engine", "initial_inputs": {"x": ""}},
+        {"instance": "inst-1", "peer": "Engine", "initial_inputs": {"x": float("inf")}},
+        {"instance": "inst-1", "peer": "Engine", "initial_inputs": {"x": 1 << 63}},
+    ):
+        with pytest.raises(Exception):
+            C.PeerStartRequest.model_validate(bad_start)
+
+    # PeerStopRequest bounds.
+    ok_stop = C.PeerStopRequest.model_validate({
+        "instance": "inst-1",
+        "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+        "timeout_ms": 5000,
+    })
+    assert ok_stop.target.connection_id == 1
+
+    for bad_stop in (
+        {"instance": "inst-1", "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 0}},
+        {"instance": "inst-1", "target": {"peer": "", "incarnation": "inc-1", "connection_id": 1}},
+        {"instance": "inst-1", "target": {"peer": "Engine", "incarnation": "", "connection_id": 1}},
+        {"instance": "inst-1", "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1}, "timeout_ms": 120_001},
+        {"instance": "inst-1", "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1}, "timeout_ms": None},
+    ):
+        with pytest.raises(Exception):
+            C.PeerStopRequest.model_validate(bad_stop)
+
+    # OpenAPI includes both routes cleanly.
+    doc = build_openapi_document()
+    assert "/api/runs/{run_id}/peers/start" in doc["paths"]
+    assert "/api/runs/{run_id}/peers/stop" in doc["paths"]
+    assert doc["paths"]["/api/runs/{run_id}/peers/start"]["post"]["operationId"] == "startRunPeer"
+    assert doc["paths"]["/api/runs/{run_id}/peers/stop"]["post"]["operationId"] == "stopRunPeer"
+
+
+# ------------------------------------------------------------ 2. Initial single-peer POST /api/run & ServeRuntime
+
+
+def test_initial_single_peer_run_forwarding_and_once_refusal(tmp_path: Path) -> None:
+    async def run() -> None:
+        src = _FakePeerSource()
+        async with in_process_gui(source=lambda *_args: src) as gui:
+            # initial_inputs without peer -> 400 invalid-field.
+            st, err = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "initial_inputs": {"engine.demand": 20.0},
+            })
+            assert (st, err["error"]["code"]) == (400, "invalid-field")
+
+            # Valid peer + initial_inputs forwarded on RunSpec, kept out of request file and session.intent.
+            st, started = await gui.client.post("api/run", {
+                "file": "simulation.yaml",
+                "start_paused": True,
+                "peer": "Engine",
+                "initial_inputs": {"engine.demand": 25.0, "ecu.connected": True},
+            })
+            assert st == 200, started
+            fake_run = gui.runtime.runs[-1]
+            assert fake_run.spec.peer == "Engine"
+            assert fake_run.spec.initial_inputs == {"engine.demand": 25.0, "ecu.connected": True}
+            req_doc = yaml.safe_load(fake_run.spec.request.read_text(encoding="utf-8"))
+            assert "peer" not in req_doc and "initial_inputs" not in req_doc
+            _, sess = await gui.client.get("api/session")
+            assert "peer" not in sess["session"]["intent"]
+            assert "initial_inputs" not in sess["session"]["intent"]
+
+        # ServeRuntime: resident receives peer & initial_inputs on stdin; single-run --once refuses 409 launcher-unsupported.
+        rt = ServeRuntime(FakeLauncher(), cwd=tmp_path)
+        req_file = tmp_path / "req.yaml"
+        req_file.write_text("vehicle_sil_run_request: 1\n", encoding="utf-8")
+        creds = tmp_path / "creds.txt"
+        creds.write_text("operator vehicle-sil-gui tok\n", encoding="utf-8")
+
+        # 2a. Cold decision -> refused with 409 launcher-unsupported (mutated: False) before spawning --once.
+        with pytest.raises(Refused) as exc_cold:
+            await rt.start_run(RunSpec(
+                config="simple.yaml",
+                request=req_file,
+                credentials=creds,
+                hot_decision=HotDecision(False, "manual-participants", "cold only"),
+                peer="Engine",
+                initial_inputs={"engine.demand": 10.0},
+            ))
+        assert (exc_cold.value.status, exc_cold.value.code) == (409, "launcher-unsupported")
+        assert isinstance(exc_cold.value.detail, dict) and exc_cold.value.detail["mutated"] is False
+        assert rt.resident_starts == 0
+
+        # 2b. Direct _start_once fallback -> refused with 409 launcher-unsupported (mutated: False).
+        with pytest.raises(Refused) as exc_once:
+            await rt._start_once(RunSpec(
+                config="simple.yaml",
+                request=req_file,
+                credentials=creds,
+                peer="Engine",
+            ))
+        assert (exc_once.value.status, exc_once.value.code) == (409, "launcher-unsupported")
+        assert isinstance(exc_once.value.detail, dict) and exc_once.value.detail["mutated"] is False
+
+        # 2c. Persistent resident _start_run_on_resident writes peer & initial_inputs on NDJSON run command.
+        written: list[bytes] = []
+
+        class _FakeStdin:
+            def is_closing(self) -> bool:
+                return False
+
+            def write(self, data: bytes) -> None:
+                written.append(data)
+                if resident.pending_run is not None:
+                    resident.pending_run._run_id = "run-peer-1"
+                    resident.pending_run._started_event.set()
+
+        class _FakeProc:
+            returncode = None
+            pid = 4242
+            stdin = _FakeStdin()
+
+        resident = _Resident(config="simple.yaml", proc=_FakeProc(), credentials=None, token="tok", once=False)  # type: ignore[arg-type]
+        outcome = await rt._start_run_on_resident(
+            resident,
+            RunSpec(
+                config="simple.yaml",
+                request=req_file,
+                credentials=creds,
+                peer="Engine",
+                initial_inputs={"engine.demand": 33.5, "engine.enabled": True},
+            ),
+        )
+        assert outcome.handle is not None
+        assert len(written) == 1
+        cmd = json.loads(written[0].decode("utf-8"))
+        assert cmd["command"] == "run"
+        assert cmd["peer"] == "Engine"
+        assert cmd["initial_inputs"] == {"engine.demand": 33.5, "engine.enabled": True}
+
+    _run_async(run())
+
+
+# ------------------------------------------------------------ 3. Loopback gRPC GrpcSource.start_peer / stop_peer
+
+
+def test_grpc_source_peer_control_rpc_and_error_mapping() -> None:
+    grpc_mod, pb, rpc = load_control_stubs()
+    library = Library(grpc_mod, pb, rpc)
+    secret_token = "super-secret-peer-token-123"
+    expected_run_id = "ctrl-run-99"
+
+    class _Servicer(rpc.ControlServiceServicer):
+        def __init__(self) -> None:
+            self.features: list[str] = ["bound-write-v1", PEER_CONTROL_FEATURE]
+            self.ping_calls = 0
+            self.start_calls: list[tuple[Any, dict[str, str]]] = []
+            self.stop_calls: list[tuple[Any, dict[str, str]]] = []
+            self.next_start_error: tuple[Any, str, str | None] | None = None
+            self.next_stop_error: tuple[Any, str, str | None] | None = None
+            self.block_event: threading.Event | None = None
+
+        def Ping(self, request, context):
+            self.ping_calls += 1
+            return pb.PingReply(
+                text=request.text,
+                server_version="vehicle-sil control v1",
+                vehicle_sil="0.14.0",
+                run=expected_run_id,
+                features=self.features,
+            )
+
+        def StartPeer(self, request, context):
+            md = dict(context.invocation_metadata())
+            self.start_calls.append((request, md))
+            if self.block_event is not None:
+                self.block_event.wait(timeout=5.0)
+            if self.next_start_error is not None:
+                code, details, reason = self.next_start_error
+                self.next_start_error = None
+                if reason is not None:
+                    context.set_trailing_metadata((("vehicle-sil-reason", reason),))
+                context.abort(code, details)
+            return pb.StartPeerReply(peer=request.peer, connection_id=7, incarnation="inc-7")
+
+        def StopPeer(self, request, context):
+            md = dict(context.invocation_metadata())
+            self.stop_calls.append((request, md))
+            if self.block_event is not None:
+                self.block_event.wait(timeout=5.0)
+            if self.next_stop_error is not None:
+                code, details, reason = self.next_stop_error
+                self.next_stop_error = None
+                if reason is not None:
+                    context.set_trailing_metadata((("vehicle-sil-reason", reason),))
+                context.abort(code, details)
+            return pb.StopPeerReply(
+                peer=request.target.peer,
+                connection_id=request.target.connection_id,
+                incarnation=request.target.incarnation,
+                forced=True,
+            )
+
+    servicer = _Servicer()
+    server = grpc_mod.server(futures.ThreadPoolExecutor(max_workers=4))
+    rpc.add_ControlServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+
+    async def exercise() -> None:
+        # 3a. Launcher without peer-control-v1 -> 409 launcher-unsupported (mutated=False, 0 StartPeer RPCs).
+        servicer.features = ["bound-write-v1"]
+        old_src = GrpcSource(library, f"127.0.0.1:{port}", secret_token, run_id=expected_run_id)
+        try:
+            with pytest.raises(PeerControlError) as exc_old:
+                await old_src.start_peer("Engine", {"engine.demand": 10.0}, timeout_s=5.0)
+            assert (exc_old.value.status_code, exc_old.value.code, exc_old.value.mutated) == (
+                409, "launcher-unsupported", False,
+            )
+            assert len(servicer.start_calls) == 0
+        finally:
+            await old_src.close()
+
+        # 3b. Supported server: happy path + metadata + token redaction + all gRPC status mappings.
+        servicer.features = ["bound-write-v1", PEER_CONTROL_FEATURE]
+        src = GrpcSource(library, f"127.0.0.1:{port}", secret_token, run_id=expected_run_id)
+        try:
+            started = await src.start_peer(
+                "Engine",
+                {"ecu.connected": True, "engine.mode": 1, "engine.demand": 45.5},
+                timeout_s=5.0,
+            )
+            assert started == StartPeerResult(peer="Engine", connection_id=7, incarnation="inc-7")
+            req, md = servicer.start_calls[-1]
+            assert md["authorization"] == f"Bearer {secret_token}"
+            assert md["vehicle-sil-run"] == expected_run_id
+            by_name = {inp.name: inp.value for inp in req.initial_inputs}
+            assert by_name["ecu.connected"].b is True
+            assert by_name["engine.mode"].i == 1
+            assert by_name["engine.demand"].d == 45.5
+
+            stopped = await src.stop_peer("Engine", "inc-7", 7, timeout_s=5.0)
+            assert stopped == StopPeerResult(peer="Engine", connection_id=7, incarnation="inc-7", forced=True)
+            sreq, smd = servicer.stop_calls[-1]
+            assert smd["vehicle-sil-run"] == expected_run_id
+            assert (sreq.target.peer, sreq.target.incarnation, sreq.target.connection_id) == ("Engine", "inc-7", 7)
+
+            # Error matrix (each issues exactly 1 RPC, 0 retries, token redacted).
+            start_cases: list[tuple[Any, str, str | None, int, str, bool]] = [
+                (grpc_mod.StatusCode.UNIMPLEMENTED, f"no rpc {secret_token}", None, 409, "launcher-unsupported", False),
+                (grpc_mod.StatusCode.INVALID_ARGUMENT, "bad input", None, 400, "invalid-field", False),
+                (grpc_mod.StatusCode.PERMISSION_DENIED, "need admin", "admin-required", 403, "admin-required", False),
+                (grpc_mod.StatusCode.PERMISSION_DENIED, "denied", None, 403, "permission-denied", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "already active", "already-active", 409, "already-active", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "busy", "peer-op-busy", 409, "peer-op-busy", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "scenario", "scenario-running", 409, "scenario-running", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "unknown", "unknown-participant", 409, "unknown-participant", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "reval", "revalidation-failed", 409, "revalidation-failed", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "failed", "peer-start-failed", 409, "peer-start-failed", True),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "reap", "peer-start-reap-unconfirmed", 409, "peer-start-reap-unconfirmed", True),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "generic", None, 409, "peer-op-refused", False),
+                (grpc_mod.StatusCode.RESOURCE_EXHAUSTED, "too many", None, 503, "peer-op-busy", False),
+                (grpc_mod.StatusCode.DEADLINE_EXCEEDED, "timed out", None, 504, "peer-start-timeout", True),
+                (grpc_mod.StatusCode.CANCELLED, "cancelled", None, 409, "peer-start-cancelled", True),
+                (grpc_mod.StatusCode.UNAVAILABLE, "broken pipe", None, 502, "peer-start-failed", True),
+            ]
+            for grpc_code, details, reason, exp_status, exp_code, exp_mutated in start_cases:
+                before = len(servicer.start_calls)
+                servicer.next_start_error = (grpc_code, details, reason)
+                with pytest.raises(PeerControlError) as exc:
+                    await src.start_peer("Engine", {}, timeout_s=5.0)
+                assert len(servicer.start_calls) == before + 1
+                assert (exc.value.status_code, exc.value.code, exc.value.mutated) == (
+                    exp_status, exp_code, exp_mutated,
+                ), (grpc_code, reason)
+                assert secret_token not in str(exc.value)
+
+            stop_cases: list[tuple[Any, str, str | None, int, str, bool]] = [
+                (grpc_mod.StatusCode.PERMISSION_DENIED, "need admin", "admin-required", 403, "admin-required", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "mismatch", "connection-mismatch", 409, "connection-mismatch", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "not running", "target-not-running", 409, "target-not-running", False),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "stop failed", "peer-stop-failed", 409, "peer-stop-failed", True),
+                (grpc_mod.StatusCode.FAILED_PRECONDITION, "stop rejected", "peer-stop-rejected", 409, "peer-stop-rejected", True),
+                (grpc_mod.StatusCode.DEADLINE_EXCEEDED, "timed out", None, 504, "peer-stop-timeout", True),
+                (grpc_mod.StatusCode.CANCELLED, "cancelled", None, 409, "peer-stop-cancelled", True),
+                (grpc_mod.StatusCode.UNAVAILABLE, "transport", None, 502, "peer-stop-failed", True),
+            ]
+            for grpc_code, details, reason, exp_status, exp_code, exp_mutated in stop_cases:
+                before = len(servicer.stop_calls)
+                servicer.next_stop_error = (grpc_code, details, reason)
+                with pytest.raises(PeerControlError) as exc:
+                    await src.stop_peer("Engine", "inc-7", 7, timeout_s=5.0)
+                assert len(servicer.stop_calls) == before + 1
+                assert (exc.value.status_code, exc.value.code, exc.value.mutated) == (
+                    exp_status, exp_code, exp_mutated,
+                ), (grpc_code, reason)
+        finally:
+            await src.close()
+
+        # 3c. Closed source before dispatch -> 502 with mutated=False and 0 RPCs.
+        before_start = len(servicer.start_calls)
+        before_stop = len(servicer.stop_calls)
+        with pytest.raises(PeerControlError) as exc_closed_start:
+            await src.start_peer("Engine", {}, timeout_s=5.0)
+        assert (exc_closed_start.value.status_code, exc_closed_start.value.mutated) == (502, False)
+        with pytest.raises(PeerControlError) as exc_closed_stop:
+            await src.stop_peer("Engine", "inc-7", 7, timeout_s=5.0)
+        assert (exc_closed_stop.value.status_code, exc_closed_stop.value.mutated) == (502, False)
+        assert len(servicer.start_calls) == before_start and len(servicer.stop_calls) == before_stop
+
+    try:
+        _run_async(exercise())
+    finally:
+        server.stop(grace=0).wait(timeout=5.0)
+
+
+# ------------------------------------------------------------ 4. HTTP Guards & Scenario Exclusion (+ Global Stop)
+
+
+def test_http_peer_control_guards_step_exclusion_and_scenario_global_stop(tmp_path: Path) -> None:
+    async def run() -> None:
+        # 4a. Target guards, step-in-progress, variables-not-ready, launcher-unsupported.
+        src = _FakePeerSource()
+        async with in_process_gui(source=lambda *_args: src) as gui:
+            # No run yet -> 404 not-found.
+            st, err = await gui.client.post("api/runs/missing-1/peers/start", {
+                "instance": gui.server.instance, "peer": "Engine",
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (404, "not-found", False)
+
+            run_id, instance, fake_run = await _start_running_session(gui)
+
+            # Wrong instance -> 409 session-changed.
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": "wrong-inst", "peer": "Engine",
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "session-changed", False)
+
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": "wrong-inst",
+                "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "session-changed", False)
+
+            # Active step-and-read -> 409 step-in-progress.
+            class _ActiveStepStub:
+                pass
+            active = _ActiveStepStub()
+            active.run_id = run_id  # type: ignore[attr-defined]
+            gui.server.runs.step_coord._active_step = active  # type: ignore[assignment]
+            try:
+                st1, err1 = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                    "instance": instance, "peer": "Engine",
+                })
+                st2, err2 = await gui.client.post(f"api/runs/{run_id}/peers/stop", {
+                    "instance": instance,
+                    "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+                })
+                assert (st1, err1["error"]["code"], err1["error"]["detail"]["mutated"]) == (409, "step-in-progress", False)
+                assert (st2, err2["error"]["code"], err2["error"]["detail"]["mutated"]) == (409, "step-in-progress", False)
+            finally:
+                gui.server.runs.step_coord._active_step = None
+
+            # Ended run -> 409 not-running.
+            await fake_run.finish(returncode=0)
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance, "peer": "Engine",
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "not-running", False)
+            assert len(src.start_calls) == 0 and len(src.stop_calls) == 0
+
+        # 4b. Source without peer control -> 409 launcher-unsupported.
+        old_src = _FakePeerSource(support_peer_control=False)
+        async with in_process_gui(source=lambda *_args: old_src) as gui:
+            run_id, instance, _ = await _start_running_session(gui)
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance, "peer": "Engine",
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "launcher-unsupported", False)
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "launcher-unsupported", False)
+
+        # 4c. Scenario running prohibits peers/start and peers/stop while global stop-session succeeds;
+        # after scenario handover, peers/start and peers/stop are permitted again.
+        root = tmp_path / "ws"
+        root.mkdir()
+        (root / "simulation.yaml").write_text(
+            "vehicle_sil_simulation: 3\nparticipants:\n  - name: Engine\n    command: [echo, ok]\n",
+            encoding="utf-8",
+        )
+        (root / "scenarios").mkdir()
+        (root / "scenarios" / "s.yaml").write_text("vehicle_sil_scenario: 2\nsteps: []\n", encoding="utf-8")
+
+        scen_src = _FakePeerSource()
+        async with in_process_gui(root=root, source=lambda *_args: scen_src) as gui:
+            active_scen_state = {
+                "rev": 1, "phase": "running", "paused": False, "paused_at_ms": None, "paused_at_ns": None,
+                "holding": False, "time_epoch": 1, "speed": 1, "pacing": "on-time",
+                "stop": {"requests": 0, "by": None}, "scenario": True, "handed_over": False,
+                "scenario_over_at_ms": None,
+                "allowed": {
+                    "write": {"ok": False, "reason": "scenario-running", "message": "scenario active", "caution": None},
+                },
+                "outside": [],
+            }
+            # Run 1: active scenario refuses peers/start & peers/stop, while global stop-session succeeds.
+            run_id1, instance, fake_run1 = await _start_running_session(
+                gui,
+                scenario="scenarios/s.yaml",
+                launcher_state=active_scen_state,
+            )
+            st1, err1 = await gui.client.post(f"api/runs/{run_id1}/peers/start", {
+                "instance": instance, "peer": "Engine",
+            })
+            st2, err2 = await gui.client.post(f"api/runs/{run_id1}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+            })
+            assert (st1, err1["error"]["code"], err1["error"]["detail"]["mutated"]) == (409, "scenario-running", False)
+            assert (st2, err2["error"]["code"], err2["error"]["detail"]["mutated"]) == (409, "scenario-running", False)
+            assert len(scen_src.start_calls) == 0 and len(scen_src.stop_calls) == 0
+
+            st_stop, stop_body = await gui.client.post("api/stop-session", {
+                "instance": instance, "run_id": run_id1, "force": False,
+            })
+            assert st_stop == 200 and stop_body == {"instance": instance, "run_id": run_id1}
+            assert fake_run1.stops == ["graceful"]
+            await fake_run1.finish(returncode=0)
+
+            # Run 2: after_scenario="pause" handover lifts scenario-running block.
+            run_id2, instance, fake_run2 = await _start_running_session(
+                gui,
+                scenario="scenarios/s.yaml",
+                after_scenario="pause",
+                launcher_state=active_scen_state,
+            )
+            fake_run2.emit(
+                "state",
+                rev=2, phase="running", paused=True, paused_at_ms=100, paused_at_ns=100 * NS_PER_MS,
+                holding=False, time_epoch=2, speed=1, pacing="not-paced",
+                stop={"requests": 0, "by": None}, scenario=True, handed_over=True,
+                scenario_over_at_ms=100,
+                allowed={"write": {"ok": True, "reason": None, "message": None, "caution": None}},
+                outside=[],
+            )
+            st_ok, body_ok = await gui.client.post(f"api/runs/{run_id2}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+            })
+            assert st_ok == 200 and body_ok["peer"] == "Engine"
+
+    _run_async(run())
+
+
+# ------------------------------------------------------------ 5. Input Resolution (Reset / Keep / Explicit / Mixed / Enums)
+
+
+def test_peer_start_input_resolution_reset_keep_explicit_and_enums() -> None:
+    async def run() -> None:
+        src = _FakePeerSource()
+        async with in_process_gui(source=lambda *_args: src) as gui:
+            run_id, instance, _ = await _start_running_session(gui)
+            # Populate kept_inputs with GUI-admitted writes (demand=40.0, enabled=True, mode="on").
+            st, _ = await gui.client.post("api/write", {
+                "run_id": run_id,
+                "instance": instance,
+                "writes": {"Engine": {"engine.demand": 40.0, "engine.enabled": True, "engine.mode": "on"}},
+                "targets": {"Engine": {"incarnation": "inc-1", "connection_id": 1}},
+            })
+            assert st == 200
+
+            # 5a. Reset (omit keep_inputs) -> sends {}.
+            st, body = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance, "peer": "Engine",
+            })
+            assert st == 200 and body == {
+                "instance": instance, "run_id": run_id, "peer": "Engine", "connection_id": 2, "incarnation": "inc-2",
+            }
+            assert src.start_calls[-1]["initial_inputs"] == {}
+
+            # 5b. keep_inputs="all" -> resolves enum string "on" via live metadata to 1!
+            st, _ = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance, "peer": "Engine", "keep_inputs": "all",
+            })
+            assert st == 200
+            assert src.start_calls[-1]["initial_inputs"] == {
+                "engine.demand": 40.0, "engine.enabled": True, "engine.mode": 1,
+            }
+
+            # 5c. keep_inputs="all" + reset_inputs + explicit override.
+            st, _ = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "keep_inputs": "all",
+                "reset_inputs": ["engine.enabled"],
+                "initial_inputs": {"engine.demand": 77.5, "engine.mode": "boost"},
+            })
+            assert st == 200
+            assert src.start_calls[-1]["initial_inputs"] == {"engine.demand": 77.5, "engine.mode": 2}
+
+            # 5d. keep_inputs list (includes present kept keys, silently omits absent kept keys).
+            st, _ = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "keep_inputs": ["engine.demand", "engine.not_written"],
+            })
+            assert st == 200
+            assert src.start_calls[-1]["initial_inputs"] == {"engine.demand": 40.0}
+
+            # 5e. Unknown enum string -> 400 invalid-field (0 RPCs).
+            before = len(src.start_calls)
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "initial_inputs": {"engine.mode": "turbo"},
+            })
+            assert (st, err["error"]["code"]) == (400, "invalid-field")
+            assert len(src.start_calls) == before
+
+            # 5f. Overlapping reset_inputs vs initial_inputs / list keep_inputs -> 400 invalid-field.
+            for bad_body in (
+                {"instance": instance, "peer": "Engine", "reset_inputs": ["engine.demand"], "initial_inputs": {"engine.demand": 1.0}},
+                {"instance": instance, "peer": "Engine", "keep_inputs": ["engine.demand"], "reset_inputs": ["engine.demand"]},
+            ):
+                st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", bad_body)
+                assert (st, err["error"]["code"]) == (400, "invalid-field")
+            assert len(src.start_calls) == before
+
+            # 5g. When peer is removed from live variables.peers:
+            # - string enum fails closed with 400 invalid-field (no custom schema history fallback!)
+            # - numeric/bool scalars pass straight through to C++ StartPeer!
+            assert src.sink is not None
+            src.sink.on_peers([], ["Engine"])
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "keep_inputs": ["engine.mode"],
+            })
+            assert (st, err["error"]["code"]) == (400, "invalid-field")
+            assert len(src.start_calls) == before
+
+            st, _ = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "keep_inputs": ["engine.demand"],
+                "initial_inputs": {"engine.mode": 2},
+            })
+            assert st == 200
+            assert src.start_calls[-1]["initial_inputs"] == {"engine.demand": 40.0, "engine.mode": 2}
+
+    _run_async(run())
+
+
+# ------------------------------------------------------------ 6. Canonical 40-applied / 50-queued-cancelled / SDK-60
+
+
+def test_canonical_40_applied_50_queued_cancelled_sdk_60_restart_keep_all() -> None:
+    async def run() -> None:
+        src = _FakePeerSource()
+        async with in_process_gui(source=lambda *_args: src) as gui:
+            run_id, instance, _ = await _start_running_session(gui)
+            assert src.sink is not None
+
+            # 1. GUI write 40 -> applied at 1010 ms.
+            st, w1 = await gui.client.post("api/write", {
+                "run_id": run_id,
+                "instance": instance,
+                "writes": {"Engine": {"engine.demand": 40.0}},
+                "targets": {"Engine": {"incarnation": "inc-1", "connection_id": 1}},
+                "at_ms": 1010,
+            })
+            assert st == 200
+            seq1 = w1["operation"]
+            src.sink.on_operations([
+                OperationInfo(
+                    seq=seq1,
+                    done=True,
+                    targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1010 * NS_PER_MS, applied_writes=1)],
+                )
+            ])
+
+            # 2. GUI write 50 queued, then cancelled on individual peer stop.
+            st, w2 = await gui.client.post("api/write", {
+                "run_id": run_id,
+                "instance": instance,
+                "writes": {"Engine": {"engine.demand": 50.0}},
+                "targets": {"Engine": {"incarnation": "inc-1", "connection_id": 1}},
+                "at_ms": 1020,
+            })
+            assert st == 200
+            seq2 = w2["operation"]
+
+            async def _on_stop(call):
+                # Stopping the peer cancels the queued write 50 and disconnects Engine.
+                src.sink.on_operations([
+                    OperationInfo(
+                        seq=seq2,
+                        done=True,
+                        targets=[TargetInfo(peer="Engine", status="cancelled", reason="peer-stopped", applied_writes=0)],
+                    )
+                ])
+                src.peers["Engine"] = PeerInfo(
+                    name="Engine",
+                    incarnation="inc-1",
+                    connected=False,
+                    variables=_engine_vars(),
+                    virtual_time=True,
+                    step_ns=10 * NS_PER_MS,
+                    sample_period_ns=10 * NS_PER_MS,
+                    connection_id=1,
+                    has_agent=True,
+                )
+                src.sink.on_peers([src.peers["Engine"]], [])
+                return StopPeerResult(peer="Engine", connection_id=1, incarnation="inc-1", forced=False)
+
+            src.stop_handler = _on_stop
+            st_stop, stop_resp = await gui.client.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+            })
+            assert st_stop == 200 and stop_resp["forced"] is False
+
+            # 3. Direct Control Server SDK write 60 (never submitted via GUI) arrives on Watch.
+            src.sink.on_operations([
+                OperationInfo(
+                    seq=99,
+                    done=True,
+                    targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=1030 * NS_PER_MS, applied_writes=1)],
+                )
+            ])
+
+            # 4. Restart with keep_inputs="all" -> sends 50 once, zero speculative writes!
+            writes_before_restart = len(src.write_calls)
+            st_start, start_resp = await gui.client.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "keep_inputs": "all",
+            })
+            assert st_start == 200 and start_resp["connection_id"] == 2
+            assert len(src.start_calls) == 1
+            assert src.start_calls[0]["initial_inputs"] == {"engine.demand": 50.0}
+            assert len(src.write_calls) == writes_before_restart  # no speculative post-start write
+
+            # 5. Recording YAML replays ONLY 40 at 1010 ms, while kept_inputs still holds 50.
+            _, rec_body = await gui.client.get("api/recording")
+            rec = rec_body["recording"]
+            assert rec["kept_inputs"]["Engine"]["engine.demand"]["value"] == 50.0
+            doc = yaml.safe_load(rec["yaml"])
+            assert doc["steps"] == [{"at_ms": 1010, "set": {"Engine.engine.demand": 40.0}}]
+
+    _run_async(run())
+
+
+# ------------------------------------------------------------ 7. Delayed Start Common Admission & Stale Stop
+
+
+def test_delayed_start_common_admission_order_and_stale_stop() -> None:
+    async def run() -> None:
+        src = _FakePeerSource()
+        state = {"mode": "active"}  # active -> busy -> stopped
+
+        async def _handle_start(call):
+            if state["mode"] == "active":
+                raise PeerControlError(409, "already-active", "Engine is already active", mutated=False, reason="already-active")
+            if state["mode"] == "busy":
+                raise PeerControlError(409, "peer-op-busy", "Engine has an operation in flight", mutated=False, reason="peer-op-busy")
+            if state["mode"] == "timeout":
+                raise PeerControlError(504, "peer-start-timeout", "timed out", mutated=True, reason="peer-start-timeout")
+            state["mode"] = "active"
+            return StartPeerResult(peer="Engine", connection_id=2, incarnation="inc-2")
+
+        async def _handle_stop(call):
+            if call["connection_id"] != 2 or call["incarnation"] != "inc-2":
+                raise PeerControlError(409, "connection-mismatch", "stale target", mutated=False, reason="connection-mismatch")
+            state["mode"] = "stopped"
+            return StopPeerResult(peer="Engine", connection_id=2, incarnation="inc-2", forced=False)
+
+        src.start_handler = _handle_start
+        src.stop_handler = _handle_stop
+
+        async with in_process_gui(source=lambda *_args: src) as gui:
+            run_id, instance, _ = await _start_running_session(gui)
+
+            # Active -> 409 already-active (mutated=False), no mutation.
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {"instance": instance, "peer": "Engine"})
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "already-active", False)
+
+            # Busy -> 409 peer-op-busy (mutated=False).
+            state["mode"] = "busy"
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {"instance": instance, "peer": "Engine"})
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "peer-op-busy", False)
+
+            # Ambiguous timeout -> 504 peer-start-timeout (mutated=True, 1 call, 0 retries).
+            state["mode"] = "timeout"
+            before = len(src.start_calls)
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/start", {"instance": instance, "peer": "Engine"})
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (504, "peer-start-timeout", True)
+            assert len(src.start_calls) == before + 1
+
+            # Stopped -> restart succeeds with new generation.
+            state["mode"] = "stopped"
+            st, body = await gui.client.post(f"api/runs/{run_id}/peers/start", {"instance": instance, "peer": "Engine"})
+            assert st == 200 and (body["incarnation"], body["connection_id"]) == ("inc-2", 2)
+
+            # Stale Stop with old target -> 409 connection-mismatch (mutated=False), active target stays alive.
+            st, err = await gui.client.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": "inc-1", "connection_id": 1},
+            })
+            assert (st, err["error"]["code"], err["error"]["detail"]["mutated"]) == (409, "connection-mismatch", False)
+
+            # Next valid operation: Stop with current generation succeeds.
+            st, body = await gui.client.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": "inc-2", "connection_id": 2},
+            })
+            assert st == 200 and (body["incarnation"], body["connection_id"], body["forced"]) == ("inc-2", 2, False)
+
+    _run_async(run())
+
+
+# ------------------------------------------------------------ 8. Real-Launcher E2E Test
+
+LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
+EXAMPLES = examples_dir(LAUNCHER)
+
+
+def _real_skip_reason() -> str | None:
+    if not LAUNCHER or not Path(LAUNCHER).is_file():
+        return "no real launcher: set VEHICLE_SIL_GUI_LAUNCHER or run scripts/verify-gui.py --launcher <path>"
+    if not usable(EXAMPLES):
+        return f"no ecu_main example executables in {EXAMPLES}"
+    return None
+
+
+@pytest.mark.skipif(_real_skip_reason() is not None, reason=_real_skip_reason() or "")
+def test_real_launcher_peer_control_lifecycle_and_scenario_exclusion(tmp_path: Path) -> None:
+    """Real vehicle_sil_launch + real ECUs:
+    1) GUI write 40 applied at 1010 ms;
+    2) Direct SDK write 60 applied on live ECU (excluded from GUI kept_inputs & Recording);
+    3) GUI write 50 queued then cancelled on peers/stop (retained in kept_inputs, excluded from Recording);
+    4) Stale peers/stop and stale api/write rejected;
+    5) peers/start(keep_inputs='all') applies 50 on step 0 of restarted ECU while Recording keeps 40 at 1010 ms;
+    6) Scenario run prohibits peers/start and peers/stop while global stop-session succeeds.
+    """
+    from vehicle_sil_control import Control, ms
+
+    configs = tmp_path / "configs"
+    assert EXAMPLES is not None
+    write_real_configs(configs, EXAMPLES)
+
+    with tempfile.TemporaryDirectory(prefix="vsil-peer-e2e-") as temp_dir:
+        temp = Path(temp_dir)
+        env = {"TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)}
+
+        async def talk(c: Client) -> None:
+            ws = await c.ws()
+            await ws.until(is_synced)
+
+            # Start paused with Engine and Dashboard.
+            st, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+            assert st == 200, started
+            run_id, instance = started["run_id"], started["instance"]
+
+            async def _wait_ws(pred) -> None:
+                if not any(pred(m) for m in ws.received):
+                    await ws.until(pred)
+
+            await _wait_ws(
+                lambda m: m["type"] == "variables"
+                and m["variables"]["state"] == "ready"
+                and len(m["variables"]["peers"]) == 2
+                and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
+            )
+
+            # Discover Control Server address & credentials for direct SDK write.
+            ctrl_ev = next(
+                (m["event"] for m in ws.received if m["type"] == "event" and m["event"].get("event") == "control_server"),
+                None,
+            )
+            assert ctrl_ev is not None and isinstance(ctrl_ev.get("address"), str)
+            ctrl_address = ctrl_ev["address"]
+            cred_files = list(temp.glob("vehicle-sil-gui-control-*"))
+            assert len(cred_files) == 1
+            ctrl_token = cred_files[0].read_text(encoding="utf-8").strip().split()[-1]
+
+            # Step to 1000 ms so GUI write 40 applies at 1010 ms.
+            st, step0 = await c.post(f"api/runs/{run_id}/step-and-read", {
+                "instance": instance,
+                "run_until_ms": 1000,
+                "read": {"throttle": "Engine.engine.throttle"},
+            })
+            assert st == 200 and step0["status"] == "ok", step0
+
+            eng_t1 = await c.targets(["Engine"])
+            inc1 = eng_t1["Engine"]["incarnation"]
+            conn1 = eng_t1["Engine"]["connection_id"]
+
+            # 1. GUI write 40 at 1010 ms -> applied at 1010 ms.
+            st, step1 = await c.post(f"api/runs/{run_id}/step-and-read", {
+                "instance": instance,
+                "step_ms": 10,
+                "writes": {"Engine": {"engine.throttle": 40.0}},
+                "targets": eng_t1,
+                "at_ms": 1010,
+                "read": {"throttle": "Engine.engine.throttle"},
+            })
+            assert st == 200 and step1["status"] == "ok", step1
+            assert step1["writes"]["Engine"]["engine.throttle"]["status"] == "applied"
+            assert step1["writes"]["Engine"]["engine.throttle"]["applied_at_ms"] == 1010
+
+            # 2. Direct Control Server SDK write 60 applied on live Engine (not tracked in GUI kept_inputs/Recording).
+            def _direct_sdk_write_60() -> None:
+                with Control(ctrl_address, token=ctrl_token) as sdk:
+                    op = sdk.write(updates={"Engine": {"engine.throttle": 60.0}}, step=ms(10))
+                    assert op.target("Engine").status == "applied"
+
+            await asyncio.to_thread(_direct_sdk_write_60)
+            await _wait_ws(
+                lambda m: m["type"] == "event"
+                and m["event"].get("event") == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("paused_at_ms") == 1020
+            )
+            st_snap, snap_after_sdk = await c.get(f"api/runs/{run_id}/snapshot?instance={instance}&peer=Engine")
+            assert st_snap == 200 and snap_after_sdk["peers"]["Engine"]["values"]["engine.throttle"] == 60.0
+
+            # 3. Queue GUI write 50 (future virtual time), then stop Engine via peers/stop -> 50 settles cancelled.
+            cur_ms = int(snap_after_sdk["sim_ms"])
+            st_w50, w50 = await c.post("api/write", {
+                "run_id": run_id,
+                "instance": instance,
+                "writes": {"Engine": {"engine.throttle": 50.0}},
+                "targets": eng_t1,
+                "at_ms": cur_ms + 20,
+            })
+            assert st_w50 == 200 and w50["all_queued"] is True, w50
+            seq50 = w50["operation"]
+
+            st_stop, stop_body = await c.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": inc1, "connection_id": conn1},
+            })
+            assert st_stop == 200, stop_body
+            assert (stop_body["peer"], stop_body["incarnation"], stop_body["connection_id"]) == ("Engine", inc1, conn1)
+
+            await _wait_ws(lambda m: m["type"] == "operation" and m["seq"] == seq50 and m["done"] is True)
+            op50 = next(m for m in reversed(ws.received) if m["type"] == "operation" and m["seq"] == seq50)
+            assert op50["peers"]["Engine"]["state"] == "cancelled"
+
+            # 4. Stale Stop while Engine is stopped is rejected with mutated=False.
+            st_stale_stop, err_stale_stop = await c.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": inc1, "connection_id": conn1},
+            })
+            assert st_stale_stop == 409
+            assert err_stale_stop["error"]["code"] in ("connection-mismatch", "target-not-running")
+            assert err_stale_stop["error"]["detail"]["mutated"] is False
+
+            # 5. Restart Engine with keep_inputs="all" -> 50 applied on step 0 of restarted ECU!
+            st_restart, restart_body = await c.post(f"api/runs/{run_id}/peers/start", {
+                "instance": instance,
+                "peer": "Engine",
+                "keep_inputs": "all",
+            })
+            assert st_restart == 200, restart_body
+            inc2, conn2 = restart_body["incarnation"], restart_body["connection_id"]
+            assert (inc2, conn2) != (inc1, conn1)
+
+            await _wait_ws(
+                lambda m: m["type"] == "variables"
+                and any(
+                    p["name"] == "Engine"
+                    and p["connected"]
+                    and p.get("connection_id") == conn2
+                    for p in m["variables"]["peers"]
+                )
+            )
+            # Stale Stop and stale Write with old (inc1, conn1) against active new generation are rejected.
+            st_stale_stop2, err_stale_stop2 = await c.post(f"api/runs/{run_id}/peers/stop", {
+                "instance": instance,
+                "target": {"peer": "Engine", "incarnation": inc1, "connection_id": conn1},
+            })
+            assert (st_stale_stop2, err_stale_stop2["error"]["code"], err_stale_stop2["error"]["detail"]["mutated"]) == (
+                409, "connection-mismatch", False,
+            )
+
+            st_stale_write, w_stale = await c.post("api/write", {
+                "run_id": run_id,
+                "instance": instance,
+                "writes": {"Engine": {"engine.throttle": 15.0}},
+                "targets": eng_t1,
+            })
+            assert st_stale_write == 200
+            assert w_stale["all_queued"] is False
+            rec_stale = w_stale.get("operation_record")
+            if rec_stale is not None:
+                assert rec_stale["peers"]["Engine"]["state"] == "invalid"
+                assert rec_stale["peers"]["Engine"]["applied_writes"] == 0
+
+            st_step_after, step_after = await c.post(f"api/runs/{run_id}/step-and-read", {
+                "instance": instance,
+                "step_ms": 10,
+                "read": {"throttle": "Engine.engine.throttle"},
+            })
+            assert st_step_after == 200 and step_after["status"] == "ok", step_after
+            assert step_after["readings"]["throttle"]["value"] == 50.0
+
+            # Old Recording YAML still replays 40 at 1010 ms (never 50 or 60), kept_inputs holds 50.
+            _, rec_resp = await c.get("api/recording")
+            rec = rec_resp["recording"]
+            assert rec["kept_inputs"]["Engine"]["engine.throttle"]["value"] == 50.0
+            yaml_text = rec["yaml"] or (rec["segments"][0]["yaml"] if rec.get("segments") else None)
+            assert yaml_text is not None
+            rec_doc = yaml.safe_load(yaml_text)
+            assert rec_doc["steps"] == [{"at_ms": 1010, "set": {"Engine.engine.throttle": 40.0}}]
+
+            # Stop the first run cleanly.
+            st_end, _ = await c.post("api/stop-session", {"run_id": run_id, "instance": instance})
+            assert st_end == 200
+            await ws.until(is_ended)
+
+            # 6. Scenario run prohibits peers/start and peers/stop while global stop-session succeeds.
+            seen_before_scen = len(ws.received)
+            st_scen, scen_started = await c.post("api/run", {
+                "file": "forever.yaml",
+                "scenario": "scenarios/throttle_step.yaml",
+                "speed": 1e-4,
+            })
+            assert st_scen == 200, scen_started
+            scen_run_id = scen_started["run_id"]
+            if not any(
+                m["type"] == "variables"
+                and m.get("run_id") == scen_run_id
+                and m["variables"]["state"] == "ready"
+                and any(p["name"] == "Engine" and p["connected"] for p in m["variables"]["peers"])
+                for m in ws.received[seen_before_scen:]
+            ):
+                await ws.until(
+                    lambda m: m["type"] == "variables"
+                    and m.get("run_id") == scen_run_id
+                    and m["variables"]["state"] == "ready"
+                    and any(p["name"] == "Engine" and p["connected"] for p in m["variables"]["peers"])
+                )
+            scen_eng = await c.targets(["Engine"])
+            st_ps, err_ps = await c.post(f"api/runs/{scen_run_id}/peers/start", {
+                "instance": instance, "peer": "Engine",
+            })
+            st_px, err_px = await c.post(f"api/runs/{scen_run_id}/peers/stop", {
+                "instance": instance,
+                "target": {
+                    "peer": "Engine",
+                    "incarnation": scen_eng["Engine"]["incarnation"],
+                    "connection_id": scen_eng["Engine"]["connection_id"],
+                },
+            })
+            assert (st_ps, err_ps["error"]["code"]) == (409, "scenario-running")
+            assert (st_px, err_px["error"]["code"]) == (409, "scenario-running")
+
+            # Global Stop works during scenario run.
+            st_gstop, _ = await c.post("api/stop-session", {"run_id": scen_run_id, "instance": instance})
+            assert st_gstop == 200
+            await ws.until(lambda m: is_ended(m) and m["session"]["id"] == scen_run_id)
+            await ws.close()
+
+        run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER), env=env)

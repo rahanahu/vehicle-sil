@@ -33,8 +33,9 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         CanLatestResponse, CanMonitorResponse, CanMonitorStartRequest, CanMonitorStopRequest,
                         CanRunSummaryResponse, CheckRequest, CheckResponse, ConfigGetResponse, ConfigSaveRequest,
                         ConfigSaveResponse, ConfigsResponse, ConnectionsRequest, ConnectionsResponse,
-                        DashboardResponse, DescribeRequest, DescribeResponse, PrepareRequest,
-                        PrepareResponse, RUN_FIELDS, RecordingResponse, RunRequest, RunResponse,
+                        DashboardResponse, DescribeRequest, DescribeResponse,
+                        PeerStartRequest, PeerStartResponse, PeerStopRequest, PeerStopResponse,
+                        PrepareRequest, PrepareResponse, RUN_FIELDS, RecordingResponse, RunRequest, RunResponse,
                         RunSnapshotResponse, ScenarioSaveRequest, ScenarioSaveResponse,
                         ScenariosResponse, SessionResponse, StepAndReadRequest, StepAndReadResponse,
                         StopSessionRequest, StopSessionResponse,
@@ -159,7 +160,11 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "`run_id: null` only before any run has registered, or the latest registered `run_id` afterwards) "
                   "guards startup synchronously against server restarts or concurrent/intervening runs (`409 session-changed` "
                   "on mismatch, `409 already-running` while active/stopping, `409 starting` while another start is in "
-                  "flight) without affecting the launcher request file or `session.intent`. HTTP 200 returns "
+                  "flight) without affecting the launcher request file or `session.intent`. Optional `peer` (and "
+                  "optional `initial_inputs` mapping variable names to `bool`, signed 64-bit `int`, or finite `float`, "
+                  "requiring `peer`) starts only that initial participant on a persistent `serve` resident (refused "
+                  "with `409 launcher-unsupported` and `detail.mutated: false` if single-run `serve --once` fallback "
+                  "is required) without entering the launcher request file. HTTP 200 returns "
                   "`{instance, run_id}` as soon as the run is handed off; lifecycle, logs, variables, and the final "
                   "result arrive asynchronously on `/ws` (see `schemas/ws-server.schema.json`)."
               )),
@@ -246,6 +251,36 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "Uses a non-queued single active slot rejecting conflicting mutations with `409 step-in-progress` "
                   "(`detail.mutated: false`). All structured `4xx`/`5xx` handler errors include "
                   "`StepAndReadErrorDetail` with mandatory `mutated`."
+              )),
+    RouteSpec("POST", "/api/runs/{run_id}/peers/start", "post_run_peer_start", "startRunPeer",
+              "Start or restart an individual participant in the running simulation",
+              tags=("control",), path_params=("run_id",),
+              request_model=PeerStartRequest, response_model=PeerStartResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 502, 503, 504),
+              description=(
+                  "Starts or restarts one named participant in the running simulation via Control Server `StartPeer` "
+                  "(requiring `peer-control-v1`; never auto-retried). Follows common admission order without "
+                  "stop-state generation tokens or speculative state mutation. Resolves initial inputs once from "
+                  "optional `keep_inputs` (`\"all\"` or list of variable names from retained GUI `kept_inputs`), "
+                  "excluding `reset_inputs`, and overlaying explicit `initial_inputs` (overlapping `reset_inputs` vs "
+                  "`initial_inputs` or explicit list `keep_inputs` is rejected with `400 invalid-field`). String "
+                  "enum values are converted only when unambiguously present in live peer enum metadata. Refused "
+                  "during an active scenario before handover (`409 scenario-running`) or active `step-and-read` "
+                  "(`409 step-in-progress`) with `detail.mutated: false`; ambiguous timeouts/cancellations/failures "
+                  "return `detail.mutated: true` without automatic resend."
+              )),
+    RouteSpec("POST", "/api/runs/{run_id}/peers/stop", "post_run_peer_stop", "stopRunPeer",
+              "Stop an individual participant pinned by incarnation and connection ID",
+              tags=("control",), path_params=("run_id",),
+              request_model=PeerStopRequest, response_model=PeerStopResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 502, 503, 504),
+              description=(
+                  "Stops one participant pinned by exact `target: {peer, incarnation, connection_id}` via Control "
+                  "Server `StopPeer` (requiring `peer-control-v1`; never auto-retried). Never mutates `kept_inputs` "
+                  "or `Recording`. Stale targets are rejected with `409 connection-mismatch` (`detail.mutated: false`); "
+                  "refused during an active scenario before handover (`409 scenario-running`, while global "
+                  "`POST /api/stop-session` remains available) or active `step-and-read` (`409 step-in-progress`). "
+                  "Ambiguous timeouts/cancellations/failures return `detail.mutated: true` without automatic resend."
               )),
     RouteSpec("GET", "/api/dashboard", "get_dashboard", "getDashboard",
               "Read the dashboard layout for a configuration file",
@@ -808,6 +843,26 @@ class GuiServer:
             request.match_info["run_id"], req, is_disconnected=_is_disconnected
         )
         return web.Response(text=encode(payload), content_type="application/json")
+
+    async def post_run_peer_start(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(
+            request,
+            PeerStartRequest,
+            endpoint="api/runs/{run_id}/peers/start",
+            max_size=_ROUTE_MAX_BODY["post_run_peer_start"],
+        )
+        return web.json_response(await self.runs.start_peer(request.match_info["run_id"], req))
+
+    async def post_run_peer_stop(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(
+            request,
+            PeerStopRequest,
+            endpoint="api/runs/{run_id}/peers/stop",
+            max_size=_ROUTE_MAX_BODY["post_run_peer_stop"],
+        )
+        return web.json_response(await self.runs.stop_peer(request.match_info["run_id"], req))
 
     async def get_dashboard(self, request: web.Request) -> web.Response:
         return web.json_response(await self.configs.dashboard(request.query.get("file")))

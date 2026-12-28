@@ -23,7 +23,11 @@ from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import CoreSchema
 from vehicle_sil_control.protocol import (
     EVENTS_FORMAT,
+    INITIAL_INPUTS_MAX_ENTRIES,
+    INT64_MAX,
+    INT64_MIN,
     MAX_ID,
+    PEER_NAME_MAX_BYTES,
     RECORD_AFTER_FAIL_MS_MAX,
     RECORD_AFTER_FAIL_MS_MIN,
     SPEED_MAX,
@@ -59,7 +63,14 @@ REQUEST_FIELDS: tuple[str, ...] = (
     "stop_at_ms",
     "late_tolerance_ms",
 )
-RUN_FIELDS: tuple[str, ...] = (*REQUEST_FIELDS, "if_current", "reset_from_current", "requires_step0")
+RUN_FIELDS: tuple[str, ...] = (
+    *REQUEST_FIELDS,
+    "if_current",
+    "reset_from_current",
+    "requires_step0",
+    "peer",
+    "initial_inputs",
+)
 CHECK_FIELDS: tuple[str, ...] = (*REQUEST_FIELDS, "text")
 
 DEFAULT_WRITES_PER_REQUEST: int = 256
@@ -270,6 +281,8 @@ def _list_to_tuple(value: Any) -> Any:
 
 
 FiniteFloat = Annotated[StrictFloat, Field(allow_inf_nan=False)]
+SignedInt64 = Annotated[StrictInt, Field(ge=INT64_MIN, le=INT64_MAX)]
+InitialInputValue = StrictBool | SignedInt64 | FiniteFloat
 FiniteNumber = StrictInt | FiniteFloat
 NonNegFiniteNumber = NonNegInt | Annotated[StrictFloat, Field(ge=0.0, allow_inf_nan=False)]
 CanId = Annotated[StrictInt, Field(ge=0, le=0x1FFFFFFF)]

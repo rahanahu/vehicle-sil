@@ -299,6 +299,23 @@ class WriteResponse(ContractModel):
     operation_record: Annotated[OperationRecord | None, OmitOnly] = None
 
 
+class PeerStartResponse(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    peer: NonEmptyStr
+    connection_id: PosInt
+    incarnation: NonEmptyStr
+
+
+class PeerStopResponse(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    peer: NonEmptyStr
+    connection_id: PosInt
+    incarnation: NonEmptyStr
+    forced: StrictBool
+
+
 RunSnapshotPeerStatus = Literal["observed", "waiting", "not-settled", "disconnected", "missing"]
 VariableAvailabilityState = Literal["active", "inactive", "unknown"]
 

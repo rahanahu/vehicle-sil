@@ -26,6 +26,40 @@ class SourceError(Exception):
         self.kind = kind
 
 
+class PeerControlError(Exception):
+    """Individual peer Start/Stop error carrying HTTP status, stable code, mutation flag, and optional reason."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        mutated: bool,
+        reason: str | None = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.mutated = mutated
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class StartPeerResult:
+    peer: str
+    connection_id: int
+    incarnation: str
+
+
+@dataclass(frozen=True)
+class StopPeerResult:
+    peer: str
+    connection_id: int
+    incarnation: str
+    forced: bool
+
+
 @dataclass(frozen=True)
 class TimeInfo:
     now_ns: int  # the virtual time
@@ -198,3 +232,22 @@ class CanQueryCapableSource(Protocol):
     async def can_buckets(self, *, timeout_s: float = 5.0, **kwargs) -> dict | None: ...
 
     async def can_latest(self, *, timeout_s: float = 5.0, **kwargs) -> dict | None: ...
+
+
+class PeerControlCapableSource(Protocol):
+    """Optional individual peer Start/Stop RPCs exposed by `control.GrpcSource` when supported."""
+
+    async def start_peer(
+        self,
+        peer: str,
+        initial_inputs: Mapping[str, bool | int | float] | None = None,
+        timeout_s: float = 60.0,
+    ) -> StartPeerResult: ...
+
+    async def stop_peer(
+        self,
+        peer: str,
+        incarnation: str,
+        connection_id: int,
+        timeout_s: float = 60.0,
+    ) -> StopPeerResult: ...

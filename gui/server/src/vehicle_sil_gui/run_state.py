@@ -49,6 +49,8 @@ class _ResolvedRun:
     checked_stamp: tuple
     checked_sha256: str | None
     checked_version: object | None = None
+    peer: str | None = None
+    initial_inputs: dict[str, bool | int | float] | None = None
 
 
 def variables_ending(session: Session) -> bool:
