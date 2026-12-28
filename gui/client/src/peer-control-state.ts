@@ -60,6 +60,8 @@ interface ActiveSlot {
   phase: PeerOpPhase;
   runTarget: RunTarget | null;
   linkEpoch: number;
+  /** True when the client WebSocket session left synced `'online'` state during this active operation. */
+  sawLinkLoss: boolean;
   expectedTarget: WriteTargetRef | null;
   /** Highest `(connection_id, incarnation)` observed on WS for this peer during this active `starting` request only. */
   latestObservedTarget: WriteTargetRef | null;
@@ -180,13 +182,29 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
   const currentRunTarget = (): RunTarget | null =>
     low?.session.currentTarget() ?? front.status.get().target;
   const currentLinkEpoch = (): number => low?.connection.epoch.get() ?? 0;
-  const currentPeers = (): readonly VariablePeer[] =>
-    low?.variables.state.get().peers ?? front.peers?.get() ?? [];
-  const variablesReady = (): boolean => {
-    const lowStatus = low?.variables.state.get().status;
-    if (lowStatus !== undefined) return lowStatus === 'ready';
+  const isLinkOnline = (): boolean =>
+    front.status.get().link === 'online' && (low?.session.ready.get() ?? true);
+  const peersForTarget = (forTarget: RunTarget | null): readonly VariablePeer[] => {
+    if (low !== undefined) {
+      const vars = low.variables.state.get();
+      return forTarget !== null && vars.run_id === forTarget.run_id ? vars.peers : [];
+    }
+    return forTarget !== null && sameRunTarget(forTarget, currentRunTarget())
+      ? (front.peers?.get() ?? [])
+      : [];
+  };
+  const variablesReadyForTarget = (forTarget: RunTarget | null): boolean => {
+    if (low !== undefined) {
+      const vars = low.variables.state.get();
+      return forTarget !== null && vars.run_id === forTarget.run_id && vars.status === 'ready';
+    }
     const status = front.status.get();
-    return status.link === 'online' && isRunActiveState(status.run);
+    return (
+      forTarget !== null &&
+      status.link === 'online' &&
+      isRunActiveState(status.run) &&
+      sameRunTarget(forTarget, status.target)
+    );
   };
 
   let lastObservedTarget: RunTarget | null = currentRunTarget();
@@ -204,6 +222,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         phase: 'idle',
         runTarget: null,
         linkEpoch: currentLinkEpoch(),
+        sawLinkLoss: false,
         expectedTarget: null,
         latestObservedTarget: null,
         sawTargetGone: false,
@@ -216,16 +235,22 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
   };
 
   const resetInFlightTracking = (slot: ActiveSlot): void => {
+    slot.sawLinkLoss = false;
     slot.expectedTarget = null;
     slot.latestObservedTarget = null;
     slot.sawTargetGone = false;
   };
 
-  const isStopConfirmed = (peer: string, stoppedTarget: WriteTargetRef | null): boolean => {
-    const entry = findPeer(currentPeers(), peer);
+  const isStopConfirmed = (
+    peer: string,
+    stoppedTarget: WriteTargetRef | null,
+    forTarget: RunTarget | null,
+  ): boolean => {
+    const peers = peersForTarget(forTarget);
+    const entry = findPeer(peers, peer);
     if (!entry || !entry.connected) return true;
     if (stoppedTarget === null) return false;
-    const live = capturePeerTarget(currentPeers(), peer);
+    const live = capturePeerTarget(peers, peer);
     if (live === null) return true;
     return (
       live.incarnation !== stoppedTarget.incarnation ||
@@ -238,6 +263,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
     const status = front.status.get();
     const target = currentRunTarget();
     const linkEpoch = currentLinkEpoch();
+    const online = isLinkOnline();
     const active = isRunActiveState(status.run);
     const runChanged =
       !active || (lastObservedTarget !== null && !sameRunTarget(lastObservedTarget, target));
@@ -254,11 +280,22 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       return;
     }
 
-    const linkOk = status.link === 'online' && variablesReady();
-    const peers = currentPeers();
+    const varsReady = variablesReadyForTarget(target);
+    const peers = peersForTarget(target);
     for (const [peer, slot] of [...slots]) {
+      const sameRunAndEpoch = slot.linkEpoch === linkEpoch && sameRunTarget(slot.runTarget, target);
+      if (!online || !sameRunAndEpoch) {
+        if (slot.phase === 'starting' || slot.phase === 'stopping') {
+          slot.sawLinkLoss = true;
+        }
+      }
+      const sameOnlineContext = online && !slot.sawLinkLoss && sameRunAndEpoch;
+      const canHoldConfirming = sameOnlineContext && varsReady;
       if (slot.phase === 'starting') {
-        if (linkOk && slot.linkEpoch === linkEpoch && sameRunTarget(slot.runTarget, target)) {
+        // Observe the single highest valid peer target on the same online WS epoch and run
+        // even during a backend Control Watch reconnect (`variables.status === 'connecting'`),
+        // keeping target observation separate from `variablesReady` operation admissibility.
+        if (sameOnlineContext) {
           const live = capturePeerTarget(peers, peer);
           if (
             live !== null &&
@@ -269,37 +306,22 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           }
         }
       } else if (slot.phase === 'stopping') {
-        if (
-          linkOk &&
-          slot.linkEpoch === linkEpoch &&
-          sameRunTarget(slot.runTarget, target) &&
-          isStopConfirmed(peer, slot.expectedTarget)
-        ) {
+        if (canHoldConfirming && isStopConfirmed(peer, slot.expectedTarget, slot.runTarget)) {
           slot.sawTargetGone = true;
         }
       } else if (slot.phase === 'confirming-start') {
-        const live = capturePeerTarget(peers, peer);
+        const live = sameOnlineContext ? capturePeerTarget(peers, peer) : null;
         const confirmed =
           slot.expectedTarget === null
             ? live !== null
             : isTargetObservedOrSuperseded(live, slot.expectedTarget);
-        if (
-          !linkOk ||
-          slot.linkEpoch !== linkEpoch ||
-          !sameRunTarget(slot.runTarget, target) ||
-          confirmed
-        ) {
+        if (!canHoldConfirming || confirmed) {
           slot.phase = 'idle';
           resetInFlightTracking(slot);
           changed = true;
         }
       } else if (slot.phase === 'confirming-stop') {
-        if (
-          !linkOk ||
-          slot.linkEpoch !== linkEpoch ||
-          !sameRunTarget(slot.runTarget, target) ||
-          isStopConfirmed(peer, slot.expectedTarget)
-        ) {
+        if (!canHoldConfirming || isStopConfirmed(peer, slot.expectedTarget, slot.runTarget)) {
           slot.phase = 'idle';
           resetInFlightTracking(slot);
           changed = true;
@@ -313,6 +335,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
   unsubs.push(front.status.subscribe(reconcile));
   if (front.peers) unsubs.push(front.peers.subscribe(reconcile));
   if (low?.session.session) unsubs.push(low.session.session.subscribe(reconcile));
+  if (low?.session.ready) unsubs.push(low.session.ready.subscribe(reconcile));
   if (low?.variables.state) unsubs.push(low.variables.state.subscribe(reconcile));
   if (low?.connection.epoch) unsubs.push(low.connection.epoch.subscribe(reconcile));
 
@@ -352,6 +375,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.phase = 'starting';
       slot.runTarget = targetCopy;
       slot.linkEpoch = linkEpoch;
+      slot.sawLinkLoss = !isLinkOnline();
       slot.expectedTarget = null;
       slot.latestObservedTarget = null;
       slot.sawTargetGone = false;
@@ -369,15 +393,16 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           incarnation: result.incarnation,
           connection_id: result.connection_id,
         };
-        const stillSameContext =
-          front.status.get().link === 'online' &&
-          variablesReady() &&
+        const sameOnlineContext =
+          isLinkOnline() &&
+          !slot.sawLinkLoss &&
           currentLinkEpoch() === linkEpoch &&
           sameRunTarget(currentRunTarget(), targetCopy);
-        const live = capturePeerTarget(currentPeers(), peer);
+        const stillSameContext = sameOnlineContext && variablesReadyForTarget(targetCopy);
+        const live = sameOnlineContext ? capturePeerTarget(peersForTarget(targetCopy), peer) : null;
         const alreadyObserved =
           isTargetObservedOrSuperseded(live, expected) ||
-          isTargetObservedOrSuperseded(slot.latestObservedTarget, expected);
+          (sameOnlineContext && isTargetObservedOrSuperseded(slot.latestObservedTarget, expected));
         if (!stillSameContext || alreadyObserved) {
           slot.phase = 'idle';
           resetInFlightTracking(slot);
@@ -417,6 +442,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.phase = 'stopping';
       slot.runTarget = targetCopy;
       slot.linkEpoch = linkEpoch;
+      slot.sawLinkLoss = !isLinkOnline();
       slot.expectedTarget = pinnedPeer;
       slot.latestObservedTarget = null;
       slot.sawTargetGone = false;
@@ -431,12 +457,17 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           peerTarget: pinnedPeer,
         });
         if (closed || gen !== runGeneration || slots.get(peer) !== slot) return result;
-        const stillSameContext =
-          front.status.get().link === 'online' &&
-          variablesReady() &&
+        const sameOnlineContext =
+          isLinkOnline() &&
+          !slot.sawLinkLoss &&
           currentLinkEpoch() === linkEpoch &&
           sameRunTarget(currentRunTarget(), targetCopy);
-        if (!stillSameContext || slot.sawTargetGone || isStopConfirmed(peer, pinnedPeer)) {
+        const stillSameContext = sameOnlineContext && variablesReadyForTarget(targetCopy);
+        if (
+          !stillSameContext ||
+          slot.sawTargetGone ||
+          isStopConfirmed(peer, pinnedPeer, targetCopy)
+        ) {
           slot.phase = 'idle';
           resetInFlightTracking(slot);
         } else {

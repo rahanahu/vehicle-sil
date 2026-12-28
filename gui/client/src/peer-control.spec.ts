@@ -13,14 +13,14 @@ import { ANSWER_MS, refusal, stateEvent, summary, useFrontHarness } from './test
 const h = useFrontHarness();
 
 function makePeersVars(
-  peers: Array<{
+  peers: {
     name: string;
     connected: boolean;
     step0_eligible?: boolean;
     incarnation?: string;
     connection_id?: number;
-    variables?: Array<Record<string, unknown>>;
-  }>,
+    variables?: Record<string, unknown>[];
+  }[],
   runId = '1',
 ) {
   return {
@@ -802,6 +802,255 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       ]),
     );
     expect(tracker.get('Brake').phase).toBe('idle');
+    tracker.close();
+  });
+
+  it('observes started peer target in Control Watch connecting frame on online WS and unlocks late 200 while keeping old-ID anti-spam, Stop control, and same-socket resync recovery', async () => {
+    const failedWatchInitial = {
+      state: 'failed',
+      code: 'connection-changed',
+      peer: null,
+      reason: 'watch closed',
+    };
+    const makeControlWatchVars = (
+      state: 'connecting' | 'ready',
+      peers: {
+        name: string;
+        connected: boolean;
+        step0_eligible?: boolean;
+        incarnation?: string;
+        connection_id?: number;
+      }[],
+      runId = '1',
+    ) => ({
+      type: 'variables',
+      run_id: runId,
+      variables: {
+        state,
+        reason: state === 'connecting' ? 'watch closed: connecting again' : null,
+        initial: failedWatchInitial,
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+        peers: peers.map((p) => ({
+          name: p.name,
+          connected: p.connected,
+          step0_eligible: p.step0_eligible ?? false,
+          ...(p.incarnation !== undefined ? { incarnation: p.incarnation } : {}),
+          ...(p.connection_id !== undefined ? { connection_id: p.connection_id } : {}),
+          variables: [],
+        })),
+      },
+    });
+
+    // 1. Control Watch closes right after seeing new/165 while WS stays online on same Run & Hub:
+    //    h.running() initial [] -> Start held -> connecting [Brake connected:false step0_eligible:false new/165]
+    //    -> ready [] -> late HTTP 200 new/165 -> +60s -> next Start dispatches 1 POST.
+    const rig = await h.running();
+    const tracker = createPeerOpTracker(rig.front);
+    const target = rig.front.status.get().target!;
+
+    const start1 = tracker.start('Brake', target);
+    const req1 = rig.http.expectOne('api/runs/1/peers/start');
+    await rig.deliver(
+      makeControlWatchVars('connecting', [
+        {
+          name: 'Brake',
+          connected: false,
+          step0_eligible: false,
+          incarnation: 'new',
+          connection_id: 165,
+        },
+      ]),
+    );
+    expect(rig.front.status.get().link).toBe('online');
+    await rig.deliver(makeControlWatchVars('ready', []));
+
+    req1.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 165,
+      incarnation: 'new',
+    });
+    await start1;
+    expect(tracker.get('Brake').phase).toBe('idle');
+    expect(tracker.isBusy('Brake')).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const nextStart = tracker.start('Brake', target);
+    const nextReq = rig.http.expectOne('api/runs/1/peers/start');
+    nextReq.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 166,
+      incarnation: 'inc-166',
+    });
+    await nextStart;
+    await rig.deliver(
+      makeControlWatchVars('ready', [
+        {
+          name: 'Brake',
+          connected: true,
+          step0_eligible: false,
+          incarnation: 'inc-166',
+          connection_id: 166,
+        },
+      ]),
+    );
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 2. Stop control across Control Watch blip: synthetic connected:false on `connecting` must NOT
+    //    falsely confirm stop when `ready` restores inc-166/166 still connected.
+    const stop1 = tracker.stop('Brake', target, { incarnation: 'inc-166', connection_id: 166 });
+    const stopReq1 = rig.http.expectOne('api/runs/1/peers/stop');
+    await rig.deliver(
+      makeControlWatchVars('connecting', [
+        {
+          name: 'Brake',
+          connected: false,
+          step0_eligible: false,
+          incarnation: 'inc-166',
+          connection_id: 166,
+        },
+      ]),
+    );
+    await rig.deliver(
+      makeControlWatchVars('ready', [
+        {
+          name: 'Brake',
+          connected: true,
+          step0_eligible: false,
+          incarnation: 'inc-166',
+          connection_id: 166,
+        },
+      ]),
+    );
+    stopReq1.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 166,
+      incarnation: 'inc-166',
+      forced: false,
+    });
+    await stop1;
+    expect(tracker.get('Brake').phase).toBe('confirming-stop');
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'inc-166', connection_id: 166 }),
+    ).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
+    await rig.deliver(makeControlWatchVars('ready', []));
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 3. Negative control: older ID (old/169 or mismatched old/170) in Control Watch `connecting` frame
+    //    followed by `ready []` must NOT unlock early HTTP 200 for new/170 (0 duplicate POSTs).
+    const startOld = tracker.start('Brake', target);
+    const reqOld = rig.http.expectOne('api/runs/1/peers/start');
+    await rig.deliver(
+      makeControlWatchVars('connecting', [
+        {
+          name: 'Brake',
+          connected: false,
+          step0_eligible: false,
+          incarnation: 'old',
+          connection_id: 169,
+        },
+      ]),
+      makeControlWatchVars('connecting', [
+        {
+          name: 'Brake',
+          connected: false,
+          step0_eligible: false,
+          incarnation: 'old-mismatch',
+          connection_id: 170,
+        },
+      ]),
+      makeControlWatchVars('ready', []),
+    );
+    // Stray variables frame for another run_id must also be ignored.
+    await rig.deliver(
+      makeControlWatchVars(
+        'connecting',
+        [
+          {
+            name: 'Brake',
+            connected: false,
+            step0_eligible: false,
+            incarnation: 'new',
+            connection_id: 170,
+          },
+        ],
+        '999',
+      ),
+      makeControlWatchVars('ready', [], '1'),
+    );
+    reqOld.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 170,
+      incarnation: 'new',
+    });
+    await startOld;
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
+    await rig.deliver(
+      makeControlWatchVars('ready', [
+        {
+          name: 'Brake',
+          connected: true,
+          step0_eligible: false,
+          incarnation: 'new',
+          connection_id: 170,
+        },
+      ]),
+      makeControlWatchVars('ready', []),
+    );
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 4. Adjacent path: same-socket WS `resync` (`slow-client`) + `hello`/`synced` (`peers: []`) during
+    //    in-flight Start unlocks cleanly on late HTTP 200 even without a socket epoch increment.
+    const startResync = tracker.start('Brake', target);
+    const reqResync = rig.http.expectOne('api/runs/1/peers/start');
+    await rig.deliver(
+      { type: 'resync', message: 'slow-client' },
+      {
+        type: 'hello',
+        vehicle_sil_gui: 7,
+        version: '0.1.0',
+        instance: 'x',
+        session: summary({
+          launcher_state: stateEvent(2),
+          variables: makeControlWatchVars('ready', []).variables,
+        }),
+      },
+      { type: 'synced', run_id: '1', last_seq: 50 },
+    );
+    reqResync.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 171,
+      incarnation: 'post-resync',
+    });
+    await startResync;
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    const afterResync = tracker.start('Brake', target);
+    rig.http.expectOne('api/runs/1/peers/start').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 172,
+      incarnation: 'next-ok',
+    });
+    await afterResync;
     tracker.close();
   });
 
