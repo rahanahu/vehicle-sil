@@ -1,0 +1,317 @@
+"""Single-server channel ownership and direct diagnostic supervision without hardware."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import inspect
+from types import SimpleNamespace
+
+import pytest
+
+from vehicle_sil_gui import direct_xl_process as delivery, process
+from vehicle_sil_gui.direct_xl import DirectXlOwner, DirectXlRow, DirectXlSelection, DirectXlStopHandle
+from vehicle_sil_gui.refusal import Refused
+from vehicle_sil_gui.xl_channels import parse_xl_targets
+
+
+A = DirectXlSelection("virtual:1", "virtual", 1, 100, 0, 0, 0, "list")
+B = DirectXlSelection("virtual:2", "virtual", 2, 100, 0, 0, 1, "list")
+P = DirectXlSelection("physical:1", "physical", 1, 200, 0, 12345, 0, "list")
+ROW = DirectXlRow("Diag")
+OTHER = DirectXlRow("Diag", origin="other")
+
+
+class Child:
+    def __init__(self):
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.exit = asyncio.Event()
+        self.stop = asyncio.Event()
+        self.stdin = SimpleNamespace(close=self.stop.set)
+        self.returncode = None
+
+    async def wait(self):
+        await self.exit.wait()
+        return self.returncode
+
+    def finish(self, code=0):
+        self.returncode = code
+        self.exit.set()
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+
+
+@pytest.fixture
+def children(monkeypatch):
+    # No OS calls for these in-memory children.
+    monkeypatch.setattr(delivery, "kill_tree", lambda proc: False)
+    monkeypatch.setattr(delivery, "os_process_gone", lambda proc: proc.returncode is not None)
+    return []
+
+
+def make_owner(children, **kwargs):
+    async def spawn(argv, cwd, stdin, no_window):
+        assert stdin and no_window
+        child = Child()
+        children.append(child)
+        child.stdout.feed_data(b"vector-xl-ready\r\n")
+        return child
+
+    return DirectXlOwner(instance="server", spawner=spawn, use_stdin_eof_stop=True, **kwargs)
+
+
+def test_listing_pins_identity_and_rejects_inconsistent_or_ambiguous_channels():
+    can = dict(target="virtual", number=1, hw_type=100, hw_index=0, serial=0, hw_channel=0)
+    item = dict(value="virtual:1", usable=True, can=can)
+    listing = dict(vehicle_sil_targets=1, tool="vehicle_sil_vector_xl_bridge", targets=[item])
+    assert parse_xl_targets(listing, selection_basis="list") == (A,)
+    for bad in (dict(number=True), dict(hw_type=False), dict(serial=-1), dict(hw_index=1 << 32),
+                dict(hw_channel=0.0), dict(target="physical"), dict(number=2)):
+        with pytest.raises(Refused):
+            parse_xl_targets(dict(listing, targets=[dict(item, can=can | bad)]), selection_basis="list")
+    for other in (dict(item, can=can | dict(serial=23)),
+                  dict(item, value="virtual:2", can=can | dict(number=2))):
+        with pytest.raises(Refused):
+            parse_xl_targets(dict(listing, targets=[item, other]), selection_basis="list")
+    pinned, = parse_xl_targets(listing, selection_basis="list")
+    can["serial"] = 23
+    assert pinned.channel_args() == ["--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0"]
+    assert parse_xl_targets(listing, selection_basis="next")[0].channel_key != pinned.channel_key
+
+
+def test_all_channels_or_none_stale_completion_and_next_attempt(children):
+    async def run():
+        owner = make_owner(children)
+        alias = replace(A, value="virtual:9", number=9)
+        first = owner.reserve_bridge([A, P])
+        for selected in (alias, P):
+            with pytest.raises(Refused, match="reserved"):
+                owner.start(ROW, "child", selected)
+        assert not children
+        assert not owner.settle_bridge(first)
+        assert owner.reserved_channels() == {A.channel_key, P.channel_key}
+        assert owner.settle_bridge(first, children_reaped=True)
+        next_batch = owner.reserve_bridge([A, P])
+        assert not owner.settle_bridge(first, children_reaped=True)
+        with pytest.raises(Refused):
+            owner.reserve_bridge([B, P])
+        assert owner.reserved_channels() == next_batch.keys
+        assert owner.settle_bridge(next_batch, unsent=True)
+        with pytest.raises(Refused):
+            owner.reserve_bridge([A, alias])
+        assert not owner.reserved_channels()
+
+        direct = owner.start(ROW, "child", A)
+        for batch in ([P, alias], [A, P]):
+            with pytest.raises(Refused):
+                owner.reserve_bridge(batch)
+        assert owner.reserved_channels() == {A.channel_key}
+        assert await direct.wait_ready(2)
+        assert len(children) == 1
+        for timeout in (-1, float("nan"), float("inf"), 10**400):
+            with pytest.raises(Refused):
+                await owner.stop(direct.target, timeout_s=timeout)
+        assert not children[0].stop.is_set()
+        stop = owner.begin_stop(direct.target)
+        assert children[0].stop.is_set()
+        assert (await stop.wait(0)).release == "unknown"
+        with pytest.raises(Refused):
+            owner.reserve_bridge([P, A])
+        children[0].finish()
+        assert (await stop.wait(2)).release == "released"
+        final = owner.reserve_bridge([P, A])
+        assert not owner.request_stop(direct.target)
+        assert owner.reserved_channels() == final.keys
+        assert owner.settle_bridge(final, children_reaped=True)
+
+    asyncio.run(run())
+
+
+def test_monitor_registration_failure_rolls_back_only_unsent_start(children, monkeypatch):
+    async def run():
+        owner = make_owner(children)
+        failed = []
+
+        def reject(coro):
+            failed.append(coro)
+            with pytest.raises(Refused):
+                owner.reserve_bridge([P, A])
+            raise RuntimeError("cannot register monitor")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_task", reject)
+            with pytest.raises(RuntimeError, match="register monitor"):
+                owner.start(ROW, "child", A)
+        assert len(failed) == 1 and inspect.getcoroutinestate(failed[0]) == inspect.CORO_CLOSED
+        assert not owner.targets() and not owner.reserved_channels() and not children
+        accepted = owner.start(ROW, "child", A)
+        assert await accepted.wait_ready(2)
+        assert len(children) == 1
+        children[0].finish()
+        assert (await accepted.wait_closed(2)).released
+
+    asyncio.run(run())
+
+
+def test_clock_stop_inside_ready_never_publishes_running(children):
+    async def run():
+        fired = []
+        snapshots = []
+
+        def clock():
+            task = asyncio.current_task()
+            if not fired and task.get_coro().__qualname__.endswith("._read_stdout"):
+                fired.append(owner.begin_stop(handle.target))
+            return asyncio.get_running_loop().time()
+
+        owner = make_owner(children, clock=clock, on_state_changed=lambda: snapshots.extend(owner.targets()))
+        handle = owner.start(ROW, "child", A)
+        assert not await handle.wait_ready(2)
+        assert len(fired) == 1 and children[0].stop.is_set()
+        children[0].finish()
+        assert (await fired[0].wait(2)).release == "released"
+        assert all(not s.ready and s.state != "running" for s in snapshots)
+        retry = owner.start(ROW, "child", A)
+        assert await retry.wait_ready(2)
+        children[1].finish()
+        assert (await retry.wait_closed(2)).released
+
+    asyncio.run(run())
+
+
+def test_cancel_batch_before_first_wait_restores_gate_but_keeps_live_child(children, monkeypatch):
+    async def run():
+        owner = make_owner(children)
+        handle = owner.start(ROW, "child", A)
+        assert await handle.wait_ready(2)
+        gather = asyncio.gather
+        injected = []
+
+        def cancel_once(*coros, **kwargs):
+            future = gather(*coros, **kwargs)
+            if coros and all(c.cr_code is DirectXlStopHandle.wait.__code__ for c in coros):
+                assert all(inspect.getcoroutinestate(c) == inspect.CORO_CREATED for c in coros)
+                injected.append(future.cancel())
+            return future
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "gather", cancel_once)
+            with pytest.raises(asyncio.CancelledError):
+                await owner.stop_all()
+        assert injected == [True] and not owner.is_stop_all_active
+        assert children[0].stop.is_set() and handle.snapshot().state == "stopping"
+        with pytest.raises(Refused):
+            owner.start(OTHER, "child", A)
+        other = owner.start(OTHER, "child", B)
+        assert await other.wait_ready(2)
+        children[0].finish()
+        assert (await handle.wait_closed(2)).released
+        restarted = owner.start(ROW, "child", A)
+        assert await restarted.wait_ready(2)
+        assert restarted.snapshot().virtual_bus_crosstalk
+        children[1].finish()
+        children[2].finish()
+        assert all(r.release == "released" for r in await owner.shutdown(timeout_s=2))
+        assert not owner.reserved_channels()
+
+    asyncio.run(run())
+
+
+def test_failed_kill_retains_until_late_exit_without_retry(children, monkeypatch):
+    async def run():
+        owner = make_owner(children)
+        handle = owner.start(ROW, "child", P)
+        assert await handle.wait_ready(2)
+        result = await owner.begin_stop(handle.target, hurry_grace_s=0).wait(2)
+        assert result.request == "sent" and result.release == "remaining"
+        assert len(children) == 1
+        with pytest.raises(Refused):
+            owner.reserve_bridge([A, P])
+        children[0].stderr.feed_data(b"lost device\n")
+        children[0].finish(1)
+        end = await handle.wait_closed(2)
+        assert end.released and end.fault_reason == "lost device"
+        assert owner.reserve_bridge([A, P]).keys == {A.channel_key, P.channel_key}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["_read_stdout", "_read_stderr", "wait_exit"])
+def test_reader_registration_failure_after_spawn_waits_for_late_exit(children, monkeypatch, failure):
+    async def run():
+        owner = make_owner(children)
+        create = asyncio.create_task
+        rejected = []
+
+        def register(coro):
+            if coro.cr_code.co_name == failure:
+                rejected.append(coro)
+                raise RuntimeError("registration failed")
+            return create(coro)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_task", register)
+            handle = owner.start(ROW, "child", A)
+            assert (await owner.observe(handle.target, timeout_s=2)).release == "remaining"
+        assert len(rejected) == 1 and inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
+        assert len(children) == 1 and children[0].stop.is_set()
+        with pytest.raises(Refused):
+            owner.reserve_bridge([A, P])
+        children[0].finish()
+        closed = await handle.wait_closed(2)
+        assert closed.released and closed.terminal_reason == "reader-error"
+        next_handle = owner.start(ROW, "child", A)
+        assert await next_handle.wait_ready(2)
+        children[1].finish()
+        assert (await next_handle.wait_closed(2)).released
+
+    asyncio.run(run())
+
+
+def test_bridge_batch_checks_again_after_reentrant_selection(children):
+    async def run():
+        owner = make_owner(children)
+        accepted = []
+
+        def selections():
+            yield A
+            accepted.append(owner.start(ROW, "child", P))
+            yield P
+
+        with pytest.raises(Refused):
+            owner.reserve_bridge(selections())
+        assert owner.reserved_channels() == {P.channel_key}
+        assert await accepted[0].wait_ready(2)
+        assert len(children) == 1
+        children[0].finish()
+        assert (await accepted[0].wait_closed(2)).released
+        assert owner.reserve_bridge([A, P]).keys == {A.channel_key, P.channel_key}
+
+    asyncio.run(run())
+
+
+def test_strict_ready_framing_is_opt_in():
+    async def read(strict):
+        stream = asyncio.StreamReader()
+        stream.feed_data(b"ready\r\r\nready\r\nready\nready")
+        stream.feed_eof()
+        kwargs = {"strict_eol": True} if strict else {}
+        return [line async for line in process.lines(stream, 20, **kwargs)]
+
+    assert asyncio.run(read(False)) == ["ready"] * 4
+    assert asyncio.run(read(True)) == ["ready\r", "ready", "ready"]
+
+
+def test_no_window_is_opt_in_for_eof_children(monkeypatch):
+    flags = []
+
+    async def capture(*argv, **kwargs):
+        flags.append(kwargs["creationflags"])
+
+    monkeypatch.setattr(process, "WINDOWS", True)
+    monkeypatch.setattr(process, "_USE_EXIT_PROTOCOL", False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    asyncio.run(process.start(["child"], None))
+    asyncio.run(process.start(["child"], None, no_window=True))
+    assert flags == [0x200, 0x8000200]
