@@ -410,6 +410,8 @@ class ConfigService:
         # file's stamp, SHA-256, and verified ConfigVersion (including referenced peer_files) then: the only targets
         # that a check or a run passes on (see validate_connect_targets).
         self._targets: dict[tuple[str, str], tuple] = {}
+        # Only the newest in-flight request for a key may publish its list.
+        self._listing: dict[tuple[str, str], object] = {}
 
     @property
     def checks(self) -> set[asyncio.subprocess.Process]:
@@ -751,10 +753,17 @@ class ConfigService:
         """Lists usable external connection targets for one network of the file."""
         network = req.network
         config = self.resolve(raw_file)
-        await self._ensure_usable()
-        # Asking for a new list ends the last one at once: no run starts with it while this one waits or runs
-        self._targets.pop((config.relative, network), None)
-        code, result = await self._in_check_queue(lambda: self._list_targets(config.relative, network))
+        key = (config.relative, network)
+        self._targets.pop(key, None)
+        token = object()
+        self._listing[key] = token
+        try:
+            await self._ensure_usable()
+            code, result = await self._in_check_queue(lambda: self._list_targets(config.relative, network, token))
+        finally:
+            # Cancellation or failure leaves no list and never restores an older publisher.
+            if self._listing.get(key) is token:
+                del self._listing[key]
         if code == USAGE_EXIT_CODE:  # the only usage error of this command line: a network the file lacks
             findings = [f for f in result.get("findings", []) if isinstance(f, dict)]
             said = "; ".join(f["message"] for f in findings if isinstance(f.get("message"), str))
@@ -2548,9 +2557,8 @@ class ConfigService:
                                                   "check object", tail)
         return code, result
 
-    async def _list_targets(self, relative: str, network: str) -> tuple[int, dict]:
+    async def _list_targets(self, relative: str, network: str, token: object) -> tuple[int, dict]:
         stamp, before_version = await self._snapshot_version_or_404(relative)
-        self._targets.pop((relative, network), None)
         preflight_sha, preflight_peers, preflight_inputs_sha = await self._preflight_peer_boundary(
             relative, version=before_version,
         )
@@ -2582,7 +2590,8 @@ class ConfigService:
             tail = err.decode("utf-8", "replace").strip().splitlines()[-10:]
             raise Refused(502, "launcher-output", f"connections --json exited with code {code} and did not write "
                                                   "the connections object", tail)
-        if code != USAGE_EXIT_CODE and (not preflight_peers or effective_version is not None):
+        if (self._listing.get((relative, network)) is token and code != USAGE_EXIT_CODE
+                and (not preflight_peers or effective_version is not None)):
             sha256 = effective_version.sha256 if effective_version is not None else None
             usable = _usable_targets(result["networks"], network, preflight_inputs_sha if preflight_peers else sha256)
             remember(self._targets, (relative, network), (stamp, sha256, usable, effective_version))

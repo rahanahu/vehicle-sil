@@ -7,6 +7,7 @@ from dataclasses import replace
 import json
 
 import pytest
+from conftest import scaled
 from fake_runtime import FakeLauncher
 
 from vehicle_sil_gui import process
@@ -292,6 +293,107 @@ def test_verified_routes_survive_relisting_for_cleanup_but_do_not_repin_a_new_ru
             await service.cleanup()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "failure", "third"])
+def test_only_the_latest_list_can_authorize_the_next_xl_reservation(tmp_path, monkeypatch, outcome):
+    config = tmp_path / "sim.yaml"
+    config.write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+    service = ConfigService(tmp_path, FakeLauncher())
+    owner = DirectXlOwner(instance="server")
+    connect = {"A": "virtual:1"}
+    started = asyncio.Queue()
+
+    async def listing(argv, **kwargs):
+        network = argv[argv.index("--network") + 1]
+        reply = asyncio.get_running_loop().create_future()
+        started.put_nowait((network, reply))
+        serial = await reply
+        if serial is None:
+            return 1, b"invalid", b""
+        can = dict(target="virtual", number=1, hw_type=100, hw_index=0, serial=serial, hw_channel=0)
+        row = dict(name=network, kind="can", backend="xl", list=dict(
+            vehicle_sil_targets=1, tool="vehicle_sil_vector_xl_bridge",
+            targets=[dict(value="virtual:1", usable=True, can=can)]))
+        return 0, json.dumps(dict(networks=[row])).encode(), b""
+
+    monkeypatch.setattr(process, "run_to_end", listing)
+
+    async def enqueue(network):
+        entered = asyncio.Event()
+
+        async def refresh():
+            entered.set()
+            return await service.connections(ConnectionsRequest(file=config.name, network=network), config.name)
+
+        task = asyncio.create_task(refresh())
+        await entered.wait()
+        return task
+
+    async def answer(network, serial):
+        actual, reply = await started.get()
+        assert actual == network
+        reply.set_result(serial)
+
+    def routes():
+        return service.validate_connect_targets(config.name, connect, ["A"])
+
+    async def run():
+        try:
+            initial = await enqueue("A")
+            await answer("A", 0)
+            await initial
+            original, = routes()["A", "virtual:1"].channels
+
+            def unavailable():
+                with pytest.raises(Refused) as refused:
+                    reserve_xl_bridges(owner, connect, {"A": original}, routes())
+                assert (refused.value.status, refused.value.code) == (400, "target-not-listed")
+                assert not owner.reserved_channels()
+
+            first = await enqueue("A")
+            unavailable()
+            other = await enqueue("C")
+            latest = await enqueue("A")
+            if outcome == "third":
+                middle, latest = latest, await enqueue("A")
+            if outcome == "cancel":
+                latest.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await latest
+            await answer("A", 0)
+            await first
+            unavailable()  # C blocks the queue. A's first result must not become usable again.
+            await answer("C", 7)
+            await other
+            if outcome == "third":
+                await answer("A", 12)
+                await middle
+                unavailable()
+            if outcome == "failure":
+                await answer("A", None)
+                with pytest.raises(Refused) as failed:
+                    await latest
+                assert failed.value.status == 502
+            if outcome in ("cancel", "failure"):
+                unavailable()
+                latest = await enqueue("A")
+            await answer("A", 23)
+            await latest
+            with pytest.raises(Refused) as stale:
+                reserve_xl_bridges(owner, connect, {"A": original}, routes())
+            assert stale.value.status == 409 and not owner.reserved_channels()
+            current, = routes()["A", "virtual:1"].channels
+            plan = reserve_xl_bridges(owner, connect, {"A": current}, routes())
+            assert xl_expectations(plan) == {"A": [100, 0, 23, 0]}
+            assert owner.settle_bridge(plan.batch, unsent=True)
+            kept = service.validate_connect_targets(config.name, {"C": "virtual:1", "absent": "xl:logger"}, ["C"])
+            assert set(kept) == {("C", "virtual:1")}
+            assert kept["C", "virtual:1"].channels[0].serial == 7
+        finally:
+            await service.cleanup()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=scaled(10)))
 
 
 def test_socketcan_interface_needs_a_prefix_only_for_an_actual_xl_selector():
