@@ -1318,13 +1318,27 @@ def _diff_timeline_pair_with_reasons(
     # Event differences within [0, common_end_ms].
     part_filter = normalize_filter(participants, "participants")
     ev_a = [
-        (ev["at_ms"], ev["participant"], ev["level"], ev["text"])
+        (
+            ev["at_ms"],
+            ev["participant"],
+            ev.get("generation"),
+            ev.get("generation_reset") or 0,
+            ev["level"],
+            ev["text"],
+        )
         for ev in before._events
         if 0.0 <= ev["at_ms"] <= common_end_ms
         and (part_filter is None or ev["participant"] in part_filter)
     ]
     ev_b = [
-        (ev["at_ms"], ev["participant"], ev["level"], ev["text"])
+        (
+            ev["at_ms"],
+            ev["participant"],
+            ev.get("generation"),
+            ev.get("generation_reset") or 0,
+            ev["level"],
+            ev["text"],
+        )
         for ev in after._events
         if 0.0 <= ev["at_ms"] <= common_end_ms
         and (part_filter is None or ev["participant"] in part_filter)
@@ -1335,22 +1349,50 @@ def _diff_timeline_pair_with_reasons(
     ev_only_after: list[dict[str, Any]] = []
     for key, count in (ev_ca - ev_cb).items():
         for _ in range(count):
-            ev_only_before.append({
+            ev_entry: dict[str, Any] = {
                 "at_ms": key[0],
                 "participant": key[1],
-                "level": key[2],
-                "text": key[3],
-            })
+                "level": key[4],
+                "text": key[5],
+            }
+            if key[2] is not None:
+                ev_entry["generation"] = key[2]
+            if key[3]:
+                ev_entry["generation_reset"] = key[3]
+            ev_only_before.append(ev_entry)
     for key, count in (ev_cb - ev_ca).items():
         for _ in range(count):
-            ev_only_after.append({
+            ev_entry = {
                 "at_ms": key[0],
                 "participant": key[1],
-                "level": key[2],
-                "text": key[3],
-            })
-    ev_only_before.sort(key=lambda e: (e["at_ms"], e["participant"], e["level"], e["text"]))
-    ev_only_after.sort(key=lambda e: (e["at_ms"], e["participant"], e["level"], e["text"]))
+                "level": key[4],
+                "text": key[5],
+            }
+            if key[2] is not None:
+                ev_entry["generation"] = key[2]
+            if key[3]:
+                ev_entry["generation_reset"] = key[3]
+            ev_only_after.append(ev_entry)
+    ev_only_before.sort(
+        key=lambda e: (
+            e["at_ms"],
+            e["participant"],
+            e.get("generation") or 0,
+            e.get("generation_reset") or 0,
+            e["level"],
+            e["text"],
+        )
+    )
+    ev_only_after.sort(
+        key=lambda e: (
+            e["at_ms"],
+            e["participant"],
+            e.get("generation") or 0,
+            e.get("generation_reset") or 0,
+            e["level"],
+            e["text"],
+        )
+    )
     ev_diff_total = len(ev_only_before) + len(ev_only_after)
 
     # CAN frame differences within [0, common_end_ms] (zero-dict streaming for sibling .canlog).

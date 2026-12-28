@@ -477,6 +477,33 @@ export function parseCanReplayTimeline(
       if (!isPlainObject(entry)) {
         return { ok: false, code: 'invalid-structure', detail: `events[${i}]` };
       }
+      const hasGen = hasOwn(entry, 'generation');
+      if (hasGen) {
+        if (formatVersion < 4) {
+          return { ok: false, code: 'invalid-structure', detail: `events[${i}].generation` };
+        }
+        const gen = entry['generation'];
+        if (typeof gen !== 'number' || !Number.isSafeInteger(gen) || gen < 1) {
+          return { ok: false, code: 'invalid-structure', detail: `events[${i}].generation` };
+        }
+      }
+      if (hasOwn(entry, 'generation_reset') && entry['generation_reset'] !== undefined) {
+        if (formatVersion < 4 || !hasGen) {
+          return {
+            ok: false,
+            code: 'invalid-structure',
+            detail: `events[${i}].generation_reset`,
+          };
+        }
+        const genReset = entry['generation_reset'];
+        if (typeof genReset !== 'number' || !Number.isSafeInteger(genReset) || genReset < 1) {
+          return {
+            ok: false,
+            code: 'invalid-structure',
+            detail: `events[${i}].generation_reset`,
+          };
+        }
+      }
     }
   }
 

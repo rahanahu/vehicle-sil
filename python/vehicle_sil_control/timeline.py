@@ -1642,12 +1642,39 @@ class Timeline:
             text_raw = raw_ev.get("text", "")
             if text_raw is not None and not isinstance(text_raw, str):
                 raise TimelineError(f"timeline 'events[{idx}].text' must be a string")
-            events.append({
+            ev_dict: dict[str, Any] = {
                 "at_ms": at_float,
                 "participant": part_raw or "",
                 "level": level_raw if level_raw else "info",
                 "text": text_raw or "",
-            })
+            }
+            if "generation" in raw_ev:
+                if fmt < 4:
+                    raise TimelineError(
+                        f"timeline 'events[{idx}].generation' requires vehicle_sil_timeline >= 4, got {fmt}"
+                    )
+                gen_raw = raw_ev["generation"]
+                if not _is_strict_int(gen_raw) or gen_raw < 1:
+                    raise TimelineError(
+                        f"timeline 'events[{idx}].generation' must be an integer >= 1, got {gen_raw!r}"
+                    )
+                ev_dict["generation"] = gen_raw
+            if "generation_reset" in raw_ev:
+                if fmt < 4:
+                    raise TimelineError(
+                        f"timeline 'events[{idx}].generation_reset' requires vehicle_sil_timeline >= 4, got {fmt}"
+                    )
+                if "generation" not in ev_dict:
+                    raise TimelineError(
+                        f"timeline 'events[{idx}].generation_reset' requires 'generation'"
+                    )
+                reset_raw = raw_ev["generation_reset"]
+                if not _is_strict_int(reset_raw) or reset_raw < 1:
+                    raise TimelineError(
+                        f"timeline 'events[{idx}].generation_reset' must be an integer >= 1, got {reset_raw!r}"
+                    )
+                ev_dict["generation_reset"] = reset_raw
+            events.append(ev_dict)
 
         # Parse CAN frames strictly.
         can_frames: list[dict[str, Any]] = []
@@ -2064,8 +2091,10 @@ class Timeline:
     def to_dict(self) -> dict[str, Any]:
         """Reconstruct a JSON-serializable normalized format-4 timeline dictionary."""
         has_unknown_fault_kind = any(f.get("network_kind") is None for f in self._faults)
-        has_v4_metadata = bool(self._peer_generations) or any(
-            s.unobserved_gaps for s in self._series_map.values()
+        has_v4_metadata = (
+            bool(self._peer_generations)
+            or any(s.unobserved_gaps for s in self._series_map.values())
+            or any("generation" in ev or "generation_reset" in ev for ev in self._events)
         )
         out: dict[str, Any] = {
             "vehicle_sil_timeline": (
