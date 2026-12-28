@@ -33,11 +33,13 @@
 #include <silkit/services/can/all.hpp>
 #include <silkit/services/pubsub/all.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -438,6 +440,51 @@ bool wait_settled_pause(const SimulationController& controller, SimTime expected
             return s.now == expected_now && s.settled_paused() && (!s.pause_target || *s.pause_target <= s.now);
         },
         vehicle_sil::test::scaled_timeout(15s));
+}
+
+void start_with_body_ready(SimulationController& controller, const std::vector<ParticipantRuntime*>& runtimes,
+                           control_silkit::HubTransport& transport, const std::function<void()>& begin)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto timeout = vehicle_sil::test::scaled_timeout(30s);
+    const auto start_limit = Clock::now() + timeout;
+    controller.set_start_window([&transport, start_limit, begin](const StartWindow& window) {
+        // Leave time for every start() to finish, including participants started before the controller.
+        const auto deadline = std::min(Clock::now() + vehicle_sil::test::scaled_timeout(10s),
+                                       std::min(start_limit, window.deadline()) - 500ms);
+        CHECK(!window.cancelled() && Clock::now() < deadline);
+        // Before step zero there is no step traffic to repeat an unanswered probe.
+        const auto report = transport.wait_for_hellos({"Body"}, deadline, [&] { return window.cancelled(); });
+        CHECK(!report.cancelled && !window.cancelled());
+        CHECK(Clock::now() < deadline);
+        CHECK(report.connected == std::vector<std::string>{"Body"});
+        begin();
+    });
+
+    // A failed window throws from controller.start(). Collect participant starts even on that path.
+    try
+    {
+        std::vector<std::future<void>> starters;
+        for (auto* runtime : runtimes)
+        {
+            starters.push_back(std::async(std::launch::async, [runtime, timeout] { runtime->start(timeout); }));
+        }
+        controller.start(timeout);
+        for (auto& starter : starters)
+        {
+            starter.get();
+        }
+    }
+    catch (...)
+    {
+        // Quiesce step handlers before their captured test state is destroyed.
+        controller.stop("start failed");
+        for (auto* runtime : runtimes)
+        {
+            runtime->stop("start failed");
+        }
+        throw;
+    }
 }
 
 } // namespace
@@ -1953,22 +2000,6 @@ TEST_CASE(runner_scenario_lookahead_10ms_ng_suppresses_11ms_write_static_and_dyn
         control_silkit::HubTransport transport(control.hub(), controller.runtime());
         attach_controller(controls.time(), controller, 1, std::nullopt);
         controller.guard_from(SimTime{});
-        controller.set_start_window([&](const StartWindow&) {
-            CHECK(vehicle_sil::unit::eventually(
-                [&] {
-                    for (const auto& link : transport.links())
-                    {
-                        if (link.participant == "Body" && link.state == control_silkit::LinkState::Connected &&
-                            link.ready)
-                        {
-                            return true;
-                        }
-                    }
-                    return false;
-                },
-                vehicle_sil::test::scaled_timeout(10s)));
-            scenario.begin(transport, [] { return false; });
-        });
 
         ParticipantRuntime ecu(
             vehicle_sil::unit::coordinated_options("Body", registry.uri, VirtualTimeOptions{1ms, std::nullopt}));
@@ -2006,7 +2037,9 @@ TEST_CASE(runner_scenario_lookahead_10ms_ng_suppresses_11ms_write_static_and_dyn
             agent.on_step_end(now);
         });
 
-        vehicle_sil::unit::start_together(controller, {&ecu}, vehicle_sil::test::scaled_timeout(30s));
+        start_with_body_ready(controller, {&ecu}, transport, [&] {
+            scenario.begin(transport, [] { return false; });
+        });
         scenario.start(controller, outcome);
 
         std::uint64_t gen = 0;
@@ -2577,23 +2610,6 @@ steps:
     control_silkit::HubTransport transport(control.hub(), controller.runtime());
     attach_controller(controls.time(), controller, 1, std::nullopt);
     controller.guard_from(SimTime{});
-    controller.set_start_window([&](const StartWindow&) {
-        CHECK(vehicle_sil::unit::eventually(
-            [&] {
-                for (const auto& link : transport.links())
-                {
-                    if (link.participant == "Body" && link.state == control_silkit::LinkState::Connected && link.ready)
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            },
-            vehicle_sil::test::scaled_timeout(10s)));
-        can_recorder.ring_begins(/*gated=*/true);
-        can_recorder.scenario_begins(/*gated=*/true);
-        scenario.begin(transport, [] { return false; });
-    });
 
     std::mutex sync_mutex;
     std::condition_variable sync_cv;
@@ -2646,7 +2662,11 @@ steps:
         }
     });
 
-    vehicle_sil::unit::start_together(controller, {&body_rt, &sender_rt}, vehicle_sil::test::scaled_timeout(30s));
+    start_with_body_ready(controller, {&body_rt, &sender_rt}, transport, [&] {
+        can_recorder.ring_begins(/*gated=*/true);
+        can_recorder.scenario_begins(/*gated=*/true);
+        scenario.begin(transport, [] { return false; });
+    });
     scenario.start(controller, outcome);
 
     std::uint64_t gen = 0;
