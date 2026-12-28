@@ -24,6 +24,7 @@ namespace vehicle_sil::launch {
 /// How a run of serve is run: launch::run_file() unless a test gives another (it gets the run's
 /// request, observers and controls and window exactly as run_file() would).
 using ServeRunFunction = ExecutionRuntimeOptions::RunFunction;
+using ServeInitialPeerRunFunction = ExecutionRuntimeOptions::InitialPeerRunFunction;
 
 struct ServeOptions
 {
@@ -34,6 +35,8 @@ struct ServeOptions
     std::string instance{};
     /// Empty: run_file().
     ServeRunFunction run{};
+    /// Empty: run_initial_individual_peer().
+    ServeInitialPeerRunFunction run_initial_peer{};
     /// The name of a stop request's source as the result's interrupted_by says it (a signal's name,
     /// a console event's); empty: runner::stop_source_name(), "interrupt" for any other.
     std::function<std::string(int source)> source_name{};

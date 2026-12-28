@@ -64,6 +64,7 @@ Serve::Serve(EventStream& events, LauncherEnd& end, ServeOptions options) :
     rt_opts.base = std::move(options.base);
     rt_opts.instance = std::move(options.instance);
     rt_opts.run = std::move(options.run);
+    rt_opts.run_initial_peer = std::move(options.run_initial_peer);
     rt_opts.source_name = std::move(options.source_name);
     rt_opts.flush_limit = options.flush_limit;
     rt_opts.trace_enabled = options.trace_enabled;
@@ -88,6 +89,8 @@ void Serve::command(const ServeCommand& line)
         submission.request_file = line.request;
         submission.intent_json = line.intent_json;
         submission.timeline = line.timeline;
+        submission.initial_peer = line.peer;
+        submission.initial_inputs = line.initial_inputs;
         submission.command_id = command.id;
         submission.source = "stdin";
         static_cast<void>(runtime_->start_run(std::move(submission)));

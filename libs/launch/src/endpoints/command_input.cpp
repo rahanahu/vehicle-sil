@@ -5,10 +5,13 @@
 #include "vehicle_sil/config/detail/yaml_tree.hpp"
 
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/ecu/describe.hpp"
 #include "vehicle_sil/runner/control_rules.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -30,6 +33,117 @@ bool whole_number(const std::string& text, std::int64_t& value)
     return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
+bool is_single_line_utf8(std::string_view text) noexcept
+{
+    const bool has_control = std::any_of(text.begin(), text.end(), [](char c) {
+        const auto byte = static_cast<unsigned char>(c);
+        return byte < 0x20u || byte == 0x7Fu;
+    });
+    return !has_control && vehicle_sil::detail::is_utf8(text);
+}
+
+bool parse_json_input_value(std::string_view raw, control::Value& out)
+{
+    if (raw == "true")
+    {
+        out = true;
+        return true;
+    }
+    if (raw == "false")
+    {
+        out = false;
+        return true;
+    }
+    if (raw.empty())
+    {
+        return false;
+    }
+    std::size_t i = 0;
+    if (raw[i] == '-')
+    {
+        ++i;
+        if (i == raw.size())
+        {
+            return false;
+        }
+    }
+    const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    if (raw[i] == '0')
+    {
+        ++i;
+        if (i < raw.size() && is_digit(raw[i]))
+        {
+            return false;
+        }
+    }
+    else if (raw[i] >= '1' && raw[i] <= '9')
+    {
+        while (i < raw.size() && is_digit(raw[i]))
+        {
+            ++i;
+        }
+    }
+    else
+    {
+        return false;
+    }
+    bool is_float = false;
+    if (i < raw.size() && raw[i] == '.')
+    {
+        is_float = true;
+        ++i;
+        if (i == raw.size() || !is_digit(raw[i]))
+        {
+            return false;
+        }
+        while (i < raw.size() && is_digit(raw[i]))
+        {
+            ++i;
+        }
+    }
+    if (i < raw.size() && (raw[i] == 'e' || raw[i] == 'E'))
+    {
+        is_float = true;
+        ++i;
+        if (i < raw.size() && (raw[i] == '+' || raw[i] == '-'))
+        {
+            ++i;
+        }
+        if (i == raw.size() || !is_digit(raw[i]))
+        {
+            return false;
+        }
+        while (i < raw.size() && is_digit(raw[i]))
+        {
+            ++i;
+        }
+    }
+    if (i != raw.size())
+    {
+        return false;
+    }
+    const char* const begin = raw.data();
+    const char* const end = raw.data() + raw.size();
+    if (!is_float)
+    {
+        std::int64_t iv = 0;
+        const auto [ptr, ec] = std::from_chars(begin, end, iv);
+        if (ec == std::errc{} && ptr == end)
+        {
+            out = iv;
+            return true;
+        }
+    }
+    double dv = 0.0;
+    const auto [ptr, ec] = std::from_chars(begin, end, dv);
+    if (ec == std::errc{} && ptr == end && std::isfinite(dv))
+    {
+        out = dv;
+        return true;
+    }
+    return false;
+}
+
 std::span<const std::string_view> allowed_keys(std::string_view name, bool single_run)
 {
     if (single_run)
@@ -47,7 +161,8 @@ std::span<const std::string_view> allowed_keys(std::string_view name, bool singl
         if (name == "run_scenario") return kRunScenario;
         return {};
     }
-    static constexpr std::string_view kRun[] = {"command", "id", "request", "intent", "timeline"};
+    static constexpr std::string_view kRun[] = {"command",  "id",   "request",       "intent",
+                                                "timeline", "peer", "initial_inputs"};
     static constexpr std::string_view kPrepare[] = {"command", "id", "variant", "disable", "enable", "manual"};
     static constexpr std::string_view kStatus[] = {"command", "id"};
     static constexpr std::string_view kStop[] = {"command", "id", "run", "force"};
@@ -479,6 +594,110 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
                 }
                 serve.intent_json = std::move(emitted);
             }
+            std::optional<std::string> parsed_peer;
+            const auto peer_node = tree.find_child(root, ryml::csubstr("peer", 4));
+            if (peer_node != ryml::NONE)
+            {
+                if (!tree.has_val(peer_node) || tree.is_container(peer_node) || !tree.is_val_quoted(peer_node))
+                {
+                    out.message =
+                        "run: \"peer\" must be a non-empty participant name string; leave it out for a normal run";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                std::string peer_name = normalize_json_key(tree.val(peer_node));
+                if (peer_name.empty())
+                {
+                    out.message =
+                        "run: \"peer\" must be a non-empty participant name string; leave it out for a normal run";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                if (peer_name.size() > control::wire::kMaxNameBytes)
+                {
+                    out.message =
+                        "run: \"peer\" exceeds " + std::to_string(control::wire::kMaxNameBytes) + " bytes";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                if (!is_single_line_utf8(peer_name))
+                {
+                    out.message = "run: \"peer\" must be UTF-8 text on one line without control characters";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                parsed_peer = std::move(peer_name);
+            }
+            std::vector<control::Write> parsed_inputs;
+            const auto inputs_node = tree.find_child(root, ryml::csubstr("initial_inputs", 14));
+            if (inputs_node != ryml::NONE)
+            {
+                if (!parsed_peer.has_value())
+                {
+                    out.message = "run: \"initial_inputs\" requires \"peer\"";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                if (!tree.is_map(inputs_node))
+                {
+                    out.message =
+                        "run: \"initial_inputs\" must be a JSON object mapping variable names to boolean or number "
+                        "values";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
+                for (auto child = tree.first_child(inputs_node); child != ryml::NONE; child = tree.next_sibling(child))
+                {
+                    if (parsed_inputs.size() >= kMaxInitialInputs)
+                    {
+                        out.message = "run: \"initial_inputs\" supports at most " +
+                                      std::to_string(kMaxInitialInputs) + " entries";
+                        out.reason = runner::reason::kInvalidArgument;
+                        return serve;
+                    }
+                    std::string var_name = normalize_json_key(tree.key(child));
+                    if (var_name.empty())
+                    {
+                        out.message = "run: \"initial_inputs\" variable name must not be empty";
+                        out.reason = runner::reason::kInvalidArgument;
+                        return serve;
+                    }
+                    if (var_name.size() > control::wire::kMaxNameBytes)
+                    {
+                        out.message = "run: \"initial_inputs\" variable name exceeds " +
+                                      std::to_string(control::wire::kMaxNameBytes) + " bytes";
+                        out.reason = runner::reason::kInvalidArgument;
+                        return serve;
+                    }
+                    if (!is_single_line_utf8(var_name))
+                    {
+                        out.message = "run: \"initial_inputs\" variable name must be UTF-8 text on one line without "
+                                      "control characters";
+                        out.reason = runner::reason::kInvalidArgument;
+                        return serve;
+                    }
+                    if (!tree.has_val(child) || tree.is_container(child) || tree.is_val_quoted(child) ||
+                        tree.val_is_null(child))
+                    {
+                        out.message = "run: \"initial_inputs\" value for \"" + shown_key(var_name) +
+                                      "\" must be a JSON boolean or finite number";
+                        out.reason = runner::reason::kInvalidArgument;
+                        return serve;
+                    }
+                    control::Value value;
+                    const std::string raw = config::detail::to_string(tree.val(child));
+                    if (!parse_json_input_value(raw, value))
+                    {
+                        out.message = "run: \"initial_inputs\" value for \"" + shown_key(var_name) +
+                                      "\" must be a JSON boolean or finite number";
+                        out.reason = runner::reason::kInvalidArgument;
+                        return serve;
+                    }
+                    parsed_inputs.push_back(control::Write{std::move(var_name), std::move(value)});
+                }
+            }
+            serve.peer = std::move(parsed_peer);
+            serve.initial_inputs = std::move(parsed_inputs);
         }
         else if (*out.name == "prepare")
         {

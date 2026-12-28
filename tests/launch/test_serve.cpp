@@ -7,6 +7,7 @@
 // contamination exit deterministically.
 #include "launch_test_util.hpp"
 
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/command_input.hpp"
 #include "vehicle_sil/launch/events.hpp"
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <variant>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -371,6 +374,8 @@ RunSubmission submission_of(const ServeCommand& c)
     sub.request_file = c.request;
     sub.timeline = c.timeline;
     sub.intent_json = c.intent_json;
+    sub.initial_peer = c.peer;
+    sub.initial_inputs = c.initial_inputs;
     return sub;
 }
 
@@ -1775,4 +1780,448 @@ TEST_CASE(serve_rejects_duplicate_keys_with_zero_side_effects_and_runs_next_vali
 
     serve.end_of_input();
     CHECK_EQ(done.get().code, 0);
+}
+
+TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
+{
+    // Ordinary run (neither peer nor initial_inputs) remains unchanged.
+    {
+        const auto plain = parse_serve_command(R"({"command":"run","id":1})");
+        CHECK(plain.has_value());
+        CHECK(plain->command.accepted);
+        CHECK(!plain->peer.has_value());
+        CHECK(plain->initial_inputs.empty());
+    }
+
+    // Peer only, and peer with empty initial_inputs {}.
+    {
+        const auto p_only = parse_serve_command(R"({"command":"run","id":2,"peer":"Engine"})");
+        CHECK(p_only.has_value());
+        CHECK(p_only->command.accepted);
+        CHECK(p_only->command.id == 2);
+        CHECK(p_only->peer == std::optional<std::string>("Engine"));
+        CHECK(p_only->initial_inputs.empty());
+
+        const auto p_empty_inputs =
+            parse_serve_command(R"({"command":"run","id":3,"peer":"Engine","initial_inputs":{}})");
+        CHECK(p_empty_inputs.has_value());
+        CHECK(p_empty_inputs->command.accepted);
+        CHECK(p_empty_inputs->peer == std::optional<std::string>("Engine"));
+        CHECK(p_empty_inputs->initial_inputs.empty());
+    }
+
+    // Peer with bool, int64 (including 0, negative, INT64_MAX, INT64_MIN), and double values.
+    {
+        const auto full = parse_serve_command(
+            R"({"command":"run","id":4,"peer":"Engine","initial_inputs":{"flag_t":true,"flag_f":false,"i0":0,"neg":-42,"imax":9223372036854775807,"imin":-9223372036854775808,"throttle":20.5,"neg_d":-0.25,"sci":1.5e-2}})");
+        CHECK(full.has_value());
+        CHECK(full->command.accepted);
+        CHECK(full->peer == std::optional<std::string>("Engine"));
+        CHECK_EQ(full->initial_inputs.size(), std::size_t{9});
+        CHECK(full->initial_inputs[0].name == "flag_t");
+        CHECK(std::holds_alternative<bool>(full->initial_inputs[0].value));
+        CHECK(std::get<bool>(full->initial_inputs[0].value));
+        CHECK(full->initial_inputs[1].name == "flag_f");
+        CHECK(std::holds_alternative<bool>(full->initial_inputs[1].value));
+        CHECK(!std::get<bool>(full->initial_inputs[1].value));
+        CHECK(full->initial_inputs[2].name == "i0");
+        CHECK(std::holds_alternative<std::int64_t>(full->initial_inputs[2].value));
+        CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[2].value), std::int64_t{0});
+        CHECK(full->initial_inputs[3].name == "neg");
+        CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[3].value), std::int64_t{-42});
+        CHECK(full->initial_inputs[4].name == "imax");
+        CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[4].value), std::numeric_limits<std::int64_t>::max());
+        CHECK(full->initial_inputs[5].name == "imin");
+        CHECK_EQ(std::get<std::int64_t>(full->initial_inputs[5].value), std::numeric_limits<std::int64_t>::min());
+        CHECK(full->initial_inputs[6].name == "throttle");
+        CHECK(std::holds_alternative<double>(full->initial_inputs[6].value));
+        CHECK(std::get<double>(full->initial_inputs[6].value) == 20.5);
+        CHECK(full->initial_inputs[7].name == "neg_d");
+        CHECK(std::holds_alternative<double>(full->initial_inputs[7].value));
+        CHECK(std::get<double>(full->initial_inputs[7].value) == -0.25);
+        CHECK(full->initial_inputs[8].name == "sci");
+        CHECK(std::holds_alternative<double>(full->initial_inputs[8].value));
+        CHECK(std::get<double>(full->initial_inputs[8].value) == 0.015);
+    }
+
+    // Exact boundary lengths (256B peer, 256B variable name, 4096 entries) succeed; +1 fails.
+    {
+        const std::string max_peer(control::wire::kMaxNameBytes, 'p');
+        const std::string over_peer(control::wire::kMaxNameBytes + 1, 'p');
+        const std::string max_var(control::wire::kMaxNameBytes, 'v');
+        const std::string over_var(control::wire::kMaxNameBytes + 1, 'v');
+
+        const auto ok_256 = parse_serve_command(
+            std::string(R"({"command":"run","peer":")") + max_peer + R"(","initial_inputs":{")" + max_var + R"(":1}})");
+        CHECK(ok_256.has_value());
+        CHECK(ok_256->command.accepted);
+        CHECK(ok_256->peer == std::optional<std::string>(max_peer));
+        CHECK_EQ(ok_256->initial_inputs.size(), std::size_t{1});
+        CHECK(ok_256->initial_inputs[0].name == max_var);
+
+        const auto bad_peer_len =
+            parse_serve_command(std::string(R"({"command":"run","peer":")") + over_peer + R"("})");
+        CHECK(bad_peer_len.has_value());
+        CHECK(!bad_peer_len->command.accepted);
+        CHECK(bad_peer_len->command.reason == runner::reason::kInvalidArgument);
+
+        const auto bad_var_len = parse_serve_command(
+            std::string(R"({"command":"run","peer":"Engine","initial_inputs":{")") + over_var + R"(":1}})");
+        CHECK(bad_var_len.has_value());
+        CHECK(!bad_var_len->command.accepted);
+        CHECK(bad_var_len->command.reason == runner::reason::kInvalidArgument);
+
+        auto build_many = [](std::size_t count) {
+            std::string s = R"({"command":"run","peer":"E","initial_inputs":{)";
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (i > 0)
+                {
+                    s += ',';
+                }
+                s += '"';
+                s += 'k';
+                s += std::to_string(i);
+                s += R"(":0)";
+            }
+            s += "}}";
+            return s;
+        };
+        const auto ok_4096 = parse_serve_command(build_many(kMaxInitialInputs));
+        CHECK(ok_4096.has_value());
+        CHECK(ok_4096->command.accepted);
+        CHECK_EQ(ok_4096->initial_inputs.size(), kMaxInitialInputs);
+
+        const auto bad_4097 = parse_serve_command(build_many(kMaxInitialInputs + 1));
+        CHECK(bad_4097.has_value());
+        CHECK(!bad_4097->command.accepted);
+        CHECK(bad_4097->command.reason == runner::reason::kInvalidArgument);
+    }
+
+    // Invalid peer, missing peer with initial_inputs, invalid types, control chars, invalid UTF-8, duplicates.
+    const std::vector<std::string> invalid_cases = {
+        R"({"command":"run","initial_inputs":{}})",
+        R"({"command":"run","initial_inputs":{"a":1}})",
+        R"({"command":"run","peer":""})",
+        R"({"command":"run","peer":"","initial_inputs":{"a":1}})",
+        R"({"command":"run","peer":123})",
+        R"({"command":"run","peer":true})",
+        R"({"command":"run","peer":null})",
+        R"({"command":"run","peer":["Engine"]})",
+        R"({"command":"run","peer":{"name":"Engine"}})",
+        R"({"command":"run","peer":"Eng\nine"})",
+        R"({"command":"run","peer":"Eng\tine"})",
+        R"({"command":"run","peer":"Eng\u0000ine"})",
+        R"({"command":"run","peer":"Eng\u007fine"})",
+        std::string(R"({"command":"run","peer":"Eng)") + "\xFF" + R"(ine"})",
+        R"({"command":"run","peer":"Engine","initial_inputs":null})",
+        R"({"command":"run","peer":"Engine","initial_inputs":[]})",
+        R"({"command":"run","peer":"Engine","initial_inputs":"a=1"})",
+        R"({"command":"run","peer":"Engine","initial_inputs":42})",
+        R"({"command":"run","peer":"Engine","initial_inputs":true})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"":1}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a\nb":1}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a\u007fb":1}})",
+        std::string(R"({"command":"run","peer":"Engine","initial_inputs":{"a)") + "\xFE" + R"(b":1}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":"1"}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":"true"}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":null}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":[1]}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":{"nested":1}}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":1e309}})",
+        R"({"command":"run","peer":"Engine","peer":"Dash"})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":1,"a":2}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"\u0061":1,"a":2}})",
+        std::string(R"({"command":"run","peer":"Engine","initial_inputs":{"\ud83d\ude00":1,")") + "\xF0\x9F\x98\x80" +
+            R"(":2}})",
+    };
+    for (const std::string& raw : invalid_cases)
+    {
+        const auto parsed = parse_serve_command(raw);
+        CHECK(parsed.has_value());
+        CHECK(!parsed->command.accepted);
+        CHECK(parsed->command.reason == runner::reason::kInvalidArgument);
+        CHECK(!parsed->peer.has_value());
+        CHECK(parsed->initial_inputs.empty());
+    }
+
+    // Non-JSON scalars must be rejected (either at JSON parse or argument validation).
+    const std::vector<std::string> non_json_scalar_cases = {
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":~}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":NaN}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":.nan}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":Inf}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":.inf}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":yes}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":no}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":True}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":False}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":0x10}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":+1}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":01}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":.5}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":1.}})",
+    };
+    for (const std::string& raw : non_json_scalar_cases)
+    {
+        const auto parsed = parse_serve_command(raw);
+        CHECK(parsed.has_value());
+        CHECK(!parsed->command.accepted);
+        CHECK(parsed->command.reason == runner::reason::kInvalidArgument ||
+              parsed->command.reason == runner::reason::kInvalidCommand);
+        CHECK(!parsed->peer.has_value());
+        CHECK(parsed->initial_inputs.empty());
+    }
+
+    // Non-serve parse_command() continues to reject "run" even with peer.
+    const auto non_serve = parse_command(R"({"command":"run","peer":"Engine"})");
+    CHECK(non_serve.has_value());
+    CHECK(!non_serve->accepted);
+    CHECK(non_serve->reason == runner::reason::kUnknownCommand);
+}
+
+TEST_CASE(serve_prepare_execution_run_initial_peer_combination_rules)
+{
+    const std::filesystem::path dir = scratch_dir("prepare_initial_peer");
+    const std::filesystem::path scen_req = dir / "scen.json";
+    write_text(scen_req, R"({"vehicle_sil_run_request":1,"scenario":"drive.yaml"})");
+
+    RunRequest base;
+    base.host.config = (dir / "sim.yaml").string();
+    base.host.stdin_commands = true;
+
+    const auto expect_usage = [&](const RunRequest& b, const RunSubmission& sub) {
+        const PreparedRun p = prepare_execution_run(b, sub, "0123456789abcdef-1");
+        CHECK(!p.usage.empty());
+        CHECK(p.usage.front().code == "usage");
+    };
+
+    // Defensive checks for direct RunSubmission callers.
+    {
+        RunSubmission no_peer_with_inputs;
+        no_peer_with_inputs.initial_inputs.push_back(control::Write{"a", std::int64_t{1}});
+        expect_usage(base, no_peer_with_inputs);
+
+        RunSubmission empty_peer;
+        empty_peer.initial_peer = "";
+        expect_usage(base, empty_peer);
+
+        RunSubmission long_peer;
+        long_peer.initial_peer = std::string(control::wire::kMaxNameBytes + 1, 'a');
+        expect_usage(base, long_peer);
+
+        RunSubmission ctrl_peer;
+        ctrl_peer.initial_peer = "Eng\nine";
+        expect_usage(base, ctrl_peer);
+
+        RunSubmission dup_inputs;
+        dup_inputs.initial_peer = "Engine";
+        dup_inputs.initial_inputs.push_back(control::Write{"x", std::int64_t{1}});
+        dup_inputs.initial_inputs.push_back(control::Write{"x", std::int64_t{2}});
+        expect_usage(base, dup_inputs);
+
+        RunSubmission nan_input;
+        nan_input.initial_peer = "Engine";
+        nan_input.initial_inputs.push_back(control::Write{"x", std::numeric_limits<double>::quiet_NaN()});
+        expect_usage(base, nan_input);
+
+        RunSubmission inf_input;
+        inf_input.initial_peer = "Engine";
+        inf_input.initial_inputs.push_back(control::Write{"x", std::numeric_limits<double>::infinity()});
+        expect_usage(base, inf_input);
+    }
+
+    // Forbidden combinations via request file, intent JSON, and host/base.
+    {
+        RunSubmission with_req_scenario;
+        with_req_scenario.initial_peer = "Engine";
+        with_req_scenario.request_file = scen_req.string();
+        expect_usage(base, with_req_scenario);
+
+        for (const char* bad_intent : {
+                 R"({"scenario":"drive.yaml"})",
+                 R"({"scenario":"drive.yaml","case":"fast"})",
+                 R"({"case":"fast"})",
+                 R"({"scenario":"drive.yaml","after_scenario":"pause"})",
+                 R"({"scenario":"drive.yaml","record_after_fail_ms":100})",
+                 R"({"params":{"k":1}})",
+                 R"({"cli_params":{"k":"1"}})",
+                 R"({"disable":["Dash"]})",
+                 R"({"enable":["Dash"]})",
+                 R"({"manual":["Dash"]})",
+                 R"({"connect":{"CAN1":"vcan0"}})",
+                 R"({"faults":[{"network":"CAN1","participant":"Engine","direction":"tx","from_ms":0,"until_ms":10}]})",
+             })
+        {
+            RunSubmission sub;
+            sub.initial_peer = "Engine";
+            sub.intent_json = std::string(bad_intent);
+            expect_usage(base, sub);
+        }
+
+        RunRequest ext_base = base;
+        ext_base.host.external_registry_uri = "silkit://127.0.0.1:8500";
+        RunSubmission ext_sub;
+        ext_sub.initial_peer = "Engine";
+        expect_usage(ext_base, ext_sub);
+
+        RunRequest base_disable = base;
+        base_disable.intent.disable.push_back("Dash");
+        RunSubmission base_disable_sub;
+        base_disable_sub.initial_peer = "Engine";
+        base_disable_sub.intent = base_disable.intent;
+        expect_usage(base_disable, base_disable_sub);
+    }
+
+    // Allowed combinations: allow_scenarios: true alone, variant, start_paused, speed, connect: "none".
+    {
+        ServeCommand allow_dyn = cmd(
+            R"({"command":"run","peer":"Engine","initial_inputs":{"throttle":12.5},"intent":{"allow_scenarios":true,"variant":"fast","start_paused":true,"speed":2,"connect":{"CAN1":"none"}}})");
+        const PreparedRun ok = prepare_execution_run(base, submission_of(allow_dyn), "0123456789abcdef-2");
+        CHECK(ok.usage.empty());
+        CHECK(ok.initial_peer == std::optional<std::string>("Engine"));
+        CHECK_EQ(ok.initial_inputs.size(), std::size_t{1});
+        CHECK(ok.request.intent.allow_scenarios);
+        CHECK(ok.request.intent.variant == std::optional<std::string>("fast"));
+        CHECK(ok.request.intent.start_paused);
+    }
+}
+
+TEST_CASE(serve_initial_peer_sequential_runs_and_single_run_lifecycle)
+{
+    // 1. Multi-run serve: refused invalid peer/initial_inputs does not advance seq_, then initial_peer
+    // run -> ordinary run -> initial_peer run execute sequentially on their respective callbacks.
+    {
+        CaptureStream cap;
+        const std::string instance = "fedcba9876543210";
+        cap.stream().hello(7, "sim.yaml", {"serve", "sim.yaml"}, instance);
+
+        LauncherEnd end;
+        std::vector<std::string> call_log;
+        std::vector<std::vector<control::Write>> seen_inputs_per_peer_run;
+
+        ServeOptions options;
+        options.instance = instance;
+        options.base.host.config = "sim.yaml";
+        options.base.host.stdin_commands = true;
+        options.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
+            call_log.push_back("ordinary");
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+        options.run_initial_peer = [&](const std::string& peer, const std::vector<control::Write>& initial_inputs,
+                                       const RunRequest&, const RunObservers&, const RunLent& lent) {
+            call_log.push_back("peer:" + peer);
+            seen_inputs_per_peer_run.push_back(initial_inputs);
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+
+        Serve serve(cap.stream(), end, std::move(options));
+        auto done = std::async(std::launch::async, [&] { return serve.run(); });
+        cap.wait_for([](const JsonLine& l) { return l.event == "status" && l.launcher_state == "unprepared"; });
+
+        // Refused at parse time: no run opened, seq_ unchanged.
+        serve.command(cmd(R"({"command":"run","id":1,"initial_inputs":{"x":1}})"));
+        const JsonLine ref1 = cap.wait_for([](const JsonLine& l) { return l.event == "command" && l.id == 1; });
+        CHECK(ref1.accepted == false);
+        CHECK(ref1.reason == runner::reason::kInvalidArgument);
+        CHECK(!ref1.run.has_value());
+        CHECK(!ref1.asked_run.has_value());
+
+        serve.command(cmd(R"({"command":"run","id":2,"peer":""})"));
+        const JsonLine ref2 = cap.wait_for([](const JsonLine& l) { return l.event == "command" && l.id == 2; });
+        CHECK(ref2.accepted == false);
+        CHECK(ref2.reason == runner::reason::kInvalidArgument);
+        CHECK(!ref2.run.has_value());
+
+        // Run 1 (seq 1): initial_peer with initial_inputs and start_paused.
+        serve.command(cmd(
+            R"({"command":"run","id":10,"peer":"Engine","initial_inputs":{"throttle":15.5,"enabled":true},"intent":{"start_paused":true,"allow_scenarios":true}})"));
+        const JsonLine rs1 = cap.wait_for([](const JsonLine& l) { return l.event == "run_start" && l.id == 10; });
+        CHECK(rs1.run == std::optional<std::string>(instance + "-1"));
+        CHECK(rs1.start_paused == std::optional<bool>(true));
+        const JsonLine res1 = cap.wait_for([&](const JsonLine& l) { return l.event == "result" && l.run == rs1.run; });
+        CHECK(res1.result_status == "passed");
+        CHECK(res1.launcher_ends == false);
+
+        // Run 2 (seq 2): ordinary run remains routed to options.run.
+        serve.command(cmd(R"({"command":"run","id":11})"));
+        const JsonLine rs2 = cap.wait_for([](const JsonLine& l) { return l.event == "run_start" && l.id == 11; });
+        CHECK(rs2.run == std::optional<std::string>(instance + "-2"));
+        const JsonLine res2 = cap.wait_for([&](const JsonLine& l) { return l.event == "result" && l.run == rs2.run; });
+        CHECK(res2.result_status == "passed");
+        CHECK(res2.launcher_ends == false);
+
+        // Run 3 (seq 3): second initial_peer run.
+        serve.command(cmd(R"({"command":"run","id":12,"peer":"Dash"})"));
+        const JsonLine rs3 = cap.wait_for([](const JsonLine& l) { return l.event == "run_start" && l.id == 12; });
+        CHECK(rs3.run == std::optional<std::string>(instance + "-3"));
+        const JsonLine res3 = cap.wait_for([&](const JsonLine& l) { return l.event == "result" && l.run == rs3.run; });
+        CHECK(res3.result_status == "passed");
+        CHECK(res3.launcher_ends == false);
+
+        serve.end_of_input();
+        const ServeEnd ended = done.get();
+        CHECK_EQ(ended.code, 0);
+        CHECK(!ended.at_once);
+
+        CHECK((call_log == std::vector<std::string>{"peer:Engine", "ordinary", "peer:Dash"}));
+        CHECK_EQ(seen_inputs_per_peer_run.size(), std::size_t{2});
+        CHECK_EQ(seen_inputs_per_peer_run[0].size(), std::size_t{2});
+        CHECK(seen_inputs_per_peer_run[0][0].name == "throttle");
+        CHECK(std::holds_alternative<double>(seen_inputs_per_peer_run[0][0].value));
+        CHECK(std::get<double>(seen_inputs_per_peer_run[0][0].value) == 15.5);
+        CHECK(seen_inputs_per_peer_run[0][1].name == "enabled");
+        CHECK(std::holds_alternative<bool>(seen_inputs_per_peer_run[0][1].value));
+        CHECK(std::get<bool>(seen_inputs_per_peer_run[0][1].value));
+        CHECK(seen_inputs_per_peer_run[1].empty());
+    }
+
+    // 2. single_run (serve --once) with initial_peer emits launcher_ends: true and exits cleanly.
+    {
+        CaptureStream cap;
+        const std::string instance = "1122aabb3344ccdd";
+        cap.stream().hello(8, "sim.yaml", {"serve", "--once", "sim.yaml"}, instance);
+
+        LauncherEnd end;
+        int ordinary_calls = 0;
+        int peer_calls = 0;
+        std::string seen_peer;
+
+        ServeOptions options;
+        options.instance = instance;
+        options.base.host.config = "sim.yaml";
+        options.base.host.stdin_commands = true;
+        options.single_run = true;
+        options.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
+            ++ordinary_calls;
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+        options.run_initial_peer = [&](const std::string& peer, const std::vector<control::Write>&, const RunRequest&,
+                                       const RunObservers&, const RunLent& lent) {
+            ++peer_calls;
+            seen_peer = peer;
+            lent.controls->set_phase(Phase::Ended);
+            return passed_report();
+        };
+
+        Serve serve(cap.stream(), end, std::move(options));
+        auto done = std::async(std::launch::async, [&] { return serve.run(); });
+        cap.wait_for([](const JsonLine& l) { return l.event == "status" && l.launcher_state == "unprepared"; });
+
+        serve.command(cmd(R"({"command":"run","id":20,"peer":"Engine","initial_inputs":{"mode":1}})"));
+        const ServeEnd ended = done.get();
+        CHECK_EQ(ended.code, 0);
+        CHECK(!ended.at_once);
+        CHECK_EQ(ordinary_calls, 0);
+        CHECK_EQ(peer_calls, 1);
+        CHECK(seen_peer == "Engine");
+
+        const JsonLine res = cap.wait_for([](const JsonLine& l) { return l.event == "result"; });
+        CHECK(res.run == std::optional<std::string>(instance + "-1"));
+        CHECK(res.launcher_ends == std::optional<bool>(true));
+        CHECK(res.result_status == "passed");
+    }
 }

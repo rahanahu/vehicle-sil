@@ -5,6 +5,7 @@
 // Results, and Shutdown independently of NDJSON or HTTP/WebSocket framing. Internal.
 #pragma once
 
+#include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/launch/run.hpp"
@@ -188,6 +189,10 @@ struct PreparedRun
     /// What is wrong with the run command (its request file, a rule of validate_request()): the
     /// run starts nothing, and its result is "usage". Empty: none.
     std::vector<config::Finding> usage{};
+    /// Optional registered participant name for an initial single-peer pure-SIL run.
+    std::optional<std::string> initial_peer{};
+    /// Optional initial input writes applied before step 0 of `initial_peer`.
+    std::vector<control::Write> initial_inputs{};
 };
 
 struct RunSubmission
@@ -200,6 +205,10 @@ struct RunSubmission
     std::optional<std::int64_t> command_id{};
     std::vector<config::Finding> pre_usage{};
     std::string source = "api";
+    /// Optional registered participant name for an initial single-peer pure-SIL run.
+    std::optional<std::string> initial_peer{};
+    /// Optional initial input writes for `initial_peer` (requires `initial_peer`).
+    std::vector<control::Write> initial_inputs{};
 };
 
 [[nodiscard]] PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& submission,
@@ -233,10 +242,15 @@ struct ExecutionRuntimeOptions
 {
     using RunFunction =
         std::function<RunReport(const RunRequest& request, const runner::RunObservers& observers, const RunLent& lent)>;
+    using InitialPeerRunFunction = std::function<RunReport(const std::string& peer,
+                                                           const std::vector<control::Write>& initial_inputs,
+                                                           const RunRequest& request,
+                                                           const runner::RunObservers& observers, const RunLent& lent)>;
 
     RunRequest base{};
     std::string instance{};
     RunFunction run{};
+    InitialPeerRunFunction run_initial_peer{};
     std::function<std::string(int source)> source_name{};
     std::chrono::milliseconds flush_limit{5000};
     /// Injected by caller (e.g. tools/launch/main.cpp) so libs/launch never links vehicle_sil::trace.
