@@ -679,7 +679,12 @@ export class ParticipantStatus implements OnInit {
     for (const cp of this.low.session.session.get()?.check?.participants ?? []) {
       if (cp.name) checkByName.set(cp.name, cp);
     }
-    const livePeerNames = new Set(this.low.variables.state.get().peers.map((entry) => entry.name));
+    const livePeerNames = new Set(
+      this.low.variables.state
+        .get()
+        .peers.filter((entry) => entry.connected)
+        .map((entry) => entry.name),
+    );
     return isControllableParticipant(part, checkByName, livePeerNames);
   }
 
@@ -868,7 +873,9 @@ export class ParticipantStatus implements OnInit {
     this.opVersion();
     const controlsActive = this.peerControls() && this.peerControlsReady() && !!this.ecuVariables;
     const livePeers = controlsActive ? this.ecuVariables!.peers() : [];
-    const livePeerNames = new Set(livePeers.map((peer) => peer.name));
+    const livePeerNames = new Set(
+      livePeers.filter((peer) => peer.connected).map((peer) => peer.name),
+    );
     const checkByName = new Map<string, CheckParticipant>();
     if (controlsActive) {
       for (const cp of this.sessionView()?.check?.participants ?? []) {

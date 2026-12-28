@@ -1404,4 +1404,198 @@ describe('ParticipantStatus peer controls', () => {
     expect(modeSelect('Brake')?.value).toBe('reset');
     expect(explicitInput('Brake')).toBeNull();
   });
+
+  it('does not treat disconnected variable peers as controllable for uncontrollable control links, invalidates held presses before render, preserves diagnostics, and keeps valid next ops working', async () => {
+    const check = makeCheck([
+      makeCheckParticipant('Brake'),
+      makeCheckParticipant('Standby', { enabled: false, status: 'disabled' }),
+    ]);
+
+    fixture.componentInstance.participants.set([
+      participant('NoAgent', { state: 'ended', controlLink: link('not_offered') }),
+      participant('Logger', { state: 'ended', controlLink: link('none') }),
+      participant('Mismatch', {
+        state: 'ended',
+        controlLink: link('version_mismatch', { version: 1 }),
+      }),
+      participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
+      participant('Standby', { state: 'disabled', pid: null, controlLink: null }),
+    ]);
+
+    await deliver(
+      makeHello(
+        '1',
+        [
+          { name: 'NoAgent', connected: false },
+          { name: 'Logger', connected: false },
+          { name: 'Mismatch', connected: false },
+          { name: 'Brake', connected: false },
+          { name: 'Standby', connected: false },
+        ],
+        { check },
+      ),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    // Disconnected variable rows never override uncontrollable control links.
+    for (const blocked of ['NoAgent', 'Logger', 'Mismatch']) {
+      expect(toggleButton(blocked), `expected no toggle for ${blocked}`).toBeNull();
+    }
+    const comp = fixture.debugElement.query(By.directive(ParticipantStatus))
+      .componentInstance as unknown as { onTogglePeer(peer: string): void };
+    comp.onTogglePeer('NoAgent');
+    comp.onTogglePeer('Logger');
+    comp.onTogglePeer('Mismatch');
+    http.verify();
+
+    // A genuinely connected peer is still controllable; disconnecting before render invalidates held presses.
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'NoAgent', connected: true, incarnation: 'na-1', connection_id: 3 },
+        { name: 'Brake', connected: false },
+        { name: 'Standby', connected: false },
+      ]),
+    });
+    const noAgentBtn = toggleButton('NoAgent')!;
+    expect(noAgentBtn.getAttribute('data-action')).toBe('stop');
+    expect(noAgentBtn.getAttribute('aria-disabled')).not.toBe('true');
+
+    // Held pointer across pre-render disconnect (connected: true -> false) sends 0 HTTP.
+    noAgentBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
+    );
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'NoAgent', connected: false },
+        { name: 'Brake', connected: false },
+        { name: 'Standby', connected: false },
+      ]),
+    });
+    noAgentBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
+    );
+    http.verify();
+
+    // Held Space across pre-render disconnect -> reconnect round-trip (same incarnation) sends 0 HTTP.
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'NoAgent', connected: true, incarnation: 'na-1', connection_id: 3 },
+        { name: 'Brake', connected: false },
+        { name: 'Standby', connected: false },
+      ]),
+    });
+    const liveNoAgentBtn = toggleButton('NoAgent')!;
+    liveNoAgentBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([{ name: 'NoAgent', connected: false }]),
+    });
+    await deliverWithoutRender({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'NoAgent', connected: true, incarnation: 'na-1', connection_id: 3 },
+      ]),
+    });
+    liveNoAgentBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    liveNoAgentBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+
+    // Stop failure diagnostic stays visible after disconnecting to an uncontrollable state, while Start stays blocked.
+    liveNoAgentBtn.click();
+    fixture.detectChanges();
+    const failStop = http.expectOne('api/runs/1/peers/stop');
+    failStop.flush(
+      {
+        error: {
+          code: 'peer-stop-timeout',
+          message: 'peer stop timed out',
+          detail: { mutated: true },
+        },
+      },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'NoAgent', connected: false },
+        { name: 'Brake', connected: false },
+        { name: 'Standby', connected: false },
+      ]),
+    });
+    expect(peerNote('NoAgent')?.getAttribute('data-outcome')).toBe('unknown');
+    expect(peerNote('NoAgent')?.textContent).toContain('成否不明:');
+    expect(toggleButton('NoAgent')?.getAttribute('data-action')).toBe('none');
+    expect(toggleButton('NoAgent')?.getAttribute('aria-disabled')).toBe('true');
+    expect(modeSelect('NoAgent')).toBeNull();
+    toggleButton('NoAgent')!.click();
+    http.verify();
+
+    // Legitimate next ops: genuinely reconnected Stop, ended controllable ECU Start, and standby ECU Start.
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'NoAgent', connected: true, incarnation: 'na-2', connection_id: 4 },
+        { name: 'Brake', connected: false },
+        { name: 'Standby', connected: false },
+      ]),
+    });
+    expect(toggleButton('NoAgent')?.getAttribute('data-action')).toBe('stop');
+    toggleButton('NoAgent')!.click();
+    fixture.detectChanges();
+    const okStop = http.expectOne('api/runs/1/peers/stop');
+    expect(okStop.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'NoAgent', incarnation: 'na-2', connection_id: 4 },
+    });
+    okStop.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'NoAgent',
+      connection_id: 4,
+      incarnation: 'na-2',
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('start');
+    toggleButton('Brake')!.click();
+    fixture.detectChanges();
+    const brakeStart = http.expectOne('api/runs/1/peers/start');
+    expect(brakeStart.request.body).toEqual({ instance: 'inst-1', peer: 'Brake' });
+    brakeStart.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 5,
+      incarnation: 'br-1',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(toggleButton('Standby')?.getAttribute('data-action')).toBe('start');
+    toggleButton('Standby')!.click();
+    fixture.detectChanges();
+    const standbyStart = http.expectOne('api/runs/1/peers/start');
+    expect(standbyStart.request.body).toEqual({ instance: 'inst-1', peer: 'Standby' });
+    standbyStart.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Standby',
+      connection_id: 6,
+      incarnation: 'sb-1',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+  });
 });
