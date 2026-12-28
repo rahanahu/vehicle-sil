@@ -29,6 +29,16 @@
 
 namespace vehicle_sil::runner::test::run_support {
 
+inline bool wait_settled_pause(const SimulationController& controller, SimTime expected_now)
+{
+    return vehicle_sil::unit::eventually(
+        [&] {
+            const TimeState s = controller.time_state();
+            return s.now == expected_now && s.settled_paused() && (!s.pause_target || *s.pause_target <= s.now);
+        },
+        vehicle_sil::test::scaled_timeout(std::chrono::seconds(15)));
+}
+
 /// One Body agent per registry. Observe the two publishers locally, without sending traffic or
 /// treating delivery to a diagnostic subscriber as delivery to the remote handler.
 class BodyStartup
@@ -91,7 +101,7 @@ public:
     }
 
     void start(const control_silkit::AgentTransport& agent, const std::vector<ParticipantRuntime*>& runtimes,
-               detail::RunScenario* scenario, detail::RunCanRecorder* can = nullptr)
+               detail::RunScenario& scenario, RunOutcome* static_outcome, detail::RunCanRecorder* can = nullptr)
     {
         using namespace std::chrono_literals;
         const auto timeout = vehicle_sil::test::scaled_timeout(30s);
@@ -100,8 +110,9 @@ public:
         std::ostringstream incarnation;
         incarnation << std::hex << std::setfill('0') << std::setw(16) << agent.session();
         const auto expected = incarnation.str();
-        std::atomic<const char*> stage{scenario ? "before-window" : "dynamic-start"};
+        std::atomic<const char*> stage{static_outcome ? "before-window" : "dynamic-start"};
         std::atomic<long long> window_us{-1}, ready_us{-1}, begin_us{-1}, settle_us{-1}, end_us{-1}, running_us{-1};
+        std::atomic<long long> cancelled_us{-1};
         bool same_ready = false;
         std::mutex failure_mutex;
         std::exception_ptr first;
@@ -110,28 +121,40 @@ public:
         // its state. A controller timeout can itself be waiting for the window to return.
         const auto failed = [&](const char* source) noexcept {
             const std::lock_guard lock(failure_mutex);
-            if (first)
+            const auto error = std::current_exception();
+            const bool primary = !first;
+            if (primary)
             {
-                return;
+                first = error;
+                int step0 = -1;
+                try
+                {
+                    step0 = controller_.time_state().stepped;
+                }
+                catch (...)
+                {
+                }
+                std::fprintf(stderr, "FAIL startup %s %s %s step0=%d at_us=%lld cancelled_us=%lld\n",
+                             source, id_, stage.load(), step0, elapsed(origin_), cancelled_us.load());
+                std::fflush(stderr);
             }
-            first = std::current_exception();
-            const auto at = elapsed(origin_);
-            const auto point = stage.load();
-            std::fprintf(stderr, "FAIL startup %s %s %s at_us=%lld\n", source, id_, point, at);
-            std::fflush(stderr);
             try
             {
-                std::rethrow_exception(first);
+                std::rethrow_exception(error);
             }
             catch (const std::exception& e)
             {
-                std::fprintf(stderr, "startup exception: %s\n", e.what());
+                std::fprintf(stderr, "startup %s exception: %s\n", source, e.what());
             }
             catch (...)
             {
                 std::fprintf(stderr, "startup exception: unknown\n");
             }
             std::fflush(stderr);
+            if (!primary)
+            {
+                return;
+            }
             try
             {
                 const auto link = transport_.link("Body");
@@ -174,7 +197,7 @@ public:
             std::fflush(stderr);
         };
 
-        if (scenario)
+        if (static_outcome)
         {
             controller_.set_start_window([&](const StartWindow& window) {
                 try
@@ -184,9 +207,20 @@ public:
                     // No step traffic yet to repeat an unanswered probe. Respect both start limits.
                     const auto deadline = std::min(Clock::now() + vehicle_sil::test::scaled_timeout(10s),
                                                    std::min(started + timeout, window.deadline()));
-                    CHECK(!window.cancelled() && Clock::now() < deadline);
+                    // start() can already be unwinding and waiting for this callback. Let the
+                    // original controller error reach its catch before treating cancellation as failure.
+                    if (window.cancelled())
+                    {
+                        cancelled_us = elapsed(origin_);
+                        return;
+                    }
+                    CHECK(Clock::now() < deadline);
                     const auto report = transport_.wait_for_hellos({"Body"}, deadline, [&] { return window.cancelled(); });
-                    CHECK(!report.cancelled && !window.cancelled());
+                    if (report.cancelled || window.cancelled())
+                    {
+                        cancelled_us = elapsed(origin_);
+                        return;
+                    }
                     CHECK(Clock::now() < deadline);
                     CHECK(report.connected == std::vector<std::string>{"Body"});
                     same_ready = report.links.size() == 1 && report.links.front().incarnation == expected;
@@ -199,7 +233,7 @@ public:
                     }
                     stage = "scenario.begin";
                     begin_us = elapsed(origin_);
-                    scenario->begin(transport_, [&] {
+                    scenario.begin(transport_, [&] {
                         // The initial write's settle loop consulted give_up. Keep the original answer.
                         if (settle_us < 0)
                         {
@@ -237,13 +271,14 @@ public:
             }
             controller_.start(timeout);
             running_us = elapsed(origin_);
+            CHECK(cancelled_us < 0);
         }
         catch (...)
         {
             failed("controller");
         }
         starters.clear();
-        if (!first && !scenario)
+        if (!first && !static_outcome)
         {
             // Dynamic scenarios start the controller first. Keep the original post-start wait.
             stage = "dynamic-ready";
@@ -261,8 +296,45 @@ public:
                 failed("dynamic");
             }
         }
+        // Running can precede step zero. Keep the first existing wait inside the diagnostic scope.
+        if (!first)
+        {
+            try
+            {
+                if (static_outcome)
+                {
+                    stage = "scenario.start";
+                    scenario.start(controller_, *static_outcome);
+                    stage = "scenario-completion";
+
+                    std::uint64_t gen = 0;
+                    CHECK(vehicle_sil::unit::eventually(
+                        [&] {
+                            if (scenario.over())
+                            {
+                                return true;
+                            }
+                            (void)scenario.wait_for_completion(gen, 50ms);
+                            return scenario.over();
+                        },
+                        vehicle_sil::test::scaled_timeout(20s)));
+                }
+                else
+                {
+                    stage = "scenario.start_dynamic";
+                    scenario.start_dynamic(controller_, transport_);
+                    stage = "initial-pause";
+                    CHECK(wait_settled_pause(controller_, SimTime{}));
+                }
+            }
+            catch (...)
+            {
+                failed("scenario");
+            }
+        }
         if (first)
         {
+            scenario.end();
             controller_.stop("start failed");
             for (auto* runtime : runtimes)
             {

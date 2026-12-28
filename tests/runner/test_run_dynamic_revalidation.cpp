@@ -432,16 +432,6 @@ ScenarioCheck make_good_with_skipped_body_check(std::string file, SimDuration ec
     return chk;
 }
 
-bool wait_settled_pause(const SimulationController& controller, SimTime expected_now)
-{
-    return vehicle_sil::unit::eventually(
-        [&] {
-            const TimeState s = controller.time_state();
-            return s.now == expected_now && s.settled_paused() && (!s.pause_target || *s.pause_target <= s.now);
-        },
-        vehicle_sil::test::scaled_timeout(15s));
-}
-
 } // namespace
 
 TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_releases_exclusion)
@@ -1993,20 +1983,7 @@ TEST_CASE(runner_scenario_lookahead_10ms_ng_suppresses_11ms_write_static_and_dyn
             agent.on_step_end(now);
         });
 
-        startup.start(a_transport, {&ecu}, &scenario);
-        scenario.start(controller, outcome);
-
-        std::uint64_t gen = 0;
-        CHECK(vehicle_sil::unit::eventually(
-            [&] {
-                if (scenario.over())
-                {
-                    return true;
-                }
-                (void)scenario.wait_for_completion(gen, 50ms);
-                return scenario.over();
-            },
-            vehicle_sil::test::scaled_timeout(20s)));
+        startup.start(a_transport, {&ecu}, scenario, &outcome);
 
         controls.time().detach();
         controller.stop("done");
@@ -2167,9 +2144,7 @@ TEST_CASE(runner_scenario_lookahead_10ms_ng_suppresses_11ms_write_static_and_dyn
             agent.on_step_end(now);
         });
 
-        startup.start(a_transport, {&ecu}, nullptr);
-        scenario.start_dynamic(controller, transport);
-        CHECK(wait_settled_pause(controller, SimTime{}));
+        startup.start(a_transport, {&ecu}, scenario, /*static_outcome=*/nullptr);
 
         // Dynamic Case 1 (NG): advance to 5ms, submit -> origin = 6ms, expect at 16ms fails -> 17ms write suppressed.
         controller.step(5ms);
@@ -2606,20 +2581,7 @@ steps:
         }
     });
 
-    startup.start(a_transport, {&body_rt, &sender_rt}, &scenario, &can_recorder);
-    scenario.start(controller, outcome);
-
-    std::uint64_t gen = 0;
-    CHECK(vehicle_sil::unit::eventually(
-        [&] {
-            if (scenario.over())
-            {
-                return true;
-            }
-            (void)scenario.wait_for_completion(gen, 50ms);
-            return scenario.over();
-        },
-        vehicle_sil::test::scaled_timeout(20s)));
+    startup.start(a_transport, {&body_rt, &sender_rt}, scenario, &outcome, &can_recorder);
 
     {
         const std::lock_guard lock(sync_mutex);
@@ -2844,20 +2806,7 @@ TEST_CASE(runner_scenario_variable_settle_preserves_can_ring_log_arbitration_ord
             }
         });
 
-        startup.start(a_transport, {&body_rt, &low_rt, &high_rt}, &scenario, &can_recorder);
-        scenario.start(controller, outcome);
-
-        std::uint64_t gen = 0;
-        CHECK(vehicle_sil::unit::eventually(
-            [&] {
-                if (scenario.over())
-                {
-                    return true;
-                }
-                (void)scenario.wait_for_completion(gen, 50ms);
-                return scenario.over();
-            },
-            vehicle_sil::test::scaled_timeout(20s)));
+        startup.start(a_transport, {&body_rt, &low_rt, &high_rt}, scenario, &outcome, &can_recorder);
 
         {
             const std::lock_guard lock(sync_mutex);
@@ -3041,20 +2990,7 @@ TEST_CASE(runner_scenario_as_sent_availability_between_sample_periods_passes_det
             agent.on_step_end(now);
         });
 
-        startup.start(a_transport, {&body_rt}, &scenario);
-        scenario.start(controller, outcome);
-
-        std::uint64_t gen = 0;
-        CHECK(vehicle_sil::unit::eventually(
-            [&] {
-                if (scenario.over())
-                {
-                    return true;
-                }
-                (void)scenario.wait_for_completion(gen, 50ms);
-                return scenario.over();
-            },
-            vehicle_sil::test::scaled_timeout(20s)));
+        startup.start(a_transport, {&body_rt}, scenario, &outcome);
 
         {
             const std::lock_guard lock(delay_mutex);
