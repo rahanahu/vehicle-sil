@@ -460,6 +460,218 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     tracker.close();
   });
 
+  it('2-screen late Start 200 after B stopped inc-2/5 releases immediately instead of locking permanently, and next legitimate Start succeeds', async () => {
+    const rig = await h.running();
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    const tracker = createPeerOpTracker(rig.front);
+    const target = rig.front.status.get().target!;
+
+    // Tab A clicks Start -> in-flight HTTP.
+    const startA = tracker.start('Brake', target);
+    const reqA = rig.http.expectOne('api/runs/1/peers/start');
+    expect(tracker.get('Brake').phase).toBe('starting');
+
+    // While A's HTTP 200 is delayed: server starts inc-2/5 (WS connected), then Tab B stops it (WS disconnected).
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
+    );
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+
+    // Now Tab A's delayed HTTP 200 arrives for inc-2/5 -> must recognize inc-2/5 was already observed and unlock.
+    reqA.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 5,
+      incarnation: 'inc-2',
+    });
+    await startA;
+    expect(tracker.get('Brake').phase).toBe('idle');
+    expect(tracker.isBusy('Brake')).toBe(false);
+
+    // Next legitimate Start on Brake succeeds cleanly.
+    const startNext = tracker.start('Brake', target);
+    const reqNext = rig.http.expectOne('api/runs/1/peers/start');
+    reqNext.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 6,
+      incarnation: 'inc-3',
+    });
+    await startNext;
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-3', connection_id: 6 }]),
+    );
+    expect(tracker.get('Brake').phase).toBe('idle');
+    tracker.close();
+  });
+
+  it('2-screen delayed Start A ignores B older inc-1/3 WS connect/disconnect (no premature unlock or duplicate Start) until inc-2/5 is observed', async () => {
+    const rig = await h.running();
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    const tracker = createPeerOpTracker(rig.front);
+    const target = rig.front.status.get().target!;
+
+    // Tab A sends Start (delayed before server assigns inc-2/5).
+    const startA = tracker.start('Brake', target);
+    const reqA = rig.http.expectOne('api/runs/1/peers/start');
+
+    // Meanwhile Tab B starts and stops an earlier generation inc-1/3.
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 3 }]),
+    );
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+
+    // Tab A's Start succeeds with inc-2/5 and HTTP 200 arrives BEFORE WS delivers inc-2/5.
+    reqA.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 5,
+      incarnation: 'inc-2',
+    });
+    await startA;
+
+    // Must remain confirming-start (inc-1/3 must NOT release inc-2/5) and block duplicate Start.
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
+    // A stale WS batch with inc-1/3 connected -> disconnected also must NOT unlock confirming-start.
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 3 }]),
+      makePeersVars([{ name: 'Brake', connected: false }]),
+    );
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    expect(await tracker.start('Brake', target)).toBeNull();
+    expect(rig.http.requests).toHaveLength(0);
+
+    // Once WS observes inc-2/5 (even coalesced with an immediate disconnect in the same batch), unlock cleanly.
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
+      makePeersVars([{ name: 'Brake', connected: false }]),
+    );
+    expect(tracker.get('Brake').phase).toBe('idle');
+    expect(tracker.isBusy('Brake')).toBe(false);
+
+    // Next legitimate Start works immediately.
+    const nextStart = tracker.start('Brake', target);
+    rig.http.expectOne('api/runs/1/peers/start').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 6,
+      incarnation: 'inc-3',
+    });
+    await nextStart;
+    tracker.close();
+  });
+
+  it('handles same-batch start+stop during in-flight Start, superseding newer generation, reconnect during in-flight, and symmetric Stop races', async () => {
+    const rig = await h.running();
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    const tracker = createPeerOpTracker(rig.front);
+    const target = rig.front.status.get().target!;
+
+    // 1. Same WS batch delivers [inc-2/5 connected, disconnected] while A's Start is in flight.
+    const s1 = tracker.start('Brake', target);
+    const req1 = rig.http.expectOne('api/runs/1/peers/start');
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 5 }]),
+      makePeersVars([{ name: 'Brake', connected: false }]),
+    );
+    req1.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 5,
+      incarnation: 'inc-2',
+    });
+    await s1;
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 2. Strictly newer generation inc-4/9 observed while confirming inc-3/7 unlocks confirming-start.
+    const s2 = tracker.start('Brake', target);
+    rig.http.expectOne('api/runs/1/peers/start').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 7,
+      incarnation: 'inc-3',
+    });
+    await s2;
+    expect(tracker.get('Brake').phase).toBe('confirming-start');
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-4', connection_id: 9 }]),
+    );
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 3. Symmetric Stop: HTTP 200 early -> confirming-stop stays locked on stale inc-4/9, unlocks when replaced by inc-5/11.
+    const stop1 = tracker.stop('Brake', target, { incarnation: 'inc-4', connection_id: 9 });
+    expect(
+      await tracker.stop('Brake', target, { incarnation: 'inc-4', connection_id: 9 }),
+    ).toBeNull();
+    rig.http.expectOne('api/runs/1/peers/stop').flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 9,
+      incarnation: 'inc-4',
+      forced: false,
+    });
+    await stop1;
+    expect(tracker.get('Brake').phase).toBe('confirming-stop');
+
+    // Stale WS still showing inc-4/9 keeps confirming-stop busy.
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-4', connection_id: 9 }]),
+    );
+    expect(tracker.get('Brake').phase).toBe('confirming-stop');
+
+    // Tab B already restarted inc-5/11 -> confirms inc-4/9 is gone -> idle, and next Stop on inc-5/11 works.
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-5', connection_id: 11 }]),
+    );
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 4. Symmetric Stop late HTTP 200 after same-batch [disconnected, inc-6/12 connected] releases immediately.
+    const stop2 = tracker.stop('Brake', target, { incarnation: 'inc-5', connection_id: 11 });
+    const stopReq2 = rig.http.expectOne('api/runs/1/peers/stop');
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: false }]),
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-6', connection_id: 12 }]),
+    );
+    stopReq2.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 11,
+      incarnation: 'inc-5',
+      forced: false,
+    });
+    await stop2;
+    expect(tracker.get('Brake').phase).toBe('idle');
+
+    // 5. Reconnect during in-flight Start releases to idle when HTTP 200 settles (never sticks on stale linkEpoch).
+    await rig.deliver(makePeersVars([{ name: 'Brake', connected: false }]));
+    const s3 = tracker.start('Brake', target);
+    const req3 = rig.http.expectOne('api/runs/1/peers/start');
+    rig.socket.close();
+    await vi.advanceTimersByTimeAsync(ANSWER_MS);
+    req3.flush({
+      instance: 'x',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 13,
+      incarnation: 'inc-7',
+    });
+    await s3;
+    expect(tracker.get('Brake').phase).toBe('idle');
+    tracker.close();
+  });
+
   it('parses explicit initial inputs strictly', () => {
     expect(parseExplicitInitialInputs('')).toEqual({ ok: true, inputs: {} });
     expect(parseExplicitInitialInputs('voltage=22, enabled=true, mode=Sport, ratio=-0.5')).toEqual({

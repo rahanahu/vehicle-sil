@@ -61,8 +61,39 @@ interface ActiveSlot {
   runTarget: RunTarget | null;
   linkEpoch: number;
   expectedTarget: WriteTargetRef | null;
+  /** Exact `${incarnation}\0${connection_id}` identities observed on WS during this active `starting` request only. */
+  observedTargets: Set<string> | null;
+  /** Highest `connection_id` observed on WS for this peer during this active `starting` request only. */
+  maxObservedConnectionId: number;
+  /** True when the pinned stop target was already observed gone on WS during this active `stopping` request. */
+  sawTargetGone: boolean;
   problem: PeerOpProblem | null;
   generation: number;
+}
+
+const MAX_INFLIGHT_OBSERVED_TARGETS = 64;
+
+function peerTargetKey(target: WriteTargetRef): string {
+  return `${target.incarnation}\u0000${target.connection_id}`;
+}
+
+function isTargetObservedOrSuperseded(
+  live: WriteTargetRef | null,
+  expected: WriteTargetRef,
+  observedTargets: ReadonlySet<string> | null,
+  maxObservedConnectionId: number,
+): boolean {
+  if (
+    live !== null &&
+    ((live.incarnation === expected.incarnation && live.connection_id === expected.connection_id) ||
+      live.connection_id > expected.connection_id)
+  ) {
+    return true;
+  }
+  if (observedTargets !== null && observedTargets.has(peerTargetKey(expected))) {
+    return true;
+  }
+  return maxObservedConnectionId > expected.connection_id;
 }
 
 const IDLE_STATE: PeerOpState = Object.freeze({
@@ -189,6 +220,9 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         runTarget: null,
         linkEpoch: currentLinkEpoch(),
         expectedTarget: null,
+        observedTargets: null,
+        maxObservedConnectionId: 0,
+        sawTargetGone: false,
         problem: null,
         generation: runGeneration,
       };
@@ -197,9 +231,11 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
     return slot;
   };
 
-  const isStartConfirmed = (peer: string): boolean => {
-    const entry = findPeer(currentPeers(), peer);
-    return entry !== undefined && entry.connected === true;
+  const resetInFlightTracking = (slot: ActiveSlot): void => {
+    slot.expectedTarget = null;
+    slot.observedTargets = null;
+    slot.maxObservedConnectionId = 0;
+    slot.sawTargetGone = false;
   };
 
   const isStopConfirmed = (peer: string, stoppedTarget: WriteTargetRef | null): boolean => {
@@ -236,16 +272,48 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
     }
 
     const linkOk = status.link === 'online' && variablesReady();
+    const peers = currentPeers();
     for (const [peer, slot] of [...slots]) {
-      if (slot.phase === 'confirming-start') {
+      if (slot.phase === 'starting') {
+        if (linkOk && slot.linkEpoch === linkEpoch && sameRunTarget(slot.runTarget, target)) {
+          const live = capturePeerTarget(peers, peer);
+          if (live !== null) {
+            if (slot.observedTargets && slot.observedTargets.size < MAX_INFLIGHT_OBSERVED_TARGETS) {
+              slot.observedTargets.add(peerTargetKey(live));
+            }
+            if (live.connection_id > slot.maxObservedConnectionId) {
+              slot.maxObservedConnectionId = live.connection_id;
+            }
+          }
+        }
+      } else if (slot.phase === 'stopping') {
+        if (
+          linkOk &&
+          slot.linkEpoch === linkEpoch &&
+          sameRunTarget(slot.runTarget, target) &&
+          isStopConfirmed(peer, slot.expectedTarget)
+        ) {
+          slot.sawTargetGone = true;
+        }
+      } else if (slot.phase === 'confirming-start') {
+        const live = capturePeerTarget(peers, peer);
+        const confirmed =
+          slot.expectedTarget === null
+            ? live !== null
+            : isTargetObservedOrSuperseded(
+                live,
+                slot.expectedTarget,
+                slot.observedTargets,
+                slot.maxObservedConnectionId,
+              );
         if (
           !linkOk ||
           slot.linkEpoch !== linkEpoch ||
           !sameRunTarget(slot.runTarget, target) ||
-          isStartConfirmed(peer)
+          confirmed
         ) {
           slot.phase = 'idle';
-          slot.expectedTarget = null;
+          resetInFlightTracking(slot);
           changed = true;
         }
       } else if (slot.phase === 'confirming-stop') {
@@ -256,7 +324,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           isStopConfirmed(peer, slot.expectedTarget)
         ) {
           slot.phase = 'idle';
-          slot.expectedTarget = null;
+          resetInFlightTracking(slot);
           changed = true;
         }
       }
@@ -308,6 +376,9 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.runTarget = targetCopy;
       slot.linkEpoch = linkEpoch;
       slot.expectedTarget = null;
+      slot.observedTargets = new Set<string>();
+      slot.maxObservedConnectionId = 0;
+      slot.sawTargetGone = false;
       slot.problem = null;
       slot.generation = gen;
       emit();
@@ -318,20 +389,30 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           target: targetCopy,
         });
         if (closed || gen !== runGeneration || slots.get(peer) !== slot) return result;
+        const expected: WriteTargetRef = {
+          incarnation: result.incarnation,
+          connection_id: result.connection_id,
+        };
         const stillSameContext =
           front.status.get().link === 'online' &&
           variablesReady() &&
           currentLinkEpoch() === linkEpoch &&
           sameRunTarget(currentRunTarget(), targetCopy);
-        if (!stillSameContext || isStartConfirmed(peer)) {
+        const live = capturePeerTarget(currentPeers(), peer);
+        const alreadyObserved = isTargetObservedOrSuperseded(
+          live,
+          expected,
+          slot.observedTargets,
+          slot.maxObservedConnectionId,
+        );
+        if (!stillSameContext || alreadyObserved) {
           slot.phase = 'idle';
-          slot.expectedTarget = null;
+          resetInFlightTracking(slot);
         } else {
           slot.phase = 'confirming-start';
-          slot.expectedTarget = {
-            incarnation: result.incarnation,
-            connection_id: result.connection_id,
-          };
+          slot.expectedTarget = expected;
+          slot.observedTargets = null;
+          slot.maxObservedConnectionId = 0;
         }
         slot.problem = null;
         emit();
@@ -339,7 +420,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       } catch (error) {
         if (!closed && gen === runGeneration && slots.get(peer) === slot) {
           slot.phase = 'idle';
-          slot.expectedTarget = null;
+          resetInFlightTracking(slot);
           slot.problem = toPeerProblem(error);
           emit();
         }
@@ -365,6 +446,9 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot.runTarget = targetCopy;
       slot.linkEpoch = linkEpoch;
       slot.expectedTarget = pinnedPeer;
+      slot.observedTargets = null;
+      slot.maxObservedConnectionId = 0;
+      slot.sawTargetGone = false;
       slot.problem = null;
       slot.generation = gen;
       emit();
@@ -381,12 +465,13 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
           variablesReady() &&
           currentLinkEpoch() === linkEpoch &&
           sameRunTarget(currentRunTarget(), targetCopy);
-        if (!stillSameContext || isStopConfirmed(peer, pinnedPeer)) {
+        if (!stillSameContext || slot.sawTargetGone || isStopConfirmed(peer, pinnedPeer)) {
           slot.phase = 'idle';
-          slot.expectedTarget = null;
+          resetInFlightTracking(slot);
         } else {
           slot.phase = 'confirming-stop';
           slot.expectedTarget = pinnedPeer;
+          slot.sawTargetGone = false;
         }
         slot.problem = null;
         emit();
@@ -394,7 +479,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       } catch (error) {
         if (!closed && gen === runGeneration && slots.get(peer) === slot) {
           slot.phase = 'idle';
-          slot.expectedTarget = null;
+          resetInFlightTracking(slot);
           slot.problem = toPeerProblem(error);
           emit();
         }
