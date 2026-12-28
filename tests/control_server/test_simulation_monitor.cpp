@@ -651,6 +651,8 @@ TEST_CASE(control_server_watch_and_list_peers_report_a_peer_alike)
     v1::PeerInfo body;
     CHECK(body.ParseFromString(list.at("Body")));
     CHECK(!body.has_agent() && body.simulation_state() == "ReadyToRun");
+    CHECK(!body.has_first_step_ns());
+    CHECK(body.first_step_origin() == v1::FIRST_STEP_ORIGIN_UNSPECIFIED);
 
     // A change of a SIL Kit state reaches the watch as the peer ListPeers then reports.
     time.change([](ScriptedTime& t) { t.members[1].second = "Running"; });
@@ -658,7 +660,89 @@ TEST_CASE(control_server_watch_and_list_peers_report_a_peer_alike)
     const auto u = w.next(v1::Update::kPeer);
     CHECK(u.has_value());
     CHECK(u->peer().participant() == "Body");
+    CHECK(!u->peer().has_first_step_ns());
+    CHECK(u->peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_UNSPECIFIED);
     CHECK(u->peer().SerializeAsString() == listed(*stub).at("Body"));
+    w.context.TryCancel();
+}
+
+TEST_CASE(control_server_watch_simulation_state_carries_latched_first_step)
+{
+    ScriptedTime time;
+    time.change([](ScriptedTime& t) {
+        t.members[0].second = "Running";
+        t.members[1].second = "Running";
+    });
+    control_grpc::ServerOptions options;
+    options.time = &time;
+    options.monitor_period = 0ms;
+    control_grpc::ControlServer server(options);
+
+    static_cast<void>(server.hub().expect_late_join("Engine"));
+    control::VariableInfo rpm;
+    rpm.name = "rpm";
+    rpm.type = control::ValueType::Real;
+    rpm.causality = control::Causality::Output;
+
+    control::PeerHello engine_hello;
+    engine_hello.participant = "Engine";
+    engine_hello.incarnation = "eng-1";
+    engine_hello.schema = {rpm};
+    engine_hello.virtual_time = true;
+    engine_hello.step = 10ms;
+    engine_hello.max_pending = 4;
+    const auto c_eng = server.hub().agent_connected(engine_hello, std::make_shared<NullLink>());
+    CHECK(c_eng != 0);
+
+    control::PeerHello body_hello;
+    body_hello.participant = "Body";
+    body_hello.incarnation = "body-1";
+    body_hello.schema = {rpm};
+    body_hello.virtual_time = true;
+    body_hello.step = 10ms;
+    body_hello.max_pending = 4;
+    const auto c_body = server.hub().agent_connected(body_hello, std::make_shared<NullLink>());
+    CHECK(c_body != 0);
+
+    auto stub = v1::ControlService::NewStub(channel(server));
+    WatchStream w(*stub, false, false);
+    for (const auto& u : w.initial())
+    {
+        if (u.kind_case() == v1::Update::kPeer)
+        {
+            CHECK(!u.peer().has_first_step_ns());
+        }
+    }
+
+    // Latch first_step (805 ms on Engine, observed 0 ns on Body). No extra Watch PeerInfo push occurs;
+    // when SIL Kit simulation_state transitions next, Watch carries the latched first_step_ns matching ListPeers.
+    server.hub().agent_values(c_eng, control::Snapshot{control::SimTime{} + 805ms, 1, {control::Value{100.0}}});
+    server.hub().agent_values(c_body, control::Snapshot{control::SimTime{}, 1, {control::Value{10.0}}});
+
+    time.change([](ScriptedTime& t) {
+        t.members[0].second = "Paused";
+        t.members[1].second = "Paused";
+    });
+    server.simulation()->poll();
+
+    const auto list = listed(*stub);
+    std::map<std::string, v1::PeerInfo> seen;
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto u = w.next(v1::Update::kPeer);
+        CHECK(u.has_value());
+        seen[u->peer().participant()] = u->peer();
+        CHECK(u->peer().SerializeAsString() == list.at(u->peer().participant()));
+    }
+    CHECK(seen.at("Engine").simulation_state() == "Paused");
+    CHECK(seen.at("Engine").has_first_step_ns());
+    CHECK_EQ(seen.at("Engine").first_step_ns(), std::int64_t{805'000'000});
+    CHECK(seen.at("Engine").first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+
+    CHECK(seen.at("Body").simulation_state() == "Paused");
+    CHECK(seen.at("Body").has_first_step_ns());
+    CHECK_EQ(seen.at("Body").first_step_ns(), std::int64_t{0});
+    CHECK(seen.at("Body").first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
     w.context.TryCancel();
 }
 
