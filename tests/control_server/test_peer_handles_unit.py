@@ -3103,6 +3103,158 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 c.values("Late")
             self.assertEqual(recon_err.exception.reason, "connection-changed")
 
+        # 4. Permanent regressions from independent verification:
+        #    (a) Observed first_step==0 takes precedence over unknown/unspecified origin.
+        #    (b) Server misreporting applied_at=810ms on 805ms+10ms until=815ms is rejected.
+        #    (c) Explicit targets (Peer, PeerSnapshot, dict) & stale local bound conn=1 vs new
+        #        explicit conn=2 (805ms) never fall back to 0ms or rebind, and _InvalidatedPeer
+        #        stays invalidated after explicit handle write.
+        #    (d) _defs_lock is never held across implicit or explicit ListPeers RPCs.
+        with srv._lock:
+            srv.time_box["now_ns"] = ms(809).ns
+            srv.peers = {
+                "ZeroOverUnknown": _PeerState(
+                    participant="ZeroOverUnknown",
+                    connection_id=10,
+                    incarnation="zu-1",
+                    connected=True,
+                    step_ns=ms(10).ns,
+                    first_step_ns=0,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=1,
+                    sample_ns=ms(800).ns,
+                ),
+                "ZeroOverUnspec": _PeerState(
+                    participant="ZeroOverUnspec",
+                    connection_id=11,
+                    incarnation="zns-1",
+                    connected=True,
+                    step_ns=ms(10).ns,
+                    first_step_ns=0,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
+                    x=2,
+                    sample_ns=ms(800).ns,
+                ),
+                "Shift": _PeerState(
+                    participant="Shift",
+                    connection_id=12,
+                    incarnation="sh-1",
+                    connected=True,
+                    step_ns=ms(10).ns,
+                    first_step_ns=0,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
+                    x=3,
+                    sample_ns=ms(800).ns,
+                ),
+            }
+
+        with Control.for_current_run(srv.address) as c_reg:
+            lock_held_during_list_peers: List[bool] = []
+
+            def _check_unlocked(_req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                acquired = c_reg._defs_lock.acquire(blocking=False)
+                if acquired:
+                    c_reg._defs_lock.release()
+                lock_held_during_list_peers.append(not acquired)
+                with s._lock:
+                    return pb.ListPeersReply(peers=[_peer_info_pb(p) for p in s.peers.values()])
+
+            srv.on_list_peers = _check_unlocked
+            # (a) Observed 0 overrides unknown/unspecified -> 809->810ms succeeds on 0 + k*10ms grid.
+            op_z = c_reg.write(
+                updates={"ZeroOverUnknown": {"x": 4}, "ZeroOverUnspec": {"x": 5}},
+                until=ms(810),
+            )
+            self.assertTrue(op_z.ok)
+            self.assertEqual(op_z.target("ZeroOverUnknown").applied_at, ms(810))
+            self.assertEqual(op_z.target("ZeroOverUnspec").applied_at, ms(810))
+            self.assertTrue(lock_held_during_list_peers)
+            self.assertFalse(any(lock_held_during_list_peers))
+
+            # Bind local Shift to conn=12 (first_step=0), then advance server Shift to conn=13 (805ms).
+            self.assertIsNotNone(c_reg.values("Shift"))
+            with srv._lock:
+                srv.time_box["now_ns"] = ms(809).ns
+                srv.peers["Shift"] = _PeerState(
+                    participant="Shift",
+                    connection_id=13,
+                    incarnation="sh-2",
+                    connected=True,
+                    step_ns=ms(10).ns,
+                    first_step_ns=ms(805).ns,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=30,
+                    sample_ns=ms(805).ns,
+                )
+            h_shift2 = PeerHandle(
+                run=srv.run_id,
+                peer="Shift",
+                connection_id=13,
+                incarnation="sh-2",
+                _control=c_reg,
+            )
+            lock_held_during_list_peers.clear()
+            # (c) Explicit handle conn=13 against stale local conn=12 (0ms) rejects 810ms and does not rebind.
+            with self.assertRaises(WriteError) as exp_unreach:
+                h_shift2.write({"x": 31}, until=ms(810))
+            self.assertEqual(
+                (exp_unreach.exception.stage, exp_unreach.exception.outcome, exp_unreach.exception.reason),
+                ("preflight", "not-sent", "unreachable-step"),
+            )
+            self.assertTrue(lock_held_during_list_peers)
+            self.assertFalse(any(lock_held_during_list_peers))
+            self.assertEqual(c_reg._bound_peers["Shift"].connection_id, 12)  # type: ignore[union-attr]
+
+            # Explicit targets as Peer, PeerSnapshot, and dict also enforce 805ms grid.
+            live_peer = c_reg.peer("Shift")
+            live_snap = c_reg.snapshot(["Shift"]).peers["Shift"]
+            for fmt_label, target_spec in (
+                ("Peer", live_peer),
+                ("PeerSnapshot", live_snap),
+                ("dict", {"connection_id": 13, "incarnation": "sh-2"}),
+            ):
+                with self.assertRaises(WriteError, msg=fmt_label) as fmt_err:
+                    c_reg.write(updates={"Shift": {"x": 32}}, until=ms(810), targets={"Shift": target_spec})
+                self.assertEqual(fmt_err.exception.reason, "unreachable-step", msg=fmt_label)
+
+            # Invalidate Shift on c_reg, then verify explicit h_shift2 does not clear _InvalidatedPeer.
+            with self.assertRaises(ControlError):
+                c_reg.values("Shift")
+            self.assertEqual(type(c_reg._bound_peers["Shift"]).__name__, "_InvalidatedPeer")
+            op_exp_ok = h_shift2.write({"x": 33}, until=ms(815))
+            self.assertTrue(op_exp_ok.ok)
+            self.assertEqual(op_exp_ok.target("Shift").applied_at, ms(815))
+            self.assertEqual(type(c_reg._bound_peers["Shift"]).__name__, "_InvalidatedPeer")
+
+            # (b) Misreported applied_at=810ms on until=815ms (expected 815ms) fails verification.
+            with srv._lock:
+                srv.time_box["now_ns"] = ms(809).ns
+            orig_wait_op = srv.on_wait_operation
+
+            def _bad_applied_at(req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                with s._lock:
+                    op = s.operations[req.seq]
+                    if req.until == pb.WAIT_UNTIL_DONE:
+                        bad = pb.Operation()
+                        bad.CopyFrom(op)
+                        for t in bad.targets:
+                            if t.peer == "Shift" and t.status == pb.TARGET_STATUS_APPLIED:
+                                t.applied_at_ns = ms(810).ns
+                        return bad
+                    return op
+
+            srv.on_wait_operation = _bad_applied_at
+            try:
+                with self.assertRaises(WriteError) as bad_app:
+                    h_shift2.write({"x": 34}, until=ms(815))
+                self.assertEqual(
+                    (bad_app.exception.stage, bad_app.exception.outcome, bad_app.exception.reason),
+                    ("done", "unknown", "inconsistent-operation"),
+                )
+            finally:
+                srv.on_wait_operation = orig_wait_op
+                srv.on_list_peers = None
+
 
 if __name__ == "__main__":
     unittest.main()

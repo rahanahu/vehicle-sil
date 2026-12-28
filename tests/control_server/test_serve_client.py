@@ -2242,10 +2242,12 @@ class ServeClientTest(unittest.TestCase):
                     self.assertEqual(stop_res.incarnation, h_eng1.incarnation)
 
                     # Dashboard keeps running and stepping while Engine is stopped.
-                    t_mid = c1.sim.step(ms(10), timeout=scaled(20.0))
+                    # Step 15 ms (10 -> 25 ms) so Engine (step_ms=10) restarts on an off-grid phase
+                    # (25 ms % 10 ms == 5 ms != 0), distinguishing actual first_step from origin 0.
+                    t_mid = c1.sim.step(ms(15), timeout=scaled(20.0))
                     snap_mid = c1.snapshot(["Dashboard"], settle=True, timeout=scaled(20.0))
                     self.assertTrue(snap_mid.peers["Dashboard"].connected)
-                    self.assertEqual(t_mid.now, ms(20))
+                    self.assertEqual(t_mid.now, ms(25))
 
                     # Restart Engine with initial input 55.0.
                     h_eng2 = c1.start_peer(
@@ -2277,55 +2279,35 @@ class ServeClientTest(unittest.TestCase):
                     self.assertEqual(op_old.target("Engine").status, "invalid")
                     self.assertEqual(op_old.target("Engine").applied_writes, 0)
 
-                    # Restarted Engine still reflects initial input 55.0. Before its first step is
-                    # observed, composite write fails preflight with first-step-unknown (0 advance).
-                    eng_before_step = c1.peer("Engine")
-                    self.assertIsNone(eng_before_step.first_step)
-                    self.assertEqual(eng_before_step.first_step_origin, "unknown")
-                    t_pre = c1.sim.time()
-                    with self.assertRaises(WriteError) as unk_w:
-                        h_eng2.write(
-                            {"engine.throttle": 61.0},
-                            until=SimTime(t_pre.now.ns + ms(10).ns),
-                            timeout=scaled(20.0),
-                        )
-                    self.assertEqual(
-                        (unk_w.exception.stage, unk_w.exception.outcome, unk_w.exception.reason),
-                        ("preflight", "not-sent", "first-step-unknown"),
-                    )
-                    self.assertEqual(c1.sim.time().now, t_pre.now)
-
-                    # Step once so restarted Engine executes its non-zero actual first step.
+                    # Advance 10 ms (25 -> 35 ms) so restarted Engine is settled on its shifted grid
+                    # (first_step == 25 ms, step == 10 ms -> steps at 25, 35, 45 ms) with initial input 55.0.
                     t_after_restart = c1.sim.step(ms(10), timeout=scaled(20.0))
+                    self.assertEqual(t_after_restart.now, ms(35))
                     s_restart = c1.sample("Engine", at=t_after_restart.now, timeout=scaled(20.0))
                     self.assertEqual(s_restart.connection_id, h_eng2.connection_id)
                     self.assertAlmostEqual(s_restart.values["engine.throttle"], 55.0, places=3)
 
                     eng_after_step = c1.peer("Engine")
-                    self.assertIsNotNone(eng_after_step.first_step)
-                    assert eng_after_step.first_step is not None
-                    self.assertGreater(eng_after_step.first_step.ns, 0)
+                    self.assertEqual(eng_after_step.first_step, ms(25))
                     self.assertEqual(eng_after_step.first_step_origin, "unknown")
+                    assert eng_after_step.first_step is not None
                     assert eng_after_step.step is not None and t_after_restart.time_step is not None
                     eng_step_ns = eng_after_step.step.ns
                     grid_ns = t_after_restart.time_step.ns
-                    self.assertGreater(eng_step_ns, grid_ns)
-
-                    # Ensure a controller-grid stop exists strictly before Engine's next due step.
-                    p_now_ns = t_after_restart.now.ns
+                    self.assertEqual(eng_step_ns, ms(10).ns)
+                    self.assertEqual(grid_ns, ms(5).ns)
                     f_ns = eng_after_step.first_step.ns
-                    next_due_ns = f_ns + (((p_now_ns - f_ns) // eng_step_ns) + 1) * eng_step_ns
-                    if next_due_ns - p_now_ns <= grid_ns:
-                        t_after_restart = c1.sim.step(SimTime(grid_ns), timeout=scaled(20.0))
-                        p_now_ns = t_after_restart.now.ns
-                        next_due_ns = f_ns + (((p_now_ns - f_ns) // eng_step_ns) + 1) * eng_step_ns
-                    self.assertGreater(next_due_ns - p_now_ns, grid_ns)
+                    self.assertNotEqual(f_ns % eng_step_ns, 0)
 
-                    # Unreachable until (before Engine's next due step) is rejected preflight with 0 advance.
+                    # At P = 35 ms, until = 40 ms is a 10 ms origin-0 multiple but has NO step on
+                    # Engine's actual 25 ms + k * 10 ms grid (next due is 45 ms): must fail preflight
+                    # with zero time advance and zero write applied.
+                    p_now_ns = t_after_restart.now.ns
+                    next_due_ns = ms(45).ns
                     with self.assertRaises(WriteError) as unreach_w:
                         h_eng2.write(
                             {"engine.throttle": 62.0},
-                            until=SimTime(p_now_ns + grid_ns),
+                            until=ms(40),
                             timeout=scaled(20.0),
                         )
                     self.assertEqual(
@@ -2337,7 +2319,7 @@ class ServeClientTest(unittest.TestCase):
                     assert vals_still_55 is not None
                     self.assertAlmostEqual(vals_still_55.values["engine.throttle"], 55.0, places=3)
 
-                    # Reachable until at exact next due step applies at next_due_ns and succeeds.
+                    # Reachable until at exact next due step (45 ms) applies at 45 ms and succeeds.
                     op_new = h_eng2.write(
                         {"engine.throttle": 66.0},
                         until=SimTime(next_due_ns),
