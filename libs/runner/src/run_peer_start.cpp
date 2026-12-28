@@ -143,6 +143,12 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         return reject(PeerStartRejection::UnknownParticipant,
                       "participant '" + request.participant + "' is not a defined slot in this run");
     }
+    if (dynamic && !active_occupants_)
+    {
+        // Tracking starts before the vehicle. Enabling it here would miss existing occupants.
+        return reject(PeerStartRejection::UnsupportedRun,
+                      "adding a peer requires active occupant tracking from run startup");
+    }
     if (request.unregistered_origin)
     {
         const auto& origin = *request.unregistered_origin;
@@ -159,7 +165,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         {
             return reject(PeerStartRejection::InvalidRequest, "missing or inconsistent approved peer definition");
         }
-        if (dynamic && active_occupants_)
+        if (dynamic)
         {
             for (const auto& fixed : active_occupants_->origins())
             {
@@ -399,7 +405,6 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     // failure is an accepted attempt and keeps the same clean definition for retry.
     if (added)
     {
-        auto occupants = enable_active_occupants();
         recorder.add_participant(request.participant);
         startup_incarnations_.emplace_back();
         uncommitted_mid_run_peer_.emplace_back();
@@ -409,7 +414,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         children_.emplace_back();
         outcome_.participants.push_back(std::move(candidate));
         staged_inputs_guard.provisional = false;
-        occupants->remember(std::move(*request.unregistered_origin));
+        active_occupants_->remember(std::move(*request.unregistered_origin));
     }
     ParticipantRun& run = outcome_.participants[slot];
     hub.retain_incarnation_history(request.participant);

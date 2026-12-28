@@ -437,7 +437,16 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
         // has an observed end and keeps first steps within the recorded interval.
         asked.intent.record = {"B.step_count"};
         std::vector<SimTime> first_steps;
-        const auto report = run_file_with_driver(asked, "attach diagnostic", [&](DriverContext& dctx) {
+        struct Endpoint final : launch::ControlEndpoint
+        {
+            runner::ControlServerInfo start(std::shared_ptr<control::Hub>) override { return {"inproc://test"}; }
+            void end() override {}
+        } endpoint;
+        const auto run = [&](runner::RunObservers& observers, launch::RunLent& lent) {
+            lent.control_endpoint = &endpoint;
+            return launch::run_file(asked, observers, lent);
+        };
+        const auto report = run_with_driver(false, /*control_server=*/true, run, [&](DriverContext& dctx) {
             const auto h = dctx.hub_latch.wait();
             eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "vehicle steps");
             const auto b = connected_peer_of(*h, "B");
@@ -502,6 +511,7 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             stop(second);
             dctx.stop();
         });
+        require(report.ok(), "attach diagnostic run failed: " + report.message());
         require(report.run && report.run->participants.size() == 2 && fixed.participants.size() == 1,
                 "retries must reuse one runtime slot without changing the vehicle");
         const auto& diag = report.run->participants.back();
