@@ -2105,11 +2105,12 @@ class ServeClientTest(unittest.TestCase):
         scenario = SCRATCH / "initial_single_peer_disallowed.yaml"
         scenario.write_text(
             "vehicle_sil_scenario: 2\n"
+            "name: initial single peer contrast\n"
             "steps:\n"
-            "  - at_ms: 10\n"
-            "    set:\n"
-            "      Engine:\n"
-            "        engine.throttle: 10.0\n",
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - wait_until: { Engine.engine.speed: { ge: 1700 } }\n"
+            "    timeout_ms: 500\n",
             encoding="utf-8",
         )
 
@@ -2152,7 +2153,16 @@ class ServeClientTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.start(initial_inputs={"engine.throttle": 10.0}, timeout=scaled(60.0))
 
-            # Server-side refusal: peer combined with a static scenario settles as usage.
+            # Positive control: the exact same scenario file passes without peer=.
+            with runner.start(
+                scenario=scenario.as_posix(),
+                timeout=scaled(60.0),
+            ) as run_sc_ok:
+                res_sc_ok = run_sc_ok.wait(timeout=scaled(120.0))
+                self.assertEqual(res_sc_ok["result"], "passed", res_sc_ok)
+
+            # Server-side refusal: peer combined with that valid static scenario settles as usage
+            # with the dedicated peer+scenario finding.
             with runner.start(
                 peer="Engine",
                 scenario=scenario.as_posix(),
@@ -2160,6 +2170,16 @@ class ServeClientTest(unittest.TestCase):
             ) as run_bad:
                 res_bad = run_bad.wait(timeout=scaled(60.0))
                 self.assertEqual(res_bad["result"], "usage", res_bad)
+                usage_findings = res_bad.get("findings") or ()
+                self.assertTrue(
+                    any(
+                        f.get("severity") == "error"
+                        and f.get("code") == "usage"
+                        and f.get("message") == 'run: "peer" cannot be combined with a static scenario'
+                        for f in usage_findings
+                    ),
+                    usage_findings,
+                )
 
             # Normal full launch (no peer=) still starts both Engine and Dashboard on the same Serve.
             with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_norm:
