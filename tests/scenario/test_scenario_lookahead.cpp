@@ -2063,7 +2063,6 @@ TEST_CASE(scenario_mixed_settleable_and_unsettleable_watch_does_not_drop_settled
             engine.sample(0, make_snap(t, 0, static_cast<std::uint64_t>(ms + 1)));
             if (const auto req = engine.tick_begin(t); req.has_value())
             {
-                const std::vector<std::size_t> settled_only_body{0};
                 (void)engine.tick_after_settle(t, nullptr, &settled_only_body);
             }
         }
