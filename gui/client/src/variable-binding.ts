@@ -530,10 +530,7 @@ export class VariableBinder {
     let newest: UnsettledOwner | null = null;
     let newestId = -1;
     for (const [id, unsettled] of entry.unsettledOwners) {
-      if (
-        !this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation) &&
-        id > newestId
-      ) {
+      if (!this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation) && id > newestId) {
         newestId = id;
         newest = unsettled;
       }
