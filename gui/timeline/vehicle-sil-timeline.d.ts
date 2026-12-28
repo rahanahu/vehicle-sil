@@ -684,8 +684,6 @@ export interface TimelineParam {
 export interface TimelineDocumentEcuEvent {
   at_ms: number;
   participant?: string;
-  generation?: number;
-  generation_reset?: number;
   level?: string;
   text?: string;
 }
@@ -966,8 +964,6 @@ export interface TimelineEcuEvent {
   index: number;
   atMs: number;
   participant: string;
-  generation?: number;
-  generationReset?: number;
   level: string;
   text: string;
 }
@@ -1272,8 +1268,6 @@ export interface TimelinePeerGenerationDiff {
 export interface TimelineEventDiffEntry {
   readonly atMs: number;
   readonly participant: string;
-  readonly generation?: number;
-  readonly generationReset?: number;
   readonly level: string;
   readonly text: string;
 }

@@ -454,23 +454,10 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
     const ev = rawEvents[i];
     if (!isObject(ev) || !isNum(ev.at_ms)) continue;
     const level = nonEmptyString(ev.level) ?? 'info';
-    const generation =
-      typeof ev.generation === 'number' && Number.isSafeInteger(ev.generation) && ev.generation >= 1
-        ? ev.generation
-        : undefined;
-    const generationReset =
-      generation !== undefined &&
-      typeof ev.generation_reset === 'number' &&
-      Number.isSafeInteger(ev.generation_reset) &&
-      ev.generation_reset >= 1
-        ? ev.generation_reset
-        : undefined;
     events.push({
       index: events.length,
       atMs: ev.at_ms,
       participant: typeof ev.participant === 'string' ? ev.participant : '',
-      ...(generation !== undefined ? { generation } : {}),
-      ...(generationReset !== undefined ? { generationReset } : {}),
       level,
       text: typeof ev.text === 'string' ? ev.text : '',
     });

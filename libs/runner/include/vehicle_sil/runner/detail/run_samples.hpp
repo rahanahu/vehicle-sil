@@ -53,7 +53,7 @@ public:
     /// tap, on the controller's SIL Kit thread: it must not wait.
     using Now = std::function<SimTime()>;
 
-    /// One batch of virtual-timestamped structured ECU events received via Hub::set_events_tap().
+    /// One batch of virtual-timestamped ECU logs or Runner confirmations.
     struct EventBatch
     {
         std::string participant{};
@@ -149,6 +149,10 @@ public:
     void recording_ends();
     /// From here on structured ECU events from all connected agents are queued for timeline recording.
     void events_begins();
+    /// Before the first drain, put confirmed initial starts before any step-zero ECU logs.
+    void record_initial_starts(const std::vector<std::string>& participants);
+    /// Main thread, after the result is committed. Shares the ECU log queue and its cutoff.
+    void record_ecu_event(const std::string& participant, control::Event event);
     /// Stops queueing structured ECU events and clears any unread batches.
     void events_ends();
     /// The scenario's samples since the last call, in the order taken: the participant's place in

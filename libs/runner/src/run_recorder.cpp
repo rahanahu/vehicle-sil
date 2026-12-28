@@ -139,7 +139,8 @@ void RunRecorder::consume_items(std::vector<RunSamples::RecorderItem> items)
     const auto& participants = ctx_.config.participants;
     for (const RunSamples::RecorderItem& item : items)
     {
-        if (item.participant >= participant_states_.size() || item.generation == 0)
+        if (item.participant >= participant_states_.size() || item.generation == 0 ||
+            !control_.retains_incarnation_history(item.participant))
         {
             continue;
         }

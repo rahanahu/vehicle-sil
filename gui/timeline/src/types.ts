@@ -402,8 +402,6 @@ export interface RawParam {
 export interface RawEcuEvent {
   at_ms: number;
   participant?: string;
-  generation?: number;
-  generation_reset?: number;
   level?: string;
   text?: string;
 }
@@ -653,8 +651,6 @@ export interface EcuEventModel {
   index: number;
   atMs: number;
   participant: string;
-  generation?: number;
-  generationReset?: number;
   level: string;
   text: string;
 }

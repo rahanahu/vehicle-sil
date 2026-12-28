@@ -252,7 +252,8 @@ struct RecorderFixture
     }
 
     RecorderFixture(std::string participant_name, std::vector<scenario::RecordedVariable> recorded,
-                    bool record_events = false, bool record_can = false) :
+                    bool record_events = false, bool record_can = false,
+                    const std::function<void(RunPlan&)>& configure = {}) :
       check(make_check(participant_name)),
       plan(make_plan(check, std::move(recorded), record_events, record_can)),
       controls(stops, /*start_paused=*/true),
@@ -263,6 +264,10 @@ struct RecorderFixture
       samples({participant_name}, TrafficPlan{}),
       recorder(ctx, control, samples, can_recorder)
     {
+        if (configure)
+        {
+            configure(plan);
+        }
         SimulationControllerOptions copts;
         copts.participant_name = std::string(config::kControllerName);
         copts.registry_uri = registry.uri;
@@ -1725,5 +1730,74 @@ TEST_CASE(run_recorder_events_or_can_only_taps_generations_via_active)
             CHECK(rec->peer_generations()[1].first_step == std::optional<SimTime>{at(20ms)});
             CHECK_EQ(rec->events().size(), std::size_t{1});
         }
+    }
+}
+
+TEST_CASE(run_recorder_confirmations_share_log_order_and_extend_manual_recording)
+{
+    RecorderFixture fix("A", {make_recorded_int("A", "x")}, true);
+    auto& hub = fix.control.hub();
+    const auto c = hub.agent_connected(make_hello("A", "inc"), std::make_shared<DummyLink>());
+    fix.recorder.begin(*fix.transport);
+    hub.agent_events(c, {control::Event{at(0ms), control::EventLevel::Info, "first step"}});
+    fix.samples.record_initial_starts({"A"});
+    emit_sample(hub, c, 1, 0ms, {control::Value{std::int64_t{1}}});
+    fix.recorder.drain();
+    hub.agent_disconnected(c);
+    const auto again = hub.agent_connected(make_hello("A", "inc"), std::make_shared<DummyLink>());
+    fix.samples.record_ecu_event("A", {at(20ms), control::EventLevel::Info, "stop"});
+    fix.samples.record_ecu_event("A", {at(20ms), control::EventLevel::Info, "start"});
+    hub.mark_run_ending();
+    hub.agent_disconnected(again);
+    fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+    const auto& rec = fix.outcome.scenario.timeline_record;
+    CHECK(rec != nullptr);
+    CHECK(rec->recorded_to() == at(20ms));
+    CHECK(rec->series().front().last_sample == at(0ms));
+    CHECK_EQ(rec->events().size(), std::size_t{4});
+    CHECK_EQ(rec->events()[0].text, "Runner: ECU start confirmed");
+    CHECK_EQ(rec->events()[1].text, "first step");
+    CHECK_EQ(rec->events()[2].text, "stop");
+    CHECK_EQ(rec->events()[3].text, "start");
+    fix.samples.record_ecu_event("A", {at(30ms), control::EventLevel::Info, "late"});
+    CHECK(fix.samples.take_events().empty());
+}
+
+TEST_CASE(run_recorder_generations_only_for_names_with_retained_history)
+{
+    struct Case
+    {
+        ParticipantRole role;
+        bool enabled;
+        bool outside;
+        bool retained;
+    };
+    for (const auto& c : {Case{ParticipantRole::Ecu, false, false, true},
+                          Case{ParticipantRole::Bridge, true, false, true},
+                          Case{ParticipantRole::Bridge, false, false, false},
+                          Case{ParticipantRole::Bridge, true, true, false}})
+    {
+        RecorderFixture fix("A", {}, true, false, [&](RunPlan& plan) {
+            auto& p = plan.check.config->participants.front();
+            p.enabled = c.enabled;
+            p.role = c.role;
+            if (c.outside)
+            {
+                plan.members.front().outside.emplace();
+            }
+        });
+        auto& hub = fix.control.hub();
+        const auto id = hub.agent_connected(make_hello("A", "inc"), std::make_shared<DummyLink>());
+        fix.recorder.begin(*fix.transport);
+        emit_sample(hub, id, 1, 0ms, {control::Value{std::int64_t{1}}});
+        hub.agent_events(id, {control::Event{at(0ms), control::EventLevel::Info, "log"}});
+        hub.mark_run_ending();
+        hub.agent_disconnected(id);
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK_EQ(rec->peer_generations().size(), std::size_t{c.retained ? 1u : 0u});
+        CHECK_EQ(rec->events().size(), std::size_t{1});
     }
 }

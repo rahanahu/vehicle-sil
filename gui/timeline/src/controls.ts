@@ -12,7 +12,6 @@ import {
   syncEcuEventsCursor,
   syncFaultsCursor,
 } from './drawers.ts';
-import { formatEventParticipant } from './events-can.ts';
 import {
   callStackFrames,
   conditionText,
@@ -417,10 +416,7 @@ export function updateCursor(c: TimelineContext, hoveredStep?: RawStep | null): 
   if (evReadout) {
     const atEvents = m.events.filter((ev) => Math.abs(ev.atMs - at) < 1e-6);
     evReadout.title = evReadout.textContent = atEvents
-      .map(
-        (ev) =>
-          `${formatEventParticipant(ev.participant, ev.generation, ev.generationReset)} [${ev.level}]: ${ev.text}`,
-      )
+      .map((ev) => `${ev.participant} [${ev.level}]: ${ev.text}`)
       .join(' · ');
   }
   const faultReadout = c.$('cursor-faults');

@@ -16,21 +16,6 @@ import type {
 
 export { decodeJ1939Id, formatCanIdHex };
 
-/**
- * Formats an ECU event participant label, appending `(gen N)` when generation is present
- * and `(gen N, reset R)` when both generation and generationReset are present.
- */
-export function formatEventParticipant(
-  participant: string,
-  generation?: number,
-  generationReset?: number,
-): string {
-  if (generation === undefined) return participant;
-  return generationReset !== undefined
-    ? `${participant} (gen ${generation}, reset ${generationReset})`
-    : `${participant} (gen ${generation})`;
-}
-
 export function eventSeverityRank(level: string): number {
   if (level === 'error') return 3;
   if (level === 'warning') return 2;
@@ -84,8 +69,7 @@ export function filterEcuEvents(
       if (ev.atMs < view[0] - 1e-9 || ev.atMs > view[1] + 1e-9) return false;
     }
     if (query) {
-      const partLabel = formatEventParticipant(ev.participant, ev.generation, ev.generationReset);
-      const hay = `${partLabel} ${ev.level} ${ev.text}`.toLowerCase();
+      const hay = `${ev.participant} ${ev.level} ${ev.text}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;

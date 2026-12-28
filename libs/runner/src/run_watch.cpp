@@ -316,6 +316,13 @@ void RunWatch::complete_peer_start(const RunParticipants::ActiveStartStep& step,
     std::exception_ptr error;
     if (result.completion == PeerStartCompletion::Started)
     {
+        if (ctx_.plan.record_events)
+        {
+            try_notify(error, [&] {
+                samples_.record_ecu_event(run.name, {controller.runtime().now(), control::EventLevel::Info,
+                                                     "Runner: ECU start confirmed"});
+            });
+        }
         try_notify(error, [&] {
             out_.event([&run](RunEvents& e) {
                 e.control_link(run.name, control_link_name(run.control),
@@ -352,6 +359,16 @@ void RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
 
     // Publish only committed results. A failed observer cannot change a completion to HandedOver.
     std::exception_ptr error;
+    if (ctx_.plan.record_events && (result.completion == PeerStopCompletion::Stopped ||
+                                    result.completion == PeerStopCompletion::ForcedStop))
+    {
+        try_notify(error, [&] {
+            const bool forced = result.completion == PeerStopCompletion::ForcedStop;
+            samples_.record_ecu_event(run.name, {controller.runtime().now(),
+                                                forced ? control::EventLevel::Warning : control::EventLevel::Info,
+                                                forced ? "Runner: forced ECU stop confirmed" : "Runner: ECU stop confirmed"});
+        });
+    }
     if (run.exit)
     {
         participants_.emit_child_exit(run, error);
@@ -761,6 +778,21 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
             {
                 std::exception_ptr reap_error;
                 const auto reap_step = participants_.step_optional_child_reaps(controller, *hub_, now, reap_error);
+                // One pass can reap several children before a different child fails cleanup.
+                for (const auto slot : reap_step.reaped_post_start_abnormal)
+                {
+                    if (ctx_.plan.record_events && ctx_.config.participants[slot].role == config::ParticipantRole::Ecu)
+                    {
+                        try_notify(reap_error, [&] {
+                            const auto& peer = outcome_.participants[slot];
+                            const char* text = failed_exit(peer) ? "Runner: ECU process failed"
+                                : peer.optional_exit_warning == OptionalExitWarning::CleanShutdown
+                                    ? "Runner: ECU exited unexpectedly"
+                                    : "Runner: ECU exited without confirmed shutdown";
+                            samples_.record_ecu_event(peer.name, {controller.runtime().now(), control::EventLevel::Warning, text});
+                        });
+                    }
+                }
                 if (reap_step.failure)
                 {
                     if (outcome_.end.failed_participant.empty())
@@ -776,7 +808,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     }
                     return true;
                 }
-                if (reap_step.reaped_post_start_abnormal)
+                if (!reap_step.reaped_post_start_abnormal.empty())
                 {
                     try_notify(reap_error, [&] { notes_.publish_findings(outcome_, false); });
                 }
@@ -1517,6 +1549,18 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
     ctx_.commands.detach(clause);
     // The commands' threads (standard input, a control server) noted it; none is accepted any more.
     outcome_.time_changed = ctx_.commands.first_time_change();
+    // Teardown of the remaining children has not completed. A whole-run stop is not
+    // confirmation of individual stops. Only report a failure attributed to an ECU.
+    if (ctx_.plan.record_events && !outcome_.end.failed_participant.empty())
+    {
+        const auto slot = participants_.find_participant_index(outcome_.end.failed_participant);
+        if (slot && !outcome_.participants[*slot].reap_unconfirmed &&
+            ctx_.config.participants[*slot].role == config::ParticipantRole::Ecu)
+        {
+            samples_.record_ecu_event(outcome_.end.failed_participant,
+                                      {controller.runtime().now(), control::EventLevel::Error, "Runner: ECU failure confirmed"});
+        }
+    }
     scenario_.finish(controller, watched, forScenario, outcome_);
     recorder_.finish(controller, watched, outcome_);
     finish_live_can();

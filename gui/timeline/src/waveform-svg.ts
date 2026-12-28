@@ -2,7 +2,6 @@ import { activeBandSlice } from './bands.ts';
 import type { TimelineContext } from './context.ts';
 import { h, s, tooltip } from './dom.ts';
 import type { PinCursorCallback } from './drawers.ts';
-import { formatEventParticipant } from './events-can.ts';
 import {
   callStackFrames,
   compareText,
@@ -710,7 +709,7 @@ export function eventsLane(
     const label =
       count > 1
         ? c.t('events.clusterLabel', { at: fmtMs(grp.atMs), count })
-        : `${fmtMs(grp.atMs)} · ${formatEventParticipant(grp.events[0].participant, grp.events[0].generation, grp.events[0].generationReset)} [${grp.events[0].level}]: ${grp.events[0].text}`;
+        : `${fmtMs(grp.atMs)} · ${grp.events[0].participant} [${grp.events[0].level}]: ${grp.events[0].text}`;
     const g = s(
       'g',
       {
@@ -749,8 +748,7 @@ export function eventsLane(
       s('circle', { class: 'ev-dot', cx: x, cy: height / 2, r: 3.5 }, g);
     }
     const tipLines = grp.events.map(
-      (ev) =>
-        `${fmtMs(ev.atMs)} · ${formatEventParticipant(ev.participant, ev.generation, ev.generationReset)} [${ev.level}]: ${ev.text}`,
+      (ev) => `${fmtMs(ev.atMs)} · ${ev.participant} [${ev.level}]: ${ev.text}`,
     );
     tooltip(g, tipLines.join('\n'));
     g.addEventListener('keydown', (e) => {

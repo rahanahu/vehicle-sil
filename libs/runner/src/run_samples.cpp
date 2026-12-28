@@ -686,6 +686,34 @@ void RunSamples::events_begins()
     event_queue_.clear();
 }
 
+void RunSamples::record_initial_starts(const std::vector<std::string>& participants)
+{
+    const std::lock_guard lock(mutex_);
+    if (!events_recording_)
+    {
+        return;
+    }
+    // The start window can already have received logs from step zero. Keep their order
+    // independent of whether the Agent or the startup confirmation reached us first.
+    const auto queued = event_queue_.size();
+    for (const auto& name : participants)
+    {
+        event_queue_.push_back({name, {{SimTime{}, control::EventLevel::Info, "Runner: ECU start confirmed"}}});
+    }
+    std::rotate(event_queue_.begin(), event_queue_.begin() + static_cast<std::ptrdiff_t>(queued), event_queue_.end());
+}
+
+void RunSamples::record_ecu_event(const std::string& participant, control::Event event)
+{
+    const std::lock_guard lock(mutex_);
+    if (events_recording_)
+    {
+        EventBatch& batch = event_queue_.emplace_back();
+        batch.participant = participant;
+        batch.events.push_back(std::move(event));
+    }
+}
+
 void RunSamples::events_ends()
 {
     const std::lock_guard lock(mutex_);
