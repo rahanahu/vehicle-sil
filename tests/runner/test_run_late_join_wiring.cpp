@@ -2029,14 +2029,21 @@ TEST_CASE(run_late_join_version_mismatch_retry_ignores_unrelated_undecodable_and
         CHECK(control::wire::encode_hello(hello, bytes, why));
         bytes[4] = static_cast<std::uint8_t>(control::wire::kVersion - 1);
         bytes.push_back(0x55);
+        // The hub can count this hello before Publish returns. A retry must advance the previous count.
+        auto link = h.transport->link(participant_name);
+        const std::uint64_t before = link ? link->version_mismatches : 0;
         pub->Publish(SilKit::Util::Span<const std::uint8_t>(bytes.data(), bytes.size()));
-        const std::uint64_t before = h.transport->link(participant_name)
-                                         ? h.transport->link(participant_name)->version_mismatches
-                                         : 0;
-        CHECK(eventually([&] {
-            const auto l = h.transport->link(participant_name);
-            return l && l->version_mismatches > before;
-        }, 15s));
+        if (!eventually([&] {
+                link = h.transport->link(participant_name);
+                return link && link->version_mismatches > before;
+            }, 15s))
+        {
+            std::ostringstream os;
+            os << "Timed out waiting for version mismatch: participant=" << participant_name
+               << ", session=" << session_id << ", before=" << before
+               << ", current=" << (link ? std::to_string(link->version_mismatches) : "no link");
+            throw vehicle_sil::unit::Failure(os.str());
+        }
     };
 
     // 1. First Standby attempt hits wire VersionMismatch and is locally reaped.
