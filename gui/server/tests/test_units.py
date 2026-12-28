@@ -1369,6 +1369,127 @@ def test_a_cancelled_command_is_killed_with_its_children(tmp_path: Path) -> None
     assert wait_until(lambda: not alive(parent) and not alive(child), 5)
 
 
+def test_kill_tree_windows_bounded_taskkill_fallback_and_error_propagation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    monkeypatch.setattr(process, "WINDOWS", True)
+    monkeypatch.setattr(process, "KILL_WAIT_S", 1.25)
+
+    class FakeProc:
+        def __init__(self, pid: int, returncode: int | None = None, kill_exc: Exception | None = None) -> None:
+            self.pid = pid
+            self.returncode = returncode
+            self.kill_calls = 0
+            self._kill_exc = kill_exc
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            if self._kill_exc is not None:
+                raise self._kill_exc
+
+    # 1. Already exited: skips both taskkill and direct proc.kill().
+    run_calls: list[tuple[list[str], dict]] = []
+
+    def fail_if_called(argv, **kwargs):
+        run_calls.append((list(argv), kwargs))
+        raise AssertionError("taskkill must not run for an already-exited process")
+
+    monkeypatch.setattr(process.subprocess, "run", fail_if_called)
+    exited = FakeProc(4200, returncode=0)
+    assert process.kill_tree(exited) is None
+    assert run_calls == []
+    assert exited.kill_calls == 0
+
+    # 2. taskkill succeeds (rc == 0) while returncode is still None: uses KILL_WAIT_S timeout and keeps direct kill.
+    run_calls.clear()
+
+    def taskkill_ok(argv, **kwargs):
+        run_calls.append((list(argv), kwargs))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(process.subprocess, "run", taskkill_ok)
+    ok_proc = FakeProc(4242)
+    assert process.kill_tree(ok_proc) is None
+    assert len(run_calls) == 1
+    argv, kwargs = run_calls[0]
+    assert argv == ["taskkill", "/T", "/F", "/PID", "4242"]
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
+    assert kwargs["timeout"] == 1.25
+    assert kwargs["check"] is False
+    assert ok_proc.kill_calls == 1
+
+    # 3. taskkill timeout, launch failure (FileNotFoundError / OSError), or non-zero rc: falls back to proc.kill().
+    for outcome in (
+        subprocess.TimeoutExpired(["taskkill"], 1.25),
+        FileNotFoundError("taskkill"),
+        OSError("spawn failed"),
+        subprocess.CompletedProcess(["taskkill"], 128),
+    ):
+        def make_run(result):
+            def _run(argv, **kwargs):
+                assert kwargs["timeout"] == 1.25
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return _run
+
+        monkeypatch.setattr(process.subprocess, "run", make_run(outcome))
+        proc = FakeProc(4300)
+        assert process.kill_tree(proc) is None
+        assert proc.kill_calls == 1
+
+    # 4. Exit race during taskkill (returncode observed before direct kill): skips proc.kill().
+    for outcome in (
+        subprocess.CompletedProcess(["taskkill"], 0),
+        subprocess.TimeoutExpired(["taskkill"], 1.25),
+        OSError("spawn failed"),
+        subprocess.CompletedProcess(["taskkill"], 128),
+    ):
+        raced = FakeProc(4350)
+
+        def make_raced_run(target: FakeProc, result):
+            def _run(argv, **kwargs):
+                target.returncode = 0
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return _run
+
+        monkeypatch.setattr(process.subprocess, "run", make_raced_run(raced, outcome))
+        assert process.kill_tree(raced) is None
+        assert raced.kill_calls == 0
+
+    # 5. Direct proc.kill() suppresses only ProcessLookupError; PermissionError and other OSError propagate.
+    for outcome in (
+        subprocess.CompletedProcess(["taskkill"], 0),
+        subprocess.TimeoutExpired(["taskkill"], 1.25),
+        subprocess.CompletedProcess(["taskkill"], 128),
+    ):
+        def make_outcome_run(result):
+            def _run(argv, **kwargs):
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return _run
+
+        monkeypatch.setattr(process.subprocess, "run", make_outcome_run(outcome))
+        gone = FakeProc(4400, kill_exc=ProcessLookupError("gone"))
+        assert process.kill_tree(gone) is None
+        assert gone.kill_calls == 1
+
+        denied = FakeProc(4401, kill_exc=PermissionError("WinError 5"))
+        with pytest.raises(PermissionError, match="WinError 5"):
+            process.kill_tree(denied)
+        assert denied.kill_calls == 1
+
+        other_err = FakeProc(4402, kill_exc=OSError("handle error"))
+        with pytest.raises(OSError, match="handle error"):
+            process.kill_tree(other_err)
+        assert other_err.kill_calls == 1
+
+
 # ---------------------------------------------------------------- the launcher's version
 
 
