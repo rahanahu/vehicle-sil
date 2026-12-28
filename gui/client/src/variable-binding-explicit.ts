@@ -220,8 +220,17 @@ export class ExplicitAdmissionCoordinator {
           detachPendingLatestAbort(entry.pendingLatest);
           entry.pendingLatest = null;
           if (entry.lastOwnerId === oldSeq) {
-            entry.pending = null;
-            entry.pendingIncarnation = null;
+            if (
+              this.host.isSupersededPeerGeneration(
+                entry.ref.peer,
+                admission.targets[entry.ref.peer]?.incarnation ?? '',
+              )
+            ) {
+              this.host.restorePendingOwner(entry);
+            } else {
+              entry.pending = null;
+              entry.pendingIncarnation = null;
+            }
             reconciledEntries.push(entry);
           }
         }
