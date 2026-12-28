@@ -1844,11 +1844,7 @@ function checkPeerControlPreSend(
   opLabel: 'startPeer' | 'stopPeer',
 ): ActionError | null {
   if (ctx.isClosed()) {
-    return new ActionError(
-      'closed',
-      `the client was closed before ${opLabel} was sent`,
-      'refused',
-    );
+    return new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused');
   }
   const snap = ctx.snapshot();
   const link = linkOf(snap);

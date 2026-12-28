@@ -353,12 +353,12 @@ describe('RunHandle and FrontRun startPeer / stopPeer', () => {
       code: 'offline',
       outcome: 'refused',
     });
-    await expect(rigConn.front.run.startPeer('Brake', { target: targetConn })).rejects.toMatchObject(
-      {
-        code: 'offline',
-        outcome: 'refused',
-      },
-    );
+    await expect(
+      rigConn.front.run.startPeer('Brake', { target: targetConn }),
+    ).rejects.toMatchObject({
+      code: 'offline',
+      outcome: 'refused',
+    });
     await expect(
       rigConn.front.run.stopPeer('Brake', {
         target: targetConn,
@@ -1868,7 +1868,10 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
       session: summary({ launcher_state: stateEvent(2) }, '2'),
     });
     await rig.deliver(
-      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 22 }], '2'),
+      makePeersVars(
+        [{ name: 'Brake', connected: true, incarnation: 'inc-2', connection_id: 22 }],
+        '2',
+      ),
     );
     const target2 = rig.front.status.get().target!;
     expect(target2).toEqual({ instance: 'x', run_id: '2' });
@@ -1950,7 +1953,13 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
             process_alive: false,
             exit_code: 0,
           },
-          result: { end: 'stopped', result: 'stopped', ok: true, message: 'stopped', scenario: null },
+          result: {
+            end: 'stopped',
+            result: 'stopped',
+            ok: true,
+            message: 'stopped',
+            scenario: null,
+          },
         },
         '2',
       ),
