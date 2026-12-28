@@ -96,7 +96,7 @@ bool has_code(const std::vector<Finding>& findings, const std::string& code,
 
 std::string make_can_ecu_json(const std::string& name, std::int64_t step_ms, const std::string& net_name,
                               std::optional<int> j1939_addr = std::nullopt, bool with_map = true,
-                              bool with_initial_inputs = false, bool with_control = true)
+                              bool with_initial_inputs = false, bool with_control = true, bool late_join = false)
 {
     std::string features = "[";
     bool first_feat = true;
@@ -115,6 +115,10 @@ std::string make_can_ecu_json(const std::string& name, std::int64_t step_ms, con
     if (with_initial_inputs)
     {
         add_feat("initial-inputs");
+    }
+    if (late_join)
+    {
+        add_feat("autonomous-late-join");
     }
     features += "]";
 
@@ -1851,6 +1855,100 @@ TEST_CASE(peer_start_unregistered_same_run_restart_uses_fixed_definition_across_
     }
 }
 
+TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
+{
+    const fs::path root = scratch("mid_run_diagnostic");
+    const fs::path dir = root / "tools";
+    const fs::path exe = copy_helper(dir, "diagnostic");
+    const fs::path path = dir / "peer.yaml";
+    const std::string yaml = "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + exe.filename().string() +
+                             ", --out-file, desc.json]\n";
+    write_text(path, yaml);
+    write_text(dir / "desc.json", make_can_ecu_json("Diag", 10, "CAN0", std::nullopt, true, false, true,
+                                                    /*late_join=*/true));
+
+    SimulationConfig vehicle;
+    vehicle.participants.emplace_back().name = "Engine";
+    vehicle.networks.push_back(NetworkConfig{"Vehicle", NetworkKind::Can, 1, true, std::nullopt, {}});
+    vehicle.networks.push_back(NetworkConfig{"Other", NetworkKind::Lin, 2, true, std::nullopt, {}});
+    IndividualStartRequest req;
+    req.expected_run_id = req.current_run_id = "live";
+    req.run_config = &vehicle;
+    req.run_participant_base = root;
+    req.unregistered_peer_path = process::utf8_from_path(path);
+    req.expected_peer_resolved_path = canonical_inputs_path(fs::canonical(path));
+    req.expected_peer_sha256 = sha256_hex(yaml);
+    req.explicit_assignments = {{"CAN0", "Vehicle"}};
+    DescribeSpy spy;
+    IndividualStartOptions opts;
+    opts.describe = spy.wrap(describe_by_running(5000ms, root));
+    const auto rejected = [&](IndividualStartRequest invalid, const std::string& code) {
+        const auto prep = prepare_mid_run_individual_start(std::move(invalid), opts);
+        CHECK(prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(prep.findings, code, Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    };
+    auto invalid = req;
+    invalid.current_run_id.reset();
+    invalid.expected_run_id.reset();
+    rejected(invalid, "run-changed");
+    invalid = req;
+    invalid.expected_peer_resolved_path.reset();
+    rejected(invalid, "peer-version-mismatch");
+    invalid = req;
+    invalid.expected_peer_sha256.reset();
+    rejected(invalid, "peer-version-mismatch");
+    invalid.expected_peer_sha256 = sha256_hex(yaml + "\n");
+    rejected(invalid, "peer-version-mismatch");
+    invalid = req;
+    invalid.explicit_assignments.clear();
+    rejected(invalid, "bus-selection-required");
+    invalid.explicit_assignments = {{"CAN0", "Other"}};
+    rejected(invalid, "bus-selection-required");
+    invalid.explicit_assignments = {{"CAN0", "Missing"}};
+    rejected(invalid, "bus-selection-required");
+
+    auto prep = prepare_mid_run_individual_start(req, opts);
+    CHECK(prep.ready());
+    CHECK_EQ(spy.calls, std::size_t{1});
+    CHECK(prep.resolved_assignments == req.explicit_assignments);
+    CHECK(!prep.prepared->is_registered);
+    CHECK(prep.prepared->unregistered_origin.has_value());
+    const auto origin = *prep.prepared->unregistered_origin;
+    CHECK(origin.definition.has_value());
+    CHECK(!origin.definition->required);
+    CHECK(origin.definition->network_names.empty());
+    CHECK_EQ(vehicle.participants.size(), std::size_t{1});
+    CHECK_EQ(vehicle.participants.front().name, std::string("Engine"));
+
+    // A concurrent Start may have accepted this file and stopped before our turn to spawn.
+    std::vector<UnregisteredPeerOrigin> history;
+    auto start = make_mid_run_peer_start_request(std::move(*prep.prepared), [&] {
+        IndividualRevalidationContext ctx;
+        ctx.expected_run_id = ctx.current_run_id = "live";
+        ctx.vehicle_config = &vehicle;
+        ctx.default_base = root;
+        ctx.unregistered_history = history;
+        return ctx;
+    });
+    CHECK(start.effective_participant.has_value());
+    CHECK(start.effective_participant->required);
+    CHECK_EQ(start.effective_participant->network_names.size(), std::size_t{1});
+    CHECK_EQ(start.effective_participant->network_names.front().name, std::string("Vehicle"));
+    CHECK(start.before_spawn().ok);
+    history.push_back(origin);
+    history.front().sha256 = sha256_hex(yaml + "\n");
+    const auto stale = start.before_spawn();
+    CHECK(!stale.ok);
+    CHECK(has_code(stale.findings, "peer-version-mismatch", Severity::Error));
+    history.front() = origin;
+    history.front().name = "Renamed";
+    CHECK(!start.before_spawn().ok);
+    history.front() = origin;
+    CHECK(start.before_spawn().ok);
+    CHECK_EQ(spy.calls, std::size_t{1});
+}
+
 TEST_CASE(peer_start_initial_inputs_parity_with_control_agent_and_mapped_schema)
 {
     const fs::path root = scratch("initial_inputs_parity");
@@ -2486,6 +2584,7 @@ TEST_CASE(mid_run_peer_start_helper_requires_late_join_revalidates_and_consumes_
 
         CHECK(runner_req.participant == "Diag");
         CHECK(runner_req.effective_participant.has_value());
+        CHECK(!runner_req.effective_participant->required);
         CHECK(runner_req.result.has_value());
         CHECK(!runner_req.working_directory.empty());
         CHECK(runner_req.mapped_variables.has_value());

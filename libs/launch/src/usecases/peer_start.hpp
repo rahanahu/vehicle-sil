@@ -316,7 +316,10 @@ struct IndividualInitialRunResult
 
 /// Prepares a mid-run individual peer Start into an existing Run by requiring the
 /// `autonomous-late-join` executable capability alongside all standard prepare_individual_start()
-/// validation, live --describe, and bus checks. Starts no process.
+/// validation, live --describe, and bus checks. An unregistered diagnostic peer requires an
+/// approved resolved path and digest plus an explicit CAN selection in the Run's bus table.
+/// Only the effective copy is marked required for monitoring once it joins. No participant
+/// process is started here.
 [[nodiscard]] IndividualStartPreparation prepare_mid_run_individual_start(
     IndividualStartRequest request, const IndividualStartOptions& options = {});
 

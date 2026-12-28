@@ -835,7 +835,21 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         cfg_target.unregistered = &prepared.effective_participant;
         if (prepared.unregistered_origin)
         {
-            cfg_target.unregistered_resolved_path = prepared.unregistered_origin->resolved_path;
+            const auto& origin = *prepared.unregistered_origin;
+            cfg_target.unregistered_resolved_path = origin.resolved_path;
+            // Another Start may have fixed this path while we were describing the executable.
+            // The name-based eligibility check alone cannot detect a rename or a new revision.
+            for (const auto& fixed : ctx.unregistered_history)
+            {
+                if (fixed.resolved_path == origin.resolved_path &&
+                    (fixed.name != target_name || fixed.sha256 != origin.sha256))
+                {
+                    add_error(out.findings, "peer-version-mismatch",
+                              "another version of this peer definition was accepted in the active Run",
+                              0, target_name, origin.resolved_path);
+                    return fail();
+                }
+            }
         }
     }
     cfg_target.explicit_assignments = prepared.resolved_assignments;
@@ -943,12 +957,48 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
 IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartRequest request,
                                                             const IndividualStartOptions& options)
 {
+    if (!request.unregistered_peer_path.empty())
+    {
+        std::vector<Finding> findings;
+        if (!request.current_run_id || request.current_run_id->empty() || !request.run_config)
+        {
+            add_error(findings, "run-changed", "adding a peer definition requires an active Run and its bus table");
+        }
+        else if (!request.expected_peer_resolved_path || request.expected_peer_resolved_path->empty() ||
+                 !request.expected_peer_sha256 || request.expected_peer_sha256->empty())
+        {
+            add_error(findings, "peer-version-mismatch", "confirm the peer definition path and version before adding it");
+        }
+        else
+        {
+            const auto& buses = request.run_config->networks;
+            const auto selects_can = [&](const config::detail::BusAssignment& assignment) {
+                const auto bus = std::ranges::find(buses, assignment.simulation_bus, &config::NetworkConfig::name);
+                return bus != buses.end() && bus->valid && bus->kind == config::NetworkKind::Can;
+            };
+            if (std::ranges::none_of(request.explicit_assignments, selects_can))
+            {
+                add_error(findings, "bus-selection-required", "select an existing CAN bus in the active Run");
+            }
+        }
+        if (!findings.empty())
+        {
+            return finish_rejected(std::move(findings));
+        }
+    }
     if (std::find(request.required_features.begin(), request.required_features.end(),
                   ecu_executable::kFeatureAutonomousLateJoin) == request.required_features.end())
     {
         request.required_features.emplace_back(ecu_executable::kFeatureAutonomousLateJoin);
     }
-    return prepare_individual_start(request, options);
+    auto result = prepare_individual_start(request, options);
+    if (result.ready() && !result.prepared->is_registered)
+    {
+        // Runner commits this obligation only after the new process has joined. Keep the
+        // standalone source definition and the vehicle's batch membership unchanged.
+        result.prepared->effective_participant.required = true;
+    }
+    return result;
 }
 
 runner::PeerStartRequest make_mid_run_peer_start_request(
