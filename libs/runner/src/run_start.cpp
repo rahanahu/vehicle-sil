@@ -1184,7 +1184,14 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
                 started.push_back(run.name);
             }
         }
-        samples_->record_initial_starts(started);
+        if (ctx_.scenario)
+        {
+            scenario_.record_initial_starts(started);
+        }
+        else
+        {
+            samples_->record_initial_starts(started);
+        }
     }
     if (ctx_.plan.autonomous_batch_start)
     {

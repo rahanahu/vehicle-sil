@@ -369,6 +369,23 @@ void variants(const Options& o)
             "the participant that --disable leaves out:\n" + lf(disabled.standard_output));
     log("CHECK a participant the variant leaves out: its steps are skipped and take their time -> ok");
 
+    // The engine decides the all-skipped scenario in begin(), before the ECU reaches Running.
+    write_file(dir / "all_absent.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - expect: { Body.body.heater: 1 }\n");
+    const Captured zero = launch(o, {"run", "sim.yaml", "--variant", "small", "--disable", "Door",
+                                     "--scenario", "all_absent.yaml", "--record-events", "--timeline", "zero.json"}, dir);
+    expect_code(zero, 0, "all-skipped scenario with initial event recording");
+    const auto zero_text = lf(read_text(dir / "zero.json"));
+    const auto start = zero_text.find("  \"events\": [");
+    const auto end = zero_text.find("  \"findings\": [", start);
+    require(start != std::string::npos && end != std::string::npos &&
+                contains(zero_text, "\"recorded_to_ms\": 0,") && contains(zero_text, "\"status\": \"passed\""),
+            "all-skipped scenario must still pass at zero:\n" + zero_text);
+    const auto events = zero_text.substr(start, end - start);
+    const std::string confirmation = "Runner: ECU start confirmed";
+    require(contains(events, "\"at_ms\": 0,") && contains(events, "\"participant\": \"Body\"") &&
+                contains(events, confirmation) && events.find(confirmation) == events.rfind(confirmation) &&
+                !contains(events, "Door"), "only Body started at zero:\n" + events);
+
     // Nothing left that checks: a warning, which --strict does not let pass.
     write_file(dir / "heater.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.body.fill: 5 }\n"
                                     "  - expect: { Body.body.heater: { ge: 0 } }\n");

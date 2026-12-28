@@ -1801,3 +1801,42 @@ TEST_CASE(run_recorder_generations_only_for_names_with_retained_history)
         CHECK_EQ(rec->events().size(), std::size_t{1});
     }
 }
+
+TEST_CASE(timeline_record_initial_starts_at_zero_obey_event_limits_and_close)
+{
+    const std::vector<std::string> names{"B", "A"};
+    for (const bool decided_in_begin : {false, true})
+    {
+        for (const std::size_t limit : {0u, 1u, 2u})
+        {
+            scenario::TimelineLimits limits;
+            limits.events_total = limit;
+            scenario::TimelineRecord rec(std::span<const scenario::RecordedVariable>{}, limits);
+            rec.enable_events();
+            if (decided_in_begin)
+            {
+                rec.close(at(0ms));
+            }
+            rec.record_initial_starts(names);
+            rec.close(at(0ms));
+            rec.record_initial_starts(names);
+            rec.event("C", at(0ms), control::EventLevel::Info, "late");
+            CHECK(rec.recorded_to() == at(0ms));
+            CHECK_EQ(rec.events().size(), limit);
+            CHECK_EQ(rec.dropped_events(), names.size() - limit);
+            if (limit == names.size())
+            {
+                CHECK(rec.events()[0].participant == "A");
+                CHECK(rec.events()[1].participant == "B");
+            }
+        }
+    }
+    for (const auto to : {std::optional<SimTime>{}, std::optional<SimTime>{at(10ms)}})
+    {
+        scenario::TimelineRecord rec(std::span<const scenario::RecordedVariable>{});
+        rec.enable_events();
+        rec.close(to);
+        rec.record_initial_starts(names);
+        CHECK(rec.events().empty());
+    }
+}

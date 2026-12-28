@@ -560,6 +560,16 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     port_->give_up = [this] { return quit_.load(); };
 }
 
+void RunScenario::record_initial_starts(const std::vector<std::string>& names)
+{
+    // Initial confirmations are already known before tick(0). The normal ECU log drain
+    // intentionally accepts only timestamps strictly before the guarded step.
+    if (record_)
+    {
+        record_->record_initial_starts(names);
+    }
+}
+
 void RunScenario::start(SimulationController& controller, RunOutcome& outcome)
 {
     if (ctx_.scenario == nullptr)

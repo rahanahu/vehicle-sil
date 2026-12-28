@@ -4013,6 +4013,8 @@ TEST_CASE(clear_disconnected_peer_status_respects_preconditions_and_preserves_ot
     CHECK(controller.failed_participant() == std::optional<std::string>("B"));
     CHECK(controller.is_peer_required_running("C"));
 
+    CHECK(controller.runtime().peer_reached_running("A"));
+    CHECK(observer.peer_reached_running("A"));
     a2->stop("done");
     a2.reset();
     CHECK(eventually([&] {

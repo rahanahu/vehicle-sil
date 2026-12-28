@@ -347,6 +347,9 @@ public:
     void failed(std::size_t step, TimelineFailure failure);
     /// Enables opt-in bounded recording of virtual-timestamped structured ECU events.
     void enable_events() noexcept { events_enabled_ = true; }
+    /// Before the first tick, record confirmed initial ECUs once. A scenario already decided
+    /// by begin() at time zero can still receive these confirmations in its empty event section.
+    void record_initial_starts(std::span<const std::string> participants);
     /// Records one structured ECU control event (no-op unless enable_events() was called and record is open).
     void event(std::string participant, SimTime at, control::EventLevel level, std::string text);
     /// Notes events dropped inside an ECU's Agent before reaching the Hub.
