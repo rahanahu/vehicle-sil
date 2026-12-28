@@ -73,6 +73,7 @@ def _peer_info_pb(p: _PeerState) -> Any:
         step_ns=ms(10).ns,
         sample_period_ns=ms(10).ns,
         connection_id=p.connection_id,
+        first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
         schema=[
             pb.VariableInfo(name="x", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
         ],

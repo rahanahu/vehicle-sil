@@ -2277,18 +2277,75 @@ class ServeClientTest(unittest.TestCase):
                     self.assertEqual(op_old.target("Engine").status, "invalid")
                     self.assertEqual(op_old.target("Engine").applied_writes, 0)
 
-                    # Restarted Engine still reflects initial input 55.0, then accepts new writes.
+                    # Restarted Engine still reflects initial input 55.0. Before its first step is
+                    # observed, composite write fails preflight with first-step-unknown (0 advance).
+                    eng_before_step = c1.peer("Engine")
+                    self.assertIsNone(eng_before_step.first_step)
+                    self.assertEqual(eng_before_step.first_step_origin, "unknown")
+                    t_pre = c1.sim.time()
+                    with self.assertRaises(WriteError) as unk_w:
+                        h_eng2.write(
+                            {"engine.throttle": 61.0},
+                            until=SimTime(t_pre.now.ns + ms(10).ns),
+                            timeout=scaled(20.0),
+                        )
+                    self.assertEqual(
+                        (unk_w.exception.stage, unk_w.exception.outcome, unk_w.exception.reason),
+                        ("preflight", "not-sent", "first-step-unknown"),
+                    )
+                    self.assertEqual(c1.sim.time().now, t_pre.now)
+
+                    # Step once so restarted Engine executes its non-zero actual first step.
                     t_after_restart = c1.sim.step(ms(10), timeout=scaled(20.0))
                     s_restart = c1.sample("Engine", at=t_after_restart.now, timeout=scaled(20.0))
                     self.assertEqual(s_restart.connection_id, h_eng2.connection_id)
                     self.assertAlmostEqual(s_restart.values["engine.throttle"], 55.0, places=3)
 
+                    eng_after_step = c1.peer("Engine")
+                    self.assertIsNotNone(eng_after_step.first_step)
+                    assert eng_after_step.first_step is not None
+                    self.assertGreater(eng_after_step.first_step.ns, 0)
+                    self.assertEqual(eng_after_step.first_step_origin, "unknown")
+                    assert eng_after_step.step is not None and t_after_restart.time_step is not None
+                    eng_step_ns = eng_after_step.step.ns
+                    grid_ns = t_after_restart.time_step.ns
+                    self.assertGreater(eng_step_ns, grid_ns)
+
+                    # Ensure a controller-grid stop exists strictly before Engine's next due step.
+                    p_now_ns = t_after_restart.now.ns
+                    f_ns = eng_after_step.first_step.ns
+                    next_due_ns = f_ns + (((p_now_ns - f_ns) // eng_step_ns) + 1) * eng_step_ns
+                    if next_due_ns - p_now_ns <= grid_ns:
+                        t_after_restart = c1.sim.step(SimTime(grid_ns), timeout=scaled(20.0))
+                        p_now_ns = t_after_restart.now.ns
+                        next_due_ns = f_ns + (((p_now_ns - f_ns) // eng_step_ns) + 1) * eng_step_ns
+                    self.assertGreater(next_due_ns - p_now_ns, grid_ns)
+
+                    # Unreachable until (before Engine's next due step) is rejected preflight with 0 advance.
+                    with self.assertRaises(WriteError) as unreach_w:
+                        h_eng2.write(
+                            {"engine.throttle": 62.0},
+                            until=SimTime(p_now_ns + grid_ns),
+                            timeout=scaled(20.0),
+                        )
+                    self.assertEqual(
+                        (unreach_w.exception.stage, unreach_w.exception.outcome, unreach_w.exception.reason),
+                        ("preflight", "not-sent", "unreachable-step"),
+                    )
+                    self.assertEqual(c1.sim.time().now, SimTime(p_now_ns))
+                    vals_still_55 = c1.values("Engine")
+                    assert vals_still_55 is not None
+                    self.assertAlmostEqual(vals_still_55.values["engine.throttle"], 55.0, places=3)
+
+                    # Reachable until at exact next due step applies at next_due_ns and succeeds.
                     op_new = h_eng2.write(
                         {"engine.throttle": 66.0},
-                        step=ms(10),
+                        until=SimTime(next_due_ns),
                         timeout=scaled(20.0),
                     )
                     self.assertTrue(op_new.ok)
+                    self.assertEqual(op_new.target("Engine").applied_at, SimTime(next_due_ns))
+                    self.assertEqual(c1.sim.time().now, SimTime(next_due_ns))
                     vals_eng2 = c1.values("Engine")
                     self.assertIsNotNone(vals_eng2)
                     assert vals_eng2 is not None

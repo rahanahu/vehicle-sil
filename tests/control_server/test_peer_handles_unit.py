@@ -92,6 +92,8 @@ class _PeerState:
     v0: int = 0
     sequence: int = 1
     sample_ns: int = ms(10).ns
+    first_step_ns: Optional[int] = None
+    first_step_origin: int = pb.FIRST_STEP_ORIGIN_ZERO
     delivered_writes: List[Tuple[str, Any]] = dataclasses.field(default_factory=list)
 
 
@@ -118,18 +120,22 @@ def _snapshot_pb(p: _PeerState) -> Any:
 
 
 def _peer_info_pb(p: _PeerState) -> Any:
-    return pb.PeerInfo(
-        participant=p.participant,
-        incarnation=p.incarnation,
-        connected=p.connected,
-        has_agent=p.has_agent,
-        simulation_state="Running" if p.connected else "Stopped",
-        virtual_time=p.virtual_time,
-        step_ns=p.step_ns,
-        sample_period_ns=p.sample_period_ns,
-        connection_id=p.connection_id,
-        schema=_schema_for_peer(),
-    )
+    kwargs: Dict[str, Any] = {
+        "participant": p.participant,
+        "incarnation": p.incarnation,
+        "connected": p.connected,
+        "has_agent": p.has_agent,
+        "simulation_state": "Running" if p.connected else "Stopped",
+        "virtual_time": p.virtual_time,
+        "step_ns": p.step_ns,
+        "sample_period_ns": p.sample_period_ns,
+        "connection_id": p.connection_id,
+        "first_step_origin": p.first_step_origin if p.has_agent else pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
+        "schema": _schema_for_peer(),
+    }
+    if p.has_agent and p.first_step_ns is not None:
+        kwargs["first_step_ns"] = p.first_step_ns
+    return pb.PeerInfo(**kwargs)
 
 
 def _peer_values_pb(p: _PeerState, *, include_snapshot: bool = True, settled: bool = True) -> Any:
@@ -310,6 +316,15 @@ class _PeerControlMockServer:
                     )
                     continue
                 applied_ns = target_now_ns
+                if req_pb.HasField("at_ns") and p.virtual_time and p.step_ns > 0:
+                    start_ns = req_pb.at_ns - 1
+                    origin_ns = p.first_step_ns if p.first_step_ns is not None else 0
+                    if start_ns < origin_ns:
+                        due_ns = origin_ns
+                    else:
+                        due_ns = origin_ns + (((start_ns - origin_ns) // p.step_ns) + 1) * p.step_ns
+                    if due_ns <= target_now_ns:
+                        applied_ns = due_ns
                 for w in by_peer_writes.get(peer_name, ()):
                     val = _proto_value_to_python(w.value)
                     p.delivered_writes.append((w.name, val))
@@ -563,6 +578,27 @@ class _PeerControlMockServer:
                     for p in outer.peers.values():
                         if p.connected and p.sample_ns < new_ns:
                             p.sample_ns = new_ns
+                            p.sequence += 1
+                return outer._time_pb()
+
+            def RunUntil(self, request: Any, context: Any) -> Any:
+                meta = outer._check_run(context)
+                outer._record_call("RunUntil", request.at_ns, meta)
+                with outer._lock:
+                    was_holding = outer.time_box["holding"]
+                    grid = outer.time_box["time_step_ns"]
+                    at_ms = (request.at_ns + 999_999) // 1_000_000
+                    rounded = ((at_ms * 1_000_000 + grid - 1) // grid) * grid
+                    outer.time_box["now_ns"] = rounded
+                    outer.time_box["holding"] = False
+                    outer.time_box["running"] = True
+                    outer.time_box["paused"] = True
+                    outer.time_box["pause_target_ns"] = None
+                    outer.time_box["time_epoch"] += 1
+                    outer._apply_pending_operations_locked(0 if (was_holding and rounded == 0) else rounded)
+                    for p in outer.peers.values():
+                        if p.connected and p.sample_ns < rounded:
+                            p.sample_ns = rounded
                             p.sequence += 1
                 return outer._time_pb()
 
@@ -2585,6 +2621,487 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 invoke()
             self.assertEqual(cl_err.exception.code, grpc.StatusCode.CANCELLED, msg=label)
         self.assertEqual(srv.rpc_names(), [])
+
+    # ------------------------------------------------------------------
+    # PeerInfo.first_step_ns / first_step_origin composite-write planning
+    # ------------------------------------------------------------------
+
+    def test_first_step_wire_parsing_origins_and_offline_purity(self) -> None:
+        """Verify Peer.first_step / first_step_origin decoding (0 vs unobserved ZERO vs UNKNOWN vs
+        UNSPECIFIED, negative wire rejection, unknown enum -> safe 'unspecified') and python -S purity."""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT / "python")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                "import sys, vehicle_sil_control._time_plan as tp; "
+                "from vehicle_sil_control import ms; "
+                "s = tp.PeerScheduleInfo(step=ms(10), first_step=ms(805), first_step_origin='unknown'); "
+                "assert s.first_step == ms(805); "
+                "assert 'grpc' not in sys.modules and 'vehicle_sil_control.client' not in sys.modules",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=scaled(20.0),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+        srv = self._start(
+            peers=[
+                _PeerState(
+                    participant="ObsZero",
+                    connection_id=1,
+                    incarnation="inc-1",
+                    first_step_ns=0,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
+                ),
+                _PeerState(
+                    participant="Obs805",
+                    connection_id=2,
+                    incarnation="inc-2",
+                    first_step_ns=ms(805).ns,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                ),
+                _PeerState(
+                    participant="UnobsZero",
+                    connection_id=3,
+                    incarnation="inc-3",
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
+                ),
+                _PeerState(
+                    participant="UnobsUnknown",
+                    connection_id=4,
+                    incarnation="inc-4",
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                ),
+                _PeerState(
+                    participant="LegacyUnspec",
+                    connection_id=5,
+                    incarnation="inc-5",
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
+                ),
+            ],
+        )
+        with Control.for_current_run(srv.address) as c:
+            by_name = {p.participant: p for p in c.peers()}
+            self.assertEqual((by_name["ObsZero"].first_step, by_name["ObsZero"].first_step_origin), (ms(0), "zero"))
+            self.assertEqual((by_name["Obs805"].first_step, by_name["Obs805"].first_step_origin), (ms(805), "unknown"))
+            self.assertEqual((by_name["UnobsZero"].first_step, by_name["UnobsZero"].first_step_origin), (None, "zero"))
+            self.assertEqual((by_name["UnobsUnknown"].first_step, by_name["UnobsUnknown"].first_step_origin), (None, "unknown"))
+            self.assertEqual((by_name["LegacyUnspec"].first_step, by_name["LegacyUnspec"].first_step_origin), (None, "unspecified"))
+
+            # Negative first_step_ns is rejected as wire anomaly.
+            srv.on_list_peers = lambda _req, _ctx, _s: pb.ListPeersReply(
+                peers=[
+                    pb.PeerInfo(
+                        participant="BadNeg",
+                        incarnation="inc-neg",
+                        connected=True,
+                        has_agent=True,
+                        virtual_time=True,
+                        step_ns=ms(10).ns,
+                        connection_id=6,
+                        first_step_ns=-1,
+                        first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    )
+                ]
+            )
+            with self.assertRaises(ControlError) as neg_err:
+                c.peers()
+            self.assertEqual(neg_err.exception.reason, "invalid-peer")
+
+            # Unknown enum value maps safely to "unspecified" (never guessed as "zero").
+            srv.on_list_peers = lambda _req, _ctx, _s: pb.ListPeersReply(
+                peers=[
+                    pb.PeerInfo(
+                        participant="FutureOrigin",
+                        incarnation="inc-fut",
+                        connected=True,
+                        has_agent=True,
+                        virtual_time=True,
+                        step_ns=ms(10).ns,
+                        connection_id=7,
+                        first_step_origin=99,  # type: ignore[arg-type]
+                    )
+                ]
+            )
+            fut = c.peers()[0]
+            self.assertIsNone(fut.first_step)
+            self.assertEqual(fut.first_step_origin, "unspecified")
+            srv.on_list_peers = None
+
+    def test_first_step_805ms_composite_write_batch_rpc_budget_and_three_paths(self) -> None:
+        """Verify 805ms/10ms/P809 -> 810ms preflight rejection vs 815ms apply, batch unknown-peer
+        preflight rejection, 0 vs max-1 ListPeers budgeting, and free-running/low-level 3-path contract."""
+        srv = self._start(
+            peers=[
+                _PeerState(
+                    participant="Late",
+                    connection_id=1,
+                    incarnation="late-1",
+                    step_ns=ms(10).ns,
+                    first_step_ns=ms(805).ns,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=10,
+                ),
+                _PeerState(
+                    participant="ObsZero",
+                    connection_id=2,
+                    incarnation="zero-1",
+                    step_ns=ms(10).ns,
+                    first_step_ns=0,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
+                    x=20,
+                ),
+                _PeerState(
+                    participant="UnobsZero",
+                    connection_id=3,
+                    incarnation="uzero-1",
+                    step_ns=ms(10).ns,
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_ZERO,
+                    x=30,
+                ),
+                _PeerState(
+                    participant="UnobsUnknown",
+                    connection_id=4,
+                    incarnation="unk-1",
+                    step_ns=ms(10).ns,
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=40,
+                ),
+                _PeerState(
+                    participant="LegacyUnspec",
+                    connection_id=5,
+                    incarnation="leg-1",
+                    step_ns=ms(10).ns,
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNSPECIFIED,
+                    x=50,
+                ),
+            ],
+            initial_time={
+                "available": True,
+                "now_ns": ms(809).ns,
+                "paused": True,
+                "running": True,
+                "ended": False,
+                "holding": False,
+                "time_step_ns": ms(1).ns,
+                "time_epoch": 5,
+            },
+        )
+        with Control.for_current_run(srv.address) as c:
+            # Bind Late, ObsZero, UnobsZero up front.
+            c.peer_handle("Late")
+            c.peer_handle("ObsZero")
+            c.peer_handle("UnobsZero")
+
+            # 1. Late (first_step=805ms, step=10ms) at P=809ms:
+            #    until=810ms -> preflight unreachable-step, 0 ListPeers, 0 WriteBound, 0 RunUntil!
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as unreach:
+                c.write(updates={"Late": {"x": 11}}, until=ms(810))
+            self.assertEqual(
+                (unreach.exception.stage, unreach.exception.outcome, unreach.exception.reason),
+                ("preflight", "not-sent", "unreachable-step"),
+            )
+            self.assertEqual(srv.rpc_names(), ["GetTime"])
+            self.assertEqual(srv.time_box["now_ns"], ms(809).ns)
+
+            #    until=815ms -> 0 ListPeers (steady-state 6 RPCs), applies at exact 815ms!
+            srv.clear_calls()
+            op_815 = c.write(updates={"Late": {"x": 12}}, until=ms(815))
+            self.assertTrue(op_815.ok)
+            self.assertEqual(op_815.target("Late").applied_at, ms(815))
+            self.assertEqual(
+                srv.rpc_names(),
+                ["GetTime", "WriteBound", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"],
+            )
+
+            # Reset time to P=809ms for origin & batch checks.
+            with srv._lock:
+                srv.time_box["now_ns"] = ms(809).ns
+
+            # 2. Observed 0 and unobserved ZERO both allow until=810ms with 0 ListPeers (steady-state).
+            srv.clear_calls()
+            op_zeros = c.write(updates={"ObsZero": {"x": 21}, "UnobsZero": {"x": 31}}, until=ms(810))
+            self.assertTrue(op_zeros.ok)
+            self.assertEqual(op_zeros.target("ObsZero").applied_at, ms(810))
+            self.assertEqual(op_zeros.target("UnobsZero").applied_at, ms(810))
+            self.assertEqual(srv.rpc_count("ListPeers"), 0)
+            # UnobsZero remains unobserved (never silently promoted to SimTime(0)).
+            self.assertIsNone(c._bound_peers["UnobsZero"].first_step)  # type: ignore[union-attr]
+
+            # 3. Batch containing 1 unknown (or legacy unspecified) peer alongside a known peer:
+            #    at most 1 batched ListPeers, then entire batch rejected preflight (0 WriteBound, 0 RunUntil).
+            for unk_name in ("UnobsUnknown", "LegacyUnspec"):
+                with srv._lock:
+                    srv.time_box["now_ns"] = ms(809).ns
+                srv.clear_calls()
+                with self.assertRaises(WriteError, msg=unk_name) as batch_err:
+                    c.write(updates={"Late": {"x": 99}, unk_name: {"x": 99}}, until=ms(820))
+                self.assertEqual(
+                    (batch_err.exception.stage, batch_err.exception.outcome, batch_err.exception.reason),
+                    ("preflight", "not-sent", "first-step-unknown"),
+                    msg=unk_name,
+                )
+                self.assertEqual(batch_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION, msg=unk_name)
+                self.assertEqual(srv.rpc_count("ListPeers"), 1, msg=unk_name)
+                self.assertEqual(srv.rpc_count("WriteBound"), 0, msg=unk_name)
+                self.assertEqual(srv.rpc_count("RunUntil"), 0, msg=unk_name)
+                self.assertEqual(srv.time_box["now_ns"], ms(809).ns, msg=unk_name)
+
+            # 4. Multi-peer batch where BOTH UnobsUnknown and LegacyUnspec need refresh: MAX 1 ListPeers!
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as two_unk:
+                c.write(updates={"UnobsUnknown": {"x": 1}, "LegacyUnspec": {"x": 2}}, until=ms(820))
+            self.assertEqual(two_unk.exception.reason, "first-step-unknown")
+            self.assertEqual(srv.rpc_count("ListPeers"), 1)
+            self.assertEqual(srv.rpc_count("WriteBound"), 0)
+
+            # 5. Low-level submit_write / submit_write_receipt AND free-running write() do NOT require
+            #    first_step and make 0 extra ListPeers for already-bound UnobsUnknown!
+            srv.clear_calls()
+            rec = c.low.submit_write_receipt({"UnobsUnknown": {"x": 41}})
+            self.assertEqual(srv.rpc_count("ListPeers"), 0)
+            self.assertIsNotNone(rec.operation)
+
+            srv.clear_calls()
+            seq = c.low.submit_write({"UnobsUnknown": {"x": 42}})
+            self.assertGreater(seq, 0)
+            self.assertEqual(srv.rpc_count("ListPeers"), 0)
+
+            with srv._lock:
+                srv.time_box["paused"] = False
+            srv.clear_calls()
+            op_free = c.write(updates={"UnobsUnknown": {"x": 43}})
+            self.assertTrue(op_free.ok)
+            self.assertEqual(srv.rpc_count("ListPeers"), 0)
+            self.assertEqual(srv.rpc_names(), ["GetTime", "WriteBound", "WaitOperation"])
+
+    def test_first_step_explicit_targets_unbound_old_handle_and_monotonic_latch(self) -> None:
+        """Requirement ④ + non-rollback: unbound explicit PeerHandle/tuple cannot bypass first_step
+        checks (max 1 ListPeers, _bound_peers unpolluted); stale/disconnected old handles keep atomic
+        server INVALID rejection without misapplying newer generation's first_step; late ListPeers
+        cannot roll back latched first_step or cancel disconnect."""
+        srv = self._start(
+            peers=[
+                _PeerState(
+                    participant="Late",
+                    connection_id=2,
+                    incarnation="late-2",
+                    step_ns=ms(10).ns,
+                    first_step_ns=ms(805).ns,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=10,
+                ),
+                _PeerState(
+                    participant="Unobs",
+                    connection_id=3,
+                    incarnation="unobs-3",
+                    step_ns=ms(10).ns,
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=20,
+                ),
+                _PeerState(
+                    participant="DiscOld",
+                    connection_id=4,
+                    incarnation="disc-4",
+                    connected=False,
+                    step_ns=ms(10).ns,
+                    first_step_ns=None,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=30,
+                ),
+            ],
+            next_conn_id=5,
+            initial_time={
+                "available": True,
+                "now_ns": ms(809).ns,
+                "paused": True,
+                "running": True,
+                "ended": False,
+                "holding": False,
+                "time_step_ns": ms(1).ns,
+                "time_epoch": 5,
+            },
+        )
+        # Obtain handles from another Control in the same run so c_fresh has empty _bound_peers.
+        with Control.for_current_run(srv.address) as c_src:
+            h_late2 = c_src.peer_handle("Late")
+            h_unobs3 = c_src.peer_handle("Unobs")
+            assert c_src.run is not None
+            h_late_old1 = PeerHandle(run=c_src.run, peer="Late", connection_id=1, incarnation="late-1")
+            h_unobs_old1 = PeerHandle(run=c_src.run, peer="Unobs", connection_id=1, incarnation="unobs-1")
+            h_disc4 = PeerHandle(run=c_src.run, peer="DiscOld", connection_id=4, incarnation="disc-4")
+
+        with Control.for_current_run(srv.address) as c_fresh:
+            # 1. Locally unbound explicit PeerHandle AND raw tuple CANNOT bypass 805ms / unknown checks.
+            for label, target_spec in (
+                ("handle", {"Late": h_late2}),
+                ("tuple", {"Late": ("late-2", 2)}),
+            ):
+                srv.clear_calls()
+                with self.assertRaises(WriteError, msg=label) as unreach:
+                    c_fresh.write(updates={"Late": {"x": 11}}, until=ms(810), targets=target_spec)
+                self.assertEqual(
+                    (unreach.exception.stage, unreach.exception.outcome, unreach.exception.reason),
+                    ("preflight", "not-sent", "unreachable-step"),
+                    msg=label,
+                )
+                self.assertEqual(srv.rpc_count("ListPeers"), 1, msg=label)
+                self.assertEqual(srv.rpc_count("WriteBound"), 0, msg=label)
+                self.assertEqual(c_fresh._bound_peers, {}, msg=label)
+
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as unk_exp:
+                c_fresh.write(updates={"Unobs": {"x": 21}}, until=ms(820), targets={"Unobs": h_unobs3})
+            self.assertEqual(
+                (unk_exp.exception.stage, unk_exp.exception.outcome, unk_exp.exception.reason),
+                ("preflight", "not-sent", "first-step-unknown"),
+            )
+            self.assertEqual(srv.rpc_count("ListPeers"), 1)
+            self.assertEqual(srv.rpc_count("WriteBound"), 0)
+
+            # 2. Stale old handles (gen 1 when live server is gen 2/3 with 805ms or UNKNOWN) and
+            #    disconnected old handles keep existing INVALID rejection (0 advance, new gen unaffected).
+            for label, peer_name, old_h, target_until in (
+                ("stale-against-805ms", "Late", h_late_old1, ms(810)),
+                ("stale-against-unknown", "Unobs", h_unobs_old1, ms(810)),
+                ("disconnected-unknown", "DiscOld", h_disc4, ms(810)),
+            ):
+                srv.clear_calls()
+                with self.assertRaises(WriteError, msg=label) as stale_err:
+                    c_fresh.write(updates={peer_name: {"x": 77}}, until=target_until, targets={peer_name: old_h})
+                self.assertEqual(
+                    (stale_err.exception.stage, stale_err.exception.outcome),
+                    ("queued", "reported"),
+                    msg=label,
+                )
+                assert stale_err.exception.operation is not None
+                tr = stale_err.exception.operation.target(peer_name)
+                self.assertEqual((tr.status, tr.applied_writes), ("invalid", 0), msg=label)
+                self.assertEqual(srv.rpc_count("RunUntil"), 0, msg=label)
+                self.assertEqual(srv.time_box["now_ns"], ms(809).ns, msg=label)
+                self.assertEqual(srv.peers[peer_name].delivered_writes, [], msg=label)
+
+            # Reachable until=815ms via unbound explicit handle succeeds and applies at 815ms.
+            op_ok = c_fresh.write(updates={"Late": {"x": 15}}, until=ms(815), targets={"Late": h_late2})
+            self.assertTrue(op_ok.ok)
+            self.assertEqual(op_ok.target("Late").applied_at, ms(815))
+            self.assertEqual(c_fresh._bound_peers, {})
+
+        # 3. Same-name restart via start_peer() -> Pending -> first-step-unknown before latch ->
+        #    1 ListPeers latches 805ms -> 0 ListPeers on subsequent writes -> late ListPeers cannot
+        #    roll back 805ms or cancel disconnect; same-incarnation reconnect invalidates implicit path.
+        with srv._lock:
+            srv.time_box["now_ns"] = ms(809).ns
+            srv.next_gen_seq = 10
+        with Control.for_current_run(srv.address) as c:
+            def _start_unknown(req: Any, _ctx: Any, s: _PeerControlMockServer) -> Any:
+                with s._lock:
+                    cid = s.next_conn_id
+                    s.next_conn_id += 1
+                    inc = f"inc-{s.next_gen_seq}"
+                    s.next_gen_seq += 1
+                    s.peers[req.peer] = _PeerState(
+                        participant=req.peer,
+                        connection_id=cid,
+                        incarnation=inc,
+                        connected=True,
+                        step_ns=ms(10).ns,
+                        first_step_ns=None,
+                        first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                        x=50,
+                        sample_ns=ms(809).ns,
+                    )
+                return pb.StartPeerReply(peer=req.peer, connection_id=cid, incarnation=inc)
+
+            srv.on_start_peer = _start_unknown
+            h_dyn = c.start_peer("Dyn")
+            srv.on_start_peer = None
+
+            # Before first step latched: 1 ListPeers promotes Pending -> Bound(first_step=None, unknown),
+            # fails preflight first-step-unknown with 0 WriteBound / 0 RunUntil.
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as pre_latch:
+                h_dyn.write({"x": 51}, until=ms(815))
+            self.assertEqual(pre_latch.exception.reason, "first-step-unknown")
+            self.assertEqual(srv.rpc_count("ListPeers"), 1)
+            self.assertEqual(srv.rpc_count("WriteBound"), 0)
+
+            # Server latches first_step=805ms on same (conn, inc): 1 ListPeers latches 805ms, rejects 810ms.
+            with srv._lock:
+                srv.peers["Dyn"].first_step_ns = ms(805).ns
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as post_latch_unreach:
+                h_dyn.write({"x": 52}, until=ms(810))
+            self.assertEqual(post_latch_unreach.exception.reason, "unreachable-step")
+            self.assertEqual(srv.rpc_count("ListPeers"), 1)
+            self.assertEqual(srv.rpc_count("WriteBound"), 0)
+
+            # Now first_step=805ms is latched locally -> 0 ListPeers, steady-state 6 RPCs, applies at 815ms!
+            srv.clear_calls()
+            op_dyn = h_dyn.write({"x": 53}, until=ms(815))
+            self.assertTrue(op_dyn.ok)
+            self.assertEqual(op_dyn.target("Dyn").applied_at, ms(815))
+            self.assertEqual(srv.rpc_count("ListPeers"), 0)
+
+            # Late-arriving ListPeers with first_step=None & connected=True after stop_peer() MUST NOT
+            # roll back first_step=805ms or cancel connected=False!
+            self.assertEqual(h_dyn.stop().connection_id, h_dyn.connection_id)
+            stale_lp = pb.ListPeersReply(
+                peers=[
+                    pb.PeerInfo(
+                        participant="Dyn",
+                        incarnation=h_dyn.incarnation,
+                        connected=True,
+                        has_agent=True,
+                        virtual_time=True,
+                        step_ns=ms(10).ns,
+                        sample_period_ns=ms(10).ns,
+                        connection_id=h_dyn.connection_id,
+                        first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                        schema=_schema_for_peer(),
+                    ),
+                    _peer_info_pb(srv.peers["Late"]),
+                ]
+            )
+            srv.on_list_peers = lambda _req, _ctx, _s: stale_lp
+            # values("Late") calls _resolve_and_bind_peers(..., scope_to_targets=False), so stale_lp's
+            # "Dyn" candidate actually flows through _publish_bound_definitions's monotonic merge.
+            self.assertIsNotNone(c.values("Late"))
+            srv.on_list_peers = None
+            bound_dyn = c._bound_peers["Dyn"]
+            self.assertFalse(bound_dyn.peer.connected)  # type: ignore[union-attr]
+            self.assertEqual(bound_dyn.first_step, ms(805))  # type: ignore[union-attr]
+
+            # Same-incarnation reconnect (new connection_id, preserved first_step=805ms) invalidates
+            # implicit Control binding without silent rebind.
+            with srv._lock:
+                srv.peers["Late"] = _PeerState(
+                    participant="Late",
+                    connection_id=99,
+                    incarnation="late-2",
+                    connected=True,
+                    step_ns=ms(10).ns,
+                    first_step_ns=ms(805).ns,
+                    first_step_origin=pb.FIRST_STEP_ORIGIN_UNKNOWN,
+                    x=16,
+                )
+            with self.assertRaises(ControlError) as recon_err:
+                c.values("Late")
+            self.assertEqual(recon_err.exception.reason, "connection-changed")
 
 
 if __name__ == "__main__":

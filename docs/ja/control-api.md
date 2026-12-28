@@ -480,6 +480,11 @@ gRPC では、`ListPeers` と `Watch` の `PeerInfo` の `VariableInfo.availabil
 
 `initial-control-v1` feature を広告するビルドでは、`ListPeers` と `Watch` の `PeerInfo.connection_id` に、エージェント接続時に Hub が採番する非零の接続 ID が入ります（`has_agent` が `false` の SIL Kit 仮行は `0`）。同じ incarnation の再接続でも、再接続ごとに新しい非零の `connection_id` が付与されます。
 
+`PeerInfo` は `ListPeers` と `Watch` の双方で（Python SDK では `Peer.first_step` / `Peer.first_step_origin` として）、incarnation の初回ステップ起点情報も公開します。
+
+- `optional sint64 first_step_ns`（`Peer.first_step: Optional[SimTime]`）: `sequence == 1` の初回サンプル到着時に Hub が 1 回だけ確定する実初回ステップの仮想時刻です（実観測 `0 ns` も明示的に存在付きで送られます）。切断・同世代再接続で維持され、新しい incarnation ではクリアされます。未観測時および `has_agent == false` の仮行では省略されます。初回確定時のみ Hub は `Watch` 購読者へ更新済み `PeerInfo` を配信します（同一 `connection_id`・`incarnation`・`connected` のまま、`sequence >= 2` では重複配信しません）。
+- `FirstStepOrigin first_step_origin`（`Peer.first_step_origin: Literal["unspecified", "zero", "unknown"]`）: `first_step_ns` 未観測時の起点ポリシーです。開始時 Peer 向けの `FIRST_STEP_ORIGIN_ZERO`（`"zero"`、未観測時は仮想時刻 `0` 起点）、途中参加・実行中再起動世代向けの `FIRST_STEP_ORIGIN_UNKNOWN`（`"unknown"`、未観測時に `0` と仮定しない）、および `has_agent == false` 仮行や旧サーバー向けの `FIRST_STEP_ORIGIN_UNSPECIFIED`（`"unspecified"`）があります。実観測 `first_step_ns` は常に `first_step_origin` より優先されます。
+
 `WatchRequest.start_catalog = true` を指定した `Watch` は、Runner の起動ウィンドウが期待制御エージェントを確定した時点（初期保持または Step 0 の前）で、凍結済みの `StartCatalog`（`Update.initial`）を最大 1 回受け取ります。`start_catalog = false` の呼び出し元には `Update.initial` は届きません。各 `StartCatalog.Row` は、確認済みの非零 `connection`（`reason = ""`）または `connection = 0` と正規の失敗理由（`missing`、`not-confirmed`、`incompatible`、`ended`、`cancelled`、`catalog-invalid`）を持ちます。期待対象が空のときは、空の `rows` を持つ `StartCatalog` メッセージ自体が存在する形で届きます。確定後に購読を開始したオプトイン `Watch` も、初回配信の一部として同じ凍結済み `StartCatalog` を 1 回受け取ります。
 
 ### ECU からのイベント（`log()`）
@@ -713,7 +718,7 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 
 | メソッド | 戻り値 | 保証・契約 |
 |---|---|---|
-| `c.write(*, updates, step=None, until=None, timeout=None)` | `Operation` | 通常の検証済み書き込み。全宛先の `applied` を検証し、一時停止／初期保持からの進行時は要求した実停止まで検証します。失敗時は `WriteError` を送出します。 |
+| `c.write(*, updates, step=None, until=None, targets=None, timeout=None)` | `Operation` | 通常の検証済み書き込み。全宛先の `applied` を検証し、一時停止／初期保持からの進行時は要求した実停止まで検証します。開始後の一時停止中に行う複合書き込み（`step`/`until`）では、既知周期（`step > 0`）の仮想時間宛先について、`first_step` が観測済み（実観測 `0 ms` 含む）なら `first_step + k * step`、未観測かつ `first_step_origin == "zero"` なら `k * step` で到達性と適用時刻を計画・検証します。未観測かつ `first_step_origin` が `"unknown"` または `"unspecified"` の宛先が 1 台でも含まれる場合は `WriteError`（`stage="preflight"`・`outcome="not-sent"`・`reason="first-step-unknown"`）、到達不能な場合は `reason="unreachable-step"` で送出前拒否します（バッチ全体で書き込み 0・時間進行 0）。初期保持（`holding=True`、`0 ms` 適用）、自由運転中の `write()`、`low.submit_write*()`、明示的な `low.wait()` は従来契約を維持します。失敗時は `WriteError` を送出します。 |
 | `c.sample(peer, *, at, timeout=None)` | `Sample` | 現在の確定した実停止 `at` における 1 台の厳密採取です（`GetSnapshot` に `settle=True`・`stable_stop=True`。進行や丸めなし、`time_epoch: int`）。 |
 | `c.step_until(predicate, *, peers, step, max_duration, collect=False, timeout=None)` | `StepUntilResult` | 単独進行を前提に一時停止状態から進め、`predicate(snapshot)` が組み込みの `True` を返すか `max_duration` 内に収まる格子歩が残らなくなるまで繰り返します（`settle=True`・`stable_stop=True`、明示的な非空 `peers` が必須）。 |
 | `c.wait_until(peer, predicate, *, after=None, timeout=None)` | `Sample` | 時間命令を送らず `peer` の最新標本をポーリングし（`settle=False`・`stable_stop=False`）、`predicate(values)` が組み込みの `True` を返した `Sample` を返します（`time_epoch=None`）。直前の `Sample` を `after` に渡すと、より新しい標本のみを評価します。 |

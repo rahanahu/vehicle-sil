@@ -18,6 +18,8 @@ from . import __version__
 from ._stubs import pb, rpc
 from ._time_plan import (
     AppliedTimeWindow,
+    FirstStepOriginName,
+    PeerScheduleInfo,
     TimePlan,
     TimePlanError,
     is_initial_hold as _is_initial_hold,
@@ -310,6 +312,8 @@ class Peer:
     step: Optional[SimTime] = None  # fixed virtual-time step size (None: real-time, no agent, or unspecified)
     sample_period: Optional[SimTime] = None  # agent sampling period (SimTime(0): every step; None: no agent)
     connection_id: int = 0  # Hub's non-zero ConnectionId (0 for SIL-Kit-only placeholder rows)
+    first_step: Optional[SimTime] = None  # observed virtual time of actual first step (None if unobserved)
+    first_step_origin: FirstStepOriginName = "unspecified"  # "zero", "unknown", or "unspecified"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -661,6 +665,14 @@ class _BoundPeerDefinition:
     reports_availability: bool
     claimed_by_start: bool = False
 
+    @property
+    def first_step(self) -> Optional[SimTime]:
+        return self.peer.first_step
+
+    @property
+    def first_step_origin(self) -> FirstStepOriginName:
+        return self.peer.first_step_origin
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _InvalidatedPeer:
@@ -750,9 +762,32 @@ def _variable(v) -> Variable:
     )
 
 
+_FIRST_STEP_ORIGIN_NAMES: Mapping[int, FirstStepOriginName] = MappingProxyType({
+    int(getattr(pb, "FIRST_STEP_ORIGIN_UNSPECIFIED", 0)): "unspecified",
+    int(getattr(pb, "FIRST_STEP_ORIGIN_ZERO", 1)): "zero",
+    int(getattr(pb, "FIRST_STEP_ORIGIN_UNKNOWN", 2)): "unknown",
+})
+
+
 def _peer(p) -> Peer:
     step = SimTime(p.step_ns) if p.step_ns > 0 else None
     sample_period = SimTime(p.sample_period_ns) if p.has_agent else None
+    first_step: Optional[SimTime] = None
+    has_first_step_field = hasattr(p, "HasField") and (
+        getattr(p, "DESCRIPTOR", None) is None
+        or "first_step_ns" in p.DESCRIPTOR.fields_by_name
+    )
+    if has_first_step_field and p.HasField("first_step_ns"):
+        raw_first_step_ns = int(p.first_step_ns)
+        if raw_first_step_ns < 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"invalid peer definition: peer {p.participant!r} has negative first_step_ns={raw_first_step_ns}",
+                reason="invalid-peer",
+            )
+        first_step = SimTime(raw_first_step_ns)
+    raw_origin = int(getattr(p, "first_step_origin", 0))
+    first_step_origin: FirstStepOriginName = _FIRST_STEP_ORIGIN_NAMES.get(raw_origin, "unspecified")
     return Peer(
         p.participant,
         p.incarnation,
@@ -764,6 +799,8 @@ def _peer(p) -> Peer:
         step,
         sample_period,
         int(getattr(p, "connection_id", 0)),
+        first_step,
+        first_step_origin,
     )
 
 
@@ -796,6 +833,72 @@ def _freeze_peer(p: Peer) -> Peer:
         step=p.step,
         sample_period=p.sample_period,
         connection_id=p.connection_id,
+        first_step=p.first_step,
+        first_step_origin=p.first_step_origin,
+    )
+
+
+def _peer_schedule_from_peer(peer: Peer) -> PeerScheduleInfo:
+    if not peer.virtual_time:
+        return PeerScheduleInfo()
+    return PeerScheduleInfo(
+        step=peer.step,
+        first_step=peer.first_step,
+        first_step_origin=peer.first_step_origin,
+    )
+
+
+def _needs_schedule_refresh(entry: Optional[_PeerBindingEntry]) -> bool:
+    if isinstance(entry, _PendingPeerGeneration):
+        return True
+    if isinstance(entry, _BoundPeerDefinition):
+        return (
+            entry.peer.virtual_time
+            and entry.peer.step is not None
+            and entry.peer.step.ns > 0
+            and entry.peer.first_step is None
+            and entry.peer.first_step_origin != "zero"
+        )
+    return False
+
+
+def _merge_bound_peer_monotonically(
+    existing: _BoundPeerDefinition,
+    *,
+    connected: bool,
+    first_step: Optional[SimTime],
+    first_step_origin: FirstStepOriginName,
+) -> _BoundPeerDefinition:
+    """Monotonically merge same-generation `(connected, first_step, first_step_origin)` onto `existing`.
+
+    `connected` transitions only `True -> False`, `first_step` transitions only `None -> Some(t)`,
+    and `first_step_origin` upgrades only from `"unspecified"` to a specific origin.
+    """
+    new_connected = existing.peer.connected and connected
+    new_first_step = (
+        first_step
+        if existing.peer.first_step is None and first_step is not None
+        else existing.peer.first_step
+    )
+    new_origin = (
+        first_step_origin
+        if existing.peer.first_step_origin == "unspecified" and first_step_origin != "unspecified"
+        else existing.peer.first_step_origin
+    )
+    if (
+        new_connected == existing.peer.connected
+        and new_first_step == existing.peer.first_step
+        and new_origin == existing.peer.first_step_origin
+    ):
+        return existing
+    return dataclasses.replace(
+        existing,
+        peer=dataclasses.replace(
+            existing.peer,
+            connected=new_connected,
+            first_step=new_first_step,
+            first_step_origin=new_origin,
+        ),
     )
 
 
@@ -1161,6 +1264,8 @@ def _resolve_wait_until(until: str) -> int:
 def _time_plan_error_code(reason: str) -> grpc.StatusCode:
     if reason == "out-of-range":
         return grpc.StatusCode.INVALID_ARGUMENT
+    if reason == "first-step-unknown":
+        return grpc.StatusCode.FAILED_PRECONDITION
     return grpc.StatusCode.FAILED_PRECONDITION
 
 
@@ -2650,12 +2755,14 @@ class Control:
                     if first_error is None:
                         first_error = inv.to_error()
                     continue
-                if existing.peer.connected and not cand.peer.connected:
-                    self._bound_peers[name] = (
-                        dataclasses.replace(cand, claimed_by_start=True)
-                        if existing.claimed_by_start
-                        else cand
-                    )
+                merged = _merge_bound_peer_monotonically(
+                    existing,
+                    connected=cand.peer.connected,
+                    first_step=cand.peer.first_step,
+                    first_step_origin=cand.peer.first_step_origin,
+                )
+                if merged is not existing:
+                    self._bound_peers[name] = merged
             for name in no_agent_rows:
                 existing = self._bound_peers.get(name)
                 if existing is None:
@@ -4169,6 +4276,121 @@ class Control:
             ) from err
         return op
 
+    def _lookup_explicit_target_schedules(
+        self,
+        lookup_targets: Mapping[str, Tuple[str, int]],
+        *,
+        deadline: Optional[float],
+        label: str,
+    ) -> Dict[str, PeerScheduleInfo]:
+        """Fetch live `PeerInfo` once via `ListPeers` (outside `_defs_lock`) for explicit composite-write
+        targets whose local schedule/first_step is missing or undetermined.
+
+        Matches strictly on exact `(incarnation, connection_id)` so a newer server generation's
+        `first_step`/`step` is never applied to a stale old handle, disconnected old handles pass
+        through to atomic server `INVALID` rejection, and unrelated/unbound `_bound_peers` entries
+        are never silently bound or invalidated.
+        """
+        rem = _remaining_from_deadline(deadline, label=label)
+        reply = self._invoke(self._stub.ListPeers, pb.ListPeersRequest(), timeout=rem)
+        self._ensure_open()
+
+        seen_names: set[str] = set()
+        schedules: Dict[str, PeerScheduleInfo] = {name: PeerScheduleInfo() for name in lookup_targets}
+        matched_live: Dict[str, Tuple[Any, Peer]] = {}
+
+        for raw_p in reply.peers:
+            name = raw_p.participant
+            if not name:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "ListPeers returned a PeerInfo with an empty participant name",
+                    reason="invalid-peer",
+                )
+            if name in seen_names:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"ListPeers returned duplicate participant {name!r}",
+                    reason="invalid-peer",
+                )
+            seen_names.add(name)
+            expected = lookup_targets.get(name)
+            if expected is None:
+                continue
+            target_inc, target_conn = expected
+            if (
+                not bool(raw_p.has_agent)
+                or int(getattr(raw_p, "connection_id", 0)) != target_conn
+                or raw_p.incarnation != target_inc
+            ):
+                # Mismatched or absent generation: do not apply a newer generation's schedule to an
+                # old explicit handle (let server settle TARGET_STATUS_INVALID atomically).
+                continue
+            if raw_p.step_ns < 0:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"invalid peer definition: peer {name!r} has negative step_ns={raw_p.step_ns}",
+                    reason="invalid-peer",
+                )
+            peer_obj = _peer(raw_p)
+            if not peer_obj.connected:
+                # Already disconnected old handle: let server settle TARGET_STATUS_INVALID atomically.
+                continue
+            schedules[name] = _peer_schedule_from_peer(peer_obj)
+            matched_live[name] = (raw_p, peer_obj)
+
+        if matched_live:
+            with self._acquire_defs_lock(deadline, label=label):
+                for name, (raw_p, peer_obj) in matched_live.items():
+                    existing = self._bound_peers.get(name)
+                    if (
+                        isinstance(existing, _BoundPeerDefinition)
+                        and existing.connection_id == peer_obj.connection_id
+                        and existing.incarnation == peer_obj.incarnation
+                    ):
+                        merged = _merge_bound_peer_monotonically(
+                            existing,
+                            connected=peer_obj.connected,
+                            first_step=peer_obj.first_step,
+                            first_step_origin=peer_obj.first_step_origin,
+                        )
+                        if merged is not existing:
+                            self._bound_peers[name] = merged
+                        if not merged.peer.connected:
+                            schedules[name] = PeerScheduleInfo()
+                        else:
+                            schedules[name] = _peer_schedule_from_peer(merged.peer)
+                    elif (
+                        isinstance(existing, _PendingPeerGeneration)
+                        and existing.connection_id == peer_obj.connection_id
+                        and existing.incarnation == peer_obj.incarnation
+                    ):
+                        cand = _make_bound_definition(raw_p)
+                        stopped = self._stopped_peer_generations.get(name)
+                        stopped_same = (
+                            stopped is not None
+                            and stopped[0] == cand.connection_id
+                            and (not stopped[1] or stopped[1] == cand.incarnation)
+                        )
+                        is_disconnected = (not existing.connected) or stopped_same
+                        promoted = dataclasses.replace(
+                            cand,
+                            claimed_by_start=True,
+                            peer=(
+                                dataclasses.replace(cand.peer, connected=False)
+                                if (is_disconnected and cand.peer.connected)
+                                else cand.peer
+                            ),
+                        )
+                        self._bound_peers[name] = promoted
+                        self._checked_no_agent.discard(name)
+                        if not promoted.peer.connected:
+                            schedules[name] = PeerScheduleInfo()
+                        else:
+                            schedules[name] = _peer_schedule_from_peer(promoted.peer)
+        _remaining_from_deadline(deadline, label=label)
+        return schedules
+
     def _resolve_write_targets(
         self,
         target_peers: Sequence[str],
@@ -4177,17 +4399,24 @@ class Control:
         deadline: Optional[float],
         check_connected: bool = True,
         allow_unbound: bool = False,
-    ) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, Optional[SimTime]]]:
-        """Resolve per-peer write target bindings `(incarnation, connection_id)` and known peer step sizes.
+        need_schedule: bool = False,
+    ) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, PeerScheduleInfo]]:
+        """Resolve per-peer write target bindings `(incarnation, connection_id)` and scheduling metadata.
 
-        When `explicit_targets` is supplied, uses those exact caller-captured bindings without
-        consulting or mutating `_bound_peers`. Otherwise reuses bound peer definitions (0 ListPeers
-        on a prepared Control; resolves unbound peers once via ListPeers, never silently rebinding
-        an already-bound peer to a newer generation/connection).
+        When `explicit_targets` is supplied, preserves those exact caller-captured bindings without
+        silently binding or invalidating `_bound_peers`; for composite writes (`need_schedule=True`),
+        performs at most one `ListPeers` lookup for any target whose live schedule/`first_step` is
+        not already known locally (while letting proven stale/disconnected old handles flow to
+        atomic server `INVALID` rejection without misapplying a newer generation's `first_step`).
+        Otherwise reuses bound peer definitions (0 `ListPeers` when already bound and schedule-ready;
+        at most 1 batched `ListPeers` for missing, pending, or unobserved-origin peers).
         """
         if explicit_targets is not None:
+            if not need_schedule:
+                return dict(explicit_targets), {}
+            peer_schedules: Dict[str, PeerScheduleInfo] = {}
+            lookup_targets: Dict[str, Tuple[str, int]] = {}
             with self._acquire_defs_lock(deadline, label="write"):
-                peer_steps: Dict[str, Optional[SimTime]] = {}
                 for name in target_peers:
                     inc, conn = explicit_targets[name]
                     entry = self._bound_peers.get(name)
@@ -4195,25 +4424,56 @@ class Control:
                         isinstance(entry, _BoundPeerDefinition)
                         and entry.incarnation == inc
                         and entry.connection_id == conn
-                        and entry.peer.virtual_time
                     ):
-                        peer_steps[name] = entry.peer.step
+                        if not entry.peer.connected:
+                            peer_schedules[name] = PeerScheduleInfo()
+                        elif not _needs_schedule_refresh(entry):
+                            peer_schedules[name] = _peer_schedule_from_peer(entry.peer)
+                        else:
+                            lookup_targets[name] = (inc, conn)
+                    elif (
+                        isinstance(entry, _PendingPeerGeneration)
+                        and entry.incarnation == inc
+                        and entry.connection_id == conn
+                    ):
+                        if not entry.connected:
+                            peer_schedules[name] = PeerScheduleInfo()
+                        else:
+                            lookup_targets[name] = (inc, conn)
+                    elif isinstance(entry, (_BoundPeerDefinition, _PendingPeerGeneration)) and (
+                        conn < entry.connection_id
+                        or (conn == entry.connection_id and inc != entry.incarnation)
+                    ):
+                        # Locally proven older/mismatched handle: keep 0 extra ListPeers and let
+                        # server settle TARGET_STATUS_INVALID without applying newer gen's schedule.
+                        peer_schedules[name] = PeerScheduleInfo()
                     else:
-                        peer_steps[name] = None
-                return dict(explicit_targets), peer_steps
+                        # Unbound locally, invalidated, or newer than local cache: inspect server
+                        # once so live explicit targets cannot bypass step/first_step checks.
+                        lookup_targets[name] = (inc, conn)
+            if lookup_targets:
+                peer_schedules.update(
+                    self._lookup_explicit_target_schedules(
+                        lookup_targets,
+                        deadline=deadline,
+                        label="write",
+                    )
+                )
+            return dict(explicit_targets), peer_schedules
 
         with self._acquire_defs_lock(deadline, label="write"):
             self._check_not_invalidated_locked(target_peers)
             if check_connected:
                 self._check_write_targets_connected_locked(target_peers)
-            missing = [
+            to_fetch = [
                 name
                 for name in target_peers
-                if name not in self._bound_peers and name not in self._checked_no_agent
+                if (name not in self._bound_peers and name not in self._checked_no_agent)
+                or (need_schedule and _needs_schedule_refresh(self._bound_peers.get(name)))
             ]
-        if missing:
+        if to_fetch:
             self._resolve_and_bind_peers(
-                missing,
+                to_fetch,
                 deadline=deadline,
                 label="write",
             )
@@ -4222,25 +4482,31 @@ class Control:
             if check_connected:
                 self._check_write_targets_connected_locked(target_peers)
             resolved_targets: Dict[str, Tuple[str, int]] = {}
-            peer_steps = {}
+            peer_schedules = {}
             for name in target_peers:
                 entry = self._bound_peers.get(name)
                 if isinstance(entry, _BoundPeerDefinition):
                     resolved_targets[name] = (entry.incarnation, entry.connection_id)
-                    peer_steps[name] = entry.peer.step if entry.peer.virtual_time else None
+                    peer_schedules[name] = _peer_schedule_from_peer(entry.peer)
                 elif isinstance(entry, _PendingPeerGeneration):
+                    if need_schedule:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"target peer {name!r} has no PeerInfo definition in ListPeers",
+                            reason="peer-unbound",
+                        )
                     resolved_targets[name] = (entry.incarnation, entry.connection_id)
-                    peer_steps[name] = None
+                    peer_schedules[name] = PeerScheduleInfo()
                 else:
                     if allow_unbound:
-                        peer_steps[name] = None
+                        peer_schedules[name] = PeerScheduleInfo()
                         continue
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"target peer {name!r} has no bound agent connection in this run",
                         reason="peer-unbound",
                     )
-            return resolved_targets, peer_steps
+            return resolved_targets, peer_schedules
 
     def write(
         self,
@@ -4301,14 +4567,16 @@ class Control:
             if handle_targets:
                 self._check_peer_handle_runs(handle_targets)
             self._require_bound_write_feature()
-            resolved_targets, bound_peer_steps = self._resolve_write_targets(
+            is_composite = step_t is not None or until_t is not None
+            resolved_targets, bound_peer_schedules = self._resolve_write_targets(
                 target_peers,
                 explicit_targets=explicit_targets,
                 deadline=deadline,
                 check_connected=(explicit_targets is None),
+                need_schedule=is_composite,
             )
-            peer_steps: Mapping[str, Optional[SimTime]] = (
-                bound_peer_steps if (step_t is not None or until_t is not None) else {}
+            peer_schedules: Mapping[str, PeerScheduleInfo] = (
+                bound_peer_schedules if is_composite else MappingProxyType({})
             )
             rem = self._prepare_rpc(
                 deadline=deadline,
@@ -4318,9 +4586,9 @@ class Control:
             )
             start_time = _time(self._invoke(self._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
             if step_t is not None:
-                plan = _plan_step(start_time, step_t, composite=True, peer_steps=peer_steps)
+                plan = _plan_step(start_time, step_t, composite=True, peer_schedules=peer_schedules)
             elif until_t is not None:
-                plan = _plan_run_until(start_time, until_t, composite=True, peer_steps=peer_steps)
+                plan = _plan_run_until(start_time, until_t, composite=True, peer_schedules=peer_schedules)
             else:
                 plan = _plan_running_write(start_time)
         except TimePlanError as err:
