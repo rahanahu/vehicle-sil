@@ -15,6 +15,7 @@ import {
   readPeerStopResponse,
 } from './protocol';
 import { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-state';
+import { runOutcome } from './session-state';
 import {
   ANSWER_MS,
   alreadyRunning,
@@ -1386,6 +1387,230 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     await expect(pOldAfterNull).rejects.toMatchObject({ code: 'peer-stop-timeout' });
     expect(stubTracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
     stubTracker.close();
+  });
+
+  it('clears in-flight Start/Stop when resync hello reports an ended or crashed session while another screen is starting the next run, and classifies 503 peer-op-busy mutated:false as refused without loosening ambiguous 503s', async () => {
+    // 1. Both Start and Stop: same-run resync -> hello reports old session ended (or crashed) while
+    //    allowed.start.reason === 'starting' makes front.status { run: 'starting', target: null }.
+    //    Old in-flight op must clear immediately, late 409 mutated:true must NOT leave a stale diagnostic,
+    //    and once the new run arrives, the next legitimate operation works cleanly.
+    for (const stop of [false, true]) {
+      for (const endKind of ['ended', 'crashed'] as const) {
+        const rig = await h.running();
+        const low = tryGetLowClient(rig.front)!;
+        await rig.deliver(
+          makePeersVars(
+            stop
+              ? [{ name: 'Brake', connected: true, incarnation: 'orig', connection_id: 164 }]
+              : [{ name: 'Brake', connected: false }],
+          ),
+        );
+        const tracker = createPeerOpTracker(rig.front);
+        const target1 = rig.front.status.get().target!;
+        const pending = stop
+          ? tracker.stop('Brake', target1, { incarnation: 'orig', connection_id: 164 })
+          : tracker.start('Brake', target1);
+        const req = rig.http.expectOne(stop ? 'api/runs/1/peers/stop' : 'api/runs/1/peers/start');
+
+        const startingRefusal = refusal('starting', 'a run is starting');
+        const nextAllowed = serverAllowed(2, startingRefusal, startingRefusal, startingRefusal);
+        const endedSession = summary({
+          state: endKind === 'ended' ? 'ended' : 'crashed',
+          phase: 'ended',
+          allowed: nextAllowed,
+          launcher: {
+            ...summary().launcher,
+            running: false,
+            process_alive: false,
+            exit_code: endKind === 'ended' ? 0 : 1,
+          },
+          result:
+            endKind === 'ended'
+              ? {
+                  end: 'stopped',
+                  result: 'stopped',
+                  ok: true,
+                  message: 'stopped',
+                  scenario: null,
+                }
+              : null,
+        });
+
+        await rig.deliver({ type: 'resync', message: 'slow-client' });
+        await rig.deliver(
+          helloMsg({
+            session: endedSession,
+            allowed: nextAllowed,
+            replay: { after_stream_seq: null },
+          }),
+        );
+        await rig.deliver({ type: 'synced', run_id: '1', last_seq: 50 });
+
+        expect(rig.front.status.get()).toMatchObject({
+          link: 'online',
+          run: 'starting',
+          target: null,
+        });
+        expect(runOutcome(low.session.session.get()!)).toBe(endKind);
+        expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+        req.flush(
+          {
+            error: {
+              code: stop ? 'peer-stop-cancelled' : 'peer-start-cancelled',
+              message: 'cancelled after run end',
+              detail: { mutated: true },
+            },
+          },
+          { status: 409, statusText: 'Conflict' },
+        );
+        await expect(pending).rejects.toMatchObject({
+          code: stop ? 'peer-stop-cancelled' : 'peer-start-cancelled',
+          outcome: 'unknown',
+        });
+        expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+
+        // Once the new run ('2') arrives, the next legitimate operation dispatches cleanly.
+        await rig.deliver({
+          type: 'session',
+          session: summary({ launcher_state: stateEvent(2) }, '2'),
+        });
+        const target2 = rig.front.status.get().target!;
+        expect(target2).toEqual({ instance: 'x', run_id: '2' });
+        const run2Start = tracker.start('Brake', target2);
+        rig.http.expectOne('api/runs/2/peers/start').flush({
+          instance: 'x',
+          run_id: '2',
+          peer: 'Brake',
+          connection_id: 200,
+          incarnation: 'run2-inc',
+        });
+        await run2Start;
+        expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+        rig.http.verify();
+        tracker.close();
+        rig.front.close();
+      }
+    }
+
+    // 2. 503 peer-op-busy classification boundary on both Start and Stop:
+    //    - 503 peer-op-busy with detail.mutated: false -> refused (0 auto-retries)
+    //    - 503 peer-op-busy with detail.mutated: true -> unknown
+    //    - 503 peer-op-busy without detail.mutated: false -> unknown
+    //    - unrelated 503 with detail.mutated: false -> unknown
+    for (const stop of [false, true]) {
+      const rig = await h.running();
+      await rig.deliver(
+        makePeersVars(
+          stop
+            ? [{ name: 'Brake', connected: true, incarnation: 'orig', connection_id: 164 }]
+            : [{ name: 'Brake', connected: false }],
+        ),
+      );
+      const tracker = createPeerOpTracker(rig.front);
+      const target = rig.front.status.get().target!;
+      const path = stop ? 'api/runs/1/peers/stop' : 'api/runs/1/peers/start';
+      const invoke = () =>
+        stop
+          ? tracker.stop('Brake', target, { incarnation: 'orig', connection_id: 164 })
+          : tracker.start('Brake', target);
+
+      const pRefused = invoke();
+      rig.http.expectOne(path).flush(
+        {
+          error: {
+            code: 'peer-op-busy',
+            message: 'another peer operation is in progress',
+            detail: { mutated: false },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      await expect(pRefused).rejects.toMatchObject({ code: 'peer-op-busy', outcome: 'refused' });
+      expect(tracker.get('Brake')).toEqual({
+        phase: 'idle',
+        busy: false,
+        problem: {
+          code: 'peer-op-busy',
+          message: 'another peer operation is in progress',
+          outcome: 'refused',
+        },
+      });
+      rig.http.verify();
+
+      const pMutatedTrue = invoke();
+      rig.http.expectOne(path).flush(
+        {
+          error: {
+            code: 'peer-op-busy',
+            message: 'ambiguous busy',
+            detail: { mutated: true },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      await expect(pMutatedTrue).rejects.toMatchObject({
+        code: 'peer-op-busy',
+        outcome: 'unknown',
+      });
+      expect(tracker.get('Brake').problem?.outcome).toBe('unknown');
+
+      const pNoDetail = invoke();
+      rig.http.expectOne(path).flush(
+        {
+          error: {
+            code: 'peer-op-busy',
+            message: 'busy without detail',
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      await expect(pNoDetail).rejects.toMatchObject({ code: 'peer-op-busy', outcome: 'unknown' });
+      expect(tracker.get('Brake').problem?.outcome).toBe('unknown');
+
+      const pOther503 = invoke();
+      rig.http.expectOne(path).flush(
+        {
+          error: {
+            code: 'service-unavailable',
+            message: 'generic 503',
+            detail: { mutated: false },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      await expect(pOther503).rejects.toMatchObject({
+        code: 'service-unavailable',
+        outcome: 'unknown',
+      });
+      expect(tracker.get('Brake').problem?.outcome).toBe('unknown');
+
+      // Next legitimate operation clears the prior diagnostic and succeeds.
+      const pOk = invoke();
+      rig.http.expectOne(path).flush(
+        stop
+          ? {
+              instance: 'x',
+              run_id: '1',
+              peer: 'Brake',
+              connection_id: 164,
+              incarnation: 'orig',
+              forced: false,
+            }
+          : {
+              instance: 'x',
+              run_id: '1',
+              peer: 'Brake',
+              connection_id: 165,
+              incarnation: 'new',
+            },
+      );
+      await pOk;
+      expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+      rig.http.verify();
+      tracker.close();
+      rig.front.close();
+    }
   });
 
   it('parses explicit initial inputs strictly', () => {

@@ -11,6 +11,7 @@ import {
   type PeerStopResult,
 } from './front-types';
 import { sameRunTarget, type RunTarget } from './session';
+import { runOutcome } from './session-state';
 import type { WriteValue } from './variable-state';
 import { copyWriteTargetRef, type WriteTargetRef } from './variables';
 
@@ -160,8 +161,15 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
   const currentRunTarget = (): RunTarget | null =>
     low?.session.currentTarget() ?? front.status.get().target;
   const currentSwitchSeq = (): number | null => (low ? low.session.runSwitchSeq() : null);
+  const isCurrentRunActive = (): boolean => {
+    const session = low?.session.session.get() ?? null;
+    if (session !== null && runOutcome(session) !== 'running') {
+      return false;
+    }
+    return isRunActiveState(front.status.get().run);
+  };
 
-  let lastObservedTarget: RunTarget | null = isRunActiveState(front.status.get().run)
+  let lastObservedTarget: RunTarget | null = isCurrentRunActive()
     ? copyRunTarget(currentRunTarget())
     : null;
   let lastObservedSwitchSeq: number | null = currentSwitchSeq();
@@ -187,10 +195,9 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
 
   const reconcile = (): void => {
     if (closed) return;
-    const status = front.status.get();
     const target = currentRunTarget();
     const switchSeq = currentSwitchSeq();
-    const active = isRunActiveState(status.run);
+    const active = isCurrentRunActive();
 
     const switchSeqChanged =
       switchSeq !== null && lastObservedSwitchSeq !== null && switchSeq !== lastObservedSwitchSeq;
@@ -258,7 +265,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       if (existing && existing.phase !== 'idle') return null;
 
       const targetCopy: RunTarget = { instance: target.instance, run_id: target.run_id };
-      if (lastObservedTarget === null && isRunActiveState(front.status.get().run)) {
+      if (lastObservedTarget === null && isCurrentRunActive()) {
         lastObservedTarget = { instance: targetCopy.instance, run_id: targetCopy.run_id };
       }
 
@@ -306,7 +313,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
 
       const targetCopy: RunTarget = { instance: target.instance, run_id: target.run_id };
       const pinnedPeer = copyWriteTargetRef(peerTarget);
-      if (lastObservedTarget === null && isRunActiveState(front.status.get().run)) {
+      if (lastObservedTarget === null && isCurrentRunActive()) {
         lastObservedTarget = { instance: targetCopy.instance, run_id: targetCopy.run_id };
       }
 

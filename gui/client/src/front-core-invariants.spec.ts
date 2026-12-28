@@ -889,6 +889,46 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         outcome: 'unknown',
       });
 
+      const err503PeerOpBusyRefused = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: { code: 'peer-op-busy', message: 'busy', detail: { mutated: false } },
+        }),
+      );
+      expect(err503PeerOpBusyRefused).toMatchObject({
+        code: 'peer-op-busy',
+        outcome: 'refused',
+      });
+
+      const err503PeerOpBusyMutated = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: { code: 'peer-op-busy', message: 'busy', detail: { mutated: true } },
+        }),
+      );
+      expect(err503PeerOpBusyMutated).toMatchObject({
+        code: 'peer-op-busy',
+        outcome: 'unknown',
+      });
+
+      const err503PeerOpBusyNoDetail = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: { code: 'peer-op-busy', message: 'busy' },
+        }),
+      );
+      expect(err503PeerOpBusyNoDetail).toMatchObject({
+        code: 'peer-op-busy',
+        outcome: 'unknown',
+      });
+
+      const err503GenericMutatedFalse = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: { code: 'service-unavailable', message: 'down', detail: { mutated: false } },
+        }),
+      );
+      expect(err503GenericMutatedFalse).toMatchObject({
+        code: 'service-unavailable',
+        outcome: 'unknown',
+      });
+
       const err503WriteBusyNullMutated = actionError(
         HttpError.from(503, 'Service Unavailable', {
           error: { code: 'write-busy', message: 'busy', detail: { mutated: null } },

@@ -1,7 +1,13 @@
 // Browser unit tests for `<vsil-peer-controls>` and press-time peer identity pinning across
 // same-name peer restarts on `<vsil-peer-controls>`, `<vsil-write>`, `<vsil-switch>`, `<vsil-select>`, and `<vsil-number>`.
-import { ActionError, type PeerStartResult, type PeerStopResult } from '../index';
-import { fakeFront, ok, refused, viewOf } from './fake-front';
+import {
+  ActionError,
+  type PeerStartResult,
+  type PeerStopResult,
+  type VariablePeer,
+} from '../index';
+import { fakeFront, ok, refused, viewOf, type FakeFront } from './fake-front';
+import { snapshotPeerTarget } from './target-pin';
 import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import './index';
@@ -14,6 +20,21 @@ function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+function setLivePeers(front: FakeFront, peers: readonly VariablePeer[], run_id = '1'): void {
+  const copy = [...peers];
+  front.cells.peers.set(copy);
+  front.cells.variablesState.set({
+    run_id,
+    status: 'ready',
+    reason: null,
+    initial: { state: 'ready' },
+    peers: copy,
+    availability: new Map(),
+    peers_omitted: 0,
+    variables_omitted: 0,
+  });
 }
 
 afterEach(() => {
@@ -29,7 +50,7 @@ describe('<vsil-peer-controls>', () => {
       run_id: '1',
       target: { instance: 'inst-1', run_id: '1' },
     });
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: true,
@@ -48,10 +69,14 @@ describe('<vsil-peer-controls>', () => {
     const btn = el.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
     expect(btn.textContent).toBe('Stop');
     expect(btn.disabled).toBe(false);
+    expect(snapshotPeerTarget(front, 'Brake')).toEqual({
+      incarnation: 'inc-1',
+      connection_id: 2,
+    });
 
     // 1. Mouse press held across restart (inc-1 -> inc-2) -> release must NOT stop inc-2.
     btn.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }));
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: true,
@@ -62,6 +87,10 @@ describe('<vsil-peer-controls>', () => {
       },
     ]);
     await settle();
+    expect(snapshotPeerTarget(front, 'Brake')).toEqual({
+      incarnation: 'inc-2',
+      connection_id: 5,
+    });
     btn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
     );
@@ -70,7 +99,7 @@ describe('<vsil-peer-controls>', () => {
 
     // 2. Space key held across restart (inc-2 -> inc-3) -> release must NOT stop inc-3.
     btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: true,
@@ -81,6 +110,10 @@ describe('<vsil-peer-controls>', () => {
       },
     ]);
     await settle();
+    expect(snapshotPeerTarget(front, 'Brake')).toEqual({
+      incarnation: 'inc-3',
+      connection_id: 7,
+    });
     btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
     btn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
     await settle();
@@ -107,7 +140,7 @@ describe('<vsil-peer-controls>', () => {
       run_id: '1',
       target: { instance: 'inst-1', run_id: '1' },
     });
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: false,
@@ -128,6 +161,8 @@ describe('<vsil-peer-controls>', () => {
     const btn = el.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
     const modeSelect = el.querySelector<HTMLSelectElement>('select.vsil-peer-mode')!;
     const explicitInput = el.querySelector<HTMLInputElement>('input.vsil-peer-inputs')!;
+    expect(btn.textContent).toBe('Start');
+    expect(btn.disabled).toBe(false);
 
     // Choose 'keep' mode and click twice rapidly.
     modeSelect.value = 'keep';
@@ -169,7 +204,7 @@ describe('<vsil-peer-controls>', () => {
     expect(el.querySelector('.vsil-note')!.textContent).toContain('peer Brake is already active');
 
     // WS peer update confirms connection -> button switches to Stop and enables.
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: true,
@@ -182,6 +217,10 @@ describe('<vsil-peer-controls>', () => {
     await settle();
     expect(btn.disabled).toBe(false);
     expect(btn.textContent).toBe('Stop');
+    expect(snapshotPeerTarget(front, 'Brake')).toEqual({
+      incarnation: 'inc-2',
+      connection_id: 4,
+    });
 
     // Symmetric Stop: double-click suppressed while in flight, re-enabled on HTTP 200.
     const stopDef = deferred<PeerStopResult>();
@@ -190,6 +229,10 @@ describe('<vsil-peer-controls>', () => {
     btn.click();
     await settle();
     expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
+    expect(front.spies.stopPeer).toHaveBeenCalledWith('Brake', {
+      target: { instance: 'inst-1', run_id: '1' },
+      peerTarget: { incarnation: 'inc-2', connection_id: 4 },
+    });
     expect(btn.disabled).toBe(true);
     expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Stopping…');
     stopDef.resolve({
@@ -219,9 +262,7 @@ describe('<vsil-peer-controls>', () => {
 
     // Exit scenario, stop peer, verify explicit mode + invalid syntax rejection (0 HTTP).
     front.cells.controls.patch({ write: ok(), stop: ok() });
-    front.cells.peers.set([
-      { name: 'Brake', connected: false, step0_eligible: true, variables: [] },
-    ]);
+    setLivePeers(front, [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }]);
     await settle();
 
     modeSelect.value = 'explicit';
@@ -272,7 +313,7 @@ describe('<vsil-peer-controls>', () => {
       run_id: '1',
       target: { instance: 'inst-1', run_id: '1' },
     });
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: true,
@@ -297,6 +338,12 @@ describe('<vsil-peer-controls>', () => {
 
     const writeBtn = writeEl.querySelector('button')!;
     const switchBtn = switchEl.querySelector('button')!;
+    expect(writeBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(switchBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(snapshotPeerTarget(front, 'Brake')).toEqual({
+      incarnation: 'inc-1',
+      connection_id: 2,
+    });
 
     // Hold press on <vsil-write> and <vsil-switch>, restart Brake (inc-1 -> inc-2), release -> 0 writes!
     writeBtn.dispatchEvent(
@@ -304,7 +351,7 @@ describe('<vsil-peer-controls>', () => {
     );
     switchBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
 
-    front.cells.peers.set([
+    setLivePeers(front, [
       {
         name: 'Brake',
         connected: true,
@@ -315,6 +362,10 @@ describe('<vsil-peer-controls>', () => {
       },
     ]);
     await settle();
+    expect(snapshotPeerTarget(front, 'Brake')).toEqual({
+      incarnation: 'inc-2',
+      connection_id: 5,
+    });
 
     writeBtn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 10, bubbles: true }),
@@ -326,13 +377,16 @@ describe('<vsil-peer-controls>', () => {
     expect(front.variableMap.get('Brake.level')!.enqueue).not.toHaveBeenCalled();
     expect(front.variableMap.get('Brake.flag')!.enqueue).not.toHaveBeenCalled();
 
-    // Fresh click on inc-2 succeeds and passes pinned targets: { Brake: { incarnation: 'inc-2', connection_id: 5 } }.
+    // Fresh activations on inc-2 succeed and pass pinned targets: { Brake: { incarnation: 'inc-2', connection_id: 5 } }.
     writeBtn.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 11, bubbles: true }),
     );
     writeBtn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 11, bubbles: true }),
     );
+    switchBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    switchBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    switchBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
     await settle();
 
     expect(front.variableMap.get('Brake.level')!.enqueue).toHaveBeenCalledTimes(1);
@@ -343,15 +397,13 @@ describe('<vsil-peer-controls>', () => {
         targets: { Brake: { incarnation: 'inc-2', connection_id: 5 } },
       }),
     );
-
-    const stopSpyRes: PeerStopResult = {
-      instance: 'inst-1',
-      run_id: '1',
-      peer: 'Brake',
-      connection_id: 5,
-      incarnation: 'inc-2',
-      forced: false,
-    };
-    void stopSpyRes;
+    expect(front.variableMap.get('Brake.flag')!.enqueue).toHaveBeenCalledTimes(1);
+    expect(front.variableMap.get('Brake.flag')!.enqueue).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({
+        target: { instance: 'inst-1', run_id: '1' },
+        targets: { Brake: { incarnation: 'inc-2', connection_id: 5 } },
+      }),
+    );
   });
 });
