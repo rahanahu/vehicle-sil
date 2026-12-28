@@ -822,12 +822,58 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 // After peer start finishes: next dynamic scenario is accepted again, and global Stop
                 // remains allowed while that dynamic scenario is running.
                 apply_time_cmd(dctx.controls, runner::Command::make("pause"), "dynamic exclusion: pause #2");
-                eventually([&] { return dctx.controls.time().wait_paused(200ms).has_value(); },
-                           "dynamic exclusion: wait paused #2");
-                dyn.command_id = 3;
-                const runner::Command dyn2 = dctx.controls.submit_dynamic_scenario(dyn, "api");
+                std::optional<SimTime> paused_at;
+                eventually(
+                    [&] {
+                        paused_at = dctx.controls.time().wait_paused(200ms);
+                        return paused_at.has_value();
+                    },
+                    "dynamic exclusion: wait paused #2");
+                require(paused_at->time_since_epoch() % 10ms == 0ms,
+                        "dynamic exclusion: pause #2 must land on 10ms controller step boundary");
+                const auto snap_before = h->latest("A");
+                require(snap_before != nullptr && *paused_at >= SimTime{} + 10ms &&
+                            snap_before->time >= *paused_at - 10ms && snap_before->time <= *paused_at,
+                        "dynamic exclusion: pre-dyn2 A snapshot must be in [paused_at - 10ms, paused_at]");
+                const std::optional<std::int64_t> u_before = int_from_snapshot(a_info, *snap_before, "u");
+                const std::optional<std::int64_t> u_writes_before = int_from_snapshot(a_info, *snap_before, "u_writes");
+                require(u_before == std::optional<std::int64_t>(9) && u_writes_before.has_value(),
+                        "dynamic exclusion: expected A.u=9 before dynamic scenario #2");
+
+                runner::DynamicScenarioRequest dyn2_req;
+                dyn2_req.command_id = 3;
+                dyn2_req.yaml = "vehicle_sil_scenario: 2\n"
+                                "steps:\n"
+                                "  - set: { A.u: 17 }\n"
+                                "  - at_ms: 100\n"
+                                "    expect: { A.u: 17 }\n";
+                const runner::Command dyn2 = dctx.controls.submit_dynamic_scenario(dyn2_req, "api");
                 require(dyn2.accepted, "dynamic scenario #2 after peer op refused: " + dyn2.reason + " " + dyn2.message);
                 require(dctx.controls.state().scenario, "dynamic scenario #2 must be running before global stop");
+
+                // Advance virtual time across origin (paused_at + 10ms) and step-0 write judgement
+                // (paused_at + 20ms), stopping in a settled pause strictly before step 1's expect
+                // at origin + 100ms (paused_at + 110ms), then read back A.u=17 before global Stop.
+                const std::int64_t paused_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(paused_at->time_since_epoch()).count();
+                const std::int64_t applied_pause_ms = paused_ms + 20;
+                step_and_wait_paused(dctx.controls, 20, applied_pause_ms,
+                                     "dynamic exclusion: advance dyn2 past initial write application");
+                const auto snap_after = h->latest("A");
+                require(snap_after != nullptr && snap_after->time >= *paused_at + 10ms &&
+                            snap_after->time <= *paused_at + 20ms,
+                        "dynamic scenario #2 applied snapshot must be in [origin, paused_before_stop]");
+                const std::optional<std::int64_t> u_after = int_from_snapshot(a_info, *snap_after, "u");
+                const std::optional<std::int64_t> u_writes_after = int_from_snapshot(a_info, *snap_after, "u_writes");
+                require(u_after == std::optional<std::int64_t>(17) &&
+                            u_writes_after == std::optional<std::int64_t>(*u_writes_before + 1),
+                        "dynamic scenario #2 unique write (A.u=17) must be applied once before global stop");
+                const std::optional<SimTime> paused_before_stop = dctx.controls.time().wait_paused(0ms);
+                require(paused_before_stop.has_value() && *paused_before_stop == *paused_at + 20ms &&
+                            *paused_before_stop < *paused_at + 110ms,
+                        "simulation must remain paused before dynamic scenario #2 expect time");
+                require(dctx.controls.state().scenario,
+                        "dynamic scenario #2 must still be running after its initial write is applied");
 
                 dctx.stop();
             },
@@ -836,6 +882,10 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 "global stop during dynamic scenario must interrupt the run cleanly: " + report.message());
         require(report.result() == launch::RunResult::Incomplete,
                 "stopping during an active dynamic scenario must end Incomplete, got: " + report.message());
+        require(report.run->scenario.dynamic_results.size() == 2 &&
+                    report.run->scenario.dynamic_results[0].result.status == scenario::ScenarioStatus::Passed &&
+                    report.run->scenario.dynamic_results[1].result.status == scenario::ScenarioStatus::Incomplete,
+                "dynamic scenario #1 must be Passed and #2 must be Incomplete: " + report.message());
     }
 
     // (c) Unregistered initial individual Diag -> stop Diag -> same-name restart Diag -> steps cleanly.
