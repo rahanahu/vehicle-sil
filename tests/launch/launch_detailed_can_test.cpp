@@ -298,6 +298,31 @@ void verify_step_continuity(const control::Hub& hub, const std::string& peer, co
             label + ": step continuity broken for " + peer);
 }
 
+// Started confirms the connection, but the Hub latches first_step only on sample 1.
+void verify_late_join_step(const control::Hub& hub, std::string_view name, const runner::PeerStartOutcome& started,
+                           long pid, const std::string& label)
+{
+    const std::string target = label + " (pid " + std::to_string(pid) + ", connection " +
+                               std::to_string(started.connection_id) + ", incarnation " + started.incarnation + ")";
+    require(started.connection_id != 0 && !started.incarnation.empty(), target + ": missing start identity");
+    eventually(
+        [&] {
+            const auto peer = find_peer_info(hub, name);
+            require(peer && peer->connected, target + ": disconnected before the first sample");
+            require(peer->connection_id == started.connection_id && peer->incarnation == started.incarnation,
+                    target + ": connection or incarnation changed before the first sample");
+            require(process_alive(pid), target + ": process exited before the first sample");
+            if (!peer->first_step)
+            {
+                return false;
+            }
+            require(*peer->first_step > SimTime{}, target + ": expected a non-zero first step, got " +
+                                                       std::to_string(to_ns(*peer->first_step)) + " ns");
+            return true;
+        },
+        "first sample of " + target);
+}
+
 void wait_for_intake_ready(runner::RunControls& controls, const std::string& label)
 {
     eventually(
@@ -439,14 +464,13 @@ void detailed_can_lifecycle_arbitration_and_timing(const fs::path& ecu, const fs
             // 3. Same-name restart of A (gen 2) -> A reclaims arbitration ahead of B.
             slot_before_a_restart = max_slot_of(group_by_slot(read_hear_log(hear_log)));
             const auto occ_bc = occupants_of(fixed_cfg, results_map, {"B", "C"});
-            start_registered_peer(dctx.controls, fixed_cfg, sub, "A", occ_bc, "restart A gen 2");
-            const control::PeerInfo a_second = connected_peer_of(*h, "A");
+            const auto a_second =
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "A", occ_bc, "restart A gen 2").outcome.value();
             a_pid_2 = read_pid_file(sub / "A.pid");
             require(a_pid_2 != a_pid_1 && a_second.connection_id > a_first.connection_id &&
                         a_second.incarnation != a_first.incarnation,
                     "restarted A must have new PID, connection_id, and incarnation");
-            require(a_second.first_step.has_value() && *a_second.first_step > SimTime{},
-                    "restarted A must join at non-zero virtual time");
+            verify_late_join_step(*h, "A", a_second, a_pid_2, "restarted A");
 
             eventually(
                 [&] {
@@ -458,11 +482,11 @@ void detailed_can_lifecycle_arbitration_and_timing(const fs::path& ecu, const fs
             // 4. Late-join optional D (0x180) -> arbitrates strictly between A (0x100) and B (0x200).
             slot_before_d_start = max_slot_of(group_by_slot(read_hear_log(hear_log)));
             const auto occ_abc = occupants_of(fixed_cfg, results_map, {"A", "B", "C"});
-            start_registered_peer(dctx.controls, fixed_cfg, sub, "D", occ_abc, "late-join D gen 1", {}, &results_map);
-            const control::PeerInfo d_first = connected_peer_of(*h, "D");
+            const auto d_first =
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "D", occ_abc, "late-join D gen 1", {}, &results_map)
+                    .outcome.value();
             d_pid_1 = read_pid_file(sub / "D.pid");
-            require(d_first.first_step.has_value() && *d_first.first_step > SimTime{},
-                    "late-join D must join at non-zero virtual time");
+            verify_late_join_step(*h, "D", d_first, d_pid_1, "late-join D");
 
             eventually(
                 [&] {
@@ -490,14 +514,13 @@ void detailed_can_lifecycle_arbitration_and_timing(const fs::path& ecu, const fs
 
             // 6. Same-name restart of D (gen 2) -> 3-way arbitration resumes cleanly.
             slot_before_d_restart = max_slot_of(group_by_slot(read_hear_log(hear_log)));
-            start_registered_peer(dctx.controls, fixed_cfg, sub, "D", occ_abc, "restart D gen 2");
-            const control::PeerInfo d_second = connected_peer_of(*h, "D");
+            const auto d_second =
+                start_registered_peer(dctx.controls, fixed_cfg, sub, "D", occ_abc, "restart D gen 2").outcome.value();
             d_pid_2 = read_pid_file(sub / "D.pid");
             require(d_pid_2 != d_pid_1 && d_second.connection_id > d_first.connection_id &&
                         d_second.incarnation != d_first.incarnation,
                     "restarted D must have new PID, connection_id, and incarnation");
-            require(d_second.first_step.has_value() && *d_second.first_step > SimTime{},
-                    "restarted D must join at non-zero virtual time");
+            verify_late_join_step(*h, "D", d_second, d_pid_2, "restarted D");
 
             eventually(
                 [&] {
