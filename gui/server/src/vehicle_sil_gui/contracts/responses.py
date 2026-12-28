@@ -555,6 +555,13 @@ class ScenariosResponse(ContractModel):
     truncated: StrictBool
 
 
+class KeptInputEntry(ContractModel):
+    value: WriteScalarValue
+    seq: PosInt
+    incarnation: StrictStr
+    connection_id: NonNegInt
+
+
 class RecordingSummary(ContractModel):
     run_id: NonEmptyStr
     file: NonEmptyStr
@@ -568,6 +575,7 @@ class RecordingSummary(ContractModel):
     end_ms: AtMs | None
     yaml: StrictStr | None
     directory: OmitNonEmptyStr = None
+    kept_inputs: Annotated[dict[StrictStr, dict[StrictStr, KeptInputEntry]] | None, OmitOnly] = None
 
 
 class RecordingResponse(ContractModel):

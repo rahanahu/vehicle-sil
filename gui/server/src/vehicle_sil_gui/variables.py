@@ -42,11 +42,16 @@ from typing import Any
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
                      StartCatalogInfo, TimeInfo)
 from .variables_ops import (
+    ADMITTED_TARGET_STATES,
+    KeptInput,
+    _PendingKeptItem,
+    _PendingKeptTarget,
     build_closed_write_operation,
     build_sent_operation,
     build_variables_summary,
     check_value as _check_value,
     close_open_operation,
+    is_kept_input_compatible,
     merge_operation,
     operation_confirmed,
     record_operation,
@@ -190,6 +195,8 @@ class Variables:
         self._seen: dict[str, int] = {}  # how many variables the source has for each peer it named
         self.operations: dict[int, dict] = {}  # by seq, in the order they were first seen
         self._operation_writes: dict[int, list[tuple[str, str, object]]] = {}  # bounded to retained operations
+        self._kept_inputs: dict[str, dict[str, KeptInput]] = {}  # GUI-admitted writes retained across disconnects/limits
+        self._pending_kept: dict[int, dict[str, _PendingKeptTarget]] = {}  # GUI writes still in `sent`
         self.time: TimeInfo | None = None  # as the source last told by itself (the values' time comes with a read)
         self.schema_version = 0
         self.state_version = 0  # counts the changes of the state
@@ -663,6 +670,8 @@ class Variables:
                 peer.sample_period_ns = info.sample_period_ns
                 if info.schema_included:
                     self._take_schema(peer, info.variables)
+                    if bool(info.variables) or (same_incarnation and bool(peer.incarnation)):
+                        self._prune_kept_inputs(info.name, peer)
                     # A schema update can overtake the receipt. Only a name that was
                     # actually sent can make replay unsafe, not an unrelated ECU joining.
                     if self._written_inputs and any(
@@ -701,6 +710,108 @@ class Variables:
         room = self.limits.variables - sum(len(p.variables) for p in self.peers.values() if p is not peer)
         if apply_peer_schema(peer, variables, room=room, limits=self.limits):
             self._too_large.discard(peer.name)
+
+    def _prune_kept_inputs(self, peer_name: str, peer: _Peer) -> None:
+        kept = self._kept_inputs.get(peer_name)
+        if not kept:
+            return
+        for var_name in list(kept):
+            entry = kept[var_name]
+            if not is_kept_input_compatible(
+                peer_name,
+                peer.index.get(var_name),
+                value=entry.value,
+                var_type=entry.var_type,
+                role=entry.role,
+                enum_items=entry.enum_items,
+            ):
+                del kept[var_name]
+        if not kept:
+            self._kept_inputs.pop(peer_name, None)
+
+    def _commit_pending_kept_target(self, seq: int, peer_name: str, target: _PendingKeptTarget) -> None:
+        live_peer = self.peers.get(peer_name)
+        check_live_schema = (
+            live_peer is not None
+            and bool(live_peer.incarnation)
+            and bool(live_peer.variables)
+        )
+        peer_kept = self._kept_inputs.setdefault(peer_name, {})
+        for item in target.items:
+            prev = peer_kept.get(item.name)
+            if prev is not None and (seq, item.write_order) <= (prev.seq, prev.write_order):
+                continue
+            if check_live_schema:
+                assert live_peer is not None
+                if not is_kept_input_compatible(
+                    peer_name,
+                    live_peer.index.get(item.name),
+                    value=item.value,
+                    var_type=item.var_type,
+                    role=item.role,
+                    enum_items=item.enum_items,
+                ):
+                    continue
+            peer_kept[item.name] = KeptInput(
+                value=item.value,
+                seq=seq,
+                write_order=item.write_order,
+                incarnation=target.incarnation,
+                connection_id=target.connection_id,
+                var_type=item.var_type,
+                role=item.role,
+                enum_items=item.enum_items,
+            )
+        if not peer_kept:
+            self._kept_inputs.pop(peer_name, None)
+
+    def _process_pending_kept_states(
+        self,
+        seq: int,
+        peer_states: Mapping[str, str],
+        *,
+        done: bool,
+    ) -> None:
+        pending_by_peer = self._pending_kept.get(seq)
+        if pending_by_peer is None:
+            return
+        for peer_name, status in peer_states.items():
+            target = pending_by_peer.get(peer_name)
+            if target is None:
+                continue
+            if status in ADMITTED_TARGET_STATES:
+                self._commit_pending_kept_target(seq, peer_name, target)
+                del pending_by_peer[peer_name]
+            elif status in FINAL:
+                del pending_by_peer[peer_name]
+        if done or not pending_by_peer:
+            self._pending_kept.pop(seq, None)
+
+    def _process_pending_kept_op(self, op: OperationInfo) -> None:
+        if op.seq not in self._pending_kept:
+            return
+        self._process_pending_kept_states(
+            op.seq,
+            {t.peer: t.status for t in op.targets},
+            done=op.done,
+        )
+
+    def kept_inputs_snapshot(self) -> dict[str, dict[str, dict[str, object]]]:
+        """Returns a read-only snapshot of GUI-admitted retained inputs per peer and variable."""
+        out: dict[str, dict[str, dict[str, object]]] = {}
+        for peer_name, vars_map in self._kept_inputs.items():
+            if not vars_map:
+                continue
+            out[peer_name] = {
+                var_name: {
+                    "value": entry.value,
+                    "seq": entry.seq,
+                    "incarnation": entry.incarnation,
+                    "connection_id": entry.connection_id,
+                }
+                for var_name, entry in vars_map.items()
+            }
+        return out
 
     def _variable(self, v: dict) -> dict | None:
         return normalize_variable(v, self.limits)
@@ -1527,6 +1638,7 @@ class Variables:
             ):
                 return
             for op in operations:
+                self._process_pending_kept_op(op)
                 prev = self.operations.get(op.seq)
                 if prev is not None and prev["done"]:
                     continue
@@ -1857,6 +1969,7 @@ class Variables:
             elif self._availability_timer is not None:
                 self._tell_availability()
         self._closed = True
+        self._pending_kept.clear()
         self._lost_at_end = False
         self._reconcile_pending_peers = None
         if self._schema_timer is not None:
@@ -2147,12 +2260,63 @@ class Variables:
                             self.requires_step0 = True
                             break
                         self._written_inputs.add(key)
+                pending_targets: dict[str, _PendingKeptTarget] = {}
+                for write_order, (peer_name, var_name, value) in enumerate(writes):
+                    target_inc, target_conn = targets.get(peer_name, ("", 0))
+                    current_peer = self.peers.get(peer_name)
+                    meta = (
+                        current_peer.index.get(var_name)
+                        if current_peer is not None and current_peer.incarnation == target_inc
+                        else None
+                    )
+                    if meta is not None:
+                        var_type = str(meta["type"])
+                        role = str(meta["role"])
+                        raw_enum = meta.get("enum")
+                        enum_items = (
+                            tuple((i["name"], i["value"]) for i in raw_enum)
+                            if var_type == "enum" and isinstance(raw_enum, list)
+                            else None
+                        )
+                    else:
+                        var_type, role, enum_items = "", "", None
+                    pending_target = pending_targets.get(peer_name)
+                    if pending_target is None:
+                        pending_target = _PendingKeptTarget(target_inc, target_conn, [])
+                        pending_targets[peer_name] = pending_target
+                    pending_target.items.append(
+                        _PendingKeptItem(write_order, var_name, value, var_type, role, enum_items)
+                    )
+                unknown_recorded = False
+
+                def _record_unknown_once() -> None:
+                    nonlocal unknown_recorded
+                    if not unknown_recorded and on_unknown_write is not None:
+                        unknown_recorded = True
+                        on_unknown_write()
+
                 try:
                     seq = await source.write(writes, at_ns, late, remaining, targets=targets)
+                except asyncio.CancelledError:
+                    if getattr(source, "_write_dispatched", True):
+                        _record_unknown_once()
+                    raise
                 except SourceError as e:
+                    dispatched = getattr(e, "dispatched", True)
+                    if e.kind == "unsent-timeout" or (e.kind == "timeout" and not dispatched):
+                        raise Rejected(
+                            504,
+                            "write-timeout",
+                            f"the write timed out after {budget:g} s before dispatch (it was not sent)",
+                        ) from None
+                    if e.kind == "unsent-unavailable" or (e.kind == "unavailable" and not dispatched):
+                        raise Rejected(
+                            502,
+                            "write-failed",
+                            f"the write was not sent: {self._clean(str(e))}",
+                        ) from None
                     if e.kind == "timeout":
-                        if on_unknown_write is not None:
-                            on_unknown_write()
+                        _record_unknown_once()
                         raise Rejected(504, "write-timeout",
                                        f"the control server did not answer the write in {budget:g} s: it may or may "
                                        "not have been taken (it is not sent again)") from None
@@ -2165,15 +2329,22 @@ class Variables:
                             "launcher-unsupported",
                             f"the control server does not support target-bound writes: {self._clean(str(e))}",
                         ) from None
-                    if on_unknown_write is not None:
-                        on_unknown_write()
+                    _record_unknown_once()
                     raise Rejected(502, "write-failed", f"the write did not reach the control server: "
                                                         f"{self._clean(str(e))}") from None
                 self._operation_writes[seq] = list(writes)
+                self._pending_kept[seq] = pending_targets
+                existing = self.operations.get(seq)
+                if existing is not None:
+                    self._process_pending_kept_states(
+                        seq,
+                        {p: info["state"] for p, info in existing["peers"].items()},
+                        done=bool(existing["done"]),
+                    )
                 if self._closed or self._closing:
+                    self._pending_kept.pop(seq, None)
                     # taken while the run ended: close() has given the open ones their end already, so this one gets
                     # it here without calling wait_queued (a screen that waits for its write is told none will come)
-                    existing = self.operations.get(seq)
                     if existing is None or not existing["done"]:
                         entry = build_closed_write_operation(seq, existing, writes)
                         self._keep_operation(entry)

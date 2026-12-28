@@ -565,6 +565,7 @@ class RunManager:
             recording=run.recording,
             ended_sim_ms=run.session.ended_sim_ms,
             directory=directory,
+            kept_inputs=run.variables.kept_inputs_snapshot(),
         )
 
     async def get_timeline_file(self, run_id: str) -> tuple[Path, str]:

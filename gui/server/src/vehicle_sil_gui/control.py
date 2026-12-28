@@ -624,6 +624,12 @@ def _is_valid_uint64(value: object) -> bool:
     return type(value) is int and 0 <= value <= _UINT64_MAX
 
 
+def _unsent_error(kind: str, message: str) -> SourceError:
+    err = SourceError(kind, message)
+    err.dispatched = False  # type: ignore[attr-defined]
+    return err
+
+
 @dataclass(frozen=True, slots=True)
 class _PeerTransition:
     """Schema-less intermediate peer lifecycle transition buffered between `_follow()` and `_take()`."""
@@ -684,6 +690,7 @@ class GrpcSource:
         self._scheduled = False
         self._closed = False
         self._bound_write_verified = False
+        self._write_dispatched = False
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
         # Ordered per-peer intermediate lifecycle transitions before final `_peers`/`_removed`
@@ -885,6 +892,9 @@ class GrpcSource:
         reply = await self._unary(self._stub.WaitOperation, request, remaining, missing=None)
         return None if reply is None else self._operation(reply)
 
+    def _mark_write_dispatched(self) -> None:
+        self._write_dispatched = True
+
     async def write(
         self,
         writes: list[tuple[str, str, object]],
@@ -894,10 +904,11 @@ class GrpcSource:
         *,
         targets: Mapping[str, tuple[str, int]],
     ) -> int:
+        self._write_dispatched = False
         if getattr(self, "_closed", False):
-            raise SourceError("unavailable", "the connection to the control server is closed")
+            raise _unsent_error("unavailable", "the connection to the control server is closed")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            raise _unsent_error("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         request = build_write_request(
@@ -911,13 +922,18 @@ class GrpcSource:
         if not self._bound_write_verified:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
-            ping = await self._unary(
-                self._stub.Ping,
-                self._pb.PingRequest(),
-                remaining,
-                unimplemented=self._UNIMPLEMENTED,
-            )
+                raise _unsent_error("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            try:
+                ping = await self._unary(
+                    self._stub.Ping,
+                    self._pb.PingRequest(),
+                    remaining,
+                    unimplemented=self._UNIMPLEMENTED,
+                )
+            except SourceError as exc:
+                if exc.kind in ("timeout", "unavailable"):
+                    raise _unsent_error(exc.kind, str(exc)) from None
+                raise
             if ping is self._UNIMPLEMENTED or BOUND_WRITE_FEATURE not in getattr(ping, "features", ()):
                 raise SourceError(
                     "unsupported-server",
@@ -927,12 +943,15 @@ class GrpcSource:
             self._bound_write_verified = True
         remaining = deadline - loop.time()
         if remaining <= 0:
-            raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+            raise _unsent_error("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+        if getattr(self, "_closed", False):
+            raise _unsent_error("unavailable", "the connection to the control server is closed")
         reply = await self._unary(
             self._stub.WriteBound,
             request,
             remaining,
             unimplemented=self._UNIMPLEMENTED,
+            on_dispatched=self._mark_write_dispatched,
         )
         if reply is self._UNIMPLEMENTED:
             self._bound_write_verified = False
@@ -1204,20 +1223,23 @@ class GrpcSource:
     _UNIMPLEMENTED = object()
 
     async def _unary(self, method, request, timeout_s: float, missing: object = _NO_DEFAULT,
-                     exhausted: str = "refused", unimplemented: object = _NO_DEFAULT):
+                     exhausted: str = "refused", unimplemented: object = _NO_DEFAULT,
+                     on_dispatched: Callable[[], None] | None = None):
         """One call, without blocking the loop. missing: what NOT_FOUND gives (else it is refused). exhausted: the
         kind of the SourceError for RESOURCE_EXHAUSTED (GetSnapshot: the answer would be too large)."""
         grpc = self._grpc
         if self._closed:
-            raise SourceError("unavailable", "the connection to the control server is closed")
+            raise _unsent_error("unavailable", "the connection to the control server is closed")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise SourceError("timeout", "DEADLINE_EXCEEDED: deadline expired before RPC dispatch")
+            raise _unsent_error("timeout", "DEADLINE_EXCEEDED: deadline expired before RPC dispatch")
         loop = asyncio.get_running_loop()
         result: asyncio.Future = loop.create_future()
         try:
             call = method.future(request, timeout=timeout_s, metadata=self._metadata)
         except Exception as e:  # the channel was closed meanwhile
-            raise SourceError("unavailable", f"the control server cannot be called ({type(e).__name__})") from None
+            raise _unsent_error("unavailable", f"the control server cannot be called ({type(e).__name__})") from None
+        if on_dispatched is not None:
+            on_dispatched()
 
         def settle() -> None:
             if result.done():

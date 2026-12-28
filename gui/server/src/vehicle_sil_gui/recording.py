@@ -181,11 +181,21 @@ class Recording:
         if not _merge_entry(self._entries, at_ms, priority, peer, name, value, max_entries=MAX_WRITES):
             self.omitted += 1
 
-    def to_json(self, run_id: str, file: str, state: str, enums: dict[tuple[str, str], list[dict]],
-                end_ms: int | None = None, directory: str | None = None) -> dict:
+    def to_json(
+        self,
+        run_id: str,
+        file: str,
+        state: str,
+        enums: dict[tuple[str, str], list[dict]],
+        end_ms: int | None = None,
+        directory: str | None = None,
+        *,
+        kept_inputs: dict[str, dict[str, dict[str, object]]] | None = None,
+    ) -> dict:
         """What GET api/recording answers for this run. enums: the items of each enum variable, by (peer, name);
         end_ms: the virtual time the run ended at, when finalized (None while running or if not started);
-        directory: optional root-relative recordings directory from `vehicle-sil.yaml`."""
+        directory: optional root-relative recordings directory from `vehicle-sil.yaml`;
+        kept_inputs: GUI-admitted retained inputs per peer and variable (populated even when `available` is False)."""
         text, steps, skipped = (None, 0, 0)
         reason = self.reason
         final_end_ms = _valid_end_ms(end_ms) if self.available else None
@@ -214,6 +224,10 @@ class Recording:
             out["unrecorded_unknown"] = self.unknown_writes
         if directory is not None:
             out["directory"] = directory
+        if kept_inputs:
+            non_empty = {peer: dict(vars_map) for peer, vars_map in kept_inputs.items() if vars_map}
+            if non_empty:
+                out["kept_inputs"] = non_empty
         return out
 
 
