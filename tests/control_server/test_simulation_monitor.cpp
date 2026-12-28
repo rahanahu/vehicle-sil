@@ -716,8 +716,8 @@ TEST_CASE(control_server_watch_simulation_state_carries_latched_first_step)
 
     // Latch first_step (805 ms on Engine, observed 0 ns on Body). No extra Watch PeerInfo push occurs;
     // when SIL Kit simulation_state transitions next, Watch carries the latched first_step_ns matching ListPeers.
-    server.hub().agent_values(c_eng, control::Snapshot{control::SimTime{} + 805ms, 1, {control::Value{100.0}}});
-    server.hub().agent_values(c_body, control::Snapshot{control::SimTime{}, 1, {control::Value{10.0}}});
+    server.hub().agent_values(c_eng, control::Snapshot{SimTime{} + 805ms, 1, {control::Value{100.0}}});
+    server.hub().agent_values(c_body, control::Snapshot{SimTime{}, 1, {control::Value{10.0}}});
 
     time.change([](ScriptedTime& t) {
         t.members[0].second = "Paused";
@@ -743,6 +743,121 @@ TEST_CASE(control_server_watch_simulation_state_carries_latched_first_step)
     CHECK(seen.at("Body").has_first_step_ns());
     CHECK_EQ(seen.at("Body").first_step_ns(), std::int64_t{0});
     CHECK(seen.at("Body").first_step_origin() == v1::FIRST_STEP_ORIGIN_ZERO);
+    w.context.TryCancel();
+}
+
+TEST_CASE(control_server_watch_does_not_leak_first_step_across_forget_peer_aba)
+{
+    // Unregistered peer disconnect -> forget_peer -> reconnect with same participant & incarnation
+    // resets Hub generation back to 1, while connection_id is globally monotonic (c2 != c1).
+    // Queued PeerInfo for old connection c1 must never inherit c2's latched 805 ms first_step_ns;
+    // the new connection c2 must observe 805 ms cleanly.
+    ScriptedTime time;
+    time.change([](ScriptedTime& t) {
+        t.members[0].second = "Running";
+        t.members[1].second = "Running";
+    });
+    control_grpc::ServerOptions options;
+    options.time = &time;
+    options.monitor_period = 0ms;
+    control_grpc::ControlServer server(options);
+
+    control::VariableInfo rpm;
+    rpm.name = "rpm";
+    rpm.type = control::ValueType::Real;
+    rpm.causality = control::Causality::Output;
+
+    control::PeerHello hello;
+    hello.participant = "Engine";
+    hello.incarnation = "same-inc";
+    hello.schema = {rpm};
+    hello.virtual_time = true;
+    hello.step = 10ms;
+    hello.max_pending = 4;
+
+    const auto c1 = server.hub().agent_connected(hello, std::make_shared<NullLink>());
+    CHECK(c1 != 0);
+    // Capture the cached Watch PeerInfo for c1 before disconnect/forget_peer.
+    const auto peers_c1 = server.hub().peers();
+    CHECK_EQ(peers_c1.size(), 1U);
+    control::PeerInfo cached_c1 = peers_c1[0];
+    CHECK_EQ(cached_c1.connection_id, c1);
+    CHECK_EQ(cached_c1.generation, std::uint64_t{1});
+    CHECK(!cached_c1.first_step.has_value());
+
+    auto stub = v1::ControlService::NewStub(channel(server));
+    WatchStream w(*stub, false, false);
+    for (const auto& u : w.initial())
+    {
+        if (u.kind_case() == v1::Update::kPeer && u.peer().participant() == "Engine")
+        {
+            CHECK_EQ(u.peer().connection_id(), c1);
+            CHECK(!u.peer().has_first_step_ns());
+        }
+    }
+
+    // Disconnect c1, forget_peer (unregistered -> generation resets to 1), reconnect c2 with
+    // identical incarnation, capture unobserved c2 snapshot, then latch 805 ms on c2.
+    server.hub().agent_disconnected(c1);
+    CHECK(server.hub().forget_peer("Engine"));
+    static_cast<void>(server.hub().expect_late_join("Engine"));
+    const auto c2 = server.hub().agent_connected(hello, std::make_shared<NullLink>());
+    CHECK(c2 != 0 && c2 != c1);
+    const auto peers_c2 = server.hub().peers();
+    CHECK_EQ(peers_c2.size(), 1U);
+    control::PeerInfo cached_c2 = peers_c2[0];
+    CHECK_EQ(cached_c2.connection_id, c2);
+    CHECK_EQ(cached_c2.generation, std::uint64_t{1}); // ABA: same generation and incarnation as c1
+    CHECK(!cached_c2.first_step.has_value());
+
+    server.hub().agent_values(c2, control::Snapshot{SimTime{} + 805ms, 1, {control::Value{100.0}}});
+
+    // Direct deterministic ABA proof: old c1 (same generation=1 and incarnation="same-inc",
+    // different connection_id) must NOT inherit c2's 805 ms; new c2 MUST refresh to 805 ms.
+    control_grpc::detail::refresh_unobserved_first_step(server.hub(), cached_c1);
+    CHECK(!cached_c1.first_step.has_value());
+    control_grpc::detail::refresh_unobserved_first_step(server.hub(), cached_c2);
+    CHECK(cached_c2.first_step.has_value());
+    CHECK_EQ(cached_c2.first_step->time_since_epoch().count(), std::int64_t{805'000'000});
+
+    // End-to-end Watch proof: any emitted c1 update stays unobserved, c2 observes 805 ms, and
+    // subsequent simulation_state transition matches ListPeers with no extra notification.
+    bool saw_c2_connect = false;
+    while (!saw_c2_connect)
+    {
+        const auto u = w.next(v1::Update::kPeer);
+        CHECK(u.has_value());
+        if (u->peer().participant() != "Engine")
+        {
+            continue;
+        }
+        if (u->peer().connection_id() == c1)
+        {
+            CHECK(!u->peer().connected());
+            CHECK(!u->peer().has_first_step_ns());
+        }
+        else if (u->peer().connection_id() == c2)
+        {
+            CHECK(u->peer().connected());
+            CHECK(u->peer().incarnation() == "same-inc");
+            CHECK(u->peer().has_first_step_ns());
+            CHECK_EQ(u->peer().first_step_ns(), std::int64_t{805'000'000});
+            CHECK(u->peer().first_step_origin() == v1::FIRST_STEP_ORIGIN_UNKNOWN);
+            saw_c2_connect = true;
+        }
+    }
+    CHECK(saw_c2_connect);
+
+    time.change([](ScriptedTime& t) { t.members[0].second = "Paused"; });
+    server.simulation()->poll();
+    const auto u_paused = w.next(v1::Update::kPeer);
+    CHECK(u_paused.has_value());
+    CHECK(u_paused->peer().participant() == "Engine");
+    CHECK_EQ(u_paused->peer().connection_id(), c2);
+    CHECK(u_paused->peer().simulation_state() == "Paused");
+    CHECK(u_paused->peer().has_first_step_ns());
+    CHECK_EQ(u_paused->peer().first_step_ns(), std::int64_t{805'000'000});
+    CHECK(u_paused->peer().SerializeAsString() == listed(*stub).at("Engine"));
     w.context.TryCancel();
 }
 
