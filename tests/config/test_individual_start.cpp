@@ -8,14 +8,18 @@
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -1057,5 +1061,598 @@ TEST_CASE(peer_start_config_active_bridge_occupant_and_outside_run_eligibility)
         CHECK(std::any_of(elig.findings.begin(), elig.findings.end(), [](const Finding& f) {
             return f.code == "external-bus-connected" && f.network == "VehicleCAN";
         }));
+    }
+}
+
+namespace {
+
+struct BridgePair
+{
+    GeneratedBridgeProvenance provenance{};
+    ActiveOccupant occupant{};
+};
+
+BridgePair make_generated_can_bridge(std::size_t slot, std::string network, std::string target,
+                                     std::string tool = "vehicle_sil_socketcan_bridge",
+                                     std::filesystem::path tool_path = "/opt/sil/vehicle_sil_socketcan_bridge",
+                                     std::string resolved_device = {})
+{
+    const std::string participant = bridge_participant(network);
+    std::vector<std::string> args =
+        tool == "vehicle_sil_vector_xl_bridge"
+            ? std::vector<std::string>{"--network", network, "--xl-target", "virtual", "--xl-channel", "1",
+                                       "--bitrate", "500000"}
+            : std::vector<std::string>{"--network", network, "--interface", target, "--bitrate", "500000"};
+
+    BridgePair pair;
+    pair.provenance = GeneratedBridgeProvenance{
+        slot, network, NetworkKind::Can, participant, tool, tool_path, target, args, resolved_device};
+
+    ParticipantConfig p;
+    p.name = participant;
+    p.command = {tool};
+    p.describe = true;
+    p.required = false;
+    p.enabled = true;
+    p.role = ParticipantRole::Bridge;
+    p.valid = true;
+
+    ParticipantResult res;
+    res.status = ParticipantStatus::NotChecked;
+    res.executable = tool_path;
+
+    ActiveGeneratedBridge agb{
+        slot, std::move(network), participant, std::move(tool), std::move(tool_path), std::move(target),
+        std::move(args), std::move(resolved_device)};
+    pair.occupant = ActiveOccupant{std::move(p), std::move(res), std::move(agb)};
+    return pair;
+}
+
+IndividualStartContext make_external_can_ctx(const SimulationConfig& vehicle, std::span<const ActiveOccupant> occs,
+                                             std::span<const std::string> outside,
+                                             std::span<const GeneratedBridgeProvenance> bridges)
+{
+    IndividualStartContext ctx;
+    ctx.vehicle_config = &vehicle;
+    ctx.has_run = true;
+    ctx.occupants = occs;
+    ctx.outside = outside;
+    ctx.generated_bridges = bridges;
+    ctx.time_lock_realtime = true;
+    ctx.detailed_can = false;
+    ctx.launcher_version = "0.15.0";
+    return ctx;
+}
+
+} // namespace
+
+TEST_CASE(peer_start_config_external_can_multi_bridge_bijection_and_topologies)
+{
+    // 1. Single CAN bridge (SocketCAN): standby diagnostic ECU succeeds without connect-loop.
+    {
+        SimulationConfig vehicle;
+        vehicle.networks = {make_bus("CAN1", NetworkKind::Can, 1)};
+        const ParticipantConfig ecu_a = make_row("EcuA", true);
+        const ParticipantConfig diag = make_row("DiagTool", false);
+        vehicle.participants = {ecu_a, diag};
+
+        const BridgePair b1 = make_generated_can_bridge(2, "CAN1", "vcan0");
+        const std::vector<std::string> outside = {"CAN1"};
+        const std::vector<GeneratedBridgeProvenance> bridges = {b1.provenance};
+        const std::vector<ActiveOccupant> occs = {
+            ActiveOccupant{ecu_a, make_described("EcuA", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})},
+            b1.occupant,
+        };
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+
+        CHECK(check_individual_target_eligibility(ctx, IndividualStartTarget{"DiagTool"}).ok());
+        const IndividualStartEvaluation ev = evaluate_individual_start(
+            ctx, IndividualStartTarget{"DiagTool"}, diag, true,
+            make_described("DiagTool", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}}));
+        CHECK(ev.ready());
+        CHECK(!has_code(ev.findings, "connect-loop"));
+        CHECK(!has_code(ev.findings, "single-participant"));
+    }
+
+    // 2. Two external CAN bridges (Vector XL with resolved_device) + virtual CAN bus:
+    //    full-bus, partial-bus, same J1939 address on independent buses, real conflict on same bus,
+    //    virtual-only, 0-port ECU, and role: test warning / --strict rejection.
+    {
+        SimulationConfig vehicle;
+        vehicle.networks = {
+            make_bus("CAN1", NetworkKind::Can, 1),
+            make_bus("CAN2", NetworkKind::Can, 2),
+            make_bus("VirtCAN", NetworkKind::Can, 3),
+        };
+        const ParticipantConfig ecu_a = make_row("EcuA", true);
+        const ParticipantConfig ecu_full = make_row("EcuFull", false);
+        ParticipantConfig ecu_partial = make_row("EcuPartial", false);
+        ecu_partial.network_names = {NetworkName{"CAN2", "CAN0", 20}};
+        ParticipantConfig ecu_virt = make_row("EcuVirt", false);
+        ecu_virt.network_names = {NetworkName{"VirtCAN", "CAN0", 21}};
+        const ParticipantConfig ecu_zero = make_row("EcuZero", false);
+        ParticipantConfig spy = make_row("Spy", false);
+        spy.role = ParticipantRole::Test;
+        vehicle.participants = {ecu_a, ecu_full, ecu_partial, ecu_virt, ecu_zero, spy};
+
+        const BridgePair b1 = make_generated_can_bridge(
+            6, "CAN1", "xl:virtual:1", "vehicle_sil_vector_xl_bridge", "/opt/sil/vehicle_sil_vector_xl_bridge",
+            "xl-virtual-59-0");
+        const BridgePair b2 = make_generated_can_bridge(
+            7, "CAN2", "xl:virtual:2", "vehicle_sil_vector_xl_bridge", "/opt/sil/vehicle_sil_vector_xl_bridge",
+            "xl-virtual-59-1");
+
+        const std::vector<std::string> outside = {"CAN1", "CAN2"};
+        const std::vector<GeneratedBridgeProvenance> bridges = {b1.provenance, b2.provenance};
+        const std::vector<ActiveOccupant> occs = {
+            ActiveOccupant{ecu_a, make_described("EcuA", 10ms, {on_j1939("CAN1", {node(0x10, kEngineName)})})},
+            b1.occupant,
+            b2.occupant,
+        };
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+
+        const auto full_ev = evaluate_individual_start(
+            ctx, IndividualStartTarget{"EcuFull"}, ecu_full, true,
+            make_described("EcuFull", 10ms,
+                           {NetworkDescription{"CAN1", NetworkUse::Raw, {}},
+                            NetworkDescription{"CAN2", NetworkUse::Raw, {}},
+                            NetworkDescription{"VirtCAN", NetworkUse::Raw, {}}}));
+        CHECK(full_ev.ready());
+        CHECK_EQ(full_ev.effective_buses.size(), std::size_t{3});
+        CHECK(!has_code(full_ev.findings, "connect-loop"));
+
+        const auto partial_ev = evaluate_individual_start(
+            ctx, IndividualStartTarget{"EcuPartial"}, ecu_partial, true,
+            make_described("EcuPartial", 10ms, {on_j1939("CAN0", {node(0x10, kOtherName)})}));
+        CHECK(partial_ev.ready());
+        CHECK((partial_ev.resolved_assignments == std::vector<BusAssignment>{{"CAN0", "CAN2"}}));
+
+        const auto conflict_ev = evaluate_individual_start(
+            ctx, IndividualStartTarget{"EcuFull"}, ecu_full, true,
+            make_described("EcuFull", 10ms, {on_j1939("CAN1", {node(0x10, kOtherName)})}));
+        CHECK(conflict_ev.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(conflict_ev.findings, "address-conflict", Severity::Error));
+
+        const auto virt_ev = evaluate_individual_start(
+            ctx, IndividualStartTarget{"EcuVirt"}, ecu_virt, true,
+            make_described("EcuVirt", 10ms, {NetworkDescription{"CAN0", NetworkUse::Raw, {}}}));
+        CHECK(virt_ev.ready());
+        CHECK(has_code(virt_ev.findings, "single-participant", Severity::Note));
+        CHECK(!has_code(virt_ev.findings, "single-participant", Severity::Warning));
+
+        const auto zero_ev = evaluate_individual_start(
+            ctx, IndividualStartTarget{"EcuZero"}, ecu_zero, true, make_described("EcuZero", 10ms, {}));
+        CHECK(zero_ev.ready());
+        CHECK(zero_ev.effective_buses.empty());
+
+        const ParticipantResult spy_desc = make_described("Spy", 10ms, {on_j1939("CAN1", {node(0x40, kOtherName)})});
+        const auto warn_ok = evaluate_individual_start(ctx, IndividualStartTarget{"Spy"}, spy, true, spy_desc);
+        CHECK(warn_ok.ready());
+        CHECK(has_code(warn_ok.findings, "test-participant-talks-on-bridged-network", Severity::Warning));
+
+        IndividualStartContext strict_ctx = ctx;
+        strict_ctx.strict = true;
+        const auto strict_bad = evaluate_individual_start(strict_ctx, IndividualStartTarget{"Spy"}, spy, true, spy_desc);
+        CHECK(strict_bad.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(strict_bad.findings, "test-participant-talks-on-bridged-network", Severity::Warning));
+    }
+
+    // 3. Four external CAN bridges (3+ bridges; count driven purely by outside/provenance list).
+    {
+        SimulationConfig vehicle;
+        vehicle.networks = {
+            make_bus("CAN1", NetworkKind::Can, 1),
+            make_bus("CAN2", NetworkKind::Can, 2),
+            make_bus("CAN3", NetworkKind::Can, 3),
+            make_bus("CAN4", NetworkKind::Can, 4),
+        };
+        const ParticipantConfig ecu_a = make_row("EcuA", true);
+        const ParticipantConfig ecu_b = make_row("EcuB", false);
+        vehicle.participants = {ecu_a, ecu_b};
+
+        const BridgePair b1 = make_generated_can_bridge(2, "CAN1", "vcan0");
+        const BridgePair b2 = make_generated_can_bridge(3, "CAN2", "vcan1");
+        const BridgePair b3 = make_generated_can_bridge(4, "CAN3", "vcan2");
+        const BridgePair b4 = make_generated_can_bridge(5, "CAN4", "vcan3");
+        const std::vector<std::string> outside = {"CAN1", "CAN2", "CAN3", "CAN4"};
+        const std::vector<GeneratedBridgeProvenance> bridges = {
+            b1.provenance, b2.provenance, b3.provenance, b4.provenance};
+        const std::vector<ActiveOccupant> occs = {
+            ActiveOccupant{ecu_a, make_described("EcuA", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})},
+            b1.occupant, b2.occupant, b3.occupant, b4.occupant,
+        };
+        const IndividualStartContext ctx = make_external_can_ctx(vehicle, occs, outside, bridges);
+
+        CHECK(check_individual_target_eligibility(ctx, IndividualStartTarget{"EcuB"}).ok());
+        CHECK(evaluate_individual_start(
+                  ctx, IndividualStartTarget{"EcuB"}, ecu_b, true,
+                  make_described("EcuB", 10ms,
+                                 {NetworkDescription{"CAN2", NetworkUse::Raw, {}},
+                                  NetworkDescription{"CAN4", NetworkUse::Raw, {}}}))
+                  .ready());
+    }
+}
+
+TEST_CASE(peer_start_config_external_can_negative_bijection_and_provenance)
+{
+    SimulationConfig vehicle;
+    vehicle.networks = {
+        make_bus("CAN1", NetworkKind::Can, 1),
+        make_bus("CAN2", NetworkKind::Can, 2),
+        make_bus("Eth1", NetworkKind::Ethernet, 3),
+    };
+    const ParticipantConfig ecu_a = make_row("EcuA", true);
+    const ParticipantConfig diag = make_row("Diag", false);
+    const ParticipantConfig zero_ecu = make_row("ZeroEcu", false);
+    ParticipantConfig opt_ecu = make_row("OptEcu", false);
+    opt_ecu.required = false;
+    vehicle.participants = {ecu_a, diag, zero_ecu, opt_ecu};
+
+    const BridgePair b1 = make_generated_can_bridge(
+        4, "CAN1", "vcan0", "vehicle_sil_socketcan_bridge", "/opt/sil/vehicle_sil_socketcan_bridge", "");
+    const BridgePair b2 = make_generated_can_bridge(
+        5, "CAN2", "xl:virtual:2", "vehicle_sil_vector_xl_bridge", "/opt/sil/vehicle_sil_vector_xl_bridge",
+        "xl-virtual-59-1");
+
+    const ActiveOccupant occ_a{ecu_a, make_described("EcuA", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})};
+    const ParticipantResult diag_desc =
+        make_described("Diag", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}});
+    const ParticipantResult zero_desc = make_described("ZeroEcu", 10ms, {});
+
+    const std::vector<std::string> outside = {"CAN1", "CAN2"};
+    const std::vector<GeneratedBridgeProvenance> bridges = {b1.provenance, b2.provenance};
+    const std::vector<ActiveOccupant> valid_occs = {occ_a, b1.occupant, b2.occupant};
+    const auto make_valid_ctx = [&]() { return make_external_can_ctx(vehicle, valid_occs, outside, bridges); };
+
+    const auto expect_elig_err = [](const IndividualStartContext& ctx, std::string_view code,
+                                    const IndividualStartTarget& target = IndividualStartTarget{"Diag"}) {
+        CHECK(has_code(check_individual_target_eligibility(ctx, target).findings, code, Severity::Error));
+    };
+    const auto expect_both_err = [&](const IndividualStartContext& ctx, std::string_view code) {
+        expect_elig_err(ctx, code);
+        CHECK(has_code(evaluate_individual_start(ctx, IndividualStartTarget{"Diag"}, diag, true, diag_desc).findings,
+                       code, Severity::Error));
+    };
+
+    CHECK(check_individual_target_eligibility(make_valid_ctx(), IndividualStartTarget{"Diag"}).ok());
+    CHECK(evaluate_individual_start(make_valid_ctx(), IndividualStartTarget{"Diag"}, diag, true, diag_desc).ready());
+
+    // 1. Pure SIL (outside empty) rejects unexpected provenance, active generated bridge, and time_lock_realtime.
+    {
+        IndividualStartContext c = make_valid_ctx();
+        c.outside = {};
+        c.occupants = std::span<const ActiveOccupant>(&occ_a, 1);
+        expect_both_err(c, "external-bus-connected");
+
+        c = make_valid_ctx();
+        c.outside = {};
+        c.generated_bridges = {};
+        expect_both_err(c, "external-bus-connected");
+
+        c = make_valid_ctx();
+        c.outside = {};
+        c.generated_bridges = {};
+        c.occupants = std::span<const ActiveOccupant>(&occ_a, 1);
+        c.time_lock_realtime = true;
+        expect_elig_err(c, "external-bus-connected");
+    }
+
+    // 2. Run-level external-CAN preconditions & handwritten role: bridge handling.
+    {
+        IndividualStartContext c = make_valid_ctx();
+        c.has_run = false;
+        expect_elig_err(c, "external-bus-connected");
+
+        c = make_valid_ctx();
+        c.vehicle_config = nullptr;
+        expect_elig_err(c, "external-bus-connected");
+
+        c = make_valid_ctx();
+        c.time_lock_realtime = false;
+        expect_both_err(c, "external-bus-connected");
+
+        c = make_valid_ctx();
+        c.detailed_can = true;
+        expect_both_err(c, "external-bus-connected");
+
+        const auto make_hw_vehicle = [&](std::string name, bool enabled, bool variant_excluded) {
+            SimulationConfig cfg = vehicle;
+            ParticipantConfig hw = make_row(std::move(name), enabled);
+            hw.role = ParticipantRole::Bridge;
+            hw.required = false;
+            hw.left_out_by_variant = variant_excluded;
+            cfg.participants.push_back(std::move(hw));
+            return cfg;
+        };
+
+        // Enabled handwritten role: bridge blocks StartPeer of ECUs.
+        const SimulationConfig enabled_hw = make_hw_vehicle("LegacyBridge", true, false);
+        c = make_valid_ctx();
+        c.vehicle_config = &enabled_hw;
+        expect_both_err(c, "external-bus-connected");
+
+        // Disabled or variant-excluded handwritten role: bridge allows ECUs while rejecting starting itself.
+        for (const bool variant_excl : {false, true})
+        {
+            const SimulationConfig cfg = make_hw_vehicle("LegacyBridge", false, variant_excl);
+            c = make_valid_ctx();
+            c.vehicle_config = &cfg;
+            CHECK(check_individual_target_eligibility(c, IndividualStartTarget{"Diag"}).ok());
+            CHECK(evaluate_individual_start(c, IndividualStartTarget{"Diag"}, diag, true, diag_desc).ready());
+            expect_elig_err(c, variant_excl ? "variant-excluded" : "ineligible-peer",
+                            IndividualStartTarget{"LegacyBridge"});
+        }
+
+        // Disabled handwritten bridge colliding with a generated bridge name still fails bijection.
+        const SimulationConfig colliding_hw = make_hw_vehicle("bridge.CAN1", false, false);
+        c = make_valid_ctx();
+        c.vehicle_config = &colliding_hw;
+        expect_elig_err(c, "external-bus-connected");
+    }
+
+    // 3. Target restrictions on external CAN: unregistered peer and required: false rejected.
+    {
+        const ParticipantConfig unreg = make_row("UnregDiag", true);
+        const IndividualStartTarget unreg_target{"UnregDiag", &unreg, "/abs/unreg.yaml"};
+        const IndividualStartContext ctx = make_valid_ctx();
+        expect_elig_err(ctx, "ineligible-peer", unreg_target);
+        CHECK(has_code(evaluate_individual_start(
+                           ctx, unreg_target, unreg, false,
+                           make_described("UnregDiag", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}}))
+                           .findings,
+                       "ineligible-peer", Severity::Error));
+
+        expect_elig_err(ctx, "ineligible-peer", IndividualStartTarget{"OptEcu"});
+        CHECK(has_code(evaluate_individual_start(
+                           ctx, IndividualStartTarget{"OptEcu"}, opt_ecu, true,
+                           make_described("OptEcu", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}}))
+                           .findings,
+                       "ineligible-peer", Severity::Error));
+    }
+
+    // 4. Malformed outside list and provenance cardinality/uniqueness/canonical-name/tool/kind/completeness violations.
+    {
+        for (const std::vector<std::string>& bad_outside :
+             {std::vector<std::string>{""}, std::vector<std::string>{"CAN1", "CAN1"}})
+        {
+            IndividualStartContext c = make_valid_ctx();
+            c.outside = bad_outside;
+            expect_elig_err(c, "external-bus-connected");
+        }
+
+        const auto check_bad_provs = [&](std::vector<GeneratedBridgeProvenance> provs) {
+            IndividualStartContext c = make_valid_ctx();
+            c.generated_bridges = provs;
+            expect_elig_err(c, "external-bus-connected");
+        };
+        check_bad_provs({b1.provenance});
+        {
+            auto p = bridges;
+            p[1].slot = p[0].slot;
+            check_bad_provs(std::move(p));
+        }
+        {
+            auto p = bridges;
+            p[1].participant = p[0].participant;
+            check_bad_provs(std::move(p));
+        }
+        {
+            auto p = bridges;
+            p[0].participant = "EcuA";
+            check_bad_provs(std::move(p));
+        }
+        {
+            auto p = bridges;
+            p[1].network = "CAN1";
+            check_bad_provs(std::move(p));
+        }
+
+        // Non-canonical generated bridge participant name rejected even if occupant matches.
+        {
+            auto bad_bridges = bridges;
+            auto bad_occs = valid_occs;
+            bad_bridges[0].participant = "custom.CAN1";
+            bad_occs[1].effective_participant.name = "custom.CAN1";
+            bad_occs[1].generated_bridge->participant = "custom.CAN1";
+            IndividualStartContext c = make_valid_ctx();
+            c.generated_bridges = bad_bridges;
+            c.occupants = bad_occs;
+            expect_elig_err(c, "external-bus-connected");
+        }
+
+        // Ethernet bridge/network and CAN network with non-CAN bridge tool rejected.
+        {
+            BridgePair eth = make_generated_can_bridge(
+                6, "Eth1", "eth0", "vehicle_sil_ethernet_bridge", "/opt/sil/vehicle_sil_ethernet_bridge");
+            eth.provenance.network_kind = NetworkKind::Ethernet;
+            const std::vector<std::string> eth_out = {"Eth1"};
+            const std::vector<GeneratedBridgeProvenance> eth_provs = {eth.provenance};
+            const std::vector<ActiveOccupant> eth_occs = {occ_a, eth.occupant};
+            expect_elig_err(make_external_can_ctx(vehicle, eth_occs, eth_out, eth_provs), "external-bus-connected");
+
+            BridgePair bad_tool = b1;
+            bad_tool.provenance.tool = "vehicle_sil_ethernet_bridge";
+            bad_tool.occupant.generated_bridge->tool = "vehicle_sil_ethernet_bridge";
+            const std::vector<GeneratedBridgeProvenance> provs = {bad_tool.provenance, b2.provenance};
+            const std::vector<ActiveOccupant> occs = {occ_a, bad_tool.occupant, b2.occupant};
+            expect_elig_err(make_external_can_ctx(vehicle, occs, outside, provs), "external-bus-connected");
+        }
+
+        // Incomplete provenance (empty tool_path / target / arguments) fails closed.
+        for (int field = 0; field < 3; ++field)
+        {
+            BridgePair inc = b1;
+            if (field == 0)
+            {
+                inc.provenance.tool_path.clear();
+                inc.occupant.generated_bridge->executable.clear();
+                inc.occupant.result.executable.clear();
+            }
+            else if (field == 1)
+            {
+                inc.provenance.target.clear();
+                inc.occupant.generated_bridge->target.clear();
+            }
+            else
+            {
+                inc.provenance.arguments.clear();
+                inc.occupant.generated_bridge->arguments.clear();
+            }
+            const std::vector<GeneratedBridgeProvenance> provs = {inc.provenance, b2.provenance};
+            const std::vector<ActiveOccupant> occs = {occ_a, inc.occupant, b2.occupant};
+            expect_elig_err(make_external_can_ctx(vehicle, occs, outside, provs), "external-bus-connected");
+        }
+    }
+
+    // 5. Occupant bijection failures: missing/duplicate bridge, prefix trick, non-bridge collision,
+    //    and field-by-field tampering on ActiveGeneratedBridge / ActiveOccupant.
+    {
+        const std::vector<ActiveOccupant> lost_b2 = {occ_a, b1.occupant};
+        IndividualStartContext c = make_valid_ctx();
+        c.occupants = lost_b2;
+        expect_both_err(c, "external-bus-connected");
+
+        const std::vector<ActiveOccupant> dup_b1 = {occ_a, b1.occupant, b1.occupant, b2.occupant};
+        c = make_valid_ctx();
+        c.occupants = dup_b1;
+        expect_elig_err(c, "external-bus-connected");
+
+        ActiveOccupant forged_prefix = b1.occupant;
+        forged_prefix.generated_bridge.reset();
+        const std::vector<ActiveOccupant> prefix_trick = {occ_a, forged_prefix, b2.occupant};
+        c = make_valid_ctx();
+        c.occupants = prefix_trick;
+        expect_both_err(c, "external-bus-connected");
+
+        ActiveOccupant collider{make_row("bridge.CAN1", true),
+                                make_described("bridge.CAN1", 10ms, {NetworkDescription{"CAN1", NetworkUse::Raw, {}}})};
+        const std::vector<ActiveOccupant> with_collider = {occ_a, collider, b1.occupant, b2.occupant};
+        c = make_valid_ctx();
+        c.occupants = with_collider;
+        expect_elig_err(c, "external-bus-connected");
+
+        for (int tamper = 0; tamper < 11; ++tamper)
+        {
+            ActiveOccupant bad_occ = b2.occupant;
+            switch (tamper)
+            {
+            case 0: bad_occ.generated_bridge->slot = 99; break;
+            case 1: bad_occ.generated_bridge->network = "CAN1"; break;
+            case 2:
+                bad_occ.generated_bridge->participant = "bridge.OTHER";
+                bad_occ.effective_participant.name = "bridge.OTHER";
+                break;
+            case 3: bad_occ.effective_participant.name = "bridge.OTHER"; break;
+            case 4: bad_occ.effective_participant.role = ParticipantRole::Ecu; break;
+            case 5: bad_occ.generated_bridge->tool = "vehicle_sil_socketcan_bridge"; break;
+            case 6:
+                bad_occ.generated_bridge->executable = "/tmp/other_bridge";
+                bad_occ.result.executable = "/tmp/other_bridge";
+                break;
+            case 7: bad_occ.result.executable = "/tmp/mismatched_bridge"; break;
+            case 8: bad_occ.generated_bridge->target = "xl:virtual:99"; break;
+            case 9: bad_occ.generated_bridge->arguments.push_back("--extra"); break;
+            case 10: bad_occ.generated_bridge->resolved_device = "xl-virtual-59-99"; break;
+            }
+            const std::vector<ActiveOccupant> tampered_occs = {occ_a, b1.occupant, bad_occ};
+            c = make_valid_ctx();
+            c.occupants = tampered_occs;
+            expect_both_err(c, "external-bus-connected");
+        }
+    }
+
+    // 6. 0-port target (scoped_buses.empty()) STILL rejects missing bridge AND unknown non-bridge occupant.
+    {
+        const std::vector<ActiveOccupant> lost_b2 = {occ_a, b1.occupant};
+        IndividualStartContext c = make_valid_ctx();
+        c.occupants = lost_b2;
+        CHECK(has_code(evaluate_individual_start(c, IndividualStartTarget{"ZeroEcu"}, zero_ecu, true, zero_desc).findings,
+                       "external-bus-connected", Severity::Error));
+
+        ParticipantResult unverified;
+        unverified.status = ParticipantStatus::NotChecked;
+        const std::vector<ActiveOccupant> with_unknown = {
+            ActiveOccupant{make_row("MysteryEcu", true), unverified}, b1.occupant, b2.occupant};
+        c = make_valid_ctx();
+        c.occupants = with_unknown;
+        const auto bad_zero =
+            evaluate_individual_start(c, IndividualStartTarget{"ZeroEcu"}, zero_ecu, true, zero_desc);
+        CHECK(bad_zero.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(bad_zero.findings, "occupancy-unknown", Severity::Error));
+    }
+
+    // 7. Existing Run-level blockers (external registry, faults, fixed scenario, running scenario) remain intact.
+    {
+        IndividualStartContext c = make_valid_ctx();
+        c.has_external_registry = true;
+        expect_elig_err(c, "external-registry");
+
+        c = make_valid_ctx();
+        c.has_faults = true;
+        expect_elig_err(c, "faults-unsupported");
+
+        c = make_valid_ctx();
+        c.has_fixed_scenario = true;
+        expect_elig_err(c, "run-not-eligible");
+
+        c = make_valid_ctx();
+        c.scenario_running = true;
+        expect_elig_err(c, "scenario-running");
+    }
+
+    // 8. Single-ECU same-device connect-shared-loop rejection (SocketCAN key, XL key, XL resolved_device),
+    //    allowing single-bus join and distinct XL virtual bus scopes (no multi-ECU cycle search).
+    {
+        SimulationConfig shared_vehicle = vehicle;
+        const ParticipantConfig both_ecu = make_row("EcuBoth", false);
+        shared_vehicle.participants.push_back(both_ecu);
+        const ParticipantResult both_desc = make_described(
+            "EcuBoth", 10ms,
+            {NetworkDescription{"CAN1", NetworkUse::Raw, {}}, NetworkDescription{"CAN2", NetworkUse::Raw, {}}});
+
+        const auto eval_pair = [&](const BridgePair& p1, const BridgePair& p2) {
+            const std::vector<GeneratedBridgeProvenance> provs = {p1.provenance, p2.provenance};
+            const std::vector<ActiveOccupant> occs = {occ_a, p1.occupant, p2.occupant};
+            const IndividualStartContext c = make_external_can_ctx(shared_vehicle, occs, outside, provs);
+            return std::pair{
+                evaluate_individual_start(c, IndividualStartTarget{"EcuBoth"}, both_ecu, true, both_desc),
+                evaluate_individual_start(c, IndividualStartTarget{"Diag"}, diag, true, diag_desc),
+            };
+        };
+
+        const auto [sc_both, sc_diag] = eval_pair(
+            make_generated_can_bridge(4, "CAN1", "vcan0", "vehicle_sil_socketcan_bridge",
+                                      "/opt/sil/vehicle_sil_socketcan_bridge", ""),
+            make_generated_can_bridge(5, "CAN2", "socketcan:vcan0", "vehicle_sil_socketcan_bridge",
+                                      "/opt/sil/vehicle_sil_socketcan_bridge", ""));
+        CHECK(sc_both.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(sc_both.findings, "connect-shared-loop", Severity::Error));
+        CHECK(sc_diag.ready());
+
+        const auto [xl_key_both, xl_key_diag] = eval_pair(
+            make_generated_can_bridge(4, "CAN1", "virtual:1", "vehicle_sil_vector_xl_bridge",
+                                      "/opt/sil/vehicle_sil_vector_xl_bridge", ""),
+            make_generated_can_bridge(5, "CAN2", "xl:virtual:01", "vehicle_sil_vector_xl_bridge",
+                                      "/opt/sil/vehicle_sil_vector_xl_bridge", ""));
+        CHECK(xl_key_both.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(xl_key_both.findings, "connect-shared-loop", Severity::Error));
+        CHECK(xl_key_diag.ready());
+
+        const auto [xl_scope_both, xl_scope_diag] = eval_pair(
+            make_generated_can_bridge(4, "CAN1", "virtual:1", "vehicle_sil_vector_xl_bridge",
+                                      "/opt/sil/vehicle_sil_vector_xl_bridge", "xl:1:0"),
+            make_generated_can_bridge(5, "CAN2", "virtual:2", "vehicle_sil_vector_xl_bridge",
+                                      "/opt/sil/vehicle_sil_vector_xl_bridge", "xl:1:0"));
+        CHECK(xl_scope_both.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(xl_scope_both.findings, "connect-shared-loop", Severity::Error));
+        CHECK(xl_scope_diag.ready());
+
+        const auto [xl_distinct_both, xl_distinct_diag] = eval_pair(
+            make_generated_can_bridge(4, "CAN1", "virtual:1", "vehicle_sil_vector_xl_bridge",
+                                      "/opt/sil/vehicle_sil_vector_xl_bridge", "xl:1:0"),
+            make_generated_can_bridge(5, "CAN2", "virtual:2", "vehicle_sil_vector_xl_bridge",
+                                      "/opt/sil/vehicle_sil_vector_xl_bridge", "xl:1:1"));
+        CHECK(xl_distinct_both.ready());
+        CHECK(xl_distinct_diag.ready());
     }
 }

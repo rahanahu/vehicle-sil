@@ -18,6 +18,7 @@
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
@@ -45,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -3038,6 +3040,396 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK_EQ(describe_calls.load(std::memory_order_relaxed), 0);
         CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
         CHECK(!controls->peer_op_busy());
+
+        ops->detach();
+        controls->time().detach();
+    }
+}
+
+namespace {
+
+struct ExternalCanBridgeFixture
+{
+    GeneratedBridgeProvenance provenance{};
+    ActiveOccupant occupant{};
+};
+
+ExternalCanBridgeFixture make_socketcan_bridge_fixture(std::size_t slot, std::string net, std::string target)
+{
+    const std::string tool = "vehicle_sil_socketcan_bridge";
+    const fs::path tool_path = fs::path("/opt/sil/vehicle_sil_socketcan_bridge");
+    const std::string part = bridge_participant(net);
+    const std::vector<std::string> args = {"--network", net, "--interface", target, "--bitrate", "500000"};
+
+    GeneratedBridgeProvenance prov{slot, net, NetworkKind::Can, part, tool, tool_path, target, args, {}};
+
+    ParticipantConfig bp;
+    bp.name = part;
+    bp.command = {tool};
+    bp.describe = true;
+    bp.required = false;
+    bp.enabled = true;
+    bp.role = ParticipantRole::Bridge;
+
+    ParticipantResult bres;
+    bres.status = ParticipantStatus::NotChecked;
+    bres.executable = tool_path;
+
+    ActiveGeneratedBridge agb{slot, net, part, tool, tool_path, target, args, {}};
+    return ExternalCanBridgeFixture{std::move(prov), ActiveOccupant{std::move(bp), std::move(bres), std::move(agb)}};
+}
+
+} // namespace
+
+TEST_CASE(mid_run_peer_context_populates_external_can_bridge_provenance_from_run_plan)
+{
+    runner::RunPlan plan;
+
+    SimulationConfig pre_bridge;
+    pre_bridge.networks = {
+        NetworkConfig{"CAN1", NetworkKind::Can, 1, true, std::nullopt, {}},
+        NetworkConfig{"CAN2", NetworkKind::Can, 2, true, std::nullopt, {}},
+        NetworkConfig{"VirtCAN", NetworkKind::Can, 3, true, std::nullopt, {}},
+        NetworkConfig{"Eth1", NetworkKind::Ethernet, 4, true, std::nullopt, {}},
+    };
+    {
+        ParticipantConfig base;
+        base.name = "Base";
+        base.enabled = true;
+        ParticipantConfig diag;
+        diag.name = "Diag";
+        diag.enabled = false;
+        pre_bridge.participants = {std::move(base), std::move(diag)};
+    }
+    plan.fixed_config = pre_bridge;
+
+    // Post-with_bridges() check.config has synthetic bridge rows at slots 2, 3, 4.
+    SimulationConfig with_bridges_cfg = pre_bridge;
+    for (const char* bname : {"bridge.CAN1", "bridge.CAN2", "bridge.Eth1"})
+    {
+        ParticipantConfig bp;
+        bp.name = bname;
+        bp.role = ParticipantRole::Bridge;
+        bp.enabled = true;
+        bp.required = false;
+        with_bridges_cfg.participants.push_back(std::move(bp));
+    }
+    plan.check.config = std::move(with_bridges_cfg);
+    plan.check.time_lock.locked = true;
+    plan.detailed_can = false;
+
+    const auto make_outside = [](std::string net, std::string tool, fs::path tool_path, std::string target,
+                                 std::string participant, std::optional<std::vector<std::string>> args,
+                                 std::string resolved) {
+        NetworkOutside out;
+        out.network = std::move(net);
+        out.tool = std::move(tool);
+        out.tool_path = std::move(tool_path);
+        out.target = std::move(target);
+        out.participant = std::move(participant);
+        out.arguments = std::move(args);
+        out.resolved_device = std::move(resolved);
+        return out;
+    };
+
+    const NetworkOutside out1 = make_outside(
+        "CAN1", "vehicle_sil_socketcan_bridge", fs::path("/opt/sil/vehicle_sil_socketcan_bridge"), "vcan0",
+        "bridge.CAN1", std::vector<std::string>{"--network", "CAN1", "--interface", "vcan0", "--bitrate", "500000"},
+        {});
+    const NetworkOutside out2 = make_outside(
+        "CAN2", "vehicle_sil_vector_xl_bridge", fs::path("/opt/sil/vehicle_sil_vector_xl_bridge"), "xl:virtual:2",
+        "bridge.CAN2", std::nullopt, "xl-virtual-59-1"); // Missing arguments must propagate as empty (fail-closed).
+    const NetworkOutside out3 = make_outside(
+        "Eth1", "vehicle_sil_ethernet_bridge", fs::path("/opt/sil/vehicle_sil_ethernet_bridge"), "eth0", "bridge.Eth1",
+        std::vector<std::string>{"--network", "Eth1", "--backend", "packet", "--interface", "eth0"}, {});
+
+    plan.check.outside = {out1, out2, out3};
+    plan.members.resize(5);
+    plan.members[2].outside = out1;
+    plan.members[3].outside = out2;
+    plan.members[4].outside = out3;
+
+    const MidRunPeerContext ctx = make_mid_run_peer_context(plan, "run-ext-can");
+    CHECK(ctx.run_id == "run-ext-can");
+    CHECK_EQ(ctx.run_fixed_config.participants.size(), std::size_t{2});
+    CHECK(ctx.time_lock_realtime);
+    CHECK(!ctx.detailed_can);
+    CHECK((ctx.outside == std::vector<std::string>{"CAN1", "CAN2", "Eth1"}));
+    CHECK_EQ(ctx.generated_bridges.size(), std::size_t{3});
+
+    CHECK_EQ(ctx.generated_bridges[0].slot, std::size_t{2});
+    CHECK(ctx.generated_bridges[0].network == "CAN1");
+    CHECK(ctx.generated_bridges[0].network_kind == NetworkKind::Can);
+    CHECK(ctx.generated_bridges[0].participant == "bridge.CAN1");
+    CHECK(ctx.generated_bridges[0].tool == "vehicle_sil_socketcan_bridge");
+    CHECK(ctx.generated_bridges[0].tool_path == fs::path("/opt/sil/vehicle_sil_socketcan_bridge"));
+    CHECK(ctx.generated_bridges[0].target == "vcan0");
+    CHECK(ctx.generated_bridges[0].arguments == *out1.arguments);
+    CHECK(ctx.generated_bridges[0].resolved_device.empty());
+
+    CHECK_EQ(ctx.generated_bridges[1].slot, std::size_t{3});
+    CHECK(ctx.generated_bridges[1].network == "CAN2");
+    CHECK(ctx.generated_bridges[1].network_kind == NetworkKind::Can);
+    CHECK(ctx.generated_bridges[1].arguments.empty());
+    CHECK(ctx.generated_bridges[1].resolved_device == "xl-virtual-59-1");
+
+    CHECK_EQ(ctx.generated_bridges[2].slot, std::size_t{4});
+    CHECK(ctx.generated_bridges[2].network == "Eth1");
+    CHECK(ctx.generated_bridges[2].network_kind == NetworkKind::Ethernet);
+
+    // Without fixed_config, run_fixed_config falls back to check.config (containing synthetic bridge
+    // rows), so eligibility fails closed even if called on a plan without fixed_config populated.
+    runner::RunPlan no_fixed = plan;
+    no_fixed.fixed_config.reset();
+    no_fixed.check.outside = {out1};
+    no_fixed.members.resize(3);
+    no_fixed.members[2].outside = out1;
+    const MidRunPeerContext no_fixed_ctx = make_mid_run_peer_context(no_fixed, "run-no-fixed");
+    const ExternalCanBridgeFixture b1_fix = make_socketcan_bridge_fixture(2, "CAN1", "vcan0");
+    const std::vector<ActiveOccupant> occs = {b1_fix.occupant};
+    IndividualStartContext cfg_ctx;
+    cfg_ctx.vehicle_config = &no_fixed_ctx.run_fixed_config;
+    cfg_ctx.has_run = true;
+    cfg_ctx.occupants = occs;
+    cfg_ctx.outside = no_fixed_ctx.outside;
+    cfg_ctx.generated_bridges = no_fixed_ctx.generated_bridges;
+    cfg_ctx.time_lock_realtime = no_fixed_ctx.time_lock_realtime;
+    cfg_ctx.detailed_can = no_fixed_ctx.detailed_can;
+    CHECK(has_code(check_individual_target_eligibility(cfg_ctx, IndividualStartTarget{"Diag"}).findings,
+                   "external-bus-connected", Severity::Error));
+
+    plan.detailed_can = true;
+    plan.check.time_lock.locked = false;
+    const MidRunPeerContext detailed_ctx = make_mid_run_peer_context(plan, "run-detailed");
+    CHECK(!detailed_ctx.time_lock_realtime);
+    CHECK(detailed_ctx.detailed_can);
+}
+
+TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
+{
+    using vehicle_sil::runner::detail::ActiveOccupantsTable;
+    using vehicle_sil::runner::detail::RunControlsAccess;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::eventually;
+
+    const fs::path root = scratch("external_can_two_stage");
+    const fs::path diag_dir = root / "diag";
+    const fs::path diag_exe = copy_helper(diag_dir, "diag_ecu");
+    const fs::path unreg_dir = root / "unreg";
+    const fs::path unreg_exe = copy_helper(unreg_dir, "unreg_ecu");
+
+    const std::string diag_desc_json =
+        "{\"vehicle_sil_ecu\":1,\"vehicle_sil\":\"" + std::string(vehicle_sil::version()) +
+        "\",\"name\":\"Diag\",\"step_ns\":10000000,"
+        "\"features\":[\"map-network\",\"autonomous-batch-start\",\"autonomous-late-join\"],"
+        "\"networks\":[{\"name\":\"CAN1\",\"kind\":\"can\",\"use\":\"j1939\","
+        "\"nodes\":[{\"address\":32,\"j1939_name\":null,\"arbitrary_address_capable\":false}]}],"
+        "\"control\":{\"transport\":\"silkit\",\"wire_version\":" +
+        std::to_string(control::wire::kVersion) + ",\"wire_revision\":0}}";
+    write_text(diag_dir / "desc.json", diag_desc_json);
+    write_text(unreg_dir / "desc.json", make_can_ecu_json("Unreg", 10, "CAN1"));
+    write_text(unreg_dir / "peer.yaml",
+               "vehicle_sil_peer: 1\nname: Unreg\ncommand: [./" + unreg_exe.filename().string() +
+                   ", --out-file, desc.json]\n");
+
+    SimulationConfig run_cfg;
+    run_cfg.networks = {
+        NetworkConfig{"CAN1", NetworkKind::Can, 1, true, std::nullopt, {}},
+        NetworkConfig{"CAN2", NetworkKind::Can, 2, true, std::nullopt, {}},
+        NetworkConfig{"VirtCAN", NetworkKind::Can, 3, true, std::nullopt, {}},
+    };
+    ParticipantConfig p_base;
+    p_base.name = "Base";
+    p_base.command = {"./base"};
+    p_base.enabled = true;
+    p_base.required = true;
+    ParticipantConfig p_diag;
+    p_diag.name = "Diag";
+    p_diag.command = {"./" + diag_exe.filename().string(), "--out-file", "desc.json"};
+    p_diag.base_dir = diag_dir;
+    p_diag.enabled = false;
+    p_diag.required = true;
+    run_cfg.participants = {p_base, p_diag};
+
+    const ExternalCanBridgeFixture b1 = make_socketcan_bridge_fixture(2, "CAN1", "vcan0");
+    const ExternalCanBridgeFixture b2 = make_socketcan_bridge_fixture(3, "CAN2", "vcan1");
+
+    ActiveOccupant occ_base;
+    occ_base.effective_participant = p_base;
+    occ_base.result.status = ParticipantStatus::Described;
+    occ_base.result.ecu = read_description(make_can_ecu_json("Base", 10, "CAN1", 16));
+
+    const std::vector<std::string> outside = {"CAN1", "CAN2"};
+    const std::vector<GeneratedBridgeProvenance> bridges = {b1.provenance, b2.provenance};
+    const std::vector<ActiveOccupant> valid_occupants = {occ_base, b1.occupant, b2.occupant};
+
+    // 1. Stage 1 preparation: valid multi-CAN Run succeeds; negative cases fail BEFORE --describe (0 describes).
+    IndividualStartRequest base_req;
+    base_req.expected_run_id = "run-ext-1";
+    base_req.current_run_id = "run-ext-1";
+    base_req.run_config = &run_cfg;
+    base_req.run_participant_base = root;
+    base_req.occupants = valid_occupants;
+    base_req.outside = outside;
+    base_req.generated_bridges = bridges;
+    base_req.time_lock_realtime = true;
+    base_req.detailed_can = false;
+    base_req.registered_name = "Diag";
+
+    CHECK(prepare_mid_run_individual_start(base_req).ready());
+
+    {
+        DescribeSpy spy;
+        IndividualStartOptions spy_opts;
+        spy_opts.describe = spy.wrap(describe_by_running(5000ms, root));
+
+        const auto expect_zero_describe_rejection = [&](const IndividualStartRequest& bad, std::string_view code) {
+            const auto res = prepare_mid_run_individual_start(bad, spy_opts);
+            CHECK(res.status == IndividualStartStatus::Rejected);
+            CHECK(has_code(res.findings, std::string(code), Severity::Error));
+            CHECK_EQ(spy.calls, std::size_t{0});
+        };
+
+        const std::vector<ActiveOccupant> missing_b2 = {occ_base, b1.occupant};
+        IndividualStartRequest bad = base_req;
+        bad.occupants = missing_b2;
+        expect_zero_describe_rejection(bad, "external-bus-connected");
+
+        ActiveOccupant prefix_only = b1.occupant;
+        prefix_only.generated_bridge.reset();
+        const std::vector<ActiveOccupant> forged = {occ_base, prefix_only, b2.occupant};
+        bad = base_req;
+        bad.occupants = forged;
+        expect_zero_describe_rejection(bad, "external-bus-connected");
+
+        bad = base_req;
+        bad.detailed_can = true;
+        expect_zero_describe_rejection(bad, "external-bus-connected");
+
+        bad = base_req;
+        bad.registered_name.clear();
+        bad.unregistered_peer_path = process::utf8_from_path(unreg_dir / "peer.yaml");
+        expect_zero_describe_rejection(bad, "ineligible-peer");
+    }
+
+    // 2. Stage 2 pre-spawn revalidation via LaunchPeerControlOps + ActiveOccupantsTable:
+    //    bridge disappearing, bridge target/executable mismatch, and occupant conflict between
+    //    Stage 1 and Stage 2 are all rejected in before_spawn (0 spawns); restoring valid state recovers.
+    {
+        MidRunPeerContext mid_ctx;
+        mid_ctx.run_fixed_config = run_cfg;
+        mid_ctx.run_participant_base = root;
+        mid_ctx.run_id = "run-ext-1";
+        mid_ctx.outside = outside;
+        mid_ctx.generated_bridges = bridges;
+        mid_ctx.time_lock_realtime = true;
+        mid_ctx.detailed_can = false;
+
+        vehicle_sil::unit::InProcessRegistry reg;
+        runner::StopRequests stops;
+        auto controls = std::make_unique<runner::RunControls>(stops);
+        controls->set_time_lock(TimeLock{true, outside, {}});
+        SimulationControllerOptions copts;
+        copts.registry_uri = reg.uri;
+        copts.required_participants = {"Base"};
+        copts.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        copts.autonomous_participants = true;
+        auto controller = std::make_unique<SimulationController>(std::move(copts));
+        runner::detail::attach_controller(controls->time(), *controller, 10, std::nullopt);
+        controls->set_phase(runner::Phase::Running);
+        RunControlsAccess::open_peer_op_intake(*controls);
+
+        auto occupants = std::make_shared<ActiveOccupantsTable>(5);
+        occupants->set(0, occ_base);
+        occupants->set(2, b1.occupant);
+        occupants->set(3, b2.occupant);
+
+        auto ops = make_launch_peer_control_ops(mid_ctx, *controls, occupants);
+
+        const auto run_before_spawn_with_mutation = [&](auto mutate_before_reval) -> runner::PeerStartRevalidation {
+            auto start_fut = std::async(std::launch::async, [&] {
+                PeerControlStartRequest req;
+                req.peer = "Diag";
+                PeerControlCallContext call_ctx;
+                call_ctx.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s);
+                return ops->start_peer(req, call_ctx);
+            });
+            CHECK(eventually([&] { return RunControlsAccess::has_pending_peer_start(*controls); }, 10s));
+            auto pending = RunControlsAccess::take_pending_peer_start(*controls);
+            CHECK(pending.has_value());
+            CHECK(static_cast<bool>(pending->before_spawn));
+
+            mutate_before_reval();
+            runner::PeerStartRevalidation reval = pending->before_spawn();
+
+            RunControlsAccess::finish_peer_op(*controls);
+            runner::PeerStartOutcome out;
+            if (reval.ok)
+            {
+                out.completion = runner::PeerStartCompletion::Started;
+                out.decision.accepted = true;
+                out.decision.participant = "Diag";
+                out.connection_id = 1;
+                out.incarnation = "inc-1";
+            }
+            else
+            {
+                out.completion = runner::PeerStartCompletion::Rejected;
+                out.decision.rejection = runner::PeerStartRejection::RevalidationFailed;
+                out.decision.detail = reval.detail;
+                out.decision.findings = reval.findings;
+            }
+            pending->on_complete(out);
+            CHECK(start_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            CHECK(start_fut.get().status == (reval.ok ? PeerControlStatus::Ok : PeerControlStatus::Refused));
+            return reval;
+        };
+
+        // 2a. Bridge disappears between Stage 1 and Stage 2 -> rejected (external-bus-connected).
+        {
+            const auto reval = run_before_spawn_with_mutation([&] { occupants->clear(3); });
+            CHECK(!reval.ok);
+            CHECK(has_code(reval.findings, "external-bus-connected", Severity::Error));
+            occupants->set(3, b2.occupant);
+        }
+
+        // 2b. Bridge target / executable mismatch between Stage 1 and Stage 2 -> rejected (external-bus-connected).
+        {
+            ActiveOccupant changed_b2 = b2.occupant;
+            changed_b2.generated_bridge->target = "vcan9";
+            const auto reval = run_before_spawn_with_mutation([&] { occupants->set(3, changed_b2); });
+            CHECK(!reval.ok);
+            CHECK(has_code(reval.findings, "external-bus-connected", Severity::Error));
+            occupants->set(3, b2.occupant);
+
+            ActiveOccupant changed_exe = b2.occupant;
+            changed_exe.generated_bridge->executable = fs::path("/tmp/fake_bridge");
+            changed_exe.result.executable = fs::path("/tmp/fake_bridge");
+            const auto reval_exe = run_before_spawn_with_mutation([&] { occupants->set(3, changed_exe); });
+            CHECK(!reval_exe.ok);
+            CHECK(has_code(reval_exe.findings, "external-bus-connected", Severity::Error));
+            occupants->set(3, b2.occupant);
+        }
+
+        // 2c. Conflicting J1939 occupant added between Stage 1 and Stage 2 -> rejected (address-conflict).
+        {
+            ParticipantConfig p_conflict;
+            p_conflict.name = "ConflictEcu";
+            p_conflict.command = {"./conflict"};
+            p_conflict.enabled = true;
+            ActiveOccupant occ_conflict;
+            occ_conflict.effective_participant = p_conflict;
+            occ_conflict.result.status = ParticipantStatus::Described;
+            occ_conflict.result.ecu = read_description(make_can_ecu_json("ConflictEcu", 10, "CAN1", 32));
+
+            const auto reval = run_before_spawn_with_mutation([&] { occupants->set(4, occ_conflict); });
+            CHECK(!reval.ok);
+            CHECK(has_code(reval.findings, "address-conflict", Severity::Error));
+            occupants->clear(4);
+        }
+
+        // 2d. Restoring valid state recovers in Stage 2.
+        CHECK(run_before_spawn_with_mutation([] {}).ok);
 
         ops->detach();
         controls->time().detach();

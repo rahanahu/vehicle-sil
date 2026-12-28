@@ -526,6 +526,9 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     cfg_ctx.occupants = request.occupants;
     cfg_ctx.unregistered_history = request.unregistered_history;
     cfg_ctx.outside = request.outside;
+    cfg_ctx.generated_bridges = request.generated_bridges;
+    cfg_ctx.time_lock_realtime = request.time_lock_realtime;
+    cfg_ctx.detailed_can = request.detailed_can;
     cfg_ctx.strict = request.strict;
     cfg_ctx.has_fixed_scenario = request.has_fixed_scenario;
     cfg_ctx.scenario_running = request.scenario_running;
@@ -821,6 +824,9 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
     cfg_ctx.occupants = ctx.occupants;
     cfg_ctx.unregistered_history = ctx.unregistered_history;
     cfg_ctx.outside = ctx.outside;
+    cfg_ctx.generated_bridges = ctx.generated_bridges;
+    cfg_ctx.time_lock_realtime = ctx.time_lock_realtime;
+    cfg_ctx.detailed_can = ctx.detailed_can;
     cfg_ctx.strict = prepared.strict;
     cfg_ctx.has_fixed_scenario = ctx.has_fixed_scenario;
     cfg_ctx.scenario_running = ctx.scenario_running;
@@ -1003,6 +1009,35 @@ MidRunPeerContext make_mid_run_peer_context(const runner::RunPlan& plan, std::st
     for (const config::NetworkOutside& o : plan.check.outside)
     {
         ctx.outside.push_back(o.network);
+    }
+    ctx.time_lock_realtime = plan.check.time_lock.locked;
+    ctx.detailed_can = plan.detailed_can;
+    for (std::size_t slot = 0; slot < plan.members.size(); ++slot)
+    {
+        if (!plan.members[slot].outside.has_value())
+        {
+            continue;
+        }
+        const config::NetworkOutside& o = *plan.members[slot].outside;
+        config::detail::GeneratedBridgeProvenance gb;
+        gb.slot = slot;
+        gb.network = o.network;
+        const auto net_it = std::find_if(ctx.run_fixed_config.networks.begin(), ctx.run_fixed_config.networks.end(),
+                                         [&o](const config::NetworkConfig& n) { return n.name == o.network; });
+        if (net_it != ctx.run_fixed_config.networks.end())
+        {
+            gb.network_kind = net_it->kind;
+        }
+        gb.participant = o.participant;
+        gb.tool = o.tool;
+        gb.tool_path = o.tool_path;
+        gb.target = o.target;
+        if (o.arguments)
+        {
+            gb.arguments = *o.arguments;
+        }
+        gb.resolved_device = o.resolved_device;
+        ctx.generated_bridges.push_back(std::move(gb));
     }
     ctx.has_fixed_scenario = plan.scenario() != nullptr;
     ctx.has_external_registry = !plan.external_registry_uri.empty();
@@ -1439,6 +1474,9 @@ public:
         prep_req.run_participant_base = context_->run_participant_base;
         prep_req.occupants = initial_occupants;
         prep_req.outside = context_->outside;
+        prep_req.generated_bridges = context_->generated_bridges;
+        prep_req.time_lock_realtime = context_->time_lock_realtime;
+        prep_req.detailed_can = context_->detailed_can;
         prep_req.has_fixed_scenario = context_->has_fixed_scenario;
         prep_req.scenario_running = scenario_running;
         prep_req.has_external_registry = context_->has_external_registry;
@@ -1520,6 +1558,9 @@ public:
             rctx.default_base = ctx_ptr->run_participant_base;
             rctx.occupants = *held_occupants;
             rctx.outside = ctx_ptr->outside;
+            rctx.generated_bridges = ctx_ptr->generated_bridges;
+            rctx.time_lock_realtime = ctx_ptr->time_lock_realtime;
+            rctx.detailed_can = ctx_ptr->detailed_can;
             return rctx;
         };
 
