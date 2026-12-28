@@ -671,6 +671,11 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     return this.epoch;
   }
 
+  /** Latest non-empty launch `incarnation` observed for `peer` in the current run. */
+  peerIncarnation(peer: string): string | undefined {
+    return this.lastPeerIncarnations.get(peer);
+  }
+
   currentFrameGen(): number {
     return this.watches.currentFrameGen();
   }

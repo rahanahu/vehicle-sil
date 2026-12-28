@@ -629,6 +629,812 @@ describe('stale sample invalidation on peer incarnation change', () => {
     offEng();
     offBrk();
   });
+
+  it('clears pure queued display on real generation change while preserving same-generation reconnects, isolating late operation/wait-problem/hello, and keeping low-level result honest', async () => {
+    const rig = await h.running();
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 },
+      ]),
+    );
+    const brkVar = rig.front.variable('Brake.u');
+    const offBrk = brkVar.subscribe(() => undefined);
+    const lowBind = tryGetLowClient(rig.front)!.variables.bind({ peer: 'Brake', name: 'u' });
+    await Promise.resolve();
+    await rig.turn();
+
+    // Queue write 77 on brk-1 and confirm HTTP 200 (accepted queued, operation not yet settled).
+    const q1P = brkVar.enqueue(77);
+    const req1 = rig.http.expectOne('api/write');
+    expect(req1.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 77 } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+    });
+    req1.flush({ run_id: '1', operation: 1, all_queued: true });
+    const q1 = await q1P;
+    const q1Applied = q1.applied().catch((e: unknown) => e);
+    expect(brkVar.get()).toMatchObject({
+      display_value: 77,
+      writing: true,
+      write_phase: 'queued',
+      write_status: { kind: 'queued', seq: 1, value: 77 },
+      problem: null,
+    });
+    expect(lowBind.state.get()).toMatchObject({
+      pending: 77,
+      writeStatus: { kind: 'queued', seq: 1, value: 77 },
+    });
+
+    // Temporary disconnect and same-generation reconnect (brk-1, new connection_id 3) keep queued 77.
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: false },
+      ]),
+    );
+    expect(brkVar.get()).toMatchObject({
+      display_value: 77,
+      writing: true,
+      write_phase: 'queued',
+    });
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 3 },
+      ]),
+    );
+    expect(brkVar.get()).toMatchObject({
+      display_value: 77,
+      writing: true,
+      write_phase: 'queued',
+    });
+
+    // Real generation change (brk-1 -> brk-2) before operation(1) arrives clears old queued view
+    // on both FrontVariable and low-level VariableBinding.
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
+      ]),
+    );
+    expect(brkVar.get()).toMatchObject({
+      value: null,
+      display_value: null,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+    expect(lowBind.state.get()).toMatchObject({
+      pending: null,
+      writeStatus: { kind: 'idle' },
+    });
+
+    // First sample from brk-2 (5) is shown directly, never covered by old queued 77.
+    await rig.deliver({
+      type: 'values',
+      run_id: '1',
+      watch_id: 1,
+      sim_ms: 520,
+      paused: false,
+      peers: { Brake: { sample_ms: 520, values: { u: 5 } } },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    // Aborting a wait on superseded q1 rejects caller honestly without leaking problem into brk-2.
+    const abortWait = new AbortController();
+    const q1AbortedWait = q1.applied({ signal: abortWait.signal }).catch((e: unknown) => e);
+    abortWait.abort();
+    expect(await q1AbortedWait).toMatchObject({ code: 'aborted', outcome: 'unknown' });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+    });
+
+    // Next normal write on brk-2 starts cleanly with the new target identity.
+    const q2P = brkVar.enqueue(42);
+    const req2 = rig.http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 42 } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    req2.flush({ run_id: '1', operation: 2, all_queued: true });
+    const q2 = await q2P;
+
+    // Late operation(1) for brk-1 delivers real outcome to q1 caller without corrupting brk-2's active write/problem.
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 1,
+      state: 'unknown',
+      done: true,
+      peers: {
+        Brake: {
+          state: 'unknown',
+          applied_at_ms: null,
+          late: false,
+          reason: 'peer restarted',
+          applied_writes: null,
+          failed_write: null,
+        },
+      },
+    });
+    expect(await q1Applied).toMatchObject({
+      code: 'unknown',
+      operation: { seq: 1, state: 'unknown', done: true },
+    });
+    expect(brkVar.get()).toMatchObject({
+      display_value: 42,
+      writing: true,
+      problem: null,
+      write_phase: 'queued',
+      write_status: { kind: 'queued', seq: 2, value: 42 },
+    });
+
+    // brk-2's write settles applied cleanly.
+    const q2Applied = q2.applied();
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 2,
+      state: 'applied',
+      done: true,
+      peers: {
+        Brake: {
+          state: 'applied',
+          applied_at_ms: 540,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+      },
+    });
+    await expect(q2Applied).resolves.toMatchObject({ seq: 2, applied_at_ms: 540 });
+    expect(brkVar.get()).toMatchObject({
+      writing: false,
+      problem: null,
+      write_phase: 'applied',
+      write_status: { kind: 'applied', seq: 2, at_ms: 540 },
+    });
+
+    // Bundled hello carrying both a settled old-generation operation and the new incarnation (brk-3)
+    // delivers the real outcome to the caller while leaving brk-3 display clean.
+    const q3P = brkVar.enqueue(66);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 3, all_queued: true });
+    const q3 = await q3P;
+    const q3Applied = q3.applied().catch((e: unknown) => e);
+    const brk3Vars = makePeersVars([
+      { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+      { name: 'Brake', connected: true, incarnation: 'brk-3', connection_id: 5 },
+    ]).variables;
+    await rig.deliver(
+      helloMsg({
+        allowed: serverAllowed(3, alreadyRunning),
+        session: summary({
+          launcher_state: stateEvent(2),
+          variables: {
+            ...brk3Vars,
+            operations: [
+              {
+                run_id: '1',
+                seq: 3,
+                state: 'unknown',
+                done: true,
+                peers: {
+                  Brake: {
+                    state: 'unknown',
+                    applied_at_ms: null,
+                    late: false,
+                    reason: 'peer restarted during reconnect',
+                    applied_writes: null,
+                    failed_write: null,
+                  },
+                },
+              },
+            ],
+          },
+        }),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 50 },
+    );
+    expect(await q3Applied).toMatchObject({
+      code: 'unknown',
+      operation: { seq: 3, state: 'unknown', done: true },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: null,
+      display_value: null,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    lowBind.close();
+    offBrk();
+  });
+
+  it('hides delayed HTTP display across real generation change while preserving compound exclusion and same-key order until HTTP answers', async () => {
+    const rig = await h.running();
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 },
+      ]),
+    );
+    const run = rig.front.run.current()!;
+    const engVar = rig.front.variable('Engine.u');
+    const brkVar = rig.front.variable('Brake.u');
+    const offEng = engVar.subscribe(() => undefined);
+    const offBrk = brkVar.subscribe(() => undefined);
+    await Promise.resolve();
+    await rig.turn();
+
+    // Part A: single-peer delayed HTTP keeps compound stepAndRead excluded until HTTP answers.
+    const singleP = brkVar.enqueue(77);
+    const singleReq = rig.http.expectOne('api/write');
+    expect(singleReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 77 } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+    });
+
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
+      ]),
+    );
+    await rig.deliver({
+      type: 'values',
+      run_id: '1',
+      watch_id: 1,
+      sim_ms: 520,
+      paused: false,
+      peers: { Brake: { sample_ms: 520, values: { u: 5 } } },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    // While old single-peer HTTP is still unanswered, compound stepAndRead MUST be refused (0 HTTP).
+    await expect(run.stepAndRead({ stepMs: 10 })).rejects.toMatchObject({
+      code: 'busy',
+      outcome: 'refused',
+    });
+    expect(rig.http.requests).toHaveLength(0);
+
+    // Late HTTP response for singleReq delivers honest outcome to caller without contaminating brk-2.
+    singleReq.flush({
+      run_id: '1',
+      operation: 1,
+      all_queued: false,
+      operation_record: {
+        seq: 1,
+        state: 'invalid',
+        done: true,
+        peers: {
+          Brake: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'target connection changed',
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      },
+    });
+    const qSingle = await singleP;
+    expect(await qSingle.applied().catch((e: unknown) => e)).toMatchObject({
+      code: 'invalid',
+      operation: { seq: 1, peers: { Brake: { state: 'invalid', applied_writes: 0 } } },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    // Once old HTTP finished, next write on brk-2 dispatches with the new pin and succeeds.
+    const freshAfterSingleP = brkVar.write(33);
+    const freshAfterSingleReq = rig.http.expectOne('api/write');
+    expect(freshAfterSingleReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 33 } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    freshAfterSingleReq.flush({ run_id: '1', operation: 2, all_queued: true });
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 2,
+      state: 'applied',
+      done: true,
+      peers: {
+        Brake: {
+          state: 'applied',
+          applied_at_ms: 530,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+      },
+    });
+    await expect(freshAfterSingleP).resolves.toMatchObject({ seq: 2, applied_at_ms: 530 });
+
+    // Part B: multi-peer delayed HTTP keeps Engine sending, clears Brake display, refuses compound,
+    // preserves same-key order for a follow-up on brk-3, and settles Engine normally.
+    const batchP = rig.front.enqueueVariables({ 'Engine.u': 10, 'Brake.u': 77 });
+    const batchReq = rig.http.expectOne('api/write');
+    expect(batchReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Engine: { u: 10 }, Brake: { u: 77 } },
+      targets: {
+        Engine: { incarnation: 'eng-1', connection_id: 1 },
+        Brake: { incarnation: 'brk-2', connection_id: 4 },
+      },
+    });
+
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-3', connection_id: 5 },
+      ]),
+    );
+    expect(engVar.get()).toMatchObject({
+      display_value: 10,
+      writing: true,
+      write_phase: 'sending',
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: null,
+      display_value: null,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    await rig.deliver({
+      type: 'values',
+      run_id: '1',
+      watch_id: 1,
+      sim_ms: 540,
+      paused: false,
+      peers: { Brake: { sample_ms: 540, values: { u: 5 } } },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+    });
+
+    await expect(run.stepAndRead({ stepMs: 10 })).rejects.toMatchObject({
+      code: 'busy',
+      outcome: 'refused',
+    });
+
+    // Follow-up write on brk-3 waits behind unanswered batchReq (same-key FIFO, 0 overlapping POST).
+    const nextP = brkVar.write(44);
+    expect(rig.http.requests).toHaveLength(0);
+    expect(brkVar.get()).toMatchObject({ display_value: 5, writing: true });
+
+    // batchReq answers -> nextP dispatches with (brk-3, 5) immediately.
+    batchReq.flush({
+      run_id: '1',
+      operation: 3,
+      all_queued: false,
+      operation_record: {
+        seq: 3,
+        state: 'queued',
+        done: false,
+        peers: {
+          Engine: {
+            state: 'queued',
+            applied_at_ms: null,
+            late: false,
+            reason: null,
+            applied_writes: null,
+            failed_write: null,
+          },
+          Brake: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'target connection changed',
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      },
+    });
+    const qBatch = await batchP;
+    const batchApplied = qBatch.applied().catch((e: unknown) => e);
+    const nextReq = rig.http.expectOne('api/write');
+    expect(nextReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 44 } },
+      targets: { Brake: { incarnation: 'brk-3', connection_id: 5 } },
+    });
+    nextReq.flush({ run_id: '1', operation: 4, all_queued: true });
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 4,
+      state: 'applied',
+      done: true,
+      peers: {
+        Brake: {
+          state: 'applied',
+          applied_at_ms: 550,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+      },
+    });
+    await expect(nextP).resolves.toMatchObject({ seq: 4, applied_at_ms: 550 });
+
+    // Late mixed operation(3) settles Engine normally and delivers real result to caller without overwriting brk-3.
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 3,
+      state: 'mixed',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          applied_at_ms: 560,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+        Brake: {
+          state: 'invalid',
+          applied_at_ms: null,
+          late: false,
+          reason: 'target connection changed',
+          applied_writes: 0,
+          failed_write: null,
+        },
+      },
+    });
+    expect(await batchApplied).toMatchObject({
+      code: 'mixed',
+      operation: {
+        seq: 3,
+        peers: {
+          Engine: { state: 'applied', applied_writes: 1 },
+          Brake: { state: 'invalid', applied_writes: 0 },
+        },
+      },
+    });
+    expect(engVar.get()).toMatchObject({
+      writing: false,
+      problem: null,
+      write_phase: 'applied',
+      write_status: { kind: 'applied', seq: 3, at_ms: 560 },
+    });
+    expect(brkVar.get()).toMatchObject({
+      writing: false,
+      problem: null,
+      write_phase: 'applied',
+      write_status: { kind: 'applied', seq: 4, at_ms: 550 },
+    });
+
+    offEng();
+    offBrk();
+  });
+
+  it('hides co-located old queued/sending/pending display on new generation while preserving single pinned flush, multi-peer partial settlement, invalid diagnostics, and next normal writes', async () => {
+    const rig = await h.running();
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-1', connection_id: 2 },
+      ]),
+    );
+    const engVar = rig.front.variable('Engine.u');
+    const brkVar = rig.front.variable('Brake.u');
+    const offEng = engVar.subscribe(() => undefined);
+    const offBrk = brkVar.subscribe(() => undefined);
+    await Promise.resolve();
+    await rig.turn();
+
+    // Part A: co-located sending (77) + unsent pendingLatest (88) on brk-1 -> brk-2 sample 5 is never covered.
+    brkVar.writeLatest(77);
+    const req1 = rig.http.expectOne('api/write');
+    brkVar.writeLatest(88);
+    expect(rig.http.requests).toHaveLength(0);
+
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
+      ]),
+    );
+    await rig.deliver({
+      type: 'values',
+      run_id: '1',
+      watch_id: 1,
+      sim_ms: 520,
+      paused: false,
+      peers: { Brake: { sample_ms: 520, values: { u: 5 } } },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      pending_value: null,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    // req1 finishes -> buffered 88 dispatches once with original brk-1 pin, never rebinds or covers 5, and surfaces invalid.
+    req1.flush({ run_id: '1', operation: 1, all_queued: true });
+    const req2 = rig.http.expectOne('api/write');
+    expect(req2.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 88 } },
+      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+    });
+    expect(brkVar.get()).toMatchObject({ display_value: 5, writing: false });
+    req2.flush({
+      run_id: '1',
+      operation: 2,
+      all_queued: false,
+      operation_record: {
+        seq: 2,
+        state: 'invalid',
+        done: true,
+        peers: {
+          Brake: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'stale target',
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      },
+    });
+    await rig.turn();
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      write_phase: 'not-applied',
+      write_status: { kind: 'failed', code: 'invalid', seq: 2, phase: 'not-applied' },
+      problem: { code: 'invalid', message: 'stale target' },
+    });
+    expect(rig.http.requests).toHaveLength(0);
+
+    // Part B: co-located accepted queued (77) + multi-peer waitQueue { Engine, Brake } on brk-2 -> brk-3.
+    const oldQueuedP = brkVar.enqueue(77);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
+    const oldQueued = await oldQueuedP;
+    const oldQueuedApplied = oldQueued.applied().catch((e: unknown) => e);
+
+    const engBlockerP = engVar.enqueue(1);
+    const engBlockerReq = rig.http.expectOne('api/write');
+    const multiP = rig.front.enqueueVariables({ 'Engine.u': 20, 'Brake.u': 99 });
+    expect(rig.http.requests).toHaveLength(0);
+
+    await rig.deliver(
+      makePeersVars([
+        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+        { name: 'Brake', connected: true, incarnation: 'brk-3', connection_id: 5 },
+      ]),
+    );
+    await rig.deliver({
+      type: 'values',
+      run_id: '1',
+      watch_id: 1,
+      sim_ms: 550,
+      paused: false,
+      peers: { Brake: { sample_ms: 550, values: { u: 5 } } },
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+      write_status: { kind: 'idle' },
+    });
+
+    // Late operation(10) for co-located old queued 77 delivers real result to caller without touching brk-3.
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 10,
+      state: 'unknown',
+      done: true,
+      peers: {
+        Brake: {
+          state: 'unknown',
+          applied_at_ms: null,
+          late: false,
+          reason: 'peer restarted',
+          applied_writes: null,
+          failed_write: null,
+        },
+      },
+    });
+    expect(await oldQueuedApplied).toMatchObject({ code: 'unknown', operation: { seq: 10 } });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      problem: null,
+      write_phase: 'idle',
+    });
+
+    // Engine blocker completes -> multi-peer batch dispatches once with brk-2 pin, Engine applies, Brake surfaces invalid.
+    engBlockerReq.flush({ run_id: '1', operation: 11, all_queued: true });
+    await engBlockerP;
+    const multiReq = rig.http.expectOne('api/write');
+    expect(multiReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Engine: { u: 20 }, Brake: { u: 99 } },
+      targets: {
+        Engine: { incarnation: 'eng-1', connection_id: 1 },
+        Brake: { incarnation: 'brk-2', connection_id: 4 },
+      },
+    });
+    expect(brkVar.get()).toMatchObject({ display_value: 5, writing: false });
+    multiReq.flush({
+      run_id: '1',
+      operation: 12,
+      all_queued: false,
+      operation_record: {
+        seq: 12,
+        state: 'queued',
+        done: false,
+        peers: {
+          Engine: {
+            state: 'queued',
+            applied_at_ms: null,
+            late: false,
+            reason: null,
+            applied_writes: null,
+            failed_write: null,
+          },
+          Brake: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'target connection changed',
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      },
+    });
+    const multiQueued = await multiP;
+    expect(brkVar.get()).toMatchObject({ display_value: 5, writing: false });
+    const multiApplied = multiQueued.applied().catch((e: unknown) => e);
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 12,
+      state: 'mixed',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          applied_at_ms: 560,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+        Brake: {
+          state: 'invalid',
+          applied_at_ms: null,
+          late: false,
+          reason: 'target connection changed',
+          applied_writes: 0,
+          failed_write: null,
+        },
+      },
+    });
+    expect(await multiApplied).toMatchObject({
+      code: 'mixed',
+      operation: {
+        seq: 12,
+        peers: {
+          Engine: { state: 'applied', applied_writes: 1 },
+          Brake: { state: 'invalid', applied_writes: 0 },
+        },
+      },
+    });
+    expect(engVar.get()).toMatchObject({
+      write_phase: 'applied',
+      write_status: { kind: 'applied', seq: 12, at_ms: 560 },
+      problem: null,
+    });
+    expect(brkVar.get()).toMatchObject({
+      value: 5,
+      display_value: 5,
+      writing: false,
+      write_phase: 'not-applied',
+      write_status: { kind: 'failed', code: 'invalid', seq: 12, phase: 'not-applied' },
+      problem: { code: 'invalid', message: 'target connection changed' },
+    });
+
+    // Next normal write on brk-3 captures (brk-3, 5) and succeeds.
+    const freshP = brkVar.write(6);
+    const freshReq = rig.http.expectOne('api/write');
+    expect(freshReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { u: 6 } },
+      targets: { Brake: { incarnation: 'brk-3', connection_id: 5 } },
+    });
+    freshReq.flush({ run_id: '1', operation: 13, all_queued: true });
+    await rig.deliver({
+      type: 'operation',
+      run_id: '1',
+      seq: 13,
+      state: 'applied',
+      done: true,
+      peers: {
+        Brake: {
+          state: 'applied',
+          applied_at_ms: 570,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+      },
+    });
+    await expect(freshP).resolves.toMatchObject({ seq: 13, applied_at_ms: 570 });
+    expect(brkVar.get()).toMatchObject({ write_phase: 'applied', problem: null });
+
+    offEng();
+    offBrk();
+  });
 });
 
 describe('PeerOpTracker single-slot anti-spam state machine', () => {
