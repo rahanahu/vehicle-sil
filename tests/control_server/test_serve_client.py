@@ -2218,6 +2218,117 @@ class ServeClientTest(unittest.TestCase):
             self.assertEqual(res_launch["result"], "stopped", res_launch)
         self.assertEqual(launch_single.returncode, 0)
 
+    def test_mid_run_restart_peer_handles_and_cross_run_rejection(self) -> None:
+        """Real-launcher integration tests for mid-run stop/start same-name restart with
+        target-bound PeerHandle, intake receipt vs application, and cross-run old-handle rejection."""
+        cfg = _config("serve_peer_handles_real")
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run1:
+                with run1.control(timeout=scaled(20.0)) as c1:
+                    # Leave initial hold so individual mid-run peer control is active.
+                    t_init = c1.sim.step(ms(10), timeout=scaled(20.0))
+                    self.assertEqual(t_init.now, ms(10))
+
+                    h_eng1 = c1.peer_handle("Engine", timeout=scaled(20.0))
+                    h_dash = c1.peer_handle("Dashboard", timeout=scaled(20.0))
+                    self.assertEqual(h_eng1.run, run1.id)
+                    self.assertEqual(h_dash.peer, "Dashboard")
+
+                    stop_res = h_eng1.stop(timeout=scaled(30.0))
+                    self.assertEqual(stop_res.run, run1.id)
+                    self.assertEqual(stop_res.peer, "Engine")
+                    self.assertEqual(stop_res.connection_id, h_eng1.connection_id)
+                    self.assertEqual(stop_res.incarnation, h_eng1.incarnation)
+
+                    # Dashboard keeps running and stepping while Engine is stopped.
+                    t_mid = c1.sim.step(ms(10), timeout=scaled(20.0))
+                    snap_mid = c1.snapshot(["Dashboard"], settle=True, timeout=scaled(20.0))
+                    self.assertTrue(snap_mid.peers["Dashboard"].connected)
+                    self.assertEqual(t_mid.now, ms(20))
+
+                    # Restart Engine with initial input 55.0.
+                    h_eng2 = c1.start_peer(
+                        "Engine",
+                        initial_inputs={"engine.throttle": 55.0},
+                        timeout=scaled(30.0),
+                    )
+                    self.assertEqual(h_eng2.run, run1.id)
+                    self.assertEqual(h_eng2.peer, "Engine")
+                    self.assertGreater(h_eng2.connection_id, h_eng1.connection_id)
+
+                    # Old handle stop is rejected without affecting restarted Engine.
+                    with self.assertRaises(ControlError) as stale_stop:
+                        h_eng1.stop(timeout=scaled(20.0))
+                    self.assertEqual(stale_stop.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(stale_stop.exception.reason, "connection-mismatch")
+
+                    # Old handle write and intake receipt settle invalid with applied_writes=0.
+                    receipt_old = c1.low.submit_write_receipt(
+                        {"Engine": {"engine.throttle": 11.0}},
+                        targets={"Engine": h_eng1},
+                        timeout=scaled(20.0),
+                    )
+                    self.assertIsNotNone(receipt_old.operation)
+                    assert receipt_old.operation is not None
+                    self.assertEqual(receipt_old.operation.target("Engine").status, "invalid")
+                    self.assertEqual(receipt_old.operation.target("Engine").applied_writes, 0)
+                    op_old = c1.low.wait(receipt_old.seq, until="done", timeout=scaled(20.0))
+                    self.assertEqual(op_old.target("Engine").status, "invalid")
+                    self.assertEqual(op_old.target("Engine").applied_writes, 0)
+
+                    # Restarted Engine still reflects initial input 55.0, then accepts new writes.
+                    t_after_restart = c1.sim.step(ms(10), timeout=scaled(20.0))
+                    s_restart = c1.sample("Engine", at=t_after_restart.now, timeout=scaled(20.0))
+                    self.assertEqual(s_restart.connection_id, h_eng2.connection_id)
+                    self.assertAlmostEqual(s_restart.values["engine.throttle"], 55.0, places=3)
+
+                    op_new = h_eng2.write(
+                        {"engine.throttle": 66.0},
+                        step=ms(10),
+                        timeout=scaled(20.0),
+                    )
+                    self.assertTrue(op_new.ok)
+                    vals_eng2 = c1.values("Engine")
+                    self.assertIsNotNone(vals_eng2)
+                    assert vals_eng2 is not None
+                    self.assertAlmostEqual(vals_eng2.values["engine.throttle"], 66.0, places=3)
+                    snap_both = c1.snapshot(["Engine", "Dashboard"], settle=True, timeout=scaled(20.0))
+                    self.assertTrue(snap_both.peers["Engine"].connected)
+                    self.assertTrue(snap_both.peers["Dashboard"].connected)
+                    w_eng2 = c1.wait_until(
+                        "Engine",
+                        lambda v: abs(v["engine.throttle"] - 66.0) < 0.01,
+                        timeout=scaled(20.0),
+                    )
+                    self.assertEqual(w_eng2.connection_id, h_eng2.connection_id)
+                    c1.sim.stop()
+                res1 = run1.wait(timeout=scaled(120.0))
+                self.assertEqual(res1["result"], "stopped", res1)
+
+            # Cross-Run old handle rejection on Run 2 (0 effect on Run 2).
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run2:
+                self.assertNotEqual(run2.id, run1.id)
+                with run2.control(timeout=scaled(20.0)) as c2:
+                    with self.assertRaises(ControlError) as xr_stop:
+                        c2.stop_peer(h_eng2, timeout=scaled(20.0))
+                    self.assertEqual(xr_stop.exception.reason, "run-changed")
+                    with self.assertRaises(WriteError) as xr_write:
+                        c2.write(
+                            updates={"Engine": {"engine.throttle": 90.0}},
+                            step=ms(10),
+                            targets={"Engine": h_eng2},
+                            timeout=scaled(20.0),
+                        )
+                    self.assertEqual(
+                        (xr_write.exception.stage, xr_write.exception.outcome, xr_write.exception.reason),
+                        ("preflight", "not-sent", "run-changed"),
+                    )
+                    self.assertTrue(c2.snapshot(["Engine"]).peers["Engine"].connected)
+                    c2.sim.stop()
+                res2 = run2.wait(timeout=scaled(120.0))
+                self.assertEqual(res2["result"], "stopped", res2)
+
 
 if __name__ == "__main__":
     unittest.main()
