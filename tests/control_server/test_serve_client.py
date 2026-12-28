@@ -2097,6 +2097,127 @@ class ServeClientTest(unittest.TestCase):
                     self.assertEqual(err.exception.reason, "run-changed")
                 run2.stop(timeout=scaled(60.0))
 
+    def test_initial_single_peer_serve_and_launch_real_launcher(self) -> None:
+        """Real-launcher integration tests for initial single-peer Serve.start() and Launch()
+        (initial_inputs readback at step 0, unstarted sibling peer, usage/validation refusals,
+        and normal full-run recovery on the same resident Serve)."""
+        cfg = _config("initial_single_peer")
+        scenario = SCRATCH / "initial_single_peer_disallowed.yaml"
+        scenario.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: initial single peer contrast\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - wait_until: { Engine.engine.speed: { ge: 1700 } }\n"
+            "    timeout_ms: 500\n",
+            encoding="utf-8",
+        )
+
+        # 1. Resident Serve: initial single-peer run, refusals, then normal full run.
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(
+                peer="Engine",
+                initial_inputs={"engine.throttle": 35.0},
+                start_paused=True,
+                speed="max",
+                timeout=scaled(60.0),
+            ) as run_single:
+                with run_single.control(timeout=scaled(20.0)) as c_single:
+                    # Only Engine is started; sibling Dashboard remains unstarted.
+                    self.assertEqual(set(c_single.prepared_peers.keys()), {"Engine"})
+                    self.assertIn("Engine", run_single.participant_pids)
+                    self.assertNotIn("Dashboard", run_single.participant_pids)
+                    dash_entries = [p for p in c_single.peers() if p.participant == "Dashboard"]
+                    for dash in dash_entries:
+                        self.assertFalse(dash.has_agent)
+                        self.assertFalse(dash.connected)
+
+                    # Step 0 applies initial_inputs=35.0 and reads back at 0 ms, then steps cleanly.
+                    t0 = c_single.sim.run_until(ms(0), timeout=scaled(20.0))
+                    self.assertEqual(t0.now, ms(0))
+                    s0 = c_single.sample("Engine", at=ms(0), timeout=scaled(20.0))
+                    self.assertAlmostEqual(s0.values["engine.throttle"], 35.0, places=3)
+
+                    t1 = c_single.sim.step(ms(10), timeout=scaled(20.0))
+                    self.assertEqual(t1.now, ms(10))
+                    vals1 = c_single.values("Engine")
+                    self.assertIsNotNone(vals1)
+                    assert vals1 is not None
+                    self.assertAlmostEqual(vals1.values["engine.throttle"], 35.0, places=3)
+                    c_single.sim.stop()
+                res_single = run_single.wait(timeout=scaled(120.0))
+                self.assertEqual(res_single["result"], "stopped", res_single)
+
+            # Client-side refusal: initial_inputs without peer fails before sending.
+            with self.assertRaises(ValueError):
+                runner.start(initial_inputs={"engine.throttle": 10.0}, timeout=scaled(60.0))
+
+            # Positive control: the exact same scenario file passes without peer=.
+            with runner.start(
+                scenario=scenario.as_posix(),
+                timeout=scaled(60.0),
+            ) as run_sc_ok:
+                res_sc_ok = run_sc_ok.wait(timeout=scaled(120.0))
+                self.assertEqual(res_sc_ok["result"], "passed", res_sc_ok)
+
+            # Server-side refusal: peer combined with that valid static scenario settles as usage
+            # with the dedicated peer+scenario finding.
+            with runner.start(
+                peer="Engine",
+                scenario=scenario.as_posix(),
+                timeout=scaled(60.0),
+            ) as run_bad:
+                res_bad = run_bad.wait(timeout=scaled(60.0))
+                self.assertEqual(res_bad["result"], "usage", res_bad)
+                check_findings = (res_bad.get("check") or {}).get("findings") or ()
+                self.assertTrue(
+                    any(
+                        f.get("severity") == "error"
+                        and f.get("code") == "usage"
+                        and f.get("message") == 'run: "peer" cannot be combined with a static scenario'
+                        for f in check_findings
+                    ),
+                    res_bad,
+                )
+
+            # Normal full launch (no peer=) still starts both Engine and Dashboard on the same Serve.
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_norm:
+                with run_norm.control(timeout=scaled(20.0)) as c_norm:
+                    self.assertEqual(set(c_norm.prepared_peers.keys()), {"Engine", "Dashboard"})
+                    self.assertIn("Engine", run_norm.participant_pids)
+                    self.assertIn("Dashboard", run_norm.participant_pids)
+                    t_norm = c_norm.sim.step(ms(10), timeout=scaled(20.0))
+                    self.assertEqual(t_norm.now, ms(10))
+                    snap_norm = c_norm.snapshot(["Engine", "Dashboard"], settle=True, timeout=scaled(20.0))
+                    self.assertTrue(snap_norm.peers["Engine"].connected)
+                    self.assertTrue(snap_norm.peers["Dashboard"].connected)
+                    c_norm.sim.stop()
+                res_norm = run_norm.wait(timeout=scaled(120.0))
+                self.assertEqual(res_norm["result"], "stopped", res_norm)
+
+        # 2. Launch(..., peer=..., initial_inputs=...) single-run helper.
+        with Launch(
+            LAUNCH,
+            cfg,
+            peer="Engine",
+            initial_inputs={"engine.throttle": 35.0},
+            start_paused=True,
+            speed="max",
+        ) as launch_single:
+            with launch_single.control(timeout=scaled(20.0)) as c_launch:
+                self.assertEqual(set(c_launch.prepared_peers.keys()), {"Engine"})
+                self.assertIn("Engine", launch_single.participant_pids)
+                self.assertNotIn("Dashboard", launch_single.participant_pids)
+                t0_l = c_launch.sim.run_until(ms(0), timeout=scaled(20.0))
+                self.assertEqual(t0_l.now, ms(0))
+                s0_l = c_launch.sample("Engine", at=ms(0), timeout=scaled(20.0))
+                self.assertAlmostEqual(s0_l.values["engine.throttle"], 35.0, places=3)
+                c_launch.sim.stop()
+            res_launch = launch_single.wait(timeout=scaled(120.0))
+            self.assertEqual(res_launch["result"], "stopped", res_launch)
+        self.assertEqual(launch_single.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,13 @@ if TYPE_CHECKING:
     from .client import Control
     from .timeline import Timeline
 
-from .protocol import REASON_REAP_UNCONFIRMED, REASON_TIMEOUT, validate_command_id
+from .protocol import (
+    REASON_REAP_UNCONFIRMED,
+    REASON_TIMEOUT,
+    validate_command_id,
+    validate_initial_inputs,
+    validate_peer_name,
+)
 from .serve import (
     LaunchError,
     RunHandle,
@@ -150,12 +156,20 @@ class Launch:
         record_can: Optional[bool] = None,
         can_max_bytes: Optional[int] = None,
         timeline: Optional[Union[str, os.PathLike]] = None,
+        peer: Optional[str] = None,
+        initial_inputs: Optional[Mapping[str, Union[bool, int, float]]] = None,
         arguments: Sequence[str] = (),
         cwd: Optional[Union[str, os.PathLike]] = None,
         stderr: Optional[Any] = None,
         keep_logs: bool = True,
     ) -> None:
         host_args = _validate_host_arguments(arguments)
+        if initial_inputs is not None and peer is None:
+            raise ValueError("initial_inputs requires peer")
+        valid_peer = validate_peer_name(peer) if peer is not None else None
+        valid_initial_inputs = (
+            validate_initial_inputs(initial_inputs) if initial_inputs is not None else None
+        )
         if request is not None:
             os.fspath(request)
         if timeline is not None:
@@ -224,6 +238,8 @@ class Launch:
                 request=request,
                 intent=intent_dict,
                 timeline=timeline,
+                peer=valid_peer,
+                initial_inputs=valid_initial_inputs,
             )
         except BaseException as exc:
             try:
