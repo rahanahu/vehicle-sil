@@ -2330,31 +2330,44 @@ class Control:
     ) -> None:
         """Monotonically record `connected=False` for `(name, connection_id, incarnation)`.
         Supports bound, pending, invalidated, and not-yet-bound entries without rolling back newer generations.
+        Forward generation drift on a bound or pending entry persistently invalidates `name` with
+        `observed_disconnected=True`.
         Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
         prev_stopped = self._stopped_peer_generations.get(name)
         if prev_stopped is None or connection_id > prev_stopped[0]:
             self._stopped_peer_generations[name] = (connection_id, incarnation)
         elif connection_id == prev_stopped[0] and not prev_stopped[1] and incarnation:
             self._stopped_peer_generations[name] = (connection_id, incarnation)
+        self._checked_no_agent.discard(name)
 
         existing = self._bound_peers.get(name)
-        if (
-            isinstance(existing, _BoundPeerDefinition)
-            and existing.connection_id == connection_id
-            and existing.incarnation == incarnation
-            and existing.peer.connected
-        ):
-            self._bound_peers[name] = dataclasses.replace(
-                existing,
-                peer=dataclasses.replace(existing.peer, connected=False),
-            )
-        elif (
-            isinstance(existing, _PendingPeerGeneration)
-            and existing.connection_id == connection_id
-            and existing.incarnation == incarnation
-            and existing.connected
-        ):
-            self._bound_peers[name] = dataclasses.replace(existing, connected=False)
+        if isinstance(existing, (_BoundPeerDefinition, _PendingPeerGeneration)):
+            if connection_id > existing.connection_id:
+                self._bound_peers[name] = _InvalidatedPeer(
+                    reason="connection-changed",
+                    message=_conn_drift_message(name, existing.connection_id, connection_id),
+                    observed_connection_id=connection_id,
+                    observed_incarnation=incarnation,
+                    observed_disconnected=True,
+                    observed_conflict=False,
+                )
+            elif connection_id == existing.connection_id and existing.incarnation != incarnation:
+                self._bound_peers[name] = _InvalidatedPeer(
+                    reason="incarnation-changed",
+                    message=_inc_drift_message(name, existing.incarnation, incarnation),
+                    observed_connection_id=connection_id,
+                    observed_incarnation=incarnation,
+                    observed_disconnected=True,
+                    observed_conflict=True,
+                )
+            elif connection_id == existing.connection_id and existing.incarnation == incarnation:
+                if isinstance(existing, _BoundPeerDefinition) and existing.peer.connected:
+                    self._bound_peers[name] = dataclasses.replace(
+                        existing,
+                        peer=dataclasses.replace(existing.peer, connected=False),
+                    )
+                elif isinstance(existing, _PendingPeerGeneration) and existing.connected:
+                    self._bound_peers[name] = dataclasses.replace(existing, connected=False)
         elif isinstance(existing, _InvalidatedPeer) and connection_id >= existing.observed_connection_id:
             self._advance_invalidation_locked(
                 name,
@@ -2792,6 +2805,7 @@ class Control:
         assert self.run is not None
 
         with self._acquire_defs_lock(deadline, label="peer_handle"):
+            _remaining_from_deadline(deadline, label="peer_handle")
             handle = self._peer_handle_from_binding_locked(valid_peer)
             if handle is not None:
                 return handle
@@ -2808,6 +2822,7 @@ class Control:
             raise ControlError(grpc.StatusCode.NOT_FOUND, f"no peer {valid_peer}")
 
         with self._acquire_defs_lock(deadline, label="peer_handle"):
+            _remaining_from_deadline(deadline, label="peer_handle")
             handle = self._peer_handle_from_binding_locked(valid_peer)
             if handle is not None:
                 return handle

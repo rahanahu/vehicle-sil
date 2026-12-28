@@ -376,7 +376,7 @@ class _PeerControlMockServer:
                     if p is None:
                         context.abort(grpc.StatusCode.NOT_FOUND, f"no peer {request.peer}")
                     if not p.connected:
-                        return pb.GetValuesReply(has_values=False, incarnation=p.incarnation, connection_id=0)
+                        return pb.GetValuesReply(has_values=False, incarnation="", connection_id=0)
                     return pb.GetValuesReply(
                         has_values=True,
                         incarnation=p.incarnation,
@@ -1705,7 +1705,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
                 c.values("B")
             self.assertEqual(b_still.exception.reason, "connection-changed")
 
-        # 5. N1: Unbound peer stopped via stop_peer(2, "inc-2") -> stale ListPeers MUST NOT
+        # 5. Unbound peer stopped via stop_peer(2, "inc-2") -> stale ListPeers MUST NOT
         #    roll back to conn=1, bind conflicting inc, or resurrect connected=True on conn=2.
         srv5 = self._start(
             peers=[_PeerState(participant="A", connection_id=2, incarnation="inc-2", x=20)],
@@ -1744,7 +1744,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
             self.assertEqual(clamped_write.exception.reason, "peer-disconnected")
             srv5.on_list_peers = None
 
-        # 5b. Positive contrast to N1: unbound peer stopped via stop_peer(2, "inc-2") -> first
+        # 5b. Positive contrast to stop-watermark guard: unbound peer stopped via stop_peer(2, "inc-2") -> first
         #     observation is genuine next generation (3, "inc-3") without re-observing conn=2 ->
         #     initial bind, values(), write(), and stop_peer() all succeed targeting generation 3.
         srv5b = self._start(
@@ -1779,7 +1779,7 @@ class PeerHandlesUnitTest(unittest.TestCase):
             stopped_a3 = h_a3.stop()
             self.assertEqual((stopped_a3.connection_id, stopped_a3.incarnation), (3, "inc-3"))
 
-        # 6. N2: incarnation-changed(obs=1) -> in-flight start_peer("A") returning (2, "inc-2")
+        # 6. incarnation-changed(obs=1) -> in-flight start_peer("A") returning (2, "inc-2")
         #    while unrelated ListPeers observes A at (2, "inc-2") -> start_peer MUST succeed!
         srv6 = self._start(
             peers=[
@@ -1815,6 +1815,92 @@ class PeerHandlesUnitTest(unittest.TestCase):
             assert v_a6 is not None
             self.assertEqual(v_a6.values["x"], 88)
             self.assertTrue(h_a6.write({"x": 89}, step=ms(10)).ok)
+
+        # 7. stop_peer() confirming a newer generation (or same-conn incarnation mismatch) on a
+        #    Control that holds Bound(1) or Pending(1) must invalidate the stale binding immediately
+        #    (0 RPCs on subsequent peer_handle / values / implicit writes) while allowing start_peer(3).
+        for mode in ("bound", "pending"):
+            srv7 = self._start(
+                peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10)]
+                if mode == "bound"
+                else [],
+                next_conn_id=1 if mode == "pending" else 2,
+            )
+            with Control.for_current_run(srv7.address) as c:
+                if mode == "bound":
+                    self.assertEqual(c.peer_handle("A").connection_id, 1)
+                else:
+                    h_p1 = c.start_peer("A")
+                    self.assertEqual((h_p1.connection_id, h_p1.incarnation), (1, "inc-1"))
+
+                # External actor restarts A to (2, "inc-2"); caller stops gen 2 via this Control.
+                with srv7._lock:
+                    srv7.peers["A"] = _PeerState(
+                        participant="A",
+                        connection_id=2,
+                        incarnation="inc-2",
+                        connected=True,
+                        x=20,
+                        sample_ns=ms(10).ns,
+                    )
+                    srv7.next_conn_id = 3
+                assert c.run is not None
+                h_ext2 = PeerHandle(run=c.run, peer="A", connection_id=2, incarnation="inc-2")
+                self.assertEqual(c.stop_peer(h_ext2).connection_id, 2)
+
+                srv7.clear_calls()
+                with self.assertRaises(ControlError, msg=mode) as ph_err:
+                    c.peer_handle("A")
+                self.assertEqual(ph_err.exception.reason, "connection-changed", msg=mode)
+                with self.assertRaises(ControlError, msg=mode) as val_err:
+                    c.values("A")
+                self.assertEqual(val_err.exception.reason, "connection-changed", msg=mode)
+                for label, fn in (
+                    ("write", lambda: c.write(updates={"A": {"x": 21}}, step=ms(10))),
+                    ("submit_write", lambda: c.low.submit_write({"A": {"x": 21}})),
+                    ("submit_write_receipt", lambda: c.low.submit_write_receipt({"A": {"x": 21}})),
+                ):
+                    with self.assertRaises(WriteError, msg=f"{mode}:{label}") as w_err:
+                        fn()
+                    self.assertEqual(
+                        (w_err.exception.stage, w_err.exception.outcome, w_err.exception.reason),
+                        ("preflight", "not-sent", "connection-changed"),
+                        msg=f"{mode}:{label}",
+                    )
+                self.assertEqual(srv7.rpc_names(), [], msg=mode)
+
+                # Explicit recovery via start_peer("A") -> conn=3 succeeds cleanly.
+                h_a3 = c.start_peer("A", initial_inputs={"x": 35})
+                self.assertEqual(h_a3.connection_id, 3)
+                v_a3 = c.values("A")
+                assert v_a3 is not None
+                self.assertEqual(v_a3.values["x"], 35)
+                self.assertTrue(h_a3.write({"x": 36}, step=ms(10)).ok)
+
+        # Same-connection incarnation mismatch observed via stop_peer() also invalidates Bound(1).
+        srv7b = self._start(
+            peers=[_PeerState(participant="A", connection_id=1, incarnation="inc-1", x=10)],
+            next_conn_id=2,
+        )
+        with Control.for_current_run(srv7b.address) as c:
+            self.assertEqual(c.peer_handle("A").connection_id, 1)
+            with srv7b._lock:
+                srv7b.peers["A"].incarnation = "inc-other"
+            assert c.run is not None
+            h_other = PeerHandle(run=c.run, peer="A", connection_id=1, incarnation="inc-other")
+            self.assertEqual(c.stop_peer(h_other).incarnation, "inc-other")
+
+            srv7b.clear_calls()
+            with self.assertRaises(ControlError) as inc_ph:
+                c.peer_handle("A")
+            self.assertEqual(inc_ph.exception.reason, "incarnation-changed")
+            with self.assertRaises(WriteError) as inc_w:
+                c.write(updates={"A": {"x": 12}}, step=ms(10))
+            self.assertEqual(
+                (inc_w.exception.stage, inc_w.exception.outcome, inc_w.exception.reason),
+                ("preflight", "not-sent", "incarnation-changed"),
+            )
+            self.assertEqual(srv7b.rpc_names(), [])
 
 
 if __name__ == "__main__":
