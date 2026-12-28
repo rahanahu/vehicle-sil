@@ -703,6 +703,12 @@ void RunSamples::record_initial_starts(const std::vector<std::string>& participa
     std::rotate(event_queue_.begin(), event_queue_.begin() + static_cast<std::ptrdiff_t>(queued), event_queue_.end());
 }
 
+void RunSamples::watch_optional_starts(std::vector<std::string> names, FirstRunning first_running)
+{
+    pending_starts_ = std::move(names);
+    first_running_ = std::move(first_running);
+}
+
 void RunSamples::record_ecu_event(const std::string& participant, control::Event event)
 {
     const std::lock_guard lock(mutex_);
@@ -719,6 +725,8 @@ void RunSamples::events_ends()
     const std::lock_guard lock(mutex_);
     events_recording_ = false;
     event_queue_.clear();
+    pending_starts_.clear();
+    first_running_ = {};
 }
 
 std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> RunSamples::take()
@@ -791,18 +799,53 @@ std::vector<RunSamples::RecorderItem> RunSamples::take_recorded_items_and_end()
 
 std::vector<RunSamples::EventBatch> RunSamples::take_events()
 {
-    std::vector<EventBatch> taken;
-    const std::lock_guard lock(mutex_);
-    taken.swap(event_queue_);
-    return taken;
+    return take_events(false);
 }
 
 std::vector<RunSamples::EventBatch> RunSamples::take_events_and_end()
 {
+    return take_events(true);
+}
+
+std::vector<RunSamples::EventBatch> RunSamples::take_events(bool end)
+{
+    // Query before closing the event window. Never take the runtime's peer lock
+    // while holding the tap mutex.
+    std::vector<EventBatch> starts;
+    if (!pending_starts_.empty())
+    {
+        std::erase_if(pending_starts_, [&](const std::string& name) {
+            const auto at = first_running_(name);
+            if (!at)
+            {
+                return false;
+            }
+            starts.push_back({name, {{*at, control::EventLevel::Info, "Runner: ECU start confirmed"}}});
+            return true;
+        });
+        if (end || pending_starts_.empty())
+        {
+            pending_starts_.clear();
+            first_running_ = {};
+        }
+    }
     std::vector<EventBatch> taken;
-    const std::lock_guard lock(mutex_);
-    taken.swap(event_queue_);
-    events_recording_ = false;
+    {
+        const std::lock_guard lock(mutex_);
+        taken.swap(event_queue_);
+        if (end)
+        {
+            events_recording_ = false;
+        }
+    }
+    for (auto& start : starts)
+    {
+        // A log or departure of this ECU may already be queued at the same time.
+        const auto pos = std::find_if(taken.begin(), taken.end(), [&](const EventBatch& batch) {
+            return batch.participant == start.participant;
+        });
+        taken.insert(pos, std::move(start));
+    }
     return taken;
 }
 

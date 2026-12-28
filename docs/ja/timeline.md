@@ -387,7 +387,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 | `level` | 重大度の文字列（`"info"`、`"warning"`、`"error"`） |
 | `text` | イベント本文 |
 
-- Runner は初期起動を確認した ECU ごとに、実行開始の 0 ms に `Runner: ECU start confirmed` を記録します。途中の起動も同じ文面で、成立を確認した時点の仮想時刻を使います。初回演算の時刻は `peer_generations[].first_step_ms` で確認できます。
+- Runner は初期起動を確認した必須 ECU ごとに、実行開始の 0 ms に `Runner: ECU start confirmed` を記録します。起動時にランチャーが立ち上げた任意 ECU には、途中から参加した場合も、コントローラーが最初に Running を観測した仮想時刻を使います。途中の起動も同じ文面で、成立を確認した時点の仮想時刻を使います。初回演算の時刻は `peer_generations[].first_step_ms` で確認できます。
 - 個別停止が成立すると `Runner: ECU stop confirmed`、強制停止が成立すると警告 `Runner: forced ECU stop confirmed` が残ります。任意参加の ECU が予期せず終了したときは回収確認後に警告を、実行失敗の原因が ECU に確定したときはエラーを記録します。要求だけでは成立になりません。再接続で起動を重ねず、全体終了時に個別停止を補いません。子プロセスの標準出力と標準エラーは実時間のログに残ります。
 - `recorded_to_ms`（失敗後の記録期間を含む）までのイベントを仮想時刻、参加者名の順に並べます。同じ時刻の同じ ECU の停止と再起動は、配列の保存順に読んでください。比較では `(at_ms, participant, level, text)` ごとの件数を使うため、順序だけの違いは検出しません。信号が観測できなかった区間は `series[].gaps[]` で確認します。
 - ECU のステップ（`on_step()`、`every()`、`at()`、受信ハンドラー）からイベントを送出するには、`ecu.log()` に `vehicle_sil::control::EventLevel::Info`、`Warning`、`Error` のいずれかを渡します（`vehicle_sil/simulation/ecu_main.hpp` 以外の `#include` は不要です）。

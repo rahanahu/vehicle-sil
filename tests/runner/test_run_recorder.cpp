@@ -1764,6 +1764,37 @@ TEST_CASE(run_recorder_confirmations_share_log_order_and_extend_manual_recording
     CHECK(fix.samples.take_events().empty());
 }
 
+TEST_CASE(run_recorder_optional_start_uses_first_running_once_through_the_last_drain)
+{
+    for (const bool last_drain : {false, true})
+    {
+        RecorderFixture fix("B", {}, true);
+        fix.recorder.begin(*fix.transport);
+        std::optional<SimTime> observed;
+        fix.samples.watch_optional_starts({"B", "Never"}, [&](const std::string& name) {
+            return name == "B" ? observed : std::nullopt;
+        });
+        fix.recorder.drain();
+        observed = at(50ms);
+        fix.samples.record_ecu_event("B", {at(50ms), control::EventLevel::Info, "stop"});
+        if (!last_drain)
+        {
+            fix.recorder.drain();
+            observed = at(80ms);
+        }
+        fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+        const auto& rec = fix.outcome.scenario.timeline_record;
+        CHECK(rec != nullptr);
+        CHECK(rec->recorded_to() == at(50ms));
+        CHECK_EQ(rec->events().size(), std::size_t{2});
+        CHECK(rec->events()[0].participant == "B");
+        CHECK(rec->events()[0].at == at(50ms));
+        CHECK(rec->events()[0].text == "Runner: ECU start confirmed");
+        CHECK(rec->events()[1].text == "stop");
+        CHECK(fix.samples.take_events().empty());
+    }
+}
+
 TEST_CASE(run_recorder_generations_only_for_names_with_retained_history)
 {
     struct Case

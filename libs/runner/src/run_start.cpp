@@ -1170,6 +1170,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         // Individual startup has already committed under the controller guard. For a batch,
         // a configured slot or a control hello alone does not establish participation.
         std::vector<std::string> started;
+        std::vector<std::string> pending;
         for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
         {
             const auto& run = outcome_.participants[i];
@@ -1178,11 +1179,25 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
             {
                 continue;
             }
-            if ((ctx_.plan.individual_initial_start && i == 0) ||
-                controller.runtime().peer_reached_running(run.name))
+            const auto first = controller.runtime().peer_first_running(run.name);
+            if ((ctx_.plan.individual_initial_start && i == 0) || (first && (run.required || *first == SimTime{})))
             {
                 started.push_back(run.name);
             }
+            else if (first)
+            {
+                samples_->record_ecu_event(run.name, {*first, control::EventLevel::Info, "Runner: ECU start confirmed"});
+            }
+            else if (!run.required && !run.manual)
+            {
+                pending.push_back(run.name);
+            }
+        }
+        if (!pending.empty())
+        {
+            samples_->watch_optional_starts(std::move(pending), [&runtime = controller.runtime()](const std::string& name) {
+                return runtime.peer_first_running(name);
+            });
         }
         if (ctx_.scenario)
         {

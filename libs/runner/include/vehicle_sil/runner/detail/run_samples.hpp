@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -151,6 +152,10 @@ public:
     void events_begins();
     /// Before the first drain, put confirmed initial starts before any step-zero ECU logs.
     void record_initial_starts(const std::vector<std::string>& participants);
+    /// Before the first drain, register launcher-started optional ECUs still waiting for Running.
+    /// Only the event consumer queries the runtime, outside the tap mutex, until its last drain.
+    using FirstRunning = std::function<std::optional<SimTime>(const std::string&)>;
+    void watch_optional_starts(std::vector<std::string> names, FirstRunning first_running);
     /// Main thread, after the result is committed. Shares the ECU log queue and its cutoff.
     void record_ecu_event(const std::string& participant, control::Event event);
     /// Stops queueing structured ECU events and clears any unread batches.
@@ -264,6 +269,10 @@ private:
     std::vector<RecorderItem> recorder_items_;
     bool events_recording_ = false;
     std::vector<EventBatch> event_queue_;
+    // The single event consumer (scenario thread, then main after join, or main alone).
+    std::vector<std::string> pending_starts_;
+    FirstRunning first_running_;
+    [[nodiscard]] std::vector<EventBatch> take_events(bool end);
     // The main thread's:
     bool tapped_ = false;
     bool events_tapped_ = false;
