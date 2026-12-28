@@ -411,7 +411,7 @@ export class VsilPeerControlsElement extends Part {
       const part = low?.session.session
         .get()
         ?.participants.find((entry) => entry.name === peerName);
-      return part !== undefined && (part.state === 'starting' || part.state === 'joined');
+      return part !== undefined && (part.state === 'started' || part.state === 'joined');
     };
 
     const currentOpFor = (peerName: string): 'start' | 'stop' | null => {

@@ -87,6 +87,11 @@ function isRunActiveStatus(run: string): boolean {
   return run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
 }
 
+/** Real launcher participant states where a peer process is launching/joined before live variables connect. */
+function isParticipantLaunching(state: string | null): boolean {
+  return state === 'started' || state === 'joined';
+}
+
 function rawRecordOf(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -704,7 +709,7 @@ export class ParticipantStatus implements OnInit {
         : 'blocked';
     }
     const part = this.liveParticipantOf(peer);
-    if (part && (part.state === 'starting' || part.state === 'joined')) {
+    if (part && isParticipantLaunching(part.state)) {
       return 'blocked';
     }
     return 'start';
@@ -804,7 +809,7 @@ export class ParticipantStatus implements OnInit {
 
     const connected = this.ecuVariables.peerConnected(p.name);
     const peerTarget = this.ecuVariables.peerTarget(p.name);
-    const launchingBeforeLive = !connected && (p.state === 'starting' || p.state === 'joined');
+    const launchingBeforeLive = !connected && isParticipantLaunching(p.state);
 
     let op: 'start' | 'stop' | null;
     if (connected) {
@@ -1013,7 +1018,7 @@ export class ParticipantStatus implements OnInit {
     if (!this.isPeerControllableNow(peer)) return;
 
     const part = this.liveParticipantOf(peer);
-    if (part && (part.state === 'starting' || part.state === 'joined')) return;
+    if (part && isParticipantLaunching(part.state)) return;
 
     const mode = this.modes().get(peer) ?? 'reset';
     let startOpts: PeerStartOptions | undefined;

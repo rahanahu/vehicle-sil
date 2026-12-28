@@ -847,13 +847,46 @@ describe('ParticipantStatus peer controls', () => {
     expect(btn.getAttribute('aria-disabled')).not.toBe('true');
   });
 
-  it('keeps busy state and 504 unknown / 409 refused diagnostics visible while starting/joined precedes live variables without enabling a new Start', async () => {
+  it('blocks Start while real participant started/joined precedes live variables even when HTTP is idle, and keeps busy and 504 unknown / 409 refused diagnostics visible', async () => {
+    // Another screen started Brake: HTTP tracker on this screen is completely idle,
+    // yet real launcher state `started` before live variables must block Start (display + send guard).
+    fixture.componentInstance.participants.set([
+      participant('Brake', { state: 'started', controlLink: null }),
+    ]);
+    await deliver(makeHello('1', []), { type: 'synced', run_id: '1', last_seq: 1 });
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: { event: 'participant', seq: 15, t_ms: 150, name: 'Brake', state: 'started', pid: 42 },
+    });
+    expect(toggleButton('Brake')).not.toBeNull();
+    expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('none');
+    expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
+    expect(toggleButton('Brake')?.textContent?.trim()).toBe('起動中…');
+    expect(modeSelect('Brake')).toBeNull();
+    toggleButton('Brake')!.click();
+    const comp = fixture.debugElement.query(By.directive(ParticipantStatus))
+      .componentInstance as unknown as { onTogglePeer(peer: string): void };
+    comp.onTogglePeer('Brake');
+    http.verify();
+
+    // Brake exits -> Start re-enables; trigger Start POST while Brake is not in variables.peers yet.
     fixture.componentInstance.participants.set([
       participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
     ]);
-    await deliver(makeHello('1', []), { type: 'synced', run_id: '1', last_seq: 1 });
-
-    // Trigger Start POST while Brake is not in variables.peers yet.
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: {
+        event: 'participant',
+        seq: 16,
+        t_ms: 160,
+        name: 'Brake',
+        state: 'ended',
+        exit_code: 0,
+        signal: null,
+      },
+    });
     const btn = toggleButton('Brake')!;
     expect(btn.getAttribute('data-action')).toBe('start');
     btn.click();
@@ -862,11 +895,15 @@ describe('ParticipantStatus peer controls', () => {
     expect(btn.getAttribute('aria-disabled')).toBe('true');
     expect(btn.textContent?.trim()).toBe('起動中…');
 
-    // Launcher reports starting, then joined, BEFORE variables.peers connects Brake.
+    // Launcher reports `started`, then `joined`, BEFORE variables.peers connects Brake.
     fixture.componentInstance.participants.set([
-      participant('Brake', { state: 'starting', controlLink: null }),
+      participant('Brake', { state: 'started', controlLink: null }),
     ]);
-    fixture.detectChanges();
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: { event: 'participant', seq: 17, t_ms: 170, name: 'Brake', state: 'started', pid: 43 },
+    });
     expect(toggleButton('Brake')).not.toBeNull();
     expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
     expect(toggleButton('Brake')?.textContent?.trim()).toBe('起動中…');
@@ -876,7 +913,11 @@ describe('ParticipantStatus peer controls', () => {
     fixture.componentInstance.participants.set([
       participant('Brake', { state: 'joined', controlLink: null }),
     ]);
-    fixture.detectChanges();
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: { event: 'participant', seq: 18, t_ms: 180, name: 'Brake', state: 'joined', pid: 43 },
+    });
     expect(toggleButton('Brake')).not.toBeNull();
     expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
 
@@ -903,11 +944,23 @@ describe('ParticipantStatus peer controls', () => {
     toggleButton('Brake')!.click();
     http.verify();
 
-    // Process exits -> Start re-enables; next Start hits 409 while starting precedes live variables.
+    // Process exits -> Start re-enables; next Start hits 409 while `started` precedes live variables.
     fixture.componentInstance.participants.set([
       participant('Brake', { state: 'ended', stopRequested: true, controlLink: null }),
     ]);
-    fixture.detectChanges();
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: {
+        event: 'participant',
+        seq: 19,
+        t_ms: 190,
+        name: 'Brake',
+        state: 'ended',
+        exit_code: 0,
+        signal: null,
+      },
+    });
     expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('start');
     expect(toggleButton('Brake')?.getAttribute('aria-disabled')).not.toBe('true');
 
@@ -915,11 +968,15 @@ describe('ParticipantStatus peer controls', () => {
     fixture.detectChanges();
     const secondReq = http.expectOne('api/runs/1/peers/start');
     fixture.componentInstance.participants.set([
-      participant('Brake', { state: 'starting', controlLink: null }),
+      participant('Brake', { state: 'started', controlLink: null }),
     ]);
-    fixture.detectChanges();
+    await deliver({
+      type: 'event',
+      run_id: '1',
+      event: { event: 'participant', seq: 20, t_ms: 200, name: 'Brake', state: 'started', pid: 44 },
+    });
     secondReq.flush(
-      { error: { code: 'already-active', message: 'Brake already starting' } },
+      { error: { code: 'already-active', message: 'Brake already started' } },
       { status: 409, statusText: 'Conflict' },
     );
     await vi.advanceTimersByTimeAsync(0);
@@ -927,7 +984,7 @@ describe('ParticipantStatus peer controls', () => {
     expect(toggleButton('Brake')?.getAttribute('data-action')).toBe('none');
     expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
     expect(peerNote('Brake')?.getAttribute('data-outcome')).toBe('refused');
-    expect(peerNote('Brake')?.textContent).toContain('Brake already starting');
+    expect(peerNote('Brake')?.textContent).toContain('Brake already started');
     expect(peerNote('Brake')?.textContent).not.toContain('成否不明:');
     toggleButton('Brake')!.click();
     http.verify();
@@ -1320,14 +1377,15 @@ describe('ParticipantStatus peer controls', () => {
     });
     await vi.advanceTimersByTimeAsync(0);
 
-    // 6. Pre-render WS session.participants round-trip (ended -> starting -> ended) discards held press.
+    // 6. WS session.participants round-trip (ended -> real `started` -> ended) on the same connected DOM node
+    // discards held pointer and Space presses while HTTP is idle, then accepts the next fresh Start.
     brakeBtn.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 7, bubbles: true }),
     );
     await deliverWithoutRender({
       type: 'event',
       run_id: '1',
-      event: { event: 'participant', seq: 30, t_ms: 300, name: 'Brake', state: 'starting', pid: 9 },
+      event: { event: 'participant', seq: 30, t_ms: 300, name: 'Brake', state: 'started', pid: 9 },
     });
     await deliverWithoutRender({
       type: 'event',
@@ -1341,9 +1399,36 @@ describe('ParticipantStatus peer controls', () => {
         exit_code: 0,
       },
     });
+    expect(toggleButton('Brake')).toBe(brakeBtn);
+    expect(brakeBtn.isConnected).toBe(true);
     brakeBtn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 7, bubbles: true }),
     );
+    http.verify();
+
+    brakeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: { event: 'participant', seq: 32, t_ms: 320, name: 'Brake', state: 'started', pid: 10 },
+    });
+    await deliverWithoutRender({
+      type: 'event',
+      run_id: '1',
+      event: {
+        event: 'participant',
+        seq: 33,
+        t_ms: 330,
+        name: 'Brake',
+        state: 'ended',
+        exit_code: 0,
+      },
+    });
+    expect(toggleButton('Brake')).toBe(brakeBtn);
+    expect(brakeBtn.isConnected).toBe(true);
+    brakeBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    brakeBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
     http.verify();
 
     // Fresh press after session.participants round-trip succeeds.

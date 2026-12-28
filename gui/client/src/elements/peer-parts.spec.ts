@@ -602,8 +602,28 @@ describe('<vsil-peer-controls>', () => {
     expect(standbyBtn.textContent).toBe('Start');
     expect(standbyBtn.disabled).toBe(false);
 
-    // Trigger Start on Standby; participant transitions to starting before live variables arrive,
+    // Another screen starts Standby (HTTP tracker on this element is idle):
+    // real launcher state `started` before live variables must block Start (0 POSTs).
+    setSessionParticipants(
+      initialParticipants.map((p) => (p.name === 'Standby' ? { ...p, state: 'started' } : p)),
+    );
+    await settle();
+    expect(standbyBtn.isConnected).toBe(true);
+    expect(standbyBtn.disabled).toBe(true);
+    expect(standbyBtn.dataset['action']).toBe('none');
+    expect(standbyRow.querySelector('.vsil-peer-state')!.textContent).toBe('Starting…');
+    standbyBtn.click();
+    await settle();
+    expect(front.spies.startPeer).not.toHaveBeenCalled();
+
+    // Return to standby disabled -> Start re-enables; trigger Start on Standby,
+    // participant transitions to real `started` before live variables arrive,
     // and POST fails with 504 (unknown) -> diagnostic stays visible and new Start stays disabled.
+    setSessionParticipants(initialParticipants);
+    await settle();
+    expect(standbyBtn.disabled).toBe(false);
+    expect(standbyBtn.dataset['action']).toBe('start');
+
     const startDef = deferred<PeerStartResult>();
     front.spies.startPeer.mockImplementationOnce(() => startDef.promise);
     standbyBtn.click();
@@ -614,7 +634,7 @@ describe('<vsil-peer-controls>', () => {
     });
 
     setSessionParticipants(
-      initialParticipants.map((p) => (p.name === 'Standby' ? { ...p, state: 'starting' } : p)),
+      initialParticipants.map((p) => (p.name === 'Standby' ? { ...p, state: 'started' } : p)),
     );
     startDef.reject(new ActionError('peer-start-timeout', 'peer start timed out', 'unknown'));
     await settle();
@@ -657,7 +677,7 @@ describe('<vsil-peer-controls>', () => {
     });
   });
 
-  it('invalidates pointer and Space presses held across intervening scenario-running, participant starting->ended, and same-peer opTracker transitions while preserving presses across unrelated peer updates', async () => {
+  it('invalidates pointer and Space presses held across intervening scenario-running, participant started->ended, and same-peer opTracker transitions while preserving presses across unrelated peer updates', async () => {
     const front = fakeFront();
     const partView = (name: string, state: string) => ({
       name,
@@ -770,7 +790,7 @@ describe('<vsil-peer-controls>', () => {
     brakeBtn.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 2, bubbles: true }),
     );
-    setParticipants([partView('Brake', 'joined'), partView('Engine', 'starting')]);
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'started')]);
     setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
     brakeBtn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 2, bubbles: true }),
@@ -796,13 +816,15 @@ describe('<vsil-peer-controls>', () => {
     expect(front.spies.stopPeer).toHaveBeenCalledTimes(2);
     expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
 
-    // 4. Start held via pointer and Space across participant starting -> ended -> same Start -> 0 POSTs; fresh -> 1 POST.
+    // 4. Start held via pointer and Space across real participant started -> ended -> same Start -> 0 POSTs; fresh -> 1 POST.
     engineBtn.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
     );
-    setParticipants([partView('Brake', 'joined'), partView('Engine', 'starting')]);
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'started')]);
+    expect(engineBtn.isConnected).toBe(true);
     expect(engineBtn.disabled).toBe(true);
     setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
+    expect(engineBtn.isConnected).toBe(true);
     expect(engineBtn.disabled).toBe(false);
     engineBtn.dispatchEvent(
       new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
@@ -811,8 +833,9 @@ describe('<vsil-peer-controls>', () => {
     expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
 
     engineBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
-    setParticipants([partView('Brake', 'joined'), partView('Engine', 'starting')]);
+    setParticipants([partView('Brake', 'joined'), partView('Engine', 'started')]);
     setParticipants([partView('Brake', 'joined'), partView('Engine', 'ended')]);
+    expect(engineBtn.isConnected).toBe(true);
     engineBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
     engineBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
     await settle();
