@@ -44,6 +44,7 @@ PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]*)+$")
 
 _Priority = int | tuple[int, int, int]
 _Entry = tuple[int, _Priority, str, str, object]
+_GenKey = tuple[int, str] | None
 _FINAL_STATES = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
 
 
@@ -103,6 +104,9 @@ class _Open:
     writes: dict[str, dict[str, tuple[int, object]]]  # peer -> name -> (write_order, value)
     requested_at_ms: int | None = None
     done_peers: set[str] = field(default_factory=set)
+    targets: dict[str, tuple[str, int]] | None = None
+    peer_generations: dict[str, int] | None = None
+    enums: dict[tuple[str, str], list[dict] | None] | None = None
 
 
 @dataclass
@@ -113,7 +117,9 @@ class Recording:
     reason: str | None = None
     omitted: int = 0
     unknown_writes: int = 0
-    _entries: dict[tuple[int, str, str], tuple[tuple[int, int, int], object]] = field(default_factory=dict)
+    _entries: dict[tuple[str, _GenKey, int, str], tuple[tuple[int, int, int], object]] = field(default_factory=dict)
+    _entry_enums: dict[tuple[str, _GenKey, int, str], list[dict] | None] = field(default_factory=dict)
+    _gen_omitted: dict[tuple[str, _GenKey], int] = field(default_factory=dict)
     _open: dict[int, _Open] = field(default_factory=dict)
 
     def record_unknown_write(self) -> None:
@@ -130,7 +136,7 @@ class Recording:
         """Merged applied writes as `(applied_at_ms, priority, peer, name, value)` tuples."""
         return [
             (at_ms, priority, peer, name, value)
-            for (at_ms, peer, name), (priority, value) in self._entries.items()
+            for (peer, _gen_key, at_ms, name), (priority, value) in self._entries.items()
         ]
 
     def wrote(
@@ -139,6 +145,10 @@ class Recording:
         writes: list[tuple[str, str, object]],
         operation: dict | None,
         requested_at_ms: int | None = None,
+        *,
+        targets: Mapping[str, tuple[str, int]] | None = None,
+        peer_generations: Mapping[str, int] | None = None,
+        enums: Mapping[tuple[str, str], list[dict] | None] | None = None,
     ) -> None:
         """A write the control server took (its operation's number), its operation as known now (its result
         may have come before the write's answer), and the requested virtual time in ms (None when omitted)."""
@@ -147,7 +157,20 @@ class Recording:
         by_peer: dict[str, dict[str, tuple[int, object]]] = {}
         for write_order, (peer, name, value) in enumerate(writes):
             by_peer.setdefault(peer, {})[name] = (write_order, value)
-        self._open[seq] = _Open(by_peer, _valid_ms(requested_at_ms))
+        copied_targets = dict(targets) if targets is not None else None
+        copied_gens = dict(peer_generations) if peer_generations is not None else None
+        copied_enums = (
+            {k: ([dict(item) for item in v] if v is not None else None) for k, v in enums.items()}
+            if enums is not None
+            else None
+        )
+        self._open[seq] = _Open(
+            by_peer,
+            _valid_ms(requested_at_ms),
+            targets=copied_targets,
+            peer_generations=copied_gens,
+            enums=copied_enums,
+        )
         while len(self._open) > MAX_OPEN:
             del self._open[next(iter(self._open))]
         if operation is not None:
@@ -162,6 +185,7 @@ class Recording:
         if entry is None:
             return
         peers = operation.get("peers") or {}
+        tagged = entry.targets is not None or entry.peer_generations is not None
         for peer, result in peers.items():
             if peer in entry.done_peers or not isinstance(result, dict) or peer not in entry.writes:
                 continue
@@ -170,50 +194,242 @@ class Recording:
             if state == "applied" and at_ms is not None:
                 entry.done_peers.add(peer)
                 effective_at_ms = at_ms if entry.requested_at_ms is None else entry.requested_at_ms
+                if tagged:
+                    gen_seq = entry.peer_generations.get(peer, 1) if entry.peer_generations is not None else 1
+                    inc = entry.targets[peer][0] if (entry.targets is not None and peer in entry.targets) else ""
+                    gen_key: _GenKey = (gen_seq, inc)
+                else:
+                    gen_key = None
                 for name, (write_order, value) in entry.writes[peer].items():
-                    self._keep(at_ms, (effective_at_ms, seq, write_order), peer, name, value)
+                    has_enum_meta = entry.enums is not None and (peer, name) in entry.enums
+                    enum_items = entry.enums.get((peer, name)) if has_enum_meta and entry.enums is not None else None
+                    self._keep(
+                        at_ms,
+                        (effective_at_ms, seq, write_order),
+                        peer,
+                        name,
+                        value,
+                        gen_key=gen_key,
+                        has_enum_meta=has_enum_meta,
+                        enum_items=enum_items,
+                    )
             elif state in _FINAL_STATES or operation.get("done"):
                 entry.done_peers.add(peer)
         if operation.get("done"):
             del self._open[seq]
 
-    def _keep(self, at_ms: int, priority: tuple[int, int, int], peer: str, name: str, value: object) -> None:
-        if not _merge_entry(self._entries, at_ms, priority, peer, name, value, max_entries=MAX_WRITES):
+    def _keep(
+        self,
+        at_ms: int,
+        priority: tuple[int, int, int],
+        peer: str,
+        name: str,
+        value: object,
+        *,
+        gen_key: _GenKey = None,
+        has_enum_meta: bool = False,
+        enum_items: list[dict] | None = None,
+    ) -> None:
+        slot = (peer, gen_key, at_ms, name)
+        existing = self._entries.get(slot)
+        if existing is not None:
+            if priority >= existing[0]:
+                self._entries[slot] = (priority, value)
+                if has_enum_meta:
+                    self._entry_enums[slot] = [dict(item) for item in enum_items] if enum_items is not None else None
+                else:
+                    self._entry_enums.pop(slot, None)
+            return
+        if len(self._entries) >= MAX_WRITES:
             self.omitted += 1
+            if gen_key is not None:
+                omitted_key = (peer, gen_key)
+                if omitted_key in self._gen_omitted or len(self._gen_omitted) < MAX_OPEN:
+                    self._gen_omitted[omitted_key] = self._gen_omitted.get(omitted_key, 0) + 1
+            return
+        self._entries[slot] = (priority, value)
+        if has_enum_meta:
+            self._entry_enums[slot] = [dict(item) for item in enum_items] if enum_items is not None else None
 
-    def to_json(self, run_id: str, file: str, state: str, enums: dict[tuple[str, str], list[dict]],
-                end_ms: int | None = None, directory: str | None = None) -> dict:
+    def to_json(
+        self,
+        run_id: str,
+        file: str,
+        state: str,
+        enums: dict[tuple[str, str], list[dict]],
+        end_ms: int | None = None,
+        directory: str | None = None,
+        *,
+        kept_inputs: dict[str, dict[str, dict[str, object]]] | None = None,
+    ) -> dict:
         """What GET api/recording answers for this run. enums: the items of each enum variable, by (peer, name);
         end_ms: the virtual time the run ended at, when finalized (None while running or if not started);
-        directory: optional root-relative recordings directory from `vehicle-sil.yaml`."""
-        text, steps, skipped = (None, 0, 0)
+        directory: optional root-relative recordings directory from `vehicle-sil.yaml`;
+        kept_inputs: GUI-admitted retained inputs per peer and variable (populated even when `available` is False)."""
+        text: str | None = None
+        writes_count = 0
+        omitted_count = self.omitted
+        steps = 0
         reason = self.reason
         final_end_ms = _valid_end_ms(end_ms) if self.available else None
+        segments: list[dict[str, object]] | None = None
         if self.available:
-            if self._entries:
-                text, steps, skipped, used_end_ms = _render_scenario_yaml(
-                    self._entries, f"recorded from {file} (run {run_id})", enums, self.omitted, final_end_ms,
-                    unknown_writes=self.unknown_writes)
-                if steps > 0:
-                    final_end_ms = used_end_ms
-            if steps == 0:
-                if self.unknown_writes > 0:
-                    reason = (
-                        f"no confirmed applied write is recorded ({self.unknown_writes} write(s) had an unknown "
-                        "response and were not resent or recorded)"
+            tagged_peer_gens: dict[str, set[tuple[int, str]]] = {}
+            for peer, gk, _, _ in self._entries:
+                if gk is not None:
+                    tagged_peer_gens.setdefault(peer, set()).add(gk)
+            for peer, gk in self._gen_omitted:
+                if gk is not None:
+                    tagged_peer_gens.setdefault(peer, set()).add(gk)
+            if tagged_peer_gens:
+                ordered_gens = {peer: sorted(gens) for peer, gens in tagged_peer_gens.items()}
+                wave_count = max(len(gs) for gs in ordered_gens.values())
+                unattributed_omitted = max(0, self.omitted - sum(self._gen_omitted.values()))
+                segments = []
+                total_skipped = 0
+                for wave_idx in range(wave_count):
+                    is_last = wave_idx == wave_count - 1
+                    seg_end_in = final_end_ms if is_last else None
+                    wave_peer_gens = {
+                        peer: gs[wave_idx]
+                        for peer, gs in ordered_gens.items()
+                        if wave_idx < len(gs)
+                    }
+                    seg_merged: dict[tuple[int, str, str], tuple[tuple[int, int, int], object]] = {}
+                    seg_entry_enums: dict[tuple[int, str, str], list[dict] | None] = {}
+                    for (peer, gk, at_ms, var), val in self._entries.items():
+                        if (gk is not None and wave_peer_gens.get(peer) == gk) or (gk is None and wave_idx == 0):
+                            seg_merged[(at_ms, peer, var)] = val
+                            if (peer, gk, at_ms, var) in self._entry_enums:
+                                seg_entry_enums[(at_ms, peer, var)] = self._entry_enums[(peer, gk, at_ms, var)]
+                    seg_omitted_base = sum(
+                        self._gen_omitted.get((peer, gk), 0) for peer, gk in wave_peer_gens.items()
                     )
+                    render_omitted = self.omitted if (wave_count == 1 and unattributed_omitted > 0) else seg_omitted_base
+                    seg_name = (
+                        f"recorded from {file} (run {run_id})"
+                        if wave_count == 1
+                        else f"recorded from {file} (run {run_id}, generation {wave_idx + 1})"
+                    )
+                    seg_text, seg_steps, seg_skipped, seg_used_end = _render_scenario_yaml(
+                        seg_merged,
+                        seg_name,
+                        enums,
+                        render_omitted,
+                        seg_end_in,
+                        unknown_writes=self.unknown_writes if is_last else 0,
+                        entry_enums=seg_entry_enums,
+                    )
+                    total_skipped += seg_skipped
+                    seg_end_out = seg_used_end if seg_steps > 0 else seg_end_in
+                    seg_peers = {
+                        peer: {"generation": gk[0], "incarnation": gk[1]}
+                        for peer, gk in sorted(wave_peer_gens.items())
+                    }
+                    segments.append(
+                        {
+                            "index": wave_idx,
+                            "peers": seg_peers,
+                            "writes": len(seg_merged) - seg_skipped,
+                            "omitted": seg_omitted_base + seg_skipped,
+                            "steps": seg_steps,
+                            "end_ms": seg_end_out,
+                            "yaml": seg_text,
+                        }
+                    )
+                if len(segments) == 1:
+                    only = segments[0]
+                    text = only["yaml"]  # type: ignore[assignment]
+                    writes_count = int(only["writes"])  # type: ignore[arg-type]
+                    omitted_count = self.omitted + total_skipped
+                    steps = int(only["steps"])  # type: ignore[arg-type]
+                    final_end_ms = only["end_ms"]  # type: ignore[assignment]
+                    if steps == 0:
+                        if self.unknown_writes > 0:
+                            reason = (
+                                f"no confirmed applied write is recorded ({self.unknown_writes} write(s) had an unknown "
+                                "response and were not resent or recorded)"
+                            )
+                        else:
+                            reason = (
+                                "no write made through this GUI server has been applied in this run yet: write variables "
+                                "(the variables screen, or POST api/write), then save again"
+                            )
+                    else:
+                        reason = None
                 else:
-                    reason = ("no write made through this GUI server has been applied in this run yet: write variables "
-                              "(the variables screen, or POST api/write), then save again")
+                    text = None
+                    if any(s["yaml"] is not None for s in segments):
+                        reason = (
+                            "writes were applied across multiple peer launch generations: "
+                            "save each generation separately from segments"
+                        )
+                    elif self.unknown_writes > 0:
+                        reason = (
+                            f"no replayable applied write is recorded ({self.unknown_writes} write(s) had an unknown "
+                            "response and were not resent or recorded)"
+                        )
+                    else:
+                        reason = (
+                            "no replayable applied write is recorded across peer launch generations "
+                            "(all applied writes were omitted)"
+                        )
+                    writes_count = sum(int(s["writes"]) for s in segments)  # type: ignore[arg-type]
+                    omitted_count = self.omitted + total_skipped
+                    steps = sum(int(s["steps"]) for s in segments)  # type: ignore[arg-type]
+                    final_end_ms = segments[-1]["end_ms"]  # type: ignore[assignment]
+            else:
+                skipped = 0
+                if self._entries:
+                    legacy_merged = {
+                        (at_ms, peer, var): val
+                        for (peer, _gk, at_ms, var), val in self._entries.items()
+                    }
+                    legacy_entry_enums = {
+                        (at_ms, peer, var): items
+                        for (peer, _gk, at_ms, var), items in self._entry_enums.items()
+                    }
+                    text, steps, skipped, used_end_ms = _render_scenario_yaml(
+                        legacy_merged,
+                        f"recorded from {file} (run {run_id})",
+                        enums,
+                        self.omitted,
+                        final_end_ms,
+                        unknown_writes=self.unknown_writes,
+                        entry_enums=legacy_entry_enums,
+                    )
+                    if steps > 0:
+                        final_end_ms = used_end_ms
+                writes_count = len(self._entries) - skipped
+                omitted_count = self.omitted + skipped
+                if steps == 0:
+                    if self.unknown_writes > 0:
+                        reason = (
+                            f"no confirmed applied write is recorded ({self.unknown_writes} write(s) had an unknown "
+                            "response and were not resent or recorded)"
+                        )
+                    else:
+                        reason = (
+                            "no write made through this GUI server has been applied in this run yet: write variables "
+                            "(the variables screen, or POST api/write), then save again"
+                        )
+                else:
+                    reason = None
         out: dict[str, object] = {
             "run_id": str(run_id), "file": file, "state": state, "available": self.available,
-            "reason": reason if text is None else None, "writes": len(self._entries) - skipped,
-            "omitted": self.omitted + skipped, "steps": steps, "end_ms": final_end_ms, "yaml": text,
+            "reason": reason if text is None else None, "writes": writes_count,
+            "omitted": omitted_count, "steps": steps, "end_ms": final_end_ms, "yaml": text,
         }
         if self.unknown_writes > 0:
             out["unrecorded_unknown"] = self.unknown_writes
         if directory is not None:
             out["directory"] = directory
+        if kept_inputs:
+            non_empty = {peer: dict(vars_map) for peer, vars_map in kept_inputs.items() if vars_map}
+            if non_empty:
+                out["kept_inputs"] = non_empty
+        if segments is not None:
+            out["segments"] = segments
         return out
 
 
@@ -298,6 +514,7 @@ def _render_scenario_yaml(
     end_ms: int | None = None,
     *,
     unknown_writes: int = 0,
+    entry_enums: Mapping[tuple[int, str, str], list[dict] | None] | None = None,
 ) -> tuple[str | None, int, int, int | None]:
     by_time: dict[int, dict[str, str]] = {}
     skipped = 0
@@ -306,7 +523,11 @@ def _render_scenario_yaml(
     for (at_ms, peer, var), (_, value) in ordered:
         try:
             line_key = key(f"{peer}.{var}")
-            text = value_text(value, enums.get((peer, var)))
+            if entry_enums is not None and (at_ms, peer, var) in entry_enums:
+                var_enum = entry_enums[(at_ms, peer, var)]
+            else:
+                var_enum = enums.get((peer, var))
+            text = value_text(value, var_enum)
         except ValueError:
             skipped += 1
             continue

@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import copy
 import logging
+import math
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
@@ -48,6 +49,12 @@ from .can_trace import (
 from .config_service import CHECK_TIMEOUT_S, ConfigService, make_request_file
 from .contracts import (
     CanExportCreateRequest,
+    INITIAL_INPUTS_MAX_ENTRIES,
+    INT64_MAX,
+    INT64_MIN,
+    PEER_CONTROL_TIMEOUT_MS_DEFAULT,
+    PeerStartRequest,
+    PeerStopRequest,
     PrepareRequest,
     RunRequest,
     StepAndReadRequest,
@@ -86,10 +93,10 @@ from .run_state import (
 )
 from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
-from .source import SourceError
+from .source import PeerControlError, SourceError
 from .step_coordinator import StepCoordinator
 from .time_command_waiters import ADVANCING_TIME_COMMANDS, TimeCommandWaiters, build_time_command_decision
-from .variables_state import SnapshotProjectionError, _time_is_holding
+from .variables_state import READY, SnapshotProjectionError, _time_is_holding
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, NS_PER_MS, Rejected, Variables
 
@@ -565,6 +572,7 @@ class RunManager:
             recording=run.recording,
             ended_sim_ms=run.session.ended_sim_ms,
             directory=directory,
+            kept_inputs=run.variables.kept_inputs_snapshot(),
         )
 
     async def get_timeline_file(self, run_id: str) -> tuple[Path, str]:
@@ -1183,7 +1191,7 @@ class RunManager:
         except BaseException:
             control.remove(credentials)
             raise
-        if req.requires_step0:
+        if req.requires_step0 or req.peer is not None:
             run.variables.requires_step0 = True
         passed_check: dict | None = None
         if run.session.staged:
@@ -1228,6 +1236,8 @@ class RunManager:
             resolved.checked_stamp,
             resolved.checked_sha256,
             resolved.checked_version,
+            peer=req.peer,
+            initial_inputs=dict(req.initial_inputs) if req.initial_inputs is not None else None,
         )
 
     async def _launch_run(self, r: _ResolvedRun, credentials: Path, token: str) -> tuple[Run, _RunSink]:
@@ -1252,6 +1262,7 @@ class RunManager:
                 config=r.config.relative, request=request, credentials=credentials, timeline=timeline,
                 variant=r.intent.get("variant"), disable=tuple(r.disable), enable=tuple(r.intent.get("enable", ())),
                 manual=tuple(r.manual), hot_decision=r.hot_decision,
+                peer=r.peer, initial_inputs=r.initial_inputs,
             ))
 
             def abort_handle(h: RunHandle = handle) -> None:
@@ -1587,6 +1598,8 @@ class RunManager:
             raise Refused(e.status, e.code, str(e), e.detail) from None
         run_id = run.session.id
         self._normal_writes_in_flight[run_id] = self._normal_writes_in_flight.get(run_id, 0) + 1
+        peer_generations, write_enums = run.variables.capture_write_recording_meta(writes, targets)
+
         try:
             seq = await run.variables.write(
                 writes,
@@ -1596,8 +1609,11 @@ class RunManager:
                 on_wrote=lambda seq: run.recording.wrote(
                     seq,
                     writes,
-                    run.variables.operations.get(seq),
+                    run.variables.operation_for_write(seq),
                     requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
+                    targets=targets,
+                    peer_generations=peer_generations,
+                    enums=write_enums,
                 ),
                 on_unknown_write=run.recording.record_unknown_write,
             )
@@ -1609,13 +1625,218 @@ class RunManager:
                 self._normal_writes_in_flight.pop(run_id, None)
             else:
                 self._normal_writes_in_flight[run_id] = remaining
-        operation = run.variables.operations.get(seq)
+        operation = run.variables.operation_for_write(seq)
         peers = operation["peers"] if operation is not None else {}
         all_queued = all(peers.get(peer, {}).get("state") in ("queued", "applied") for peer, _, _ in writes)
         response: dict[str, Any] = {"run_id": run_id, "operation": seq, "all_queued": all_queued}
         if operation is not None:
             response["operation_record"] = copy.deepcopy(operation)
         return response
+
+    def _resolve_peer_control_run(self, run_id: str, instance: str, action: str) -> tuple[Run, Any]:
+        self.not_closing()
+        if instance != self.instance:
+            raise Refused(
+                409,
+                "session-changed",
+                f"instance {instance!r} does not match this server instance ({self.instance!r})",
+                {"mutated": False},
+            )
+        run = self._find_run_by_id(run_id) if run_id else None
+        if run is None:
+            raise Refused(
+                404,
+                "not-found",
+                f"no run named {run_id!r} is available",
+                {"mutated": False},
+            )
+        if self._starting or self.current is not run:
+            raise Refused(
+                409,
+                "session-changed",
+                f"run {run_id!r} is no longer the current run",
+                {"mutated": False},
+            )
+        if run.session.state != "running" or not run.session.launcher_running or _variables_ending(run.session):
+            raise Refused(
+                409,
+                "not-running",
+                f"run {run_id!r} is not running",
+                {"mutated": False},
+            )
+        ls = run.session.launcher_state
+        said = launcher_refusal(ls, "write")
+        if said is not None and said[0] == "scenario-running" and run.session.scenario_handed_over:
+            said = None
+        if said is None and run.session.scenario is not None and not run.session.scenario_handed_over:
+            if ls is None or not (isinstance(ls, dict) and ls.get("handed_over") is True):
+                said = (
+                    "scenario-running",
+                    f"run {run.session.id} is running scenario {run.session.scenario}: "
+                    "individual peer start/stop is refused while a scenario runs (global stop remains available)",
+                )
+        if said is not None and said[0] == "scenario-running":
+            raise Refused(409, "scenario-running", said[1], {"mutated": False})
+        self.step_coord.reject_if_active(action, run_id=run.session.id)
+        if run.variables.state != READY:
+            raise Refused(
+                409,
+                "variables-not-ready",
+                f"variables for run {run_id!r} are not ready (state: {run.variables.state})",
+                {"mutated": False, "state": run.variables.state},
+            )
+        source = run.variables.source
+        if source is None:
+            raise Refused(
+                409,
+                "variables-not-ready",
+                f"control server source for run {run_id!r} is not connected",
+                {"mutated": False, "state": run.variables.state},
+            )
+        return run, source
+
+    @staticmethod
+    def _resolve_peer_start_inputs(run: Run, req: PeerStartRequest) -> dict[str, bool | int | float]:
+        kept_for_peer = run.variables.kept_inputs_snapshot().get(req.peer, {})
+        reset_set = set(req.reset_inputs or ())
+        resolved_raw: dict[str, object] = {}
+        if req.keep_inputs == "all":
+            for var_name, entry in kept_for_peer.items():
+                if var_name not in reset_set:
+                    resolved_raw[var_name] = entry["value"]
+        elif isinstance(req.keep_inputs, list):
+            for var_name in req.keep_inputs:
+                entry = kept_for_peer.get(var_name)
+                if entry is not None:
+                    resolved_raw[var_name] = entry["value"]
+        if req.initial_inputs:
+            for var_name, val in req.initial_inputs.items():
+                resolved_raw[var_name] = val
+        if len(resolved_raw) > INITIAL_INPUTS_MAX_ENTRIES:
+            raise Refused(
+                400,
+                "invalid-field",
+                f"resolved initial_inputs supports at most {INITIAL_INPUTS_MAX_ENTRIES} entries "
+                f"(got {len(resolved_raw)})",
+                {"mutated": False},
+            )
+        live_peer = run.variables.peers.get(req.peer)
+        resolved: dict[str, bool | int | float] = {}
+        for var_name, raw_val in resolved_raw.items():
+            if isinstance(raw_val, bool):
+                resolved[var_name] = bool(raw_val)
+            elif isinstance(raw_val, int):
+                if raw_val < INT64_MIN or raw_val > INT64_MAX:
+                    raise Refused(
+                        400,
+                        "invalid-field",
+                        f"initial input {var_name!r} for {req.peer!r} is out of signed 64-bit integer range",
+                        {"mutated": False, "peer": req.peer, "name": var_name},
+                    )
+                resolved[var_name] = int(raw_val)
+            elif isinstance(raw_val, float):
+                if not math.isfinite(raw_val):
+                    raise Refused(
+                        400,
+                        "invalid-field",
+                        f"initial input {var_name!r} for {req.peer!r} must be a finite number",
+                        {"mutated": False, "peer": req.peer, "name": var_name},
+                    )
+                resolved[var_name] = float(raw_val)
+            elif isinstance(raw_val, str):
+                meta = live_peer.index.get(var_name) if live_peer is not None else None
+                enum_items = meta.get("enum") if (isinstance(meta, dict) and meta.get("type") == "enum") else None
+                if not isinstance(enum_items, list):
+                    raise Refused(
+                        400,
+                        "invalid-field",
+                        f"cannot resolve enum string {raw_val!r} for {req.peer}.{var_name}: no live enum metadata "
+                        "is available (pass the numeric value instead)",
+                        {"mutated": False, "peer": req.peer, "name": var_name},
+                    )
+                matches = [
+                    item["value"]
+                    for item in enum_items
+                    if isinstance(item, dict) and item.get("name") == raw_val and type(item.get("value")) is int
+                ]
+                if len(matches) != 1 or not (INT64_MIN <= matches[0] <= INT64_MAX):
+                    raise Refused(
+                        400,
+                        "invalid-field",
+                        f"cannot unambiguously resolve enum string {raw_val!r} for {req.peer}.{var_name} against "
+                        "live enum metadata",
+                        {"mutated": False, "peer": req.peer, "name": var_name},
+                    )
+                resolved[var_name] = matches[0]
+            else:
+                raise Refused(
+                    400,
+                    "invalid-field",
+                    f"initial input {var_name!r} for {req.peer!r} has an unsupported value type",
+                    {"mutated": False, "peer": req.peer, "name": var_name},
+                )
+        return resolved
+
+    async def start_peer(self, run_id: str, req: PeerStartRequest) -> dict[str, Any]:
+        """Starts or restarts one participant via Control Server `StartPeer` (common admission order, no retries)."""
+        run, source = self._resolve_peer_control_run(run_id, req.instance, "start_peer")
+        start_fn = getattr(source, "start_peer", None)
+        if not callable(start_fn):
+            raise Refused(
+                409,
+                "launcher-unsupported",
+                "the active control server source does not support individual peer control",
+                {"mutated": False, "reason": "launcher-unsupported"},
+            )
+        resolved_inputs = self._resolve_peer_start_inputs(run, req)
+        timeout_s = (req.timeout_ms if req.timeout_ms is not None else PEER_CONTROL_TIMEOUT_MS_DEFAULT) / 1000.0
+        try:
+            result = await start_fn(req.peer, resolved_inputs, timeout_s=timeout_s)
+        except PeerControlError as exc:
+            detail: dict[str, Any] = {"mutated": exc.mutated}
+            if exc.reason is not None:
+                detail["reason"] = exc.reason
+            raise Refused(exc.status_code, exc.code, str(exc), detail) from None
+        return {
+            "instance": self.instance,
+            "run_id": run.session.id,
+            "peer": result.peer,
+            "connection_id": result.connection_id,
+            "incarnation": result.incarnation,
+        }
+
+    async def stop_peer(self, run_id: str, req: PeerStopRequest) -> dict[str, Any]:
+        """Stops one participant pinned by `(peer, incarnation, connection_id)` via Control Server `StopPeer`."""
+        run, source = self._resolve_peer_control_run(run_id, req.instance, "stop_peer")
+        stop_fn = getattr(source, "stop_peer", None)
+        if not callable(stop_fn):
+            raise Refused(
+                409,
+                "launcher-unsupported",
+                "the active control server source does not support individual peer control",
+                {"mutated": False, "reason": "launcher-unsupported"},
+            )
+        timeout_s = (req.timeout_ms if req.timeout_ms is not None else PEER_CONTROL_TIMEOUT_MS_DEFAULT) / 1000.0
+        try:
+            result = await stop_fn(
+                req.target.peer,
+                req.target.incarnation,
+                req.target.connection_id,
+                timeout_s=timeout_s,
+            )
+        except PeerControlError as exc:
+            detail: dict[str, Any] = {"mutated": exc.mutated}
+            if exc.reason is not None:
+                detail["reason"] = exc.reason
+            raise Refused(exc.status_code, exc.code, str(exc), detail) from None
+        return {
+            "instance": self.instance,
+            "run_id": run.session.id,
+            "peer": result.peer,
+            "connection_id": result.connection_id,
+            "incarnation": result.incarnation,
+            "forced": result.forced,
+        }
 
     # ------------------------------------------------------------ variables, events, helpers
 

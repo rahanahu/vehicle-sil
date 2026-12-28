@@ -805,6 +805,67 @@ describe('the readers refuse what they cannot read', () => {
       ProtocolError,
     );
 
+    const legacy = readRecording({ recording: baseRecording });
+    expect(legacy?.kept_inputs).toBeUndefined();
+    expect(legacy?.segments).toBeUndefined();
+    expect('kept_inputs' in (legacy ?? {})).toBe(false);
+    expect('segments' in (legacy ?? {})).toBe(false);
+
+    const withGenerations = readRecording({
+      recording: {
+        ...baseRecording,
+        writes: 2,
+        steps: 2,
+        end_ms: 1200,
+        yaml: null,
+        reason:
+          'writes were applied across multiple peer launch generations: save each generation separately from segments',
+        kept_inputs: {
+          Engine: {
+            'engine.throttle': { value: 50, seq: 3, incarnation: 'inc-2', connection_id: 2 },
+          },
+        },
+        segments: [
+          {
+            index: 0,
+            peers: { Engine: { generation: 1, incarnation: 'inc-1' } },
+            writes: 1,
+            omitted: 0,
+            steps: 1,
+            end_ms: null,
+            yaml: 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 1010\n    set:\n      Engine.engine.throttle: 24\n',
+          },
+          {
+            index: 1,
+            peers: { Engine: { generation: 2, incarnation: 'inc-2' } },
+            writes: 1,
+            omitted: 0,
+            steps: 1,
+            end_ms: 1200,
+            yaml: 'vehicle_sil_scenario: 2\nend_ms: 1200\nsteps:\n  - at_ms: 1010\n    set:\n      Engine.engine.throttle: 35\n',
+          },
+        ],
+      },
+    });
+    expect(withGenerations?.yaml).toBeNull();
+    expect(withGenerations?.kept_inputs).toEqual({
+      Engine: {
+        'engine.throttle': { value: 50, seq: 3, incarnation: 'inc-2', connection_id: 2 },
+      },
+    });
+    expect(withGenerations?.segments).toHaveLength(2);
+    expect(withGenerations?.segments?.[0].end_ms).toBeNull();
+    expect(withGenerations?.segments?.[1].peers['Engine']).toEqual({
+      generation: 2,
+      incarnation: 'inc-2',
+    });
+    expect(() => readRecording({ recording: { ...baseRecording, kept_inputs: null } })).toThrow(
+      ProtocolError,
+    );
+    expect(() => readRecording({ recording: { ...baseRecording, segments: null } })).toThrow(
+      ProtocolError,
+    );
+
     const runningSummary = makeMinimalSummary({
       scenario: {
         file: 'scenarios/a.yaml',

@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,7 +39,8 @@ def _all_report_text(items: list[dict[str, object]]) -> str:
 
 class DoctorTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        # A tool name in the parent directory must not change the mocked version banner.
+        self._tmp = tempfile.TemporaryDirectory(prefix="uv-")
         self.addCleanup(self._tmp.cleanup)
         self.tmp_dir = Path(self._tmp.name)
         self.fake_root = self.tmp_dir / "repo"
@@ -110,7 +111,7 @@ class DoctorTest(unittest.TestCase):
             if len(args) >= 2 and args[0] == "-e" and "playwright" in args[1]:
                 return (0, "") if playwright_ok else (1, "Executable doesn't exist")
             if args == ("--version",):
-                low = exe.lower()
+                low = PureWindowsPath(exe).name.lower()
                 if "git" in low:
                     return 0, "git version 2.47.0"
                 if "cmake" in low:

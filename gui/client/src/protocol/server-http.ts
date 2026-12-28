@@ -29,6 +29,7 @@ import {
   ServerProblem,
   nonEmptyString,
   nonNegativeInteger,
+  positiveInteger as readPositiveInteger,
   readServerProblem,
   safeInteger,
 } from './server-common';
@@ -350,6 +351,31 @@ export const readScenarioList = (value: unknown): ScenarioList => {
   };
 };
 
+/** Latest GUI-admitted retained input for one peer variable (`Recording.kept_inputs`). */
+export interface KeptInputEntry {
+  value: WriteScalarValue;
+  seq: number;
+  incarnation: string;
+  connection_id: number;
+}
+
+/** Launch generation metadata for one peer participating in a `RecordingSegment`. */
+export interface RecordingPeerGeneration {
+  generation: number;
+  incarnation: string;
+}
+
+/** One launch-generation applied scenario recording segment (`Recording.segments`). */
+export interface RecordingSegment {
+  index: number;
+  peers: Record<string, RecordingPeerGeneration>;
+  writes: number;
+  omitted: number;
+  steps: number;
+  end_ms: number | null;
+  yaml: string | null;
+}
+
 /**
  * GET api/recording: the values written through the GUI server and applied in the current (or last) run, as scenario
  * YAML. The server writes no file (the screen hands it over as a browser download).
@@ -373,9 +399,44 @@ export interface Recording {
   steps: number;
   /** Finalized end virtual time (ms) of the run once ended, or null while running / unavailable. */
   end_ms: number | null;
-  /** Scenario YAML. null while no write has been applied yet. */
+  /** Scenario YAML. null while no write has been applied yet, or when applied writes span multiple generations. */
   yaml: string | null;
+  /** Last GUI-accepted input per peer and variable (omitted when empty; independent of `available` and limits). */
+  kept_inputs?: Record<string, Record<string, KeptInputEntry>>;
+  /** Per-launch-generation applied scenario recordings (omitted for legacy untagged writes). */
+  segments?: RecordingSegment[];
 }
+
+const readKeptInputEntry: Reader<KeptInputEntry> = (value, path) => {
+  const f = object(value, path);
+  return {
+    value: field(f, path, 'value', readWriteScalarValue),
+    seq: field(f, path, 'seq', readPositiveInteger),
+    incarnation: field(f, path, 'incarnation', string),
+    connection_id: field(f, path, 'connection_id', nonNegativeInteger),
+  };
+};
+
+const readRecordingPeerGeneration: Reader<RecordingPeerGeneration> = (value, path) => {
+  const f = object(value, path);
+  return {
+    generation: field(f, path, 'generation', readPositiveInteger),
+    incarnation: field(f, path, 'incarnation', string),
+  };
+};
+
+const readRecordingSegment: Reader<RecordingSegment> = (value, path) => {
+  const f = object(value, path);
+  return {
+    index: field(f, path, 'index', nonNegativeInteger),
+    peers: field(f, path, 'peers', record(readRecordingPeerGeneration)),
+    writes: field(f, path, 'writes', nonNegativeInteger),
+    omitted: field(f, path, 'omitted', nonNegativeInteger),
+    steps: field(f, path, 'steps', nonNegativeInteger),
+    end_ms: field(f, path, 'end_ms', nullable(nonNegativeInteger)),
+    yaml: field(f, path, 'yaml', nullable(string)),
+  };
+};
 
 /** Answer of GET api/recording (null if there has been no run yet). */
 export const readRecording = (value: unknown): Recording | null => {
@@ -396,6 +457,14 @@ export const readRecording = (value: unknown): Recording | null => {
     steps: field(r, path, 'steps', nonNegativeInteger),
     end_ms: field(r, path, 'end_ms', optional(nullable(nonNegativeInteger), null)),
     yaml: field(r, path, 'yaml', nullable(string)),
+    ...(r['kept_inputs'] === undefined
+      ? {}
+      : {
+          kept_inputs: field(r, path, 'kept_inputs', record(record(readKeptInputEntry))),
+        }),
+    ...(r['segments'] === undefined
+      ? {}
+      : { segments: field(r, path, 'segments', array(readRecordingSegment)) }),
   };
 };
 
