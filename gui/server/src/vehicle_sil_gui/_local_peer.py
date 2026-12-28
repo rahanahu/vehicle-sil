@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-import copy
+from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +15,7 @@ from .config_service import ConfigVersion, _canonical_inputs_path
 from .control import GrpcSource
 from .refusal import Refused
 from .runtime import ServeRunHandle, _serve_features
+from .source import StartPeerResult
 
 if TYPE_CHECKING:
     from .run_sink import Run
@@ -76,21 +77,29 @@ def build_local_peer_start(
     return request
 
 
-async def prepare_local_peer_start(
+@dataclass(frozen=True)
+class LocalPeerSelection:
+    """Explicit selection paired with the server's approved snapshot for this request."""
+
+    approved: ConfigVersion
+    file: str
+    sha256: str
+    assignments: Mapping[str, str]
+
+
+async def start_local_peer(
     resolve: Callable[[str, str, str], tuple[Run, GrpcSource]],
+    run: Run,
+    source: GrpcSource,
     *,
     instance: str,
     session_id: str,
-    approved: ConfigVersion,
-    file: str,
-    sha256: str,
+    selection: LocalPeerSelection,
     peer: str,
-    assignments: Mapping[str, str],
-    initial_inputs: Sequence[Any],
+    initial_inputs: Mapping[str, bool | int | float],
     deadline: float,
-) -> tuple[GrpcSource, Any]:
-    """Return the pinned source and request for immediate dispatch under the original deadline."""
-    run, source = resolve(session_id, instance, "start_peer")
+) -> StartPeerResult:
+    """Probe the selected Run on every attempt and dispatch once under the original deadline."""
     session = run.session
     handle = run.handle
     run_id = handle.run_id
@@ -98,19 +107,22 @@ async def prepare_local_peer_start(
             or "gui-operator-v1" not in _serve_features(handle._resident)):
         raise Refused(409, "launcher-unsupported", "the launcher cannot designate a GUI Operator", {"mutated": False})
 
-    selected = dict(assignments)
-    inputs = copy.deepcopy(tuple(initial_inputs))
+    selected = dict(selection.assignments)
+    inputs = source._peer_inputs(initial_inputs)
     loop = asyncio.get_running_loop()
-    ping = await source._unary(source._stub.Ping, source._pb.PingRequest(), deadline - loop.time())
+    ping = await source._unary_raw_peer(
+        source._stub.Ping, source._pb.PingRequest(), deadline - loop.time(), op="start", mutating_rpc=False,
+    )
     current, active = resolve(session_id, instance, "start_peer")
     if (current is not run or active is not source or current.session is not session or session.id != session_id
-            or current.handle is not handle or handle.run_id != run_id or not handle.can_send()):
+            or current.handle is not handle or handle.run_id != run_id or not handle.can_send()
+            or "gui-operator-v1" not in _serve_features(handle._resident)):
         raise Refused(409, "run-changed", "the selected control run changed", {"mutated": False})
     remaining = deadline - loop.time()
     if remaining <= 0:
         raise Refused(504, "peer-start-timeout", "the deadline expired before StartPeer", {"mutated": False})
     request = build_local_peer_start(
-        run, source, ping, approved=approved, file=file, sha256=sha256, peer=peer,
+        run, source, ping, approved=selection.approved, file=selection.file, sha256=selection.sha256, peer=peer,
         assignments=selected, initial_inputs=inputs, timeout_ms=min(2**31 - 1, math.ceil(remaining * 1000)),
     )
-    return source, request
+    return await source._send_peer_start(request, deadline)

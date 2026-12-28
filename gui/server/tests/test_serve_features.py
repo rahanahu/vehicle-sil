@@ -105,3 +105,23 @@ def test_recheck_features_after_proven_unsent_only():
     assert exc.value.detail["mutated"] is True
     old.proc.stdin.write.assert_called_once()
     runtime._spawn_process.assert_awaited_once()
+
+
+def test_individual_start_keeps_initial_inputs_with_gui_designation_and_never_falls_back():
+    resident = child(features=["gui-operator-v1"])
+    runtime = runtime_for(resident)
+    spec = replace(SPEC, peer="Engine", initial_inputs={"rpm": 17})
+    asyncio.run(runtime.start_run(spec))
+    cmd = json.loads(resident.proc.stdin.write.call_args.args[0])
+    assert cmd["gui_operator"] == "vehicle-sil-gui"
+    assert cmd["peer"] == "Engine" and cmd["initial_inputs"] == {"rpm": 17}
+
+    unavailable = child(features=["gui-operator-v1"])
+    unavailable.proc.stdin.is_closing.return_value = True
+    runtime = runtime_for(unavailable, child(once=True))
+    with pytest.raises(Refused) as exc:
+        asyncio.run(runtime.start_run(spec))
+    assert exc.value.detail["mutated"] is False
+    assert exc.value.detail["reason"] == "single-run-unsupported"
+    unavailable.proc.stdin.write.assert_not_called()
+    runtime._spawn_process.assert_not_called()

@@ -1182,10 +1182,19 @@ class GrpcSource:
                 mutated=False,
                 reason="peer-start-timeout",
             )
-        method = getattr(self._stub, "StartPeer", None)
-        req_cls = getattr(self._pb, "StartPeerRequest", None)
+        proto_inputs = self._peer_inputs(initial_inputs)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        await self._ensure_peer_control_supported(deadline, op="start")
+        remaining = deadline - loop.time()
+        timeout_ms = min(2**31 - 1, max(1, math.ceil(remaining * 1000))) if remaining > 0 else 1
+        request = self._pb.StartPeerRequest(peer=peer, initial_inputs=proto_inputs, timeout_ms=timeout_ms)
+        return await self._send_peer_start(request, deadline)
+
+    def _peer_inputs(self, initial_inputs: Mapping[str, bool | int | float] | None) -> list[Any]:
         input_cls = getattr(self._pb, "PeerInput", None)
-        if not callable(method) or req_cls is None or input_cls is None:
+        if (not callable(getattr(self._stub, "StartPeer", None))
+                or getattr(self._pb, "StartPeerRequest", None) is None or input_cls is None):
             raise PeerControlError(
                 409,
                 "launcher-unsupported",
@@ -1235,13 +1244,11 @@ class GrpcSource:
                 )
             proto_inputs.append(input_cls(name=var_name, value=to_proto_value(val, self._pb)))
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_s
-        await self._ensure_peer_control_supported(deadline, op="start")
-        remaining = deadline - loop.time()
-        timeout_ms = min(2**31 - 1, max(1, math.ceil(remaining * 1000))) if remaining > 0 else 1
-        request = req_cls(peer=peer, initial_inputs=proto_inputs, timeout_ms=timeout_ms)
-        reply = await self._unary_raw_peer(method, request, remaining, op="start", mutating_rpc=True)
+        return proto_inputs
+
+    async def _send_peer_start(self, request: Any, deadline: float) -> StartPeerResult:
+        remaining = deadline - asyncio.get_running_loop().time()
+        reply = await self._unary_raw_peer(self._stub.StartPeer, request, remaining, op="start", mutating_rpc=True)
         return StartPeerResult(
             peer=str(reply.peer),
             connection_id=int(reply.connection_id),

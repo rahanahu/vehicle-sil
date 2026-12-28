@@ -28,6 +28,7 @@ from vehicle_sil_control.can_log import CanLogError
 from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
+from ._local_peer import LocalPeerSelection, start_local_peer
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
 from .can_export import (
     CanExportStore,
@@ -1777,7 +1778,9 @@ class RunManager:
                 )
         return resolved
 
-    async def start_peer(self, run_id: str, req: PeerStartRequest) -> dict[str, Any]:
+    async def start_peer(
+        self, run_id: str, req: PeerStartRequest, *, local: LocalPeerSelection | None = None,
+    ) -> dict[str, Any]:
         """Starts or restarts one participant via Control Server `StartPeer` (common admission order, no retries)."""
         run, source = self._resolve_peer_control_run(run_id, req.instance, "start_peer")
         start_fn = getattr(source, "start_peer", None)
@@ -1791,7 +1794,14 @@ class RunManager:
         resolved_inputs = self._resolve_peer_start_inputs(run, req)
         timeout_s = (req.timeout_ms if req.timeout_ms is not None else PEER_CONTROL_TIMEOUT_MS_DEFAULT) / 1000.0
         try:
-            result = await start_fn(req.peer, resolved_inputs, timeout_s=timeout_s)
+            if local is None:
+                result = await start_fn(req.peer, resolved_inputs, timeout_s=timeout_s)
+            else:
+                result = await start_local_peer(
+                    self._resolve_peer_control_run, run, source, instance=req.instance, session_id=run_id,
+                    selection=local, peer=req.peer, initial_inputs=resolved_inputs,
+                    deadline=asyncio.get_running_loop().time() + timeout_s,
+                )
         except PeerControlError as exc:
             detail: dict[str, Any] = {"mutated": exc.mutated}
             if exc.reason is not None:

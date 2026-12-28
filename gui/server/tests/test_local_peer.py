@@ -1,16 +1,20 @@
 """Local StartPeer translation with generated messages and no live transport."""
 
 import asyncio
+from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from fake_control import load
-from vehicle_sil_gui._local_peer import build_local_peer_start, prepare_local_peer_start
+from vehicle_sil_gui._local_peer import LocalPeerSelection, build_local_peer_start
 from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path
+from vehicle_sil_gui.contracts import PeerStartRequest
 from vehicle_sil_gui.control import GrpcSource, Library
+from vehicle_sil_gui.run_manager import RunManager
+from vehicle_sil_gui.variables_state import READY
 from vehicle_sil_gui.launcher import Launcher
 from vehicle_sil_gui.refusal import Refused
 from vehicle_sil_gui.run_sink import Run
@@ -19,13 +23,14 @@ from vehicle_sil_gui.runtime_handle import ServeRunHandle, _Resident
 
 @pytest.fixture
 def selection(tmp_path: Path):
-    _, pb, _ = load()
+    grpc, pb, _ = load()
     config = ConfigService(tmp_path, Launcher(tmp_path / "unused"))
     path = tmp_path / "device.yaml"
     path.write_text("version: 1", encoding="utf-8")
     version = asyncio.run(config.read_version(path.name))
     assert version is not None
     source = GrpcSource(Library(Mock(), pb, Mock()), "unused", "test-token", run_id="launcher-run")
+    source._grpc = grpc
     run = Run(SimpleNamespace(id="screen-id"), SimpleNamespace(run_id="launcher-run"),
               SimpleNamespace(source=source, closed=False), token="test-token")
     ping = pb.PingReply(run="launcher-run", features=["peer-control-v1", "local-peer-start-v1"])
@@ -112,43 +117,50 @@ def test_ping_is_bound_to_the_original_selection_and_checked_again_before_start(
     run.handle = ServeRunHandle(resident, command_id=1, on_finished=Mock())
     run.handle._run_id = ping.run
     resident.current_run = run.handle
-    args.pop("timeout_ms")
-    current = run
-    instance = "screen"
+    run.session = SimpleNamespace(
+        id="screen-id", staged=False, discarded=False, phase="running", state="running",
+        launcher_running=True, stop="none", result=None, launcher_state=None, scenario=None,
+    )
+    run.variables.state = READY
+    run.variables.kept_inputs_snapshot = lambda: {}
+    run.variables.peers = {}
+    manager = RunManager(instance="screen", launcher=Mock(), configs=Mock(), runtime=Mock(), source_factory=Mock())
+    manager.current = run
+    local = LocalPeerSelection(args["approved"], args["file"], args["sha256"], args["assignments"])
+    req = PeerStartRequest(instance="screen", peer="diagnostic", initial_inputs={"rpm": 17})
+    ping_call = source._stub.Ping.future
+    start_call = source._stub.StartPeer.future
 
-    def resolve(session_id, expected_instance, action):
-        assert action == "start_peer"
-        if instance != expected_instance or current.session.id != session_id:
-            raise Refused(409, "session-changed", "changed", {"mutated": False})
-        return current, current.variables.source
+    def completed(value):
+        f = Future()
+        if isinstance(value, Exception):
+            f.set_exception(value)
+        else:
+            f.set_result(value)
+        return f
 
-    async def start():
-        active, request = await prepare_local_peer_start(
-            resolve, instance="screen", session_id="screen-id", deadline=asyncio.get_running_loop().time() + 5,
-            **args,
-        )
-        active._stub.StartPeer(request)
+    def start():
+        return asyncio.run(manager.start_peer("screen-id", req, local=local))
 
-    source._unary = AsyncMock()
     resident.hello["features"] = ["expect-xl-v1"]
     with pytest.raises(Refused) as exc:
-        asyncio.run(start())
+        start()
     assert exc.value.code == "launcher-unsupported" and exc.value.detail == {"mutated": False}
-    source._unary.assert_not_awaited()
-    source._stub.StartPeer.assert_not_called()
+    ping_call.assert_not_called()
+    start_call.assert_not_called()
     resident.hello["features"] = ["gui-operator-v1"]
     original_session = run.session
-    for change in ("instance", "session", "same-id", "run", "source", "handle", "credentials", "capability"):
-        async def interrupted(*_):
-            nonlocal current, instance
+    reply = source._pb.StartPeerReply(peer="diagnostic", connection_id=7, incarnation="second")
+    for change in ("instance", "session", "same-id", "run", "source", "handle", "credentials", "capability", "stop"):
+        def interrupted(*_, **kwargs):
             if change == "instance":
-                instance = "other"
+                manager.instance = "other"
             if change == "session":
                 run.session.id = "other"
             if change == "same-id":
-                run.session = SimpleNamespace(id="screen-id")
+                run.session = SimpleNamespace(**vars(original_session))
             if change == "run":
-                current = replace(run)
+                manager.current = replace(run)
             if change == "source":
                 run.variables.source = Mock()
             if change == "handle":
@@ -156,28 +168,69 @@ def test_ping_is_bound_to_the_original_selection_and_checked_again_before_start(
             if change == "credentials":
                 run.token = None
             if change == "capability":
-                return source._pb.PingReply(run=ping.run, features=["peer-control-v1"])
-            return ping
+                return completed(source._pb.PingReply(run=ping.run, features=["peer-control-v1"]))
+            if change == "stop":
+                run.session.phase = "stopping"
+            return completed(ping)
 
-        source._unary = AsyncMock(side_effect=interrupted)
+        ping_call.side_effect = interrupted
         with pytest.raises(Refused) as exc:
-            asyncio.run(start())
-        assert exc.value.detail == {"mutated": False}
-        source._stub.StartPeer.assert_not_called()
-        source._unary.assert_awaited_once()
-        instance, current = "screen", run
+            start()
+        assert exc.value.detail["mutated"] is False
+        start_call.assert_not_called()
+        ping_call.assert_called_once()
+        ping_call.reset_mock()
+        manager.instance, manager.current = "screen", run
         run.session, run.token = original_session, resident.token
-        run.session.id, run.variables.source, run.handle._run_id = "screen-id", source, ping.run
+        run.session.id, run.session.phase = "screen-id", "running"
+        run.variables.source, run.handle._run_id = source, ping.run
 
-        async def accepted(*_):
+        def accepted(*_, **kwargs):
             args["assignments"]["can0"] = "changed"
-            return ping
+            req.initial_inputs["rpm"] = 42
+            return completed(ping)
 
         args["assignments"]["can0"] = "vehicle"
-        source._unary = AsyncMock(side_effect=accepted)
-        asyncio.run(start())
-        source._unary.assert_awaited_once()
-        source._stub.StartPeer.assert_called_once()
-        sent = source._stub.StartPeer.call_args.args[0]
+        req.initial_inputs["rpm"] = 17
+        ping_call.side_effect = accepted
+        start_call.return_value = completed(reply)
+        assert start() == {"instance": "screen", "run_id": "screen-id", "peer": "diagnostic",
+                           "connection_id": 7, "incarnation": "second"}
+        ping_call.assert_called_once()
+        start_call.assert_called_once()
+        sent = start_call.call_args.args[0]
         assert sent.local_definition.assignments[0].simulation_bus == "vehicle"
-        source._stub.StartPeer.reset_mock()
+        assert sent.initial_inputs[0].value.i == 17
+        assert start_call.call_args.kwargs["metadata"] == ping_call.call_args.kwargs["metadata"] == source._metadata
+        ping_call.reset_mock()
+        start_call.reset_mock()
+
+    ping_call.side_effect = None
+    ping_call.return_value = completed(ping)
+    with pytest.raises(Refused) as exc:
+        asyncio.run(manager.start_peer("screen-id", req, local=replace(local, sha256="0" * 64)))
+    assert exc.value.code == "peer-version-mismatch" and exc.value.detail["mutated"] is False
+    start_call.assert_not_called()
+
+    # Before dispatch a lost Ping cannot have changed the Run. After sending
+    # StartPeer we cannot know whether the mutation succeeded and must not retry.
+    ping_call.return_value = completed(RuntimeError("lost Ping"))
+    with pytest.raises(Refused) as exc:
+        start()
+    assert exc.value.detail["mutated"] is False
+    start_call.assert_not_called()
+    ping_call.return_value = completed(ping)
+    start_call.return_value = completed(RuntimeError("lost reply"))
+    with pytest.raises(Refused) as exc:
+        start()
+    assert exc.value.detail["mutated"] is True
+    start_call.assert_called_once()
+    start_call.return_value = completed(reply)
+    assert start()["connection_id"] == 7
+    assert start_call.call_count == 2
+
+    # Registered starts still use the same transport without a local definition.
+    ping_call.return_value = completed(source._pb.PingReply(run=ping.run, features=["peer-control-v1"]))
+    assert asyncio.run(manager.start_peer("screen-id", req))["connection_id"] == 7
+    registered = start_call.call_args.args[0]
+    assert registered.peer == req.peer and not registered.HasField("local_definition")
