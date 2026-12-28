@@ -908,4 +908,287 @@ describe('createVariableEditor', () => {
 
     stop();
   });
+
+  it('defers Boolean terminal status consumption while writeLatest is buffered behind a hidden stale-pin write, avoids false waits on replacement, and prioritizes generation reset', async () => {
+    await deliver(
+      helloPeers([{ name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 }]),
+      synced(1),
+    );
+    const editor = createVariableEditor(front, 'Brake.enabled', { visible: true });
+    await deliver(peerValues(10, 'Brake', { enabled: false }));
+
+    const staleInvalidRecord = (seq: number, reason: string) => ({
+      run_id: '1',
+      operation: seq,
+      all_queued: false,
+      operation_record: {
+        seq,
+        state: 'invalid',
+        done: true,
+        peers: {
+          Brake: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason,
+            applied_writes: 0,
+            failed_write: null,
+          },
+        },
+      },
+    });
+
+    // 1. Prior current-gen applied + hidden stale-pin explicit in flight + editor.write(false):
+    //    prior applied must NOT start the 500 ms readback wait before false actually dispatches and applies.
+    expect(editor.write(true)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await deliver(
+      makeOperationMsg(1, 'applied', true, { applied_at_ms: 20 }, 1, 'Brake'),
+      peerValues(20, 'Brake', { enabled: true }),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied', seq: 1 } },
+    });
+
+    const stale1P = front
+      .variable('Brake.enabled')
+      .enqueue(true, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+      .catch((e: unknown) => e);
+    const stale1Req = http.expectOne('api/write');
+    expect(editor.state.get()).toMatchObject({ waiting: false, canWrite: true });
+
+    expect(editor.write(false)).toBe(true);
+    http.expectNone('api/write');
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+      view: { value: true, write_status: { kind: 'applied', seq: 1 } },
+    });
+
+    // Past 500 ms while still buffered: must not consume prior applied or expire early.
+    await vi.advanceTimersByTimeAsync(600);
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+    });
+
+    stale1Req.flush(staleInvalidRecord(2, 'stale target'));
+    expect(await stale1P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+
+    const falseReq = http.expectOne('api/write');
+    expect(falseReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: false } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    falseReq.flush({ run_id: '1', operation: 3 });
+    await deliver(makeOperationMsg(3, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'));
+
+    // Real applied starts the 500 ms readback wait now.
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: true,
+      canWrite: false,
+      view: { value: true, write_status: { kind: 'applied', seq: 3 } },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(editor.state.get()).toMatchObject({ waiting: true, canWrite: false });
+    await deliver(peerValues(30, 'Brake', { enabled: false }));
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'applied', seq: 3 } },
+    });
+
+    // 2. Prior current-gen failure + hidden stale-pin explicit in flight + editor.write(true):
+    //    prior failure must NOT wipe requested before true dispatches and applies.
+    expect(editor.write(true)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
+    await deliver(
+      makeOperationMsg(
+        4,
+        'rejected',
+        true,
+        { reason: 'rejected on brk-2', applied_writes: 0 },
+        1,
+        'Brake',
+      ),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'failed', seq: 4 } },
+    });
+
+    const stale2P = front
+      .variable('Brake.enabled')
+      .enqueue(false, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+      .catch((e: unknown) => e);
+    const stale2Req = http.expectOne('api/write');
+
+    expect(editor.write(true)).toBe(true);
+    http.expectNone('api/write');
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: true,
+      canWrite: false,
+      view: { value: false, write_status: { kind: 'failed', seq: 4 } },
+    });
+
+    stale2Req.flush(staleInvalidRecord(5, 'stale target'));
+    expect(await stale2P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+
+    const trueReq = http.expectOne('api/write');
+    expect(trueReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    trueReq.flush({ run_id: '1', operation: 6 });
+    await deliver(makeOperationMsg(6, 'applied', true, { applied_at_ms: 40 }, 1, 'Brake'));
+
+    // Requested survived prior failure and now enters the 500 ms readback wait.
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+      view: { value: false, write_status: { kind: 'applied', seq: 6 } },
+    });
+    await deliver(peerValues(40, 'Brake', { enabled: true }));
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied', seq: 6 } },
+    });
+
+    // 3. Unsent buffered write superseded/removed while prior applied remains:
+    //    must NOT start a 500 ms wait from prior applied and must allow an immediate next write.
+    const stale3P = front
+      .variable('Brake.enabled')
+      .enqueue(true, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+      .catch((e: unknown) => e);
+    const stale3Req = http.expectOne('api/write');
+
+    expect(editor.write(false)).toBe(true);
+    http.expectNone('api/write');
+    expect(editor.state.get()).toMatchObject({ shown: false, waiting: true, canWrite: false });
+
+    const stale4P = front
+      .variable('Brake.enabled')
+      .enqueue(true, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+      .catch((e: unknown) => e);
+    http.expectNone('api/write');
+
+    // Buffered false was replaced and vanished: no false awaiting wait from prior applied seq 6.
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied', seq: 6 } },
+    });
+
+    // Immediate next editor write succeeds and buffers cleanly behind stale3 and stale4.
+    expect(editor.write(false)).toBe(true);
+    http.expectNone('api/write');
+    expect(editor.state.get()).toMatchObject({ shown: false, waiting: true, canWrite: false });
+
+    stale3Req.flush(staleInvalidRecord(7, 'stale 3'));
+    expect(await stale3P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+    const stale4Req = http.expectOne('api/write');
+    stale4Req.flush(staleInvalidRecord(8, 'stale 4'));
+    expect(await stale4P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+
+    const nextFalseReq = http.expectOne('api/write');
+    expect(nextFalseReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: false } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    nextFalseReq.flush({ run_id: '1', operation: 9 });
+    await deliver(makeOperationMsg(9, 'applied', true, { applied_at_ms: 50 }, 1, 'Brake'));
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: true,
+      canWrite: false,
+      view: { value: true, write_status: { kind: 'applied', seq: 9 } },
+    });
+    await deliver(peerValues(50, 'Brake', { enabled: false }));
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: false,
+      canWrite: true,
+      view: { value: false, write_status: { kind: 'applied', seq: 9 } },
+    });
+
+    // 4. Generation replacement while buffered resets with priority over buffered deferral.
+    const stale5P = front
+      .variable('Brake.enabled')
+      .enqueue(false, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+      .catch((e: unknown) => e);
+    const stale5Req = http.expectOne('api/write');
+
+    expect(editor.write(true)).toBe(true);
+    http.expectNone('api/write');
+    expect(editor.state.get()).toMatchObject({ shown: true, waiting: true, canWrite: false });
+
+    await deliver(
+      variablesPeers([{ name: 'Brake', connected: true, incarnation: 'brk-3', connection_id: 5 }]),
+    );
+    expect(editor.state.get()).toMatchObject({
+      shown: null,
+      waiting: false,
+      canWrite: true,
+      view: { value: null, write_status: { kind: 'idle' }, problem: null },
+    });
+
+    stale5Req.flush(staleInvalidRecord(10, 'stale 5'));
+    expect(await stale5P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+    const supersededBufferedReq = http.expectOne('api/write');
+    expect(supersededBufferedReq.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    supersededBufferedReq.flush(staleInvalidRecord(11, 'superseded brk-2'));
+
+    await deliver(peerValues(60, 'Brake', { enabled: false }));
+    expect(editor.write(true)).toBe(true);
+    const brk3Req = http.expectOne('api/write');
+    expect(brk3Req.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: { Brake: { enabled: true } },
+      targets: { Brake: { incarnation: 'brk-3', connection_id: 5 } },
+    });
+    brk3Req.flush({ run_id: '1', operation: 12 });
+    await deliver(makeOperationMsg(12, 'applied', true, { applied_at_ms: 70 }, 1, 'Brake'));
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+      view: { value: false, write_status: { kind: 'applied', seq: 12 } },
+    });
+    await deliver(peerValues(70, 'Brake', { enabled: true }));
+    expect(editor.state.get()).toMatchObject({
+      shown: true,
+      waiting: false,
+      canWrite: true,
+      view: { value: true, write_status: { kind: 'applied', seq: 12 } },
+    });
+
+    http.verify();
+    editor.close();
+  });
 });
