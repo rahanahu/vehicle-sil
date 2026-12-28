@@ -947,9 +947,13 @@ jobs:
             extra+=(--no-build)
           fi
           python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}" || exit $?
-          # Successful runs do not upload JUnit. Show only the bounded startup recheck records.
-          grep -oE 'startup rechecked (static-ok|static-ng|dynamic|can-boundary|can-ring-ok|can-ring-ng|availability-now|availability-delayed) probe_us=[0-9]+,[0-9]+ ready_us=(-1|[0-9]+) seen_us=[0-9]+ counts=[0-9]+,[0-9]+' \
-            build/logs/ci-windows-mingw-release.junit.xml | head -n 8 || true
+          # CTest can truncate a passing batch's JUnit output before the last startup records.
+          startup_log=build/windows-mingw-release/Testing/Temporary/LastTest.log
+          if [ ! -s "$startup_log" ]; then
+            startup_log=build/logs/ci-windows-mingw-release.junit.xml
+          fi
+          LC_ALL=C grep -aoE 'startup rechecked (static-ok|static-ng|dynamic|can-boundary|can-ring-ok|can-ring-ng|availability-now|availability-delayed) probe_us=[0-9]+,[0-9]+ ready_us=(-1|[0-9]+) seen_us=[0-9]+ counts=[0-9]+,[0-9]+' \
+            "$startup_log" | head -n 8 || true
       - name: Standalone MinGW runtime DLL proof (verbose log)
         if: needs.changes.outputs.ctest_filter == ''
         run: |
