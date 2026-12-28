@@ -65,6 +65,7 @@ class RunSpec:
     enable: tuple[str, ...] = ()
     manual: tuple[str, ...] = ()
     hot_decision: HotDecision | None = None
+    requires_expect_xl: bool = False  # the request pins the selected XL channels
 
 
 def pre_launch_hot_guard(

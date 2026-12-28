@@ -242,7 +242,9 @@ public:
 
     /// The first event. `file`: the configuration file as given, or "" (null) if unknown.
     /// `launcher`: the launcher's instance (16 hexadecimal digits; each run ID begins with it).
-    void hello(long pid, const std::string& file, const std::vector<std::string>& arguments, const std::string& launcher);
+    /// Optional features describe this serve process, independently of version --json.
+    void hello(long pid, const std::string& file, const std::vector<std::string>& arguments,
+               const std::string& launcher, std::span<const std::string_view> features = {});
     /// serve: a command of standard input that the launcher refused itself (not a run's: no
     /// "run"): the members of command() and "asked_run", the run the command named (null if it
     /// named none).
