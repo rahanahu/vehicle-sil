@@ -521,6 +521,7 @@ describe('RunHandle and FrontRun startPeer / stopPeer', () => {
     const noIntentInitialInputs: 'initial_inputs' extends keyof Intent ? never : true = true;
     const lowRunReq: RunRequest = {
       file: 'sim.yaml',
+      disable: [],
       peer: 'Brake',
       initial_inputs: { u: 1 },
     };
@@ -949,10 +950,22 @@ describe('stale sample invalidation on peer incarnation change', () => {
         },
       },
     });
-    const qSingle = await singleP;
-    expect(await qSingle.applied().catch((e: unknown) => e)).toMatchObject({
+    await expect(singleP).rejects.toBeInstanceOf(ActionError);
+    await expect(singleP).rejects.toMatchObject({
       code: 'invalid',
-      operation: { seq: 1, peers: { Brake: { state: 'invalid', applied_writes: 0 } } },
+      outcome: 'refused',
+      operation: {
+        seq: 1,
+        done: true,
+        state: 'invalid',
+        peers: {
+          Brake: {
+            state: 'invalid',
+            reason: 'target connection changed',
+            applied_writes: 0,
+          },
+        },
+      },
     });
     expect(brkVar.get()).toMatchObject({
       value: 5,
@@ -1245,7 +1258,10 @@ describe('stale sample invalidation on peer incarnation change', () => {
       writing: false,
       write_phase: 'not-applied',
       write_status: { kind: 'failed', code: 'invalid', seq: 2, phase: 'not-applied' },
-      problem: { code: 'invalid', message: 'stale target' },
+      problem: {
+        code: 'invalid',
+        message: 'the write (operation 2) was not applied: Brake: invalid (stale target)',
+      },
     });
     expect(rig.http.requests).toHaveLength(0);
 
@@ -2373,7 +2389,10 @@ describe('stale sample invalidation on peer incarnation change', () => {
     expect(brkVar.get()).toMatchObject({
       write_phase: 'not-applied',
       write_status: { kind: 'failed', code: 'invalid', seq: 4, phase: 'not-applied' },
-      problem: { code: 'invalid', message: 'stale latest 3' },
+      problem: {
+        code: 'invalid',
+        message: 'the write (operation 4) was not applied: Brake: invalid (stale latest 3)',
+      },
     });
 
     // Out-of-order consecutive stale diagnostics: seq 6 settles before older seq 5 -> seq 6 is never rewound.
