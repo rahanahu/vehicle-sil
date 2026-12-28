@@ -1259,6 +1259,11 @@ class RunManager:
             resolved.checked_version,
             peer=req.peer,
             initial_inputs=dict(req.initial_inputs) if req.initial_inputs is not None else None,
+            expect_xl=(
+                {net: (vals[0], vals[1], vals[2], vals[3]) for net, vals in req.expect_xl.items()}
+                if req.expect_xl is not None
+                else None
+            ),
         )
 
     async def _launch_run(self, r: _ResolvedRun, credentials: Path, token: str) -> tuple[Run, _RunSink]:
@@ -1278,7 +1283,7 @@ class RunManager:
                 r.config.relative, connect, r.known_networks,
                 r.checked_stamp, r.checked_sha256, checked_version=r.checked_version,
             )
-            xl_plan = self._reserve_xl_plan(connect, routes)
+            xl_plan = self._reserve_xl_plan(connect, routes, r.expect_xl)
             dispatch_started = False
 
             def release_unsent_xl() -> None:
@@ -1331,9 +1336,25 @@ class RunManager:
         self,
         connect: Mapping[str, str],
         routes: Mapping[tuple[str, str], ListedTarget],
+        expected_xl: Mapping[str, tuple[int, int, int, int]] | None,
     ) -> XlBridgePlan | None:
-        if not any(route.backend == "xl" for route in routes.values()):
+        has_xl = any(route.backend == "xl" for route in routes.values())
+        if not has_xl:
+            if expected_xl is not None:
+                raise Refused(
+                    409,
+                    "selection-stale",
+                    "select Vector XL channels again: unexpected expect_xl for a non-XL run",
+                    {"mutated": False},
+                )
             return None
+        if expected_xl is None:
+            raise Refused(
+                409,
+                "selection-stale",
+                "select Vector XL channels again: expect_xl is required for every Vector XL connection",
+                {"mutated": False},
+            )
         selected: dict[str, DirectXlSelection] = {}
         for network, target in connect.items():
             if target == NO_CONNECTION:
@@ -1341,13 +1362,27 @@ class RunManager:
             route = routes.get((network, target))
             if route is None or route.backend != "xl":
                 continue
+            want_tuple = expected_xl.get(network)
+            if want_tuple is None:
+                continue
             try:
                 selector = _xl_selector(target)
             except ValueError:
                 continue
-            matches = [choice for choice in route.channels if choice.value == selector]
+            matches = [
+                choice
+                for choice in route.channels
+                if choice.value == selector and choice.channel_key[1:] == want_tuple
+            ]
             if len(matches) == 1:
                 selected[network] = matches[0]
+        if set(expected_xl) != set(selected):
+            raise Refused(
+                409,
+                "selection-stale",
+                "select Vector XL channels again: expect_xl does not match the current verified XL channels",
+                {"mutated": False},
+            )
         return reserve_xl_bridges(self.xl_owner, connect, selected, routes)
 
     def _on_run_result_for_xl(self, run: Run, event: dict) -> None:

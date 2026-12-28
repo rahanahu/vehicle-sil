@@ -242,6 +242,7 @@ def test_xl_run_reserves_pins_and_releases_only_on_original_child_reap(tmp_path:
             body = {
                 "file": "sim.yaml",
                 "connect": {"CAN1": "virtual:1", "CAN2": "physical:2", "ETH1": "fake0", "CAN3": "none"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0], "CAN2": [200, 1, 42, 2]},
             }
             reply = await manager.start_run(RunRequest.model_validate(body), body)
             assert reply["instance"] == "srv" and reply["run_id"] == "srv-1"
@@ -260,7 +261,7 @@ def test_xl_run_reserves_pins_and_releases_only_on_original_child_reap(tmp_path:
                 manager.xl_owner.reserve_bridge([conflict])
             assert (busy.value.status, busy.value.code) == (409, "channel-in-use")
 
-            # Re-listing CAN1 with a new serial mid-run does not disturb active cleanup verification.
+            # Another window re-lists CAN1 with a new serial=23 mid-run: active cleanup still checks original serial=0.
             can1_serial = 23
             await _list_network(configs, monkeypatch, "CAN1", [
                 _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, can1_serial, 0)]),
@@ -288,7 +289,8 @@ def test_xl_run_reserves_pins_and_releases_only_on_original_child_reap(tmp_path:
             await _wait_for_drain(handle)
             assert manager.xl_owner.reserved_channels() == frozenset()
 
-            # Next valid run on the same target name picks up the updated serial=23.
+            # Window 1 reusing the original body (serial=0) after Window 2's re-list (serial=23) MUST fail 409
+            # with zero child writes and zero reservations (no silent replacement with latest serial).
             if once:
                 child2, commands2, requests2 = _sim_child(
                     once=True,
@@ -296,9 +298,23 @@ def test_xl_run_reserves_pins_and_releases_only_on_original_child_reap(tmp_path:
                     run_id="r-xl-2",
                 )
                 runtime._spawn_process.return_value = child2
+                writes_before_stale = 0
             else:
                 commands2, requests2 = commands, requests
-            reply2 = await manager.start_run(RunRequest.model_validate(body), body)
+                writes_before_stale = len(commands2)
+            with pytest.raises(Refused) as stale_window:
+                await manager.start_run(RunRequest.model_validate(body), body)
+            assert (stale_window.value.status, stale_window.value.code) == (409, "selection-stale")
+            assert stale_window.value.detail == {"mutated": False}
+            assert len(commands2) == writes_before_stale
+            assert manager.xl_owner.reserved_channels() == frozenset()
+
+            # Window 2 explicitly pinning serial=23 succeeds with exact [100, 0, 23, 0].
+            body2 = {
+                **body,
+                "expect_xl": {"CAN1": [100, 0, 23, 0], "CAN2": [200, 1, 42, 2]},
+            }
+            reply2 = await manager.start_run(RunRequest.model_validate(body2), body2)
             assert reply2["run_id"] == "srv-2"
             assert requests2[-1]["expect_xl"] == {"CAN1": [100, 0, 23, 0], "CAN2": [200, 1, 42, 2]}
             assert manager.xl_owner.reserved_channels() == {
@@ -336,7 +352,11 @@ def test_old_single_capability_or_bad_hello_refuses_xl_rolls_back_and_keeps_pure
             await _list_network(configs, monkeypatch, "CAN1", [
                 _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, 0, 0)]),
             ])
-            xl_body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}}
+            xl_body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
             with pytest.raises(Refused) as exc:
                 await manager.start_run(RunRequest.model_validate(xl_body), xl_body)
             assert (exc.value.status, exc.value.code) == (409, "launcher-unsupported")
@@ -385,7 +405,11 @@ def test_not_sent_fallback_keeps_reservation_and_rechecks_replacement_child(
             await _list_network(configs, monkeypatch, "CAN1", [
                 _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, 5, 0)]),
             ])
-            body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}}
+            body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 5, 0]},
+            }
             if not replacement_capable:
                 with pytest.raises(Refused) as exc:
                     await manager.start_run(RunRequest.model_validate(body), body)
@@ -433,7 +457,11 @@ def test_wrong_duplicate_unknown_and_conflicting_selections_fail_closed_before_w
             await _list_network(configs, monkeypatch, "CAN2", [
                 _xl_row("CAN2", [("virtual:1", "virtual", 1, 100, 0, 0, 0)]),
             ])
-            dup_sel = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1", "CAN2": "virtual:1"}}
+            dup_sel = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "CAN2": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0], "CAN2": [100, 0, 0, 0]},
+            }
             with pytest.raises(Refused) as exc1:
                 await manager.start_run(RunRequest.model_validate(dup_sel), dup_sel)
             assert (exc1.value.status, exc1.value.code) == (409, "selection-stale")
@@ -443,7 +471,11 @@ def test_wrong_duplicate_unknown_and_conflicting_selections_fail_closed_before_w
             await _list_network(configs, monkeypatch, "CAN2", [
                 _xl_row("CAN2", [("virtual:2", "virtual", 2, 100, 0, 0, 0)]),
             ])
-            dup_key = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1", "CAN2": "virtual:2"}}
+            dup_key = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "CAN2": "virtual:2"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0], "CAN2": [100, 0, 0, 0]},
+            }
             with pytest.raises(Refused) as exc2:
                 await manager.start_run(RunRequest.model_validate(dup_key), dup_key)
             assert (exc2.value.status, exc2.value.code) == (409, "channel-in-use")
@@ -451,7 +483,11 @@ def test_wrong_duplicate_unknown_and_conflicting_selections_fail_closed_before_w
             assert manager.xl_owner.reserved_channels() == frozenset()
 
             # 4. Unknown network paired with a valid XL network.
-            with_unknown = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1", "NOPE": "virtual:9"}}
+            with_unknown = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "NOPE": "virtual:9"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
             with pytest.raises(Refused) as exc3:
                 await manager.start_run(RunRequest.model_validate(with_unknown), with_unknown)
             assert (exc3.value.status, exc3.value.code) == (409, "selection-stale")
@@ -464,7 +500,11 @@ def test_wrong_duplicate_unknown_and_conflicting_selections_fail_closed_before_w
             held = manager.xl_owner.reserve_bridge([
                 DirectXlSelection("physical:2", "physical", 2, 200, 1, 42, 2, "direct"),
             ])
-            multi_body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1", "CAN2": "physical:2"}}
+            multi_body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "CAN2": "physical:2"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0], "CAN2": [200, 1, 42, 2]},
+            }
             with pytest.raises(Refused) as exc4:
                 await manager.start_run(RunRequest.model_validate(multi_body), multi_body)
             assert (exc4.value.status, exc4.value.code) == (409, "channel-in-use")
@@ -530,7 +570,11 @@ def test_post_send_failures_never_resend_or_release_and_pure_sil_or_other_channe
                     ("virtual:2", "virtual", 2, 100, 0, 0, 1),
                 ]),
             ])
-            body1 = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}}
+            body1 = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
             if failure_kind == "cancel":
                 task = asyncio.create_task(manager.start_run(RunRequest.model_validate(body1), body1))
                 await asyncio.wait_for(write_seen.wait(), timeout=2.0)
@@ -564,7 +608,11 @@ def test_post_send_failures_never_resend_or_release_and_pure_sil_or_other_channe
             assert healthy_cmds == []
 
             # A different free XL channel AND a pure SIL run still work normally.
-            body2 = {"file": "sim.yaml", "connect": {"CAN1": "virtual:2"}}
+            body2 = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:2"},
+                "expect_xl": {"CAN1": [100, 0, 0, 1]},
+            }
             reply2 = await manager.start_run(RunRequest.model_validate(body2), body2)
             assert reply2["run_id"] == "srv-1"
             assert healthy_reqs[0]["expect_xl"] == {"CAN1": [100, 0, 0, 1]}
@@ -605,7 +653,11 @@ def test_missing_or_unconfirmed_reap_retains_all_xl_channels(tmp_path: Path, mon
             await _list_network(configs, monkeypatch, "CAN2", [
                 _xl_row("CAN2", [("physical:2", "physical", 2, 200, 1, 42, 2)]),
             ])
-            body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1", "CAN2": "physical:2"}}
+            body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "CAN2": "physical:2"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0], "CAN2": [200, 1, 42, 2]},
+            }
             await manager.start_run(RunRequest.model_validate(body), body)
             assert manager.current is not None
             handle = manager.current.handle
@@ -680,7 +732,11 @@ def test_staged_check_failed_releases_only_when_original_child_confirms_reap(
             await _list_network(configs, monkeypatch, "CAN1", [
                 _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, 0, 0)]),
             ])
-            body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}}
+            body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
             with pytest.raises(Refused) as exc:
                 await manager.start_run(RunRequest.model_validate(body), body)
             assert (exc.value.status, exc.value.code) == (422, "check-failed")
@@ -703,7 +759,11 @@ def test_unsent_pre_dispatch_failures_roll_back_xl_reservation(tmp_path: Path, m
             await _list_network(configs, monkeypatch, "CAN1", [
                 _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, 0, 0)]),
             ])
-            body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}}
+            body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
 
             # 1. Request file creation failure (before start_run) rolls back.
             orig_make = config_service_mod.write_request_file
@@ -720,7 +780,12 @@ def test_unsent_pre_dispatch_failures_roll_back_xl_reservation(tmp_path: Path, m
 
             # 2. Single-peer start falling back to serve --once is refused before write and rolls back.
             child.proc.stdin.is_closing.return_value = True
-            peer_body = {"file": "sim.yaml", "peer": "Engine", "connect": {"CAN1": "virtual:1"}}
+            peer_body = {
+                "file": "sim.yaml",
+                "peer": "Engine",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
             with pytest.raises(Refused) as unsupported:
                 await manager.start_run(RunRequest.model_validate(peer_body), peer_body)
             assert (unsupported.value.status, unsupported.value.code) == (409, "launcher-unsupported")
@@ -788,7 +853,11 @@ def test_xl_run_at_64kib_boundary_omits_optional_gui_operator_and_keeps_expect_x
                 _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, 7, 0)]),
             ])
             monkeypatch.setattr(config_service_mod, "write_request_file", _long_request)
-            body = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}}
+            body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 7, 0]},
+            }
             reply = await manager.start_run(RunRequest.model_validate(body), body)
             assert reply["run_id"] == "srv-1"
             assert len(commands) == 1
@@ -833,7 +902,11 @@ def test_same_name_ethernet_target_coexists_with_xl_and_non_xl_runs_need_no_expe
             await _wait_for_drain(handle0)
 
             # Combined XL + same-name Ethernet pins only CAN1 in expect_xl and checks both in result.
-            both = {"file": "sim.yaml", "connect": {"CAN1": "virtual:1", "ETH1": "virtual:1"}}
+            both = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "ETH1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 0, 0]},
+            }
             await manager.start_run(RunRequest.model_validate(both), both)
             assert requests[1]["expect_xl"] == {"CAN1": [100, 0, 0, 0]}
             assert manager.xl_owner.reserved_channels() == frozenset({("virtual", 100, 0, 0, 0)})
@@ -846,5 +919,177 @@ def test_same_name_ethernet_target_coexists_with_xl_and_non_xl_runs_need_no_expe
             assert manager.xl_owner.reserved_channels() == frozenset({("virtual", 100, 0, 0, 0)})
         finally:
             await configs.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_expect_xl_rejects_missing_extra_replaced_and_kind_mismatched_pins_before_write(
+    tmp_path: Path, monkeypatch,
+):
+    child, commands, requests = _sim_child(features=["expect-xl-v1"], run_id="r-pin-ok")
+    manager, configs, _, _ = _make_harness(tmp_path, resident=child, networks=["CAN1", "CAN2", "ETH1", "CAN3"])
+
+    async def scenario() -> None:
+        try:
+            await _list_network(configs, monkeypatch, "CAN1", [
+                _xl_row("CAN1", [
+                    ("virtual:1", "virtual", 1, 100, 0, 10, 0),
+                    ("physical:1", "physical", 1, 200, 1, 55, 0),
+                ]),
+            ])
+            await _list_network(configs, monkeypatch, "CAN2", [
+                _xl_row("CAN2", [("physical:2", "physical", 2, 200, 1, 56, 1)]),
+            ])
+            await _list_network(configs, monkeypatch, "ETH1", [_eth_row("ETH1", "virtual:1")])
+
+            for bad_body in (
+                # Legacy client omitting expect_xl on a single XL run.
+                {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}},
+                # Multi-XL run missing CAN2 in expect_xl.
+                {
+                    "file": "sim.yaml",
+                    "connect": {"CAN1": "virtual:1", "CAN2": "physical:2"},
+                    "expect_xl": {"CAN1": [100, 0, 10, 0]},
+                },
+                # Extra expect_xl on pure SIL run.
+                {"file": "sim.yaml", "expect_xl": {"CAN1": [100, 0, 10, 0]}},
+                # Extra expect_xl on connect=none only run.
+                {"file": "sim.yaml", "connect": {"CAN3": "none"}, "expect_xl": {"CAN3": [100, 0, 10, 0]}},
+                # Extra expect_xl on pure Ethernet (even when named "virtual:1").
+                {"file": "sim.yaml", "connect": {"ETH1": "virtual:1"}, "expect_xl": {"ETH1": [100, 0, 10, 0]}},
+                # Extra expect_xl alongside a valid XL network (non-XL ETH1, none CAN3, or unknown NOPE).
+                {
+                    "file": "sim.yaml",
+                    "connect": {"CAN1": "virtual:1", "ETH1": "virtual:1"},
+                    "expect_xl": {"CAN1": [100, 0, 10, 0], "ETH1": [100, 0, 10, 0]},
+                },
+                {
+                    "file": "sim.yaml",
+                    "connect": {"CAN1": "virtual:1", "CAN3": "none"},
+                    "expect_xl": {"CAN1": [100, 0, 10, 0], "CAN3": [100, 0, 10, 0]},
+                },
+                {
+                    "file": "sim.yaml",
+                    "connect": {"CAN1": "virtual:1"},
+                    "expect_xl": {"CAN1": [100, 0, 10, 0], "NOPE": [100, 0, 10, 0]},
+                },
+                # Replaced/stale 4-tuple (serial mismatch).
+                {
+                    "file": "sim.yaml",
+                    "connect": {"CAN1": "virtual:1"},
+                    "expect_xl": {"CAN1": [100, 0, 99, 0]},
+                },
+                # Target kind mismatch: physical:1 paired with virtual:1's 4-tuple.
+                {
+                    "file": "sim.yaml",
+                    "connect": {"CAN1": "physical:1"},
+                    "expect_xl": {"CAN1": [100, 0, 10, 0]},
+                },
+            ):
+                with pytest.raises(Refused) as exc:
+                    await manager.start_run(RunRequest.model_validate(bad_body), bad_body)
+                assert (exc.value.status, exc.value.code) == (409, "selection-stale"), bad_body
+                assert exc.value.detail == {"mutated": False}, bad_body
+                assert commands == []
+                assert manager.xl_owner.reserved_channels() == frozenset()
+
+            # Valid explicit physical + virtual + non-XL mix succeeds after all refusals.
+            ok_body = {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1", "CAN2": "physical:2", "ETH1": "virtual:1", "CAN3": "none"},
+                "expect_xl": {"CAN1": [100, 0, 10, 0], "CAN2": [200, 1, 56, 1]},
+            }
+            reply = await manager.start_run(RunRequest.model_validate(ok_body), ok_body)
+            assert reply["run_id"] == "srv-1"
+            assert len(commands) == 1
+            assert requests[0]["connect"] == ok_body["connect"]
+            assert requests[0]["expect_xl"] == ok_body["expect_xl"]
+            assert manager.xl_owner.reserved_channels() == frozenset({
+                ("virtual", 100, 0, 10, 0), ("physical", 200, 1, 56, 1),
+            })
+        finally:
+            await configs.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_http_post_run_enforces_expect_xl_syntax_and_two_window_pinning(tmp_path: Path, monkeypatch):
+    from fake_runtime import in_process_gui
+
+    cfg = tmp_path / "sim.yaml"
+    cfg.write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+    child, commands, requests = _sim_child(features=["expect-xl-v1"], run_id="r-http-1")
+    launcher = FakeLauncher(features=("gui-operator-v1", "expect-xl-v1"))
+    runtime = ServeRuntime(launcher, cwd=tmp_path)
+    runtime._ensure_resident = AsyncMock(return_value=child)
+    runtime._spawn_process = AsyncMock(return_value=None)
+    runtime._close_resident_shielded = AsyncMock()
+    runtime.inspect_config = AsyncMock(return_value=ConfigInspection(
+        hot=HotDecision(True),
+        participants=["Engine"],
+        networks=["CAN1", "ETH1"],
+        file_sha256=config_service_mod.file_sha256(cfg),
+        result="passed",
+    ))
+
+    serial = 0
+
+    async def _list_targets(*_args, **_kwargs):
+        rows = [
+            _xl_row("CAN1", [("virtual:1", "virtual", 1, 100, 0, serial, 0)]),
+            _eth_row("ETH1", "fake0"),
+        ]
+        return 0, json.dumps({"networks": rows}).encode("utf-8"), b""
+
+    monkeypatch.setattr(process, "run_to_end", _list_targets)
+
+    async def scenario() -> None:
+        nonlocal serial
+        async with in_process_gui(tmp_path, runtime=runtime, source=lambda *_: Mock()) as env:
+            # Syntax errors return 400 invalid-field before touching state.
+            for bad_expect in ({}, None, {"CAN1": [1, 2, 3]}, {"CAN1": [True, 0, 0, 0]}):
+                status, body = await env.client.post("api/run", {"file": "sim.yaml", "expect_xl": bad_expect})
+                assert status == 400 and body["error"]["code"] == "invalid-field", (bad_expect, status, body)
+
+            # Window 1 lists CAN1 -> serial=0 (X).
+            st1, _ = await env.client.post("api/connections", {"file": "sim.yaml", "network": "CAN1"})
+            assert st1 == 200
+
+            # Window 2 re-lists CAN1 -> serial=23 (Y).
+            serial = 23
+            st2, _ = await env.client.post("api/connections", {"file": "sim.yaml", "network": "CAN1"})
+            assert st2 == 200
+
+            # Legacy client (no expect_xl) and Window 1 (stale X) both fail 409 selection-stale mutated=False.
+            for stale_req in (
+                {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}},
+                {"file": "sim.yaml", "connect": {"CAN1": "virtual:1"}, "expect_xl": {"CAN1": [100, 0, 0, 0]}},
+            ):
+                st, err = await env.client.post("api/run", stale_req)
+                assert (st, err["error"]["code"], err["error"]["detail"]) == (
+                    409, "selection-stale", {"mutated": False},
+                ), (stale_req, st, err)
+            assert commands == []
+            assert env.server.runs.xl_owner.reserved_channels() == frozenset()
+
+            # Window 2 explicitly pinning Y succeeds over HTTP 200.
+            st_ok, ok_body = await env.client.post("api/run", {
+                "file": "sim.yaml",
+                "connect": {"CAN1": "virtual:1"},
+                "expect_xl": {"CAN1": [100, 0, 23, 0]},
+            })
+            assert st_ok == 200 and ok_body["run_id"]
+            assert len(commands) == 1
+            assert requests[0]["expect_xl"] == {"CAN1": [100, 0, 23, 0]}
+            assert env.server.runs.xl_owner.reserved_channels() == frozenset({("virtual", 100, 0, 23, 0)})
+
+            # Finish run cleanly so server shutdown has no active run.
+            assert env.server.runs.current is not None
+            handle = env.server.runs.current.handle
+            handle_resident_stdout_line(child, json.dumps(_reaped_result(
+                "r-http-1", [("CAN1", "virtual:1", "can1")],
+            )))
+            await _wait_for_drain(handle)
+            assert env.server.runs.xl_owner.reserved_channels() == frozenset()
 
     asyncio.run(scenario())

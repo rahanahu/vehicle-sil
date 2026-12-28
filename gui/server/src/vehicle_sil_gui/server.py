@@ -165,7 +165,11 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "optional `initial_inputs` mapping variable names to `bool`, signed 64-bit `int`, or finite `float`, "
                   "requiring `peer`) starts only that initial participant on a persistent `serve` resident (refused "
                   "with `409 launcher-unsupported` and `detail.mutated: false` if single-run `serve --once` fallback "
-                  "is required) without entering the launcher request file. HTTP 200 returns "
+                  "is required) without entering the launcher request file. Optional `expect_xl` maps each Vector XL "
+                  "network in `connect` to its explicitly selected `[hw_type, hw_index, serial, hw_channel]` uint32 "
+                  "4-tuple (required for every Vector XL run; missing, extra, stale, or mismatched pins are refused "
+                  "before reservation or dispatch with `409 selection-stale` and `detail.mutated: false`, and are "
+                  "omitted from `session.intent`). HTTP 200 returns "
                   "`{instance, run_id}` as soon as the run is handed off; lifecycle, logs, variables, and the final "
                   "result arrive asynchronously on `/ws` (see `schemas/ws-server.schema.json`)."
               )),

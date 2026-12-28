@@ -1602,7 +1602,7 @@ def test_contracts_constants_and_request_fields_stay_in_sync() -> None:
     assert set(C.REQUEST_FIELDS) == set(C.model_allowed_fields(C.CheckFileRequest))
     assert set(C.RUN_FIELDS) == set(C.model_allowed_fields(C.RunRequest))
     assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {
-        "if_current", "reset_from_current", "requires_step0", "peer", "initial_inputs",
+        "if_current", "reset_from_current", "requires_step0", "peer", "initial_inputs", "expect_xl",
     }
     assert len(C.REQUEST_FIELDS) == len(set(C.REQUEST_FIELDS))
     assert len(C.RUN_FIELDS) == len(set(C.RUN_FIELDS))
@@ -2582,6 +2582,47 @@ def test_run_request_if_current_and_check_request_separation() -> None:
     assert cond_schema["additionalProperties"] is False
     run_id_branches = cond_schema["properties"]["run_id"]["anyOf"]
     assert {"type": "null"} in run_id_branches
+
+    # `expect_xl` is accepted only on RunRequest with strict uint32 4-tuples and minProperties: 1.
+    ok_expect = {"CAN1": [0, 0, 0, 0], "CAN2": [100, 1, 4294967295, 2]}
+    req_xl = C.RunRequest.model_validate({"file": "simulation.yaml", "expect_xl": ok_expect})
+    assert req_xl.expect_xl == ok_expect
+    assert C.RunRequest.model_validate({"file": "simulation.yaml"}).expect_xl is None
+    for bad_expect in (
+        None,
+        {},
+        [],
+        "CAN1",
+        {"": [1, 2, 3, 4]},
+        {"CAN1": [1, 2, 3]},
+        {"CAN1": [1, 2, 3, 4, 5]},
+        {"CAN1": [True, 0, 0, 0]},
+        {"CAN1": [1.0, 0, 0, 0]},
+        {"CAN1": [-1, 0, 0, 0]},
+        {"CAN1": [4294967296, 0, 0, 0]},
+        {"CAN1": "1,0,0,0"},
+    ):
+        with pytest.raises(ValidationError):
+            C.RunRequest.model_validate({"file": "simulation.yaml", "expect_xl": bad_expect})
+    with pytest.raises(ValidationError):
+        C.CheckFileRequest.model_validate({"file": "simulation.yaml", "expect_xl": ok_expect})
+    with pytest.raises(ValidationError):
+        C.CheckTextRequest.model_validate({
+            "file": "simulation.yaml",
+            "text": "vehicle_sil_simulation: 3\n",
+            "expect_xl": ok_expect,
+        })
+    assert "expect_xl" not in schemas["CheckFileRequest"]["properties"]
+    xl_schema = schemas["RunRequest"]["properties"]["expect_xl"]
+    assert xl_schema["type"] == "object"
+    assert xl_schema["minProperties"] == 1
+    assert xl_schema["propertyNames"] == {"minLength": 1}
+    assert xl_schema["additionalProperties"] == {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    }
 
 
 def test_step_and_read_variable_ref_input_and_snapshot_missing_status_contracts() -> None:
