@@ -21,6 +21,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_scenario_expect_beside.cpp
     test_scenario_first_step.cpp
     test_scenario_line.cpp
+    test_scenario_lookahead.cpp
     test_scenario_motion_scan.cpp
     test_scenario_parallel_conflict.cpp
     test_scenario_parallel_engine.cpp

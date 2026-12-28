@@ -127,13 +127,19 @@ void ScenarioEngine::close_record()
             to = std::max(to, std::min(*end_ms_, now_));
         }
         // The samples up to it that were not looked at. Those of steps before the controller's
-        // step being handled have all arrived; a later one is there in one run and not in another.
+        // step being handled (or at `now_` for participants settled at `now_`) have all arrived; a
+        // later one is there in one run and not in another.
+        const auto past_now_for = [this](std::size_t participant, SimTime t) noexcept {
+            const bool settled = settled_at_now_ && participant < settled_participants_at_p_.size() &&
+                                 settled_participants_at_p_[participant];
+            return settled ? (t > now_) : (t >= now_);
+        };
         std::stable_sort(left_.begin(), left_.end(), [](const auto& a, const auto& b) {
             return a.second->time != b.second->time ? a.second->time < b.second->time : a.first < b.first;
         });
         for (const auto& [participant, sample] : left_)
         {
-            if (sample->time > to || sample->time >= now_)
+            if (sample->time > to || past_now_for(participant, sample->time))
             {
                 continue;
             }
@@ -145,6 +151,7 @@ void ScenarioEngine::close_record()
         });
         for (const auto& [ep, sample] : extra_left_)
         {
+            // Extra-only participants are never settled at `now_`; keep strictly `< now_`.
             if (sample->time > to || sample->time >= now_)
             {
                 continue;
@@ -164,14 +171,14 @@ void ScenarioEngine::close_record()
             events.reserve(avail_left_.size() + disconnect_left_.size());
             for (const auto& [participant, snap] : avail_left_)
             {
-                if (snap && snap->time <= to && snap->time < now_)
+                if (snap && snap->time <= to && !past_now_for(participant, snap->time))
                 {
                     events.push_back(LeftAvailEvent{snap->time, false, participant, snap});
                 }
             }
             for (const auto& [participant, t_disc] : disconnect_left_)
             {
-                if (t_disc <= to && t_disc < now_)
+                if (t_disc <= to && !past_now_for(participant, t_disc))
                 {
                     events.push_back(LeftAvailEvent{t_disc, true, participant, {}});
                 }

@@ -387,6 +387,58 @@ void RunScenario::drain(std::optional<SimTime> before)
     // time_step_ms > ecu_step_ms.
 }
 
+void RunScenario::drain_settled(SimTime p, const std::vector<std::size_t>& settled_participants)
+{
+    trace::Span traceDrain("scenario.drain_settled");
+    RunSamples::ScenarioEvents events = samples_.take_scenario_events();
+    traceDrain.set_arg(events.samples.size());
+    for (auto& [participant, sample] : events.samples)
+    {
+        if (places_[participant])
+        {
+            engine_->sample(*places_[participant], std::move(sample));
+        }
+        else if (participant < extra_places_.size() && extra_places_[participant])
+        {
+            engine_->extra_sample(*extra_places_[participant], std::move(sample));
+        }
+    }
+    if (uses_availability_)
+    {
+        for (auto& [participant, snapshot] : events.availability)
+        {
+            if (participant < places_.size() && places_[participant])
+            {
+                engine_->availability(*places_[participant], std::move(snapshot));
+            }
+        }
+    }
+    pending_disconnects_.insert(pending_disconnects_.end(), events.disconnects.begin(), events.disconnects.end());
+    std::vector<RunSamples::DisconnectEvent> remaining;
+    for (const RunSamples::DisconnectEvent& ev : pending_disconnects_)
+    {
+        const bool participant_settled =
+            ev.participant < places_.size() && places_[ev.participant].has_value() &&
+            std::find(settled_participants.begin(), settled_participants.end(), *places_[ev.participant]) !=
+                settled_participants.end();
+        if (ev.at < p || (ev.at == p && participant_settled))
+        {
+            if (ev.participant < places_.size() && places_[ev.participant])
+            {
+                engine_->peer_disconnected(*places_[ev.participant], ev.at);
+            }
+        }
+        else
+        {
+            remaining.push_back(ev);
+        }
+    }
+    pending_disconnects_ = std::move(remaining);
+    // Keep structured ECU events and CAN strictly `< p`: unsettled peers and non-control CAN
+    // senders may still be executing step `p` while `SimulationController` holds guard step `p`.
+    drain_events(p);
+}
+
 void RunScenario::begin(control_silkit::HubTransport& transport, const std::function<bool()>& cancelled)
 {
     const std::vector<control::PeerInfo> peers = control_.hub().peers();
@@ -1305,8 +1357,12 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             const SimTime cur_p = *waited.time;
             trace::instant("scenario.woken", to_ns(cur_p));
             const trace::Span traceTick("scenario.tick", to_ns(cur_p));
-            drain(cur_p);
-            if (engine_->tick(cur_p))
+            const TickOutcome tick_outcome = run_engine_tick(controller, sc, cur_p);
+            if (tick_outcome == TickOutcome::Aborted)
+            {
+                return; // active_job_ and engine_ stay intact for finish_dynamic()
+            }
+            if (tick_outcome == TickOutcome::Over)
             {
                 if (can_recorder_.ring_log() != nullptr)
                 {
@@ -1424,6 +1480,186 @@ void RunScenario::finish_dynamic(SimulationController& controller, const WatchRe
     outcome.scenario.dynamic_results = std::move(dynamic_results_);
 }
 
+bool RunScenario::settle_for_tick(SimulationController& controller, const scenario::Scenario& sc, SimTime p,
+                                  const scenario::ScenarioEngine::SettleRequest& req,
+                                  std::vector<std::size_t>& settled_participants_out)
+{
+    settled_participants_out.clear();
+    const auto aborted = [&]() noexcept {
+        return quit_.load() || controller.runtime().stop_requested() || controller.failed_participant().has_value();
+    };
+    if (aborted())
+    {
+        return false;
+    }
+    control::Hub& hub = control_.hub();
+
+    // A participant has a genuine step-p completion barrier via Hub::wait_settled only when:
+    // - it is already disconnected (cannot emit at p), OR
+    // - it is a virtual-time peer with a known first step (for FirstStepOrigin::Unknown, already
+    //   strictly earlier than p so p == first_step is timing-invariant regardless of whether seq=1
+    //   arrived before latest_of) that either has no SIL Kit step at p or schedules a ValueSample
+    //   at p (which also orders AvailabilitySnapshot(p) before ValueSample(p)), OR
+    // - its first_step is unknown (or >= p under FirstStepOrigin::Unknown) under EveryStep (where
+    //   waiting is impossible and the engine must deterministically report
+    //   scenario-first-step-unobserved).
+    // Under AsSent, a connected peer that runs step p without scheduling a ValueSample
+    // (sample_period > step) or has FirstStepOrigin::Unknown with first_step unobserved / >= p has
+    // NO timing-invariant Hub step-p barrier and must remain strictly < p until the next tick.
+    const auto has_step_barrier = [p, samples = sc.samples](const control::LatestValues& peer) noexcept -> bool {
+        if (!peer.connected)
+        {
+            return true;
+        }
+        if (!peer.virtual_time || peer.step <= SimDuration::zero())
+        {
+            return false;
+        }
+        if (peer.first_step_origin == control::FirstStepOrigin::Unknown &&
+            (!peer.first_step || *peer.first_step >= p))
+        {
+            return samples == scenario::ScenarioSamples::EveryStep;
+        }
+        std::optional<SimTime> eff_first = peer.first_step;
+        if (!eff_first && peer.first_step_origin == control::FirstStepOrigin::Zero)
+        {
+            eff_first = SimTime{};
+        }
+        if (!eff_first)
+        {
+            return samples == scenario::ScenarioSamples::EveryStep;
+        }
+        if (p < *eff_first || (to_ns(p) - to_ns(*eff_first)) % peer.step.count() != 0)
+        {
+            return true;
+        }
+        return control::schedules_sample_at(p, peer.step, peer.sample_period, *eff_first);
+    };
+
+    if (!req.participants.empty())
+    {
+        std::vector<std::size_t> req_indices;
+        std::vector<std::string> req_names;
+        req_indices.reserve(req.participants.size());
+        req_names.reserve(req.participants.size());
+        for (const std::size_t idx : req.participants)
+        {
+            if (idx < sc.participants.size())
+            {
+                req_indices.push_back(idx);
+                req_names.push_back(sc.participants[idx].name);
+            }
+        }
+        if (!req_names.empty())
+        {
+            const std::vector<control::LatestValues> initial = hub.latest_of(req_names);
+            std::vector<std::size_t> wait_indices;
+            std::vector<std::string> wait_names;
+            wait_indices.reserve(req_names.size());
+            wait_names.reserve(req_names.size());
+            for (std::size_t i = 0; i < req_names.size() && i < initial.size(); ++i)
+            {
+                if (has_step_barrier(initial[i]))
+                {
+                    wait_indices.push_back(req_indices[i]);
+                    wait_names.push_back(req_names[i]);
+                }
+            }
+            if (!wait_names.empty())
+            {
+                trace::Span traceSettlePeers("scenario.settle_peers", to_ns(p), wait_names.size());
+                while (!hub.wait_settled(wait_names, p, std::chrono::milliseconds(20)))
+                {
+                    if (aborted())
+                    {
+                        return false;
+                    }
+                    if (!control::any_waiting_at(hub.latest_of(wait_names), p))
+                    {
+                        break;
+                    }
+                }
+                const std::vector<control::LatestValues> settled_state = hub.latest_of(wait_names);
+                for (std::size_t i = 0; i < wait_indices.size() && i < settled_state.size(); ++i)
+                {
+                    const bool barrier = has_step_barrier(settled_state[i]);
+                    const bool settled = control::peer_settled_at(settled_state[i], p) ||
+                                         (sc.samples == scenario::ScenarioSamples::EveryStep &&
+                                          control::peer_settle_state(settled_state[i], p) ==
+                                              control::SettleState::Undetermined);
+                    if (barrier && settled)
+                    {
+                        settled_participants_out.push_back(wait_indices[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    for (const std::uint64_t ticket : req.write_tickets)
+    {
+        trace::Span traceSettleWrite("scenario.settle_write", to_ns(p), static_cast<std::int64_t>(ticket));
+        while (!hub.wait_done(ticket, std::chrono::milliseconds(20)))
+        {
+            if (aborted())
+            {
+                return false;
+            }
+            if (!hub.operation(ticket))
+            {
+                break;
+            }
+        }
+    }
+
+    return !aborted();
+}
+
+RunScenario::TickOutcome RunScenario::run_engine_tick(SimulationController& controller, const scenario::Scenario& sc,
+                                                      SimTime p)
+{
+    drain(p);
+    // Live SIL Kit has no cross-service CAN step-completion barrier at `t == p` while
+    // `SimulationController` holds guard step `p`; settle only control-agent peers and write
+    // tickets at `p` while keeping CAN observation, watch closure, and CanRingLog strictly `< p`.
+    std::optional<scenario::ScenarioEngine::SettleRequest> req = engine_->tick_begin(p, /*allow_can_settle=*/false);
+    if (!req)
+    {
+        return engine_->over() ? TickOutcome::Over : TickOutcome::Continue;
+    }
+
+    std::vector<std::size_t> settled_in_tick;
+    const std::size_t max_rounds = sc.participants.size() + 2;
+    for (std::size_t round = 0; round < max_rounds; ++round)
+    {
+        std::vector<std::size_t> round_settled;
+        if (!settle_for_tick(controller, sc, p, *req, round_settled))
+        {
+            return TickOutcome::Aborted;
+        }
+        for (const std::size_t idx : round_settled)
+        {
+            if (std::find(settled_in_tick.begin(), settled_in_tick.end(), idx) == settled_in_tick.end())
+            {
+                settled_in_tick.push_back(idx);
+            }
+        }
+        drain_settled(p, settled_in_tick);
+        scenario::ScenarioEngine::SettleRequest next_req;
+        scenario::ScenarioEngine::SettleRequest* next_ptr = (round + 1 < max_rounds) ? &next_req : nullptr;
+        if (engine_->tick_after_settle(p, next_ptr, &round_settled))
+        {
+            return TickOutcome::Over;
+        }
+        if (next_ptr == nullptr || !next_req.needed())
+        {
+            return TickOutcome::Continue;
+        }
+        req = std::move(next_req);
+    }
+    return engine_->over() ? TickOutcome::Over : TickOutcome::Continue;
+}
+
 void RunScenario::loop(SimulationController& controller)
 {
     trace::set_thread_name("scenario");
@@ -1443,8 +1679,12 @@ void RunScenario::loop(SimulationController& controller)
             const SimTime p = *waited.time;
             trace::instant("scenario.woken", to_ns(p));
             const trace::Span traceTick("scenario.tick", to_ns(p));
-            drain(p);
-            if (engine_->tick(p))
+            const TickOutcome tick_outcome = run_engine_tick(controller, *ctx_.scenario, p);
+            if (tick_outcome == TickOutcome::Aborted)
+            {
+                return;
+            }
+            if (tick_outcome == TickOutcome::Over)
             {
                 SimTime effective_before = p;
                 pending_disconnects_.clear();

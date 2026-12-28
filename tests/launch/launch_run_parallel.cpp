@@ -10,8 +10,8 @@
 //     - Pre-start conflict rejection (501/509 at P=10 -> 0 writes) immediately followed by valid
 //       dynamic submission passing (and dynamic after_ms: 5 allowed).
 //     - B3 `after_steps` integration: verbatim S08-after_steps.yaml (3010 ms pass), Y-end setter
-//       rejection with and without --record-after-fail-ms (3010 unfinished + issued:true,
-//       3020 not_run + issued:false, parent/scenario/Run failed, 0 writes >= 3020 ms),
+//       rejection with and without --record-after-fail-ms (failure confirmed at 3000 ms; 3010 and
+//       3020 both not_run + issued:false, parent/scenario/Run failed, 0 writes >= 3010 ms),
 //       P=10/P=20 after_steps:1 vs after_ms:P parity, mixed-period rejected & split-branch allowed.
 //     - Same-Run post-failure continuation (Owner ①B): failed parallel scenario releases exclusion,
 //       manual write succeeds, next dynamic parallel scenario passes, overall Run stays FAILED;
@@ -201,6 +201,148 @@ std::int64_t int_value_of(const std::string& line, const std::string& key)
     return std::stoll(line.substr(cur));
 }
 
+std::size_t skip_ws(const std::string& text, std::size_t pos)
+{
+    while (pos < text.size() &&
+           (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r'))
+    {
+        ++pos;
+    }
+    return pos;
+}
+
+std::size_t skip_json_string(const std::string& text, std::size_t pos)
+{
+    require(pos < text.size() && text[pos] == '"', "expected JSON string in:\n" + text);
+    ++pos;
+    while (pos < text.size())
+    {
+        if (text[pos] == '\\')
+        {
+            require(pos + 1 < text.size(), "unterminated JSON escape in:\n" + text);
+            pos += 2;
+            continue;
+        }
+        if (text[pos] == '"')
+        {
+            return pos + 1;
+        }
+        ++pos;
+    }
+    require(false, "unterminated JSON string in:\n" + text);
+    return pos;
+}
+
+std::size_t skip_json_value(const std::string& text, std::size_t pos)
+{
+    pos = skip_ws(text, pos);
+    require(pos < text.size(), "expected JSON value in:\n" + text);
+    if (text[pos] == '"')
+    {
+        return skip_json_string(text, pos);
+    }
+    if (text[pos] == '{' || text[pos] == '[')
+    {
+        int depth = 0;
+        while (pos < text.size())
+        {
+            if (text[pos] == '"')
+            {
+                pos = skip_json_string(text, pos);
+                continue;
+            }
+            if (text[pos] == '{' || text[pos] == '[')
+            {
+                ++depth;
+            }
+            else if (text[pos] == '}' || text[pos] == ']')
+            {
+                --depth;
+                if (depth == 0)
+                {
+                    return pos + 1;
+                }
+            }
+            ++pos;
+        }
+        require(false, "unterminated JSON container in:\n" + text);
+    }
+    while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != ']' &&
+           text[pos] != ' ' && text[pos] != '\t' && text[pos] != '\n' && text[pos] != '\r')
+    {
+        ++pos;
+    }
+    return pos;
+}
+
+std::string json_direct_value(const std::string& obj, const std::string& key)
+{
+    std::size_t pos = skip_ws(obj, 0);
+    require(pos < obj.size() && obj[pos] == '{', "expected JSON object for key '" + key + "':\n" + obj);
+    pos = skip_ws(obj, pos + 1);
+    while (pos < obj.size() && obj[pos] != '}')
+    {
+        const std::size_t key_end = skip_json_string(obj, pos);
+        const std::string member_key = obj.substr(pos + 1, key_end - pos - 2);
+        pos = skip_ws(obj, key_end);
+        require(pos < obj.size() && obj[pos] == ':', "expected ':' after key '" + member_key + "':\n" + obj);
+        const std::size_t val_start = skip_ws(obj, pos + 1);
+        const std::size_t val_end = skip_json_value(obj, val_start);
+        if (member_key == key)
+        {
+            return obj.substr(val_start, val_end - val_start);
+        }
+        pos = skip_ws(obj, val_end);
+        if (pos < obj.size() && obj[pos] == ',')
+        {
+            pos = skip_ws(obj, pos + 1);
+            continue;
+        }
+        break;
+    }
+    require(false, "missing direct JSON key '" + key + "' in:\n" + obj);
+    return {};
+}
+
+std::vector<std::string> json_array_elements(const std::string& arr)
+{
+    std::size_t pos = skip_ws(arr, 0);
+    require(pos < arr.size() && arr[pos] == '[', "expected JSON array:\n" + arr);
+    pos = skip_ws(arr, pos + 1);
+    std::vector<std::string> elems;
+    while (pos < arr.size() && arr[pos] != ']')
+    {
+        const std::size_t elem_end = skip_json_value(arr, pos);
+        elems.push_back(arr.substr(pos, elem_end - pos));
+        pos = skip_ws(arr, elem_end);
+        if (pos < arr.size() && arr[pos] == ',')
+        {
+            pos = skip_ws(arr, pos + 1);
+            continue;
+        }
+        break;
+    }
+    require(pos < arr.size() && arr[pos] == ']', "unterminated JSON array:\n" + arr);
+    return elems;
+}
+
+std::string find_step_object(const std::vector<std::string>& steps, int index, const std::string& context)
+{
+    const std::string want = std::to_string(index);
+    std::string found;
+    int matches = 0;
+    for (const std::string& step : steps)
+    {
+        if (json_direct_value(step, "index") == want)
+        {
+            found = step;
+            ++matches;
+        }
+    }
+    require(matches == 1, context + ": expected 1 step with index " + want + ", got " + std::to_string(matches));
+    return found;
+}
+
 } // namespace
 
 void scenario_parallel(const Options& o)
@@ -367,23 +509,73 @@ void scenario_parallel(const Options& o)
         const Captured run = launch(o, args, dir);
         expect_code(run, 1, sub + " expected exit 1");
         const std::string out = lf(run.standard_output);
-        const std::string sc = scenario_json(out);
-        require(contains(out, "\"result\": \"failed\""), sub + " Run result failed:\n" + out);
-        require(contains(sc, "\"status\": \"failed\""), sub + " scenario status failed:\n" + sc);
-        require(contains(sc, "\"parallel_groups\": [") && contains(sc, "\"status\": \"failed\""),
-                sub + " parallel group failed:\n" + sc);
-        // 3010 step: unfinished + issued: true; 3020 step: not_run + issued: false.
-        require(contains(sc, "\"index\": 4,") && contains(sc, "\"status\": \"unfinished\"") &&
-                    contains(sc, "\"issued\": true"),
-                sub + " 3010 step unfinished + issued:true:\n" + sc);
-        require(contains(sc, "\"index\": 5,") && contains(sc, "\"status\": \"not_run\"") &&
-                    contains(sc, "\"issued\": false"),
-                sub + " 3020 step not_run + issued:false:\n" + sc);
+        require(json_direct_value(out, "result") == "\"failed\"", sub + " Run result failed:\n" + out);
+        require(json_direct_value(out, "ok") == "false", sub + " Run ok false:\n" + out);
+        const std::string sc_obj = json_direct_value(out, "scenario");
+        require(json_direct_value(sc_obj, "status") == "\"failed\"", sub + " scenario status failed:\n" + sc_obj);
+        // Failure confirmation time: real Runner settles the 3000 ms write ticket at p = 3000 ms
+        // before advancing to 3010 ms, so the scenario ends at 3000 ms rather than 3010 ms.
+        require(json_direct_value(sc_obj, "over_at_ms") == "3000", sub + " scenario over_at_ms == 3000:\n" + sc_obj);
+
+        const auto groups = json_array_elements(json_direct_value(sc_obj, "parallel_groups"));
+        require(groups.size() == 1, sub + " expected 1 parallel_group:\n" + sc_obj);
+        require(json_direct_value(groups[0], "group") == "1" &&
+                    json_direct_value(groups[0], "join_ms") == "3000" &&
+                    json_direct_value(groups[0], "status") == "\"failed\"",
+                sub + " parent parallel group 1 failed at join_ms 3000:\n" + groups[0]);
+
+        const auto steps = json_array_elements(json_direct_value(sc_obj, "steps"));
+        // Step 1: rejected write target time (3000 ms) and rejection cause.
+        const std::string step1 = find_step_object(steps, 1, sub);
+        require(json_direct_value(step1, "status") == "\"failed\"" &&
+                    json_direct_value(step1, "code") == "\"scenario-write\"" &&
+                    json_direct_value(step1, "at_ms") == "3000" &&
+                    json_direct_value(step1, "issued") == "true" &&
+                    contains(json_direct_value(step1, "message"), "injected Y=80 setter failure"),
+                sub + " step 1 failed with scenario-write at 3000 ms:\n" + step1);
+        const std::string failure1 = json_direct_value(step1, "failure");
+        require(json_direct_value(failure1, "at_ms") == "3000" &&
+                    json_direct_value(failure1, "code") == "\"scenario-write\"",
+                sub + " step 1 failure detail:\n" + failure1);
+        const auto failed_writes = json_array_elements(json_direct_value(failure1, "writes"));
+        require(failed_writes.size() == 1, sub + " expected 1 rejected write:\n" + failure1);
+        require(json_direct_value(failed_writes[0], "variable") == "\"Joystick.Y\"" &&
+                    json_direct_value(failed_writes[0], "at_ms") == "3000" &&
+                    json_direct_value(failed_writes[0], "value") == "80" &&
+                    json_direct_value(failed_writes[0], "applied") == "false" &&
+                    json_direct_value(failed_writes[0], "expected_apply_ms") == "3000" &&
+                    json_direct_value(failed_writes[0], "actual_apply_ms") == "null" &&
+                    contains(json_direct_value(failed_writes[0], "reason"), "injected Y=80 setter failure"),
+                sub + " rejected Joystick.Y=80 write target at 3000 ms:\n" + failed_writes[0]);
+
+        // Both post-failure steps (3010 ms and 3020 ms) stay not_run with issued: false in their own objects.
+        const std::string step4 = find_step_object(steps, 4, sub);
+        require(json_direct_value(step4, "status") == "\"not_run\"" &&
+                    json_direct_value(step4, "issued") == "false",
+                sub + " step 4 (3010 ms) not_run + issued:false:\n" + step4);
+        const std::string step5 = find_step_object(steps, 5, sub);
+        require(json_direct_value(step5, "status") == "\"not_run\"" &&
+                    json_direct_value(step5, "issued") == "false",
+                sub + " step 5 (3020 ms) not_run + issued:false:\n" + step5);
+
+        if (with_tail)
+        {
+            const std::string tl = lf(read_text(dir / "s08_fail.timeline.json"));
+            const std::string tl_sc = json_direct_value(tl, "scenario");
+            require(json_direct_value(tl_sc, "status") == "\"failed\"" &&
+                        json_direct_value(tl_sc, "failed_at_ms") == "3000" &&
+                        json_direct_value(tl_sc, "over_at_ms") == "3000" &&
+                        json_direct_value(tl, "recorded_to_ms") == "3000",
+                    sub + " timeline confirms 3000 ms failure & recorded_to_ms:\n" + tl_sc);
+        }
+
         const auto rows = read_write_logs(dir, {"Joystick", "Body"});
+        require(!rows.empty(), sub + ": expected prior ramp writes before 3000 ms rejection");
         for (const WriteRow& r : rows)
         {
-            require(r.ns < 3020'000'000LL,
+            require(r.ns < 3010'000'000LL,
                     sub + ": unexpected write at " + std::to_string(r.ns / 1'000'000LL) + " ms to " + r.var);
+            require(r.var != "Body.complete", sub + ": unexpected write to Body.complete");
         }
     }
     // P=10 and P=20 after_steps: 1 vs after_ms: P inside parallel branch; mixed-period rejected & split-branch allowed.
