@@ -66,6 +66,7 @@ class PeerInfo:
     sample_period_ns: int | None = None
     connection_id: int = 0  # Hub connection ID (0 for synthetic / SIL-Kit-only placeholder rows)
     has_agent: bool | None = None  # True when a Control Agent has connected (None in legacy test stand-ins)
+    schema_included: bool = True  # False for schema-less intermediate lifecycle transitions in coalesced drains
 
 
 class Sample(Protocol):

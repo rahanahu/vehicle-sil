@@ -661,15 +661,16 @@ class Variables:
                 peer.virtual_time = info.virtual_time
                 peer.step_ns = info.step_ns
                 peer.sample_period_ns = info.sample_period_ns
-                self._take_schema(peer, info.variables)
-                # A schema update can overtake the receipt. Only a name that was
-                # actually sent can make replay unsafe, not an unrelated ECU joining.
-                if self._written_inputs and any(
-                    v.get("role") == "parameter" and isinstance(v.get("name"), str)
-                    and (info.name, v["name"]) in self._written_inputs
-                    for v in info.variables
-                ):
-                    self.requires_step0 = True
+                if info.schema_included:
+                    self._take_schema(peer, info.variables)
+                    # A schema update can overtake the receipt. Only a name that was
+                    # actually sent can make replay unsafe, not an unrelated ECU joining.
+                    if self._written_inputs and any(
+                        v.get("role") == "parameter" and isinstance(v.get("name"), str)
+                        and (info.name, v["name"]) in self._written_inputs
+                        for v in info.variables
+                    ):
+                        self.requires_step0 = True
                 pure_sim_state_update = (
                     same_incarnation
                     and was_connected
@@ -683,12 +684,15 @@ class Variables:
                     peer.connection_epoch += 1
                 elif was_existing and (not same_incarnation or was_connected != info.connected or prev_conn_id != info_conn_id):
                     peer.connection_epoch += 1
-                peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
-                                 for v in info.variables]
-                show_peer_availability(peer)
+                if info.schema_included:
+                    peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
+                                     for v in info.variables]
+                    show_peer_availability(peer)
                 if self._since_lost is not None:
                     self._since_lost.add(info.name)
-            self.peers_omitted, self.variables_omitted = update_omitted_counts(self._seen, self.peers, peers, removed)
+            self.peers_omitted, self.variables_omitted = update_omitted_counts(
+                self._seen, self.peers, [p for p in peers if p.schema_included], removed
+            )
             self.schema_version += 1
             if self.state in (READY, ENDED):
                 self._batch_schema_soon = True

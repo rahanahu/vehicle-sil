@@ -99,6 +99,13 @@ EVENT = "control_server"  # {"address", "tls", "credentials"}: where the run's c
 RECONNECT_MIN_S, RECONNECT_MAX_S = 0.2, 2.0
 MAX_MESSAGE = 64 * 1024 * 1024  # one peer with the most variables the launcher takes
 OPERATIONS_WAITING = 4096  # operations read and not yet taken by the event loop
+# Per-peer intermediate transition cap in a single drain (`>= 4` preserves generation boundaries
+# under overflow without synthesizing removes). `_peer_transitions` is keyed only by peer names
+# updated in `_peers | _removed` during that drain (no independent total peer-name cap in GrpcSource;
+# memory is `O(32 * updated_peer_names_in_drain)` schema-less `_PeerTransition | None` records with
+# zero `pb.PeerInfo`/`schema` retained in `_peer_transitions`, while standard Runner `HubTransport`
+# bounds real agent names at lifetime 256).
+PEER_TRANSITIONS_PER_PEER = 32
 CLOSE_WAIT_S = 2.0
 SYNC_TIMEOUT_S = 10.0  # for the control server to send what there is, once connected; then the connection is ended
 
@@ -617,6 +624,29 @@ def _is_valid_uint64(value: object) -> bool:
     return type(value) is int and 0 <= value <= _UINT64_MAX
 
 
+@dataclass(frozen=True, slots=True)
+class _PeerTransition:
+    """Schema-less intermediate peer lifecycle transition buffered between `_follow()` and `_take()`."""
+
+    name: str
+    incarnation: str
+    connected: bool
+    simulation_state: str
+    connection_id: int
+    has_agent: bool
+
+
+def _peer_transition(p) -> _PeerTransition:
+    return _PeerTransition(
+        name=p.participant,
+        incarnation=p.incarnation,
+        connected=bool(p.connected),
+        simulation_state=p.simulation_state or "",
+        connection_id=int(p.connection_id),
+        has_agent=bool(p.has_agent),
+    )
+
+
 class GrpcSource:
     def __init__(self, library: Library, address: str, token: str | None, *, run_id: str | None = None):
         self._grpc, self._pb = library.grpc, library.pb
@@ -656,7 +686,10 @@ class GrpcSource:
         self._bound_write_verified = False
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
-        self._disconnected: dict[str, object] = {}  # peers that observed connected=False before _take()
+        # Ordered per-peer intermediate lifecycle transitions before final `_peers`/`_removed`
+        # (keyed strictly by peer names in `_peers | _removed` for the current drain):
+        # `_PeerTransition` (schema-less) or `None` (observed `removed_peer`).
+        self._peer_transitions: dict[str, list[_PeerTransition | None]] = {}
         self._peer_states: dict[str, tuple[str, bool, str, int]] = {}  # per-stream (incarnation, connected, sim_state, conn_id)
         self._removed: set[str] = set()
         self._values: dict[str, object] = {}
@@ -693,6 +726,17 @@ class GrpcSource:
                 self._channel.close()
             raise
 
+    def _clear_buffered_locked(self) -> None:
+        """Under `_lock`/`_cond`: clear buffered Watch state so nothing is retained or carried over."""
+        self._peers.clear()
+        self._peer_transitions.clear()
+        self._removed.clear()
+        self._peer_states.clear()
+        self._values.clear()
+        self._operations.clear()
+        self._availability.clear()
+        self._initial_catalogs.clear()
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -700,6 +744,7 @@ class GrpcSource:
         with self._cond:
             self._stop_flag = True
             self._taken_flag = True
+            self._clear_buffered_locked()
             self._cond.notify_all()
             call = self._call
         if call is not None:
@@ -1224,7 +1269,7 @@ class GrpcSource:
         with self._lock:
             self._scheduled = False
             peers, self._peers = self._peers, {}
-            disconnected, self._disconnected = self._disconnected, {}
+            peer_transitions, self._peer_transitions = self._peer_transitions, {}
             removed, self._removed = self._removed, set()
             values, self._values = self._values, {}
             operations, self._operations = self._operations, {}
@@ -1245,22 +1290,28 @@ class GrpcSource:
         cm = batch_ctx() if callable(batch_ctx) else contextlib.nullcontext()
         try:
             with cm:
-                if disconnected:
-                    # Preserve intermediate disconnect/dead-connection transitions coalesced with a newer update
-                    # (reconnect, synthetic placeholder row, or removal) in the same drain.
-                    prior = [
-                        self._peer(p)
-                        for name, p in disconnected.items()
-                        if (
-                            name not in peers
-                            or peers[name].connected
-                            or int(peers[name].connection_id) != int(p.connection_id)
-                        )
-                    ]
-                    if prior:
-                        sink.on_peers(prior, [])
-                if peers or removed:
-                    sink.on_peers([self._peer(p) for p in peers.values()], sorted(removed))
+                if removed:
+                    removed_sorted = sorted(removed)
+                    removed_only = [name for name in removed_sorted if name not in peer_transitions]
+                    if removed_only:
+                        sink.on_peers([], removed_only)
+                    for name in removed_sorted:
+                        bucket = peer_transitions.pop(name, None)
+                        if bucket is not None:
+                            for item in bucket:
+                                if item is None:
+                                    sink.on_peers([], [name])
+                                else:
+                                    sink.on_peers([self._transition_peer(item)], [])
+                            sink.on_peers([], [name])
+                for name, bucket in peer_transitions.items():
+                    for item in bucket:
+                        if item is None:
+                            sink.on_peers([], [name])
+                        else:
+                            sink.on_peers([self._transition_peer(item)], [])
+                if peers:
+                    sink.on_peers([self._peer(p) for p in peers.values()], [])
                 for a in availability.values():  # after the peers: the incarnation it is of may be one of them
                     sink.on_availability(a.peer, a.incarnation, [self._state(s) for s in a.states])
                 if initial_catalogs:
@@ -1287,6 +1338,18 @@ class GrpcSource:
                 with self._cond:
                     self._taken_flag = True
                     self._cond.notify_all()
+
+    def _transition_peer(self, t: _PeerTransition) -> PeerInfo:
+        return PeerInfo(
+            t.name,
+            t.incarnation,
+            t.connected,
+            [],
+            simulation_state=t.simulation_state,
+            connection_id=t.connection_id,
+            has_agent=t.has_agent,
+            schema_included=False,
+        )
 
     def _peer(self, p) -> PeerInfo:
         pb = self._pb
@@ -1390,6 +1453,9 @@ class GrpcSource:
             with self._cond:
                 if self._stop_flag:
                     return
+                # `_take()` already drained the ended stream before `_taken_flag`; clear per-stream
+                # `_peer_states` here so Stream-1 entries are not retained if `Watch()` fails before `_follow()`.
+                self._peer_states.clear()
             reason, fatal, synced = "the control server ended the connection", False, False
             silent = threading.Event()
             try:
@@ -1457,6 +1523,76 @@ class GrpcSource:
                     return
             delay = min(delay * 2, RECONNECT_MAX_S)
 
+    def _push_peer_transition(self, name: str, item: _PeerTransition | None) -> None:
+        """Under `_cond`: append one bounded intermediate lifecycle transition for `name`.
+
+        `self._peer_transitions` is keyed strictly by peer names updated in `_peers | _removed`
+        during the current drain: for generic Watch input there is no independent total peer-name
+        cap or downstream admission shadow set in `GrpcSource`, keeping memory bounded at
+        `O(PEER_TRANSITIONS_PER_PEER * updated_peer_names_in_drain)` schema-less `_PeerTransition`
+        records (zero `pb.PeerInfo`/`schema` retained in `_peer_transitions`), while standard
+        Runner (`HubTransport`) bounds real agent names at lifetime 256.
+
+        Consecutive same-incarnation peer transitions, consecutive removals, and empty-incarnation
+        placeholder rows (`incarnation == ""` and `connection_id == 0`) collapse in place, so
+        same-incarnation reconnect storms (with or without placeholders) stay O(1) without
+        overflowing or evicting an earlier generation boundary. When a single peer exceeds
+        `PEER_TRANSITIONS_PER_PEER` distinct boundaries in one drain, the oldest transition is
+        dropped (`_dropped = True`) while the remaining alternating tail still preserves generation
+        separation without synthesizing an unobserved `removed_peer`.
+        """
+        bucket = self._peer_transitions.get(name)
+        if bucket is None:
+            self._peer_transitions[name] = [item]
+            return
+        last = bucket[-1]
+        if item is None:
+            if last is None:
+                return
+            if not last.incarnation and last.connection_id == 0:
+                bucket[-1] = None
+                return
+        elif not item.incarnation and item.connection_id == 0:
+            if last is None:
+                return
+            if last.connected:
+                bucket[-1] = _PeerTransition(
+                    name=last.name,
+                    incarnation=last.incarnation,
+                    connected=False,
+                    simulation_state=last.simulation_state,
+                    connection_id=last.connection_id,
+                    has_agent=last.has_agent,
+                )
+            return
+        elif last is not None and not last.incarnation and last.connection_id == 0:
+            bucket[-1] = _PeerTransition(
+                name=item.name,
+                incarnation=item.incarnation,
+                connected=last.connected and item.connected,
+                simulation_state=item.simulation_state,
+                connection_id=item.connection_id,
+                has_agent=item.has_agent,
+            )
+            return
+        elif last is not None and last.incarnation == item.incarnation:
+            if item.connection_id > last.connection_id:
+                bucket[-1] = item
+            elif item.connection_id == last.connection_id:
+                bucket[-1] = _PeerTransition(
+                    name=item.name,
+                    incarnation=item.incarnation,
+                    connected=last.connected and item.connected,
+                    simulation_state=item.simulation_state if not item.connected else last.simulation_state,
+                    connection_id=item.connection_id,
+                    has_agent=last.has_agent or item.has_agent,
+                )
+            return
+        if len(bucket) >= PEER_TRANSITIONS_PER_PEER:
+            bucket.pop(0)
+            self._dropped = True
+        bucket.append(item)
+
     def _follow(self, call, watchdog: threading.Timer) -> bool:
         """Reads the stream to its end; whether it got as far as the first full state."""
         synced = False
@@ -1466,6 +1602,8 @@ class GrpcSource:
         for update in call:
             kind = update.WhichOneof("kind")
             with self._cond:
+                if self._stop_flag:
+                    break
                 if update.dropped > dropped_seen:
                     dropped_seen = update.dropped
                     self._dropped = True
@@ -1478,19 +1616,21 @@ class GrpcSource:
                     conn_id = int(update.peer.connection_id)
                     curr = (update.peer.incarnation, bool(update.peer.connected), sim_state, conn_id)
                     prev_peer = self._peers.get(name)
+                    if name in self._removed:
+                        self._removed.discard(name)
+                        self._push_peer_transition(name, None)
+                    elif prev_peer is not None and (
+                        prev_peer.incarnation != update.peer.incarnation
+                        or (int(prev_peer.connection_id) > 0 and int(prev_peer.connection_id) != conn_id)
+                        or (
+                            not prev_peer.connected
+                            and (update.peer.connected or int(prev_peer.connection_id) != conn_id)
+                        )
+                    ):
+                        self._push_peer_transition(name, _peer_transition(prev_peer))
                     self._peer_states[name] = curr
                     self._peers[name] = update.peer
-                    self._removed.discard(name)
-                    if prev is not None:
-                        prev_conn_id = prev[3]
-                        if prev_conn_id > 0 and prev_conn_id != conn_id and prev_peer is not None:
-                            prev_disc = self._disconnected.get(name)
-                            if prev_disc is None or prev_conn_id > int(prev_disc.connection_id):
-                                self._disconnected[name] = prev_peer
                     if not update.peer.connected:
-                        prev_disc = self._disconnected.get(name)
-                        if prev_disc is None or conn_id >= int(prev_disc.connection_id):
-                            self._disconnected[name] = update.peer
                         self._values.pop(name, None)
                     elif prev is not None:
                         prev_inc, prev_conn, prev_sim, prev_conn_id = prev
@@ -1498,7 +1638,6 @@ class GrpcSource:
                             prev_inc == curr[0]
                             and prev_conn
                             and prev_conn_id == curr[3]
-                            and name not in self._disconnected
                             and prev_sim != curr[2]
                         )
                         if not pure_sim_state:
@@ -1507,12 +1646,8 @@ class GrpcSource:
                             self._values.pop(name, None)
                 elif kind == "removed_peer":
                     old_peer = self._peers.pop(update.removed_peer, None)
-                    prev_disc = self._disconnected.get(update.removed_peer)
-                    if old_peer is not None and int(old_peer.connection_id) > 0:
-                        if prev_disc is None or int(old_peer.connection_id) >= int(prev_disc.connection_id):
-                            self._disconnected[update.removed_peer] = old_peer
-                    elif prev_disc is not None and int(prev_disc.connection_id) == 0:
-                        self._disconnected.pop(update.removed_peer, None)
+                    if old_peer is not None and (int(old_peer.connection_id) > 0 or bool(old_peer.incarnation)):
+                        self._push_peer_transition(update.removed_peer, _peer_transition(old_peer))
                     self._peer_states.pop(update.removed_peer, None)
                     self._values.pop(update.removed_peer, None)
                     self._availability.pop(update.removed_peer, None)
