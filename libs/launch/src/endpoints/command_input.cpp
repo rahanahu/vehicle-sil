@@ -26,8 +26,12 @@ namespace vehicle_sil::launch {
 
 namespace {
 
-bool whole_number(const std::string& text, std::int64_t& value)
+bool whole_number(std::string_view text, std::int64_t& value)
 {
+    if (text.empty())
+    {
+        return false;
+    }
     const char* const end = text.data() + text.size();
     const auto parsed = std::from_chars(text.data(), end, value);
     return parsed.ec == std::errc{} && parsed.ptr == end;
@@ -122,29 +126,24 @@ bool parse_json_input_value(std::string_view raw, control::Value& out)
     {
         return false;
     }
-    const char* const begin = raw.data();
-    const char* const end = raw.data() + raw.size();
+    // Integer literals are accepted only in the exact signed 64-bit range;
+    // decimal/exponent literals parse as finite double (existing double contract, validated downstream).
     if (!is_float)
     {
         std::int64_t iv = 0;
-        const auto [ptr, ec] = std::from_chars(begin, end, iv);
-        if (ec == std::errc{} && ptr == end)
+        if (whole_number(raw, iv))
         {
             out = iv;
             return true;
         }
+        return false;
     }
+    const char* const begin = raw.data();
+    const char* const end = raw.data() + raw.size();
     double dv = 0.0;
     const auto [ptr, ec] = std::from_chars(begin, end, dv);
     if (ec == std::errc{} && ptr == end && std::isfinite(dv))
     {
-        // Reject out-of-range integer literals that IEEE 754 rounds into [INT64_MIN, 2^63)
-        // (e.g., [-2^63-1024, -2^63-1] rounding to -2^63 / INT64_MIN).
-        constexpr double kTwoPow63 = 9223372036854775808.0;
-        if (!is_float && dv >= -kTwoPow63 && dv < kTwoPow63)
-        {
-            return false;
-        }
         out = dv;
         return true;
     }

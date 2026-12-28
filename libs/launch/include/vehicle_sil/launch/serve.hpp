@@ -35,8 +35,6 @@ struct ServeOptions
     std::string instance{};
     /// Empty: run_file().
     ServeRunFunction run{};
-    /// Empty: run_initial_individual_peer().
-    ServeInitialPeerRunFunction run_initial_peer{};
     /// The name of a stop request's source as the result's interrupted_by says it (a signal's name,
     /// a console event's); empty: runner::stop_source_name(), "interrupt" for any other.
     std::function<std::string(int source)> source_name{};
@@ -46,6 +44,8 @@ struct ServeOptions
     bool trace_enabled = false;
     /// Exit after 1 Run's result(launcher_ends: true) is written (`serve --once`).
     bool single_run = false;
+    /// Empty: run_initial_individual_peer().
+    ServeInitialPeerRunFunction run_initial_peer{};
 };
 
 /// How the launcher ends (Serve::run()).

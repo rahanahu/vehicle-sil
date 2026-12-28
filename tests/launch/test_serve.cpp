@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -1846,16 +1847,26 @@ TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
         CHECK(std::get<double>(full->initial_inputs[8].value) == 0.015);
     }
 
-    // Integer range boundary: INT64_MIN / INT64_MAX stay int64_t, +2^63 parses as double,
-    // and out-of-range negatives that round into INT64_MIN are rejected.
+    // Decimal and exponent literals parse as finite double values (including signed zero and large exponents).
     {
-        const auto pos_overflow = parse_serve_command(
-            R"({"command":"run","id":5,"peer":"Engine","initial_inputs":{"over_pos":9223372036854775808}})");
-        CHECK(pos_overflow.has_value());
-        CHECK(pos_overflow->command.accepted);
-        CHECK_EQ(pos_overflow->initial_inputs.size(), std::size_t{1});
-        CHECK(std::holds_alternative<double>(pos_overflow->initial_inputs[0].value));
-        CHECK(std::get<double>(pos_overflow->initial_inputs[0].value) == 9223372036854775808.0);
+        const auto floats = parse_serve_command(
+            R"({"command":"run","id":5,"peer":"Engine","initial_inputs":{"pos_exp":1e20,"neg_exp":-1e20,"two_pow_63_f":9223372036854775808.0,"small":1.5e-3,"pos_zero":0.0,"neg_zero":-0.0}})");
+        CHECK(floats.has_value());
+        CHECK(floats->command.accepted);
+        CHECK_EQ(floats->initial_inputs.size(), std::size_t{6});
+        for (const control::Write& w : floats->initial_inputs)
+        {
+            CHECK(std::holds_alternative<double>(w.value));
+            CHECK(std::isfinite(std::get<double>(w.value)));
+        }
+        CHECK(std::get<double>(floats->initial_inputs[0].value) == 1e20);
+        CHECK(std::get<double>(floats->initial_inputs[1].value) == -1e20);
+        CHECK(std::get<double>(floats->initial_inputs[2].value) == 9223372036854775808.0);
+        CHECK(std::get<double>(floats->initial_inputs[3].value) == 1.5e-3);
+        CHECK(std::get<double>(floats->initial_inputs[4].value) == 0.0);
+        CHECK(!std::signbit(std::get<double>(floats->initial_inputs[4].value)));
+        CHECK(std::get<double>(floats->initial_inputs[5].value) == 0.0);
+        CHECK(std::signbit(std::get<double>(floats->initial_inputs[5].value)));
     }
 
     // Exact boundary lengths (256B peer, 256B variable name, 4096 entries) succeed; +1 fails.
@@ -1943,8 +1954,13 @@ TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":[1]}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":{"nested":1}}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":1e309}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":-1e309}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":9223372036854775808}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":9223372036854775809}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":100000000000000000000}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":-9223372036854775809}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":-9223372036854776832}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":-9223372036854776833}})",
         R"({"command":"run","peer":"Engine","peer":"Dash"})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":1,"a":2}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"\u0061":1,"a":2}})",
@@ -1977,6 +1993,8 @@ TEST_CASE(serve_parse_command_initial_peer_and_inputs_validation)
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":01}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":.5}})",
         R"({"command":"run","peer":"Engine","initial_inputs":{"a":1.}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":1e}})",
+        R"({"command":"run","peer":"Engine","initial_inputs":{"a":1e+}})",
     };
     for (const std::string& raw : non_json_scalar_cases)
     {

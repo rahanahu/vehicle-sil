@@ -47,10 +47,6 @@ struct ServeCommand
     std::optional<std::string> intent_json{};
     /// run: "timeline", the file the run writes its timeline to (as run --timeline); "" for none.
     std::string timeline{};
-    /// run: optional registered participant name for an initial single-peer pure-SIL run.
-    std::optional<std::string> peer{};
-    /// run: optional initial input writes applied before step 0 of `peer` (requires `peer`).
-    std::vector<control::Write> initial_inputs{};
     /// stop: explicit force flag (true -> Force, false or nullopt -> Graceful).
     std::optional<bool> force{};
     /// prepare: optional preview overrides against the launcher's bound configuration.
@@ -60,6 +56,10 @@ struct ServeCommand
     std::vector<std::string> manual{};
     /// run_scenario: dynamic scenario request (present when command.name == "run_scenario" and accepted).
     std::optional<runner::DynamicScenarioRequest> dynamic_scenario{};
+    /// run: optional registered participant name for an initial single-peer pure-SIL run.
+    std::optional<std::string> peer{};
+    /// run: optional initial input writes applied before step 0 of `peer` (requires `peer`).
+    std::vector<control::Write> initial_inputs{};
 };
 
 /// Reads `line` as serve does: as parse_command(), plus {"command":"run"} (with optional

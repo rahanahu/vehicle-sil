@@ -250,7 +250,6 @@ struct ExecutionRuntimeOptions
     RunRequest base{};
     std::string instance{};
     RunFunction run{};
-    InitialPeerRunFunction run_initial_peer{};
     std::function<std::string(int source)> source_name{};
     std::chrono::milliseconds flush_limit{5000};
     /// Injected by caller (e.g. tools/launch/main.cpp) so libs/launch never links vehicle_sil::trace.
@@ -258,6 +257,7 @@ struct ExecutionRuntimeOptions
     bool refuse_fixed_registry = true;
     /// Exit automatically after 1 Run's result(launcher_ends: true) is written (`serve --once`).
     bool single_run = false;
+    InitialPeerRunFunction run_initial_peer{};
 };
 
 /// Transport-agnostic lifecycle sink for ExecutionRuntime.
