@@ -429,6 +429,34 @@ class ServePeerUnitTest(unittest.TestCase):
             },
         )
 
+    def test_gui_operator_is_confined_to_one_run_envelope(self) -> None:
+        from vehicle_sil_control.grpc_helpers import ROLE_LINE
+
+        payload = serve_run_payload(intent={"start_paused": True}, command_id=9)
+        ordinary = b'{"command":"run","id":9,"intent":{"start_paused":true}}\n'
+        self.assertEqual(serve_run_command(intent={"start_paused": True}, command_id=9), ordinary)
+        designated = json.loads(protocol._encode_serve_run(payload, designate_gui=True))
+        self.assertEqual(designated, {**json.loads(ordinary), "gui_operator": "vehicle-sil-gui"})
+        self.assertEqual(ROLE_LINE, f"operator {designated['gui_operator']} {{token}}\n")
+        self.assertEqual(protocol._encode_serve_run(payload), ordinary)
+
+    def test_invalid_gui_designation_leaves_ordinary_run_unchanged(self) -> None:
+        payload = serve_run_payload("req.json", peer="ecu_a", initial_inputs={"on": True})
+        for invalid in (1, 0, None, "vehicle-sil-gui", "other"):
+            with self.subTest(invalid=invalid), self.assertRaises(TypeError):
+                protocol._encode_serve_run(payload, designate_gui=invalid)
+        with self.assertRaises(ValueError):
+            protocol._encode_serve_run({**payload, "gui_operator": "other"})
+        with self.assertRaises(ValueError):
+            protocol._encode_serve_run({"command": "stop"}, designate_gui=True)
+        for helper in (serve_run_payload, serve_run_command):
+            with self.assertRaises(TypeError):
+                helper(gui_operator="vehicle-sil-gui")
+        self.assertEqual(
+            serve_run_command("req.json", peer="ecu_a", initial_inputs={"on": True}),
+            b'{"command":"run","request":"req.json","peer":"ecu_a","initial_inputs":{"on":true}}\n',
+        )
+
     def test_serve_start_validates_and_preserves_mutual_exclusion_before_sending(self) -> None:
         procs: list[_FakeProcess] = []
         handler = _make_run_handler([2])
