@@ -54,6 +54,7 @@ export interface ExplicitAdmissionHost {
     problem: Reason | null,
     restoredOwnerId?: number,
     viewIncarnation?: string | null,
+    supersededDispatchIncarnation?: string | null,
   ): void;
   currentPeerIncarnation(peer: string): string | null;
   isSupersededPeerGeneration(peer: string, pinnedIncarnation: string | null | undefined): boolean;
@@ -361,26 +362,33 @@ export class ExplicitAdmissionCoordinator {
               error: new ActionError(error.code, DROPPED_MESSAGE, 'refused'),
             });
           }
+          const clearedSuperseded = this.host.isSupersededPeerGeneration(
+            entry.ref.peer,
+            clearedIncarnation,
+          );
           if (entry.sendingOwner === null) {
-            entry.pending = null;
-            entry.pendingIncarnation = null;
-            entry.shownOwnerId = clearedSeq;
-            entry.status = attachWriteStatusMeta(
-              { kind: 'dropped', message: DROPPED_MESSAGE, value: clearedValue },
-              {
-                transitionSeq: tSeq,
-                run_id: entry.session,
-                late: false,
-                operation: null,
-                initiator: clearedInitiator,
-              },
-            );
-            entry.statusIncarnation = clearedIncarnation;
-            entry.phase = 'not-applied';
-            entry.invalidInfo = undefined;
-            if (!this.host.isSupersededPeerGeneration(entry.ref.peer, clearedIncarnation)) {
+            if (!clearedSuperseded) {
+              entry.pending = null;
+              entry.pendingIncarnation = null;
+              entry.shownOwnerId = clearedSeq;
+              entry.status = attachWriteStatusMeta(
+                { kind: 'dropped', message: DROPPED_MESSAGE, value: clearedValue },
+                {
+                  transitionSeq: tSeq,
+                  run_id: entry.session,
+                  late: false,
+                  operation: null,
+                  initiator: clearedInitiator,
+                },
+              );
+              entry.statusIncarnation = clearedIncarnation;
+              entry.phase = 'not-applied';
+              entry.invalidInfo = undefined;
               entry.problem = null;
               entry.problemIncarnation = null;
+            } else if (entry.lastOwnerId === clearedSeq) {
+              entry.pending = null;
+              entry.pendingIncarnation = null;
             }
             affected.add(entry);
           } else if (entry.lastOwnerId === clearedSeq) {
@@ -497,27 +505,20 @@ export class ExplicitAdmissionCoordinator {
     const pinnedIncByKey = new Map<string, string | null>();
     const dispatchIncByKey = new Map<string, string | null>();
     const startedSupersededByKey = new Map<string, boolean>();
+    const claimsViewByKey = new Map<string, boolean>();
     for (const entry of entries) {
       const pinned = admission.targets[entry.ref.peer]?.incarnation || null;
       pinnedIncByKey.set(entry.key, pinned);
       dispatchIncByKey.set(entry.key, this.host.currentPeerIncarnation(entry.ref.peer));
-      startedSupersededByKey.set(
-        entry.key,
-        this.host.isSupersededPeerGeneration(entry.ref.peer, pinned),
-      );
+      const startedSuperseded = this.host.isSupersededPeerGeneration(entry.ref.peer, pinned);
+      startedSupersededByKey.set(entry.key, startedSuperseded);
+      claimsViewByKey.set(entry.key, !admission.silentView && !startedSuperseded);
     }
 
-    const viewIncarnationFor = (entry: Entry, itemPhase: WriteOutcomePhase): string | null => {
-      const pinned = pinnedIncByKey.get(entry.key) ?? null;
-      if (
-        startedSupersededByKey.get(entry.key) === true &&
-        entry.shownOwnerId === owner.ownerId &&
-        itemPhase === 'not-applied'
-      ) {
-        return dispatchIncByKey.get(entry.key) ?? null;
-      }
-      return pinned;
-    };
+    const supersededDispatchIncFor = (entry: Entry, itemPhase: WriteOutcomePhase): string | null =>
+      startedSupersededByKey.get(entry.key) === true && itemPhase === 'not-applied'
+        ? (dispatchIncByKey.get(entry.key) ?? null)
+        : null;
 
     const snapshots: EntrySnapshot[] = entries.map((entry) => ({
       entry,
@@ -534,7 +535,7 @@ export class ExplicitAdmissionCoordinator {
 
     for (const entry of entries) {
       entry.sendingOwner = owner;
-      if (!admission.silentView) {
+      if (claimsViewByKey.get(entry.key)) {
         const val = admission.valuesByKey.get(entry.key)!;
         const pinnedInc = pinnedIncByKey.get(entry.key) ?? null;
         entry.settledBehind = null;
@@ -546,10 +547,8 @@ export class ExplicitAdmissionCoordinator {
         entry.pendingIncarnation = pinnedInc;
         entry.lastOwnerId = owner.ownerId;
         entry.shownOwnerId = owner.ownerId;
-        if (!startedSupersededByKey.get(entry.key)) {
-          entry.problem = null;
-          entry.problemIncarnation = null;
-        }
+        entry.problem = null;
+        entry.problemIncarnation = null;
       }
     }
 
@@ -560,8 +559,10 @@ export class ExplicitAdmissionCoordinator {
         this.host.changed(entry);
       }
       for (const entry of entries) {
-        settledBehindByEntry.set(entry, entry.settledBehind);
-        entry.settledBehind = null;
+        if (claimsViewByKey.get(entry.key)) {
+          settledBehindByEntry.set(entry, entry.settledBehind);
+          entry.settledBehind = null;
+        }
       }
     }
 
@@ -583,11 +584,13 @@ export class ExplicitAdmissionCoordinator {
       for (const snap of snapshots) {
         const { entry } = snap;
         if (entry.sendingOwner === owner) entry.sendingOwner = null;
-        if (entry.shownOwnerId === owner.ownerId) {
-          this.host.restoreRolledBackView(snap, settledBehindByEntry.get(entry) ?? null);
-        }
-        if (entry.lastOwnerId === owner.ownerId) {
-          this.host.restorePendingOwner(entry);
+        if (claimsViewByKey.get(entry.key)) {
+          if (entry.shownOwnerId === owner.ownerId) {
+            this.host.restoreRolledBackView(snap, settledBehindByEntry.get(entry) ?? null);
+          }
+          if (entry.lastOwnerId === owner.ownerId) {
+            this.host.restorePendingOwner(entry);
+          }
         }
         if (this.host.entriesMap().get(entry.key) === entry) {
           this.host.pruneIfIdle(entry);
@@ -735,7 +738,8 @@ export class ExplicitAdmissionCoordinator {
         false,
         { code, message },
         owner.ownerId,
-        viewIncarnationFor(entry, itemPhase),
+        pinnedIncByKey.get(entry.key) ?? null,
+        supersededDispatchIncFor(entry, itemPhase),
       );
     };
 
@@ -749,7 +753,7 @@ export class ExplicitAdmissionCoordinator {
         entry.unsettledOwners.delete(owner.ownerId);
         const sameRun = this.host.entriesMap().get(entry.key) === entry;
         const val = admission.valuesByKey.get(entry.key) ?? null;
-        if (entry.lastOwnerId === owner.ownerId) {
+        if (claimsViewByKey.get(entry.key) && entry.lastOwnerId === owner.ownerId) {
           entry.pending = null;
           entry.pendingIncarnation = null;
         }
@@ -820,7 +824,8 @@ export class ExplicitAdmissionCoordinator {
               false,
               problem,
               owner.ownerId,
-              viewIncarnationFor(entry, phase),
+              pinnedIncByKey.get(entry.key) ?? null,
+              supersededDispatchIncFor(entry, phase),
             );
           }
           toNotify.push(entry);
@@ -881,7 +886,7 @@ export class ExplicitAdmissionCoordinator {
         const queuedNotify: Entry[] = [];
         for (const entry of entries) {
           if (this.host.entriesMap().get(entry.key) === entry) {
-            if (entry.shownOwnerId === owner.ownerId) {
+            if (claimsViewByKey.get(entry.key) && entry.shownOwnerId === owner.ownerId) {
               entry.status = attachWriteStatusMeta(
                 {
                   kind: 'queued',
@@ -939,7 +944,7 @@ export class ExplicitAdmissionCoordinator {
         const sameRunEntries: Entry[] = [];
         for (const entry of entries) {
           if (entry.sendingOwner === owner) entry.sendingOwner = null;
-          if (!admission.silentView && entry.lastOwnerId === owner.ownerId) {
+          if (claimsViewByKey.get(entry.key) && entry.lastOwnerId === owner.ownerId) {
             entry.pending = null;
             entry.pendingIncarnation = null;
           }
@@ -1014,7 +1019,8 @@ export class ExplicitAdmissionCoordinator {
                   false,
                   { code: errCode, message: errMsg },
                   owner.ownerId,
-                  viewIncarnationFor(entry, phase),
+                  pinnedIncByKey.get(entry.key) ?? null,
+                  supersededDispatchIncFor(entry, phase),
                 );
               } else if (failure) {
                 const phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
@@ -1058,7 +1064,8 @@ export class ExplicitAdmissionCoordinator {
                   false,
                   { code: failure.code, message: failure.message },
                   owner.ownerId,
-                  viewIncarnationFor(entry, phase),
+                  pinnedIncByKey.get(entry.key) ?? null,
+                  supersededDispatchIncFor(entry, phase),
                 );
               }
             }

@@ -64,6 +64,14 @@ export interface WriteStatusMeta {
   readonly late: boolean;
   readonly operation: OperationView | null;
   readonly initiator: symbol | null;
+  /**
+   * Present only when an old-generation-pinned write was first dispatched after a peer restart
+   * and displayed its `not-applied` diagnostic on the current generation's empty view. Holds the
+   * exact `Reason` object written to `entry.problem` so a newer consecutive old-pin diagnostic can
+   * replace it without overwriting a same-shape current-generation diagnostic or a separately
+   * updated `entry.problem`.
+   */
+  readonly supersededDiagnosticProblem?: Reason | null;
 }
 
 /** Non-enumerable metadata attached to `VariableView` snapshots built from `VariableBinder`. */
@@ -125,6 +133,15 @@ export function attachWriteStatusMeta<T extends WriteStatus>(status: T, meta: Wr
     writable: false,
   });
   return status;
+}
+
+/** Reads non-enumerable coordinator write metadata from a `WriteStatus`, or `null` if absent. */
+export function readWriteStatusMeta(
+  status: WriteStatus | null | undefined,
+): WriteStatusMeta | null {
+  if (!status || typeof status !== 'object') return null;
+  const raw = (status as unknown as Record<symbol, unknown>)[WRITE_STATUS_META_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as WriteStatusMeta) : null;
 }
 
 /** Attaches non-enumerable `VariableViewWriteMeta` without changing public `VariableView` keys. */
