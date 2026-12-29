@@ -412,17 +412,35 @@ class WorkflowInvariants(unittest.TestCase):
                 self.assertEqual(proc.stdout.strip(), expected, desc)
 
     @unittest.skipIf(
-        BASH is None or any(shutil.which(cmd) is None for cmd in ("git", "sha256sum", "tee")),
-        "bash, git, sha256sum and tee are needed to run the cpp-hash step",
+        BASH is None or any(shutil.which(cmd) is None for cmd in ("git", "sha256sum", "tee", "awk", "sort")),
+        "bash, git, sha256sum, tee, awk and sort are needed to run the cpp-hash step",
     )
     def test_cpp_hash_paths_exist_and_produce_hex_digest(self):
         step = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "cpp-hash")
-        paths = re.findall(r"HEAD:([^\s\\)]+)", step["run"])
-        self.assertGreaterEqual(len(paths), 14)
+        self.assertNotIn("HEAD:.github/workflows/ci.yml", step["run"])
+        self.assertIn("cpp-build-input-v1", step["run"])
+        paths = re.findall(r"HEAD:([^\s\\)|]+)", step["run"])
+        self.assertGreaterEqual(len(paths), 13)
         for rel in paths:
             self.assertTrue((ROOT / rel).exists(), f"cpp-hash path missing on HEAD: {rel}")
 
         wrapper = 'export PATH="/usr/bin:/bin:$PATH"\nset -euo pipefail\n' + step["run"]
+
+        def eval_hash(cwd: Path) -> str:
+            out = cwd / ".gh_out_tmp.txt"
+            if out.exists():
+                out.unlink()
+            env = {**os.environ, "GITHUB_OUTPUT": out.as_posix()}
+            proc = subprocess.run([BASH, "-c", wrapper], cwd=cwd, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"stdout: {proc.stdout}\nstderr: {proc.stderr}")
+            outputs = dict(
+                line.strip().split("=", 1)
+                for line in out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            out.unlink(missing_ok=True)
+            return outputs["hash"]
+
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "github_output.txt"
             env = {**os.environ, "GITHUB_OUTPUT": out.as_posix()}
@@ -434,6 +452,144 @@ class WorkflowInvariants(unittest.TestCase):
                 if "=" in line
             )
         self.assertRegex(outputs["hash"], r"^[0-9a-f]{16}$")
+
+        # Verify in a minimal synthetic git repo that ci.yml and tests/scripts/ changes do NOT rotate
+        # cpp_hash, while libs/ and tests/launch/ changes DO rotate cpp_hash.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+
+            def git(*args: str) -> None:
+                proc = subprocess.run(["git", *args], cwd=repo, env=git_env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr}")
+
+            git("init", "-q")
+            seed_files = {
+                ".github/workflows/ci.yml": "name: ci\n",
+                "CMakeLists.txt": "cmake_minimum_required(VERSION 3.21)\n",
+                "CMakePresets.json": "{}\n",
+                ".gitmodules": "",
+                "cmake/a.cmake": "# a\n",
+                "external/a.txt": "a\n",
+                "patches/a.txt": "a\n",
+                "proto/a.proto": "syntax = \"proto3\";\n",
+                "libs/core/a.cpp": "int a = 1;\n",
+                "tools/launch/main.cpp": "int main() { return 0; }\n",
+                "bridges/a.cpp": "int b = 1;\n",
+                "examples/a.cpp": "int e = 1;\n",
+                "template/a.txt": "t\n",
+                "tests/CMakeLists.txt": "# tests\n",
+                "tests/launch/test_a.cpp": "int t = 1;\n",
+                "tests/scripts/test_dummy.py": "assert True\n",
+            }
+            for rel_path, content in seed_files.items():
+                p = repo / rel_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "chore: seed")
+            base_hash = eval_hash(repo)
+            self.assertRegex(base_hash, r"^[0-9a-f]{16}$")
+
+            # Editing ci.yml must NOT change cpp_hash.
+            (repo / ".github/workflows/ci.yml").write_text("name: ci\n# comment\n", encoding="utf-8")
+            git("commit", "-q", "-am", "ci: touch workflow")
+            self.assertEqual(eval_hash(repo), base_hash)
+
+            # Editing tests/scripts/ must NOT change cpp_hash.
+            (repo / "tests/scripts/test_dummy.py").write_text("assert 1 == 1\n", encoding="utf-8")
+            git("commit", "-q", "-am", "test: touch scripts test")
+            self.assertEqual(eval_hash(repo), base_hash)
+
+            # Editing libs/ MUST change cpp_hash.
+            (repo / "libs/core/a.cpp").write_text("int a = 2;\n", encoding="utf-8")
+            git("commit", "-q", "-am", "fix: touch libs")
+            libs_hash = eval_hash(repo)
+            self.assertNotEqual(libs_hash, base_hash)
+
+            # Editing tests/launch/ MUST change cpp_hash.
+            (repo / "tests/launch/test_a.cpp").write_text("int t = 2;\n", encoding="utf-8")
+            git("commit", "-q", "-am", "test: touch launch test")
+            launch_hash = eval_hash(repo)
+            self.assertNotEqual(launch_hash, libs_hash)
+
+    def test_ci_cache_policy_gates_and_least_privilege_permissions(self):
+        # Top-level ci.yml permissions stay read-only (`contents: read` only); no actions:write or packages:write anywhere.
+        self.assertEqual(WORKFLOW.get("permissions"), {"contents": "read"})
+        for job_name, job in JOBS.items():
+            perms = job.get("permissions")
+            if job_name == "changes":
+                self.assertEqual(perms, {"contents": "read", "actions": "read"})
+            else:
+                self.assertIsNone(perms, f"job {job_name} must inherit contents:read only (no actions/packages perms)")
+        self.assertNotRegex(CI_TEXT, r"\bactions:\s*write\b")
+        self.assertNotRegex(CI_TEXT, r"\bpackages:\s*write\b")
+
+        # `changes` exposes cache budget outputs via scripts/ci_cache_policy.py plan-budget.
+        self.assertEqual(
+            JOBS["changes"]["outputs"]["ccache_allow_json"],
+            "${{ steps.cache-budget.outputs.allow_json }}",
+        )
+        self.assertEqual(
+            JOBS["changes"]["outputs"]["ccache_ages_json"],
+            "${{ steps.cache-budget.outputs.cache_ages_json }}",
+        )
+        budget_step = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "cache-budget")
+        self.assertIn("scripts/ci_cache_policy.py plan-budget", budget_step["run"])
+        self.assertIn("--cpp-hash", budget_step["run"])
+        self.assertIn("--run-number", budget_step["run"])
+
+        # All 5 ccache job blocks (9 lineages total): record build start epoch, measure/prune on unfiltered
+        # success(), and gate actions/cache/save on success() + main + non-exact-hit + ccache-policy should_save.
+        ccache_jobs = ("linux", "linux-tsan", "linux-oldest-cmake", "windows", "windows-mingw-control")
+        for job_name in ccache_jobs:
+            steps = JOBS[job_name]["steps"]
+            zero_step = next(s for s in steps if s.get("name") == "Zero compiler cache statistics")
+            self.assertIn("CCACHE_BUILD_START_EPOCH=", zero_step["run"], job_name)
+
+            stats_step = next(s for s in steps if s.get("name") == "Compiler cache statistics")
+            self.assertIn("!cancelled()", str(stats_step.get("if", "")), job_name)
+            self.assertIn("ccache -s", stats_step["run"], job_name)
+
+            policy_step = next(s for s in steps if s.get("id") == "ccache-policy")
+            policy_if = str(policy_step.get("if", ""))
+            self.assertIn("success()", policy_if, job_name)
+            self.assertNotIn("!cancelled()", policy_if, job_name)
+            self.assertIn("needs.changes.outputs.ctest_filter == ''", policy_if, job_name)
+            self.assertIn("scripts/ci_cache_policy.py prune-and-decide", policy_step["run"], job_name)
+            if job_name.startswith("windows"):
+                self.assertIn("cygpath -m", policy_step["run"], job_name)
+
+            save_steps = [
+                s
+                for s in steps
+                if str(s.get("uses", "")).startswith("actions/cache/save@")
+                and str((s.get("with") or {}).get("path", "")) == ".ccache"
+            ]
+            self.assertEqual(len(save_steps), 1, f"{job_name}: expected 1 ccache save step")
+            save_if = str(save_steps[0].get("if", ""))
+            self.assertIn("success()", save_if, job_name)
+            self.assertNotIn("!cancelled()", save_if, job_name)
+            self.assertIn("github.ref == 'refs/heads/main'", save_if, job_name)
+            self.assertIn("steps.ccache-restore.outputs.cache-hit != 'true'", save_if, job_name)
+            self.assertIn("steps.ccache-policy.outputs.should_save == 'true'", save_if, job_name)
+
+        # MSYS2 save & clean steps in both Windows jobs are restricted to refs/heads/main.
+        for job_name in ("windows", "windows-mingw-control"):
+            steps = JOBS[job_name]["steps"]
+            clean_msys = next(s for s in steps if s.get("name") == "Clean MSYS2 package cache before saving")
+            save_msys = next(s for s in steps if s.get("name") == "Save MSYS2 environment")
+            for label, step_obj in (("clean", clean_msys), ("save", save_msys)):
+                cond = str(step_obj.get("if", ""))
+                self.assertIn("github.ref == 'refs/heads/main'", cond, f"{job_name}:{label}")
+                self.assertIn("steps.msys2-cache.outputs.cache-hit != 'true'", cond, f"{job_name}:{label}")
 
     def test_non_gui_scripts_allowlist_has_no_gui_script_imports(self):
         look = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "look")["run"]
