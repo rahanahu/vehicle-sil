@@ -1,0 +1,134 @@
+name: SIL Kit early probe
+on:
+  push:
+    branches: [study/real-early-probe]
+permissions:
+  contents: read
+env:
+  VEHICLE_SIL_TEST_TIMEOUT_SCALE: "3"
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_MAXSIZE: 800M
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-release
+      MSYS2_PACKAGES: >-
+        git
+        mingw-w64-ucrt-x86_64-gcc
+        mingw-w64-ucrt-x86_64-cmake
+        mingw-w64-ucrt-x86_64-ninja
+        mingw-w64-ucrt-x86_64-ccache
+        mingw-w64-ucrt-x86_64-python
+        mingw-w64-ucrt-x86_64-python-yaml
+        mingw-w64-ucrt-x86_64-python-jsonschema
+    steps:
+      # The sources as they are in the repository (LF), as on Linux.
+      - name: Keep LF line ends
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Runner image version
+        id: runner-img
+        shell: pwsh
+        run: |
+          $ver = if ($env:ImageVersion) { $env:ImageVersion } else { 'unknown' }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: MSYS2 package key
+        id: msys2-key
+        shell: pwsh
+        run: |
+          $norm = ($env:MSYS2_PACKAGES -split '\s+' | Where-Object { $_ }) -join ' '
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($norm)
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          try { $digest = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+          $hash = ([System.BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+          "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Restore MSYS2 environment
+        id: msys2-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\msys64
+          key: msys64-ucrt64-v1-${{ steps.runner-img.outputs.version }}-${{ steps.msys2-key.outputs.hash }}
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          update: true
+          cache: false
+          install: ${{ env.MSYS2_PACKAGES }}
+      - name: Configure cached MSYS2 shell
+        if: steps.msys2-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
+          $wrapDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          New-Item -ItemType Directory -Force -Path $wrapDir | Out-Null
+          $cmd = @(
+            '@echo off',
+            'setlocal',
+            'IF NOT DEFINED MSYSTEM set MSYSTEM=UCRT64',
+            'IF NOT DEFINED MSYS2_PATH_TYPE set MSYS2_PATH_TYPE=minimal',
+            'set CHERE_INVOKING=1',
+            "$msysRoot\usr\bin\bash.exe -leo pipefail %*"
+          ) -join "`r`n"
+          Set-Content -Path (Join-Path $wrapDir 'msys2.cmd') -Value ($cmd + "`r`n") -Encoding Ascii -NoNewline
+          $wrapDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          'MSYSTEM=UCRT64' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Where ccache keeps its files
+        run: echo "CCACHE_DIR=$(cygpath -m "$GITHUB_WORKSPACE/.ccache")" >> "$GITHUB_ENV"
+      - name: Compiler version hash
+        id: compiler-ver
+        run: |
+          hash=$(g++ --version | sed -n '1p' | sha256sum | cut -c1-12)
+          test -n "$hash"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: ccache-restore
+        with:
+          path: .ccache
+          key: ccache-windows-mingw-release-${{ steps.msys2-key.outputs.hash }}-${{ steps.compiler-ver.outputs.hash }}-${{ github.sha }}
+          restore-keys: ccache-windows-mingw-release-
+      - name: Zero compiler cache statistics
+        run: ccache -z
+      # What the build takes: the MSYS2 packages first on PATH (path-type minimal). The runner also has a Python for
+      # Windows, without PyYAML, that CMake's find_package(Python3) finds first (registry): the build then takes the
+      # one on PATH (cmake/VehicleSilPython.cmake).
+      - name: Tools
+        run: |
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+          command -v python git
+          python -c "import sys, yaml; print('Python', sys.version.split()[0], 'PyYAML', yaml.__version__)"
+          python -c "import jsonschema, importlib.metadata; print('jsonschema', importlib.metadata.version('jsonschema'))"
+      - name: Compare on SIL Kit
+        run: python -u ci-probe/exercise.py windows-mingw-release
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -y ninja-build ccache lld python3-yaml python3-jsonschema
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .ccache
+          key: ccache-linux-gcc-debug-${{ github.sha }}
+          restore-keys: ccache-linux-gcc-debug-
+      - name: Compare on SIL Kit
+        run: python3 -u ci-probe/exercise.py linux-gcc-debug
