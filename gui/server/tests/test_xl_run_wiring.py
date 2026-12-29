@@ -1186,7 +1186,8 @@ def test_run_manager_shutdown_reaps_direct_xl_rejects_new_admission_and_keeps_un
     asyncio.run(scenario())
 
 
-def test_run_manager_hurry_warn_and_kill_all_cover_direct_xl(tmp_path: Path, monkeypatch, caplog):
+@pytest.mark.parametrize("delivered", [False, True])
+def test_run_manager_hurry_warn_and_kill_all_cover_direct_xl(tmp_path: Path, monkeypatch, caplog, delivered):
     from types import SimpleNamespace
     from vehicle_sil_gui import direct_xl_process as delivery
     from vehicle_sil_gui.direct_xl import DirectXlRow
@@ -1218,7 +1219,7 @@ def test_run_manager_hurry_warn_and_kill_all_cover_direct_xl(tmp_path: Path, mon
 
     def fake_kill(proc) -> bool:
         killed.append(proc.pid)
-        return False
+        return delivered
 
     async def fake_kill_bounded(proc, timeout_s):
         return fake_kill(proc)
@@ -1253,7 +1254,7 @@ def test_run_manager_hurry_warn_and_kill_all_cover_direct_xl(tmp_path: Path, mon
 
             # Second begin_shutdown (hurry) cuts grace to 0 and escalates immediately during shutdown_runtime.
             assert manager.begin_shutdown() is False
-            await manager.shutdown_runtime()
+            await asyncio.wait_for(manager.shutdown_runtime(), 2)
             assert 5200 in killed
             assert owner.active_pids() == [5200]
             assert owner.reserved_channels() == frozenset({sel.channel_key})

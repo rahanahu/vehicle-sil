@@ -324,7 +324,8 @@ class DirectXlStopHandle:
         record = self._record
         with contextlib.suppress(TimeoutError):
             await _wait_until(record, lambda: self._settled is not None or record.settled() or (
-                record.retryable and not record.proc_exited() and record.force_kill_succeeded is False
+                record.retryable and not record.proc_exited()
+                and (self._owner.is_closing or record.force_kill_succeeded is False)
             ), checked)
         self._owner._reap_detached()
         return self._settled or self._owner._snapshot_stop_result(record, already_ending=self._already_ending)
