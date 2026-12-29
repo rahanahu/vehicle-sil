@@ -282,13 +282,11 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
         return next(e for e in evts if e["event"] == kind)
 
     def check_hello(real: dict, stub: dict) -> None:
-        # The stub represents a launcher without GUI Operator designation.
+        # The stub represents an older launcher with no per-process features.
         assert "features" not in stub
-        if "control-server" in real_ver["features"]:
-            assert real.keys() == stub.keys() | {"features"}
-            assert real["features"] == ["gui-operator-v1"]
-        else:
-            assert real.keys() == stub.keys()
+        assert real.keys() == stub.keys() | {"features"}
+        expected = ["gui-operator-v1"] if "control-server" in real_ver["features"] else []
+        assert real["features"] == [*expected, "expect-xl-v1"]
 
     # Initial hello + pre-prepare status parity
     check_hello(real_events[0], stub_events[0])
