@@ -666,16 +666,17 @@ class PlanBudgetTests(unittest.TestCase):
         caches, total = self._steady_state_8184mb(
             cpp_hashes={"windows-mingw-release": new_hash, "windows-mingw-control": new_hash}
         )
-        non_mix_run = next(r for r in range(50) if not policy._mix_tier2_and_tier3(r))
+        # Pick a run where Weyl leader falls inside Tier 2 (6 of 8 fitting presets) -> leftover
+        # budget stays in Tier 2 ahead of Tier 3 exact-hit Windows presets.
+        t2_leader_run = next(r for r in range(50) if policy._weyl_leader_index(r, 8) < 6)
         plan = policy.compute_budget_plan(
             caches=caches,
             usage_bytes=total,
             usage_count=len(caches),
             now_epoch=NOW_EPOCH,
             cpp_hash=new_hash,
-            run_number=non_mix_run,
+            run_number=t2_leader_run,
         )
-        # On non-mixed runs (75%), exact-hit presets are demoted to Tier 3 so Tier 2 Linux presets go first.
         self.assertIn("windows-mingw-release", plan.skipped_exact_hit)
         self.assertIn("windows-mingw-control", plan.skipped_exact_hit)
         self.assertNotIn("windows-mingw-release", plan.allow_map)
@@ -684,32 +685,47 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertTrue(any(p.startswith("linux-") for p in plan.allow_map))
 
         # Mixed Tier 2 (only linux-gcc-debug on old cpp_hash, never saves below-threshold) +
-        # Tier 3 (other 8 presets match current cpp_hash, e.g. compiler upgrade): across 102 runs
-        # at strides 1/4/7/9/18, Tier 3 presets (e.g. windows-mingw-release) MUST be admitted multiple times!
+        # Tier 3 (other 8 presets match current cpp_hash, e.g. compiler upgrade):
+        # Across EVERY stride (1, 4, 7, 9, 18) and EVERY sliding 102-run window across start
+        # points in range(1, 500), ALL 8 fitting presets (including linux-clang-asan and
+        # windows-mingw-release) MUST have ZERO starvation windows and bounded gap <= 25 runs!
         tier3_hashes = {p: new_hash for p in policy.PRESET_ORDER if p != "linux-gcc-debug"}
         caches_mix, total_mix = self._steady_state_8184mb(cpp_hashes=tier3_hashes)
+        expected_fitting = [p for p in policy.PRESET_ORDER if p != "linux-gcc-control"]
         for stride in (1, 4, 7, 9, 18):
-            wmr_hits = 0
-            tier3_any_hits = 0
-            for step in range(102):
+            seq_len = 500 + 102
+            admitted_per_step: list[set[str]] = []
+            last_seen = {p: -1 for p in expected_fitting}
+            max_gap = {p: 0 for p in expected_fitting}
+            for step in range(seq_len):
                 p_mix = policy.compute_budget_plan(
                     caches=caches_mix,
                     usage_bytes=total_mix,
                     usage_count=len(caches_mix),
                     now_epoch=NOW_EPOCH,
                     cpp_hash=new_hash,
-                    run_number=100 + step * stride,
+                    run_number=1 + step * stride,
                 )
                 self.assertLessEqual(
                     sum(p_mix.allow_map.values()) + sum(p_mix.msys2_allow_map.values()),
                     p_mix.remaining_budget_bytes,
                 )
-                if "windows-mingw-release" in p_mix.allow_map:
-                    wmr_hits += 1
-                if any(p in tier3_hashes for p in p_mix.allow_map):
-                    tier3_any_hits += 1
-            self.assertGreaterEqual(wmr_hits, 2, f"stride={stride}: windows-mingw-release starved ({wmr_hits}/102)")
-            self.assertGreaterEqual(tier3_any_hits, 10, f"stride={stride}: Tier 3 presets starved ({tier3_any_hits}/102)")
+                keys = set(p_mix.allow_map.keys())
+                admitted_per_step.append(keys)
+                for p in expected_fitting:
+                    if p in keys:
+                        if last_seen[p] != -1:
+                            max_gap[p] = max(max_gap[p], step - last_seen[p])
+                        last_seen[p] = step
+
+            for p in expected_fitting:
+                self.assertLessEqual(max_gap[p], 25, f"stride={stride} preset={p} exceeded gap 25: {max_gap[p]}")
+                # Verify 0 starvation windows across all 500 sliding 102-run windows!
+                prefix = [0]
+                for keys in admitted_per_step:
+                    prefix.append(prefix[-1] + (1 if p in keys else 0))
+                zero_windows = sum(1 for start in range(500) if prefix[start + 102] - prefix[start] == 0)
+                self.assertEqual(zero_windows, 0, f"stride={stride} preset={p} had {zero_windows} zero-grant 102-run windows")
 
         # Free space so remaining after 780 MB MSYS2 reserve >= 2.10 GB -> linux-gcc-control gets admitted.
         caches_open, _ = self._steady_state_8184mb()

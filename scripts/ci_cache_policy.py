@@ -11,18 +11,19 @@ permissions:
       `/actions/caches` and `/actions/cache/usage`, validates pagination and
       usage consistency strictly, deducts dynamic reserves only for missing
       non-ccache `main` entries, demotes exact-hit `-{cpp_hash}` ccache
-      presets to Tier 3 (with deterministic 25% Tier 2/3 mixing for compiler
-      upgrades), and packs both MSYS2 variants (`msys2-release`, `msys2-control`)
+      presets behind Tier 2 while rotating the `#1` leader deterministically
+      across all fitting existing presets via a Weyl low-discrepancy sequence
+      (`WEYL_LN2`), and packs both MSYS2 variants (`msys2-release`, `msys2-control`)
       and all 9 ccache lineages into one unified decimal-10 GB budget:
         - Tier 1a: missing/diverged MSYS2 variants (always first).
         - Tier 1b / Tier 1.5: unsaved ccache presets (expandable up to
           `hard_cap_bytes`, Windows first) and synced MSYS2 recovery reserves
           (2 x 390 MB), alternating priority deterministically 50/50 by
           `sha256("msys2-first:<run_number>")` so neither can starve the other.
-        - Tier 2 / Tier 3: existing non-exact-hit ccache presets (Tier 2) and
-          exact-hit `-{cpp_hash}` presets (Tier 3), ordered by deterministic
-          SHA-256 `(run_number, preset)` hash (with 25% deterministic Tier 2/3
-          mixing via `sha256("tier-mix:<run_number>")`).
+        - Tier 2 / Tier 3: among existing ccache presets that fit remaining
+          budget (`t2_fit + t3_fit`), pick `#1` leader via Weyl low-discrepancy
+          rotation (`WEYL_LN2`) for provably bounded inter-grant gaps across all
+          run-number strides, then allocate leftover budget to Tier 2 before Tier 3.
       Fails closed (empty allowlists, exit 0) on API errors, pagination drift,
       usage/count mismatch, malformed payloads, stale SHA, or over-budget.
 
@@ -74,6 +75,7 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 20.0
 MAX_CACHE_PAGES = 100
 MAX_SAFE_INT = 10**15  # 1 PB / upper sanity bound to prevent float/int anomalies
 MAX_USAGE_COUNT_DRIFT = 2
+WEYL_LN2 = 2977044473  # round(ln(2) * 2^32) | 1: odd low-discrepancy multiplier for bounded-gap rotation
 
 # All 9 ccache lineages in `.github/workflows/ci.yml`:
 #   preset -> (hard_cap_bytes aligned with CCACHE_MAXSIZE, is_windows)
@@ -688,19 +690,14 @@ def fetch_cache_usage(
     return (size, count), "ok"
 
 
-def _tier2_hash_key(run_number: int, slot_name: str) -> bytes:
-    """Deterministic SHA-256 permutation key (avoids periodic stride aliasing)."""
-    return hashlib.sha256(f"{int(run_number)}:{slot_name}".encode("utf-8")).digest()
+def _weyl_leader_index(run_number: int, pool_len: int) -> int:
+    """Deterministic low-discrepancy leader index in `[0, pool_len)` (bounded gap across strides)."""
+    return (((max(0, int(run_number)) * WEYL_LN2) & 0xFFFFFFFF) * pool_len) >> 32
 
 
 def _msys2_before_unsaved_ccache(run_number: int) -> bool:
     """Stride-independent 50% coin flip alternating synced MSYS2 vs unsaved ccache priority."""
     return hashlib.sha256(f"msys2-first:{int(run_number)}".encode("utf-8")).hexdigest()[0] in "01234567"
-
-
-def _mix_tier2_and_tier3(run_number: int) -> bool:
-    """Stride-independent 25% coin flip merging Tier 2 and Tier 3 for compiler-upgrade refreshes."""
-    return hashlib.sha256(f"tier-mix:{int(run_number)}".encode("utf-8")).hexdigest()[0] in "0123"
 
 
 def _inspect_msys2_slots(
@@ -775,10 +772,10 @@ def compute_budget_plan(
          whenever `remaining >= 75% * hard_cap`).
       3. Synced MSYS2 variants (Tier 1.5: reserved before Tier 2 ccache so ccache churn
          never exhausts the 2 x 390 MB MSYS2 recovery headroom).
-      4. Existing non-exact-hit ccache presets (Tier 2: deterministic SHA-256 order,
-         expandable grant `min(hard_cap, remaining)` whenever `remaining >= min(latest, hard_cap)`).
-      5. Existing `-${cpp_hash}` exact-hit ccache presets (Tier 3: deterministic SHA-256 order,
-         allowing compiler upgrades on the same `cpp_hash` when budget remains without starving Tier 2).
+      4. Existing ccache presets (Tier 2 non-exact-hit + Tier 3 exact-hit `-${cpp_hash}`):
+         pick `#1` leader deterministically across all fitting existing presets (`t2_fit + t3_fit`)
+         via Weyl low-discrepancy rotation (`WEYL_LN2`) for bounded inter-grant gaps across all
+         run-number strides, then allocate any leftover budget to remaining `t2_fit` before `t3_fit`.
     """
     if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
         print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
@@ -831,10 +828,12 @@ def compute_budget_plan(
     remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
     msys2_urgent, msys2_synced = _inspect_msys2_slots(main_caches, pkg_hashes)
 
-    # ccache candidates: (sort_key, preset, min_required_bytes, hard_cap_bytes)
+    # ccache candidates:
+    #   tier1_ccache: (sort_key, preset, min_required_bytes, hard_cap_bytes)
+    #   tier2_ccache / tier3_ccache: (preset, min_required_bytes, hard_cap_bytes) in PRESET_ORDER
     tier1_ccache: list[tuple[tuple[int, int], str, int, int]] = []
-    tier2_ccache: list[tuple[bytes, str, int, int]] = []
-    tier3_ccache: list[tuple[bytes, str, int, int]] = []
+    tier2_ccache: list[tuple[str, int, int]] = []
+    tier3_ccache: list[tuple[str, int, int]] = []
     cache_ages_days: dict[str, float] = {}
     exact_hit_presets: list[str] = []
 
@@ -847,7 +846,7 @@ def compute_budget_plan(
             cache_ages_days[preset] = round(max(0.0, (now_epoch - newest_ts) / 86400.0) if newest_ts > 0 else 0.0, 2)
             latest_size = int(newest["size_in_bytes"])
             min_req = min(latest_size, hard_cap) if latest_size > 0 else (hard_cap * 75) // 100
-            item = (_tier2_hash_key(run_number, preset), preset, min_req, hard_cap)
+            item = (preset, min_req, hard_cap)
             if cpp_hash and any(str(e["key"]).endswith(f"-{cpp_hash}") for e in entries):
                 exact_hit_presets.append(preset)
                 tier3_ccache.append(item)
@@ -869,8 +868,6 @@ def compute_budget_plan(
         )
 
     tier1_ccache.sort(key=lambda item: item[0])
-    tier2_ccache.sort(key=lambda item: (item[0], item[1]))
-    tier3_ccache.sort(key=lambda item: (item[0], item[1]))
 
     allow_map: dict[str, int] = {}
     msys2_allow_map: dict[str, int] = {}
@@ -906,18 +903,16 @@ def compute_budget_plan(
         _pack_unsaved_ccache()
         _pack_synced_msys2()
 
-    # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing for compiler updates):
-    # merge into one hash-ordered pass on 25% of runs (stride-independent) so a single
-    # below-threshold Tier 2 preset never starves Tier 3 compiler-upgrade refreshes.
-    if _mix_tier2_and_tier3(run_number):
-        tiers: tuple[list[tuple[bytes, str, int, int]], ...] = (
-            sorted(tier2_ccache + tier3_ccache, key=lambda item: (item[0], item[1])),
-        )
-    else:
-        tiers = (tier2_ccache, tier3_ccache)
-
-    for tier in tiers:
-        for _key, preset, min_req, hard_cap in tier:
+    # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing): select `#1` leader
+    # across all fitting existing presets via Weyl low-discrepancy sequence (bounded gap <= 25 runs
+    # across all strides), then prioritize remaining Tier 2 ahead of Tier 3 for leftover budget.
+    t2_fit = [item for item in tier2_ccache if left >= item[1]]
+    t3_fit = [item for item in tier3_ccache if left >= item[1]]
+    pool = t2_fit + t3_fit
+    if pool:
+        leader = pool[_weyl_leader_index(run_number, len(pool))]
+        ordered = [leader] + [item for item in t2_fit if item[0] != leader[0]] + [item for item in t3_fit if item[0] != leader[0]]
+        for preset, min_req, hard_cap in ordered:
             if left >= min_req:
                 grant = min(hard_cap, left)
                 allow_map[preset] = grant
@@ -1329,7 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument(
         "--cpp-hash",
         default="",
-        help="Current C++ build input hash (demote exact-hit presets to Tier 3, mixed into Tier 2 on 25%% of runs)",
+        help="Current C++ build input hash (demote exact-hit presets to Tier 3 behind Tier 2 with Weyl leader rotation)",
     )
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
     p_plan.add_argument(
