@@ -103,8 +103,9 @@ export class RecordingPanel {
   private readonly variables = inject(EcuVariables);
   private readonly document = inject(DOCUMENT);
 
-  /** 実行の番号と、ランチャーが動いているか、結果が出たか（終わったら読み直す）。 */
+  /** ランチャーの終了後に実行の状態だけが変わる場合も、記録を読み直す。 */
   readonly session = input.required<string>();
+  readonly sessionState = input.required<string>();
   readonly running = input(false);
   readonly hasResult = input(false);
 
@@ -122,6 +123,7 @@ export class RecordingPanel {
       !this.auth.rejected()
         ? {
             session: this.session(),
+            sessionState: this.sessionState(),
             running: this.running(),
             hasResult: this.hasResult(),
             settled: this.settled(),

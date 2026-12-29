@@ -532,6 +532,44 @@ describe('ParticipantStatus peer controls', () => {
     }
   });
 
+  it('classifies each restart from the live feed without the previous failure or stop request', async () => {
+    await deliver(makeHello('1', []), { type: 'synced', run_id: '1', last_seq: 1 });
+    let seq = 1;
+    const process = async (...states: Record<string, unknown>[]) => {
+      await deliver(
+        ...states.map((state) => ({
+          type: 'event',
+          run_id: '1',
+          event: { event: 'participant', name: 'Engine', seq: ++seq, t_ms: seq * 10, ...state },
+        })),
+      );
+      fixture.componentInstance.participants.set(
+        TestBed.inject(GUI_CLIENT).session.session.get()!.participants,
+      );
+      fixture.detectChanges();
+      return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="status-Engine"]')!;
+    };
+    const failed = await process(
+      { state: 'started', pid: 7 },
+      { state: 'failed', reason: 'process_ended', message: 'gen1 crash' },
+      { state: 'ended', exit_code: 1 },
+    );
+    expect(failed.getAttribute('data-state')).toBe('bad');
+    const clean = await process(
+      { state: 'started', pid: 8 },
+      { state: 'joined' },
+      { state: 'stop_requested' },
+      { state: 'ended', exit_code: 0 },
+    );
+    expect(clean.getAttribute('data-state')).not.toBe('bad');
+    expect(clean.textContent).toContain('終了コード 0');
+    const killed = await process(
+      { state: 'started', pid: 9 },
+      { state: 'killed', signal: 'SIGKILL' },
+    );
+    expect(killed.getAttribute('data-state')).toBe('bad');
+  });
+
   it('shows individual controls only for controllable participants and keeps manual copy intact', async () => {
     fixture.componentInstance.participants.set([
       participant('Engine', { controlLink: link('connected', { variables: 4 }) }),

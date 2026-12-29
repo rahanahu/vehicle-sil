@@ -138,8 +138,8 @@ export interface ParticipantView {
   /** Names of fields the server left out because the summary was full (empty once a later event arrives). */
   omittedFields: readonly string[];
   /**
-   * State of the connection to the ECU's variables (the control_link event, or control_link of the result). null while
-   * unknown.
+   * Current connection to the ECU's variables. Terminal participants retain link diagnostics, but a past
+   * connected link is available only in the run result.
    */
   controlLink: ControlLink | null;
   /** A participant the user starts (manual of the check result, or the manual event). */
@@ -549,25 +549,40 @@ export function applySummary(session: SessionView, summary: SessionSummary): Ses
   const check = summary.check ?? session.check ?? checkOfResult(summary.result?.check);
   const result = summary.result ?? session.result;
   const known = new Map(session.participants.map((p) => [p.name, p]));
-  const participants: readonly ParticipantView[] = summary.participants.map((p) => ({
-    name: p.name,
-    state: p.state,
-    required: null,
-    pid: p.pid,
-    exitCode: p.exit_code,
-    signal: p.signal,
-    failure: p.reason,
-    message: p.message ?? known.get(p.name)?.message ?? null,
-    // A stop the launcher asked for is kept even in summaries of later states (ended and so on)
-    stopRequested:
-      p.stop_requested || p.state === 'stop_requested' || !!known.get(p.name)?.stopRequested,
-    omittedFields: p.omitted_fields,
-    controlLink: p.control_link ?? known.get(p.name)?.controlLink ?? null,
-    manual: p.state === 'manual' || p.command_line !== null || !!known.get(p.name)?.manual,
-    commandLine: p.command_line ?? known.get(p.name)?.commandLine ?? null,
-    workingDirectory: p.working_directory ?? known.get(p.name)?.workingDirectory ?? null,
-    environment: p.environment ?? known.get(p.name)?.environment ?? {},
-  }));
+  const participants: readonly ParticipantView[] = summary.participants.map((p) => {
+    const previous = known.get(p.name);
+    // A summary can skip an entire restart. Only carry a locally observed stop into a
+    // terminal summary of the same process. A new live state resets it even if the PID was reused.
+    const sameProcess = p.pid !== null && previous?.pid === p.pid;
+    const continuingStop =
+      sameProcess &&
+      previous.stopRequested &&
+      (previous.state === 'stop_requested' || previous.state === p.state);
+    return {
+      name: p.name,
+      state: p.state,
+      required: null,
+      pid: p.pid,
+      exitCode: p.exit_code,
+      signal: p.signal,
+      failure: p.reason,
+      message:
+        p.message ??
+        (sameProcess && p.reason === previous.failure && p.omitted_fields.includes('message')
+          ? previous.message
+          : null),
+      stopRequested:
+        p.stop_requested ||
+        p.state === 'stop_requested' ||
+        (isTerminalParticipant(p.state) && continuingStop),
+      omittedFields: p.omitted_fields,
+      controlLink: currentLink(p.state, p.control_link),
+      manual: p.state === 'manual' || p.command_line !== null || !!previous?.manual,
+      commandLine: p.command_line ?? previous?.commandLine ?? null,
+      workingDirectory: p.working_directory ?? previous?.workingDirectory ?? null,
+      environment: p.environment ?? previous?.environment ?? {},
+    };
+  });
   const mergedParticipants = [
     ...participants,
     ...session.participants.filter((p) => !participants.some((current) => current.name === p.name)),
@@ -827,7 +842,8 @@ function applyOne(session: SessionView, event: LauncherEvent, logs: LogLine[]): 
       return { ...next, participants: updateParticipant(next.participants, event) };
     case CONTROL_EVENT: {
       const known = next.participants.find((p) => p.name === event.name);
-      const updated = { ...(known ?? blankParticipant(event.name)), controlLink: event.link };
+      const base = known ?? blankParticipant(event.name);
+      const updated = { ...base, controlLink: currentLink(base.state, event.link) };
       return {
         ...next,
         participants: known
@@ -964,18 +980,40 @@ function mergeCheck(
   return [...ordered, ...byName.values()];
 }
 
+function isTerminalParticipant(state: ParticipantState | null): boolean {
+  return (
+    state === 'ended' ||
+    state === 'killed' ||
+    state === 'failed' ||
+    state === 'disabled' ||
+    state === 'not_started'
+  );
+}
+
+function currentLink(state: ParticipantState | null, link: ControlLink | null): ControlLink | null {
+  return link?.state === 'connected' && isTerminalParticipant(state) ? null : link;
+}
+
 function updateParticipant(
   current: readonly ParticipantView[],
   event: Extract<LauncherEvent, { event: 'participant' }>,
 ): readonly ParticipantView[] {
   const known = current.find((p) => p.name === event.name);
+  // Match the server's generation boundary. The check's required/manual flags belong to the run.
+  const fresh =
+    event.state === 'started' ||
+    (event.state === 'joined' && isTerminalParticipant(known?.state ?? null));
+  const base = !known || fresh ? blankParticipant(event.name) : known;
   const updated: ParticipantView = {
-    ...(known ?? blankParticipant(event.name)),
+    ...base,
+    required: known?.required ?? null,
+    manual: known?.manual ?? false,
     state: event.state,
+    pid: event.pid ?? base.pid,
+    controlLink: currentLink(event.state, base.controlLink),
     // Events arrive whole (only the summary leaves fields out)
     omittedFields: [],
   };
-  if (event.pid !== null) updated.pid = event.pid;
   if (event.state === 'failed') updated.failure = event.reason ?? '';
   if (event.state === 'stop_requested') updated.stopRequested = true;
   if (event.message) updated.message = event.message;
@@ -1025,10 +1063,8 @@ function mergeResult(
       exitCode: p.exit_code,
       signal: p.signal,
       stopRequested: base.stopRequested || p.ended === 'stopped',
-      // Keep what the events told about the connection (number of variables and so on); without it, only the result's
-      // state. The result is newer (it has the count of messages that arrived late). What the result lacks comes from
-      // the events
-      controlLink: p.control_link ?? base.controlLink,
+      // The raw result retains the historical link and its late-message count.
+      controlLink: currentLink(state, p.control_link ?? base.controlLink),
       manual: base.manual || p.manual,
     };
     if (i >= 0) merged[i] = view;
