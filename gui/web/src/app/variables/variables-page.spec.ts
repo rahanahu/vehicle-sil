@@ -13,7 +13,7 @@ import { FakeWebSockets, httpExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { RunCommands } from '../core/session/run-commands';
-import { provideVisibleNow } from '../testing/visible-now';
+import { VisibleNow, provideVisibleNow } from '../testing/visible-now';
 import { Visibility } from '../widgets/visibility';
 import { VariablesPage } from './variables-page';
 import { DENSITY_STORAGE_KEY, PINS_STORAGE_KEY, VIEW_MODE_STORAGE_KEY } from './workbench-model';
@@ -315,21 +315,24 @@ describe('VariablesPage', () => {
     await flush(0);
     await renderDefers();
   };
-  /** Sends one `values` message to every active watch. */
-  const sendValues = (
-    sampleMs: number,
-    peers: Record<string, Record<string, number | boolean | null>>,
-  ) => {
+  const activeWatches = () => {
     const watches = new Set<number>();
     for (const msg of fake.last().sent as Rec[]) {
       if (typeof msg['id'] !== 'number') continue;
       if (msg['type'] === 'watch') watches.add(msg['id']);
       if (msg['type'] === 'unwatch') watches.delete(msg['id']);
     }
+    return watches;
+  };
+  /** Sends one `values` message to every active watch. */
+  const sendValues = (
+    sampleMs: number,
+    peers: Record<string, Record<string, number | boolean | null>>,
+  ) => {
     const payload = Object.fromEntries(
       Object.entries(peers).map(([peer, values]) => [peer, { sample_ms: sampleMs, values }]),
     );
-    for (const watchId of watches) {
+    for (const watchId of activeWatches()) {
       send({
         type: 'values',
         watch_id: watchId,
@@ -371,15 +374,6 @@ describe('VariablesPage', () => {
         provideHttpClientTesting(),
         { provide: SOCKET_FACTORY, useValue: fake.factory },
         provideVisibleNow(),
-        {
-          provide: Visibility,
-          useValue: {
-            observe: (_el: Element, listener: (visible: boolean) => void) => {
-              listener(true);
-              return () => undefined;
-            },
-          },
-        },
       ],
     }).compileComponents();
     http = TestBed.inject(HttpTestingController);
@@ -833,6 +827,224 @@ describe('VariablesPage', () => {
       expect(sectionTitles()).toEqual(['Engine', 'Body']);
     });
 
+    it('appends a late peer to a file layout and shows its named result separately from zero counts', async () => {
+      await mount(hello(), {
+        ...noDashboard,
+        found: true,
+        dashboard: {
+          title: 'Bench',
+          panels: [],
+          sections: [{ title: 'Configured', collapsed: false, items: [{ auto: 'Engine' }] }],
+        },
+      });
+      expect(sectionTitles()).toEqual(['Configured']);
+      const description = 'outcome of the diagnostic test request';
+      const diagnostic = peerOf(
+        'Diagnostic',
+        output('diagnostic.result', {
+          type: 'enum',
+          description,
+          enum: [
+            { name: 'timed_out', value: 2 },
+            { name: 'send_failed', value: 3 },
+          ],
+        }),
+        output('diagnostic.succeeded', { type: 'integer' }),
+      );
+      send(variablesMessage([...ENGINE, diagnostic]));
+      await flush();
+      await renderDefers();
+      expect(sectionTitles()).toEqual(['Configured', 'Diagnostic']);
+      click(`${tid('ecu-pill')}[data-ecu="Diagnostic"]`);
+      expect(sectionTitles()).toEqual(['Diagnostic']);
+      expect(text('variables-count')).toBe('3 個中 2 個');
+      await flush();
+      await pushValues(100, { Diagnostic: { 'diagnostic.result': 2, 'diagnostic.succeeded': 0 } });
+      const result = rowOf('Diagnostic/diagnostic.result');
+      expect(result.querySelector('.name')?.getAttribute('title')).toBe(description);
+      expect(text('widget-enum-description')).toBe(description);
+      expect(
+        rowOf('Diagnostic/diagnostic.succeeded')
+          .querySelector(tid('widget-value'))
+          ?.textContent?.trim(),
+      ).toBe('0');
+      expect(result.querySelector(tid('widget-value'))?.textContent?.trim()).toBe('timed_out');
+      await pushValues(200, { Diagnostic: { 'diagnostic.result': 3 } });
+      expect(result.querySelector(tid('widget-value'))?.textContent?.trim()).toBe('send_failed');
+      await switchView('workbench');
+      await flush();
+      await pushValues(300, { Diagnostic: { 'diagnostic.result': 2 } });
+      const dense = rowOf('Diagnostic/diagnostic.result');
+      expect(dense.querySelector(tid('dense-name'))?.getAttribute('title')).toContain(description);
+      expect(dense.querySelector(tid('dense-value'))?.textContent).toBe('timed_out');
+      await switchView('standard');
+      send(variablesMessage(ENGINE));
+      await flush();
+      expect(sectionTitles()).toEqual(['Configured']);
+    });
+
+    it('uses only the matching participant mapping for bus labels and keeps executable write keys', async () => {
+      const gates = () =>
+        ['connected', 'tx', 'rx'].map((key) => input(`ecu.bus.DIAG_CAN.${key}`, { builtin: true }));
+      const { check } = checkBody([
+        {
+          ...checkParticipant('Diagnostic', []),
+          network_map: [{ name: 'J1939_CAN', from: 'DIAG_CAN', line: 5 }],
+        },
+      ]);
+      await mount(
+        hello({
+          peers: [peerOf('Diagnostic', ...gates()), peerOf('Attached', ...gates())],
+          session: {
+            check: {
+              ...check,
+              networks: [{ name: 'J1939_CAN', kind: 'can', participants: ['Diagnostic'] }],
+            },
+          },
+        }),
+      );
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)', 'DIAG_CAN']);
+      expect(textOf(tid('bus-gate-kind'))).toEqual(['CAN']);
+      expect(q(tid('bus-gate-modes'))?.getAttribute('aria-label')).toContain(
+        'J1939_CAN (DIAG_CAN)',
+      );
+      expect(q(tid('bus-gate-mode-tx-cut'))?.getAttribute('aria-label')).toContain(
+        'J1939_CAN (DIAG_CAN)',
+      );
+      const search = q<HTMLInputElement>(tid('variables-filter'))!;
+      typeInto(search, 'j1939_can tx');
+      TestBed.tick();
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)']);
+      await switchView('workbench');
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)']);
+      typeInto(search, 'DIAG_CAN');
+      TestBed.tick();
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)', 'DIAG_CAN']);
+      await switchView('standard');
+      click(tid('bus-gate-mode-tx-cut'));
+      await flush();
+      expect(http.expectOne('api/write').request.body).toEqual(
+        writeBody({
+          Diagnostic: {
+            'ecu.bus.DIAG_CAN.connected': true,
+            'ecu.bus.DIAG_CAN.tx': false,
+            'ecu.bus.DIAG_CAN.rx': true,
+          },
+        }),
+      );
+    });
+
+    it('keeps small dashboards subscribed off screen and defers again when the catalog grows', async () => {
+      const peers = (size: number) => [
+        peerOf(
+          'Bench',
+          ...Array.from({ length: size }, (_, i) => output(`flag${i}`, { type: 'bool' })),
+        ),
+      ];
+      await mountPeers(peers(64));
+      const viewport = TestBed.inject(Visibility) as unknown as VisibleNow;
+      viewport.tell(false);
+      await flush();
+      await pushValues(100, { Bench: { flag63: true } });
+      const last = () => rowOf('Bench/flag63');
+      expect(last().querySelector(tid('widget-value'))?.textContent?.trim()).toBe('オン');
+      send(variablesMessage(peers(65)));
+      await flush();
+      expect(last().querySelector(tid('widget-condition'))?.textContent).toContain(
+        '表示すると値を取得します',
+      );
+      viewport.tell(true);
+      await flush();
+      expect(last().querySelector(tid('widget-condition'))?.textContent).toContain(
+        '値はまだありません',
+      );
+      viewport.tell(false);
+      await flush();
+      send(variablesMessage(peers(64)));
+      await flush();
+      await flush();
+      await pushValues(200, { Bench: { flag63: false } });
+      expect(last().querySelector(tid('widget-value'))?.textContent?.trim()).toBe('オフ');
+    });
+
+    it('watches small Workbench rows off screen and leaves large grids viewport-bound', async () => {
+      workbench();
+      await mountPeers(samplePeers());
+      const viewport = TestBed.inject(Visibility) as unknown as VisibleNow;
+      viewport.tell(false);
+      await flush();
+      await pushValues(100, idleValues);
+      const speed = () => rowOf('Engine/engine.speed').querySelector(tid('dense-value'))!;
+      expect(speed().textContent).toContain('1000');
+      send(
+        variablesMessage([
+          ...samplePeers(),
+          peerOf('Extra', ...Array.from({ length: 400 }, (_, i) => output(`x${i}`))),
+        ]),
+      );
+      await flush();
+      viewport.tell(false);
+      await flush();
+      expect(activeWatches().size).toBe(0);
+      expect(speed().textContent).toBe('…');
+      expect(speed().closest('[title]')?.getAttribute('title')).toContain(
+        '表示すると値を取得します',
+      );
+    });
+
+    it('keeps write errors and block reasons ahead of off-screen hints in Workbench', async () => {
+      workbench();
+      await mountPeers([
+        ...samplePeers(),
+        peerOf('Extra', ...Array.from({ length: 65 }, (_, i) => output(`x${i}`))),
+      ]);
+      const offset = rowOf('Engine/engine.offset');
+      enterDense(offset, '1e20');
+      const viewport = TestBed.inject(Visibility) as unknown as VisibleNow;
+      viewport.tell(false);
+      await flush();
+      expect(denseInput(offset).title).toContain('整数を入れてください');
+      pressKey(denseInput(offset), 'Escape');
+      expect(denseInput(offset).title).toContain('表示すると値を取得します');
+      send(stateEvent(2, { allowed: scenarioRunning }));
+      await flush();
+      expect(denseInput(offset).title).toContain('シナリオの実行中は書けません');
+    });
+
+    it('receives the paused sample after switching to Workbench without a new step', async () => {
+      const throttle = input('engine.throttle', { type: 'real', min: 0, max: 100, step: 5 });
+      await mount(hello({ peers: [peerOf('Engine', throttle)], state: handedOver() }));
+      // At a pause the server only sends an initial frame for each new watch.
+      const replied = new Set<number>();
+      const answerNewWatches = async () => {
+        await flush();
+        for (const id of activeWatches()) {
+          if (replied.has(id)) continue;
+          replied.add(id);
+          send({
+            type: 'values',
+            watch_id: id,
+            run_id: '1',
+            paused: true,
+            sim_ms: 500,
+            sim_ns: 500_000_000,
+            time_epoch: 1,
+            peers: { Engine: { sample_ms: 500, values: { 'engine.throttle': 20 } } },
+          });
+        }
+        await flush();
+      };
+      await answerNewWatches();
+      expect(text('widget-value')).toBe('20');
+      await switchView('workbench');
+      await answerNewWatches();
+      const row = rowOf('Engine/engine.throttle');
+      expect(row.querySelector<HTMLInputElement>(tid('dense-slider'))?.value).toBe('20');
+      enterDense(row, '50');
+      expect(text('dense-unsent')).toBe('未送信（受信値 20）');
+      http.expectNone('api/write');
+    });
+
     it('toggles between Standard and Workbench modes and persists mode and S/M/L density in localStorage', async () => {
       await mountPeers(samplePeers());
 
@@ -960,6 +1172,7 @@ describe('VariablesPage', () => {
 
       // Back to All, then mutate Engine/engine.speed from 1000 -> 2500
       click(tid('workbench-filter-all'));
+      await flush(0); // Let the re-created rows register their watches before replying.
       await pushValues(200, {
         ...idleValues,
         Engine: { ...idleValues.Engine, 'engine.speed': 2500 },

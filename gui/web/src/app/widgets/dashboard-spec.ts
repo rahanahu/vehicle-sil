@@ -1,5 +1,7 @@
 import type {
+  CheckResult,
   DashboardFile,
+  DashboardFileSection,
   DashboardPanelModule,
   DashboardSpan,
   VariableInfo,
@@ -129,11 +131,35 @@ export function isPerBusGateVariable(variable: Pick<VariableInfo, 'name' | 'type
   return parseBusGateVariable(variable.name)?.kind === 'bus';
 }
 
+export function busGateKey(peer: string, network: string): string {
+  return `${peer}\u0000${network}`;
+}
+
+// The check records executable ("from") → simulation ("name") mappings per participant.
+// A live-only peer has no such metadata. Never infer its bus from another peer or bus kind.
+export function mappedBusNetworks(check: CheckResult | null): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const participant of check?.participants ?? []) {
+    const entries = participant.raw?.['network_map'];
+    if (!participant.name || !Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (typeof entry?.from === 'string' && typeof entry.name === 'string' && entry.name) {
+        names.set(busGateKey(participant.name, entry.from), entry.name);
+      }
+    }
+  }
+  return names;
+}
+
 /** バスごとの送受信ゲートを検索語と照合するためのテキスト。 */
-export function busGateSearchText(gate: BusGateNetwork): string {
+export function busGateSearchText(
+  gate: BusGateNetwork,
+  mappedNetworks?: ReadonlyMap<string, string>,
+): string {
   return [
     gate.peer,
     gate.network,
+    mappedNetworks?.get(busGateKey(gate.peer, gate.network)),
     gate.connected ?? `ecu.bus.${gate.network}.connected`,
     gate.tx ?? `ecu.bus.${gate.network}.tx`,
     gate.rx ?? `ecu.bus.${gate.network}.rx`,
@@ -214,7 +240,11 @@ export function autoDashboard(
  * 名前で絞り込む。空白で区切った語のすべてが、ECU の名前、変数の名前、見出しのどこかに入っている部品だけを残す
  * （大文字と小文字を区別しない）。部品が残らないまとまりは消す。語がなければ、そのまま返す。
  */
-export function filterDashboard(spec: DashboardSpec, query: string): DashboardSpec {
+export function filterDashboard(
+  spec: DashboardSpec,
+  query: string,
+  mappedNetworks?: ReadonlyMap<string, string>,
+): DashboardSpec {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return spec;
   const matchesText = (text: string) => words.every((word) => text.toLowerCase().includes(word));
@@ -235,7 +265,9 @@ export function filterDashboard(spec: DashboardSpec, query: string): DashboardSp
         const { connection, busGates, ...rest } = section;
         const keptConnection =
           connection && matchesText(`${connection.peer} ${connection.name}`) ? { connection } : {};
-        const matchedGates = busGates?.filter((gate) => matchesText(busGateSearchText(gate)));
+        const matchedGates = busGates?.filter((gate) =>
+          matchesText(busGateSearchText(gate, mappedNetworks)),
+        );
         const keptBusGates =
           matchedGates && matchedGates.length > 0 ? { busGates: matchedGates } : {};
         return {
@@ -350,6 +382,7 @@ export function checkDashboard(
  * - `auto: <participant>`: その participant のアプリの変数のうち、ファイルに書いていないもの（`variable` と
  *   パネルの `variables` のどれにもないもの）を既定の部品で、その場所に。監視の変数（isMonitoring）は、その
  *   まとまりの後の畳んだまとまり（monitoringTitle）に。同じ participant の 2 つ目の auto は何も置かない。
+ * - auto のない ECU の残りの変数（途中参加を含む）は、末尾に ECU ごとのまとまりで追加する。
  * 部品が変数に合うかは、ここでは確かめない（描くときに checkItem）。
  */
 export function fileDashboard(
@@ -367,10 +400,11 @@ export function fileDashboard(
   }
   const infos = new Map<string, VariableInfo>();
   for (const peer of peers) for (const v of peer.variables) infos.set(key(peer.name, v.name), v);
+  const peersByName = new Map(peers.map((peer) => [peer.name, peer]));
   const autoDone = new Set<string>();
   const peerGatesByName = new Map(discoverPeerBusGates(peers).map((g) => [g.peer, g.networks]));
   const sections: DashboardSection[] = [];
-  for (const section of file.sections) {
+  const appendSection = (section: DashboardFileSection, fallback = false) => {
     const items: DashboardEntry[] = [];
     const monitoring: DashboardSection[] = [];
     const sectionBusGates: BusGateNetwork[] = [];
@@ -397,7 +431,7 @@ export function fileDashboard(
         });
       } else if (!autoDone.has(item.auto)) {
         autoDone.add(item.auto);
-        const peer = peers.find((p) => p.name === item.auto);
+        const peer = peersByName.get(item.auto);
         if (!peer && peers.length > 0) items.push({ missing: item.auto });
         let rest = (peer?.variables ?? []).filter((v) => !placed.has(key(item.auto, v.name)));
         // ecu.connected: このまとまりの見出しのスイッチ（まとまりに 1 つ。2 つ目の ECU のものは部品で並ぶ）
@@ -437,15 +471,23 @@ export function fileDashboard(
         }
       }
     }
-    sections.push({
-      title: section.title,
-      items,
-      ...(section.collapsed ? { collapsed: true } : {}),
-      ...(section.span !== undefined ? { span: section.span } : {}),
-      ...(connection ? { connection } : {}),
-      ...(sectionBusGates.length > 0 ? { busGates: sectionBusGates } : {}),
-    });
+    if (!fallback || items.length || connection || sectionBusGates.length) {
+      sections.push({
+        title: section.title,
+        items,
+        ...(section.collapsed ? { collapsed: true } : {}),
+        ...(section.span !== undefined ? { span: section.span } : {}),
+        ...(connection ? { connection } : {}),
+        ...(sectionBusGates.length > 0 ? { busGates: sectionBusGates } : {}),
+      });
+    }
     sections.push(...monitoring);
+  };
+  for (const section of file.sections) appendSection(section);
+  for (const { name } of peers) {
+    if (!autoDone.has(name)) {
+      appendSection({ title: name, collapsed: false, items: [{ auto: name }] }, true);
+    }
   }
   return {
     sections,

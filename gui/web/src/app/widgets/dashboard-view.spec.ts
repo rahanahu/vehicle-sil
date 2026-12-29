@@ -8,6 +8,7 @@ import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { provideVisibleNow } from '../testing/visible-now';
 import { DashboardSpec, fileDashboard } from './dashboard-spec';
+import { EAGER_VARIABLE_WATCH } from './visibility';
 import { DashboardView } from './dashboard-view';
 
 /**
@@ -152,6 +153,22 @@ describe('DashboardView', () => {
   const all = (fixture: ComponentFixture<unknown>, css: string) => [
     ...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(css),
   ];
+
+  it('creates all open widgets without a viewport event when eager watching is enabled', async () => {
+    TestBed.overrideProvider(EAGER_VARIABLE_WATCH, { useValue: () => true });
+    TestBed.inject(ServerConnection);
+    fake.sockets[0].open();
+    fake.sockets[0].send(hello);
+    const fixture = TestBed.createComponent(DashboardView);
+    fixture.componentRef.setInput('spec', {
+      sections: [...SPEC.sections, { ...SPEC.sections[0], title: 'Hidden', collapsed: true }],
+    });
+    await vi.waitFor(async () => {
+      await settle(fixture);
+      expect(all(fixture, 'app-variable-frame')).toHaveLength(3);
+    });
+    expect(all(fixture, '[data-testid="widget-placeholder"]')).toHaveLength(0);
+  });
 
   it('creates a widget only when it comes near the screen, and shows its name until then', async () => {
     TestBed.inject(ServerConnection);

@@ -23,14 +23,18 @@ import {
   type WriteValue,
 } from '@vehicle-sil/gui-client';
 import { hasRange, sameEditableSchema, type HistoryPoint } from '@vehicle-sil/gui-client/ui';
-import type { BoundVariable, VariableBinding as ClientBinding } from '@vehicle-sil/gui-client/low';
+import {
+  isRunActive,
+  type BoundVariable,
+  type VariableBinding as ClientBinding,
+} from '@vehicle-sil/gui-client/low';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { ServerConnection } from '../core/session/server-connection';
 import { VALUE_WORDS } from './labels';
 import { formatValue } from './variable-state';
-import { Visibility } from './visibility';
+import { EAGER_VARIABLE_WATCH, Visibility } from './visibility';
 
 export type { WriteValue } from '@vehicle-sil/gui-client';
 
@@ -50,7 +54,7 @@ export interface BindOptions {
 
 /**
  * 部品 1 つと変数 1 つのつながり。部品はこれだけを読めば、値、状態、書き込みを出せる（自分で作る部品も同じ）。
- * 値を watch するのは、部品が見えている間だけ。書き込みの様子は変数ごとに 1 つで、同じ変数の部品は同じ様子を見る。
+ * 変数が多いときは、部品が見えている間だけ値を watch する。書き込みの様子は変数ごとに 1 つで、同じ変数の部品は同じ様子を見る。
  *
  * 中身はクライアントのライブラリ（`@vehicle-sil/gui-client` の `client.variables.bind`）。ここは、その様子を signal に
  * し、部品が見えているかを伝え、値を画面の言葉にするだけ。
@@ -68,6 +72,8 @@ export interface VariableBinding {
   readonly history: Signal<HistoryPoint[]>;
   /** 値の状態（古い、まだない、止まっている時刻の値、など）。 */
   readonly condition: Signal<ValueCondition>;
+  /** 値を待つ前の、画面外で購読を保留している状態。 */
+  readonly deferred: Signal<boolean>;
   /** いま書けない理由（書けるなら null）。 */
   readonly block: Signal<WriteBlock | null>;
   /** Stable identity for the editable variable and, when staging, its configuration. */
@@ -160,15 +166,17 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   const manual = options.immediate ? null : inject(ManualInputScreen);
   const ecuVariables = inject(EcuVariables);
   // 接続を始めさせる（変数の状態は WebSocket で届く）
-  inject(ServerConnection);
+  const server = inject(ServerConnection);
   const host = inject(ElementRef<HTMLElement>);
   const visibility = inject(Visibility);
 
   // 同じ変数を指す新しいオブジェクトでは、つながりを作り直さない
   const current = computed(ref, { equal: sameRef });
-  const visible = signal(false);
+  const eager = inject(EAGER_VARIABLE_WATCH);
+  const inView = signal(false);
+  const visible = computed(() => eager() || inView());
   inject(DestroyRef).onDestroy(
-    visibility.observe(host.nativeElement, (shown) => visible.set(shown)),
+    visibility.observe(host.nativeElement, (shown) => inView.set(shown)),
   );
   const historyAsked = computed(() => {
     const asked = options.history;
@@ -200,7 +208,7 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       opened.close();
     });
   });
-  // 見えている間だけ watch する
+  // 大きな一覧では見えている間だけ watch する
   effect(() => {
     const opened = bound();
     const shown = visible();
@@ -259,6 +267,22 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     { equal: sameEditContext },
   );
 
+  const condition = computed(() =>
+    showingOtherConfig() ? UNKNOWN : (state()?.condition ?? UNKNOWN),
+  );
+  // A missing reading also yields 'waiting' after disconnects and at run end.
+  // Only promise a value on scroll if the viewport is the reason we aren't reading.
+  const deferred = computed(
+    () =>
+      !visible() &&
+      condition().kind === 'waiting' &&
+      server.connectionState() === 'open' &&
+      server.ready() &&
+      isRunActive(server.session()) &&
+      ecuVariables.ready() &&
+      ecuVariables.reason() === null &&
+      ecuVariables.peerConnected(current().peer),
+  );
   return {
     ref: current,
     info,
@@ -271,7 +295,8 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       state(); // 値が届くたびに読み直させる
       return historyAsked() ? (bound()?.history() ?? []) : [];
     }),
-    condition: computed(() => (showingOtherConfig() ? UNKNOWN : (state()?.condition ?? UNKNOWN))),
+    condition,
+    deferred,
     block,
     editContext,
     launcherReason: computed(() =>

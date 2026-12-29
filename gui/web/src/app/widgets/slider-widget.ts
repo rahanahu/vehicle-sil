@@ -100,7 +100,7 @@ import { parseNumber, variableDraft, variableInput, type VariableInputPin } from
           [attr.aria-describedby]="variable.id + '-why'"
           i18n="@@sliderNumberSubmit"
         >
-          書く
+          書き込む
         </button>
       </form>
     </app-variable-frame>
@@ -191,7 +191,7 @@ export class SliderWidget {
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
   protected readonly variable = bindVariable(this.ref, { needsRange: true });
   protected readonly sliderInput = variableInput(this.variable);
-  protected readonly numberInputLabel = $localize`書く値`;
+  protected readonly numberInputLabel = $localize`書き込む値`;
 
   protected readonly min = computed(() => this.variable.info()?.min ?? 0);
   protected readonly max = computed(() => this.variable.info()?.max ?? 100);
@@ -263,7 +263,7 @@ export class SliderWidget {
     }
   }
 
-  /** 数値入力欄の「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
+  /** 数値入力欄の「書き込む」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
   protected sendNumber(event: Event): void {
     event.preventDefault();
     const info = this.variable.info();

@@ -44,8 +44,9 @@ import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-clien
 import { RunAction } from '../core/session/run-action';
 import { ServerConnection } from '../core/session/server-connection';
 import { CONNECTING_TEXT, REJECTED_TEXT } from './control-labels';
+import { busGateKey, mappedBusNetworks } from './dashboard-spec';
 import { ReasonLine, blockText, writeText } from './labels';
-import { Visibility } from './visibility';
+import { EAGER_VARIABLE_WATCH, Visibility } from './visibility';
 
 export type BusKindBadge = 'CAN' | 'LIN' | 'ETH';
 
@@ -90,6 +91,7 @@ interface BusGateRowView {
   readonly key: string;
   readonly id: string;
   readonly gate: BusGateNetwork;
+  readonly networkLabel: string;
   readonly busKind: BusKindBadge | null;
   readonly state: BusGateState;
   readonly statusKind: BusGateStatusKind;
@@ -127,10 +129,6 @@ function pendingModeOf(write: RowWriteState | undefined): BusGateTargetMode | nu
 }
 
 let nextBusGateRowId = 0;
-
-function rowKeyOf(peer: string, network: string): string {
-  return `${peer}\u0000${network}`;
-}
 
 function readBoolValue(
   values: WatchValues | null,
@@ -298,7 +296,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                   >
                 }
                 <code class="network pw-mono" lang="en" data-testid="bus-gate-network">{{
-                  row.gate.network
+                  row.networkLabel
                 }}</code>
                 <span
                   class="badge"
@@ -340,7 +338,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                     [attr.data-mode]="mode"
                     [attr.aria-pressed]="row.pressedMode === mode"
                     [attr.aria-disabled]="row.disabled ? 'true' : null"
-                    [attr.aria-label]="modeButtonLabel(mode, row.gate)"
+                    [attr.aria-label]="modeButtonLabel(mode, row)"
                     [attr.aria-describedby]="row.describedBy || null"
                     appRunAction
                     [appRunActionContext]="row.actionContext"
@@ -677,6 +675,7 @@ export class BusGates {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly visibility = inject(Visibility);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly eager = inject(EAGER_VARIABLE_WATCH);
 
   readonly gates = input.required<readonly BusGateNetwork[]>();
   readonly compact = input(false);
@@ -705,6 +704,10 @@ export class BusGates {
     }
     return map;
   });
+
+  private readonly mappedNetworks = computed(() =>
+    mappedBusNetworks(this.variables.selectedCheck()),
+  );
 
   protected readonly modes = BUS_GATE_MODES;
 
@@ -762,9 +765,11 @@ export class BusGates {
     const networkKinds = this.resolvedNetworkKinds();
 
     return this.gates().map((gate): BusGateRowView => {
-      const key = rowKeyOf(gate.peer, gate.network);
+      const key = busGateKey(gate.peer, gate.network);
       const id = this.idFor(key);
-      const busKind = busKindBadgeOf(networkKinds.get(gate.network));
+      const network = this.mappedNetworks().get(key) ?? gate.network;
+      const networkLabel = network === gate.network ? network : `${network} (${gate.network})`;
+      const busKind = busKindBadgeOf(networkKinds.get(network));
       const ecuConnected = gate.hasEcuConnected
         ? readBoolValue(values, gate.peer, ECU_CONNECTED_VARIABLE)
         : true;
@@ -797,6 +802,7 @@ export class BusGates {
         owner,
         // A press on a stale render must never match, even after this button redraws.
         actionContext: () => (owner && owner === this.writeOwner(gate.peer) ? owner : {}),
+        networkLabel,
         busKind,
         state,
         statusKind: statusDisplay.kind,
@@ -809,7 +815,7 @@ export class BusGates {
         writeLine,
         isWriteError: writeErr,
         describedBy: describedIds.join(' '),
-        groupLabel: $localize`:@@busGateGroupLabel:${gate.peer}:peer: ${gate.network}:network: のバスゲート`,
+        groupLabel: $localize`:@@busGateGroupLabel:${gate.peer}:peer: ${networkLabel}:network: のバスゲート`,
         effectiveTxText: effectiveTextOf('TX', state.effectiveTx),
         effectiveRxText: effectiveTextOf('RX', state.effectiveRx),
         effectiveTxData: effectiveDataOf(state.effectiveTx),
@@ -844,9 +850,10 @@ export class BusGates {
     );
     this.destroyRef.onDestroy(this.client.session.session.subscribe(() => this.syncLiveState()));
 
-    // Watch `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}` while visible and live.
+    // Reevaluate off-screen watches when a peer joins or leaves the catalog.
     effect(() => {
       this.currentGates = this.gates();
+      this.eager();
       untracked(() => this.syncLiveState());
     });
   }
@@ -855,15 +862,15 @@ export class BusGates {
     return MODE_LABELS[mode];
   }
 
-  protected modeButtonLabel(mode: BusGateTargetMode, gate: BusGateNetwork): string {
+  protected modeButtonLabel(mode: BusGateTargetMode, row: BusGateRowView): string {
     const label = MODE_LABELS[mode];
-    return $localize`:@@busGateModeButtonAria:${label}:mode:（${gate.peer}:peer: ${gate.network}:network:）`;
+    return $localize`:@@busGateModeButtonAria:${label}:mode:（${row.gate.peer}:peer: ${row.networkLabel}:network:）`;
   }
 
   protected selectMode(row: BusGateRowView, targetMode: BusGateTargetMode): void {
     if (!this.alive) return;
     this.syncLiveState();
-    const gate = this.gates().find((g) => rowKeyOf(g.peer, g.network) === row.key);
+    const gate = this.gates().find((g) => busGateKey(g.peer, g.network) === row.key);
     const { owner } = row;
     if (!gate || !owner || row.actionContext() !== owner) return;
 
@@ -1073,7 +1080,7 @@ export class BusGates {
       this.lastBoundaryKey = nextKey;
       this.resetState(live);
     }
-    const shouldWatch = this.visible() && live && this.currentGates.length > 0;
+    const shouldWatch = (this.eager() || this.visible()) && live && this.currentGates.length > 0;
     this.syncWatch(this.currentGates, shouldWatch);
   }
 

@@ -149,6 +149,73 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
       w2.close();
     });
 
+    it.each(['named', 'all'])(
+      'renews the %s watch reopened before the next sync after eviction',
+      async (kind) => {
+        const { registry, sent } = makeRegistry();
+        const ref = { peer: 'Engine', name: 'throttle' };
+        const subscribe = () => registry.watch(kind === 'all' ? 'all' : [ref], { history: 3 });
+        const sample = (id: number, throttle: number) =>
+          registry.takeValues(
+            makeValuesMsg(id, 100, true, { Engine: { sample_ms: 100, values: { throttle } } }),
+            new Set(),
+            () => undefined,
+          );
+        const first = subscribe();
+        await Promise.resolve();
+        expect(sample(1, 20)).toBe(true);
+        expect(registry.pausedSettlementFor(ref)?.simMs).toBe(100);
+        first.close();
+        const next = subscribe();
+        expect(next.value(ref)).toBeUndefined();
+        expect(next.history(ref)).toEqual([]);
+        expect(registry.readingFrameGen(ref)).toBeNull();
+        await Promise.resolve();
+        expect(sent.slice(1)).toEqual([
+          { type: 'unwatch', id: 1 },
+          { type: 'watch', id: 2, period_ms: 100, variables: kind === 'all' ? 'all' : [ref] },
+        ]);
+        expect(registry.pausedSettlementFor(ref)).toBeNull();
+        expect(sample(1, 99)).toBe(false);
+        expect(next.value(ref)).toBeUndefined();
+        expect(sample(2, 20)).toBe(true);
+        expect(next.value(ref)?.value).toBe(20);
+        next.close();
+      },
+    );
+
+    it('keeps uninterrupted watches and renews only the period that lost its reading', async () => {
+      const { registry, sent } = makeRegistry();
+      const rpm = { peer: 'Engine', name: 'rpm' };
+      const temp = { peer: 'Engine', name: 'temp' };
+      const fast = registry.watch([rpm], { periodMs: 20 });
+      const shared = registry.watch([temp]);
+      const other = registry.watch([temp]);
+      await Promise.resolve();
+      registry.takeValues(
+        makeValuesMsg(1, 100, true, { Engine: { sample_ms: 100, values: { rpm: 800 } } }),
+        new Set(),
+        () => undefined,
+      );
+      registry.takeValues(
+        makeValuesMsg(2, 100, true, { Engine: { sample_ms: 100, values: { temp: 50 } } }),
+        new Set(),
+        () => undefined,
+      );
+      other.close();
+      fast.close();
+      const replacement = registry.watch([rpm], { periodMs: 20 });
+      await Promise.resolve();
+      expect(sent.slice(2)).toEqual([
+        { type: 'unwatch', id: 1 },
+        { type: 'watch', id: 3, period_ms: 20, variables: [rpm] },
+      ]);
+      expect(shared.value(temp)?.value).toBe(50);
+      expect(registry.pausedSettlementFor(temp)?.simMs).toBe(100);
+      shared.close();
+      replacement.close();
+    });
+
     it('gates takeValues in O(1) directly on WatchRegistry without incrementing frameGen or calling onSimMs', async () => {
       const { registry } = makeRegistry();
       const w = registry.watch([{ peer: 'Engine', name: 'rpm' }], { history: 5 });

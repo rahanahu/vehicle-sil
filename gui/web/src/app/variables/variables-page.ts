@@ -32,8 +32,10 @@ import {
   countItems,
   fileDashboard,
   filterDashboard,
+  mappedBusNetworks,
 } from '../widgets/dashboard-spec';
 import { DashboardView } from '../widgets/dashboard-view';
+import { EAGER_VARIABLE_WATCH } from '../widgets/visibility';
 import { TOKEN_REJECTED_TEXT } from '../widgets/control-labels';
 import { launcherWriteText, monitoringTitle } from '../widgets/labels';
 import { DenseObservation } from './dense-variable-row';
@@ -71,6 +73,7 @@ interface Notice {
  */
 @Component({
   selector: 'app-variables-page',
+  providers: [{ provide: EAGER_VARIABLE_WATCH, useFactory: () => inject(VariablesPage).watchAll }],
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     DashboardView,
@@ -863,20 +866,34 @@ export class VariablesPage {
     },
   });
 
+  private readonly mappedNetworks = computed(() =>
+    mappedBusNetworks(this.variables.selectedCheck()),
+  );
   private readonly ecuFilteredDashboard = computed(() =>
     filterDashboardByPeer(this.dashboard(), this.selectedEcu()),
   );
   protected readonly filtered = computed(() =>
-    filterDashboard(this.ecuFilteredDashboard(), this.query()),
+    filterDashboard(this.ecuFilteredDashboard(), this.query(), this.mappedNetworks()),
   );
   protected readonly total = computed(() => countItems(this.dashboard()));
   protected readonly shown = computed(() => countItems(this.filtered()));
+
+  // Count the full catalog (including grouped bus controls) and repeated dashboard widgets.
+  // Filtering a large page must not change its watch policy.
+  readonly watchAll = computed(() => {
+    const limit = 64;
+    return (
+      this.total() <= limit &&
+      this.orderedPeers().reduce((sum, peer) => sum + peer.variables.length, 0) <= limit
+    );
+  });
   protected readonly omitted = computed(() => this.variables.omitted());
 
   private readonly denseGroups = computed(() => buildDenseGroups(this.orderedPeers()));
   protected readonly workbenchData = computed(() =>
     filterDenseGroups(this.denseGroups(), {
       selectedEcu: this.selectedEcu(),
+      mappedNetworks: this.mappedNetworks(),
       query: this.query(),
       filter: this.workbenchFilter(),
       showMonitoring: this.showMonitoring(),

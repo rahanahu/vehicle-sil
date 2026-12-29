@@ -10,7 +10,7 @@ import { VariableFrame } from './variable-frame';
 import { parseNumber, variableDraft, variableInput } from './variable-state';
 
 /**
- * 数値の入力: 書ける数（範囲がなくてもよい）。入れて Enter か「書く」で書く（全角の数字も受ける）。型（整数）と範囲は送る前に確かめ、
+ * 数値の入力: 書ける数（範囲がなくてもよい）。入れて Enter か「書き込む」で書く（全角の数字も受ける）。型（整数）と範囲は送る前に確かめ、
  * 合わなければ送らずに理由を出す。いまの値は欄の上に出す（入れている途中で書き換わらない）。
  */
 @Component({
@@ -33,7 +33,7 @@ import { parseNumber, variableDraft, variableInput } from './variable-state';
         (submit)="send($event)"
       >
         <mat-form-field class="field" subscriptSizing="dynamic">
-          <mat-label i18n>書く値</mat-label>
+          <mat-label i18n>書き込む値</mat-label>
           @let numberScope = inputScope.scope();
           <input
             #field
@@ -60,7 +60,7 @@ import { parseNumber, variableDraft, variableInput } from './variable-state';
           [attr.aria-describedby]="variable.id + '-why'"
           i18n
         >
-          書く
+          書き込む
         </button>
       </form>
     </app-variable-frame>
@@ -111,7 +111,7 @@ export class NumberWidget {
   protected readonly inputScope = variableInput(this.variable);
   protected readonly draft = variableDraft(this.variable, '');
 
-  /** 「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
+  /** 「書き込む」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
   protected send(event: Event): void {
     event.preventDefault();
     const info = this.variable.info();
