@@ -8,6 +8,7 @@
 //
 // usage: vehicle_sil_launch_control_test <test ECU executable> <scratch directory> <process helper> <part>
 #include "failure_trace.hpp"
+#include "launch_control_test_support.hpp"
 #include "launch_individual_start_test.hpp"
 #include "test_timeout_scale.hpp"
 #include "time_commands_internal.hpp"
@@ -79,13 +80,12 @@ namespace fs = std::filesystem;
 /// The source of a stop request where the run does not read it (RunObservers::interrupt_name names it).
 constexpr int kAnySource = 1;
 
-void require(bool condition, const std::string& what)
-{
-    if (!condition)
-    {
-        throw std::runtime_error(what);
-    }
-}
+using launch::test_control_support::require;
+using launch::test_control_support::wait_pid_gone;
+using launch::test_control_support::yaml_quote;
+#ifndef _WIN32
+using launch::test_control_support::process_alive_posix;
+#endif
 
 /// The request of a run of the file sim.yaml in `dir`.
 launch::RunRequest sim_of(const fs::path& dir)
@@ -93,16 +93,6 @@ launch::RunRequest sim_of(const fs::path& dir)
     launch::RunRequest request;
     request.host.config = process::utf8_from_path(dir / "sim.yaml");
     return request;
-}
-
-std::string yaml_quote(const std::string& text)
-{
-    std::string out = "'";
-    for (const char c : text)
-    {
-        out += c == '\'' ? std::string("''") : std::string(1, c);
-    }
-    return out + "'";
 }
 
 /// The value of `name` in the hub's latest sample of `peer`.
@@ -3488,15 +3478,6 @@ long read_pid_file(const fs::path& path)
 }
 
 #ifndef _WIN32
-bool process_alive_posix(long pid) noexcept
-{
-    if (pid <= 0)
-    {
-        return false;
-    }
-    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
-}
-
 #ifdef __linux__
 bool is_zombie_linux(pid_t pid) noexcept
 {
@@ -3589,61 +3570,6 @@ void freeze_process_group_posix(long pid, const std::string& what)
 }
 
 #endif
-
-void wait_pid_gone(long pid, std::chrono::milliseconds timeout)
-{
-    if (pid <= 0)
-    {
-        throw std::runtime_error("invalid pid " + std::to_string(pid));
-    }
-    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
-#ifdef _WIN32
-    DWORD last_err = 0;
-    while (true)
-    {
-        HANDLE h = ::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-        if (h != nullptr)
-        {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::max(std::chrono::steady_clock::duration::zero(), deadline - std::chrono::steady_clock::now()));
-            const DWORD wait_rc = ::WaitForSingleObject(h, static_cast<DWORD>(remaining.count()));
-            const DWORD wait_err = wait_rc == WAIT_FAILED ? ::GetLastError() : 0;
-            ::CloseHandle(h);
-            if (wait_rc == WAIT_OBJECT_0)
-            {
-                return;
-            }
-            if (wait_rc == WAIT_FAILED)
-            {
-                throw std::runtime_error("WaitForSingleObject failed for process " + std::to_string(pid) +
-                                         " (Win32 error " + std::to_string(wait_err) + ")");
-            }
-            throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
-        }
-        last_err = ::GetLastError();
-        if (last_err == ERROR_INVALID_PARAMETER)
-        {
-            return; // PID no longer exists in the kernel
-        }
-        if (std::chrono::steady_clock::now() >= deadline)
-        {
-            throw std::runtime_error("OpenProcess(SYNCHRONIZE) failed for process " + std::to_string(pid) +
-                                     " (Win32 error " + std::to_string(last_err) + "; not treating as exited)");
-        }
-        std::this_thread::sleep_for(5ms);
-    }
-#else
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        if (!process_alive_posix(pid))
-        {
-            return;
-        }
-        std::this_thread::sleep_for(5ms);
-    }
-    throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
-#endif
-}
 
 control::LatestValues connected_peer_of(const control::Hub& hub, const std::string& name)
 {
