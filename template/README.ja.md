@@ -51,7 +51,7 @@ Windows では、`get_tools.py` の実行、`tools/current/bin` の `PATH` 追�
 
 vehicle-sil の[リリースのページ](https://github.com/rahanahu/vehicle-sil/releases)から `vehicle-sil-template-0.14.0.zip` をダウンロードして展開し、ディレクトリの名前を自分のプロジェクトの名前にします。Git で管理するなら、そこで `git init` を実行します（`.gitignore` が `build/`、`bin/`、`tools/` を除外します）。
 
-テンプレートとツールは、リリースしたバージョンにだけあります。リポジトリのチェックアウトから手動で `template/` をコピーする場合は、アーカイブを直接展開するか `cp -a template/. <project>/` を使ってください（`cp template/* <project>/` は `.gitignore` や `.agents/skills/` などのドットファイルを落とすため使わないでください）。そのコピーの `get_tools.py` にはツールの SHA-256 が入っていないため、手順 2 で `--sha256` を渡します。
+テンプレートとツールは、リリースしたバージョンにだけあります。リポジトリのチェックアウトから手動で `template/` をコピーする場合は、リリースアーカイブを直接展開するか `cp -a template/. <project>/` を使ってください（`cp template/* <project>/` は `.gitignore` などのドットファイルを落とすため使わないでください）。なお、`.agents/skills/vehicle-sil-*` と `schema/` はリリース版テンプレート ZIP の生成時に同梱されるため、git クローンの `template/` 直下にはコミットされていません（git クローンでは、リポジトリ直下の `.agents/skills/` は `vehicle-sil` 本体の開発者向けスキルであり、利用者向けスキルは `skills/vehicle-sil-*`、同梱される JSON Schema の元ファイルはリポジトリ直下の `schema/*.json` と `gui/protocol/dashboard.schema.json` にあります。必要に応じてコピーするか、スキーマは `get_tools.py` で取得してください）。また、手動コピーした `get_tools.py` にはツールの SHA-256 が入っていないため、手順 2 で `--sha256` を渡します。
 
 ## 手順 2: ビルド済みのツールをダウンロードする
 
@@ -106,7 +106,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 
 | コマンド | すること |
 |---|---|
-| `cmake --preset` | vehicle-sil と SIL Kit をダウンロードします。 |
+| `cmake --preset` | vehicle-sil と SIL Kit をダウンロードします。GitHub のタグ付きリリース（`GIT_TAG`）ではなく手元の `vehicle-sil` リポジトリチェックアウトに対してビルドする場合は、`-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=<repo>` を渡します（例: `cmake --preset linux -DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=/path/to/vehicle-sil`）。 |
 | `cmake --build` | 2 つの ECU を `bin/` にビルドします（最初の 1 回だけ、SIL Kit のコンパイルに数分かかります）。 |
 | `check` | 各 ECU を `--describe` で起動し、その出力と設定ファイルを照合します。 |
 | `run` | registry と各 ECU を起動して、指定した停止時刻（1000 ms）まで実行します。 |
@@ -185,8 +185,8 @@ run の起動、最初のステップより前の書き込み、一時停止と�
 | `scenarios/throttle_step.yaml` | スロットルを踏んで、回転数と表示を確認するシナリオです。 |
 | `simulation.dashboard.yaml` | `simulation.yaml` 用の GUI「変数」画面の配置です。 |
 | `vehicle-sil.yaml` | プロジェクト単位の GUI 既定設定（プロジェクトルート相対の `simulation` と `paths.*`、任意）です。 |
-| `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・CAN/J1939 コーデック YAML（`vehicle_sil_codec: 1`。正準 JSON コーデックは `schema_version: 1`）ファイル用の JSON Schema です。 |
-| `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`、`vehicle-sil-gui`）です。 |
+| `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・CAN/J1939 コーデック YAML（`vehicle_sil_codec: 1`。正準 JSON コーデックは `schema_version: 1`）ファイル用の JSON Schema です（リリース版テンプレート ZIP に同梱され `get_tools.py` で更新されます。git クローンではリポジトリ直下の `schema/*.json` と `gui/protocol/dashboard.schema.json` にあります）。 |
+| `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`、`vehicle-sil-gui`）です（リリース版テンプレート ZIP に同梱されます。git クローンではリポジトリ直下の `skills/vehicle-sil-*` にあり、リポジトリ直下の `.agents/skills/` は `vehicle-sil` 開発者向けです）。 |
 | `get_tools.py` | ツール（`vehicle_sil_launch` と GUI）をバージョン・SHA-256 検証付きで `tools/` にダウンロードし、`tools/current` を更新します（任意の `--setup-venv` 対応）。 |
 
 `schema/` があるので、YAML の言語サーバーを使うエディターで、キーの補完と説明、形式の検査が使えます。各 YAML の 1 行目の `# yaml-language-server: $schema=...` がスキーマを指しています。自分で追加する YAML にも、同じ 1 行を書きます。

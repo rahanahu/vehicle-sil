@@ -19,7 +19,7 @@ Write and verify deterministic `vehicle-sil` simulations and YAML scenarios usin
 | Task | Preferred surface | Why |
 |---|---|---|
 | Deterministic regression tests, CI suites, multi-variant / multi-case matrices | YAML scenario (`vehicle_sil_launch run --scenario` / `test`) | Checked statically against ECU `--describe`, reproducible, works with `--timeline`. |
-| Quick one-off inspection or manual nudge on a live `--control` run | Control CLI (`tools/current/bin/vehicle-sil-control ... --json`) | Zero boilerplate for ad-hoc `peers`, `show`, `snapshot`, `set`, `step`, and live `can` / `j1939` (`--codec`) inspection. |
+| Quick one-off inspection or manual nudge on a live `--control` run | Control CLI (`tools/current/bin/vehicle-sil-control ... --json`; in a source checkout without packaged tools, `PYTHONPATH=python python3 -S -m vehicle_sil_control` for offline commands or `uv run python -m vehicle_sil_control` for live gRPC) | Zero boilerplate for ad-hoc `peers`, `show`, `snapshot`, `set`, `step`, and live `can` / `j1939` (`--codec`) inspection. |
 | Adaptive loops, branching logic, sweeps, or custom assertions across runs | Python SDK Code Mode (`Launch` / `Serve` + `Control`, see `vehicle-sil-probe`) | Full control over `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `step_until`, and offline `Timeline`. |
 | Custom browser operator panels, screens, or Node.js GUI client tools | `vehicle-sil-gui` + `@vehicle-sil/gui-client` (see `vehicle-sil-gui`) | Reuses `<vsil-*>` parts, `Front`, `ManualInputs`, and `stepAndRead` with CSP-safe delivery. |
 
@@ -32,7 +32,7 @@ vehicle_sil_launch check simulation.yaml --json
 vehicle_sil_launch check simulation.yaml --variant medium --json
 ```
 
-From Python (stdlib-only, `python -S` safe):
+From Python (stdlib-only, `python3 -S` safe — pass `PYTHONPATH=tools/current/python` in a packaged-tools project or `PYTHONPATH=python` in a source checkout, since `-S` skips `.venv` `site-packages`):
 
 ```python
 from vehicle_sil_control import check_config
@@ -244,6 +244,7 @@ steps:
 **Testing tips for bus cuts**:
 - To test receiver timeout/loss detection without stalling the sender's TX buffer (`TxConfirmation` is withheld while TX is cut), inject an **`rx`-only cut on the receiver** (`direction: rx` or `ecu.bus.<net>.rx: false`) rather than cutting TX on the sender.
 - A bus-cut ECU keeps its Control link open and keeps reporting variables—assert an explicit receiver timeout/loss variable (`engine_lost: true`), not Control disconnect.
+- **Standalone peer definitions & `detailed_can` constraint**: Reusable or unregistered diagnostic peers are defined in standalone `vehicle_sil_peer: 1` files (`schema/peer.schema.json`, see `docs/simulation-config.md`). The C++ opt-in in-process `detailed_can` simulator (`RunIntent::detailed_can`) cannot be combined with selective CAN `faults:` (see `docs/dependencies.md`).
 
 ## 4. Validate, run, and test loop
 
@@ -264,8 +265,8 @@ python3 -S -c 'import json; d=json.load(open("test.json")); print({"result": d["
 
 Inspect only the compact summary and command-specific JSON keys first before opening any raw stderr log:
 
-- `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`). For `expect_can` / `codecs`, `check --scenario` statically validates codec files/conflicts (`scenario-codec-file`, `scenario-codec`, `scenario-codec-conflict`), CAN targets (`scenario-can-network`, `scenario-can-message`, `scenario-can-target`), and signal expectations (`scenario-can-expect`, `scenario-can-signal`, `scenario-can-value`).
-- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `scenario.steps[].can_evidence` (on every decided `expect_can` step: `network`, `kind`, `message`, header fields, `matched_count`, `signals[]`, plus `at_ms`/`observable_at_ms` and optional `started_at_ms`/`ack_at_ms` when `matched_count > 0`, and `first_seq`/`last_seq` for `j1939` or `seq` for `raw` when `--record-can` is on), `end_detail`.
+- `check --json`: `result`, `errors`, `warnings`, `findings[]` (no top-level `ok`; `scenario.steps` is an **integer step count**, whereas `run --json` emits `scenario.steps` as a **list of step objects**). For `expect_can` / `codecs`, `check --scenario` statically validates codec files/conflicts (`scenario-codec-file`, `scenario-codec`, `scenario-codec-conflict`), CAN targets (`scenario-can-network`, `scenario-can-message`, `scenario-can-target`), and signal expectations (`scenario-can-expect`, `scenario-can-signal`, `scenario-can-value`).
+- `run --json`: `result`, `ok`, `end`, `findings[]`, `scenario.steps[].failure`, `scenario.steps[].can_evidence` (on every decided `expect_can` step: `network`, `kind`, `message`, header fields, `matched_count`, `signals[]`, plus `at_ms`/`observable_at_ms` and optional `started_at_ms`/`ack_at_ms` when `matched_count > 0`, and `first_seq`/`last_seq` for `j1939` or `seq` for `raw` when `--record-can` is on), and conditional `end_detail` (present only on abnormal termination). Note that `run` and `test` share exit code `1` across scenario failure, `check_failed`, and `--timeout-ms` expiry—always inspect `result` (and conditional `end_detail` on `run --json`, or nested under `runs[].run` in `test --json`, where `run` may be `null`) to distinguish them.
 - `test --json`: `result`, `passed`, `failed`, `skipped`, `runs[]` (each entry's `run` holds `run --json` fields), `findings[]`.
 
 Each entry in `findings[]` includes `severity`, `code`, `file`, `line`, and a fix hint in `message` (close variable/network names are suggested automatically). Pass `--strict` to treat warnings as errors.

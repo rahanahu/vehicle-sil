@@ -236,6 +236,12 @@ nothing has come from a device on XL 'Virtual Channel 1' in the 10 s since the b
 [bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=1 hwIndex=0) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
 ```
 
+- **Vector XL 直結診断との競合スコープ差**: ブリッジが置く OS レベルの印は、Vector Virtual CAN では仮想デバイス単位（`xl-virtual-<hwType>-<hwIndex>`）、物理 Vector 機器ではチャネル単位（`xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`）です。これに対し、`vehicle-sil-gui --direct-xl` から直結診断を起動した場合は、GUI サーバー内で 5 要素 `(target, hw_type, hw_index, serial, hw_channel)`（`target` は `"virtual"` または `"physical"`。4 項目の CLI 引数 `--expect-xl hw_type,hw_index,serial,hw_channel` とは区別）をキーとしてチャネル単位に排他予約し、外部ブリッジの印は共有表示として区別します。CLI から `vehicle_sil_diagnostic_xl` を直接起動した場合はブリッジ印を置かないため、別プロセスのブリッジの `--list-targets` では `in_use` に現れません。
+
+## Vector XL 直結診断
+
+SIL Kit レジストリやブリッジを起動せずに診断クライアントを Vector XL の CAN チャネルへ直接接続するには、コマンドラインの `vehicle_sil_diagnostic_xl`（[examples/diagnostic/README.md](../../examples/diagnostic/README.ja.md)）またはブラウザ GUI の `vehicle-sil-gui --direct-xl PEER SIL DIRECT BRIDGE`（`gui.md` の「[Vector XL 直結診断（`--direct-xl`）](gui.md#vector-xl-直結診断--direct-xl)」）を使います。コマンドラインで `--expect-xl` を指定する際、手順例の `100,0,0,0` は Fake XL テストドライバー（`vehicle_sil_vector_xl_bridge_on_fake`）の値です。実際の Vector XL ドライバーでは、`vehicle_sil_vector_xl_bridge --list-targets --json` が出力した実値の `hw_type,hw_index,serial,hw_channel` を使ってください。
+
 ## 物理 CAN と仮想時間
 
 - 物理 CAN に接続するときは、原則として実時間で動かします。`vehicle_sil_launch` は既定でそうします。`--connect` のある実行と、ファイルに有効な `role: bridge` の participant のいる実行は、速さ 1 で動きます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。

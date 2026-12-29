@@ -236,6 +236,12 @@ This bridge places and counts the mark of "[Device in use by another bridge](bri
 [bridge] warning: XL 'Virtual Channel 1' (Vector Virtual CAN device hwType=1 hwIndex=0) is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: if that is not meant, connect them to different devices, or stop a bridge left over from an earlier run
 ```
 
+- **Contention scope with direct Vector XL diagnostics**: The bridge's OS-level mark is scoped per virtual device (`xl-virtual-<hwType>-<hwIndex>`) on Vector Virtual CAN or per channel (`xl-<hwType>-<hwIndex>-<serial>-<hwChannel>`) on physical Vector hardware. By contrast, when `vehicle-sil-gui --direct-xl` runs a direct diagnostic, the GUI server reserves the selected channel by the 5-tuple `(target, hw_type, hw_index, serial, hw_channel)` (where `target` is `"virtual"` or `"physical"`, distinct from the 4-field `--expect-xl` CLI argument `hw_type,hw_index,serial,hw_channel`) within that server and displays external bridge marks separately as shared. Running `vehicle_sil_diagnostic_xl` directly from the CLI places no bridge mark, so `--list-targets` from other bridge processes will not show it in `in_use`.
+
+## Direct Vector XL diagnostics
+
+To run a diagnostic client directly against a Vector XL CAN channel without starting a SIL Kit registry or bridge, use `vehicle_sil_diagnostic_xl` from the command line (see [examples/diagnostic/README.md](../examples/diagnostic/README.md)) or start the browser GUI with `vehicle-sil-gui --direct-xl PEER SIL DIRECT BRIDGE` (see "[Direct diagnostics on Vector XL (`--direct-xl`)](gui.md#direct-diagnostics-on-vector-xl---direct-xl)" in `gui.md`). When passing `--expect-xl` on the command line, note that `100,0,0,0` in documentation examples is the Fake XL test-driver value (`vehicle_sil_vector_xl_bridge_on_fake`); with the real Vector XL driver, use the actual `hw_type,hw_index,serial,hw_channel` printed by `vehicle_sil_vector_xl_bridge --list-targets --json`.
+
 ## Physical CAN and virtual time
 
 - When you connect to physical CAN, run the simulation in real time as a rule. `vehicle_sil_launch` does so by default: a run with `--connect`, or with an enabled `role: bridge` participant in its file, goes at speed 1 (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).

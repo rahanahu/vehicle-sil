@@ -18,6 +18,8 @@ vehicle-sil は、車の ECU（電子制御ユニット）をソフトウェア�
 | テストを書いて自動で実行する | YAML のシナリオに、値の設定、待機、ECU 変数や CAN・J1939 バスメッセージ（`expect_can`）の確認手順を書きます。 | [シナリオでテストを書く](docs/ja/howto/scenario-tests.md)、[CAN・J1939 のアサーション](docs/ja/scenario.md#canj1939-のアサーションcodecsexpect_can) |
 | 動いているシミュレーションの値を Python から読み書きする | Control API（gRPC）と、その Python のクライアントを使います。 | [信号を外から操作する](docs/ja/howto/operate-signals.md) |
 | ブラウザで値を見て操作する | `vehicle-sil-gui` が、変数をスライダーやグラフで表示します。 | [gui.md](docs/ja/gui.md) |
+| 実行中に個別の ECU を停止・再起動する／未登録の診断器を追加する | シミュレーション全体を止めずに個別 ECU を操作（`StartPeer`/`StopPeer`、入力の `reset`/`keep`/`explicit`）し、独立した Peer 定義（`vehicle_sil_peer: 1`）から診断器を途中追加できます。 | [gui.md](docs/ja/gui.md#ecu-の個別制御と未登録診断器の追加)、[control-api.md](docs/ja/control-api.md#呼び出しの一覧)、[simulation-config.md](docs/ja/simulation-config.md#独立した-peer-定義peervehicle_sil_peer-1) |
+| SIL Kit を経由せず Vector XL に診断器を直結する | `vehicle_sil_diagnostic_xl` と `vehicle-sil-gui --direct-xl` で、診断クライアントを Vector XL の CAN チャネルへ直接接続します。 | [examples/diagnostic](examples/diagnostic/README.ja.md)、[bridges.md](docs/ja/bridges.md#vector-xl-直結診断) |
 | CAN / J1939 通信を観測・デコード・書き出しする | ライブ／実行後の `/can` トレース（J1939 BAM・RTS/CTS の 1 メッセージ = 1 行再構成）、DBC/YAML ランタイム信号デコード、オフライン `timeline` CLI、Vector ASC エクスポート。 | [CAN モニター画面（`/can`）](docs/ja/gui-screens.md#can-モニター画面can)、[ランタイム信号デコード](docs/ja/j1939-codec.md#ランタイム信号デコードyamldbcpython-sdkgui-rest-api)、[4 データソース対応表](docs/ja/control-api.md#can--j1939信号デコードの-4-データソース対応表) |
 | Vector SIL Kit Dashboard で構成やメトリクスを観測する | 既存の ECU と `vehicle_sil_sim_controller` を Vector 公式 `sil-kit-registry` と `--silkit-config` で動かします。 | [Vector SIL Kit Dashboard でシミュレーションを観測する](docs/ja/howto/vector-dashboard.md) |
 | ほかの ECU に影響せずバスの通信を観測する | 受信だけの participant（`vehicle_sil::spy::Spy`）が、バスに何も送信せずに J1939 の通信をシナリオや GUI 向けの ECU 変数にします。 | [受信だけをする participant](docs/ja/j1939-guide.md#受信だけをする-participant) |
@@ -169,6 +171,9 @@ scripts/run-gui.py                   # ブラウザを開く（開かないと�
 ```
 
 `scripts/run-gui.py` は、ビルドの `examples/ecu_main/simulation.live.yaml` で GUI サーバーを起動し、ブラウザを開きます（開かないときは `--no-browser`。URL は端末に表示されます）。止めるときは、その端末で Ctrl+C を押すか、別の端末から `kill <PID>`（SIGTERM）を送ります。実行中のシミュレーションも止まります。
+
+> [!TIP]
+> **デスクトップのない Linux VM / コンテナ・固定コミットの取得**: 特定のコミットをチェックアウトする場合や `--recursive` なしでクローンした場合は、`git submodule update --init --recursive`（または初回から `git clone --recursive`）を実行してください。デスクトップブラウザのない Linux VM やコンテナ環境では、`scripts/run-gui.py --no-browser --port <port>` で起動し、SSH ローカルポート転送（`ssh -L <port>:127.0.0.1:<port> <host>`）経由で手元のブラウザから表示された `http://127.0.0.1:<port>/#token=...` を開けます。
 
 ### テンプレートとビルド済みのツールを使う
 

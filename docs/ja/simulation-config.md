@@ -960,6 +960,7 @@ faults:
 - **Run 単位の自動管理**: 障害ルールが 1 件以上指定されている Run（`simulation.yaml`、シナリオファイル、要求ファイルのいずれか）では、ランチャーが Run ごとにシミュレーター設定を生成し、`vehicle_sil_can_bus_simulator` を協調 participant として自動的に起動・終了管理します。障害ルールが 0 件の Run では起動しません。
 - **`time_step_ms` 自動決定の維持**: `vehicle_sil_can_bus_simulator` を `describe: false` の participant として `participants` に手動追加しないでください。ランチャーが `participants` の外で Run 単位に自動管理するため、`plan_time_step()` の自動ステップ決定は全 ECU の周期情報を維持したまま行われ、1 ms へのフォールバック劣化や粗いステップ幅の警告抑止を起こしません。
 - **検証と実行時の詳細**: 障害ルールの検証コードは [simulation-check.md](simulation-check.md#指摘のコード) を、実行時の挙動・送信バッファの注意点・制約事項は [simulation-run.md](simulation-run.md) を参照してください。
+- **プロセス内詳細 CAN シミュレーション（`detailed_can`）**: 調停と伝送遅延を模擬するオプトインのプロセス内詳細 CAN バスシミュレーション（`CanBusSimulator`）は、C++ API の `RunIntent::detailed_can` / `RunChoices::detailed_can` で有効化します（既定 `false`。YAML 設定ファイルのキーではありません）。選択的 CAN 障害ルール `faults`（外部 `vehicle_sil_can_bus_simulator` を使用）とは併用できず、NetSim コントローラー離脱修正を含むパッチ適用済み SIL Kit（`can::silkit_supports_netsim_departure()`）がない場合はフェイルクローズで拒否されます（[dependencies.md](dependencies.md)）。
 
 ### CAN・J1939 コーデック定義（`networks[].codecs`）
 

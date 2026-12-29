@@ -58,6 +58,8 @@ export PYTHONPATH="$PWD/python"                  # クライアントのパッ�
 uv run python -m vehicle_sil_control.generate    # スタブを python/vehicle_sil_control/_generated に生成する（最初の 1 回）
 ```
 
+リポジトリのチェックアウトが読み取り専用の場合は、書き込み可能なディレクトリへ `uv run python -m vehicle_sil_control.generate --out <dir>` でスタブを生成し（`.venv` 未作成時は `UV_PROJECT_ENVIRONMENT=<venv-dir>` も指定）、`VEHICLE_SIL_CONTROL_STUBS` にその場所を指定します（`export VEHICLE_SIL_CONTROL_STUBS=<dir>`）。
+
 ### 確認
 
 リポジトリのとき、`generate` は、生成先を 1 行で表示します。
@@ -153,7 +155,7 @@ at 500 ms: engine.throttle = 50.0, engine.speed = 1800
 | 症状 | 原因 | 直し方 |
 |---|---|---|
 | `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` を設定していません。 | 「準備」の `export` の行を実行します。 |
-| `ImportError: the Control API stubs are missing in ...` | スタブを生成していません。 | 「準備」の `generate` の行を実行します。 |
+| `ImportError: the Control API stubs are missing in ...` | スタブを生成していません（または読み取り専用チェックアウトで `VEHICLE_SIL_CONTROL_STUBS` を設定していません）。 | 「準備」の `generate` の行を実行します（読み取り専用チェックアウトでは `uv run python -m vehicle_sil_control.generate --out <dir>` と `VEHICLE_SIL_CONTROL_STUBS=<dir>` を設定します）。 |
 | `LaunchError: ... --control needs a vehicle_sil_launch built with the control server` | Control Server なしでビルドした `vehicle_sil_launch` を指定しています。 | `build/linux-gcc-control/` の下のものを指定します。 |
 | `LaunchError: ... the executable engine/vehicle_sil_engine_ecu does not exist` | `examples/ecu_main/simulation.yaml`（ソースの側）を指定しています。 | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` を指定します。 |
 | `KeyError: 'Engine'` または `AttributeError: 'NoneType' object has no attribute 'values'` | ステップを 1 回も進めていない間は値がなく、`snap.values` に `Engine` が入らない（`c.values()` は `None` を返す）ためです。 | `c.write(..., step=...)` や `c.sim.step()` で進めてから読みます。 |

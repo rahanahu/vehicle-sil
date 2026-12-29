@@ -58,6 +58,8 @@ export PYTHONPATH="$PWD/python"                  # where the client package is; 
 uv run python -m vehicle_sil_control.generate    # generates the stubs in python/vehicle_sil_control/_generated (the first time only)
 ```
 
+If the repository checkout is read-only, generate the stubs into a writable directory with `uv run python -m vehicle_sil_control.generate --out <dir>` (also set `UV_PROJECT_ENVIRONMENT=<venv-dir>` if `.venv` is not already built) and point `VEHICLE_SIL_CONTROL_STUBS` at it (`export VEHICLE_SIL_CONTROL_STUBS=<dir>`).
+
 ### Verify the setup
 
 From the repository, `generate` prints one line with the directory it wrote the stubs to:
@@ -153,7 +155,7 @@ When the script leaves the outer `with` block, it stops the simulation and ends.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` is not set. | Run the `export` line in "Setup". |
-| `ImportError: the Control API stubs are missing in ...` | The stubs have not been generated. | Run the `generate` line in "Setup". |
+| `ImportError: the Control API stubs are missing in ...` | The stubs have not been generated (or `VEHICLE_SIL_CONTROL_STUBS` is not set for a read-only checkout). | Run the `generate` line in "Setup" (for a read-only checkout, run `uv run python -m vehicle_sil_control.generate --out <dir>` and set `VEHICLE_SIL_CONTROL_STUBS=<dir>`). |
 | `LaunchError: ... --control needs a vehicle_sil_launch built with the control server` | You passed a `vehicle_sil_launch` that was built without the Control Server. | Pass the one under `build/linux-gcc-control/`. |
 | `LaunchError: ... the executable engine/vehicle_sil_engine_ecu does not exist` | You passed `examples/ecu_main/simulation.yaml` (the one in the source tree). | Pass `build/linux-gcc-control/examples/ecu_main/simulation.yaml`. |
 | `KeyError: 'Engine'` or `AttributeError: 'NoneType' object has no attribute 'values'` | There are no values until the simulation has advanced at least one step, so `Engine` is absent from `snap.values` (and `c.values()` returns `None`). | Advance with `c.write(..., step=...)` or `c.sim.step()` before you read. |

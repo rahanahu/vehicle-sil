@@ -350,6 +350,8 @@ The `code` of a requested target (`--request` or `--connect`) that cannot be use
 | 3 | The file cannot be read. |
 | 4 | Usage error, also a request file that cannot be read. |
 
+Note for Linux SocketCAN: `connections` lists interfaces that are currently `down` as selectable (`usable: true`, with `down` in `detail`), whereas `run` requires bringing the interface up first (`sudo ip link set <if> up`; see [socketcan-bridge.md](socketcan-bridge.md)).
+
 ## See also
 
 | Document | Contents |

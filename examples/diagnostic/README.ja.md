@@ -32,6 +32,9 @@ vehicle_sil_vector_xl_bridge --list-targets --json
 vehicle_sil_diagnostic_xl --xl-target virtual --xl-channel 1 --expect-xl 100,0,0,0
 ```
 
+- **`--expect-xl` の値**: 上例の `100,0,0,0` は Fake XL テストドライバー（`vehicle_sil_vector_xl_bridge_on_fake`）の例です。実際の Vector XL ドライバーでは、`vehicle_sil_vector_xl_bridge --list-targets --json` が対象チャネルについて返した実値の `hw_type,hw_index,serial,hw_channel` を指定してください。
+- **競合・使用中判定のスコープ差**: `vehicle_sil_vector_xl_bridge` は Vector Virtual CAN では仮想デバイス単位（`xl-virtual-<hw_type>-<hw_index>`）、物理機器ではチャネル単位（`xl-<hw_type>-<hw_index>-<serial>-<hw_channel>`）で OS レベルのブリッジ印を置きます。GUI（`vehicle-sil-gui --direct-xl`）から起動した場合は、GUI サーバー内で 5 要素 `(target, hw_type, hw_index, serial, hw_channel)`（`target` は `"virtual"` または `"physical"`。4 項目の CLI 引数 `--expect-xl hw_type,hw_index,serial,hw_channel` とは区別）をキーとしてチャネル単位に排他予約し、外部ブリッジの印は共有表示として区別します。CLI から `vehicle_sil_diagnostic_xl` を直接起動した場合はブリッジ印を置かないため、別プロセスのブリッジの `--list-targets` では `in_use` として表示されません。
+
 - ポート有効化と最初の実時間 `Host` アプリ処理の正常到達を確認し、終了要求や既知の Fault がなければ `stdout` に固定行 `vector-xl-ready` を 1 度 flush します。
 - 任意オプション `--stop-on-stdin-eof`: 親プロセスが専用の `stdin` パイプ（Windows 等の管理起動ランチャーでは無名パイプ）を渡すことを前提とし、EOF に達したとき正常停止（終了コード `0`）します。POSIX では `S_ISFIFO` かつ `O_RDONLY`（`O_PATH` を除く）を検査するため読み取り専用の名前付き FIFO も受理され、`O_RDWR` / `O_PATH` の FIFO、通常ファイル、`/dev/null`、ソケット、PTY、閉じた `stdin`、書き込み端パイプ（および Windows 上の非パイプ `stdin`）はドライバー／ポートを開く前に終了コード `3` で拒否します。既に閉じたパイプはドライバー／ポートを開かずに終了コード `0` で終了します。未指定時は従来どおり `stdin` を無視します。
 - 初回のチップ状態照会が一度も受理されないまま拒否された場合、`stderr` に `vector-xl-monitor-unavailable <理由>` を 1 行だけ出力し、Fault に昇格せず運転を継続します。一度受理された後の連続失敗は従来どおり Fault（終了コード `1`）になります。

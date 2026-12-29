@@ -350,6 +350,8 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | 3 | ファイルを読めません。 |
 | 4 | 使い方の誤りです。読めない要求ファイルも。 |
 
+Linux の SocketCAN に関する補足: `connections` は現在 `down` 状態のインターフェースも選択可能（`usable: true`、`detail` に `down` を表示）として列挙しますが、`run` で実際に接続するには事前にインターフェースを起動しておく必要があります（`sudo ip link set <if> up`。[socketcan-bridge.md](socketcan-bridge.md)）。
+
 ## 関連するドキュメント
 
 | ドキュメント | 内容 |

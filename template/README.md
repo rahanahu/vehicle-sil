@@ -51,7 +51,7 @@ On Windows, run `get_tools.py`, add `tools/current/bin` to `PATH`, and run `vehi
 
 Download `vehicle-sil-template-0.14.0.zip` from the [releases page](https://github.com/rahanahu/vehicle-sil/releases) of vehicle-sil, extract it, and rename the directory to the name of your project. To manage it with Git, run `git init` there (`.gitignore` excludes `build/`, `bin/` and `tools/`).
 
-The template and the tools exist only for released versions. To copy `template/` from a repository checkout manually, extract the archive or copy with `cp -a template/. <project>/` (never `cp template/* <project>/`, which drops dotfiles such as `.gitignore` and `.agents/skills/`). That copy's `get_tools.py` has no SHA-256 of the tools (pass it with `--sha256` in step 2).
+The template and the tools exist only for released versions. To copy `template/` from a repository checkout manually, extract the release archive or copy with `cp -a template/. <project>/` (never `cp template/* <project>/`, which drops dotfiles such as `.gitignore`). Note that `.agents/skills/vehicle-sil-*` and `schema/` are packaged into the release template zip and are **not** committed under `template/` in a git clone: in a git clone, `.agents/skills/` at the repository root contains skills for developing `vehicle-sil` itself, whereas the user-facing skills live under `skills/vehicle-sil-*` and the packaged JSON Schemas come from repository-root `schema/*.json` plus `gui/protocol/dashboard.schema.json` (copy them into your project if needed, or run `get_tools.py` for schemas). A manual copy's `get_tools.py` also has no SHA-256 of the tools (pass it with `--sha256` in step 2).
 
 ## Step 2: Download the prebuilt tools
 
@@ -106,7 +106,7 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 
 | Command | What it does |
 |---|---|
-| `cmake --preset` | Downloads vehicle-sil and SIL Kit. |
+| `cmake --preset` | Downloads vehicle-sil and SIL Kit. To build against a local `vehicle-sil` repository checkout instead of fetching the tagged GitHub release (`GIT_TAG`), pass `-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=<repo>` (for example `cmake --preset linux -DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=/path/to/vehicle-sil`). |
 | `cmake --build` | Builds the 2 ECUs into `bin/`. The first build also compiles SIL Kit, which takes a few minutes. |
 | `check` | Starts each ECU with `--describe` and checks the configuration file against that output. |
 | `run` | Starts the registry and each ECU, and runs until the requested stop time (1000 ms). |
@@ -185,8 +185,8 @@ For scripts that start a run, write values before the first step, pause and step
 | `scenarios/throttle_step.yaml` | A scenario that presses the throttle and checks the engine speed and the dashboard. |
 | `simulation.dashboard.yaml` | The layout of the **Variables** screen of the GUI for `simulation.yaml`. |
 | `vehicle-sil.yaml` | Optional project-level GUI defaults (`simulation` and `paths.*` under the project root). |
-| `schema/` | JSON Schemas for the simulation, scenario, scenario-template, dashboard, run-request, project, and CAN/J1939 codec YAML (`vehicle_sil_codec: 1`; canonical JSON codecs use `schema_version: 1`) files. |
-| `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, `vehicle-sil-gui`) for AI coding agents. |
+| `schema/` | JSON Schemas for the simulation, scenario, scenario-template, dashboard, run-request, project, and CAN/J1939 codec YAML (`vehicle_sil_codec: 1`; canonical JSON codecs use `schema_version: 1`) files (packaged in the release template zip and refreshed by `get_tools.py`; in a git clone, the source files live under repository-root `schema/*.json` plus `gui/protocol/dashboard.schema.json`). |
+| `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, `vehicle-sil-gui`) for AI coding agents (packaged in the release template zip; in a git clone, these live under repository-root `skills/vehicle-sil-*`, while repository-root `.agents/skills/` is for `vehicle-sil` developers). |
 | `get_tools.py` | Downloads the tools (`vehicle_sil_launch` and the GUI) to `tools/`, maintains `tools/current`, optionally sets up `.venv` (`--setup-venv`), and checks the version and SHA-256. |
 
 Because `schema/` is there, editors that use a YAML language server offer completion and descriptions of keys, and check the format. The first line of each YAML file, `# yaml-language-server: $schema=...`, points to its schema. Write the same line in YAML files that you add.
