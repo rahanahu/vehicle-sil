@@ -1833,6 +1833,55 @@ TEST_CASE(run_recorder_generations_only_for_names_with_retained_history)
     }
 }
 
+TEST_CASE(run_recorder_added_participant_records_generations_outside_fixed_config)
+{
+    RecorderFixture fix("A", {}, /*record_events=*/true, /*record_can=*/false, [](RunPlan& plan) {
+        auto& p = plan.check.config->participants.front();
+        p.enabled = false;
+        p.role = ParticipantRole::Bridge;
+    });
+    auto& hub = fix.control.hub();
+    const auto fixed_id = hub.agent_connected(make_hello("A", "a-1"), std::make_shared<DummyLink>());
+    fix.recorder.begin(*fix.transport);
+    emit_sample(hub, fixed_id, 1, 10ms, {control::Value{std::int64_t{1}}});
+    fix.recorder.drain();
+
+    fix.recorder.add_participant("Diag");
+    hub.retain_incarnation_history("Diag");
+    CHECK(hub.expect_late_join("Diag"));
+
+    const auto diag_1 = hub.agent_connected(make_hello("Diag", "diag-1"), std::make_shared<DummyLink>());
+    emit_sample(hub, diag_1, 1, 20ms, {control::Value{std::int64_t{10}}});
+    fix.recorder.drain();
+    hub.agent_disconnected(diag_1);
+
+    CHECK(hub.expect_late_join("Diag"));
+    const auto diag_2 = hub.agent_connected(make_hello("Diag", "diag-2"), std::make_shared<DummyLink>());
+    emit_sample(hub, diag_2, 1, 50ms, {control::Value{std::int64_t{20}}});
+    hub.agent_events(diag_2, {control::Event{at(60ms), control::EventLevel::Info, "reattached"}});
+    fix.recorder.drain();
+    hub.agent_disconnected(diag_2);
+
+    hub.mark_run_ending();
+    hub.agent_disconnected(fixed_id);
+    fix.recorder.finish(*fix.controller, WatchResult{}, fix.outcome);
+
+    const auto& rec = fix.outcome.scenario.timeline_record;
+    CHECK(rec != nullptr);
+    CHECK_EQ(rec->peer_generations().size(), std::size_t{2});
+    CHECK(rec->peer_generations()[0].participant == "Diag");
+    CHECK_EQ(rec->peer_generations()[0].generation, std::uint64_t{1});
+    CHECK(rec->peer_generations()[0].first_step == std::optional<SimTime>{at(20ms)});
+    CHECK(rec->peer_generations()[0].first_step_origin == "unknown");
+    CHECK_EQ(rec->peer_generations()[0].reconnects, std::uint64_t{0});
+    CHECK(rec->peer_generations()[1].participant == "Diag");
+    CHECK_EQ(rec->peer_generations()[1].generation, std::uint64_t{2});
+    CHECK(rec->peer_generations()[1].first_step == std::optional<SimTime>{at(50ms)});
+    CHECK(rec->peer_generations()[1].first_step_origin == "unknown");
+    CHECK_EQ(rec->peer_generations()[1].reconnects, std::uint64_t{0});
+    CHECK_EQ(rec->events().size(), std::size_t{1});
+}
+
 TEST_CASE(timeline_record_initial_starts_at_zero_obey_event_limits_and_close)
 {
     const std::vector<std::string> names{"B", "A"};
