@@ -2812,21 +2812,34 @@ describe('stale sample invalidation on peer incarnation change', () => {
     offBrk();
   });
 
-  it('restores active current-generation pending owner when a stale-pin explicit enqueue supersedes unsent pendingLatest, while keeping discarded latest dead and preserving same-generation abort, silent, empty-owner invalid diagnostics, and FIFO order', async () => {
-    const rig = await h.running();
-    await rig.deliver(
-      makePeersVars([
-        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
-        { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
-      ]),
-    );
-    const low = tryGetLowClient(rig.front)!;
-    const binder = clientVariableBinder(low)!;
-    const brkVar = rig.front.variable('Brake.u');
-    const offBrk = brkVar.subscribe(() => undefined);
-    const lowBind = low.variables.bind({ peer: 'Brake', name: 'u' }, { needsValue: true });
-    await Promise.resolve();
-    await rig.turn();
+  describe('stale-pin explicit supersede of unsent pendingLatest', () => {
+    const setupPendingLatestSupersededRig = async () => {
+      const rig = await h.running();
+      await rig.deliver(
+        makePeersVars([
+          { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+          { name: 'Brake', connected: true, incarnation: 'brk-2', connection_id: 4 },
+        ]),
+      );
+      const low = tryGetLowClient(rig.front)!;
+      const binder = clientVariableBinder(low)!;
+      const brkVar = rig.front.variable('Brake.u');
+      const offBrk = brkVar.subscribe(() => undefined);
+      const lowBind = low.variables.bind({ peer: 'Brake', name: 'u' }, { needsValue: true });
+      await Promise.resolve();
+      await rig.turn();
+      return {
+        rig,
+        binder,
+        brkVar,
+        lowBind,
+        cleanup: () => {
+          rig.http.verify();
+          lowBind.close();
+          offBrk();
+        },
+      };
+    };
 
     const staleInvalidRecord = (seq: number, reason: string) => ({
       run_id: '1',
@@ -2849,122 +2862,16 @@ describe('stale sample invalidation on peer incarnation change', () => {
       },
     });
 
-    // 1. Current-gen 10 sending + unsent latest 20 -> stale-pin explicit enqueue(90):
-    //    20 is superseded/discarded (never revived/resent), while pending restores to active current-gen 10.
-    const cur10P = brkVar.enqueue(10);
-    const cur10Req = rig.http.expectOne('api/write');
-    expect(cur10Req.request.body).toEqual({
-      run_id: '1',
-      instance: 'x',
-      writes: { Brake: { u: 10 } },
-      targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
-    });
-
-    brkVar.writeLatest(20);
-    expect(rig.http.requests).toHaveLength(0);
-    expect(lowBind.state.get()).toMatchObject({ pending: 20, block: null });
-    expect(brkVar.get()).toMatchObject({ display_value: 20, pending_value: 20, writing: true });
-
-    const stale90P = brkVar
-      .enqueue(90, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
-      .catch((e: unknown) => e);
-    expect(rig.http.requests).toHaveLength(0);
-    expect(binder.pendingLatestValue({ peer: 'Brake', name: 'u' })).toBeNull();
-    expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
-    expect(brkVar.get()).toMatchObject({
-      display_value: 10,
-      pending_value: null,
-      writing: true,
-      write_phase: 'sending',
-      problem: null,
-    });
-
-    // FIFO: 10 becomes queued, stale 90 dispatches next (20 is never sent), and 10 stays shown until it applies.
-    cur10Req.flush({ run_id: '1', operation: 1, all_queued: true });
-    const q10 = await cur10P;
-    const q10Applied = q10.applied();
-
-    const stale90Req = rig.http.expectOne('api/write');
-    expect(stale90Req.request.body).toEqual({
-      run_id: '1',
-      instance: 'x',
-      writes: { Brake: { u: 90 } },
-      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
-    });
-    expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
-    expect(brkVar.get()).toMatchObject({
-      display_value: 10,
-      pending_value: null,
-      writing: true,
-      write_phase: 'queued',
-      write_status: { kind: 'queued', seq: 1, value: 10 },
-      problem: null,
-    });
-
-    stale90Req.flush(staleInvalidRecord(2, 'stale after 10'));
-    expect(await stale90P).toMatchObject({ code: 'invalid', outcome: 'refused' });
-    expect(rig.http.requests).toHaveLength(0);
-    expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
-    expect(brkVar.get()).toMatchObject({
-      display_value: 10,
-      pending_value: null,
-      writing: true,
-      write_phase: 'queued',
-      write_status: { kind: 'queued', seq: 1, value: 10 },
-      problem: null,
-    });
-
-    await rig.deliver({
+    const appliedBrakeOperation = (seq: number, appliedAtMs: number) => ({
       type: 'operation',
       run_id: '1',
-      seq: 1,
+      seq,
       state: 'applied',
       done: true,
       peers: {
         Brake: {
           state: 'applied',
-          applied_at_ms: 510,
-          late: false,
-          reason: null,
-          applied_writes: 1,
-          failed_write: null,
-        },
-      },
-    });
-    await expect(q10Applied).resolves.toMatchObject({ seq: 1, applied_at_ms: 510 });
-    expect(lowBind.state.get()).toMatchObject({ pending: null, block: 'no-value' });
-    expect(brkVar.get()).toMatchObject({
-      writing: false,
-      write_phase: 'applied',
-      write_status: { kind: 'applied', seq: 1, at_ms: 510, value: 10 },
-      problem: null,
-    });
-
-    // 2. Normal same-generation explicit supersede + abort keeps pending null.
-    const cur11P = brkVar.enqueue(11);
-    const cur11Req = rig.http.expectOne('api/write');
-    brkVar.writeLatest(21);
-    expect(lowBind.state.get().pending).toBe(21);
-
-    const sameGenAc = new AbortController();
-    const sameGenSupP = brkVar.enqueue(31, { signal: sameGenAc.signal }).catch((e: unknown) => e);
-    expect(lowBind.state.get().pending).toBeNull();
-    sameGenAc.abort();
-    expect(await sameGenSupP).toMatchObject({ code: 'aborted', outcome: 'refused' });
-    expect(lowBind.state.get().pending).toBeNull();
-
-    cur11Req.flush({ run_id: '1', operation: 3, all_queued: true });
-    await cur11P;
-    await rig.deliver({
-      type: 'operation',
-      run_id: '1',
-      seq: 3,
-      state: 'applied',
-      done: true,
-      peers: {
-        Brake: {
-          state: 'applied',
-          applied_at_ms: 520,
+          applied_at_ms: appliedAtMs,
           late: false,
           reason: null,
           applied_writes: 1,
@@ -2973,185 +2880,262 @@ describe('stale sample invalidation on peer incarnation change', () => {
       },
     });
 
-    // 3. Silent current-gen sendingOwner is NOT exposed when stale-pin enqueue supersedes unsent latest;
-    //    conversely, silent stale-pin enqueue still notifies subscribers when restoring a visible owner.
-    const silentSendingP = binder.enqueueExplicit(
-      { Brake: { u: 12 } },
-      {
-        pinnedTarget: rig.front.status.get().target,
-        checkGate: () => null,
-        silentView: true,
-      },
-    );
-    const silentSendingReq = rig.http.expectOne('api/write');
-    brkVar.writeLatest(22);
-    expect(lowBind.state.get().pending).toBe(22);
+    it('restores active current-generation pending owner on stale-pin supersede, keeps discarded latest dead, and preserves FIFO order', async () => {
+      const { rig, binder, brkVar, lowBind, cleanup } = await setupPendingLatestSupersededRig();
 
-    const staleOverSilentP = brkVar
-      .enqueue(92, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
-      .catch((e: unknown) => e);
-    expect(lowBind.state.get().pending).toBeNull();
+      // Current-gen 10 sending + unsent latest 20 -> stale-pin explicit enqueue(90):
+      // 20 is superseded/discarded (never revived/resent), while pending restores to active current-gen 10.
+      const cur10P = brkVar.enqueue(10);
+      const cur10Req = rig.http.expectOne('api/write');
+      expect(cur10Req.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 10 } },
+        targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+      });
 
-    silentSendingReq.flush({ run_id: '1', operation: 4, all_queued: true });
-    await silentSendingP;
-    const staleOverSilentReq = rig.http.expectOne('api/write');
-    staleOverSilentReq.flush(staleInvalidRecord(5, 'stale after silent'));
-    expect(await staleOverSilentP).toMatchObject({ code: 'invalid', outcome: 'refused' });
+      brkVar.writeLatest(20);
+      expect(rig.http.requests).toHaveLength(0);
+      expect(lowBind.state.get()).toMatchObject({ pending: 20, block: null });
+      expect(brkVar.get()).toMatchObject({ display_value: 20, pending_value: 20, writing: true });
 
-    const cur13P = brkVar.enqueue(13);
-    const cur13Req = rig.http.expectOne('api/write');
-    brkVar.writeLatest(23);
-    expect(lowBind.state.get().pending).toBe(23);
-    const silentStaleObserved: (number | boolean | string | null)[] = [];
-    const stopSilentStaleSub = lowBind.state.subscribe((s) => {
-      silentStaleObserved.push(s.pending);
+      const stale90P = brkVar
+        .enqueue(90, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+        .catch((e: unknown) => e);
+      expect(rig.http.requests).toHaveLength(0);
+      expect(binder.pendingLatestValue({ peer: 'Brake', name: 'u' })).toBeNull();
+      expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
+      expect(brkVar.get()).toMatchObject({
+        display_value: 10,
+        pending_value: null,
+        writing: true,
+        write_phase: 'sending',
+        problem: null,
+      });
+
+      // FIFO: 10 becomes queued, stale 90 dispatches next (20 is never sent), and 10 stays shown until it applies.
+      cur10Req.flush({ run_id: '1', operation: 1, all_queued: true });
+      const q10 = await cur10P;
+      const q10Applied = q10.applied();
+
+      const stale90Req = rig.http.expectOne('api/write');
+      expect(stale90Req.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 90 } },
+        targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+      });
+      expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
+      expect(brkVar.get()).toMatchObject({
+        display_value: 10,
+        pending_value: null,
+        writing: true,
+        write_phase: 'queued',
+        write_status: { kind: 'queued', seq: 1, value: 10 },
+        problem: null,
+      });
+
+      stale90Req.flush(staleInvalidRecord(2, 'stale after 10'));
+      expect(await stale90P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+      expect(rig.http.requests).toHaveLength(0);
+      expect(lowBind.state.get()).toMatchObject({ pending: 10, block: null });
+      expect(brkVar.get()).toMatchObject({
+        display_value: 10,
+        pending_value: null,
+        writing: true,
+        write_phase: 'queued',
+        write_status: { kind: 'queued', seq: 1, value: 10 },
+        problem: null,
+      });
+
+      await rig.deliver(appliedBrakeOperation(1, 510));
+      await expect(q10Applied).resolves.toMatchObject({ seq: 1, applied_at_ms: 510 });
+      expect(lowBind.state.get()).toMatchObject({ pending: null, block: 'no-value' });
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'applied',
+        write_status: { kind: 'applied', seq: 1, at_ms: 510, value: 10 },
+        problem: null,
+      });
+
+      cleanup();
     });
-    const silentStaleP = binder
-      .enqueueExplicit(
-        { Brake: { u: 93 } },
+
+    it('keeps pending null when a same-generation explicit enqueue supersedes unsent pendingLatest and aborts before send', async () => {
+      const { rig, brkVar, lowBind, cleanup } = await setupPendingLatestSupersededRig();
+
+      const cur11P = brkVar.enqueue(11);
+      const cur11Req = rig.http.expectOne('api/write');
+      brkVar.writeLatest(21);
+      expect(lowBind.state.get().pending).toBe(21);
+
+      const sameGenAc = new AbortController();
+      const sameGenSupP = brkVar.enqueue(31, { signal: sameGenAc.signal }).catch((e: unknown) => e);
+      expect(lowBind.state.get().pending).toBeNull();
+      sameGenAc.abort();
+      expect(await sameGenSupP).toMatchObject({ code: 'aborted', outcome: 'refused' });
+      expect(lowBind.state.get().pending).toBeNull();
+
+      cur11Req.flush({ run_id: '1', operation: 3, all_queued: true });
+      await cur11P;
+      await rig.deliver(appliedBrakeOperation(3, 520));
+
+      cleanup();
+    });
+
+    it('keeps silent current-generation sendingOwner hidden on stale-pin supersede while still notifying subscribers when silent stale-pin restores a visible owner', async () => {
+      const { rig, binder, brkVar, lowBind, cleanup } = await setupPendingLatestSupersededRig();
+
+      const silentSendingP = binder.enqueueExplicit(
+        { Brake: { u: 12 } },
         {
           pinnedTarget: rig.front.status.get().target,
-          writeOptions: { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } },
           checkGate: () => null,
           silentView: true,
         },
-      )
-      .catch((e: unknown) => e);
-    stopSilentStaleSub();
-    expect(lowBind.state.get().pending).toBe(13);
-    expect(silentStaleObserved.at(-1)).toBe(13);
+      );
+      const silentSendingReq = rig.http.expectOne('api/write');
+      brkVar.writeLatest(22);
+      expect(lowBind.state.get().pending).toBe(22);
 
-    cur13Req.flush({ run_id: '1', operation: 6, all_queued: true });
-    await cur13P;
-    const silentStaleReq = rig.http.expectOne('api/write');
-    silentStaleReq.flush(staleInvalidRecord(7, 'silent stale'));
-    const silentStaleErr = await silentStaleP;
-    expect(silentStaleErr).toBeInstanceOf(WriteError);
-    expect(silentStaleErr).toMatchObject({
-      kind: 'failed',
-      code: 'invalid',
-      message: 'the write (operation 7) was not applied: Brake: invalid (silent stale)',
-      operation: {
-        run_id: '1',
-        seq: 7,
-        state: 'invalid',
-        done: true,
-        peers: {
-          Brake: {
-            state: 'invalid',
-            reason: 'silent stale',
-            applied_writes: 0,
+      const staleOverSilentP = brkVar
+        .enqueue(92, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+        .catch((e: unknown) => e);
+      expect(lowBind.state.get().pending).toBeNull();
+
+      silentSendingReq.flush({ run_id: '1', operation: 4, all_queued: true });
+      await silentSendingP;
+      const staleOverSilentReq = rig.http.expectOne('api/write');
+      staleOverSilentReq.flush(staleInvalidRecord(5, 'stale after silent'));
+      expect(await staleOverSilentP).toMatchObject({ code: 'invalid', outcome: 'refused' });
+
+      const cur13P = brkVar.enqueue(13);
+      const cur13Req = rig.http.expectOne('api/write');
+      brkVar.writeLatest(23);
+      expect(lowBind.state.get().pending).toBe(23);
+      const silentStaleObserved: (number | boolean | string | null)[] = [];
+      const stopSilentStaleSub = lowBind.state.subscribe((s) => {
+        silentStaleObserved.push(s.pending);
+      });
+      const silentStaleP = binder
+        .enqueueExplicit(
+          { Brake: { u: 93 } },
+          {
+            pinnedTarget: rig.front.status.get().target,
+            writeOptions: { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } },
+            checkGate: () => null,
+            silentView: true,
+          },
+        )
+        .catch((e: unknown) => e);
+      stopSilentStaleSub();
+      expect(lowBind.state.get().pending).toBe(13);
+      expect(silentStaleObserved.at(-1)).toBe(13);
+
+      cur13Req.flush({ run_id: '1', operation: 6, all_queued: true });
+      await cur13P;
+      const silentStaleReq = rig.http.expectOne('api/write');
+      silentStaleReq.flush(staleInvalidRecord(7, 'silent stale'));
+      const silentStaleErr = await silentStaleP;
+      expect(silentStaleErr).toBeInstanceOf(WriteError);
+      expect(silentStaleErr).toMatchObject({
+        kind: 'failed',
+        code: 'invalid',
+        message: 'the write (operation 7) was not applied: Brake: invalid (silent stale)',
+        operation: {
+          run_id: '1',
+          seq: 7,
+          state: 'invalid',
+          done: true,
+          peers: {
+            Brake: {
+              state: 'invalid',
+              reason: 'silent stale',
+              applied_writes: 0,
+            },
           },
         },
-      },
-    });
-    expect((silentStaleErr as WriteError).phase).toBe('not-applied');
-    await rig.deliver({
-      type: 'operation',
-      run_id: '1',
-      seq: 6,
-      state: 'applied',
-      done: true,
-      peers: {
-        Brake: {
-          state: 'applied',
-          applied_at_ms: 530,
-          late: false,
-          reason: null,
-          applied_writes: 1,
-          failed_write: null,
-        },
-      },
+      });
+      expect((silentStaleErr as WriteError).phase).toBe('not-applied');
+      await rig.deliver(appliedBrakeOperation(6, 530));
+
+      cleanup();
     });
 
-    // 4. Empty current generation (no active current-gen owner): old-pin sending + unsent latest 24 ->
-    //    old-pin enqueue(94) clears pending to null, discards 24, surfaces stale invalid diagnostics in order,
-    //    and next normal current-gen write succeeds cleanly.
-    await rig.deliver(
-      makePeersVars([
-        { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
-        { name: 'Brake', connected: true, incarnation: 'brk-3', connection_id: 5 },
-      ]),
-    );
-    const emptyStale1P = brkVar
-      .enqueue(94, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
-      .catch((e: unknown) => e);
-    const emptyStale1Req = rig.http.expectOne('api/write');
+    it('clears pending on empty current generation when stale-pin supersedes unsent latest, surfaces stale invalid diagnostics in order, and allows the next normal write', async () => {
+      const { rig, binder, brkVar, lowBind, cleanup } = await setupPendingLatestSupersededRig();
 
-    brkVar.writeLatest(24);
-    expect(lowBind.state.get()).toMatchObject({ pending: 24, block: null });
+      // Empty current generation (no active current-gen owner): old-pin sending + unsent latest 24 ->
+      // old-pin enqueue(95) clears pending to null, discards 24, surfaces stale invalid diagnostics in order,
+      // and next normal current-gen write succeeds cleanly.
+      await rig.deliver(
+        makePeersVars([
+          { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+          { name: 'Brake', connected: true, incarnation: 'brk-3', connection_id: 5 },
+        ]),
+      );
+      const emptyStale1P = brkVar
+        .enqueue(94, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+        .catch((e: unknown) => e);
+      const emptyStale1Req = rig.http.expectOne('api/write');
 
-    const emptyStale2P = brkVar
-      .enqueue(95, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
-      .catch((e: unknown) => e);
-    expect(binder.pendingLatestValue({ peer: 'Brake', name: 'u' })).toBeNull();
-    expect(lowBind.state.get()).toMatchObject({ pending: null, block: 'no-value' });
+      brkVar.writeLatest(24);
+      expect(lowBind.state.get()).toMatchObject({ pending: 24, block: null });
 
-    emptyStale1Req.flush(staleInvalidRecord(8, 'empty stale 1'));
-    expect(await emptyStale1P).toMatchObject({ code: 'invalid', outcome: 'refused' });
-    expect(brkVar.get()).toMatchObject({
-      writing: false,
-      write_phase: 'not-applied',
-      write_status: { kind: 'failed', code: 'invalid', seq: 8, phase: 'not-applied' },
-      problem: { code: 'invalid', message: 'empty stale 1' },
-    });
+      const emptyStale2P = brkVar
+        .enqueue(95, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+        .catch((e: unknown) => e);
+      expect(binder.pendingLatestValue({ peer: 'Brake', name: 'u' })).toBeNull();
+      expect(lowBind.state.get()).toMatchObject({ pending: null, block: 'no-value' });
 
-    const emptyStale2Req = rig.http.expectOne('api/write');
-    expect(emptyStale2Req.request.body).toEqual({
-      run_id: '1',
-      instance: 'x',
-      writes: { Brake: { u: 95 } },
-      targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
-    });
-    emptyStale2Req.flush(staleInvalidRecord(9, 'empty stale 2'));
-    expect(await emptyStale2P).toMatchObject({ code: 'invalid', outcome: 'refused' });
-    expect(brkVar.get()).toMatchObject({
-      writing: false,
-      write_phase: 'not-applied',
-      write_status: { kind: 'failed', code: 'invalid', seq: 9, phase: 'not-applied' },
-      problem: { code: 'invalid', message: 'empty stale 2' },
-    });
+      emptyStale1Req.flush(staleInvalidRecord(8, 'empty stale 1'));
+      expect(await emptyStale1P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'not-applied',
+        write_status: { kind: 'failed', code: 'invalid', seq: 8, phase: 'not-applied' },
+        problem: { code: 'invalid', message: 'empty stale 1' },
+      });
 
-    // Next normal current-gen write on brk-3 works cleanly and clears the stale diagnostic.
-    const nextNormalP = brkVar.enqueue(30);
-    const nextNormalReq = rig.http.expectOne('api/write');
-    expect(nextNormalReq.request.body).toEqual({
-      run_id: '1',
-      instance: 'x',
-      writes: { Brake: { u: 30 } },
-      targets: { Brake: { incarnation: 'brk-3', connection_id: 5 } },
-    });
-    nextNormalReq.flush({ run_id: '1', operation: 10, all_queued: true });
-    const q30 = await nextNormalP;
-    const q30Applied = q30.applied();
-    await rig.deliver({
-      type: 'operation',
-      run_id: '1',
-      seq: 10,
-      state: 'applied',
-      done: true,
-      peers: {
-        Brake: {
-          state: 'applied',
-          applied_at_ms: 540,
-          late: false,
-          reason: null,
-          applied_writes: 1,
-          failed_write: null,
-        },
-      },
-    });
-    await expect(q30Applied).resolves.toMatchObject({ seq: 10, applied_at_ms: 540 });
-    expect(brkVar.get()).toMatchObject({
-      writing: false,
-      write_phase: 'applied',
-      write_status: { kind: 'applied', seq: 10, at_ms: 540, value: 30 },
-      problem: null,
-    });
+      const emptyStale2Req = rig.http.expectOne('api/write');
+      expect(emptyStale2Req.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 95 } },
+        targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+      });
+      emptyStale2Req.flush(staleInvalidRecord(9, 'empty stale 2'));
+      expect(await emptyStale2P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'not-applied',
+        write_status: { kind: 'failed', code: 'invalid', seq: 9, phase: 'not-applied' },
+        problem: { code: 'invalid', message: 'empty stale 2' },
+      });
 
-    rig.http.verify();
-    lowBind.close();
-    offBrk();
+      // Next normal current-gen write on brk-3 works cleanly and clears the stale diagnostic.
+      const nextNormalP = brkVar.enqueue(30);
+      const nextNormalReq = rig.http.expectOne('api/write');
+      expect(nextNormalReq.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 30 } },
+        targets: { Brake: { incarnation: 'brk-3', connection_id: 5 } },
+      });
+      nextNormalReq.flush({ run_id: '1', operation: 10, all_queued: true });
+      const q30 = await nextNormalP;
+      const q30Applied = q30.applied();
+      await rig.deliver(appliedBrakeOperation(10, 540));
+      await expect(q30Applied).resolves.toMatchObject({ seq: 10, applied_at_ms: 540 });
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'applied',
+        write_status: { kind: 'applied', seq: 10, at_ms: 540, value: 30 },
+        problem: null,
+      });
+
+      cleanup();
+    });
   });
 });
 
