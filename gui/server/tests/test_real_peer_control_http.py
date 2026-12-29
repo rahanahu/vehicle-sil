@@ -1438,3 +1438,76 @@ def test_real_launcher_peer_control_lifecycle_and_scenario_exclusion(tmp_path: P
             await ws.close()
 
         run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER), env=env)
+
+
+def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path) -> None:
+    """Use the real GUI routes, launcher, registry and autonomous CAN test ECUs."""
+    from conftest import until_async
+
+    if not LAUNCHER:
+        pytest.skip("requires a Control Server launcher")
+    ecu = Path(LAUNCHER).resolve().parents[2] / "tests/launch/vehicle_sil_launch_test_ecu"
+    if os.name == "nt":
+        ecu = ecu.with_suffix(".exe")
+    if not ecu.is_file():
+        pytest.skip("requires vehicle_sil_launch_test_ecu")
+    root = tmp_path / "configs"
+    root.mkdir()
+    command = json.dumps([str(ecu)])
+    (root / "simulation.yaml").write_text(
+        "vehicle_sil_simulation: 3\nnetworks:\n  - name: CAN0\n    kind: can\n"
+        f"participants:\n  - name: B\n    command: {command}\n", encoding="utf-8",
+    )
+    (root / "B.behaviour").write_text("pid\ntalk CAN0\nhear-count CAN0\nstep-variables\n", encoding="utf-8")
+    (root / "Diag.behaviour").write_text("pid\ntalk Port\nhear-count Port\nstep-variables\n", encoding="utf-8")
+    path = root / "peer.yaml"
+    path.write_text(f"vehicle_sil_peer: 1\nname: Diag\ncommand: {command}\n", encoding="utf-8")
+
+    async def talk(c: Client) -> None:
+        body = b'{"file":"simulation.yaml"}'.ljust(65536)
+        assert (await c.post("api/run", raw=body + b" "))[0] == 413
+        status, run = await c.post("api/run", raw=body)
+        assert status == 200, run
+        target = {"instance": run["instance"]}
+        prefix = f"api/runs/{run['run_id']}/peers/"
+
+        async def connected(names: set[str]) -> bool:
+            _, reply = await c.get("api/session")
+            session = reply["session"]
+            assert session["id"] == run["run_id"]
+            return {p["name"] for p in session["variables"]["peers"] if p["connected"]} == names
+
+        async def post(op, **fields):
+            st, result = await c.post(prefix + op, target | fields)
+            assert st == 200, (op, result)
+            assert result["run_id"] == run["run_id"] and result["instance"] == run["instance"]
+            return result
+
+        assert await until_async(lambda: connected({"B"}))
+        original = await c.targets(["B"])
+        pid = (root / "B.pid").read_bytes()
+        old = None
+        for saved in (False, True):
+            definition, = (await post("definitions"))["definitions"]
+            assert definition["file"] == path.name and definition["saved"] is saved
+            selection = await post("prepare", definition_id=definition["definition_id"], sha256=definition["sha256"])
+            assert selection["ports"] == {"Port": ["CAN0"]} and selection["peer"] == "Diag"
+            assert await connected({"B"})
+            attach = {"selection_id": selection["selection_id"], "assignments": {"Port": "CAN0"}}
+            joined = await post("attach", **attach)
+            assert await until_async(lambda: connected({"B", "Diag"}))
+            current = {k: joined[k] for k in ("peer", "incarnation", "connection_id")}
+            if old:
+                assert current["connection_id"] > old["connection_id"] and current["incarnation"] != old["incarnation"]
+                assert (await c.post(prefix + "stop", target | {"target": old}))[0] == 409
+                assert await connected({"B", "Diag"})
+            await post("stop", target=current)
+            assert await until_async(lambda: connected({"B"}))
+            assert (await c.post(prefix + "attach", target | attach))[0] == 409
+            assert await c.targets(["B"]) == original and (root / "B.pid").read_bytes() == pid
+            old = current
+            if not saved:
+                path.unlink()
+        assert (await c.post("api/stop-session", target | {"run_id": run["run_id"]}))[0] == 200
+
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))

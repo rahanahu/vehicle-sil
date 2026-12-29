@@ -553,7 +553,7 @@ def test_connection_target_in_use_by_integer_pids_and_openapi_schema() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 38
+    assert len(specs) == 41
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -1213,6 +1213,17 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 None,
             ],
         },
+        ("POST", "/api/runs/{run_id}/peers/definitions"): {
+            "instance": "i", "run_id": "1", "definitions": [
+                {"definition_id": "id", "file": "peer.yaml", "sha256": "a" * 64, "saved": False, "peer": None},
+            ],
+        },
+        ("POST", "/api/runs/{run_id}/peers/prepare"): {
+            "instance": "i", "run_id": "1", "peer": "Diag", "selection_id": "s", "ports": {"Port": ["CAN0"]},
+        },
+        ("POST", "/api/runs/{run_id}/peers/attach"): {
+            "instance": "i", "run_id": "1", "peer": "Diag", "connection_id": 5, "incarnation": "inc",
+        },
         ("POST", "/api/runs/{run_id}/peers/start"): {
             "instance": "0123456789abcdef",
             "run_id": "1",
@@ -1368,6 +1379,13 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
                 ],
                 "max_signals": 8,
             },
+        ],
+        ("POST", "/api/runs/{run_id}/peers/definitions"): [{"instance": "i"}],
+        ("POST", "/api/runs/{run_id}/peers/prepare"): [
+            {"instance": "i", "definition_id": "id", "sha256": "a" * 64},
+        ],
+        ("POST", "/api/runs/{run_id}/peers/attach"): [
+            {"instance": "i", "selection_id": "s", "assignments": {"Port": "CAN0"}},
         ],
         ("POST", "/api/runs/{run_id}/peers/start"): [
             {"instance": "0123456789abcdef", "peer": "Engine"},

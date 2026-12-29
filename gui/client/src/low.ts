@@ -139,3 +139,10 @@ export type {
 } from './can';
 
 export type { Readable, SubscribeOptions } from './values';
+
+export { diagnosticPeers } from './diagnostic-peers';
+export type {
+  DiagnosticDefinition,
+  DiagnosticPreparation,
+  DiagnosticTarget,
+} from './diagnostic-peers';

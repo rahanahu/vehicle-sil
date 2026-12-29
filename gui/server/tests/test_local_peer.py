@@ -33,8 +33,8 @@ def selection(tmp_path: Path):
     source._grpc = grpc
     run = Run(SimpleNamespace(id="screen-id"), SimpleNamespace(run_id="launcher-run"),
               SimpleNamespace(source=source, closed=False), token="test-token")
-    ping = pb.PingReply(run="launcher-run", features=["peer-control-v1", "local-peer-start-v1"])
-    args = dict(approved=version, file=path.name, sha256=version.sha256, peer="diagnostic",
+    ping = pb.PingReply(run="launcher-run", features=["peer-control-v1", "local-peer-start-v1", "local-peer-prepare-v1"])
+    args = dict(selection_id="picked", approved=version, file=path.name, sha256=version.sha256, peer="diagnostic",
                 assignments={"can0": "vehicle"}, initial_inputs=[], timeout_ms=500)
     return run, source, ping, args
 
@@ -44,6 +44,7 @@ def test_local_start_pins_the_explicit_definition_on_each_request(selection):
     first = build_local_peer_start(run, source, ping, **args)
     wire = source._pb.StartPeerRequest.FromString(first.SerializeToString())
     assert wire.peer == "" and wire.timeout_ms == 500
+    assert wire.local_definition.selection_id == "picked"
     assert wire.local_definition.peer == "diagnostic"
     assert wire.local_definition.resolved_path == _canonical_inputs_path(args["approved"].resolved_path)
     assert wire.local_definition.sha256 == args["sha256"]
@@ -96,6 +97,7 @@ def test_restart_rechecks_the_source_credentials_run_and_capabilities(selection,
     for run_id, features, code in (
         (run.session.id, ping.features, "run-changed"),
         (ping.run, [], "launcher-unsupported"),
+        (ping.run, ["peer-control-v1", "local-peer-start-v1"], "launcher-unsupported"),
         (ping.run, ["peer-control-v1"], "launcher-unsupported"),
         (ping.run, ["local-peer-start-v1"], "launcher-unsupported"),
     ):
@@ -126,7 +128,7 @@ def test_ping_is_bound_to_the_original_selection_and_checked_again_before_start(
     run.variables.peers = {}
     manager = RunManager(instance="screen", launcher=Mock(), configs=Mock(), runtime=Mock(), source_factory=Mock())
     manager.current = run
-    local = LocalPeerSelection(args["approved"], args["file"], args["sha256"], args["assignments"])
+    local = LocalPeerSelection(args["approved"], args["file"], args["sha256"], args["assignments"], "picked")
     req = PeerStartRequest(instance="screen", peer="diagnostic", initial_inputs={"rpm": 17})
     ping_call = source._stub.Ping.future
     start_call = source._stub.StartPeer.future
@@ -234,3 +236,75 @@ def test_ping_is_bound_to_the_original_selection_and_checked_again_before_start(
     assert asyncio.run(manager.start_peer("screen-id", req))["connection_id"] == 7
     registered = start_call.call_args.args[0]
     assert registered.peer == req.peer and not registered.HasField("local_definition")
+
+
+def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(selection, tmp_path):
+    from vehicle_sil_gui.contracts.requests import PeerAttachRequest, PeerDefinitionsRequest, PeerPrepareRequest
+
+    run, source, ping, args = selection
+    resident = _Resident("sim.yaml", Mock(returncode=None), None, run.token)
+    resident.proc.stdin.is_closing.return_value = False
+    resident.hello = {"vehicle_sil_events": 4, "launcher": "child", "features": ["gui-operator-v1"]}
+    resident.execution_status = {"instance": "child", "status_rev": 1, "launcher_state": "running"}
+    resident.status_rev = 1
+    run.handle = ServeRunHandle(resident, command_id=1, on_finished=Mock())
+    run.handle._run_id = ping.run
+    resident.current_run = run.handle
+    run.session = SimpleNamespace(id="screen-id", staged=False, discarded=False, phase="running",
+                                  state="running", launcher_running=True, stop="none", result=None,
+                                  launcher_state=None, scenario=None)
+    run.variables.state = READY
+    run.variables.kept_inputs_snapshot = lambda: {}
+    run.variables.peers = {}
+    config = ConfigService(tmp_path, Launcher(tmp_path / "unused"))
+    manager = RunManager(instance="screen", launcher=Mock(), configs=config, runtime=Mock(), source_factory=Mock())
+    manager.current = run
+    path = tmp_path / "peer.yaml"
+    path.write_text("vehicle_sil_peer: 1\n", encoding="utf-8")
+    (tmp_path / ".hidden.yaml").write_text("vehicle_sil_peer: 1\n", encoding="utf-8")
+
+    def completed(message):
+        f = Future()
+        f.set_result(message)
+        return f
+
+    def call(model, **kwargs):
+        return asyncio.run(manager.local_peer("screen-id", model(instance="screen", **kwargs)))
+
+    source._stub.Ping.future.side_effect = lambda *a, **kw: completed(ping)
+    discovery = source._stub.PreparePeer.future
+    start = source._stub.StartPeer.future
+    reply = source._pb.PreparePeerReply(peer="Diag", selection_id="first")
+    reply.ports.add(executable_port="Port", candidate_buses=["CAN0"])
+    discovery.side_effect = lambda *a, **kw: completed(reply)
+    start.return_value = completed(source._pb.StartPeerReply(peer="Diag", connection_id=2, incarnation="test"))
+    first, = call(PeerDefinitionsRequest)["definitions"]
+    assert first["file"] == "peer.yaml" and not first["saved"]
+    discovery.assert_not_called()
+    path.write_text("vehicle_sil_peer: 1\n# changed", encoding="utf-8")
+    with pytest.raises(Refused, match="select"):
+        call(PeerPrepareRequest, definition_id=first["definition_id"], sha256=first["sha256"])
+    discovery.assert_not_called()
+    current, = call(PeerDefinitionsRequest)["definitions"]
+    request = {key: current[key] for key in ("definition_id", "sha256")}
+    assert call(PeerPrepareRequest, **request)["ports"] == {"Port": ["CAN0"]}
+    assert not run.local_peers.saved
+    with pytest.raises(Refused):
+        call(PeerAttachRequest, selection_id="first", assignments={"Port": "unknown"})
+    start.assert_not_called()
+    reply.selection_id = "second"
+    call(PeerPrepareRequest, **request)
+    attach = dict(selection_id="second", assignments={"Port": "CAN0"})
+    assert call(PeerAttachRequest, **attach)["peer"] == "Diag"
+    with pytest.raises(Refused):
+        call(PeerAttachRequest, **attach)
+    start.assert_called_once()
+    assert start.call_args.args[0].local_definition.selection_id == "second"
+    path.unlink()
+    saved, = call(PeerDefinitionsRequest)["definitions"]
+    assert saved["saved"] and saved["sha256"] == current["sha256"]
+    with pytest.raises(Refused):
+        call(PeerPrepareRequest, **request)
+    call(PeerPrepareRequest, definition_id=saved["definition_id"], sha256=saved["sha256"])
+    assert discovery.call_args.args[0].saved
+    start.assert_called_once()

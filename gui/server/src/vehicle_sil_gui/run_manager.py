@@ -28,7 +28,8 @@ from vehicle_sil_control.can_log import CanLogError
 from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
-from ._local_peer import LocalPeerSelection, start_local_peer
+from ._local_peer import LocalPeers, LocalPeerSelection, start_local_peer
+from .contracts.requests import PeerDefinitionsRequest
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
 from .can_export import (
     CanExportStore,
@@ -1890,6 +1891,12 @@ class RunManager:
                     {"mutated": False, "peer": req.peer, "name": var_name},
                 )
         return resolved
+
+    async def local_peer(self, run_id: str, req: PeerDefinitionsRequest) -> dict:
+        run, source = self._resolve_peer_control_run(run_id, req.instance, "start_peer")
+        if run.local_peers is None:
+            run.local_peers = LocalPeers()
+        return await run.local_peers.handle(self, run, source, self._configs, run_id, req)
 
     async def start_peer(
         self, run_id: str, req: PeerStartRequest, *, local: LocalPeerSelection | None = None,

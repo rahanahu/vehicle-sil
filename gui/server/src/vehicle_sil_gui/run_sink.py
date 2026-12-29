@@ -21,6 +21,7 @@ from .variables import Variables
 
 if TYPE_CHECKING:
     from .xl_launch import XlBridgePlan
+    from ._local_peer import LocalPeers
 
 MAX_LINE = 16 * 1024 * 1024  # one line of the launcher's events (a check with many variables is long)
 
@@ -44,6 +45,7 @@ class Run:
     recording: Recording = field(default_factory=Recording)  # the applied writes made through this server
     timeline: Path | None = None  # the file the launcher writes the scenario's timeline to (--timeline)
     preflight_timing: dict = field(default_factory=dict)
+    local_peers: LocalPeers | None = None
     xl_plan: XlBridgePlan | None = None  # reserved XL channels awaiting this handle's final result report
 
     @property
