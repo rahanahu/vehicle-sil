@@ -182,6 +182,8 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `wait_until` | `wait_until: { <variable>: <condition>, ... }` | Waits until the condition holds. |
 | `expect` | `expect: { <variable>: <condition>, ... }` | Checks that the condition holds at the step's time. |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | Watches a CAN network for a matching J1939 or raw CAN message (and optional decoded signal expectations) within `within_ms`. See [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can). |
+| `start` | `start: <ecu>` | Starts a registered inactive SIL ECU in a static scenario (literal ECU name only; validated by `check`, execution not yet available). |
+| `stop` | `stop: <ecu>` | Stops a running SIL ECU in a static scenario (literal ECU name only; validated by `check`, execution not yet available). |
 | `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | Runs fixed-duration branches from the same start time (see [Fixed-time parallel branches (`parallel`)](#fixed-time-parallel-branches-parallel)). |
 | `template` | `template: <path>` | Expands the steps of a scenario template file (`vehicle_sil_scenario_template: 2`). See [Step templates](#step-templates-template-vehicle_sil_scenario_template). |
 

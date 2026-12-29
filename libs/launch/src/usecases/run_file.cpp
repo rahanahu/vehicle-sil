@@ -551,7 +551,9 @@ void execute_planned_run(runner::RunPlan plan,
         // scenario's result and the record its engine filled); the Runner only writes the text
         // to the file it opened before anything started. The file has the scenario's findings
         // of the check and of the run.
-        const scenario::ScenarioCatalog catalog = scenario::scenario_catalog(report.check);
+        const bool lifecycle_catalog =
+            runner.plan().scenario() != nullptr && runner.plan().scenario()->has_peer_actions;
+        const scenario::ScenarioCatalog catalog = scenario::scenario_catalog(report.check, lifecycle_catalog);
         TimelineInput input;
         input.file = report.check.file;
         input.variant = runner.plan().config().variant;
@@ -692,7 +694,35 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     }
     // The controls get the time lock as soon as the configuration has been read, before any
     // --describe: the time commands that came until then wait for it, and are decided there.
-    report.check = check_file(request, check, [&controls](const config::TimeLock& lock) { controls.set_time_lock(lock); });
+    std::vector<detail::PreparedIndividualPeer> starts;
+    report.check = detail::check_file_with_starts(
+        request, check, [&controls](const config::TimeLock& lock) { controls.set_time_lock(lock); }, &starts);
+    if (report.check.passed() && report.check.scenario && report.check.scenario->scenario &&
+        report.check.scenario->scenario->has_peer_actions)
+    {
+        const scenario::Scenario& sc = *report.check.scenario->scenario;
+        const auto first = std::ranges::find_if(sc.steps, [](const scenario::ScenarioStep& step) {
+            return step.kind == scenario::StepKind::Start || step.kind == scenario::StepKind::Stop;
+        });
+        config::Finding refusal;
+        refusal.severity = config::Severity::Error;
+        refusal.code = "scenario-peer";
+        refusal.message = "scenario peer actions (start/stop) execution is not yet available";
+        if (first != sc.steps.end())
+        {
+            refusal.line = first->line;
+            refusal.participant = first->ecu;
+            refusal.detail = config::format_call_stack_text(first->call_stack);
+            refusal.file = first->file.empty() ? report.check.scenario->file : first->file;
+            refusal.call_stack = first->call_stack;
+        }
+        else
+        {
+            refusal.file = report.check.scenario->file;
+        }
+        report.check.findings.push_back(std::move(refusal));
+        config::sort_findings(report.check.findings);
+    }
     event([&report](RunEventSink& e) { e.check(report.check); });
     const auto maybe_write_control_metrics = [&request, &report]() {
         if (request.host.control_metrics.empty() || report.check.usage)

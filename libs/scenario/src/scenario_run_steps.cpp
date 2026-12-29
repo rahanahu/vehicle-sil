@@ -657,6 +657,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
     }
     switch (step.kind)
     {
+    case StepKind::Start:
+    case StepKind::Stop:
+        fail(index, time, "scenario-peer", "peer actions must be sequential");
+        return;
     case StepKind::Set:
     {
         // Group writes by the ECU step that applies them so writes for strictly-future ECU steps

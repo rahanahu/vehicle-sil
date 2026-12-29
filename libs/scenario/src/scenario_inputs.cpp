@@ -15,6 +15,10 @@ void Reader::note_base(StepReadState& state, std::size_t variable, double value,
 void Reader::note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time)
 {
     const std::size_t index = scenario_.steps.size(); // (it is pushed after this)
+    if (step.kind == StepKind::Stop)
+    {
+        input_flow_.flow.push_back(InputFlowEntry{index});
+    }
     for (const InputBase& base : state.bases)
     {
         input_flow_.flow.push_back(InputFlowEntry{index, base, std::nullopt});
@@ -81,6 +85,17 @@ void Reader::check_wide_set_inheritance()
         const ScenarioStep& step = scenario_.steps[idx];
         if (!step.skipped.empty())
         {
+            continue;
+        }
+        if (step.kind == StepKind::Stop && !step.ecu.empty())
+        {
+            for (std::size_t v = 0; v < wide_set.size(); ++v)
+            {
+                if (owner_of(v) == step.ecu)
+                {
+                    wide_set[v] = false;
+                }
+            }
             continue;
         }
         for (const ScenarioWrite& w : step.writes)
@@ -170,7 +185,18 @@ void Reader::check_dithers()
     for (const std::size_t fi : flowOrder)
     {
         const InputFlowEntry& flow = input_flow_.flow[fi];
-        if (flow.value)
+        const ScenarioStep& step = scenario_.steps[flow.step];
+        if (step.kind == StepKind::Stop)
+        {
+            if (!step.ecu.empty())
+            {
+                const auto belongs = [&](const auto& entry) { return owner_of(entry.first) == step.ecu; };
+                std::erase_if(on, belongs);
+                std::erase_if(left, belongs);
+                std::erase_if(valued, belongs);
+            }
+        }
+        else if (flow.value)
         {
             const InputBase& base = *flow.value;
             if (const auto at = valued.find(base.variable); at == valued.end() || at->second != flow.step)
@@ -311,15 +337,56 @@ void Reader::check_dithers()
                    owner_of(dither.variable), {}, format_call_stack_text(dither.call_stack), dither.call_stack);
         }
     }
+    std::set<std::string> stopped_before;
+    std::set<std::size_t> placed_before_stop;
+    for (const std::size_t idx : stepOrder)
+    {
+        const ScenarioStep& step = scenario_.steps[idx];
+        if (!step.skipped.empty())
+        {
+            continue;
+        }
+        if (step.kind == StepKind::Stop)
+        {
+            if (!step.ecu.empty())
+            {
+                stopped_before.insert(step.ecu);
+            }
+            continue;
+        }
+        for (const ScenarioWrite& w : step.writes)
+        {
+            if (!stopped_before.contains(owner_of(w.variable)))
+            {
+                placed_before_stop.insert(w.variable);
+            }
+        }
+        for (const ScenarioMotion& m : step.motions)
+        {
+            if (!stopped_before.contains(owner_of(m.variable)))
+            {
+                placed_before_stop.insert(m.variable);
+            }
+        }
+    }
     for (const ScenarioOverlay& input : scenario_.inputs)
     {
-        if (input_flow_.placed.count(input.variable) == 0)
+        if (placed_before_stop.count(input.variable) == 0)
         {
             const std::string& name = scenario_.variables[input.variable].text;
+            const bool placed_after_stop =
+                stopped_before.contains(owner_of(input.variable)) && input_flow_.placed.count(input.variable) > 0;
             add_at(config::Severity::Warning, "scenario-dither-unused", input.file, input.line,
-                   "the dither of " + name + " is never written: no step that runs puts a value on " + name +
-                       " (set, ramp or wave), and a dither is added to what the steps put; add a set of " + name +
-                       ", or remove the entry",
+                   placed_after_stop
+                       ? "the dither of " + name +
+                             " is never written before its ECU is stopped: no step before stop puts a value on " +
+                             name +
+                             " (set, ramp or wave), and a dither declared in inputs ends when its ECU stops; add a "
+                             "set of " +
+                             name + " before stop, or set a dither after start"
+                       : "the dither of " + name + " is never written: no step that runs puts a value on " + name +
+                             " (set, ramp or wave), and a dither is added to what the steps put; add a set of " + name +
+                             ", or remove the entry",
                    owner_of(input.variable));
         }
     }

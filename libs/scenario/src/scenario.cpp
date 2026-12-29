@@ -242,6 +242,90 @@ void Reader::read()
         input_flow_.declared = input_flow_.dithers.size(); // (the steps' dithers come after those of "inputs")
         collect_cli_string_params(decl.steps_node);
         read_steps(*decl.steps_node);
+        if (scenario_.has_peer_actions)
+        {
+            std::set<std::string> stopped;
+            for (const CatalogParticipant& peer : catalog_)
+            {
+                if (peer.initially_stopped)
+                {
+                    stopped.insert(peer.name);
+                }
+            }
+            const auto check_stopped = [&](std::size_t v, const std::string& file, std::size_t line,
+                                           const std::vector<SourceFrame>& call_stack,
+                                           std::set<std::size_t>* reported_in_step) {
+                if (reported_in_step != nullptr && !reported_in_step->insert(v).second)
+                {
+                    return;
+                }
+                const ScenarioVariable& variable = scenario_.variables[v];
+                const std::string& participant = scenario_.participants[variable.participant].name;
+                if (stopped.contains(participant))
+                {
+                    add_at(config::Severity::Error, "scenario-peer", file, line,
+                           "cannot access " + variable.text + " while its ECU is stopped", participant, {},
+                           format_call_stack_text(call_stack), call_stack);
+                }
+            };
+            for (const ScenarioOverlay& input : scenario_.inputs)
+            {
+                check_stopped(input.variable, input.file, input.line, input.call_stack, nullptr);
+            }
+            for (const std::size_t index : scenario_.execution_step_order())
+            {
+                const ScenarioStep& step = scenario_.steps[index];
+                if (!step.skipped.empty())
+                {
+                    continue;
+                }
+                if (step.kind == StepKind::Stop)
+                {
+                    if (!step.ecu.empty())
+                    {
+                        stopped.insert(step.ecu);
+                    }
+                    continue;
+                }
+                if (step.kind == StepKind::Start)
+                {
+                    if (!step.ecu.empty())
+                    {
+                        stopped.erase(step.ecu);
+                    }
+                    continue;
+                }
+                std::set<std::size_t> reported_in_step;
+                for (const ScenarioWrite& write : step.writes)
+                {
+                    check_stopped(write.variable, step.file, write.line > 0 ? write.line : step.line, step.call_stack,
+                                  &reported_in_step);
+                }
+                for (const ScenarioMotion& motion : step.motions)
+                {
+                    check_stopped(motion.variable, step.file, motion.line > 0 ? motion.line : step.line, step.call_stack,
+                                  &reported_in_step);
+                }
+                for (const ScenarioOverlay& overlay : step.overlays)
+                {
+                    check_stopped(overlay.variable, step.file, overlay.line > 0 ? overlay.line : step.line,
+                                  step.call_stack, &reported_in_step);
+                }
+                for (const ScenarioCondition& condition : step.conditions)
+                {
+                    const std::size_t cond_line = condition.line > 0 ? condition.line : step.line;
+                    check_stopped(condition.variable, step.file, cond_line, step.call_stack, &reported_in_step);
+                    for (const ScenarioComparison& comparison : condition.all)
+                    {
+                        if (comparison.rhs_variable)
+                        {
+                            check_stopped(*comparison.rhs_variable, step.file, cond_line, step.call_stack,
+                                          &reported_in_step);
+                        }
+                    }
+                }
+            }
+        }
         if (scenario_.end_ms && *scenario_.end_ms < timeline_.min_end_ms)
         {
             error_at("scenario-time", *decl.end_ms_node,
@@ -1318,6 +1402,8 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                     : action == "dither"     ? StepKind::Dither
                     : action == "expect"     ? StepKind::Expect
                     : action == "expect_can" ? StepKind::ExpectCan
+                    : action == "start"      ? StepKind::Start
+                    : action == "stop"       ? StepKind::Stop
                                              : StepKind::WaitUntil;
     }
 
@@ -1764,6 +1850,50 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     state.beside = beside;
     switch (step.kind)
     {
+    case StepKind::Start:
+    case StepKind::Stop:
+    {
+        const YamlNode& target = *nodes.at(action);
+        if (has_contract_error_at(target))
+        {
+            break;
+        }
+        if (target.is_string() && target.string_value.find("${") != std::string::npos)
+        {
+            error_at("scenario-param", target, action + " requires a literal ECU name");
+        }
+        else if (context_.dynamic || !target.is_string() || !has_non_whitespace_utf8(target.string_value) ||
+                 std::ranges::any_of(target.string_value, [](unsigned char c) { return c < 32 || c == 127; }))
+        {
+            error_at("scenario-peer", target, action + " requires a registered ECU name in a static scenario");
+        }
+        else if (is_bound())
+        {
+            const auto peer = std::ranges::find(catalog_, target.string_value, &CatalogParticipant::name);
+            if (peer == catalog_.end())
+            {
+                error_at("scenario-peer", target, "unknown ECU '" + target.string_value + "' in this configuration");
+            }
+            else if (peer->not_in_variant)
+            {
+                error_at("scenario-peer", target,
+                         "ECU '" + target.string_value + "' is left out by the chosen variant", target.string_value);
+            }
+            else
+            {
+                step.ecu = target.string_value;
+                scenario_.has_peer_actions = true;
+                out_.peer_actions.emplace_back(step);
+            }
+        }
+        else
+        {
+            step.ecu = target.string_value;
+            scenario_.has_peer_actions = true;
+            out_.peer_actions.emplace_back(step);
+        }
+        break;
+    }
     case StepKind::Set: read_set(*nodes.at("set"), step, state, time); break;
     case StepKind::Ramp: length = read_ramp(*nodes.at("ramp"), step, state, time); break;
     case StepKind::Wave: length = read_wave(*nodes.at("wave"), step, state, time, undersampledOk); break;
@@ -2964,6 +3094,10 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
         return expect_can_step_text(step);
     }
     std::string out = step_kind_name(step.kind);
+    if (step.kind == StepKind::Start || step.kind == StepKind::Stop)
+    {
+        return step.ecu.empty() ? out : out + " " + step.ecu;
+    }
     bool first = true;
     const auto sep = [&] { return std::exchange(first, false) ? " " : "; "; };
     const auto absent = [&](std::size_t from, std::size_t to, bool in_conditions) {
@@ -3041,6 +3175,8 @@ const char* step_kind_name(StepKind kind)
     case StepKind::WaitUntil: return "wait_until";
     case StepKind::Dither: return "dither";
     case StepKind::ExpectCan: return "expect_can";
+    case StepKind::Start: return "start";
+    case StepKind::Stop: return "stop";
     }
     return "set";
 }
@@ -3107,6 +3243,17 @@ std::vector<bool> participants_read(const Scenario& scenario)
     for (const std::size_t idx : order)
     {
         const ScenarioStep& step = scenario.steps[idx];
+        if (step.kind == StepKind::Stop && !step.ecu.empty())
+        {
+            for (std::size_t v = 0; v < put.size(); ++v)
+            {
+                if (scenario.participants[scenario.variables[v].participant].name == step.ecu)
+                {
+                    put[v] = false;
+                }
+            }
+            continue;
+        }
         for (const ScenarioCondition& condition : step.conditions)
         {
             reads(condition.variable);

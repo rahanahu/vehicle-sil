@@ -1107,3 +1107,27 @@ TEST_CASE(plan_run_autonomous_batch_start_external_can_matrix)
         CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
     }
 }
+
+TEST_CASE(plan_run_refuses_scenario_peer_actions_until_execution_is_enabled)
+{
+    Given g = with_scenario(checked({1000, 10000}));
+    g.scenario->scenario->has_peer_actions = true;
+    bool threw = false;
+    std::string message;
+    try
+    {
+        static_cast<void>(plan_run(g.report, g.scenario_check(), "dir", RunChoices{}));
+    }
+    catch (const std::invalid_argument& e)
+    {
+        threw = true;
+        message = e.what();
+    }
+    CHECK(threw);
+    CHECK(message.find("not yet available") != std::string::npos);
+
+    // Ordinary scenarios without peer actions continue to plan unchanged.
+    g.scenario->scenario->has_peer_actions = false;
+    const RunPlan plain = plan_run(g.report, g.scenario_check(), "dir", RunChoices{});
+    CHECK(plain.scenario() != nullptr && !plain.scenario()->has_peer_actions);
+}

@@ -176,7 +176,7 @@ std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::strin
 
 } // namespace detail
 
-ScenarioCatalog scenario_catalog(const config::CheckReport& check)
+ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycle)
 {
     ScenarioCatalog out;
     if (!check.config)
@@ -189,11 +189,13 @@ ScenarioCatalog scenario_catalog(const config::CheckReport& check)
         CatalogParticipant c;
         c.name = p.name;
         const config::ParticipantResult* result = i < check.participants.size() ? &check.participants[i] : nullptr;
+        c.initially_stopped = !p.enabled;
+        const bool standby = lifecycle && !p.enabled && result != nullptr && result->ecu.has_value();
         if (!p.enabled && p.left_out_by_variant && !check.config->variant.empty())
         {
             c.not_in_variant = true;
         }
-        else if (!p.enabled)
+        else if (!p.enabled && !standby)
         {
             c.unusable = "is left out of this run (enabled: false, or --disable): take it in (--enable " + p.name +
                          "), or run a scenario that does not use it";
@@ -203,7 +205,7 @@ ScenarioCatalog scenario_catalog(const config::CheckReport& check)
             c.unusable = "has describe: false, so the launcher does not know its variables: a scenario can use the variables "
                          "of ecu_main executables only";
         }
-        else if (result == nullptr || result->status != config::ParticipantStatus::Described || !result->ecu)
+        else if (result == nullptr || (!standby && result->status != config::ParticipantStatus::Described) || !result->ecu)
         {
             c.unusable = "could not be described (the errors of the configuration say why), so its variables are not known";
         }

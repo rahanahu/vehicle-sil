@@ -247,8 +247,10 @@ enum class StepKind
     WaitUntil,
     Dither,
     ExpectCan,
+    Start,
+    Stop,
 };
-/// "set", "ramp", "wave", "expect", "wait_until", "dither", "expect_can".
+/// "set", "ramp", "wave", "expect", "wait_until", "dither", "expect_can", "start", "stop".
 [[nodiscard]] const char* step_kind_name(StepKind kind);
 
 /// How an `expect_can` step decides when matching CAN/J1939 messages arrive within `within_ms`.
@@ -312,6 +314,7 @@ struct ScenarioCanExpect
 struct ScenarioStep
 {
     StepKind kind = StepKind::Set;
+    std::string ecu{};  ///< Registered participant name for Start or Stop actions.
     std::string file{}; ///< origin file path if from a template ("" if root scenario)
     std::size_t line = 0;
     /// Its time: at_ms, or after_ms from the end of the step before it (0 without either).
@@ -347,8 +350,11 @@ struct ScenarioStep
     std::string name{};                    ///< optional human-assigned step `name:` ("" if omitted)
     std::vector<SourceFrame> call_stack{}; ///< outermost caller -> immediate caller (empty for direct steps)
 
-    /// Its end is not known before it runs (WaitUntil, Expect with within_ms).
-    [[nodiscard]] bool waits() const noexcept { return within_ms.has_value(); }
+    /// Its end is not known before it runs (WaitUntil, Expect with within_ms, ExpectCan, Start, Stop).
+    [[nodiscard]] bool waits() const noexcept
+    {
+        return within_ms.has_value() || kind == StepKind::Start || kind == StepKind::Stop;
+    }
 };
 
 /// 1-based coordinates of a leaf step within its enclosing `parallel` group (all 0 for non-parallel steps).
@@ -463,6 +469,8 @@ struct Scenario
     /// The file has "inputs" or a dither step that runs: its outputs for people then list `inputs`
     /// and `lines` (the JSON always has them: empty without).
     bool has_dither = false;
+    /// True when the scenario contains at least one Start or Stop peer lifecycle step.
+    bool has_peer_actions = false;
     /// With has_dither: what "inputs" declares and what each step that runs puts on an input
     /// that has a dither at some time (a declared one, or a dither step's, also none), in the
     /// order of the file (the declared dithers first). Not the writes of the other inputs.
@@ -580,6 +588,8 @@ struct CatalogParticipant
     int wire_revision = 1;
     /// True when the executable's `--describe` features include `"describe-availability"`.
     bool describe_availability = false;
+    /// True when the participant is initially disabled (standby) at run start.
+    bool initially_stopped = false;
 };
 using ScenarioCatalog = std::vector<CatalogParticipant>;
 
@@ -645,6 +655,22 @@ struct ScenarioContext
 
 struct ScenarioRead
 {
+    /// Literal peer lifecycle action discovered during expansion, available even if final binding fails.
+    struct PeerActionSource
+    {
+        StepKind kind = StepKind::Start;
+        std::string ecu{};
+        std::string file{};
+        std::size_t line = 0;
+        std::vector<SourceFrame> call_stack{};
+
+        PeerActionSource() = default;
+        explicit PeerActionSource(const ScenarioStep& step)
+            : kind(step.kind), ecu(step.ecu), file(step.file), line(step.line), call_stack(step.call_stack)
+        {}
+    };
+    /// Literal Start and Stop actions in expansion order, with full template provenance.
+    std::vector<PeerActionSource> peer_actions{};
     /// Set if the text has no error.
     std::optional<Scenario> scenario;
     /// Its "name" and the number of its steps, as far as the text could be read.

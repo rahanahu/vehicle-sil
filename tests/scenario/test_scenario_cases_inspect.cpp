@@ -25,6 +25,18 @@ using vehicle_sil::config::test::lines;
 using namespace vehicle_sil::scenario::test;
 using namespace vehicle_sil::scenario::test::scenario_model;
 
+TEST_CASE(scenario_inspection_accepts_literal_peer_actions_without_a_catalog)
+{
+    const std::string head = "vehicle_sil_scenario: 2\n";
+    const std::string steps = "steps:\n  - at_ms: 20\n    stop: A\n  - start: A\n"
+                              "  - after_ms: 50\n    expect: { A.level: ";
+    CHECK(inspect_scenario(head + steps + "0 }\n").findings.empty());
+    const auto cycle = inspect_scenario(head + "cases:\n  one: {params: {target: 0}}\n" + steps + "\"${target}\" }\n");
+    CHECK(cycle.findings.empty());
+    CHECK(cycle.cases == std::vector<std::string>{"one"});
+    CHECK(cycle.param_names == std::vector<std::string>{"target"});
+}
+
 TEST_CASE(scenario_cases_parsing_precedence_only_intersection_and_inspect)
 {
     CHECK(std::string(param_source_name(ParamSource::Case)) == "case");

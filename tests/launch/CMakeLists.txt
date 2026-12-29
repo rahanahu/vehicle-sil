@@ -31,6 +31,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_run_controls_local.cpp
     test_run_scenario_reports.cpp
     test_run_sink.cpp
+    test_scenario_peer_check.cpp
     test_serve.cpp
   SOURCES
     test_batch.cpp
@@ -57,6 +58,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_run_scenario_reports.cpp
     test_run_sink.cpp
     test_scenario_parallel_format.cpp
+    test_scenario_peer_check.cpp
     test_scenario_samples.cpp
     test_scenario_timeline.cpp
     test_serve.cpp
