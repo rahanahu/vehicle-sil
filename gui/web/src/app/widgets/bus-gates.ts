@@ -17,6 +17,7 @@ import type {
   RunState,
   VariableRef,
   WriteStatus,
+  WriteTargetRef,
 } from '@vehicle-sil/gui-client';
 import {
   BUS_GATE_MODES,
@@ -70,6 +71,7 @@ interface PendingWrite {
 }
 
 interface RowWriteState {
+  readonly owner: string;
   readonly sending: PendingWrite | null;
   readonly queued: readonly PendingWrite[];
   readonly shownToken: number;
@@ -77,6 +79,9 @@ interface RowWriteState {
 }
 
 interface BusGateRowView {
+  readonly owner: string | null;
+  readonly target: WriteTargetRef | null;
+  readonly actionContext: () => string | object;
   readonly key: string;
   readonly id: string;
   readonly gate: BusGateNetwork;
@@ -333,7 +338,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                     [attr.aria-label]="modeButtonLabel(mode, row.gate)"
                     [attr.aria-describedby]="row.describedBy || null"
                     appRunAction
-                    [appRunActionContext]="peerContext(row.gate.peer)"
+                    [appRunActionContext]="row.actionContext"
                     (click)="selectMode(row, mode)"
                   >
                     {{ modeLabel(mode) }}
@@ -714,18 +719,19 @@ export class BusGates {
   private nextToken = 0;
   private lastBoundaryKey: string | null = null;
   private alive = true;
-  private readonly peerContextFns = new Map<string, () => string>();
 
-  protected peerContext(peer: string): () => string {
-    let fn = this.peerContextFns.get(peer);
-    if (!fn) {
-      fn = () => {
-        const target = this.variables.peerTarget(peer);
-        return target ? `${target.incarnation}\u0000${target.connection_id}` : '';
-      };
-      this.peerContextFns.set(peer, fn);
-    }
-    return fn;
+  private writeOwner(peer: string, target: WriteTargetRef | null): string | null {
+    const run = this.client.session.currentTarget();
+    return run && target
+      ? JSON.stringify([
+          this.boundaryGen,
+          run.instance,
+          run.run_id,
+          peer,
+          target.incarnation,
+          target.connection_id,
+        ])
+      : null;
   }
 
   /** Live values may be displayed only while synced online and the variable API is ready. */
@@ -755,7 +761,10 @@ export class BusGates {
       const busRx = readBoolValue(values, gate.peer, gate.rx);
       const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
 
-      const writeState = writes.get(key);
+      const target = this.variables.peerTarget(gate.peer);
+      const owner = this.writeOwner(gate.peer, target);
+      const previous = writes.get(key);
+      const writeState = previous?.owner === owner ? previous : undefined;
       const busy = writeState?.sending != null;
       const block = this.blockLineFor(gate, status, varsStatus, session, launcher.reason);
       const blockLine = block ?? EMPTY_REASON_LINE;
@@ -774,6 +783,13 @@ export class BusGates {
         key,
         id,
         gate,
+        owner,
+        target,
+        // A press on a stale render must never match, even after this button redraws.
+        actionContext: () =>
+          owner && owner === this.writeOwner(gate.peer, this.variables.peerTarget(gate.peer))
+            ? owner
+            : {},
         busKind,
         state,
         statusKind: statusDisplay.kind,
@@ -833,7 +849,8 @@ export class BusGates {
     if (!this.alive) return;
     this.syncLiveState();
     const gate = this.gates().find((g) => rowKeyOf(g.peer, g.network) === row.key);
-    if (!gate) return;
+    const { owner, target } = row;
+    if (!gate || !target || !owner || row.actionContext() !== owner) return;
 
     const status = this.front.status.get();
     const varsState = this.client.variables.state.get();
@@ -843,7 +860,8 @@ export class BusGates {
       return;
     }
 
-    const currentWrite = this.rowWrites().get(row.key);
+    const previous = this.rowWrites().get(row.key);
+    const currentWrite = previous?.owner === owner ? previous : undefined;
     if (currentWrite?.sending) return;
 
     const writes = busGateWritesForMode(gate.network, targetMode);
@@ -869,7 +887,8 @@ export class BusGates {
 
     const token = ++this.nextToken;
     const gen = this.boundaryGen;
-    this.mutateRowWrite(row.key, (existing) => ({
+    this.mutateRowWrite(row.key, owner, (existing) => ({
+      owner,
       sending: { token, mode: targetMode },
       queued: existing?.queued ?? [],
       shownToken: token,
@@ -877,12 +896,14 @@ export class BusGates {
     }));
     if (!this.alive || gen !== this.boundaryGen) return;
 
-    void this.dispatchBatchWrite(row.key, gate.peer, writes, targetMode, token, gen);
+    void this.dispatchBatchWrite(row.key, owner, gate.peer, target, writes, targetMode, token, gen);
   }
 
   private async dispatchBatchWrite(
     key: string,
+    owner: string,
     peer: string,
+    target: WriteTargetRef,
     writes: Record<string, boolean>,
     targetMode: BusGateTargetMode,
     token: number,
@@ -890,10 +911,13 @@ export class BusGates {
   ): Promise<void> {
     let queuedOp: QueuedOperation;
     try {
-      queuedOp = await this.client.variables.enqueue({ [peer]: writes });
+      queuedOp = await this.client.variables.enqueue(
+        { [peer]: writes },
+        { targets: { [peer]: target } },
+      );
     } catch (error: unknown) {
       if (!this.alive || gen !== this.boundaryGen) return;
-      this.mutateRowWrite(key, (existing) =>
+      this.mutateRowWrite(key, owner, (existing) =>
         existing
           ? {
               ...existing,
@@ -905,7 +929,7 @@ export class BusGates {
       return;
     }
     if (!this.alive || gen !== this.boundaryGen) return;
-    this.mutateRowWrite(key, (existing) =>
+    this.mutateRowWrite(key, owner, (existing) =>
       existing
         ? {
             ...existing,
@@ -928,7 +952,7 @@ export class BusGates {
       finalStatus = writeStatusFromError(error);
     }
     if (!this.alive || gen !== this.boundaryGen) return;
-    this.mutateRowWrite(key, (existing) =>
+    this.mutateRowWrite(key, owner, (existing) =>
       existing
         ? {
             ...existing,
@@ -998,10 +1022,12 @@ export class BusGates {
 
   private mutateRowWrite(
     key: string,
+    owner: string,
     update: (existing: RowWriteState | undefined) => RowWriteState | undefined,
   ): void {
     this.rowWrites.update((current) => {
-      const existing = current.get(key);
+      const previous = current.get(key);
+      const existing = previous?.owner === owner ? previous : undefined;
       const next = update(existing);
       if (next === existing || next === undefined) return current;
       const map = new Map(current);
