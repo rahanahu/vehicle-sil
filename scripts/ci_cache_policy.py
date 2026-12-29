@@ -80,6 +80,7 @@ MAX_CACHE_PAGES = 100
 MAX_SAFE_INT = 10**15  # 1 PB / upper sanity bound to prevent float/int anomalies
 MAX_USAGE_COUNT_DRIFT = 2
 WEYL_LN2 = 2977044473  # round(ln(2) * 2^32) | 1: odd low-discrepancy multiplier for bounded-gap rotation
+WEYL_PHI = 2654435769  # round((sqrt(5) - 1) / 2 * 2^32) | 1: independent multiplier for tight-budget pairing
 
 # All 9 ccache lineages in `.github/workflows/ci.yml`:
 #   preset -> (hard_cap_bytes aligned with CCACHE_MAXSIZE, is_windows)
@@ -96,13 +97,26 @@ PRESET_SPECS: dict[str, tuple[int, bool]] = {
 }
 PRESET_ORDER: tuple[str, ...] = tuple(PRESET_SPECS.keys())
 
-# Pruned zstd ccache snapshot admission floors for existing Tier 2 / Tier 3 presets.
-# Measured pruned snapshots on `main` are <= 62.6 MB on Windows and <= 269.4 MB on
-# Linux; capping `min_req` here with safety margin lets recovery proceed when tight
-# headroom opens while `grant` stays `min(hard_cap, left)` and downstream
-# `prune-and-decide` strictly rejects any actual pruned cache exceeding `grant`.
-EXISTING_PRUNED_MIN_REQ_WINDOWS_BYTES = 100_000_000
-EXISTING_PRUNED_MIN_REQ_LINUX_BYTES = 350_000_000
+# Per-preset pruned zstd ccache snapshot admission floors for existing Tier 2 / Tier 3
+# presets, grounded in measured pruned snapshots on `main` (Windows <= 62.6 MB;
+# Linux 51.5 MB - 269.4 MB). Capping `min_req` here with safety margin lets recovery
+# proceed when tight headroom opens while downstream `prune-and-decide` strictly
+# rejects any actual pruned cache exceeding `grant`.
+EXISTING_PRUNED_MIN_REQ_BYTES: dict[str, int] = {
+    "windows-mingw-release": 100_000_000,  # measured pruned 53.7 MB
+    "windows-mingw-control": 100_000_000,  # measured pruned 62.6 MB
+    "linux-gcc-control": 350_000_000,      # measured pruned 269.4 MB
+    "linux-clang-asan": 200_000_000,       # measured pruned 173.4 MB
+    "linux-clang-tsan": 150_000_000,       # measured pruned 128.6 MB
+    "linux-gcc-debug": 200_000_000,        # measured pruned 172.9 MB
+    "linux-gcc-release": 100_000_000,      # measured pruned 84.0 MB
+    "linux-gcc-static": 100_000_000,       # measured pruned 51.6 MB
+    "linux-oldest-cmake": 100_000_000,     # measured pruned 51.5 MB
+}
+if tuple(EXISTING_PRUNED_MIN_REQ_BYTES.keys()) != PRESET_ORDER:
+    raise RuntimeError("EXISTING_PRUNED_MIN_REQ_BYTES keys must match PRESET_ORDER")
+
+TIGHT_BUDGET_THRESHOLD_BYTES = 350_000_000
 
 # MSYS2 environment cache slots managed inside the same unified 10 GB budget.
 MSYS2_DEFAULT_PKG_HASHES: dict[str, str] = {
@@ -691,9 +705,14 @@ def fetch_cache_usage(
     return (size, count), "ok"
 
 
+def _weyl_index(run_number: int, pool_len: int, multiplier: int = WEYL_LN2) -> int:
+    """Deterministic low-discrepancy index in `[0, pool_len)`."""
+    return (((max(0, int(run_number)) * multiplier) & 0xFFFFFFFF) * pool_len) >> 32
+
+
 def _weyl_leader_index(run_number: int, pool_len: int) -> int:
     """Deterministic low-discrepancy leader index in `[0, pool_len)` (tested strides 1/2/4/7/9/18)."""
-    return (((max(0, int(run_number)) * WEYL_LN2) & 0xFFFFFFFF) * pool_len) >> 32
+    return _weyl_index(run_number, pool_len, WEYL_LN2)
 
 
 def _msys2_before_unsaved_ccache(run_number: int) -> bool:
@@ -776,13 +795,17 @@ def compute_budget_plan(
       3. Synced MSYS2 variants (Tier 1.5: reserved before Tier 2 ccache so ccache churn
          never exhausts the 2 x 390 MB MSYS2 recovery headroom).
       4. Existing ccache presets (Tier 2 non-exact-hit + Tier 3 exact-hit `-${cpp_hash}`):
-         admit candidates when `left >= min(latest_size, hard_cap, pruned_min_req)`
-         (100 MB Windows / 350 MB Linux), pick `#1` leader deterministically across all
-         fitting existing presets (`t2_fit + t3_fit`) via Weyl low-discrepancy rotation
-         (`WEYL_LN2`; empirically verified max gap <= 25 runs on strides 1/2/4/7/9/18;
-         stateless linear steps can still alias at rational-convergent strides such as
-         22/44 or multiples of 2^32), then allocate any leftover budget to remaining
-         `t2_fit` before `t3_fit` with `grant = min(hard_cap, left)`.
+         admit candidates when `left >= min(latest_size, hard_cap, pruned_min_req)` using
+         per-preset pruned zstd floors (`EXISTING_PRUNED_MIN_REQ_BYTES`: 100/150/200/350 MB).
+         When `left < 350 MB` with stale Tier 2 Windows presets and no fitting non-Windows
+         preset (`t2_fit + t3_fit`) at `>= DEFAULT_REFRESH_AGE_DAYS`, rotate the leader
+         across stale Windows presets (`WEYL_LN2`) and pair a second fitting slot on 50%
+         of runs (`WEYL_PHI`, independent of `WEYL_LN2`) so single-slot recovery still gets
+         full `left` on the other 50%. Otherwise rotate `#1` leader unweighted across all
+         fitting existing presets (`t2_fit + t3_fit`) via `WEYL_LN2`, and on 50% of runs
+         (`WEYL_PHI`) reserve `min_t2` for Tier 2 whenever a Tier 3 leader and Tier 2
+         candidate both fit (`left >= leader_min_req + min_t2`) while granting full `left`
+         on the other 50% so slightly grown Tier 3 compiler updates can still recover.
     """
     if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
         print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
@@ -847,9 +870,7 @@ def compute_budget_plan(
             newest_ts = parse_iso_timestamp(str(newest["created_at"])) or 0.0
             cache_ages_days[preset] = round(max(0.0, (now_epoch - newest_ts) / 86400.0) if newest_ts > 0 else 0.0, 2)
             latest_size = int(newest["size_in_bytes"])
-            pruned_min_req = (
-                EXISTING_PRUNED_MIN_REQ_WINDOWS_BYTES if is_windows else EXISTING_PRUNED_MIN_REQ_LINUX_BYTES
-            )
+            pruned_min_req = EXISTING_PRUNED_MIN_REQ_BYTES[preset]
             min_req = min(latest_size, hard_cap, pruned_min_req) if latest_size > 0 else (hard_cap * 75) // 100
             item = (preset, min_req, hard_cap)
             if cpp_hash and any(str(e["key"]).endswith(f"-{cpp_hash}") for e in entries):
@@ -909,21 +930,74 @@ def compute_budget_plan(
         _pack_unsaved_ccache()
         _pack_synced_msys2()
 
-    # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing): select `#1` leader
-    # across all fitting existing presets via Weyl low-discrepancy sequence (empirically verified
-    # max gap <= 25 runs on strides 1/2/4/7/9/18; stateless linear steps can still alias at
-    # rational-convergent strides such as 22/44), then prioritize remaining Tier 2 ahead of Tier 3.
+    # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing):
+    # Under tight headroom (< 350 MB) with stale Tier 2 Windows presets and no fitting
+    # non-Windows preset (`pool`) at >= DEFAULT_REFRESH_AGE_DAYS, protect Windows recovery
+    # by rotating the leader across `t2_win` (WEYL_LN2) and pairing a second fitting slot
+    # on 50% of runs via an independent Weyl sequence (WEYL_PHI) so the other 50% grant
+    # full `left` when a single preset exceeds `left - second_min_req`. Once any fitting
+    # non-Windows preset reaches >= 5 days (or `t2_win` is empty / `left >= 350 MB`),
+    # use unweighted Weyl rotation across `t2_fit + t3_fit`, alternating 50/50 (`WEYL_PHI`)
+    # between capping a Tier 3 leader to `left - min_t2` (leaving room for Tier 2) and
+    # granting full `left` (so slightly grown Tier 3 compiler updates can still save).
     t2_fit = [item for item in tier2_ccache if left >= item[1]]
     t3_fit = [item for item in tier3_ccache if left >= item[1]]
     pool = t2_fit + t3_fit
     if pool:
-        leader = pool[_weyl_leader_index(run_number, len(pool))]
-        ordered = [leader] + [item for item in t2_fit if item[0] != leader[0]] + [item for item in t3_fit if item[0] != leader[0]]
-        for preset, min_req, hard_cap in ordered:
-            if left >= min_req:
-                grant = min(hard_cap, left)
-                allow_map[preset] = grant
-                left -= grant
+        t2_win = [item for item in t2_fit if PRESET_SPECS[item[0]][1]]
+        aged_non_win = any(
+            not PRESET_SPECS[item[0]][1] and cache_ages_days.get(item[0], 0.0) >= DEFAULT_REFRESH_AGE_DAYS
+            for item in pool
+        )
+        if left < TIGHT_BUDGET_THRESHOLD_BYTES and t2_win and not aged_non_win:
+            leader = t2_win[_weyl_leader_index(run_number, len(t2_win))]
+            allow_pair = _weyl_index(run_number, 2, WEYL_PHI) == 0
+            other_t2_win = [x for x in t2_win if x[0] != leader[0] and left >= leader[1] + x[1]]
+            fit_second = (
+                other_t2_win
+                if other_t2_win
+                else [x for x in pool if x[0] != leader[0] and left >= leader[1] + x[1]]
+            )
+            if allow_pair and fit_second:
+                second = fit_second[_weyl_leader_index(run_number, len(fit_second))]
+                leader_grant = min(leader[2], left - second[1])
+                allow_map[leader[0]] = leader_grant
+                left -= leader_grant
+                rest = (
+                    [second]
+                    + [item for item in t2_fit if item[0] not in (leader[0], second[0])]
+                    + [item for item in t3_fit if item[0] not in (leader[0], second[0])]
+                )
+            else:
+                leader_grant = min(leader[2], left)
+                allow_map[leader[0]] = leader_grant
+                left -= leader_grant
+                rest = [item for item in t2_fit if item[0] != leader[0]] + [
+                    item for item in t3_fit if item[0] != leader[0]
+                ]
+            for preset, min_req, hard_cap in rest:
+                if left >= min_req:
+                    grant = min(hard_cap, left)
+                    allow_map[preset] = grant
+                    left -= grant
+        else:
+            leader = pool[_weyl_leader_index(run_number, len(pool))]
+            leader_is_t3 = any(item[0] == leader[0] for item in t3_fit)
+            ordered = (
+                [leader]
+                + [item for item in t2_fit if item[0] != leader[0]]
+                + [item for item in t3_fit if item[0] != leader[0]]
+            )
+            reserve_for_t2 = _weyl_index(run_number, 2, WEYL_PHI) == 0
+            min_t2 = min((item[1] for item in t2_fit), default=0)
+            for idx, (preset, min_req, hard_cap) in enumerate(ordered):
+                if left >= min_req:
+                    if idx == 0 and leader_is_t3 and reserve_for_t2 and t2_fit and left >= min_req + min_t2:
+                        grant = min(hard_cap, left - min_t2)
+                    else:
+                        grant = min(hard_cap, left)
+                    allow_map[preset] = grant
+                    left -= grant
 
     reason = "ok" if (allow_map or msys2_allow_map) else "budget-too-small"
     return BudgetPlan(
