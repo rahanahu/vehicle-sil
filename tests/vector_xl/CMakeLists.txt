@@ -19,13 +19,26 @@ target_link_libraries(vehicle_sil_vector_xl_bridge_on_fake PRIVATE vehicle_sil_v
 vehicle_sil_target_defaults(vehicle_sil_vector_xl_bridge_on_fake)
 vehicle_sil_copy_runtime_dlls(vehicle_sil_vector_xl_bridge_on_fake)
 
+# The direct diagnostic runner, compiled once and shared by the fake-backed executable and tests.
+add_library(vehicle_sil_diagnostic_xl_runner OBJECT
+  ${_diagnostic_dir}/diagnostic_xl_runner.cpp
+)
+target_include_directories(vehicle_sil_diagnostic_xl_runner PUBLIC ${_diagnostic_dir})
+target_link_libraries(vehicle_sil_diagnostic_xl_runner PUBLIC
+  vehicle_sil::vector_xl_bridge_core
+  vehicle_sil::can_external
+  vehicle_sil::can
+  vehicle_sil::step
+  vehicle_sil_cli)
+vehicle_sil_target_defaults(vehicle_sil_diagnostic_xl_runner)
+
 # The production direct diagnostic executable, linked against the fake XL driver.
 add_executable(vehicle_sil_diagnostic_xl_on_fake
   ${_diagnostic_dir}/xl_main.cpp
-  ${_diagnostic_dir}/diagnostic_xl_runner.cpp
 )
 target_include_directories(vehicle_sil_diagnostic_xl_on_fake PRIVATE ${_diagnostic_dir})
 target_link_libraries(vehicle_sil_diagnostic_xl_on_fake PRIVATE
+  vehicle_sil_diagnostic_xl_runner
   vehicle_sil_vector_xl_on_fake
   vehicle_sil::can_external
   vehicle_sil::can
@@ -49,8 +62,14 @@ vehicle_sil_add_harness_tests(vehicle_sil_vector_xl_tests
     test_bridge_silkit.cpp
     test_diagnostic_xl.cpp
     test_xl_port.cpp
-    ${_diagnostic_dir}/diagnostic_xl_runner.cpp
-  LINK vehicle_sil_vector_xl_on_fake vehicle_sil::can_external vehicle_sil::can vehicle_sil::step vehicle_sil::core vehicle_sil_cli)
+  LINK
+    vehicle_sil_diagnostic_xl_runner
+    vehicle_sil_vector_xl_on_fake
+    vehicle_sil::can_external
+    vehicle_sil::can
+    vehicle_sil::step
+    vehicle_sil::core
+    vehicle_sil_cli)
 target_include_directories(vehicle_sil_vector_xl_tests PRIVATE ${_can_bridge_tests} ${_diagnostic_dir})
 
 # Synthetic-SDK CMake discovery & cache-reconfigure regression test (runs on every platform,
