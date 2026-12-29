@@ -78,6 +78,22 @@ describe('RecordingPanel', () => {
     };
   }
 
+  it('explains missing end_ms after the launcher exits without a result', async () => {
+    http.expectOne('api/recording').flush(recording());
+    await settle();
+    expect(text('recording-guidance')).toContain('実行中');
+    fixture.componentInstance.running.set(false);
+    TestBed.tick();
+    http.expectOne('api/recording').flush(recording({ state: 'ended' }));
+    await settle();
+    const guidance = text('recording-guidance');
+    expect(guidance).not.toContain('実行中');
+    expect(guidance).not.toContain('終わってから');
+    expect(guidance).toContain('end_ms');
+    expect(guidance).toContain('最後の手順');
+    expect(text('recording-save')).toBeTruthy();
+  });
+
   it('omits end_ms notice mid-run and refreshes on result arrival to display end_ms', async () => {
     http.expectOne('api/recording').flush(recording({ end_ms: null }));
     await settle();

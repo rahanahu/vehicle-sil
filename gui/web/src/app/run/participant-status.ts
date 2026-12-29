@@ -37,6 +37,7 @@ import {
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_FRONT } from '../core/session/gui-client';
 import { RunAction } from '../core/session/run-action';
+import { peerErrorMessage } from './diagnostic-peer-errors';
 import { controlLabel, failureReasonLabel, participantStateLabel } from './labels';
 
 /** 終わりが決まった状態。ほかの状態は、ランチャーが先に終わると、その後どうなったかわからない。 */
@@ -73,12 +74,14 @@ interface PeerRowControl {
   readonly peerTarget: WriteTargetRef | null;
   readonly phase: PeerOpPhase;
   readonly canAct: boolean;
+  readonly showToggle: boolean;
   readonly buttonLabel: string;
   readonly buttonAriaLabel: string;
   readonly showStartInputs: boolean;
   readonly inputsDisabled: boolean;
   readonly mode: RestartInputMode;
   readonly modeAriaLabel: string;
+  readonly writableNames: string;
   readonly explicitText: string;
   readonly explicitAriaLabel: string;
   readonly note: PeerRowNote | null;
@@ -160,6 +163,7 @@ function classifyParticipantOutcome(
   launcherGone: boolean,
 ): 'bad' | 'stopped' | 'unknown' | 'good' | 'plain' {
   if (launcherGone && !SETTLED.has(p.state ?? '')) return 'unknown';
+  if (isParticipantLaunching(p.state)) return p.state === 'joined' ? 'good' : 'plain';
   const decided = p.failure !== null;
   const failed =
     decided ||
@@ -173,7 +177,7 @@ function classifyParticipantOutcome(
     (p.stopRequested || (interrupted && !(p.state === 'ended' && (p.exitCode ?? 0) !== 0)));
   if (stopped) return 'stopped';
   if (failed) return 'bad';
-  return p.state === 'joined' ? 'good' : 'plain';
+  return 'plain';
 }
 
 /** participant の失敗・不明・制御リンク異常・終了後残留の件数を集計する（サブタブのバッジ用）。 */
@@ -251,21 +255,23 @@ export function countParticipantIssues(
           }
           @if (row.control; as ctrl) {
             <div class="peer-controls" [attr.data-testid]="'peer-controls-' + row.name">
-              <button
-                matButton="tonal"
-                type="button"
-                [attr.data-testid]="'peer-toggle-' + row.name"
-                [attr.data-action]="ctrl.op ?? 'none'"
-                [disabled]="!ctrl.canAct"
-                disabledInteractive
-                [attr.aria-label]="ctrl.buttonAriaLabel"
-                [attr.aria-describedby]="ctrl.note ? 'peer-note-' + i : null"
-                appRunAction
-                [appRunActionContext]="ctrl.actionContext"
-                (click)="onTogglePeer(row.name, ctrl)"
-              >
-                {{ ctrl.buttonLabel }}
-              </button>
+              @if (ctrl.showToggle) {
+                <button
+                  matButton="tonal"
+                  type="button"
+                  [attr.data-testid]="'peer-toggle-' + row.name"
+                  [attr.data-action]="ctrl.op ?? 'none'"
+                  [disabled]="!ctrl.canAct"
+                  disabledInteractive
+                  [attr.aria-label]="ctrl.buttonAriaLabel"
+                  [attr.aria-describedby]="ctrl.note ? 'peer-note-' + i : null"
+                  appRunAction
+                  [appRunActionContext]="ctrl.actionContext"
+                  (click)="onTogglePeer(row.name, ctrl)"
+                >
+                  {{ ctrl.buttonLabel }}
+                </button>
+              }
               @if (ctrl.showStartInputs) {
                 <select
                   class="peer-mode"
@@ -286,10 +292,17 @@ export function countParticipantIssues(
                     [placeholder]="explicitPlaceholder"
                     [attr.data-testid]="'peer-inputs-' + row.name"
                     [attr.aria-label]="ctrl.explicitAriaLabel"
+                    [attr.aria-describedby]="'peer-help-' + i"
                     [value]="ctrl.explicitText"
                     [disabled]="ctrl.inputsDisabled"
                     (input)="onExplicitInput(row.name, $event)"
                   />
+                  <span class="peer-note" [id]="'peer-help-' + i">
+                    <span i18n>変数名=値 の形式で、複数ある場合はカンマで区切ります。</span>
+                    @if (ctrl.writableNames) {
+                      <span i18n>書き込める変数: {{ ctrl.writableNames }}</span>
+                    }
+                  </span>
                 }
               }
               @if (ctrl.note; as note) {
@@ -520,7 +533,7 @@ export class ParticipantStatus implements OnInit {
   protected readonly modeResetLabel = $localize`:@@peerControlModeReset:入力をリセット`;
   protected readonly modeKeepLabel = $localize`:@@peerControlModeKeep:GUI の入力を保持`;
   protected readonly modeExplicitLabel = $localize`:@@peerControlModeExplicit:初期値を明示指定`;
-  protected readonly explicitPlaceholder = $localize`:@@peerControlExplicitPlaceholder:var=value`;
+  protected readonly explicitPlaceholder = $localize`:@@peerControlExplicitExample:例: engine.throttle=85`;
 
   private front: Front | null = null;
   private low: GuiClient | null = null;
@@ -534,6 +547,11 @@ export class ParticipantStatus implements OnInit {
   private readonly opVersion = signal(0);
   private readonly modes = signal<ReadonlyMap<string, RestartInputMode>>(new Map());
   private readonly explicitTexts = signal<ReadonlyMap<string, string>>(new Map());
+  // Tie a refusal to the state at dispatch, even if the peer changed before HTTP settled.
+  private readonly noteContexts = new Map<
+    string,
+    { state: ParticipantView['state']; connected: boolean }
+  >();
   private readonly localErrors = signal<ReadonlyMap<string, string>>(new Map());
 
   /**
@@ -546,6 +564,34 @@ export class ParticipantStatus implements OnInit {
   constructor() {
     effect(() => {
       if (this.peerControls()) this.ensurePeerControls();
+    });
+    effect(() => {
+      this.opVersion();
+      const localErrors = this.localErrors();
+      if (!this.opTracker || !this.ecuVariables) return;
+      for (const p of this.participants()) {
+        const context = this.noteContexts.get(p.name);
+        if (!context) continue;
+        const { busy, problem } = this.opTracker.get(p.name);
+        const connected = this.ecuVariables.peerConnected(p.name);
+        if (busy) {
+          // Started/joined before a Start reply does not establish a live connection.
+          if (!context.connected && isParticipantLaunching(p.state)) context.state = p.state;
+          continue;
+        }
+        if (
+          p.state !== context.state ||
+          (connected !== context.connected &&
+            this.ecuVariables.ready() &&
+            (connected || problem?.outcome !== 'unknown'))
+        ) {
+          this.clearLocalError(p.name);
+          this.opTracker.clearProblem(p.name);
+          this.noteContexts.delete(p.name);
+        } else if (!problem && !localErrors.has(p.name)) {
+          this.noteContexts.delete(p.name);
+        }
+      }
     });
     effect(() => {
       this.participants();
@@ -614,6 +660,7 @@ export class ParticipantStatus implements OnInit {
         if (this.localErrors().size > 0) this.localErrors.set(new Map());
         if (this.modes().size > 0) this.modes.set(new Map());
         if (this.explicitTexts().size > 0) this.explicitTexts.set(new Map());
+        this.noteContexts.clear();
         this.peerContextTokens.clear();
       }
     };
@@ -884,7 +931,7 @@ export class ParticipantStatus implements OnInit {
     if (localError !== null) {
       note = { text: localError, outcome: 'local-error', alert: true };
     } else if (opState.problem !== null) {
-      const detail = opState.problem.message;
+      const detail = peerErrorMessage(opState.problem.code, opState.problem.message);
       note =
         opState.problem.outcome === 'unknown'
           ? {
@@ -912,12 +959,22 @@ export class ParticipantStatus implements OnInit {
       peerTarget: renderedPeerTarget,
       phase: opState.phase,
       canAct,
+      showToggle: controllable,
       buttonLabel,
       buttonAriaLabel,
       showStartInputs: !connected && !launchingBeforeLive && controllable,
       inputsDisabled: blocked !== null || opState.busy,
       mode,
       modeAriaLabel: $localize`:@@peerControlModeAria:${p.name}:name: の再起動時の入力設定`,
+      writableNames:
+        mode === 'explicit'
+          ? (this.ecuVariables
+              .catalogPeers()
+              .find((peer) => peer.name === p.name)
+              ?.variables.filter((v) => v.writable)
+              .map((v) => v.name)
+              .join(', ') ?? '')
+          : '',
       explicitText,
       explicitAriaLabel: $localize`:@@peerControlExplicitAria:${p.name}:name: の初期入力 (var=value)`,
       note,
@@ -944,9 +1001,17 @@ export class ParticipantStatus implements OnInit {
     return this.participants().map((p) => {
       const omitted = p.omittedFields.length > 0 ? this.list.format(p.omittedFields) : null;
       // ECU の変数との接続（ランチャーの英語の状態は title に）
-      const controlLink = p.controlLink
-        ? { ...controlLabel(p.controlLink), raw: p.controlLink.state }
-        : null;
+      // The live event feed and final result can still include fields from an earlier connection.
+      const live = isParticipantLaunching(p.state);
+      const staleLink =
+        p.controlLink?.state === 'connected' &&
+        (SETTLED.has(p.state ?? '') ||
+          this.launcherGone() ||
+          (controlsActive && this.ecuVariables!.ready() && !livePeerNames.has(p.name)));
+      const controlLink =
+        p.controlLink && !staleLink
+          ? { ...controlLabel(p.controlLink), raw: p.controlLink.state }
+          : null;
       const tone = classifyParticipantOutcome(p, this.interrupted(), this.launcherGone());
       if (tone === 'unknown') {
         return {
@@ -969,7 +1034,7 @@ export class ParticipantStatus implements OnInit {
         };
       }
       // ランチャーが失敗と決めた participant は、プロセスが終わる前でもすぐに失敗として出す（後の ended でも残す）
-      const decided = p.failure !== null;
+      const decided = !live && p.failure !== null;
       // 自分で起動する participant: 待っている間は、起動するコマンドを出す（ランチャーのままの文字列。テキストとして出す）
       const waiting = p.manual && p.state === 'manual' && !decided;
       return {
@@ -993,8 +1058,8 @@ export class ParticipantStatus implements OnInit {
                   ? '✓'
                   : '○',
         tone,
-        exit: p.exitCode,
-        signal: p.signal,
+        exit: live ? null : p.exitCode,
+        signal: live ? null : p.signal,
         lastKnown: null,
         required: p.required,
         omitted,
@@ -1084,23 +1149,19 @@ export class ParticipantStatus implements OnInit {
         ? { incarnation: livePeer.incarnation, connection_id: livePeer.connection_id }
         : null;
 
+    const state = this.participants().find((p) => p.name === peer)?.state ?? null;
     if (rendered?.op === 'stop') {
-      if (!liveConnected || !livePeerTarget || !rendered.peerTarget) return;
+      if (!livePeerTarget || !rendered.peerTarget) return;
       if (
         livePeerTarget.incarnation !== rendered.peerTarget.incarnation ||
         livePeerTarget.connection_id !== rendered.peerTarget.connection_id
       ) {
         return;
       }
-      this.clearLocalError(peer);
-      void this.opTracker.stop(peer, runTarget, livePeerTarget).catch(() => undefined);
-      return;
     }
-
-    if (rendered?.op === 'start') {
-      if (liveConnected) return;
-    } else if (liveConnected) {
-      if (!livePeerTarget) return;
+    if (liveConnected) {
+      if (rendered?.op === 'start' || !livePeerTarget) return;
+      this.noteContexts.set(peer, { state, connected: true });
       this.clearLocalError(peer);
       void this.opTracker.stop(peer, runTarget, livePeerTarget).catch(() => undefined);
       return;
@@ -1111,6 +1172,7 @@ export class ParticipantStatus implements OnInit {
     const part = this.liveParticipantOf(peer);
     if (part && isParticipantLaunching(part.state)) return;
 
+    this.noteContexts.set(peer, { state, connected: false });
     this.clearLocalError(peer);
 
     const mode = this.modes().get(peer) ?? 'reset';

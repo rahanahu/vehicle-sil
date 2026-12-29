@@ -45,6 +45,11 @@ import { ServerInfo } from '../core/session/server-info';
             保存したファイルを構成ファイルの隣の scenarios
             に置くと、「シナリオ」で選んで回せます。記録元の終了時刻（end_ms）まで自動で再現します。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。
           </p>
+        } @else if (r.state === 'ended') {
+          <p class="hint" data-testid="recording-guidance" i18n>
+            実行は終了しましたが、終了仮想時刻（end_ms）を取得できませんでした。保存したシナリオは最後の手順の時刻で止まります。
+            ファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。
+          </p>
         } @else {
           <p class="hint" data-testid="recording-guidance" i18n>
             保存したファイルを構成ファイルの隣の scenarios
