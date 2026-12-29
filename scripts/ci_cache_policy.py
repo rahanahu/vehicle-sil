@@ -10,16 +10,25 @@ permissions:
       `refs/heads/main` `push` / `workflow_dispatch` runs, fetches all pages of
       `/actions/caches` and `/actions/cache/usage`, validates pagination and
       usage consistency strictly, deducts dynamic reserves only for missing
-      non-ccache `main` entries, excludes exact-hit `-{cpp_hash}` ccache
-      presets, and packs both MSYS2 variants (`msys2-release`, `msys2-control`)
+      non-ccache `main` entries, demotes exact-hit `-{cpp_hash}` ccache
+      presets to Tier 3 (with deterministic 25% Tier 2/3 mixing for compiler
+      upgrades), and packs both MSYS2 variants (`msys2-release`, `msys2-control`)
       and all 9 ccache lineages into one unified decimal-10 GB budget:
-        - Tier 1: missing/diverged MSYS2 variants and unsaved ccache presets
-          (allocated full `hard_cap_bytes` for cold recovery, Windows first).
-        - Tier 2: existing non-exact-hit ccache presets and synced MSYS2
-          variants, ordered by deterministic SHA-256 `(run_number, slot)` hash
-          to avoid periodic stride aliasing and starvation.
+        - Tier 1a: missing/diverged MSYS2 variants (always first).
+        - Tier 1b / Tier 1.5: unsaved ccache presets (expandable up to
+          `hard_cap_bytes`, Windows first) and synced MSYS2 recovery reserves
+          (2 x 390 MB), alternating priority deterministically 50/50 by
+          `sha256("msys2-first:<run_number>")` so neither can starve the other.
+        - Tier 2 / Tier 3: existing non-exact-hit ccache presets (Tier 2) and
+          exact-hit `-{cpp_hash}` presets (Tier 3), ordered by deterministic
+          SHA-256 `(run_number, preset)` hash (with 25% deterministic Tier 2/3
+          mixing via `sha256("tier-mix:<run_number>")`).
       Fails closed (empty allowlists, exit 0) on API errors, pagination drift,
       usage/count mismatch, malformed payloads, stale SHA, or over-budget.
+
+  scripts/ci_cache_policy.py check-dir-budget ...
+      Measures a directory's compressed (zstd tar) or raw fallback size and
+      gates uploads (e.g. MSYS2 environments) against `<= max_bytes`.
 
   scripts/ci_cache_policy.py prune-and-decide ...
       Runs in all 9 ccache lineages after a successful build. Measures pre-prune
@@ -684,6 +693,16 @@ def _tier2_hash_key(run_number: int, slot_name: str) -> bytes:
     return hashlib.sha256(f"{int(run_number)}:{slot_name}".encode("utf-8")).digest()
 
 
+def _msys2_before_unsaved_ccache(run_number: int) -> bool:
+    """Stride-independent 50% coin flip alternating synced MSYS2 vs unsaved ccache priority."""
+    return hashlib.sha256(f"msys2-first:{int(run_number)}".encode("utf-8")).hexdigest()[0] in "01234567"
+
+
+def _mix_tier2_and_tier3(run_number: int) -> bool:
+    """Stride-independent 25% coin flip merging Tier 2 and Tier 3 for compiler-upgrade refreshes."""
+    return hashlib.sha256(f"tier-mix:{int(run_number)}".encode("utf-8")).hexdigest()[0] in "0123"
+
+
 def _inspect_msys2_slots(
     main_caches: list[dict[str, Any]],
     msys2_pkg_hashes: dict[str, str],
@@ -857,27 +876,47 @@ def compute_budget_plan(
     msys2_allow_map: dict[str, int] = {}
     left = remaining_budget
 
-    # Tier 1a: missing or image-diverged MSYS2 variants
+    # Tier 1a: missing or image-diverged MSYS2 variants (always first)
     for _idx, slot_name, slot_bytes in sorted(msys2_urgent, key=lambda item: item[0]):
         if slot_bytes <= left:
             msys2_allow_map[slot_name] = slot_bytes
             left -= slot_bytes
 
-    # Tier 1b: unsaved ccache presets (expandable grant up to hard_cap when left >= 75% hard_cap)
-    for _key, preset, min_req, hard_cap in tier1_ccache:
-        if left >= min_req:
-            grant = min(hard_cap, left)
-            allow_map[preset] = grant
-            left -= grant
+    def _pack_unsaved_ccache() -> None:
+        nonlocal left
+        for _key, preset, min_req, hard_cap in tier1_ccache:
+            if left >= min_req:
+                grant = min(hard_cap, left)
+                allow_map[preset] = grant
+                left -= grant
 
-    # Tier 1.5: synced MSYS2 variants reserved before Tier 2 ccache
-    for _idx, slot_name, slot_bytes in sorted(msys2_synced, key=lambda item: item[0]):
-        if slot_bytes <= left:
-            msys2_allow_map[slot_name] = slot_bytes
-            left -= slot_bytes
+    def _pack_synced_msys2() -> None:
+        nonlocal left
+        for _idx, slot_name, slot_bytes in sorted(msys2_synced, key=lambda item: item[0]):
+            if slot_bytes <= left:
+                msys2_allow_map[slot_name] = slot_bytes
+                left -= slot_bytes
 
-    # Tier 2 (non-exact-hit existing) then Tier 3 (exact-hit existing for compiler updates)
-    for tier in (tier2_ccache, tier3_ccache):
+    # Alternate synced MSYS2 reserves vs unsaved Tier 1b ccache 50/50 (stride-independent)
+    # so an undersized cold ccache grant can never starve MSYS2 recovery across consecutive runs.
+    if _msys2_before_unsaved_ccache(run_number):
+        _pack_synced_msys2()
+        _pack_unsaved_ccache()
+    else:
+        _pack_unsaved_ccache()
+        _pack_synced_msys2()
+
+    # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing for compiler updates):
+    # merge into one hash-ordered pass on 25% of runs (stride-independent) so a single
+    # below-threshold Tier 2 preset never starves Tier 3 compiler-upgrade refreshes.
+    if _mix_tier2_and_tier3(run_number):
+        tiers: tuple[list[tuple[bytes, str, int, int]], ...] = (
+            sorted(tier2_ccache + tier3_ccache, key=lambda item: (item[0], item[1])),
+        )
+    else:
+        tiers = (tier2_ccache, tier3_ccache)
+
+    for tier in tiers:
         for _key, preset, min_req, hard_cap in tier:
             if left >= min_req:
                 grant = min(hard_cap, left)
@@ -1287,7 +1326,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""), help="Git ref (e.g. refs/heads/main)")
     p_plan.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""), help="GitHub event name")
     p_plan.add_argument("--sha", default=os.environ.get("GITHUB_SHA", ""), help="Current commit SHA")
-    p_plan.add_argument("--cpp-hash", default="", help="Current C++ build input hash (exclude exact-hit presets)")
+    p_plan.add_argument(
+        "--cpp-hash",
+        default="",
+        help="Current C++ build input hash (demote exact-hit presets to Tier 3, mixed into Tier 2 on 25%% of runs)",
+    )
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
     p_plan.add_argument(
         "--msys2-pkg-hashes",

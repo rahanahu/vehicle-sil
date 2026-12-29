@@ -246,7 +246,7 @@ class PlanBudgetTests(unittest.TestCase):
     ) -> tuple[list[dict[str, object]], int]:
         """Build a realistic 8.184 GB cache inventory (9 non-ccache + 2 MSYS2 + 9 ccache).
 
-        Total = 8,184,000,000 B -> remaining after 250 MB safety margin = 1,566,000,000 B.
+        Total = 8,184,000,000 B -> remaining after 200 MB safety margin = 1,616,000,000 B.
         `linux-gcc-control` is 1,869,000,000 B.
         """
         msys2 = _make_msys2_main_entries(
@@ -318,21 +318,63 @@ class PlanBudgetTests(unittest.TestCase):
         )
 
         # Case 2: Disappeared linux-gcc-control with tight 2.05 GB remaining (< 2.10 GB hard_cap,
-        # >= 75% * 2.10 GB = 1.575 GB) -> expandable grant = 2.05 GB -> 1.869 GB recovers!
+        # >= 75% * 2.10 GB = 1.575 GB): synced MSYS2 and unsaved ccache alternate 50/50 so both
+        # MSYS2 recovery and linux-gcc-control 2.05 GB cold recovery succeed across runs!
         caches_205 = [dict(c) for c in caches_missing_ctrl]
         pad_205 = (10_000_000_000 - policy.DEFAULT_SAFETY_MARGIN_BYTES - 2_050_000_000) - total_missing_ctrl
         caches_205[0]["size_in_bytes"] = int(caches_205[0]["size_in_bytes"]) + pad_205
         total_205 = sum(int(c["size_in_bytes"]) for c in caches_205)
-        plan_205 = policy.compute_budget_plan(
-            caches=caches_205,
-            usage_bytes=total_205,
-            usage_count=len(caches_205),
-            now_epoch=NOW_EPOCH,
-            cpp_hash="recover000000002",
-            run_number=1,
-        )
-        self.assertEqual(plan_205.remaining_budget_bytes, 2_050_000_000)
-        self.assertEqual(plan_205.allow_map["linux-gcc-control"], 2_050_000_000)
+        plan_205 = None
+        msys2_runs_205 = 0
+        control_runs_205 = 0
+        for run_num in range(40):
+            p = policy.compute_budget_plan(
+                caches=caches_205,
+                usage_bytes=total_205,
+                usage_count=len(caches_205),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="recover000000002",
+                run_number=run_num,
+            )
+            self.assertEqual(p.remaining_budget_bytes, 2_050_000_000)
+            if p.allow_map.get("linux-gcc-control") == 2_050_000_000:
+                control_runs_205 += 1
+                if plan_205 is None:
+                    plan_205 = p
+            if p.msys2_allow_release and p.msys2_allow_control:
+                msys2_runs_205 += 1
+        assert plan_205 is not None
+        self.assertGreaterEqual(control_runs_205, 10, "linux-gcc-control must recover ~50% of runs at 2.05 GB free")
+        self.assertGreaterEqual(msys2_runs_205, 10, "synced MSYS2 must also get ~50% of runs at 2.05 GB free")
+
+        # Case 2b: Undersized Tier 1b cold grant (8.165 GB used, remaining 1.635 GB >= 75% * 2.1 GB
+        # but < 1.869 GB real size) must NOT starve synced MSYS2 to 0/102 across 102 consecutive runs!
+        caches_8165 = [dict(c) for c in caches_missing_ctrl]
+        extra_8165 = 8_165_000_000 - total_missing_ctrl
+        # Simulate 3 stale old-generation entries totaling extra_8165
+        for idx in range(3):
+            chunk = extra_8165 // 3 + (extra_8165 % 3 if idx == 0 else 0)
+            caches_8165.append(_cache_entry(8800 + idx, f"ccache-linux-gcc-debug-oldgen-{idx}", chunk, age_days=4.0))
+        total_8165 = sum(int(c["size_in_bytes"]) for c in caches_8165)
+        self.assertEqual(total_8165, 8_165_000_000)
+        msys2_both_8165 = 0
+        for run_num in range(1, 103):
+            p = policy.compute_budget_plan(
+                caches=caches_8165,
+                usage_bytes=total_8165,
+                usage_count=len(caches_8165),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="undersized000001",
+                run_number=run_num,
+            )
+            self.assertEqual(p.remaining_budget_bytes, 1_635_000_000)
+            self.assertLessEqual(
+                sum(p.allow_map.values()) + sum(p.msys2_allow_map.values()),
+                p.remaining_budget_bytes,
+            )
+            if p.msys2_allow_release and p.msys2_allow_control:
+                msys2_both_8165 += 1
+        self.assertGreaterEqual(msys2_both_8165, 35, f"MSYS2 starved under undersized cold grant: {msys2_both_8165}/102")
 
         # Case 3: All caches disappeared (empty repo) -> linux-gcc-control gets full hard_cap.
         plan2 = policy.compute_budget_plan(
@@ -619,26 +661,55 @@ class PlanBudgetTests(unittest.TestCase):
             missing = expected_linux - seen
             self.assertEqual(missing, set(), f"stride={stride} starved presets: {missing}")
 
-    def test_exact_hit_tier3_demotion_and_large_control_admitted_when_space_opens(self) -> None:
+    def test_exact_hit_tier3_demotion_mixed_refresh_and_large_control_admitted_when_space_opens(self) -> None:
         new_hash = "deadbeef01234567"
         caches, total = self._steady_state_8184mb(
             cpp_hashes={"windows-mingw-release": new_hash, "windows-mingw-control": new_hash}
         )
+        non_mix_run = next(r for r in range(50) if not policy._mix_tier2_and_tier3(r))
         plan = policy.compute_budget_plan(
             caches=caches,
             usage_bytes=total,
             usage_count=len(caches),
             now_epoch=NOW_EPOCH,
             cpp_hash=new_hash,
-            run_number=0,
+            run_number=non_mix_run,
         )
-        # Windows exact-hit presets are demoted to Tier 3 so Tier 2 Linux presets take the 0.836 GB first.
+        # On non-mixed runs (75%), exact-hit presets are demoted to Tier 3 so Tier 2 Linux presets go first.
         self.assertIn("windows-mingw-release", plan.skipped_exact_hit)
         self.assertIn("windows-mingw-control", plan.skipped_exact_hit)
         self.assertNotIn("windows-mingw-release", plan.allow_map)
         self.assertNotIn("windows-mingw-control", plan.allow_map)
         self.assertNotIn("linux-gcc-control", plan.allow_map)
         self.assertTrue(any(p.startswith("linux-") for p in plan.allow_map))
+
+        # Mixed Tier 2 (only linux-gcc-debug on old cpp_hash, never saves below-threshold) +
+        # Tier 3 (other 8 presets match current cpp_hash, e.g. compiler upgrade): across 102 runs
+        # at strides 1/4/7/9/18, Tier 3 presets (e.g. windows-mingw-release) MUST be admitted multiple times!
+        tier3_hashes = {p: new_hash for p in policy.PRESET_ORDER if p != "linux-gcc-debug"}
+        caches_mix, total_mix = self._steady_state_8184mb(cpp_hashes=tier3_hashes)
+        for stride in (1, 4, 7, 9, 18):
+            wmr_hits = 0
+            tier3_any_hits = 0
+            for step in range(102):
+                p_mix = policy.compute_budget_plan(
+                    caches=caches_mix,
+                    usage_bytes=total_mix,
+                    usage_count=len(caches_mix),
+                    now_epoch=NOW_EPOCH,
+                    cpp_hash=new_hash,
+                    run_number=100 + step * stride,
+                )
+                self.assertLessEqual(
+                    sum(p_mix.allow_map.values()) + sum(p_mix.msys2_allow_map.values()),
+                    p_mix.remaining_budget_bytes,
+                )
+                if "windows-mingw-release" in p_mix.allow_map:
+                    wmr_hits += 1
+                if any(p in tier3_hashes for p in p_mix.allow_map):
+                    tier3_any_hits += 1
+            self.assertGreaterEqual(wmr_hits, 2, f"stride={stride}: windows-mingw-release starved ({wmr_hits}/102)")
+            self.assertGreaterEqual(tier3_any_hits, 10, f"stride={stride}: Tier 3 presets starved ({tier3_any_hits}/102)")
 
         # Free space so remaining after 780 MB MSYS2 reserve >= 2.10 GB -> linux-gcc-control gets admitted.
         caches_open, _ = self._steady_state_8184mb()
@@ -664,17 +735,18 @@ class PlanBudgetTests(unittest.TestCase):
 
     def test_unsaved_cold_recovery_beats_existing_caches(self) -> None:
         caches, total = self._steady_state_8184mb(exclude_presets={"linux-gcc-debug"})
-        # Pad non-ccache so remaining is exactly 900 MB (fits unsaved linux-gcc-debug 860 MB only).
+        # Pad non-ccache so remaining is exactly 900 MB (fits unsaved linux-gcc-debug 860 MB when Tier 1b leads).
         pad = (10_000_000_000 - policy.DEFAULT_SAFETY_MARGIN_BYTES - 900_000_000) - total
         caches[0]["size_in_bytes"] = int(caches[0]["size_in_bytes"]) + pad
         total = sum(int(c["size_in_bytes"]) for c in caches)
+        ccache_first_run = next(r for r in range(50) if not policy._msys2_before_unsaved_ccache(r))
         plan = policy.compute_budget_plan(
             caches=caches,
             usage_bytes=total,
             usage_count=len(caches),
             now_epoch=NOW_EPOCH,
             cpp_hash="cold000000000001",
-            run_number=0,
+            run_number=ccache_first_run,
         )
         self.assertEqual(plan.remaining_budget_bytes, 900_000_000)
         self.assertEqual(plan.allow_map, {"linux-gcc-debug": 860_000_000})
@@ -1105,6 +1177,48 @@ sys.exit(0)
             # Zero cap denies without reading directory
             dec_zero = policy.check_dir_budget(label="msys2-control", target_dir=msys_dir, max_bytes=0)
             self.assertEqual((dec_zero.should_save, dec_zero.reason), (False, "budget-not-allowed"))
+
+            # Raw-size fallback (--no-measure-zstd / missing zstd -> zstd_bytes == -1):
+            # (a) exact boundary raw_bytes == max_bytes -> should_save=True
+            dec_exact = policy.check_dir_budget(
+                label="msys2-release", target_dir=msys_dir, max_bytes=8192, measure_zstd=False
+            )
+            self.assertEqual(
+                (dec_exact.should_save, dec_exact.reason, dec_exact.raw_bytes, dec_exact.zstd_bytes, dec_exact.effective_bytes),
+                (True, "within-budget", 8192, -1, 8192),
+            )
+            # (b) raw_bytes == max_bytes + 1 -> should_save=False (size-cap-exceeded)
+            with contextlib.redirect_stderr(io.StringIO()) as err_plus1:
+                dec_plus1 = policy.check_dir_budget(
+                    label="msys2-release", target_dir=msys_dir, max_bytes=8191, measure_zstd=False
+                )
+            self.assertEqual(
+                (dec_plus1.should_save, dec_plus1.reason, dec_plus1.raw_bytes, dec_plus1.zstd_bytes, dec_plus1.effective_bytes),
+                (False, "size-cap-exceeded", 8192, -1, 8192),
+            )
+            self.assertIn("exceeds", err_plus1.getvalue())
+
+            # (c) Large raw overflow (520 MB sparse file vs 390 MB cap) via CLI --no-measure-zstd
+            sparse_dir = tmp / "msys64_sparse"
+            sparse_dir.mkdir()
+            with (sparse_dir / "big.img").open("wb") as fh:
+                fh.truncate(520_000_000)
+            gh_raw_out = tmp / "dir_raw_out.txt"
+            proc_raw = subprocess.run(
+                [
+                    sys.executable, "-S", str(SCRIPT), "check-dir-budget",
+                    "--label", "msys2-control", "--dir", str(sparse_dir),
+                    "--max-bytes", "390000000", "--no-measure-zstd",
+                    "--github-output", str(gh_raw_out),
+                ],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc_raw.returncode, 0, proc_raw.stderr)
+            raw_out = dict(line.split("=", 1) for line in gh_raw_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(
+                (raw_out["should_save"], raw_out["reason"], raw_out["raw_bytes"], raw_out["zstd_bytes"], raw_out["effective_bytes"]),
+                ("false", "size-cap-exceeded", "520000000", "-1", "520000000"),
+            )
 
 
 @unittest.skipIf(CCACHE_BIN is None or C_COMPILER is None, "real ccache and a C compiler are required")
