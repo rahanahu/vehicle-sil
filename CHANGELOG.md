@@ -26,6 +26,7 @@ This first release candidate for 0.15.0 lets you start a single ECU, add others 
 
 ### Fixed
 
+- Fixed false shared-bus warnings and loop errors when the XL driver identifies distinct Vector Virtual CAN devices by (`hwType`, `hwIndex`). Channels on the same virtual device are still treated as sharing a bus (#876).
 - Improved diagnostics for unavailable SocketCAN targets and advertised pinned XL channel support in the launcher greeting (#947, #948).
 - The GUI shows unplaced ECU variables, distinguishes deferred readings and pending writes from completed actions, and clears stale participant details on restart. Reopening a watch in the same turn refreshes evicted readings even while paused (#950, #951, #952).
 
