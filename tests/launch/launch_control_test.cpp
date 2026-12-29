@@ -3509,7 +3509,84 @@ bool is_zombie_linux(pid_t pid) noexcept
     const auto rparen = line.rfind(')');
     return rparen != std::string::npos && rparen + 2 < line.size() && line[rparen + 2] == 'Z';
 }
+
+bool all_threads_stopped_linux(pid_t pid, std::vector<std::string>& tids_out)
+{
+    tids_out.clear();
+    std::error_code ec;
+    const fs::path task_dir("/proc/" + std::to_string(pid) + "/task");
+    std::size_t stopped_count = 0;
+    for (const fs::directory_entry& entry : fs::directory_iterator(task_dir, ec))
+    {
+        if (ec)
+        {
+            return false;
+        }
+        std::ifstream in(entry.path() / "stat");
+        std::string line;
+        if (!std::getline(in, line))
+        {
+            return false;
+        }
+        const auto rparen = line.rfind(')');
+        if (rparen == std::string::npos || rparen + 2 >= line.size())
+        {
+            return false;
+        }
+        const char state = line[rparen + 2];
+        if (state == 'T' || state == 't')
+        {
+            ++stopped_count;
+            tids_out.push_back(entry.path().filename().string());
+        }
+        else if (state == 'Z')
+        {
+            tids_out.push_back(entry.path().filename().string());
+        }
+        else
+        {
+            return false;
+        }
+    }
+    if (ec || stopped_count == 0)
+    {
+        return false;
+    }
+    std::sort(tids_out.begin(), tids_out.end());
+    return true;
+}
 #endif
+
+void freeze_process_group_posix(long pid, const std::string& what)
+{
+    require(pid > 0 && ::kill(-static_cast<pid_t>(pid), SIGSTOP) == 0, what);
+#ifdef __linux__
+    // On Linux, kill(-pgid, SIGSTOP) queues SIGSTOP in shared_pending and returns before
+    // every sibling thread (such as SIL Kit's background I/O thread) enters TASK_STOPPED.
+    // Wait for two consecutive /proc/<pid>/task snapshots with the same thread set stopped.
+    const pid_t target = static_cast<pid_t>(pid);
+    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+    std::vector<std::string> prev_tids;
+    std::vector<std::string> curr_tids;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (all_threads_stopped_linux(target, curr_tids))
+        {
+            if (!prev_tids.empty() && curr_tids == prev_tids)
+            {
+                return;
+            }
+            prev_tids = curr_tids;
+        }
+        else
+        {
+            prev_tids.clear();
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    throw std::runtime_error(what + " (timed out waiting for all threads to stop)");
+#endif
+}
 
 #endif
 
@@ -4214,7 +4291,7 @@ void individual_stop_freerun_can_zero_ecu_pause_and_hold(const fs::path& ecu, co
             const long pidA = read_pid_file(sub / "A.pid");
             const auto lvA = connected_peer_of(*h, "A");
 
-            require(::kill(-static_cast<pid_t>(pidA), SIGSTOP) == 0, "freerun_forced: SIGSTOP A failed");
+            freeze_process_group_posix(pidA, "freerun_forced: SIGSTOP A failed");
             const auto outA = stop_peer_and_wait(controls, "A", lvA.connection_id, lvA.incarnation);
             require(outA.completion == runner::PeerStopCompletion::ForcedStop && outA.forced && !outA.reap_unconfirmed,
                     "freerun_forced: expected ForcedStop for A, got " + outA.detail);
@@ -4830,7 +4907,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
             cap.wait_for({"\"event\":\"log\"", "\"source\":\"B\"", "chatter 0.0"});
 
             // Freeze B with SIGSTOP so it cannot respond to stdin EOF.
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "SIGSTOP B failed");
             const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             require(outB.completion == runner::PeerStopCompletion::ForcedStop && outB.forced && !outB.reap_unconfirmed,
                     "expected confirmed ForcedStop for frozen B, got " + outB.detail);
@@ -5066,7 +5143,7 @@ void individual_stop_unresponsive_forced_and_unconfirmed(const fs::path& ecu, co
             }
             pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "SIGSTOP B failed");
             g_eperm_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
 
             const auto outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
@@ -5458,7 +5535,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "force then global Stop: SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "force then global Stop: SIGSTOP B failed");
             g_global_stop_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
         });
@@ -5541,7 +5618,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             require(controls.time().apply(stp, "stdin").accepted, "forced stop at stop_at: step 60 refused");
             cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
 
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "forced stop at stop_at: SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "forced stop at stop_at: SIGSTOP B failed");
             std::promise<void> acc_p;
             auto acc_f = acc_p.get_future();
             std::promise<runner::PeerStopOutcome> done_p;
@@ -5651,7 +5728,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "crash before force: SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "crash before force: SIGSTOP B failed");
             g_crash_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             if (outB.completion != runner::PeerStopCompletion::Failed)
@@ -5741,7 +5818,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "clean exit before force: SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "clean exit before force: SIGSTOP B failed");
             g_clean_shutdown_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             stops.request(runner::stop_source::kStopCommand);
@@ -5950,7 +6027,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 }
                 const long pidB = read_pid_file(sub / "B.pid");
                 const auto lvB = connected_peer_of(*h, "B");
-                require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "unconfirmed tree after handover: SIGSTOP B failed");
+                freeze_process_group_posix(pidB, "unconfirmed tree after handover: SIGSTOP B failed");
                 g_unconfirmed_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
                 outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
             });
@@ -6072,7 +6149,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             }
             const long pidB = read_pid_file(sub / "B.pid");
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, "exit after handover: SIGSTOP B failed");
+            freeze_process_group_posix(pidB, "exit after handover: SIGSTOP B failed");
             g_late_exit_target.store(static_cast<pid_t>(pidB), std::memory_order_release);
             outB = stop_peer_and_wait(controls, "B", lvB.connection_id, lvB.incarnation);
         });
@@ -6170,7 +6247,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             const auto lvB = connected_peer_of(*h, "B");
             if (forced_mode)
             {
-                require(::kill(-static_cast<pid_t>(pidB), SIGSTOP) == 0, tag + ": SIGSTOP B failed");
+                freeze_process_group_posix(pidB, tag + ": SIGSTOP B failed");
             }
             std::promise<runner::PeerStopDecision> dec_p;
             auto dec_f = dec_p.get_future();
@@ -6453,8 +6530,8 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
             pidB.store(read_pid_file(sub / "B.pid"), std::memory_order_release);
             holder_pid.store(read_pid_file(sub / "B-stdout-holder.pid"), std::memory_order_release);
             const auto lvB = connected_peer_of(*h, "B");
-            require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                    "handover with stdout held: SIGSTOP B failed");
+            freeze_process_group_posix(pidB.load(std::memory_order_acquire),
+                                       "handover with stdout held: SIGSTOP B failed");
             std::promise<runner::PeerStopDecision> dec_p;
             auto dec_f = dec_p.get_future();
             runner::PeerStopRequest req;
@@ -7626,8 +7703,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
                 pidA.store(read_pid_file(sub / "A.pid"), std::memory_order_release);
                 pidB.store(read_pid_file(sub / "B.pid"), std::memory_order_release);
                 const auto lvB = connected_peer_of(*h, "B");
-                require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                        tag + ": SIGSTOP B failed");
+                freeze_process_group_posix(pidB.load(std::memory_order_acquire), tag + ": SIGSTOP B failed");
                 runner::PeerStopRequest req;
                 req.participant = "B";
                 req.connection_id = lvB.connection_id;
@@ -7788,8 +7864,8 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
             require(h->wait_settled({"A", "B"}, SimTime{} + 60ms, scaled_timeout(30s)),
                     "deterministic natural stop reap: not settled at 60ms");
 
-            require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                    "deterministic natural stop reap: SIGSTOP B failed");
+            freeze_process_group_posix(pidB.load(std::memory_order_acquire),
+                                       "deterministic natural stop reap: SIGSTOP B failed");
             std::promise<void> acc_p;
             auto acc_f = acc_p.get_future();
             std::promise<runner::PeerStopOutcome> done_p;
@@ -7968,8 +8044,8 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
             require(h->wait_settled({"A", "B"}, SimTime{} + 60ms, scaled_timeout(30s)),
                     "operator stop after final sync: not settled at 60ms");
 
-            require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                    "operator stop after final sync: SIGSTOP B failed");
+            freeze_process_group_posix(pidB.load(std::memory_order_acquire),
+                                       "operator stop after final sync: SIGSTOP B failed");
             std::promise<void> acc_p;
             auto acc_f = acc_p.get_future();
             std::promise<runner::PeerStopOutcome> done_p;
@@ -8116,8 +8192,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
             cap.wait_for({"\"event\":\"state\"", "\"paused\":true,", "\"paused_at_ns\":60000000,"}, p0 + 1);
             require(h->wait_settled({"A", "B"}, SimTime{} + 60ms, scaled_timeout(30s)), tag + ": not settled at 60ms");
 
-            require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                    tag + ": SIGSTOP B failed");
+            freeze_process_group_posix(pidB.load(std::memory_order_acquire), tag + ": SIGSTOP B failed");
             std::promise<void> acc_p;
             auto acc_f = acc_p.get_future();
             std::promise<runner::PeerStopOutcome> done_p;
@@ -8186,19 +8261,36 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         }
     }
 
-    // 4. When a detached child holds B's inherited stdout/stderr pipes and SIL Kit sockets open
-    //    across natural stop_at (both forced-kill and cooperative self-exit paths), RunWatch must
-    //    fail at op.force_deadline with reap_unconfirmed instead of deadlocking forever.
-    for (const bool forced_mode : {true, false})
+    // 4. When a detached child holds B's inherited stdout/stderr pipes (and SIL Kit sockets) open
+    //    across natural stop_at:
+    //    - If B is frozen or exits abruptly without SIL Kit Shutdown, B blocks SIL Kit's shutdown
+    //      barrier and RunWatch fails the individual stop at op.force_deadline with reap_unconfirmed.
+    //    - If B completes clean SIL Kit Shutdown before stop_at while its output pipes remain held,
+    //      Controller genuinely reaches Shutdown before op.force_deadline, RunWatch hands the
+    //      pending individual stop over to global run end, and end_children() still fails RunReport
+    //      with reap_unconfirmed == true (no false pass).
+    enum class HolderNatstopMode
     {
-        const std::string tag =
-            forced_mode ? "detached_stdout_holder_forced_natstop" : "detached_stdout_holder_self_exit_natstop";
+        ForcedFrozen,
+        UncleanSelfExit,
+        CleanShutdownHandover,
+    };
+    for (const HolderNatstopMode mode :
+         {HolderNatstopMode::ForcedFrozen, HolderNatstopMode::UncleanSelfExit, HolderNatstopMode::CleanShutdownHandover})
+    {
+        const bool forced_mode = mode == HolderNatstopMode::ForcedFrozen;
+        const bool handover_mode = mode == HolderNatstopMode::CleanShutdownHandover;
+        const std::string tag = forced_mode     ? "detached_stdout_holder_forced_natstop"
+                                : handover_mode ? "detached_stdout_holder_handover_natstop"
+                                                : "detached_stdout_holder_self_exit_natstop";
         const fs::path sub = dir / tag;
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "step-ms 10\npid\nvariables\n";
-        std::ofstream(sub / "B.behaviour") << "step-ms 50\npid\nvariables\ndetached-stdout-holder "
-                                           << process::shown_path(helper) << "\n"
-                                           << (forced_mode ? "" : "exit-on-stop 0\n");
+        std::ofstream(sub / "B.behaviour")
+            << "step-ms 50\npid\nvariables\n"
+            << (handover_mode ? "detached-pipe-only-holder " : "detached-stdout-holder ")
+            << process::shown_path(helper) << "\n"
+            << (mode == HolderNatstopMode::UncleanSelfExit ? "exit-on-stop 0\n" : "");
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
         EventCapture cap;
@@ -8218,7 +8310,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         asked.intent.stop_at_ms = 80;
-        asked.host.stop_timeout_ms = scaled_timeout(1000ms).count();
+        asked.host.stop_timeout_ms = scaled_timeout(handover_mode ? 5000ms : 1000ms).count();
 
         std::atomic<int> complete_calls{0};
         std::atomic<long> pidA{0};
@@ -8269,8 +8361,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
 
             if (forced_mode)
             {
-                require(::kill(-static_cast<pid_t>(pidB.load(std::memory_order_acquire)), SIGSTOP) == 0,
-                        tag + ": SIGSTOP B failed");
+                freeze_process_group_posix(pidB.load(std::memory_order_acquire), tag + ": SIGSTOP B failed");
             }
             std::promise<void> acc_p;
             auto acc_f = acc_p.get_future();
@@ -8295,8 +8386,8 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
 
             if (!forced_mode)
             {
-                // Let B call std::_Exit(0) on stdin EOF and be reaped by RunWatch before resume so
-                // stop_at enters the cooperative/self-exit !is_controller_running() branch.
+                // Wait for B to exit on stdin EOF (either std::_Exit(0) without SIL Kit Shutdown,
+                // or clean SIL Kit Shutdown while holder keeps stdout/stderr open) before resume.
                 wait_pid_gone(pidB.load(std::memory_order_acquire), 30s);
             }
 
@@ -8323,12 +8414,25 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         driver.join();
         const std::string text = launch::format_run_text(report);
         require(complete_calls.load(std::memory_order_acquire) == 1, tag + ": expected 1 completion");
-        require(outB.completion == runner::PeerStopCompletion::Failed && outB.reap_unconfirmed,
-                tag + ": expected Failed with reap_unconfirmed, got " + outB.detail);
-        const std::string expected_detail =
-            forced_mode ? "output stream closure" : "output streams still open";
-        require(outB.detail.find(expected_detail) != std::string::npos,
-                tag + ": expected detail containing '" + expected_detail + "', got: " + outB.detail);
+        if (handover_mode)
+        {
+            require(outB.completion == runner::PeerStopCompletion::HandedOver && !outB.forced &&
+                        !outB.reap_unconfirmed,
+                    tag + ": expected cooperative HandedOver without mid-run reap_unconfirmed, got " + outB.detail);
+            require(outB.detail == "handed over to global run end",
+                    tag + ": expected handed over detail, got: " + outB.detail);
+            require(report.run && report.run->end.simulation == runner::SimulationEnd::ReachedStopAt,
+                    tag + ": expected ReachedStopAt:\n" + text);
+        }
+        else
+        {
+            require(outB.completion == runner::PeerStopCompletion::Failed && outB.reap_unconfirmed,
+                    tag + ": expected Failed with reap_unconfirmed, got " + outB.detail);
+            const std::string expected_detail =
+                forced_mode ? "output stream closure" : "output streams still open";
+            require(outB.detail.find(expected_detail) != std::string::npos,
+                    tag + ": expected detail containing '" + expected_detail + "', got: " + outB.detail);
+        }
         require(!process_alive_posix(pidB.load(std::memory_order_acquire)), tag + ": B PID still alive");
         wait_pid_gone(pidA.load(std::memory_order_acquire), 10s);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 &&

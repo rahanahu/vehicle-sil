@@ -840,6 +840,12 @@ public:
             else if (word == "detached-stdout-holder")
             {
                 in >> detached_stdout_holder_;
+                detached_stdout_holder_pipes_only_ = false;
+            }
+            else if (word == "detached-pipe-only-holder")
+            {
+                in >> detached_stdout_holder_;
+                detached_stdout_holder_pipes_only_ = true;
             }
             else if (word == "variables")
             {
@@ -1446,6 +1452,19 @@ public:
                 if (child == 0)
                 {
                     static_cast<void>(::setsid());
+                    if (detached_stdout_holder_pipes_only_)
+                    {
+                        static_cast<void>(::close(0));
+                        long max_fd = ::sysconf(_SC_OPEN_MAX);
+                        if (max_fd < 0 || max_fd > 65536)
+                        {
+                            max_fd = 4096;
+                        }
+                        for (int fd = 3; fd < static_cast<int>(max_fd); ++fd)
+                        {
+                            static_cast<void>(::close(fd));
+                        }
+                    }
                     ::execl(detached_stdout_holder_.c_str(), detached_stdout_holder_.c_str(),
                             "--pid-file", holder_pid_file.c_str(), "--sleep-ms", "600000",
                             static_cast<char*>(nullptr));
@@ -1767,6 +1786,7 @@ private:
     std::shared_ptr<WatcherResources> watchers_ = std::make_shared<WatcherResources>();
     std::string grandchild_;
     std::string detached_stdout_holder_;
+    bool detached_stdout_holder_pipes_only_ = false;
     long long exit_at_ = -1;
     int exit_code_ = 0;
     long long clean_stop_at_ = -1;
