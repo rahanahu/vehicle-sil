@@ -1,5 +1,5 @@
 // The parts of the run: status, the run buttons and the time controls.
-import { getLowClient, readStartPaused } from '../front-low';
+import { getLowClient, readStartPaused, tryGetLowClient } from '../front-low';
 import { ActionError, watch } from '../index';
 import { isSpeedWithinLimits, parseRunUntilMsText } from '../ui';
 import { onUiTextChange, uiText } from './ui-text';
@@ -42,6 +42,7 @@ export class VsilStatusElement extends Part {
     const time = h('span', { class: 'vsil-time' });
     const problem = h('span', { class: 'vsil-problem', role: 'alert' });
     root.append(state, ' ', time, ' ', problem);
+    const variables = tryGetLowClient(client)?.variables.state;
     const renderStatus = (s: FrontStatus) => {
       state.textContent =
         s.link !== 'online'
@@ -51,6 +52,15 @@ export class VsilStatusElement extends Part {
             : (s.run === 'ended' || s.run === 'crashed') && s.result && !s.problem
               ? s.result.message // with a problem, the problem has the sentence
               : s.run;
+      // The launcher can already be holding at zero while variable synchronization is pending.
+      if (s.link === 'online' && s.run === 'paused' && variables) {
+        const snapshot = variables.get();
+        const status = snapshot.run_id === s.run_id ? snapshot.status : 'unknown';
+        if (status !== 'ready') {
+          const unavailable = status === 'failed' || status === 'ended';
+          state.textContent += ` (${uiText(unavailable ? 'variables-unavailable' : 'preparing-variables')})`;
+        }
+      }
       problem.textContent = s.problem ? reasonText(s.problem) : '';
     };
     const renderClock = () => {
@@ -76,6 +86,7 @@ export class VsilStatusElement extends Part {
         setData(this, 'problem', s.problem ? s.problem.code : null);
       }),
     );
+    if (variables) this.own(variables.subscribe(() => renderStatus(client.status.get())));
     this.own(onReasonTextChange(() => renderStatus(client.status.get())));
     this.own(
       onUiTextChange(() => {

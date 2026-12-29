@@ -61,6 +61,28 @@ describe('screen manual inputs', () => {
     return rig;
   }
 
+  it('refuses an ordinary edit until variables sync even when already paused at zero', async () => {
+    const rig = await open();
+    await rig.deliver(
+      helloMsg({ session: summary({ variables: makeVariablesSummary([], 'connecting') }) }),
+      event(pausedAt(1, 1, 0, true)),
+      makeSynced(),
+    );
+    const manual = rig.front.createManualInputs();
+    expect(rig.front.status.get().run).toBe('paused');
+    expect(rig.front.variable(throttle).get()).toMatchObject({
+      can_write: false,
+      why: { code: 'not-ready' },
+    });
+    expect(manual.write(throttle, 45)).toBe(false);
+    await rig.deliver({ type: 'variables', run_id: '1', variables });
+    expect(manual.pending(throttle)).toBeNull();
+    expect(manual.write(throttle, 65)).toBe(true);
+    expect(manual.pending(throttle)).toBe(65);
+    rig.http.verify();
+    manual.close();
+  });
+
   it.each(['direct', 'range'])('cancels deferred %s writes on screen close', async (mode) => {
     const rig = await start(stateEvent(1, { time_epoch: 1 }));
     const manual = rig.front.createManualInputs();
@@ -141,6 +163,14 @@ describe('screen manual inputs', () => {
     await rig.deliver(event(pausedAt(2, 2, 110)));
     await advance;
     expect(edits.pending(throttle)).toBeNull();
+    expect(edits.discarded).toBe(true);
+    expect(other.discarded).toBe(false);
+    expect(edits.write(throttle, 60)).toBe(true);
+    expect(edits.discarded).toBe(false);
+    await rig.deliver(event(stateEvent(3, { time_epoch: 3 })));
+    expect(edits.discarded).toBe(true);
+    rig.socket.close();
+    expect(edits.discarded).toBe(false);
     edits.close();
     other.close();
   });
@@ -158,6 +188,8 @@ describe('screen manual inputs', () => {
       expect(manual.pending(brake)).toBeNull();
       rig.http.verify();
 
+      expect(manual.queuedFailure).toBeNull();
+      expect(manual.discarded).toBe(false);
       const deliberateRetry = manual.step(10);
       rig.http.expectOne('api/time').flush(decision('step', 2, 110));
       await rig.deliver(event(pausedAt(2, 2, 110)));
@@ -167,28 +199,38 @@ describe('screen manual inputs', () => {
     },
   );
 
-  it('keeps the write receipt when a different screen advances before Step admission', async () => {
-    const rig = await start();
-    const manual = rig.front.createManualInputs();
-    manual.write(throttle, 80);
-    const advance = manual.step(10);
-    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
-    await rig.turn();
-    rig.http
-      .expectOne('api/time')
-      .flush(
-        { error: { code: 'epoch-mismatch', message: 'another step won' } },
-        { status: 409, statusText: 'Conflict' },
-      );
-    await expect(advance).rejects.toMatchObject({
-      code: 'epoch-mismatch',
-      outcome: 'unknown',
-      operation: { run_id: '1', seq: 10 },
-    });
-    expect(manual.pending(throttle)).toBeNull();
-    rig.http.verify();
-    manual.close();
-  });
+  it.each(['step', 'resume'] as const)(
+    'keeps the write receipt when another screen wins before %s',
+    async (op) => {
+      const rig = await start();
+      const manual = rig.front.createManualInputs();
+      manual.write(throttle, 80);
+      const advance = op === 'step' ? manual.step(10) : manual.resume();
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
+      await rig.turn();
+      rig.http
+        .expectOne('api/time')
+        .flush(
+          { error: { code: 'epoch-mismatch', message: 'another step won' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await expect(advance).rejects.toMatchObject({
+        code: 'epoch-mismatch',
+        outcome: 'unknown',
+        operation: { run_id: '1', seq: 10 },
+      });
+      expect(manual.pending(throttle)).toBeNull();
+      expect(manual.discarded).toBe(false);
+      expect(manual.queuedFailure).toMatchObject({
+        op,
+        error: { outcome: 'unknown', operation: { seq: 10 } },
+      });
+      await rig.deliver({ type: 'session', session: summary({ variables }, '2') });
+      expect(manual.queuedFailure).toBeNull();
+      rig.http.verify();
+      manual.close();
+    },
+  );
 
   it('refuses an invalid Step before consuming or sending edits', async () => {
     const rig = await start();
@@ -263,6 +305,7 @@ describe('screen manual inputs', () => {
     await rig.deliver({ type: 'session', session: summary({ variables }, '2') });
     await rig.deliver(event(pausedAt(2, 1), '2'), { type: 'variables', run_id: '2', variables });
     expect(manual.pending(throttle)).toBeNull();
+    expect(manual.discarded).toBe(false);
     expect(manual.write(throttle, 60, pin)).toBe(false);
     expect(rig.front.status.get()).toMatchObject({ link: 'online', run: 'paused', run_id: '2' });
     expect(rig.front.variable(throttle).get()).toMatchObject({ can_write: true, why: null });

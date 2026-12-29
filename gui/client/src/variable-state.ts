@@ -21,7 +21,8 @@ import type {
  * - live: the last value while running.
  * - paused: the value at the paused time (includes the values of steps that began before that time).
  * - stale: a value that may be out of date (why: the screen lost its connection to the server, the server is
- *   reconnecting to the launcher, the ECU disconnected, or reading values keeps failing).
+ *   reconnecting to the launcher, the ECU disconnected, reads keep failing, or the latest frame
+ *   does not confirm the current stop point).
  * - ended: the last value read in a run that has ended.
  */
 export type ValueCondition =
@@ -34,6 +35,8 @@ export type ValueCondition =
       kind: 'stale';
       reading: VariableReading;
       why: 'connection' | 'reconnecting' | 'peer' | 'reading';
+      /** A frame has not yet confirmed the stop point. No read failure was reported. */
+      awaitingStopPoint?: true;
     }
   | { kind: 'ended'; reading: VariableReading };
 
@@ -115,7 +118,7 @@ export function valueCondition(input: ConditionInput): ValueCondition {
   const stopPoint = input.pauseStopPoint;
   if (stopPoint?.paused) {
     if (stopPoint.holding || reading.holding === true) {
-      return { kind: 'stale', reading, why: 'reading' };
+      return { kind: 'stale', reading, why: 'reading', awaitingStopPoint: true };
     }
     const hasStopPointMeta = stopPoint.pausedAtNs !== null || stopPoint.timeEpoch !== null;
     if (hasStopPointMeta) {
@@ -132,12 +135,12 @@ export function valueCondition(input: ConditionInput): ValueCondition {
       if (reading.paused && simMatches && epochMatches) {
         return { kind: 'paused', reading };
       }
-      return { kind: 'stale', reading, why: 'reading' };
+      return { kind: 'stale', reading, why: 'reading', awaitingStopPoint: true };
     }
     return reading.paused ? { kind: 'paused', reading } : { kind: 'live', reading };
   }
   if (reading.holding === true) {
-    return { kind: 'stale', reading, why: 'reading' };
+    return { kind: 'stale', reading, why: 'reading', awaitingStopPoint: true };
   }
   if (
     stopPoint &&
@@ -157,6 +160,8 @@ export function sameCondition(a: ValueCondition, b: ValueCondition): boolean {
   if (a.kind !== b.kind) return false;
   const reading = (c: ValueCondition) => ('reading' in c ? c.reading : undefined);
   const status = (c: ValueCondition) => (c.kind === 'unavailable' ? c.status : undefined);
+  if (a.kind === 'stale' && b.kind === 'stale' && a.awaitingStopPoint !== b.awaitingStopPoint)
+    return false;
   const why = (c: ValueCondition) => (c.kind === 'stale' ? c.why : undefined);
   return reading(a) === reading(b) && status(a) === status(b) && why(a) === why(b);
 }

@@ -1194,6 +1194,11 @@ describe('the front door: a variable', () => {
       expect(rpm.get().condition.kind).toBe('stale');
       expect(rpm.get().stale).toBe(true);
 
+      expect(rpm.get().value).toBe(1550);
+      expect(rpm.get().problem).toBeNull();
+      expect(rpm.get().note).toContain('waiting for a value');
+      expect(rpm.get().note).not.toContain('failing');
+
       // Matching P2 frame clears stale back to paused (even with older low-rate sample_ns).
       await rig.deliver({
         type: 'values',
@@ -1265,6 +1270,8 @@ describe('the front door: a variable', () => {
       expect(rpm.get().condition.kind).toBe('stale');
       expect(rpm.get().stale).toBe(true);
 
+      expect(rpm.get().note).toContain('waiting for a value');
+
       // State(P4) arrives after values(P4) -> re-evaluates stored (simNs, timeEpoch, holding) -> paused!
       await rig.deliver(
         event(
@@ -1295,6 +1302,8 @@ describe('the front door: a variable', () => {
       );
       expect(rpm.get().condition.kind).toBe('stale');
       expect(rpm.get().stale).toBe(true);
+
+      expect(rpm.get().note).toContain('waiting for a value');
 
       // Exact >2^53 bigint comparison via parseProtocolJson sidecar + WatchRegistry + valueCondition:
       // 1ns mismatch (9007199254740992n vs 9007199254740993n) is stale; exact 9007199254740993n is paused.

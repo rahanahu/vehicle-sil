@@ -1619,7 +1619,7 @@
       "target": "Resume"
     },
     "headerStep": {
-      "source": "ステップ",
+      "source": "ステップ送り",
       "target": "Step"
     },
     "headerStepMsLabel": {
@@ -4825,6 +4825,26 @@
     "3690095542545738924": {
       "source": "診断器を停止しました。",
       "target": "Diagnostic stopped."
+    },
+    "headerInputsQueued": {
+      "source": "入力は受付済みです（書き込み #{$seq}）。{$action}の完了を確認できません（{$code}）。再試行する前に現在の値を確認してください。",
+      "target": "Inputs were queued (write #{$seq}). We could not confirm that {$action} completed ({$code}). Check the current values before retrying."
+    },
+    "headerInputsDiscarded": {
+      "source": " 一時停止の位置が変わったため、このタブの未送信の入力を破棄しました。必要な値は再入力してください。 ",
+      "target": "The pause point changed. This tab discarded unsent inputs. Re-enter any values you still need."
+    },
+    "headerSharedRun": {
+      "source": "共有実行",
+      "target": "Shared run"
+    },
+    "headerStartSaved": {
+      "source": "保存済みの構成で開始",
+      "target": "Start with saved configuration"
+    },
+    "designSaveFailedStart": {
+      "source": "「開始」では保存済みの構成ファイルを使います。未保存の編集内容は実行に反映されません。",
+      "target": "Start uses the saved configuration file. Unsaved edits will not be included in the run."
     }
   }
 }

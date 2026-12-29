@@ -23,6 +23,8 @@ export const DEFAULT_UI_TEXT = {
   'custom-speed': 'Custom speed',
   fastest: 'fastest',
   ready: 'ready',
+  'preparing-variables': 'preparing variables',
+  'variables-unavailable': 'variables unavailable',
   'behind-real-time': 'behind real time',
   apply: 'Apply',
   writing: 'writing…',

@@ -303,6 +303,21 @@ describe('DesignPage', () => {
     expect(q(fixture, tid('describe-again'))).toBeNull();
   });
 
+  it('explains which configuration Start uses after the server rejects invalid YAML', async () => {
+    const fixture = await openWith();
+    setInput(area(fixture), 'networks: [');
+    await settle();
+    click(fixture, 'save');
+    configPost().flush(
+      { error: { code: 'invalid-config', message: 'Cannot read the configuration file' } },
+      { status: 422, statusText: 'Unprocessable Entity' },
+    );
+    await settle();
+    expect(text(fixture, 'save-problem')).toContain('Cannot read the configuration file');
+    expect(text(fixture, 'save-problem')).toContain('保存済みの構成ファイル');
+    expect(area(fixture).value).toBe('networks: [');
+  });
+
   it("says why a save was refused, with the launcher's finding", async () => {
     const fixture = await openWith();
     await editAndSave(fixture);
