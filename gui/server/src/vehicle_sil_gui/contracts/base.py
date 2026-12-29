@@ -70,6 +70,7 @@ RUN_FIELDS: tuple[str, ...] = (
     "requires_step0",
     "peer",
     "initial_inputs",
+    "expect_xl",
 )
 CHECK_FIELDS: tuple[str, ...] = (*REQUEST_FIELDS, "text")
 
@@ -80,6 +81,7 @@ DEFAULT_PERIOD_MS_MAX: int = 60_000
 CAN_MAX_BYTES_MIN: int = 65_536
 CAN_MAX_BYTES_MAX: int = 4_294_967_296
 CAN_MAX_BYTES_DEFAULT: int = 67_108_864
+UINT32_MAX: int = (1 << 32) - 1
 UINT64_MAX: int = (1 << 64) - 1
 
 

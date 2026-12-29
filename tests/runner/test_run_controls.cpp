@@ -2469,9 +2469,11 @@ TEST_CASE(run_controls_scenario_and_individual_peer_ops_are_mutually_exclusive_w
         DynamicScenarioRequest dreq;
         dreq.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
 
+        CHECK(controls.peer_start_available());
         // 2a. Start dynamic scenario -> both individual stop & start rejected with ScenarioRunning.
         const Command ok1 = controls.submit_dynamic_scenario(dreq, "api");
         CHECK(ok1.accepted);
+        CHECK(!controls.peer_start_available());
         CHECK(TimeCommandsAccess::dynamic_scenario_running(controls.time()));
         {
             PeerStopRequest sreq;
@@ -2488,6 +2490,7 @@ TEST_CASE(run_controls_scenario_and_individual_peer_ops_are_mutually_exclusive_w
 
         // 2b. Complete dynamic scenario -> next individual stop & start succeed again.
         controls.complete_dynamic_scenario({});
+        CHECK(controls.peer_start_available());
         CHECK(!TimeCommandsAccess::dynamic_scenario_running(controls.time()));
         {
             PeerStopRequest sreq;
@@ -2558,6 +2561,7 @@ TEST_CASE(run_controls_scenario_and_individual_peer_ops_are_mutually_exclusive_w
         CHECK(stop_cmd.accepted);
 
         controls.complete_dynamic_scenario({});
+        CHECK(!controls.peer_start_available());
         controls.time().detach("done");
         controller->stop("done");
         peer->stop("done");

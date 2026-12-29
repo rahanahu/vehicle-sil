@@ -3016,6 +3016,12 @@ TEST_CASE(run_active_occupants_non_rpc_vs_rpc_reap_unconfirmed_and_runner_gate)
 
         WatchThreadGuard watch_guard(h);
 
+        PeerStartRequest diagnostic;
+        diagnostic.participant = "Diag";
+        diagnostic.unregistered_origin.emplace();
+        h.run_rejected_start(std::move(diagnostic), PeerStartRejection::UnsupportedRun);
+        CHECK(h.participants.active_occupants() == nullptr);
+
         std::unique_ptr<InProcessEcu> standby;
         const PeerStartOutcome started =
             h.start_in_process_late_join("Standby", standby, /*emit_samples=*/true, "standby-ready");

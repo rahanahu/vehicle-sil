@@ -718,7 +718,16 @@ launch::EventStream* start_events(const std::string& file, const std::vector<std
 #else
     const long pid = static_cast<long>(::getpid());
 #endif
-    shared().events->hello(pid, file, arguments, instance);
+    if constexpr (kControlServerEnabled)
+    {
+        // Only this serve process can say what it accepts on its run command.
+        constexpr std::string_view features[]{"gui-operator-v1"};
+        shared().events->hello(pid, file, arguments, instance, features);
+    }
+    else
+    {
+        shared().events->hello(pid, file, arguments, instance);
+    }
     return shared().events;
 }
 

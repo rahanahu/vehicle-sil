@@ -12,6 +12,8 @@ import json  # noqa: F401 - kept for callers/tests inspecting runtime.json
 import logging
 from pathlib import Path
 
+from vehicle_sil_control.protocol import EVENTS_FORMAT, _encode_serve_run, serve_run_payload
+
 from . import control, process
 from .contracts import parse_strict_json
 from .launcher import (
@@ -19,7 +21,6 @@ from .launcher import (
     file_only_check_command,
     serve_command,
     serve_prepare_command,
-    serve_run_command,
     with_participant_timeouts,
 )
 from .refusal import Refused
@@ -80,6 +81,22 @@ DEFAULT_FINISH_TIMEOUT_S = process.OUTPUT_GRACE_S + 1 + 3.0
 RESIDENT_READY_TIMEOUT_S = 10.0
 RUN_START_TIMEOUT_S = 10.0
 _FILE_ONLY_EXIT_CODES = frozenset({0, 1, 3, 4})
+
+
+def _serve_features(resident: _Resident) -> tuple[str, ...]:
+    """Use only this child's first hello and its accepted execution status."""
+    hello = resident.hello
+    status = resident.execution_status
+    if not hello or not status or resident.status_rev < 0 or hello.get("run") is not None:
+        return ()
+    version = hello.get("vehicle_sil_events")
+    launcher = hello.get("launcher")
+    features = hello.get("features")
+    if (type(version) is not int or version != EVENTS_FORMAT
+            or not isinstance(launcher, str) or not launcher or launcher != status.get("instance")
+            or not isinstance(features, list) or not all(isinstance(name, str) and name for name in features)):
+        return ()
+    return tuple(features)
 
 
 class _RunStartStatus(Enum):
@@ -635,19 +652,31 @@ class ServeRuntime:
                 reason="not-sent",
             )
         assert resident.proc.stdin is not None
+        features = _serve_features(resident)
+        if spec.requires_expect_xl and "expect-xl-v1" not in features:
+            raise Refused(
+                409, "launcher-unsupported", "the launcher cannot verify the selected XL channels",
+                {"mutated": False, "command": "run", "reason": "expect-xl-unsupported"},
+            )
         handle = ServeRunHandle(
             resident,
             command_id=resident.next_command_id(),
             on_finished=self._on_run_finished,
         )
-        payload = serve_run_command(
-            spec.request,
-            spec.timeline,
-            handle._command_id,
-            peer=spec.peer,
-            initial_inputs=spec.initial_inputs,
+        gui_credentials = spec.credentials is not None if resident.once else bool(resident.token)
+        payload = _encode_serve_run(
+            serve_run_payload(
+                spec.request,
+                spec.timeline,
+                handle._command_id,
+                peer=spec.peer,
+                initial_inputs=spec.initial_inputs,
+            ),
+            designate_gui=gui_credentials and "gui-operator-v1" in features,
         )
         resident.pending_run = handle
+        if spec.on_run_write is not None:
+            spec.on_run_write()
         try:
             resident.proc.stdin.write(payload)
         except (BrokenPipeError, ConnectionResetError, RuntimeError, OSError) as exc:

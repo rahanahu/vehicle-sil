@@ -51,6 +51,7 @@ class _ResolvedRun:
     checked_version: object | None = None
     peer: str | None = None
     initial_inputs: dict[str, bool | int | float] | None = None
+    expect_xl: dict[str, tuple[int, int, int, int]] | None = None
 
 
 def variables_ending(session: Session) -> bool:

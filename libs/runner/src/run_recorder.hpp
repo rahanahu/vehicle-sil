@@ -55,6 +55,9 @@ public:
     /// sample queueing in RunSamples.
     void begin(control_silkit::HubTransport& transport);
 
+    /// Main thread, once per new runtime slot, before its first control hello.
+    void add_participant(const std::string& name);
+
     /// Drains currently queued samples from RunSamples into the TimelineRecord. Main thread.
     void drain();
 
@@ -89,6 +92,7 @@ private:
 
     struct ParticipantState
     {
+        std::string added_name{}; ///< only for participants outside the fixed plan
         std::uint64_t current_generation = 0;
         bool connected = false;
         std::vector<Binding> bindings{};

@@ -12,6 +12,23 @@ RunSamples::RunSamples(std::vector<std::string> names, TrafficPlan plan, bool ke
 {
 }
 
+void RunSamples::add_participant(std::string name)
+{
+    const std::lock_guard lock(mutex_);
+    // Keep all tap indices valid before publishing the name.
+    names_.reserve(names_.size() + 1);
+    if (!scenario_.empty())
+    {
+        scenario_.resize(names_.size() + 1);
+    }
+    if (!recorder_.empty())
+    {
+        recorder_.resize(names_.size() + 1);
+    }
+    kept_.emplace_back();
+    names_.push_back(std::move(name));
+}
+
 RunSamples::~RunSamples()
 {
     untap();
@@ -70,15 +87,15 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
     }
     hub.set_values_tap([this](const std::string& participant, const std::string& incarnation,
                               const std::shared_ptr<const control::Snapshot>& sample) {
+        // Read before the lock; the hub's lock, which this runs under, orders the samples.
+        const SimTime controller = now_();
+        const std::lock_guard lock(mutex_);
         const auto name = std::find(names_.begin(), names_.end(), participant);
         if (name == names_.end())
         {
             return;
         }
         const auto i = static_cast<std::size_t>(name - names_.begin());
-        // Read before the lock; the hub's lock, which this runs under, orders the samples.
-        const SimTime controller = now_();
-        const std::lock_guard lock(mutex_);
         Kept& kept = kept_[i];
         switch_incarnation_locked(kept, incarnation);
         if (sample)
@@ -139,14 +156,14 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
     });
     hub.set_availability_tap([this](const std::string& participant, const std::string& incarnation,
                                     const std::shared_ptr<const control::AvailabilitySnapshot>& snapshot) {
+        const SimTime controller = now_();
+        const std::lock_guard lock(mutex_);
         const auto name = std::find(names_.begin(), names_.end(), participant);
         if (name == names_.end() || !snapshot)
         {
             return;
         }
         const auto i = static_cast<std::size_t>(name - names_.begin());
-        const SimTime controller = now_();
-        const std::lock_guard lock(mutex_);
         Kept& kept = kept_[i];
         switch_incarnation_locked(kept, incarnation);
         kept.last_step_time = std::max(kept.last_step_time, snapshot->time);
@@ -183,16 +200,16 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         }
     });
     hub.set_disconnect_tap([this](const std::string& participant, const std::string& incarnation) {
+        // Stamp with controller virtual time (lock-free atomic read) before acquiring mutex_;
+        // preserves Hub::mutex_ -> RunSamples::mutex_ lock ordering without calling back into Hub.
+        const SimTime controller_now = now_();
+        const std::lock_guard lock(mutex_);
         const auto name = std::find(names_.begin(), names_.end(), participant);
         if (name == names_.end())
         {
             return;
         }
         const auto i = static_cast<std::size_t>(name - names_.begin());
-        // Stamp with controller virtual time (lock-free atomic read) before acquiring mutex_;
-        // preserves Hub::mutex_ -> RunSamples::mutex_ lock ordering without calling back into Hub.
-        const SimTime controller_now = now_();
-        const std::lock_guard lock(mutex_);
         SimTime at = controller_now;
         if (kept_[i].incarnation == incarnation)
         {
@@ -248,13 +265,13 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         }
     });
     hub.set_reconnect_tap([this](const std::string& participant, const std::string& incarnation) {
+        const std::lock_guard lock(mutex_);
         const auto name = std::find(names_.begin(), names_.end(), participant);
         if (name == names_.end())
         {
             return;
         }
         const auto i = static_cast<std::size_t>(name - names_.begin());
-        const std::lock_guard lock(mutex_);
         Kept& kept = kept_[i];
         if (kept.incarnation == incarnation)
         {
@@ -309,14 +326,14 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         lifecycle_tapped_ = true;
         std::vector<control::PeerLifecycleEvent> initial_peers =
             hub.set_lifecycle_tap([this](const control::PeerLifecycleEvent& ev) {
+                const bool ending = hub_->is_run_ending();
+                const std::lock_guard lock(mutex_);
                 const auto name = std::find(names_.begin(), names_.end(), ev.participant);
                 if (name == names_.end())
                 {
                     return;
                 }
                 const auto i = static_cast<std::size_t>(name - names_.begin());
-                const bool ending = hub_->is_run_ending();
-                const std::lock_guard lock(mutex_);
                 if (generation_phase_ == GenerationRecordingPhase::Inactive)
                 {
                     return;
@@ -516,8 +533,8 @@ void RunSamples::untap()
 
 void RunSamples::scenario_begins(std::vector<std::string> incarnations, bool capture_availability)
 {
-    incarnations.resize(names_.size());
     const std::lock_guard lock(mutex_);
+    incarnations.resize(names_.size());
     scenario_ = std::move(incarnations);
     scenario_availability_ = capture_availability;
     scenario_queue_.clear();
@@ -529,13 +546,13 @@ std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenar
     std::vector<std::string> incarnations, SimTime p,
     std::vector<std::shared_ptr<const control::AvailabilitySnapshot>>* availability_seeds)
 {
+    const std::lock_guard lock(mutex_);
     incarnations.resize(names_.size());
     std::vector<std::shared_ptr<const control::Snapshot>> seeds(names_.size());
     if (availability_seeds != nullptr)
     {
         availability_seeds->assign(names_.size(), {});
     }
-    const std::lock_guard lock(mutex_);
     scenario_ = std::move(incarnations);
     scenario_availability_ = availability_seeds != nullptr;
     scenario_queue_.clear();
@@ -601,8 +618,8 @@ void RunSamples::scenario_ends()
 
 void RunSamples::recording_begins(std::vector<std::string> incarnations)
 {
-    incarnations.resize(names_.size());
     const std::lock_guard lock(mutex_);
+    incarnations.resize(names_.size());
     recorder_ = std::move(incarnations);
     recorder_queue_.clear();
 }
@@ -873,11 +890,15 @@ RunSamples::ObservedSampleSummary RunSamples::observed_samples(std::size_t index
 RunTraffic RunSamples::finish(std::int64_t end_ms)
 {
     const SimTime end = SimTime{std::chrono::milliseconds(end_ms)};
-    std::vector<TrafficSeen> seen(names_.size());
-    std::vector<std::string> incarnations(names_.size());
+    std::vector<std::string> names;
+    std::vector<TrafficSeen> seen;
+    std::vector<std::string> incarnations;
     {
         const std::lock_guard lock(mutex_);
-        for (std::size_t i = 0; i < names_.size(); ++i)
+        names = names_;
+        seen.resize(names.size());
+        incarnations.resize(names.size());
+        for (std::size_t i = 0; i < names.size(); ++i)
         {
             const Kept& kept = kept_[i];
             seen[i].restarted = kept.incarnations > 1;
@@ -891,12 +912,12 @@ RunTraffic RunSamples::finish(std::int64_t end_ms)
         // What each control agent's hello says. The hub cannot be asked inside the tap.
         for (const control::PeerInfo& peer : hub_->peers())
         {
-            const auto name = std::find(names_.begin(), names_.end(), peer.participant);
-            if (name == names_.end())
+            const auto name = std::find(names.begin(), names.end(), peer.participant);
+            if (name == names.end())
             {
                 continue;
             }
-            const auto i = static_cast<std::size_t>(name - names_.begin());
+            const auto i = static_cast<std::size_t>(name - names.begin());
             if (incarnations[i].empty() || incarnations[i] == peer.incarnation)
             {
                 seen[i].hello = true;

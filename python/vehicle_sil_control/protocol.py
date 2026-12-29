@@ -301,6 +301,24 @@ def serve_run_payload(
     return payload
 
 
+def _encode_serve_run(payload: dict[str, Any], *, designate_gui: bool = False) -> bytes:
+    """Encode a serve_run_payload, optionally naming the GUI's own Operator."""
+    if type(designate_gui) is not bool:
+        raise TypeError("designate_gui must be a bool")
+    if payload.get("command") != "run" or "gui_operator" in payload:
+        raise ValueError("expected a run payload without gui_operator")
+    if not designate_gui:
+        return encode_ndjson(payload) + b"\n"
+    line = encode_ndjson({**payload, "gui_operator": "vehicle-sil-gui"})
+    # The launcher counts bytes before LF. Omit the optional designation only
+    # when adding it would make an otherwise valid command too long.
+    if len(line) > MAX_COMMAND_LINE:
+        plain = encode_ndjson(payload)
+        if len(plain) <= MAX_COMMAND_LINE:
+            line = plain
+    return line + b"\n"
+
+
 def serve_run_command(
     request: str | os.PathLike | None = None,
     timeline: str | os.PathLike | None = None,
@@ -319,7 +337,7 @@ def serve_run_command(
         peer=peer,
         initial_inputs=initial_inputs,
     )
-    return encode_ndjson(payload) + b"\n"
+    return _encode_serve_run(payload)
 
 
 def serve_prepare_command(

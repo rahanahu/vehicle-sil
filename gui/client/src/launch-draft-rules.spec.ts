@@ -89,6 +89,7 @@ describe('launch-draft-rules (pure core)', () => {
       'manual',
       'record',
       'connect',
+      'expect_xl',
       'parameters',
     ]);
     expect(SCENARIO_SCOPED_FIELDS).toEqual([

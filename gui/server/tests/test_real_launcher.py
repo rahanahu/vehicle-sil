@@ -281,8 +281,17 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     def first_of(evts: list[dict], kind: str) -> dict:
         return next(e for e in evts if e["event"] == kind)
 
+    def check_hello(real: dict, stub: dict) -> None:
+        # The stub represents a launcher without GUI Operator designation.
+        assert "features" not in stub
+        if "control-server" in real_ver["features"]:
+            assert real.keys() == stub.keys() | {"features"}
+            assert real["features"] == ["gui-operator-v1"]
+        else:
+            assert real.keys() == stub.keys()
+
     # Initial hello + pre-prepare status parity
-    assert set(real_events[0].keys()) == set(stub_events[0].keys())
+    check_hello(real_events[0], stub_events[0])
     real_init_st, stub_init_st = real_events[1], stub_events[1]
     assert set(real_init_st.keys()) == set(stub_init_st.keys())
     for st in (real_init_st, stub_init_st):
@@ -353,6 +362,7 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     paused_req.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
     real_once = _run_once_stop_sequence(real_prefix, configs / "forever.yaml", paused_req)
     stub_once = _run_once_stop_sequence(stub_prefix, configs / "forever.yaml", paused_req, env=stub_env)
+    check_hello(real_once[0], stub_once[0])
 
     real_once_rs = first_of(real_once, "run_start")
     stub_once_rs = first_of(stub_once, "run_start")

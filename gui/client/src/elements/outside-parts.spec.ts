@@ -799,6 +799,343 @@ describe('<vsil-connect>', () => {
     );
   }
 
+  it('pins Vector XL 4-tuple on explicit selection, reverts on changed serial without backfill, and disables unverified XL options', async () => {
+    const front = fakeFront();
+    const xl10: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 10',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      },
+      {
+        backend: 'xl',
+        value: 'virtual:2',
+        label: 'virtual:2',
+        detail: 'corrupt',
+        usable: true,
+        reason: null,
+      },
+    ];
+    const xl23: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 23',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 23, 0] },
+      },
+    ];
+    front.spies.connections.mockResolvedValueOnce(xl10).mockResolvedValueOnce(xl23);
+    const part = await mount('vsil-connect', front, { network: 'CAN1' });
+    const select = part.querySelector('select')!;
+
+    await open(select);
+    expect(select.querySelector<HTMLOptionElement>('option[value="virtual:1"]')?.disabled).toBe(
+      false,
+    );
+    expect(select.querySelector<HTMLOptionElement>('option[value="virtual:2"]')?.disabled).toBe(
+      true,
+    );
+
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'virtual:1' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 10, 0] });
+
+    // Re-list with changed serial=23 reverts to SIL Kit only instead of backfilling
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await open(select);
+    expect(select.value).toBe('none');
+    expect(scope(front).draft.get().selection.connect).toEqual({});
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({});
+    expect(part.dataset['reverted']).toBe('virtual:1');
+
+    // Explicit re-selection picks up serial=23
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 23, 0] });
+    expect(part.dataset['reverted']).toBeUndefined();
+
+    // Disconnect/reconnect resets `opened` so target-not-listed does not silently auto-relist
+    front.cells.status.patch({ link: 'offline' });
+    front.cells.status.patch({ link: 'online' });
+    front.spies.connections.mockClear();
+    front.spies.check.mockRejectedValueOnce(
+      new ActionError('target-not-listed', 'list it again.', 'refused'),
+    );
+    scope(front).draft.update({ time_policy: 'free' });
+    await settleCheck();
+    expect(front.spies.connections).not.toHaveBeenCalled();
+  });
+
+  it('invalidates stale DOM options across online->connecting->online without clearing pinned draft, blocks unpinned change before relist, and pins fresh 4-tuple on explicit selection', async () => {
+    const front = fakeFront();
+    const initialList: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 10',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      },
+      {
+        backend: 'xl',
+        value: 'virtual:2',
+        label: 'virtual:2',
+        detail: 'SN 11',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 2, expect_xl: [100, 0, 11, 0] },
+      },
+    ];
+    const freshList: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 23',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 23, 0] },
+      },
+      {
+        backend: 'xl',
+        value: 'virtual:2',
+        label: 'virtual:2',
+        detail: 'SN 24',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 2, expect_xl: [100, 0, 24, 0] },
+      },
+    ];
+    front.spies.connections.mockResolvedValueOnce(initialList);
+    const part = await mount('vsil-connect', front, { network: 'CAN1' });
+    const select = part.querySelector('select')!;
+
+    await open(select);
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'virtual:1' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 10, 0] });
+    expect(options(select).map(([v]) => v)).toEqual(['none', 'virtual:1', 'virtual:2']);
+
+    // Reconnect (online -> connecting -> online): old candidate virtual:2 is removed from DOM,
+    // pinned draft stays intact with zero auto-relist and zero backfill.
+    front.spies.connections.mockClear();
+    front.cells.status.patch({ link: 'connecting' });
+    front.cells.status.patch({ link: 'online' });
+    expect(front.spies.connections).not.toHaveBeenCalled();
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'virtual:1' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 10, 0] });
+    expect(options(select).map(([v]) => v)).toEqual(['none', 'virtual:1']);
+    expect(select.value).toBe('virtual:1');
+
+    // ArrowDown after reconnect starts a fresh listing; before it finishes, no stale virtual:2 exists
+    // and even a standalone change for an unlisted target reverts instead of committing unpinned connect.
+    const pendingFresh = deferred<ConnectEntry[]>();
+    front.spies.connections.mockReturnValueOnce(pendingFresh.promise);
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+    expect(select.querySelector('option[value="virtual:2"]')).toBeNull();
+    select.dispatchEvent(new Event('change'));
+    expect(scope(front).draft.get().selection.connect).toEqual({});
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({});
+    expect(select.value).toBe('none');
+    expect(part.dataset['reverted']).toBe('virtual:1');
+
+    // Fresh list resolves -> explicit re-selection commits exact fresh 4-tuple.
+    pendingFresh.resolve(freshList);
+    await settle();
+    choose(select, 'virtual:2');
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'virtual:2' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 24, 0] });
+    expect(part.dataset['reverted']).toBeUndefined();
+  });
+
+  it('preserves candidates listed during initial connecting into online, and reverts ambiguous or unusable standalone change', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ link: 'connecting' });
+    const xl10: ConnectEntry[] = [
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 10',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      },
+    ];
+    front.spies.connections.mockResolvedValueOnce(xl10);
+    const part = await mount('vsil-connect', front, { network: 'CAN1' });
+    const select = part.querySelector('select')!;
+
+    await open(select);
+    // Initial connecting -> online keeps startup candidates valid for normal selection.
+    front.cells.status.patch({ link: 'online' });
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'virtual:1' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 10, 0] });
+
+    // Duplicate values or unusable targets reject standalone change without writing unpinned connect.
+    front.spies.connections.mockResolvedValueOnce([
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'dup A',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      },
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'dup B',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 11, 0] },
+      },
+      {
+        backend: 'tap',
+        value: 'tap:lo',
+        label: 'tap:lo',
+        detail: '',
+        usable: false,
+        reason: 'not Ethernet',
+      },
+      {
+        backend: 'packet',
+        value: 'eth0',
+        label: 'eth0',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      },
+    ]);
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await open(select);
+    expect(scope(front).draft.get().selection.connect).toEqual({});
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({});
+
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.connect).toEqual({});
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({});
+    expect(select.value).toBe('none');
+    expect(part.dataset['reverted']).toBe('virtual:1');
+
+    choose(select, 'tap:lo');
+    expect(scope(front).draft.get().selection.connect).toEqual({});
+    expect(select.value).toBe('none');
+    expect(part.dataset['reverted']).toBe('tap:lo');
+
+    // Next valid operation: usable non-XL target still commits cleanly with no expect_xl.
+    choose(select, 'eth0');
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'eth0' });
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({});
+    expect(part.dataset['reverted']).toBeUndefined();
+  });
+
+  it('aborts and ignores in-flight inst-A listing (late success and late error) after disconnect->inst-B reopen, and drops invalidated target-not-listed retry', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      target: { instance: 'inst-A', run_id: '1' },
+    });
+    const instAList = deferred<ConnectEntry[]>();
+    let instASignal: AbortSignal | undefined;
+    front.spies.connections.mockImplementationOnce(
+      (_req: unknown, opts?: { signal?: AbortSignal }) => {
+        instASignal = opts?.signal;
+        return instAList.promise;
+      },
+    );
+    const part = await mount('vsil-connect', front, { network: 'CAN1' });
+    const select = part.querySelector('select')!;
+
+    // Start listing on inst-A (in flight).
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+    expect(select.getAttribute('aria-busy')).toBe('true');
+
+    // Disconnect and reconnect to inst-B -> inst-A listing is aborted and invalidated immediately.
+    front.cells.status.patch({ link: 'offline', target: null });
+    expect(instASignal?.aborted).toBe(true);
+    expect(select.hasAttribute('aria-busy')).toBe(false);
+    front.cells.status.patch({
+      link: 'online',
+      target: { instance: 'inst-B', run_id: '2' },
+    });
+
+    // Escape + Space on inst-B must issue a fresh request instead of reusing inst-A's promise.
+    const instBList = deferred<ConnectEntry[]>();
+    front.spies.connections.mockReturnValueOnce(instBList.promise);
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    expect(front.spies.connections).toHaveBeenCalledTimes(2);
+    expect(select.getAttribute('aria-busy')).toBe('true');
+
+    // Late resolution from inst-A with old SN10 is ignored and must not clear inst-B's aria-busy.
+    instAList.resolve([
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 10',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 10, 0] },
+      },
+    ]);
+    await settle();
+    expect(options(select).map(([v]) => v)).toEqual(['none']);
+    expect(select.getAttribute('aria-busy')).toBe('true');
+
+    // Fresh inst-B response resolves and pins SN23.
+    instBList.resolve([
+      {
+        backend: 'xl',
+        value: 'virtual:1',
+        label: 'virtual:1',
+        detail: 'SN 23',
+        usable: true,
+        reason: null,
+        xl: { target: 'virtual', number: 1, expect_xl: [100, 0, 23, 0] },
+      },
+    ]);
+    await settle();
+    expect(select.hasAttribute('aria-busy')).toBe(false);
+    choose(select, 'virtual:1');
+    expect(scope(front).draft.get().selection.expect_xl).toEqual({ CAN1: [100, 0, 23, 0] });
+
+    // Late error from an invalidated listing does not clobber data-error or notes, and
+    // an invalidated target-not-listed retry does not trigger a follow-up check.
+    const staleRetry = deferred<ConnectEntry[]>();
+    front.spies.check.mockRejectedValueOnce(
+      new ActionError('target-not-listed', 'list it again.', 'refused'),
+    );
+    front.spies.connections.mockReturnValueOnce(staleRetry.promise);
+    await settleCheck();
+    const checksBeforeDisconnect = front.spies.check.mock.calls.length;
+
+    front.cells.status.patch({ link: 'offline', target: null });
+    front.cells.status.patch({
+      link: 'online',
+      target: { instance: 'inst-C', run_id: '3' },
+    });
+    staleRetry.reject(new ActionError('check-busy', 'stale error', 'refused'));
+    await settle();
+    expect(part.dataset['error']).toBeUndefined();
+    expect(lines(part, 'vsil-why')).toEqual([]);
+    expect(front.spies.check.mock.calls.length).toBe(checksBeforeDisconnect);
+  });
+
   it('does not re-fetch when clicking an open select to close it, and re-fetches fresh candidates on reopen (PR-8 Path A)', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce([

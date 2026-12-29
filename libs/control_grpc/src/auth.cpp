@@ -34,13 +34,12 @@ bool allows(const Who& who, Role need)
     return static_cast<int>(who.role) >= static_cast<int>(need);
 }
 
-std::optional<Who> Authorizer::identify(const grpc::ServerContextBase& context) const
+std::optional<Who> Authorizer::identify(const Metadata& metadata) const
 {
     if (security_.credentials.empty())
     {
         return Who{};
     }
-    const auto& metadata = context.client_metadata();
     const auto it = metadata.find("authorization");
     if (it == metadata.end())
     {
@@ -68,6 +67,24 @@ std::optional<Who> Authorizer::identify(const grpc::ServerContextBase& context) 
         return std::nullopt;
     }
     return Who{found->name, found->role, false};
+}
+
+bool Authorizer::allows_local_peer(const Who& who, std::string_view gui_operator, std::string_view run,
+                                   const Metadata& metadata) const
+{
+    if (who.anyone || who.role != Role::Operator || gui_operator.empty() || who.name != gui_operator ||
+        run.empty() || metadata.count("authorization") != 1 || metadata.count(kRunKey) != 1)
+    {
+        return false;
+    }
+    const auto& requested = metadata.find(kRunKey)->second;
+    if (std::string_view(requested.data(), requested.size()) != run)
+    {
+        return false;
+    }
+    return std::count_if(security_.credentials.begin(), security_.credentials.end(), [&](const Credential& c) {
+        return c.role == Role::Operator && c.name == gui_operator;
+    }) == 1;
 }
 
 std::string role_name(Role role)

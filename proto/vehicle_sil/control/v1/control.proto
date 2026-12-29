@@ -538,9 +538,22 @@ message PeerInput {
 }
 
 message StartPeerRequest {
+  // Exactly one target. Leave peer empty for a local definition so older
+  // servers that ignore field 4 reject the request as an empty name.
   string peer = 1;
   repeated PeerInput initial_inputs = 2;
   uint32 timeout_ms = 3;
+  message LocalDefinition {
+    string peer = 1;
+    string resolved_path = 2;
+    string sha256 = 3;
+    message Assignment {
+      string executable_port = 1;
+      string simulation_bus = 2;
+    }
+    repeated Assignment assignments = 4;
+  }
+  LocalDefinition local_definition = 4;
 }
 
 message StartPeerReply {

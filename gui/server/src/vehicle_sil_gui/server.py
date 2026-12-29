@@ -51,6 +51,7 @@ from .timelines import PAGE_FILES, read_page_file
 from .ws_gateway import WsGateway, same_secret
 
 if TYPE_CHECKING:
+    from .direct_xl import DirectXlOwner
     from .launcher import Launcher
     from .runtime import LauncherRuntime
     from .source import Source
@@ -164,7 +165,15 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "optional `initial_inputs` mapping variable names to `bool`, signed 64-bit `int`, or finite `float`, "
                   "requiring `peer`) starts only that initial participant on a persistent `serve` resident (refused "
                   "with `409 launcher-unsupported` and `detail.mutated: false` if single-run `serve --once` fallback "
-                  "is required) without entering the launcher request file. HTTP 200 returns "
+                  "is required) without entering the launcher request file. Optional `expect_xl` maps each Vector XL "
+                  "network in `connect` to its explicitly selected `[hw_type, hw_index, serial, hw_channel]` uint32 "
+                  "4-tuple (required for every Vector XL run; missing, extra, stale, mismatched, or ambiguous pins, or "
+                  "assigning the same XL selector (kind and number) to multiple networks, are refused before "
+                  "reservation or dispatch with `409 selection-stale` and `detail.mutated: false`; distinct selectors "
+                  "resolving to the same 4-tuple or already-reserved channels are refused with `409 channel-in-use` "
+                  "and `detail.mutated: false` without reservation or dispatch; if the target launcher lacks "
+                  "`expect-xl-v1`, the run is refused with `409 launcher-unsupported` and `detail.mutated: false` "
+                  "without mutation; and `expect_xl` is omitted from `session.intent`). HTTP 200 returns "
                   "`{instance, run_id}` as soon as the run is handed off; lifecycle, logs, variables, and the final "
                   "result arrive asynchronously on `/ws` (see `schemas/ws-server.schema.json`)."
               )),
@@ -489,6 +498,7 @@ class Options:
     auth: bool = True  # require token authentication on HTTP API and WebSocket (not --no-auth)
     check_runner: CheckRunner | None = None  # injectable stand-in for `check --json` subprocesses in tests
     can_codec_registry_factory: Callable[[], Any] | None = None  # injectable factory for CanCodecService tests
+    xl_owner: DirectXlOwner | None = None  # shared Vector XL reservation owner (created per instance if omitted)
 
 
 def _test_source_factory(source: Callable[..., Source]) -> control.SourceFactory:
@@ -555,6 +565,7 @@ class GuiServer:
             save=options.save,
             command_changes_allowed=options.command_changes_allowed,
             auth=options.auth,
+            xl_owner=options.xl_owner,
         )
         self.can_codecs = CanCodecService(
             instance=self.instance,

@@ -36,6 +36,7 @@ import type {
   ScenarioStatus,
   ScenarioStep,
   VariableAvailability,
+  XlExpectation,
 } from './protocol-public';
 import type {
   ValueCondition,
@@ -384,6 +385,18 @@ export interface Intent {
   time_policy?: Open<'realtime' | 'free'>;
 }
 
+/** Vector XL target kind (`virtual` or `physical`). */
+export type XlTargetKind = 'virtual' | 'physical';
+
+/** Verified Vector XL channel identity extracted from `POST api/connections`. */
+export interface XlChannelIdentity {
+  readonly target: XlTargetKind;
+  readonly number: number;
+  readonly expect_xl: XlExpectation;
+}
+
+export type { XlExpectation };
+
 /** A place where a network can be connected, as the bridge of one backend listed it. */
 export interface ConnectTarget {
   /** The bridge's backend (`packet`, `tap`, `socketcan`, `npcap`, ...); null if the list did not say. */
@@ -396,6 +409,8 @@ export interface ConnectTarget {
   /** false: it cannot be chosen; `reason` says why. */
   usable: boolean;
   reason: string | null;
+  /** Verified Vector XL channel identity (`backend === 'xl'` CAN listings only; omitted if invalid/ambiguous). */
+  readonly xl?: XlChannelIdentity | undefined;
 }
 
 /** A backend whose bridge could not list (it is missing on this computer, or it failed). */
@@ -448,6 +463,8 @@ export type StagedParameterInput = FlatVariableWrites | readonly VariableWrite[]
 /** Options for `front.run.start(intent, options)`. */
 export interface RunStartOptions {
   readonly file?: string | undefined;
+  /** Explicit Vector XL channel pins (`network -> [hw_type, hw_index, serial, hw_channel]`, sent only on `POST api/run`). */
+  readonly expect_xl?: Readonly<Record<string, XlExpectation>> | undefined;
   /** Step-0 `role: parameter` writes accepted/queued while `holding` at `t = 0` (`run.staged_operation`); application settles on the first virtual-time advance (`t = 0` `on_step_begin`). */
   readonly parameters?: StagedParameterInput | undefined;
   /**

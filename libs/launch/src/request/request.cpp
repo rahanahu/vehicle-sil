@@ -76,6 +76,14 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
     const std::string scenario = origin.named("scenario", "--scenario", "scenario");
     const std::string paused = origin.named("start_paused", "--start-paused", "start_paused");
     std::vector<config::Finding> out = validate_timing(request);
+    for (const auto& r : intent.connect)
+    {
+        if (r.expect_xl && std::count_if(intent.connect.begin(), intent.connect.end(),
+                                         [&](const auto& other) { return other.network == r.network; }) > 1)
+        {
+            out.push_back(usage("--connect cannot override the expect_xl selection for " + r.network));
+        }
+    }
     // A test takes the scenarios of its own list: a parameter is for each of them.
     // The params of a request file wait for a run with a scenario: one file serves runs with and without.
     const bool typed = std::any_of(intent.params.begin(), intent.params.end(),
@@ -454,6 +462,15 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
         origin.fields.emplace_back("params");
     }
     intent.connect = merge_connect(given.connect, written.connect, &origin.connected);
+    // A run or check must reject an override that would drop a pinned channel. Preserve
+    // both sides for validate_request without changing the effective targets of connections.
+    for (const auto& link : written.connect)
+    {
+        if (link.expect_xl && !has(origin.connected, link.network))
+        {
+            intent.connect.push_back(link);
+        }
+    }
     if (!origin.connected.empty())
     {
         origin.fields.emplace_back("connect");

@@ -7,6 +7,7 @@
 // behaviour and the output: docs/simulation-run.md.
 #pragma once
 
+#include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/launch/run_sink.hpp"
@@ -136,6 +137,15 @@ struct PeerControlStartRequest
 {
     std::string peer{};
     std::vector<control::Write> initial_inputs{};
+    /// A local definition and its authorization for this call only.
+    struct ApprovedDefinition
+    {
+        std::string resolved_path{};
+        std::string sha256{};
+        std::vector<config::detail::BusAssignment> assignments{};
+        bool authorized = false;
+    };
+    std::optional<ApprovedDefinition> approved_definition{};
 };
 
 struct PeerControlStartOutcome

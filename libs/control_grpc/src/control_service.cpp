@@ -286,9 +286,28 @@ public:
                             "cannot " + std::string(call.rule->what) + ": " + refusal.message);
     }
 
+    bool local_peer_start_available(const Call& call) const
+    {
+        if (!options_.local_peer_start_available || options_.observe_only || stopping_.load() ||
+            !auth_.allows_local_peer(call.who, options_.gui_operator, options_.run, call.context->client_metadata()))
+        {
+            return false;
+        }
+        try
+        {
+            return (!options_.write_refusal || !options_.write_refusal()) &&
+                   options_.local_peer_start_available() && !stopping_.load();
+        }
+        catch (...)
+        {
+            // An unavailable backend must not prevent ordinary Ping discovery.
+            return false;
+        }
+    }
+
     grpc::Status Ping(grpc::ServerContext* context, const v1::PingRequest* request, v1::PingReply* reply) override
     {
-        return guarded(context, "Ping", [&](const Call&) -> grpc::Status {
+        return guarded(context, "Ping", [&](const Call& call) -> grpc::Status {
             reply->set_text(request->text());
             reply->set_server_version("vehicle-sil control v1");
             reply->set_vehicle_sil(vehicle_sil::version());
@@ -297,6 +316,10 @@ public:
             if (options_.peer_control != nullptr)
             {
                 reply->add_features("peer-control-v1");
+                if (local_peer_start_available(call))
+                {
+                    reply->add_features("local-peer-start-v1");
+                }
             }
             return grpc::Status::OK;
         });
@@ -800,6 +823,13 @@ public:
                                     "this server does not support individual peer control");
             }
             control_grpc::StartPeerRequest req;
+            const bool local_authorized = request->has_local_definition() &&
+                auth_.allows_local_peer(call.who, options_.gui_operator, options_.run, context->client_metadata());
+            if (request->has_local_definition() && !local_authorized)
+            {
+                audit(call, what, "refused (local peer definition)");
+                return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "cannot start a local peer definition");
+            }
             std::string parse_error;
             if (!detail::from_proto(*request, req, options_.max_writes_per_request, kMaxWriteTargetStringBytes,
                                     &parse_error))
@@ -817,6 +847,7 @@ public:
                                      ? options_.max_wait
                                      : std::min(options_.max_wait, std::chrono::milliseconds(request->timeout_ms()));
             PeerOpContext op_ctx;
+            op_ctx.local_peer_authorized = local_authorized;
             op_ctx.deadline = std::chrono::steady_clock::now() + timeout;
             op_ctx.is_cancelled = [context, this] {
                 return context->IsCancelled() || stopping_.load(std::memory_order_acquire);

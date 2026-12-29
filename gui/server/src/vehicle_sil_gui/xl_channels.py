@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 from typing import Literal
 
 from . import process
@@ -77,6 +78,25 @@ class DirectXlSelection:
 
     @property
     def expect_xl_arg(self) -> str: return f"{self.hw_type},{self.hw_index},{self.serial},{self.hw_channel}"
+
+
+@dataclass(frozen=True)
+class ListedTarget:
+    """One usable connect value and its route in the server's verified configuration."""
+    kind: str
+    backend: str
+    channels: tuple[DirectXlSelection, ...] = ()
+
+    def accepts(self, value: str) -> bool:
+        if self.kind == "ethernet":
+            return self.backend in ("packet", "tap", "npcap")
+        if self.kind != "can":
+            return False
+        if self.backend == "xl":
+            return True  # Channel identity and selector are checked against the original selection.
+        # connect.cpp requires an explicit socketcan: prefix for an interface named like an XL channel.
+        channel = re.fullmatch(r"(?:virtual|physical):([0-9]{1,9})", value)
+        return self.backend == "socketcan" and not value.startswith("xl:") and (not channel or int(channel[1]) == 0)
 
 
 def build_direct_xl_argv(executable: Path | str, selection: DirectXlSelection, *, use_stdin_eof_stop: bool) -> list[str]:

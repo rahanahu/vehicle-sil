@@ -19,7 +19,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from vehicle_sil_control.can_log import CanLogError
 from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
+from ._local_peer import LocalPeerSelection, start_local_peer
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
 from .can_export import (
     CanExportStore,
@@ -61,8 +62,9 @@ from .contracts import (
     StopSessionRequest,
     TIME_WAIT_TIMEOUT_MS_DEFAULT,
 )
+from .direct_xl import DirectXlOwner
 from .hub import Hub, encode
-from .launcher import Launcher, hide_request, hide_request_in_event
+from .launcher import NO_CONNECTION, Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
 from .run_sink import MAX_LINE, Run, _RunSink
 from .run_state import (
@@ -99,6 +101,14 @@ from .time_command_waiters import ADVANCING_TIME_COMMANDS, TimeCommandWaiters, b
 from .variables_state import READY, SnapshotProjectionError, _time_is_holding
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
 from .variables import Limits as VariableLimits, NS_PER_MS, Rejected, Variables
+from .xl_channels import DirectXlSelection, ListedTarget
+from .xl_launch import (
+    XlBridgePlan,
+    _xl_selector,
+    bridge_children_reaped,
+    reserve_xl_bridges,
+    xl_expectations,
+)
 
 __all__ = [
     "END_BUDGET_S",
@@ -169,6 +179,7 @@ class RunManager:
         on_variables_changed: Callable[[], None] = _noop,
         on_variables_ending: Callable[[Variables], None] | None = None,
         on_can_activity: Callable[[], None] = _noop,
+        xl_owner: DirectXlOwner | None = None,
     ):
         self.instance = instance
         self.launcher = launcher
@@ -214,6 +225,16 @@ class RunManager:
         self._on_variables_changed = on_variables_changed
         self._on_variables_ending = on_variables_ending
         self._on_can_activity = on_can_activity
+        self.xl_owner: DirectXlOwner = (
+            xl_owner
+            if xl_owner is not None
+            else DirectXlOwner(
+                instance=instance,
+                cwd=configs.root.root,
+                participant_start_timeout_ms=participant_start_timeout_ms,
+                participant_stop_timeout_ms=participant_stop_timeout_ms,
+            )
+        )
         self.runtime: LauncherRuntime = runtime or ServeRuntime(
             self.launcher, cwd=configs.root.root,
             participant_start_timeout_ms=participant_start_timeout_ms,
@@ -1238,6 +1259,11 @@ class RunManager:
             resolved.checked_version,
             peer=req.peer,
             initial_inputs=dict(req.initial_inputs) if req.initial_inputs is not None else None,
+            expect_xl=(
+                {net: (vals[0], vals[1], vals[2], vals[3]) for net, vals in req.expect_xl.items()}
+                if req.expect_xl is not None
+                else None
+            ),
         )
 
     async def _launch_run(self, r: _ResolvedRun, credentials: Path, token: str) -> tuple[Run, _RunSink]:
@@ -1252,17 +1278,39 @@ class RunManager:
                 stack.callback(remove_timeline_with_sidecar, timeline)
             self.not_closing()
             # Last await is above: from here to launcher start no other request runs (TOCTOU guard).
-            self._configs.validate_connect_targets(
-                r.config.relative, r.intent.get("connect", {}), r.known_networks,
+            connect = r.intent.get("connect", {})
+            routes = self._configs.validate_connect_targets(
+                r.config.relative, connect, r.known_networks,
                 r.checked_stamp, r.checked_sha256, checked_version=r.checked_version,
             )
-            request = make_request_file(r.intent)
+            xl_plan = self._reserve_xl_plan(connect, routes, r.expect_xl)
+            dispatch_started = False
+
+            def release_unsent_xl() -> None:
+                if xl_plan is not None and not dispatch_started:
+                    self.xl_owner.settle_bridge(xl_plan.batch, unsent=True)
+
+            if xl_plan is not None:
+                stack.callback(release_unsent_xl)
+            request_intent = (
+                {**r.intent, "expect_xl": xl_expectations(xl_plan)}
+                if xl_plan is not None
+                else r.intent
+            )
+            request = make_request_file(request_intent)
             stack.callback(control.remove, request)
+
+            def mark_dispatch_started() -> None:
+                nonlocal dispatch_started
+                dispatch_started = True
+
             handle = await self.runtime.start_run(RunSpec(
                 config=r.config.relative, request=request, credentials=credentials, timeline=timeline,
                 variant=r.intent.get("variant"), disable=tuple(r.disable), enable=tuple(r.intent.get("enable", ())),
                 manual=tuple(r.manual), hot_decision=r.hot_decision,
                 peer=r.peer, initial_inputs=r.initial_inputs,
+                requires_expect_xl=xl_plan is not None,
+                on_run_write=mark_dispatch_started if xl_plan is not None else None,
             ))
 
             def abort_handle(h: RunHandle = handle) -> None:
@@ -1277,12 +1325,76 @@ class RunManager:
                 control.remove(run_credentials)
                 run_credentials = None
                 run_token = handle.control_token
-            run, sink = self._build_run(r, handle, run_credentials, run_token, timeline, request)
+            run, sink = self._build_run(r, handle, run_credentials, run_token, timeline, request, xl_plan=xl_plan)
             self._runs.add(run)
             stack.callback(self._runs.discard, run)
             handle.start(sink)
             stack.pop_all()
             return run, sink
+
+    def _reserve_xl_plan(
+        self,
+        connect: Mapping[str, str],
+        routes: Mapping[tuple[str, str], ListedTarget],
+        expected_xl: Mapping[str, tuple[int, int, int, int]] | None,
+    ) -> XlBridgePlan | None:
+        has_xl = any(route.backend == "xl" for route in routes.values())
+        if not has_xl:
+            if expected_xl is not None:
+                raise Refused(
+                    409,
+                    "selection-stale",
+                    "select Vector XL channels again: unexpected expect_xl for a non-XL run",
+                    {"mutated": False},
+                )
+            return None
+        if expected_xl is None:
+            raise Refused(
+                409,
+                "selection-stale",
+                "select Vector XL channels again: expect_xl is required for every Vector XL connection",
+                {"mutated": False},
+            )
+        selected: dict[str, DirectXlSelection] = {}
+        for network, target in connect.items():
+            if target == NO_CONNECTION:
+                continue
+            route = routes.get((network, target))
+            if route is None or route.backend != "xl":
+                continue
+            want_tuple = expected_xl.get(network)
+            if want_tuple is None:
+                continue
+            try:
+                selector = _xl_selector(target)
+            except ValueError:
+                continue
+            matches = [
+                choice
+                for choice in route.channels
+                if choice.value == selector and choice.channel_key[1:] == want_tuple
+            ]
+            if len(matches) == 1:
+                selected[network] = matches[0]
+        if set(expected_xl) != set(selected):
+            raise Refused(
+                409,
+                "selection-stale",
+                "select Vector XL channels again: expect_xl does not match the current verified XL channels",
+                {"mutated": False},
+            )
+        return reserve_xl_bridges(self.xl_owner, connect, selected, routes)
+
+    def _on_run_result_for_xl(self, run: Run, event: dict) -> None:
+        plan = run.xl_plan
+        if plan is None:
+            return
+        run_id = run.handle.run_id
+        if not isinstance(run_id, str) or not run_id or event.get("run") != run_id:
+            return
+        run.xl_plan = None
+        if bridge_children_reaped(event, run_id=run_id, plan=plan):
+            self.xl_owner.settle_bridge(plan.batch, children_reaped=True)
 
     def _build_run(
         self,
@@ -1292,6 +1404,8 @@ class RunManager:
         token: str | None,
         timeline: Path | None,
         request: Path,
+        *,
+        xl_plan: XlBridgePlan | None = None,
     ) -> tuple[Run, _RunSink]:
         session_intent = build_session_intent(r.intent, r.scenario)
         session = Session(
@@ -1315,7 +1429,7 @@ class RunManager:
         preflight_timing = extract_preflight_timing(r.intent)
         run = Run(session, handle, variables, features=tuple(self.launcher.features), credentials=credentials,
                   token=token, recording=recording, timeline=timeline, request=request,
-                  preflight_timing=preflight_timing)
+                  preflight_timing=preflight_timing, xl_plan=xl_plan)
         return run, _RunSink(self, run)
 
     async def _abort_staged_run(self, run: Run, sink: _RunSink, *, force_stop: bool, wait_s: float) -> None:
@@ -1777,7 +1891,9 @@ class RunManager:
                 )
         return resolved
 
-    async def start_peer(self, run_id: str, req: PeerStartRequest) -> dict[str, Any]:
+    async def start_peer(
+        self, run_id: str, req: PeerStartRequest, *, local: LocalPeerSelection | None = None,
+    ) -> dict[str, Any]:
         """Starts or restarts one participant via Control Server `StartPeer` (common admission order, no retries)."""
         run, source = self._resolve_peer_control_run(run_id, req.instance, "start_peer")
         start_fn = getattr(source, "start_peer", None)
@@ -1791,7 +1907,14 @@ class RunManager:
         resolved_inputs = self._resolve_peer_start_inputs(run, req)
         timeout_s = (req.timeout_ms if req.timeout_ms is not None else PEER_CONTROL_TIMEOUT_MS_DEFAULT) / 1000.0
         try:
-            result = await start_fn(req.peer, resolved_inputs, timeout_s=timeout_s)
+            if local is None:
+                result = await start_fn(req.peer, resolved_inputs, timeout_s=timeout_s)
+            else:
+                result = await start_local_peer(
+                    self._resolve_peer_control_run, run, source, instance=req.instance, session_id=run_id,
+                    selection=local, peer=req.peer, initial_inputs=resolved_inputs,
+                    deadline=asyncio.get_running_loop().time() + timeout_s,
+                )
         except PeerControlError as exc:
             detail: dict[str, Any] = {"mutated": exc.mutated}
             if exc.reason is not None:

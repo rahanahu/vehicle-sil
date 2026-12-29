@@ -53,7 +53,26 @@ std::optional<std::size_t> RunRecorder::find_participant_index(std::string_view 
             return p;
         }
     }
+    for (std::size_t p = participants.size(); p < participant_states_.size(); ++p)
+    {
+        if (participant_states_[p].added_name == name)
+        {
+            return p;
+        }
+    }
     return std::nullopt;
+}
+
+void RunRecorder::add_participant(const std::string& name)
+{
+    if (record_)
+    {
+        // Extra variables are selected from the vehicle at run setup. A newly added ECU
+        // still contributes its generations and events, with no preselected series.
+        participant_vars_.emplace_back();
+        participant_states_.emplace_back().added_name = name;
+    }
+    samples_.add_participant(name);
 }
 
 void RunRecorder::mark_disconnected_pending(std::size_t participant, std::uint64_t generation)
@@ -145,7 +164,8 @@ void RunRecorder::consume_items(std::vector<RunSamples::RecorderItem> items)
             continue;
         }
         ParticipantState& state = participant_states_[item.participant];
-        const std::string& participant_name = participants[item.participant].name;
+        const std::string& participant_name =
+            item.participant < participants.size() ? participants[item.participant].name : state.added_name;
         switch (item.kind)
         {
         case RunSamples::RecorderItemKind::Connected:

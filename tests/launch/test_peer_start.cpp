@@ -13,6 +13,7 @@
 #include "silkit_test_util.hpp"
 #include "time_commands_internal.hpp"
 #include "usecases/check_describe.hpp"
+#include "usecases/local_peer.hpp"
 #include "usecases/peer_start.hpp"
 #include "usecases/sha256.hpp"
 
@@ -98,7 +99,7 @@ bool has_code(const std::vector<Finding>& findings, const std::string& code,
 
 std::string make_can_ecu_json(const std::string& name, std::int64_t step_ms, const std::string& net_name,
                               std::optional<int> j1939_addr = std::nullopt, bool with_map = true,
-                              bool with_initial_inputs = false, bool with_control = true)
+                              bool with_initial_inputs = false, bool with_control = true, bool late_join = false)
 {
     std::string features = "[";
     bool first_feat = true;
@@ -117,6 +118,10 @@ std::string make_can_ecu_json(const std::string& name, std::int64_t step_ms, con
     if (with_initial_inputs)
     {
         add_feat("initial-inputs");
+    }
+    if (late_join)
+    {
+        add_feat("autonomous-late-join");
     }
     features += "]";
 
@@ -525,6 +530,41 @@ TEST_CASE(peer_start_executable_identity_detects_same_size_same_mtime_swap_and_f
     id2->has_os_identity = false;
     CHECK(finalize_executable_identity(*id2).empty());
     CHECK(id1->content_sha256 != id2->content_sha256);
+}
+
+TEST_CASE(peer_start_approved_standalone_discovery_without_vehicle)
+{
+    const auto root = scratch("approved_standalone");
+    const auto exe = copy_helper(root, "diag");
+    const auto yaml = "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + exe.filename().string() +
+                      ", --out-file, desc.json]\n";
+    write_text(root / "peer.yaml", yaml);
+    write_text(root / "desc.json", make_can_ecu_json("Diag", 10, "CAN0"));
+    const auto path = canonical_inputs_path(fs::canonical(root / "peer.yaml"));
+    std::vector<Finding> findings;
+    CHECK(!read_approved_peer(path, sha256_hex(yaml + "#"), findings));
+    CHECK(has_code(findings, "peer-version-mismatch", Severity::Error));
+    findings.clear();
+    auto peer = read_approved_peer(path, sha256_hex(yaml), findings);
+    CHECK(peer.has_value());
+    peer->enabled = true;
+    const auto live = describe_by_running(5000ms, peer->base_dir);
+    int calls = 0;
+    const DescribeSource counted = [&](const auto&... args) {
+        ++calls;
+        return live(args...);
+    };
+    CHECK(!describe_approved_peer(*peer, peer->base_dir, counted, {}).result.ecu);
+    CHECK(!describe_approved_peer(*peer, peer->base_dir, counted, [](const auto&, const auto&) {
+        return false;
+    }).result.ecu);
+    CHECK_EQ(calls, 0);
+    const auto report = describe_approved_peer(*peer, peer->base_dir, counted,
+        [&](const fs::path& resolved, const ExecutableIdentity& identity) {
+            return fs::equivalent(resolved, exe) && identity.working_directory == canonical_directory_utf8(root);
+        });
+    CHECK_EQ(calls, 1);
+    CHECK(report.result.ecu && report.identity_before && report.identity_before == report.identity_after);
 }
 
 TEST_CASE(peer_start_standalone_portless_single_can_empty_vehicle_zero_peer_run_and_all_standby)
@@ -1853,6 +1893,153 @@ TEST_CASE(peer_start_unregistered_same_run_restart_uses_fixed_definition_across_
     }
 }
 
+TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
+{
+    const fs::path root = scratch("mid_run_diagnostic");
+    const fs::path dir = root / "tools";
+    const fs::path exe = copy_helper(dir, "diagnostic");
+    const fs::path path = dir / "peer.yaml";
+    const std::string yaml = "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + exe.filename().string() +
+                             ", --out-file, desc.json]\n";
+    write_text(path, yaml);
+    write_text(dir / "desc.json", make_can_ecu_json("Diag", 10, "CAN0", std::nullopt, true, false, true,
+                                                    /*late_join=*/true));
+
+    SimulationConfig vehicle;
+    vehicle.participants.emplace_back().name = "Engine";
+    vehicle.networks.push_back(NetworkConfig{"Vehicle", NetworkKind::Can, 1, true, std::nullopt, {}});
+    vehicle.networks.push_back(NetworkConfig{"Other", NetworkKind::Lin, 2, true, std::nullopt, {}});
+    IndividualStartRequest req;
+    req.expected_run_id = req.current_run_id = "live";
+    req.run_config = &vehicle;
+    req.run_participant_base = root;
+    req.unregistered_peer_path = process::utf8_from_path(path);
+    req.expected_peer_resolved_path = canonical_inputs_path(fs::canonical(path));
+    req.expected_peer_sha256 = sha256_hex(yaml);
+    req.explicit_assignments = {{"CAN0", "Vehicle"}};
+    DescribeSpy spy;
+    IndividualStartOptions opts;
+    opts.describe = spy.wrap(describe_by_running(5000ms, root));
+    const auto rejected = [&](IndividualStartRequest invalid, const std::string& code) {
+        const auto prep = prepare_mid_run_individual_start(std::move(invalid), opts);
+        CHECK(prep.status == IndividualStartStatus::Rejected);
+        CHECK(has_code(prep.findings, code, Severity::Error));
+        CHECK_EQ(spy.calls, std::size_t{0});
+    };
+    auto invalid = req;
+    invalid.current_run_id.reset();
+    invalid.expected_run_id.reset();
+    rejected(invalid, "run-changed");
+    invalid = req;
+    invalid.expected_peer_resolved_path.reset();
+    rejected(invalid, "peer-version-mismatch");
+    invalid = req;
+    invalid.expected_peer_sha256.reset();
+    rejected(invalid, "peer-version-mismatch");
+    invalid.expected_peer_sha256 = sha256_hex(yaml + "\n");
+    rejected(invalid, "peer-version-mismatch");
+    invalid = req;
+    invalid.explicit_assignments.clear();
+    rejected(invalid, "bus-selection-required");
+    invalid.explicit_assignments = {{"CAN0", "Other"}};
+    rejected(invalid, "bus-selection-required");
+    invalid.explicit_assignments = {{"CAN0", "Missing"}};
+    rejected(invalid, "bus-selection-required");
+
+    auto prep = prepare_mid_run_individual_start(req, opts);
+    CHECK(prep.ready());
+    CHECK_EQ(spy.calls, std::size_t{1});
+    CHECK(prep.resolved_assignments == req.explicit_assignments);
+    CHECK(!prep.prepared->is_registered);
+    CHECK(prep.prepared->unregistered_origin.has_value());
+    const auto origin = *prep.prepared->unregistered_origin;
+    CHECK(origin.definition.has_value());
+    CHECK(!origin.definition->required);
+    CHECK(origin.definition->network_names.empty());
+    CHECK_EQ(vehicle.participants.size(), std::size_t{1});
+    CHECK(vehicle.participants.front().name == "Engine");
+
+    // A concurrent Start may have accepted this file and stopped before our turn to spawn.
+    std::vector<UnregisteredPeerOrigin> history;
+    auto start = make_mid_run_peer_start_request(std::move(*prep.prepared), [&] {
+        IndividualRevalidationContext ctx;
+        ctx.expected_run_id = ctx.current_run_id = "live";
+        ctx.vehicle_config = &vehicle;
+        ctx.default_base = root;
+        ctx.unregistered_history = history;
+        return ctx;
+    });
+    CHECK(start.effective_participant.has_value());
+    CHECK(start.effective_participant->required);
+    CHECK_EQ(start.effective_participant->network_names.size(), std::size_t{1});
+    CHECK(start.effective_participant->network_names.front().name == "Vehicle");
+    CHECK(start.before_spawn().ok);
+    history.push_back(origin);
+    history.front().sha256 = sha256_hex(yaml + "\n");
+    const auto stale = start.before_spawn();
+    CHECK(!stale.ok);
+    CHECK(has_code(stale.findings, "peer-version-mismatch", Severity::Error));
+    history.front() = origin;
+    history.front().name = "Renamed";
+    CHECK(!start.before_spawn().ok);
+    history.front() = origin;
+    CHECK(start.before_spawn().ok);
+    CHECK_EQ(spy.calls, std::size_t{1});
+
+    // Restarting the original standalone peer already carries the Run's approved definition.
+    req.expected_peer_resolved_path.reset();
+    req.expected_peer_sha256.reset();
+    req.unregistered_history = history;
+    fs::remove(path);
+    auto restart = prepare_mid_run_individual_start(req, opts);
+    CHECK(restart.ready());
+    CHECK(restart.prepared->effective_participant.required);
+    CHECK_EQ(spy.calls, std::size_t{2});
+
+    // Replacing a saved path by a link to another accepted definition must not redirect
+    // an already approved restart, regardless of the order in which the tools joined.
+    const fs::path other = root / "other";
+    const fs::path other_exe = copy_helper(other);
+    const fs::path other_path = other / "peer.yaml";
+    const std::string other_yaml = "vehicle_sil_peer: 1\nname: OtherDiag\ncommand: [./" +
+                                   other_exe.filename().string() + ", --out-file, desc.json]\n";
+    write_text(other_path, other_yaml);
+    write_text(other / "desc.json", make_can_ecu_json("OtherDiag", 10, "CAN0", std::nullopt, true, false, true,
+                                                     /*late_join=*/true));
+    auto other_req = req;
+    other_req.unregistered_peer_path = process::utf8_from_path(other_path);
+    other_req.expected_peer_resolved_path = canonical_inputs_path(fs::canonical(other_path));
+    other_req.expected_peer_sha256 = sha256_hex(other_yaml);
+    auto other_prep = prepare_mid_run_individual_start(other_req, opts);
+    CHECK(other_prep.ready());
+    history.push_back(*other_prep.prepared->unregistered_origin);
+    req.unregistered_history = history;
+    const auto check_restart = [&] {
+        for (int order = 0; order < 2; ++order)
+        {
+            std::reverse(history.begin(), history.end());
+            auto crossed = req;
+            crossed.expected_peer_resolved_path = other_req.expected_peer_resolved_path;
+            crossed.expected_peer_sha256 = other_req.expected_peer_sha256;
+            const auto calls = spy.calls;
+            CHECK(!prepare_mid_run_individual_start(crossed, opts).ready());
+            CHECK_EQ(spy.calls, calls);
+            auto correct = prepare_mid_run_individual_start(req, opts);
+            CHECK(correct.ready());
+            CHECK(correct.prepared->effective_participant.name == "Diag");
+            CHECK(fs::equivalent(correct.prepared->result.executable, exe));
+            CHECK_EQ(spy.calls, calls + 1);
+        }
+    };
+    fs::create_hard_link(other_path, path);
+    check_restart();
+#ifndef _WIN32
+    fs::remove(path);
+    fs::create_symlink(other_path, path);
+    check_restart();
+#endif
+}
+
 TEST_CASE(peer_start_initial_inputs_parity_with_control_agent_and_mapped_schema)
 {
     const fs::path root = scratch("initial_inputs_parity");
@@ -2488,6 +2675,7 @@ TEST_CASE(mid_run_peer_start_helper_requires_late_join_revalidates_and_consumes_
 
         CHECK(runner_req.participant == "Diag");
         CHECK(runner_req.effective_participant.has_value());
+        CHECK(!runner_req.effective_participant->required);
         CHECK(runner_req.result.has_value());
         CHECK(!runner_req.working_directory.empty());
         CHECK(runner_req.mapped_variables.has_value());
@@ -2689,6 +2877,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         auto detach_fut = std::async(std::launch::async, [&] { ops->detach(); });
         CHECK(detach_fut.wait_for(scaled_timeout(5s)) == std::future_status::ready);
         detach_fut.get();
+        CHECK(!local_peer_start_available(*ops));
 
         CHECK(!RunControlsAccess::has_pending_peer_start(*controls));
         CHECK(!controls->peer_op_busy());
@@ -2818,6 +3007,17 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         auto occupants = std::make_shared<ActiveOccupantsTable>(2);
         auto ops = make_launch_peer_control_ops(base_ctx, *controls, occupants, prep_opts);
 
+        CHECK(local_peer_start_available(*ops));
+        auto fixed_registry = base_ctx;
+        fixed_registry.run_fixed_config.registry_uri = "silkit://127.0.0.1:8500";
+        CHECK(!local_peer_start_available(*make_launch_peer_control_ops(fixed_registry, *controls, occupants)));
+        ActiveOccupant bridge;
+        bridge.effective_participant.role = ParticipantRole::Bridge;
+        occupants->set(1, bridge);
+        CHECK(!local_peer_start_available(*ops));
+        occupants->clear(1);
+        CHECK(local_peer_start_available(*ops));
+
         // 3a. Submit start_peer with short timeout while nobody consumes RunControls pending op.
         {
             PeerControlStartRequest req;
@@ -2830,6 +3030,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
             CHECK(controls->peer_op_busy());
         }
 
+        CHECK(!local_peer_start_available(*ops));
         // 3b. While busy, a second start_peer fails fast with peer-op-busy and 0 extra describes.
         {
             PeerControlStartRequest req;
@@ -2878,6 +3079,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         RunControlsAccess::finish_peer_op(*controls);
         CHECK(!controls->peer_op_busy());
 
+        CHECK(local_peer_start_available(*ops));
         // 3d. Next start_peer succeeds when RunWatch consumes and completes it.
         auto start_fut = std::async(std::launch::async, [&] {
             PeerControlStartRequest req;
@@ -2905,6 +3107,50 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK_EQ(ok_out.connection_id, std::uint64_t{77});
         CHECK(ok_out.incarnation == "inc-77");
 
+        // An approval is for a particular definition. Mismatches must not run
+        // --describe, and a timeout must not freeze the approval snapshot.
+        auto vehicle = base_ctx;
+        vehicle.run_fixed_config.participants.front().name = "Base";
+        auto service = make_launch_peer_control_ops(vehicle, *controls, occupants, prep_opts);
+        const std::string text = "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + exe.filename().string() +
+                                 ", --out-file, desc.json]\n";
+        const auto path = peer_dir / "peer.yaml";
+        write_text(path, text);
+        PeerControlStartRequest diag{"Diag", {}};
+        diag.approved_definition = PeerControlStartRequest::ApprovedDefinition{
+            canonical_inputs_path(fs::canonical(path)), sha256_hex(text), {{"CAN0", "CAN0"}}};
+        const auto submit = [&] {
+            return service->start_peer(diag, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(200ms)});
+        };
+        const int before = describe_calls.load();
+        CHECK(submit().reason == "not-authorized");
+        CHECK_EQ(describe_calls.load(), before);
+        CHECK(!controls->peer_op_busy());
+        diag.approved_definition->authorized = true;
+        diag.peer = "OldName";
+        CHECK(submit().reason == "peer-version-mismatch");
+        diag.peer = "Diag";
+        diag.approved_definition->sha256.clear();
+        CHECK(submit().reason == "peer-version-mismatch");
+        diag.approved_definition->sha256 = sha256_hex(text);
+        diag.approved_definition->assignments.clear();
+        CHECK(submit().reason == "bus-selection-required");
+        CHECK_EQ(describe_calls.load(), before);
+        CHECK(!controls->peer_op_busy());
+        diag.approved_definition->assignments = {{"CAN0", "CAN0"}};
+        CHECK(submit().status == PeerControlStatus::TimedOut);
+        CHECK_EQ(describe_calls.load(), before + 1);
+        auto pending = RunControlsAccess::take_pending_peer_start(*controls);
+        CHECK(pending && pending->unregistered_origin && pending->before_spawn);
+        CHECK(pending->before_spawn().ok);
+        auto other = *pending->unregistered_origin;
+        other.sha256 = sha256_hex(text + "# different\n");
+        occupants->remember(std::move(other));
+        CHECK(!pending->before_spawn().ok);
+        RunControlsAccess::finish_peer_op(*controls);
+        CHECK(submit().reason == "peer-version-mismatch");
+        CHECK_EQ(describe_calls.load(), before + 1);
+        service->detach();
         ops->detach();
         controls->time().detach();
     }
@@ -3266,9 +3512,9 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
         std::to_string(control::wire::kVersion) + ",\"wire_revision\":0}}";
     write_text(diag_dir / "desc.json", diag_desc_json);
     write_text(unreg_dir / "desc.json", make_can_ecu_json("Unreg", 10, "CAN1"));
-    write_text(unreg_dir / "peer.yaml",
-               "vehicle_sil_peer: 1\nname: Unreg\ncommand: [./" + unreg_exe.filename().string() +
-                   ", --out-file, desc.json]\n");
+    const std::string unregistered_yaml = "vehicle_sil_peer: 1\nname: Unreg\ncommand: [./" +
+                                          unreg_exe.filename().string() + ", --out-file, desc.json]\n";
+    write_text(unreg_dir / "peer.yaml", unregistered_yaml);
 
     SimulationConfig run_cfg;
     run_cfg.networks = {
@@ -3347,6 +3593,11 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
         bad = base_req;
         bad.registered_name.clear();
         bad.unregistered_peer_path = process::utf8_from_path(unreg_dir / "peer.yaml");
+        expect_zero_describe_rejection(bad, "bus-selection-required");
+        bad.explicit_assignments = {{"CAN1", "VirtCAN"}};
+        expect_zero_describe_rejection(bad, "peer-version-mismatch");
+        bad.expected_peer_resolved_path = canonical_inputs_path(fs::canonical(unreg_dir / "peer.yaml"));
+        bad.expected_peer_sha256 = sha256_hex(unregistered_yaml);
         expect_zero_describe_rejection(bad, "ineligible-peer");
     }
 
@@ -3383,6 +3634,7 @@ TEST_CASE(peer_start_external_can_two_stage_prepare_and_pre_spawn_revalidation)
         occupants->set(3, b2.occupant);
 
         auto ops = make_launch_peer_control_ops(mid_ctx, *controls, occupants);
+        CHECK(!local_peer_start_available(*ops));
 
         const auto run_before_spawn_with_mutation = [&](auto mutate_before_reval) -> runner::PeerStartRevalidation {
             auto start_fut = std::async(std::launch::async, [&] {

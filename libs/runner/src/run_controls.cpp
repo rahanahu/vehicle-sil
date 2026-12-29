@@ -431,6 +431,40 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
     return intake;
 }
 
+PeerStartIntake RunControls::check_peer_start(const TimeFacts& facts) const
+{
+    if (facts.situation.stop_requested || stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+        phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
+    {
+        return {false, PeerStartRejection::NotRunning,
+                "the simulation is not running or a global stop has already been requested"};
+    }
+    if ((facts.situation.scenario && !facts.situation.handed_over) || facts.situation.dynamic_scenario_running)
+    {
+        return {false, PeerStartRejection::ScenarioRunning,
+                "cannot start an individual participant while a scenario is running"};
+    }
+    if (!peer_op_intake_open_)
+    {
+        return {false, PeerStartRejection::UnsupportedRun,
+                "this run does not accept mid-run individual peer starts"};
+    }
+    if (peer_op_busy_)
+    {
+        return {false, PeerStartRejection::Busy, "another individual peer operation is already in progress"};
+    }
+    return {};
+}
+
+bool RunControls::peer_start_available()
+{
+    bool available = false;
+    time_.look([&](const TimeFacts& facts) {
+        available = check_peer_start(facts).rejection == PeerStartRejection::None;
+    });
+    return available;
+}
+
 PeerStartIntake RunControls::request_peer_start(PeerStartRequest request)
 {
     PeerStartIntake intake;
@@ -442,29 +476,9 @@ PeerStartIntake RunControls::request_peer_start(PeerStartRequest request)
             intake.detail = "individual start requires a non-empty participant name";
             return;
         }
-        if (stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
-            phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
+        intake = check_peer_start(facts);
+        if (intake.rejection != PeerStartRejection::None)
         {
-            intake.rejection = PeerStartRejection::NotRunning;
-            intake.detail = "the simulation is not running or a global stop has already been requested";
-            return;
-        }
-        if ((facts.situation.scenario && !facts.situation.handed_over) || facts.situation.dynamic_scenario_running)
-        {
-            intake.rejection = PeerStartRejection::ScenarioRunning;
-            intake.detail = "cannot start an individual participant while a scenario is running";
-            return;
-        }
-        if (!peer_op_intake_open_)
-        {
-            intake.rejection = PeerStartRejection::UnsupportedRun;
-            intake.detail = "this run does not accept mid-run individual peer starts";
-            return;
-        }
-        if (peer_op_busy_)
-        {
-            intake.rejection = PeerStartRejection::Busy;
-            intake.detail = "another individual peer operation is already in progress";
             return;
         }
         pending_peer_start_ = std::move(request);

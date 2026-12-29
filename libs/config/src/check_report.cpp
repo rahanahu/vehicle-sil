@@ -22,7 +22,7 @@ ConfigConnect connect_for_config(const SimulationConfig& config, std::span<const
             std::find(origin.connected.begin(), origin.connected.end(), request.network) != origin.connected.end();
         const bool known = std::any_of(config.networks.begin(), config.networks.end(),
                                        [&](const NetworkConfig& n) { return n.name == request.network; });
-        if (fromFile && !known)
+        if (fromFile && !known && !request.expect_xl)
         {
             out.notes.push_back(Finding{Severity::Note, "connect-network-unused",
                                         "the network " + request.network + " of connect in " + origin.file +

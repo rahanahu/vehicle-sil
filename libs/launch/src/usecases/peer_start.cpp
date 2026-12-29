@@ -4,6 +4,7 @@
 #include "usecases/peer_start.hpp"
 
 #include "usecases/sha256.hpp"
+#include "usecases/local_peer.hpp"
 
 #include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
@@ -228,10 +229,51 @@ bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expe
     return true;
 }
 
-} // namespace
+std::optional<config::ParticipantConfig> read_peer_definition(
+    const std::string& path, const std::optional<std::string>& expected_path,
+    const std::optional<std::string>& expected_sha, std::string& peer_resolved_path,
+    std::string& peer_sha256, std::vector<Finding>& findings)
+{
+    const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
+    std::string problem;
+    std::optional<config::PeerDocument> doc = standalone_reader(path, problem);
+    if (!doc)
+    {
+        add_error(findings, "peer-file",
+                  problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
+                  path);
+        return std::nullopt;
+    }
+    peer_resolved_path = canonical_inputs_path(doc->resolved_path);
+    peer_sha256 = sha256_hex(doc->text);
+    if ((expected_path && *expected_path != peer_resolved_path) ||
+        (expected_sha && *expected_sha != peer_sha256))
+    {
+        add_error(findings, "peer-version-mismatch",
+                  "the peer definition file changed since it was approved: reload and confirm before starting",
+                  0, "", doc->file);
+        return std::nullopt;
+    }
+    config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
+    for (Finding& f : peer_read.findings)
+    {
+        if (f.file.empty())
+        {
+            f.file = doc->file;
+        }
+        findings.push_back(std::move(f));
+    }
+    if (!peer_read.peer ||
+        std::any_of(findings.begin(), findings.end(),
+                    [](const Finding& f) { return f.severity == Severity::Error; }))
+    {
+        return std::nullopt;
+    }
+    return config::make_standalone_participant(*peer_read.peer, *doc);
+}
 
-IndividualStartPreparation prepare_individual_start(const IndividualStartRequest& request,
-                                                    const IndividualStartOptions& options)
+IndividualStartPreparation prepare_start(const IndividualStartRequest& request, const IndividualStartOptions& options,
+                                         bool mid_run)
 {
     std::vector<Finding> findings;
     const std::string launcher_ver =
@@ -430,15 +472,33 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         if (has_run)
         {
             const std::filesystem::path req_peer_path = process::path_from_utf8(request.unregistered_peer_path);
+            // Run-fixed paths are identities. Files at two approved locations may have
+            // become links to each other since acceptance, or may no longer exist.
+            const auto requested_path = canonical_inputs_path(req_peer_path);
+            if (mid_run && request.expected_peer_resolved_path && *request.expected_peer_resolved_path != requested_path)
+            {
+                add_error(findings, "peer-version-mismatch", "the requested peer path differs from the approved path");
+                return finish_rejected(std::move(findings));
+            }
             for (const config::detail::UnregisteredPeerOrigin& prev : request.unregistered_history)
             {
                 if (prev.definition && !prev.resolved_path.empty() &&
-                    same_file_path(req_peer_path, process::path_from_utf8(prev.resolved_path)))
+                    (mid_run ? requested_path == prev.resolved_path
+                             : same_file_path(req_peer_path, process::path_from_utf8(prev.resolved_path))))
                 {
                     fixed_origin = &prev;
                     break;
                 }
             }
+        }
+        // An already accepted definition is itself the Run's approval. Never fall back to
+        // opening a new file without an explicit approval if the requested path no longer matches.
+        if (mid_run && (!fixed_origin || fixed_origin->sha256.empty()) &&
+            (!request.expected_peer_resolved_path || request.expected_peer_resolved_path->empty() ||
+             !request.expected_peer_sha256 || request.expected_peer_sha256->empty()))
+        {
+            add_error(findings, "peer-version-mismatch", "confirm the peer definition path and version before adding it");
+            return finish_rejected(std::move(findings));
         }
         if (fixed_origin != nullptr)
         {
@@ -461,50 +521,26 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
         }
         else
         {
-            const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
-            std::string problem;
-            std::optional<config::PeerDocument> doc = standalone_reader(request.unregistered_peer_path, problem);
-            if (!doc)
-            {
-                add_error(findings, "peer-file",
-                          problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
-                          request.unregistered_peer_path);
-                return finish_rejected(std::move(findings));
-            }
-            peer_resolved_path = canonical_inputs_path(doc->resolved_path);
-            peer_sha256 = sha256_hex(doc->text);
-            if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
-                (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
-            {
-                add_error(findings, "peer-version-mismatch",
-                          "the peer definition file changed since it was approved: reload and confirm before starting",
-                          0, "", doc->file);
-                return finish_rejected(std::move(findings));
-            }
-            config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
-            for (Finding& f : peer_read.findings)
-            {
-                if (f.file.empty())
-                {
-                    f.file = doc->file;
-                }
-                findings.push_back(std::move(f));
-            }
-            if (!peer_read.peer ||
-                std::any_of(findings.begin(), findings.end(),
-                            [](const Finding& f) { return f.severity == Severity::Error; }))
+            unregistered_participant = read_peer_definition(request.unregistered_peer_path,
+                request.expected_peer_resolved_path, request.expected_peer_sha256,
+                peer_resolved_path, peer_sha256, findings);
+            if (!unregistered_participant)
             {
                 return finish_rejected(std::move(findings));
             }
-            unregistered_participant = config::make_standalone_participant(*peer_read.peer, *doc);
             if (default_base.empty())
             {
-                default_base = doc->base_dir;
+                default_base = unregistered_participant->base_dir;
             }
         }
     }
 
     const std::string target_name = has_registered ? request.registered_name : unregistered_participant->name;
+    if (request.expected_peer_name && *request.expected_peer_name != target_name)
+    {
+        add_error(findings, "peer-version-mismatch", "the peer name differs from the approved definition");
+        return finish_rejected(std::move(findings));
+    }
 
     // 4. Pre-describe selection prerequisite check (manager/run/config-base/config/overrides/peer/target).
     if (request.expected_selection)
@@ -783,6 +819,28 @@ IndividualStartPreparation prepare_individual_start(const IndividualStartRequest
     return out;
 }
 
+} // namespace
+
+std::optional<config::ParticipantConfig> read_approved_peer(
+    const std::string& resolved_path, const std::string& sha256, std::vector<config::Finding>& findings)
+{
+    if (!process::path_from_utf8(resolved_path).is_absolute() || resolved_path.find('\0') != std::string::npos ||
+        sha256.size() != 64 || sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+    {
+        add_error(findings, "peer-version-mismatch", "select an approved absolute path and SHA-256");
+        return std::nullopt;
+    }
+    std::string path;
+    std::string digest;
+    return read_peer_definition(resolved_path, resolved_path, sha256, path, digest, findings);
+}
+
+IndividualStartPreparation prepare_individual_start(const IndividualStartRequest& request,
+                                                    const IndividualStartOptions& options)
+{
+    return prepare_start(request, options, /*mid_run=*/false);
+}
+
 IndividualRevalidationResult revalidate_prepared_individual_start(const PreparedIndividualPeer& prepared,
                                                                   const IndividualRevalidationContext& ctx)
 {
@@ -841,7 +899,21 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         cfg_target.unregistered = &prepared.effective_participant;
         if (prepared.unregistered_origin)
         {
-            cfg_target.unregistered_resolved_path = prepared.unregistered_origin->resolved_path;
+            const auto& origin = *prepared.unregistered_origin;
+            cfg_target.unregistered_resolved_path = origin.resolved_path;
+            // Another Start may have fixed this path while we were describing the executable.
+            // The name-based eligibility check alone cannot detect a rename or a new revision.
+            for (const auto& fixed : ctx.unregistered_history)
+            {
+                if (fixed.resolved_path == origin.resolved_path &&
+                    (fixed.name != target_name || fixed.sha256 != origin.sha256))
+                {
+                    add_error(out.findings, "peer-version-mismatch",
+                              "another version of this peer definition was accepted in the active Run",
+                              0, target_name, origin.resolved_path);
+                    return fail();
+                }
+            }
         }
     }
     cfg_target.explicit_assignments = prepared.resolved_assignments;
@@ -949,12 +1021,43 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
 IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartRequest request,
                                                             const IndividualStartOptions& options)
 {
+    if (!request.unregistered_peer_path.empty())
+    {
+        std::vector<Finding> findings;
+        if (!request.current_run_id || request.current_run_id->empty() || !request.run_config)
+        {
+            add_error(findings, "run-changed", "adding a peer definition requires an active Run and its bus table");
+        }
+        else
+        {
+            const auto& buses = request.run_config->networks;
+            const auto selects_can = [&](const config::detail::BusAssignment& assignment) {
+                const auto bus = std::ranges::find(buses, assignment.simulation_bus, &config::NetworkConfig::name);
+                return bus != buses.end() && bus->valid && bus->kind == NetworkKind::Can;
+            };
+            if (std::ranges::none_of(request.explicit_assignments, selects_can))
+            {
+                add_error(findings, "bus-selection-required", "select an existing CAN bus in the active Run");
+            }
+        }
+        if (!findings.empty())
+        {
+            return finish_rejected(std::move(findings));
+        }
+    }
     if (std::find(request.required_features.begin(), request.required_features.end(),
                   ecu_executable::kFeatureAutonomousLateJoin) == request.required_features.end())
     {
         request.required_features.emplace_back(ecu_executable::kFeatureAutonomousLateJoin);
     }
-    return prepare_individual_start(request, options);
+    auto result = prepare_start(request, options, /*mid_run=*/true);
+    if (result.ready() && !result.prepared->is_registered)
+    {
+        // Runner commits this obligation only after the new process has joined. Keep the
+        // standalone source definition and the vehicle's batch membership unchanged.
+        result.prepared->effective_participant.required = true;
+    }
+    return result;
 }
 
 runner::PeerStartRequest make_mid_run_peer_start_request(
@@ -965,6 +1068,7 @@ runner::PeerStartRequest make_mid_run_peer_start_request(
 {
     runner::PeerStartRequest req;
     req.participant = prepared.effective_participant.name;
+    req.unregistered_origin = prepared.unregistered_origin;
     req.effective_participant = prepared.effective_participant;
     req.result = prepared.result;
     req.working_directory = prepared.executable_identity.working_directory;
@@ -1417,6 +1521,30 @@ public:
 
     ~LaunchPeerControlOps() override { detach(); }
 
+    [[nodiscard]] bool local_peer_start_available() const
+    {
+        const auto& config = context_->run_fixed_config;
+        if (!occupants_ || context_->has_fixed_scenario || context_->has_external_registry ||
+            (config.registry_uri && !config.registry_uri->empty()) || context_->has_faults || !config.faults.empty() ||
+            !context_->outside.empty() || !context_->generated_bridges.empty() || context_->time_lock_realtime ||
+            std::none_of(config.networks.begin(), config.networks.end(), [](const auto& network) {
+                return network.valid && network.kind == NetworkKind::Can;
+            }))
+        {
+            return false;
+        }
+        // No occupant-table lock or copy under the controls lease.
+        for (const auto& occupant : occupants_->snapshot())
+        {
+            if (occupant.generated_bridge || occupant.effective_participant.role == config::ParticipantRole::Bridge)
+            {
+                return false;
+            }
+        }
+        auto lease = state_->acquire_controls();
+        return lease && lease.controls->peer_start_available() && !state_->is_detached();
+    }
+
     PeerControlStartOutcome start_peer(const PeerControlStartRequest& request,
                                        const PeerControlCallContext& ctx) override
     {
@@ -1517,7 +1645,27 @@ public:
         prep_req.scenario_running = scenario_running;
         prep_req.has_external_registry = context_->has_external_registry;
         prep_req.has_faults = context_->has_faults;
-        prep_req.registered_name = request.peer;
+        std::vector<config::detail::UnregisteredPeerOrigin> origins;
+        if (request.approved_definition)
+        {
+            const auto& approved = *request.approved_definition;
+            prep_req.authorized = approved.authorized;
+            if (request.peer.empty() || approved.resolved_path.empty() || approved.sha256.empty())
+            {
+                return refused("peer-version-mismatch", "an approved peer name, path and version are required");
+            }
+            origins = occupants_->origins();
+            prep_req.unregistered_history = origins;
+            prep_req.expected_peer_name = request.peer;
+            prep_req.unregistered_peer_path = approved.resolved_path;
+            prep_req.expected_peer_resolved_path = approved.resolved_path;
+            prep_req.expected_peer_sha256 = approved.sha256;
+            prep_req.explicit_assignments = approved.assignments;
+        }
+        else
+        {
+            prep_req.registered_name = request.peer;
+        }
         prep_req.initial_inputs = request.initial_inputs;
         prep_req.sample_every_step = should_sample_every_step_for_peer(*context_, request.peer);
         prep_req.strict = context_->strict;
@@ -1565,16 +1713,23 @@ public:
             return refused("not-running", "the simulation is no longer active");
         }
 
-        // Capture a heap-owned occupant snapshot buffer inside context_provider so the non-owning
-        // std::span<const ActiveOccupant> returned in IndividualRevalidationContext stays valid
-        // across revalidate_prepared_individual_start().
+        // The returned spans borrow both snapshots until revalidation completes,
+        // even if the initiating call has already timed out.
         auto held_occupants = std::make_shared<std::vector<config::detail::ActiveOccupant>>();
+        auto held_origins = request.approved_definition
+                                ? std::make_shared<std::vector<config::detail::UnregisteredPeerOrigin>>()
+                                : nullptr;
         auto state_ptr = state_;
         auto ctx_ptr = context_;
         auto occ_table = occupants_;
-        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants]() -> IndividualRevalidationContext {
+        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants, held_origins]() -> IndividualRevalidationContext {
             *held_occupants = flatten_occupant_slots(occ_table->snapshot_slots());
             IndividualRevalidationContext rctx;
+            if (held_origins)
+            {
+                *held_origins = occ_table->origins();
+                rctx.unregistered_history = *held_origins;
+            }
             rctx.expected_run_id = ctx_ptr->run_id;
             rctx.current_run_id = ctx_ptr->run_id;
             if (auto lease = state_ptr->acquire_controls())
@@ -1756,6 +1911,12 @@ private:
 };
 
 } // namespace
+
+bool local_peer_start_available(const PeerControlOps& ops)
+{
+    const auto* launch = dynamic_cast<const LaunchPeerControlOps*>(&ops);
+    return launch && launch->local_peer_start_available();
+}
 
 std::shared_ptr<PeerControlOps> make_launch_peer_control_ops(
     MidRunPeerContext context,

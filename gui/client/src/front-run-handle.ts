@@ -20,6 +20,7 @@ import {
   type RunOpsContext,
 } from './front-run-ops';
 import type { HttpTransport } from './http';
+import { validateXlExpectation } from './front-outside';
 import { launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { isActiveRunState, parseStagedParameters, validateStagedBatchForRun } from './front-staged';
 import {
@@ -67,6 +68,7 @@ import {
   type VariableSubscribeOptions,
   type VariableView,
   type WriteResult,
+  type XlExpectation,
 } from './front-types';
 import {
   enqueueFrontVariables,
@@ -108,7 +110,14 @@ import {
   isAbortSignalLike,
 } from './variables';
 
-const RUN_START_OPTION_FIELDS = new Set(['file', 'parameters', 'waitUntil', 'signal', 'timeoutMs']);
+const RUN_START_OPTION_FIELDS = new Set([
+  'file',
+  'expect_xl',
+  'parameters',
+  'waitUntil',
+  'signal',
+  'timeoutMs',
+]);
 
 const RUN_READY_OPTION_FIELDS = new Set(['timeoutMs', 'signal', 'failIf', 'waitForVariables']);
 
@@ -313,6 +322,40 @@ function validateTargetArg(target: unknown): RunTarget {
   return { instance, run_id: runId };
 }
 
+function cloneAndValidateExpectXl(raw: unknown): Record<string, XlExpectation> {
+  if (!isPlainObject(raw)) {
+    throw new ActionError(
+      'invalid-argument',
+      'options.expect_xl must be a non-empty object mapping network names to [hw_type, hw_index, serial, hw_channel]',
+      'refused',
+    );
+  }
+  const entries = Object.entries(raw);
+  if (entries.length === 0) {
+    throw new ActionError('invalid-argument', 'options.expect_xl must not be empty', 'refused');
+  }
+  const cloned: Record<string, XlExpectation> = {};
+  for (const [network, tuple] of entries) {
+    if (network.length === 0) {
+      throw new ActionError(
+        'invalid-argument',
+        'options.expect_xl network names must be non-empty strings',
+        'refused',
+      );
+    }
+    const validated = validateXlExpectation(tuple);
+    if (validated === null) {
+      throw new ActionError(
+        'invalid-argument',
+        `options.expect_xl['${network}'] must be a 4-tuple of uint32 integers`,
+        'refused',
+      );
+    }
+    cloned[network] = validated;
+  }
+  return cloned;
+}
+
 function validateRunStartOptions(raw: unknown): RunStartOptions {
   if (raw === undefined) return {};
   if (!isPlainObject(raw)) {
@@ -333,6 +376,8 @@ function validateRunStartOptions(raw: unknown): RunStartOptions {
   if (raw['file'] !== undefined && (typeof raw['file'] !== 'string' || raw['file'].length === 0)) {
     throw new ActionError('invalid-argument', 'options.file must be a non-empty string', 'refused');
   }
+  const expectXl =
+    raw['expect_xl'] !== undefined ? cloneAndValidateExpectXl(raw['expect_xl']) : undefined;
   if (
     raw['waitUntil'] !== undefined &&
     raw['waitUntil'] !== 'accepted' &&
@@ -359,7 +404,9 @@ function validateRunStartOptions(raw: unknown): RunStartOptions {
       'refused',
     );
   }
-  return raw as RunStartOptions;
+  return expectXl !== undefined
+    ? { ...(raw as RunStartOptions), expect_xl: expectXl }
+    : (raw as RunStartOptions);
 }
 
 function validateRunReadyOptions(raw: unknown): RunReadyOptions | ActionError {
@@ -2921,6 +2968,7 @@ export class RunHandleRegistry {
     const requestWithCondition = {
       ...baseRequest,
       if_current: ifCurrent,
+      ...(options.expect_xl ? { expect_xl: cloneAndValidateExpectXl(options.expect_xl) } : {}),
       ...(cfg.launchGuard?.reset ? { reset_from_current: true } : {}),
       ...(hasParams ? { start_paused: true, requires_step0: true } : {}),
     };
