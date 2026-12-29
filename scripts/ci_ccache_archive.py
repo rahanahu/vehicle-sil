@@ -13,8 +13,15 @@ import tempfile
 from ci_msys2 import HEX, matches, require
 
 MAX_MEMBERS = 100_000
-# ccache splits its key across one to eight hex directories. Never restore configuration.
-ENTRY = r"(?:[0-9a-f]/){1,8}(?:[0-9a-v]{20,40}[MR]|stats|CACHEDIR\.TAG)"
+SHARDS = r"(?:[0-9a-f]/){1,8}"
+METADATA = SHARDS + r"(?:stats|CACHEDIR\.TAG)"
+
+
+def is_object(name):
+    # Newer ccache uses a 40-digit hex key, with shard digits either
+    # included in the basename or split off into the directory names.
+    return (matches(SHARDS + r"(?:[0-9a-v]{20,40}[MR]|[0-9a-f]{40})", name)
+            or (matches(SHARDS + r"[0-9a-f]+", name) and len(name.replace("/", "")) == 40))
 
 
 def sha256(path):
@@ -46,7 +53,7 @@ def pack_archive(root, path, cap):
                         continue
                     src = Path(directory) / filename
                     name = src.relative_to(root).as_posix()
-                    if not matches(ENTRY, name):
+                    if not (is_object(name) or matches(METADATA, name)):
                         continue
                     info = src.lstat()
                     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe cache file")
@@ -63,19 +70,23 @@ def scan_tar(stream, length):
     # alternate path encodings or permissions, even on Python without extraction filters.
     seen = set()
     entries = []
+    has_object = False
     while True:
         block = stream.read(512)
         require(len(block) == 512, "truncated tar")
         if not any(block):
             end = stream.tell() + 512
-            require(entries and length == ((end + 10239) // 10240) * 10240
-                    and not any(stream.read()), "empty archive or invalid tar terminator")
+            require(length == ((end + 10239) // 10240) * 10240
+                    and not any(stream.read()), "invalid tar terminator")
+            require(has_object, "archive has no cache objects")
             return entries
         require(len(entries) < MAX_MEMBERS, "too many cache files")
         member = tarfile.TarInfo.frombuf(block, "ascii", "strict")
         name = member.name
-        require(matches(ENTRY, name) and name not in seen and 0 <= member.size <= length
+        obj = is_object(name)
+        require((obj or matches(METADATA, name)) and name not in seen and 0 <= member.size <= length
                 and block == header(name, member.size).tobuf(tarfile.USTAR_FORMAT), "unsafe tar member")
+        has_object |= obj and member.size > 0
         seen.add(name)
         entries.append((name, stream.tell(), member.size))
         stream.seek(member.size, os.SEEK_CUR)

@@ -194,24 +194,32 @@ class Registry:
     """Fetch only a single digest-bound blob. Never unpack ORAS-provided filenames."""
 
     def __init__(self, config, *, layout=None, anonymous=False):
-        self.repo = str(layout) if layout else config["registry"]
+        self.layout = Path(layout).resolve() if layout else None
+        self.repo = self.layout.name if self.layout else config["registry"]
         self.tag = config["channel_tag"]
         self.flags = ["--oci-layout"] if layout else []
         self.anonymous = anonymous
 
+    def tagged(self, tag, cwd=None):
+        # Keep colons in temporary directory names out of ORAS's tag syntax.
+        repo = os.path.relpath(self.layout, cwd) if self.layout and cwd else self.repo
+        return f"{repo}:{tag}"
+
     def run(self, *args, cwd=None, timeout=12):
+        if self.layout and cwd is None:
+            cwd = self.layout.parent
         with tempfile.TemporaryDirectory() as tmp:
             flags = self.flags
             if self.anonymous:
                 auth = Path(tmp) / "config.json"
                 auth.write_bytes(b'{"auths":{}}')
-                flags = ["--registry-config", str(auth)]
+                flags = [*flags, "--registry-config", str(auth)]
             return subprocess.run(["oras", *args, *flags], cwd=cwd, capture_output=True,
                                   check=True, timeout=timeout).stdout
 
     def resolve(self):
         try:
-            digest = self.run("resolve", f"{self.repo}:{self.tag}").decode().strip()
+            digest = self.run("resolve", self.tagged(self.tag)).decode().strip()
         except subprocess.CalledProcessError as exc:
             if not re.search(rb": not found$|MANIFEST_UNKNOWN|NAME_UNKNOWN", exc.stderr):
                 raise
@@ -394,6 +402,7 @@ def execute(args):
                     and Path(env["GITHUB_WORKSPACE"]).resolve() == Path.cwd(), "expected CI workspace")
             return restore(Registry(config, anonymous=True), identity, status, entry, Path.cwd() / ".ccache")
         allowed = (config["publish_enabled"] and env["GITHUB_REPOSITORY"] == REPO
+                   and env.get("PUBLISH_EPOCH") == str(config["publish_epoch"])
                    and env["GITHUB_EVENT_NAME"] == "push" and env["GITHUB_RUN_ATTEMPT"] == "1"
                    and env["RESTORE_CORRUPT"] != "true" and decide_upload(
                        config, ref=env["GITHUB_REF"], ctest_filter=env["CTEST_FILTER"], identity=identity,

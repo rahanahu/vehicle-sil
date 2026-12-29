@@ -552,6 +552,8 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(wf["permissions"], {"contents": "read"})
         preflight, writer = wf["jobs"]["preflight"], wf["jobs"]["publish"]
         self.assertEqual(preflight["permissions"], {"contents": "read", "actions": "read"})
+        self.assertTrue(preflight["if"].startswith(
+            "github.repository == 'rahanahu/vehicle-sil' && github.ref == 'refs/heads/main' && "))
         for check in ("event == 'push'", "head_branch == 'main'", "head_repository.full_name == github.repository",
                       "conclusion == 'success'", "run_attempt == 1"):
             self.assertIn(check, preflight["if"])
@@ -568,6 +570,8 @@ class WorkflowInvariants(unittest.TestCase):
                     self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
                 lint.append(step)
         changes = JOBS["changes"]["steps"]
+        self.assertEqual(JOBS["changes"]["outputs"]["ccache_publish_epoch"],
+                         "${{ steps.ccache-config.outputs.ccache_publish_epoch }}")
         resolver = next(s for s in changes if s.get("id") == "ccache-channel")
         self.assertIn("ccache_source == 'ghcr'", resolver["if"])
         self.assertIn("ccache_publish_enabled == 'true'", resolver["if"])
@@ -584,6 +588,7 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertEqual(steps[steps.index(reader) - 1]["if"], reader["if"])
             self.assertIn("ci_ccache_oci.py restore", reader["run"])
             self.assertIn("ccache_restore_corrupt=true", reader["run"])
+            self.assertIn("rm -rf -- .ccache", reader["run"])
             self.assertEqual(ids["ccache-restore"]["if"], "needs.changes.outputs.ccache_source == 'cache'")
             save = next(s for s in steps if s.get("name") == "Save compiler cache")
             self.assertIn("ccache_source == 'cache'", save["if"])
@@ -594,6 +599,11 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertIn("should_upload == 'true'", ids["ccache-pack"]["if"])
             upload = next(s for s in steps if s.get("name", "").startswith("Upload compiler snapshot"))
             self.assertIn("packed == 'true'", upload["if"])
+            for step in (ids["ccache-decision"], ids["ccache-pack"], upload):
+                for budget in ("should_save", "max_save_bytes", "ccache_allow_json"):
+                    self.assertNotIn(budget, json.dumps(step), job)
+            for step in (ids["ccache-decision"], ids["ccache-pack"]):
+                self.assertEqual(step["env"]["PUBLISH_EPOCH"], "${{ needs.changes.outputs.ccache_publish_epoch }}")
             self.assertEqual(upload["with"]["name"], "ccache-candidate-${{ env.CCACHE_PRESET }}")
             self.assertEqual(upload["with"]["retention-days"], 1)
             self.assertEqual(upload["with"]["compression-level"], 0)
@@ -614,6 +624,17 @@ class WorkflowInvariants(unittest.TestCase):
                 self.assertNotIn("${{", step["run"])
                 if BASH:
                     subprocess.run([BASH, "-n", "-c", step["run"]], check=True)
+
+    @unittest.skipUnless(BASH, "requires Bash")
+    def test_failed_snapshot_command_leaves_empty_cache_and_blocks_upload(self):
+        reader = next(s for s in JOBS["linux"]["steps"] if s.get("id") == "ccache-reader")
+        stub = 'python() { mkdir -p .ccache/0/a; echo partial > .ccache/0/a/broken; return 1; }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "outputs"
+            subprocess.run([BASH, "-euc", stub + reader["run"]], cwd=tmp, check=True, capture_output=True,
+                           env=dict(os.environ, GITHUB_OUTPUT=output.as_posix()))
+            self.assertEqual(list((Path(tmp) / ".ccache").iterdir()), [])
+            self.assertIn("ccache_restore_corrupt=true", output.read_text().splitlines())
 
     def test_ci_cache_policy_gates_and_least_privilege_permissions(self):
         # Top-level ci.yml permissions stay read-only (`contents: read` only); no actions:write or packages:write anywhere.

@@ -737,6 +737,7 @@ jobs:
           env.SEED_FAILED != 'true'
         continue-on-error: true
         env: &ccache-candidate-env
+          PUBLISH_EPOCH: ${{ needs.changes.outputs.ccache_publish_epoch }}
           MSYS2_SOURCE: ${{ needs.changes.outputs.msys2_source }}
           ADOPTED_ID: ${{ needs.changes.outputs.msys2_env_id }}
           CHANNEL_JSON: ${{ needs.changes.outputs.ccache_channel_json }}

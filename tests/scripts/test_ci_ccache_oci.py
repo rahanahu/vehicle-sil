@@ -189,6 +189,15 @@ class Decisions(unittest.TestCase):
         with mock.patch.object(registry, "run", side_effect=[absent, b"old\n"]):
             self.assertEqual(registry.resolve(), "")
 
+    def test_anonymous_layout_keeps_local_transport(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
+            layout = Path(tmp).resolve() / "layout"
+            registry = oci.Registry(CONFIG, layout=layout, anonymous=True)
+            registry.run("resolve", registry.tagged("current"))
+            self.assertEqual(run.call_args.kwargs["cwd"], layout.parent)
+            self.assertEqual(run.call_args.args[0][:-1],
+                             ["oras", "resolve", "layout:current", "--oci-layout", "--registry-config"])
+
 
 @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
 class Archives(unittest.TestCase):
@@ -204,14 +213,28 @@ class Archives(unittest.TestCase):
         self.cap = 1000000
 
     def test_clean_round_trip(self):
+        objects = {NAME: b"a" * 300, "b/0/" + "u" * 30 + "M": b"manifest",
+                   "c/7/" + "f" * 38: b"split hex key", "d/9/" + "0" * 40: b"full hex key",
+                   "f/stats": b"stats", "0/CACHEDIR.TAG": b"tag"}
+        for name, data in objects.items():
+            path = self.cache / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
         for name in ("lock/0", "a/lock", "tmp/x", "a/tmp.xx", "tmp.123", "a/b.lock", "ccache.conf"):
             path = self.cache / name
             path.parent.mkdir(exist_ok=True)
             path.touch()
         result = archive.pack_archive(self.cache, self.path, self.cap)
         archive.verify_archive(self.path, result["archive_sha256"], self.cap, self.dest)
-        self.assertEqual([p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*") if p.is_file()], [NAME])
-        self.assertEqual((self.dest / NAME).read_bytes(), b"a" * 300)
+        self.assertEqual({p.relative_to(self.dest).as_posix(): p.read_bytes()
+                          for p in self.dest.rglob("*") if p.is_file()}, objects)
+
+    def test_metadata_alone_cannot_make_a_snapshot(self):
+        (self.cache / NAME).unlink()
+        (self.cache / "0/stats").write_bytes(b"stats")
+        (self.cache / "0/CACHEDIR.TAG").touch()
+        with self.assertRaisesRegex(ValueError, "no cache objects"):
+            archive.pack_archive(self.cache, self.path, self.cap)
 
     def test_reject_invalid_before_extraction(self):
         def tar(name=NAME, kind=tarfile.REGTYPE, copies=1):
@@ -220,19 +243,23 @@ class Archives(unittest.TestCase):
                 for _ in range(copies):
                     member = tarfile.TarInfo(name)
                     member.type = kind
-                    stream.addfile(member)
+                    member.size = 1
+                    stream.addfile(member, io.BytesIO(b"x"))
             return raw.getvalue()
 
         def compress(data):
             return subprocess.check_output(["zstd", "-qc"], input=data)
 
         valid = compress(tar())
+        self.path.write_bytes(valid)
+        archive.verify_archive(self.path, archive.sha256(self.path), self.cap)
         cases = {"duplicate": compress(tar(copies=2)), "truncated": valid[:-4], "raw": tar(),
                  "trailing": valid + b"tail", "second frame": valid + compress(b""),
                  "skippable": valid + bytes.fromhex("502a4d1800000000"),
                  "extra tar": compress(tar() + tar()), "extra padding": compress(tar() + bytes(512)),
                  "missing terminator": compress(tar()[:1024]), "bad header": compress(b"X" + tar()[1:])}
-        for name in ("../" + NAME, "/" + NAME, "a/../" + NAME, "C:foo", "ccache.conf", "0/lock", "a\\stats"):
+        for name in ("../" + NAME, "/" + NAME, "a/../" + NAME, "C:foo", "ccache.conf", "0/lock", "a\\stats",
+                     "0/a/" + "f" * 39, "0/a/" + "A" * 40, "0/a/" + "z" * 38, "a/unknown"):
             cases[name] = compress(tar(name))
         for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE,
                      tarfile.DIRTYPE, tarfile.XHDTYPE):
@@ -267,13 +294,14 @@ class Archives(unittest.TestCase):
                    CPP_HASH="c" * 16, GITHUB_SHA=SHA, GITHUB_RUN_ID="110", GITHUB_RUN_NUMBER="10",
                    GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN, GITHUB_EVENT_NAME="push",
                    GITHUB_RUN_ATTEMPT="1", RESTORE_CORRUPT="false", CTEST_FILTER="",
-                   CACHEABLE="100", MISSES="0", ZSTD_BYTES="500")
+                   CACHEABLE="100", MISSES="0", ZSTD_BYTES="500", PUBLISH_EPOCH="1")
 
         def run(*args, **overrides):
             return json.loads(subprocess.check_output(command + list(args), cwd=self.root, env={**env, **overrides}))
 
         for overrides in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REPOSITORY": "fork/repo"},
-                          {"GITHUB_RUN_ATTEMPT": "2"}, {"RESTORE_CORRUPT": "true"}, {"CTEST_FILTER": "abc"}):
+                          {"GITHUB_RUN_ATTEMPT": "2"}, {"RESTORE_CORRUPT": "true"}, {"CTEST_FILTER": "abc"},
+                          {"PUBLISH_EPOCH": "2"}):
             self.assertFalse(run("decide-upload", **overrides)["should_upload"])
         self.assertTrue(run("decide-upload")["should_upload"])
         self.assertTrue(run("pack-archive", "--candidate")["packed"])
@@ -306,6 +334,9 @@ class Archives(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("oras") and not os.getenv("GITHUB_ACTIONS"), "optional local ORAS layout")
     def test_local_oci_layout_publication_and_rollback(self):
+        if os.name != "nt":
+            self.root = self.root / "dir:with-colon"
+            self.root.mkdir()
         registry = oci.Registry(CONFIG, layout=self.root / "layout")
         # Start with an unrelated tag so absence can be proved on a real OCI layout.
         (self.root / "fixture").write_text("fixture")
@@ -342,7 +373,8 @@ class Archives(unittest.TestCase):
         self.assertEqual(registry.resolve(), second)
         digest = publish(4, target=first)
         if shutil.which("skopeo"):
-            raw = subprocess.check_output(["skopeo", "inspect", "--raw", f"oci:{registry.repo}:current"])
+            raw = subprocess.check_output(["skopeo", "inspect", "--raw", f"oci:{registry.repo}:current"],
+                                          cwd=self.root)
             self.assertEqual(digest, "sha256:" + hashlib.sha256(raw).hexdigest())
         rolled = registry.channel(digest)
         self.assertEqual(rolled["presets"], registry.channel(first)["presets"])
@@ -350,9 +382,124 @@ class Archives(unittest.TestCase):
         self.assertEqual(rolled["sequence"], 3)
 
 
+class PublisherBoundaries(unittest.TestCase):
+    def test_live_config_requires_canonical_main_tip(self):
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN), \
+                mock.patch.object(writer, "git") as git:
+            remote = f"{SHA}\t{oci.MAIN}"
+            git.side_effect = [SHA, SHA, remote]
+            self.assertEqual(writer.live_config(), (SHA, CONFIG))
+            self.assertEqual(git.call_args_list, [mock.call("rev-parse", "HEAD"),
+                             mock.call("rev-parse", "origin/main"), mock.call("ls-remote", "origin", oci.MAIN)])
+            for env, origin, live in (({"GITHUB_REPOSITORY": "fork/repo"}, SHA, remote),
+                                      ({"GITHUB_REF": "refs/heads/other"}, SHA, remote),
+                                      ({}, "b" * 40, remote), ({}, SHA, "b" * 40 + "\t" + oci.MAIN)):
+                with self.subTest(env=env, origin=origin, live=live), mock.patch.dict(os.environ, env), \
+                        self.assertRaises(ValueError):
+                    git.side_effect = [SHA, origin, live]
+                    writer.live_config()
+            git.side_effect = [SHA, SHA, subprocess.CalledProcessError(1, ["git", "ls-remote"])]
+            with self.assertRaises(subprocess.CalledProcessError):
+                writer.live_config()
+
+    def test_main_rechecks_preflight_before_and_during_publication(self):
+        plan = dict(head=SHA, epoch=1, artifacts={LINUX: 35})
+        changed = dict(plan, artifacts={LINUX: 36})
+        with mock.patch.object(sys, "argv", ["publisher", "publish"]), \
+                mock.patch.dict(os.environ, PUBLISH_PLAN=json.dumps(plan)), \
+                mock.patch.object(writer, "preflight") as check, mock.patch.object(writer, "publish") as publish:
+            for result in ({}, changed):
+                with self.subTest(result=result), self.assertRaisesRegex(ValueError, "changed"):
+                    check.return_value = result
+                    writer.main()
+                publish.assert_not_called()
+            check.reset_mock()
+            check.side_effect = [plan, plan, changed]
+            writer.main()
+            publish.assert_called_once()
+            self.assertEqual(check.call_count, 1)
+            guard = publish.call_args.args[-1]
+            guard()
+            with self.assertRaisesRegex(ValueError, "changed"):
+                guard()
+            self.assertEqual(check.call_count, 3)
+
+    def test_candidate_stream_is_bounded_even_if_zip_size_is_wrong(self):
+        for actual, error in ((10000, "oversized"), (4000, "truncated")):
+            with self.subTest(actual=actual), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(writer, "api"), mock.patch.object(zipfile, "ZipFile") as zip_file:
+                package = zip_file.return_value.__enter__.return_value
+                package.namelist.return_value = [oci.ARCHIVE, "metadata.json"]
+                package.getinfo.return_value.file_size = 4096
+                package.open.return_value = io.BytesIO(b"x" * actual)
+                dest = Path(tmp) / "candidate"
+                with self.assertRaisesRegex(ValueError, error):
+                    writer.download(dest, LINUX, 35, {})
+                self.assertLessEqual((dest / "metadata.json").stat().st_size, 4096)
+
+    def test_publication_guards_and_bootstrap_without_oras(self):
+        first = oci.build_channel_manifest(CONFIG, None, "", {WINDOWS: entry(WINDOWS)})
+        staged = "sha256:" + "3" * 64
+        tag = "stage-101-1-channel"
+        plan = dict(number=11, epoch=1, artifacts={LINUX: 35})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), mock.patch.object(writer, "download") as download:
+            root = Path(tmp)
+            registry = oci.Registry(CONFIG)
+            registry.snapshot = mock.Mock()
+            registry.channel = lambda digest: oci.load(root / oci.CHANNEL) if digest == staged else first
+            calls = []
+
+            def run(*args, **kwargs):
+                if args[0] == "push":
+                    kind = "channel" if args[1].endswith("-channel") else "snapshot"
+                    calls.append(kind)
+                    return json.dumps({"digest": staged if kind == "channel" else D2}).encode()
+                if args[:2] == ("repo", "tags"):
+                    calls.append("tags")
+                    return tags.encode()
+                self.assertEqual(args, ("tag", f"{registry.repo}@{staged}", "current"))
+                calls.append("switch")
+
+            registry.run = run
+
+            def attempt(base="", live="", fail_at=0):
+                calls.clear()
+                registry.resolve = mock.Mock(side_effect=[base, live])
+                download.return_value = entry(number=11)
+
+                def guard():
+                    calls.append("guard")
+                    if calls.count("guard") == fail_at:
+                        raise ValueError("stale main")
+
+                writer.publish(registry, CONFIG, plan, root, guard)
+
+            tags = tag + "\n"
+            expected = ["guard", "snapshot", "guard", "channel", "guard"]
+            for n in (1, 2, 3):
+                with self.subTest(guard=n), self.assertRaisesRegex(ValueError, "stale main"):
+                    attempt(fail_at=n)
+                self.assertEqual(calls, expected[:2 * n - 1])
+            with self.assertRaisesRegex(ValueError, "live channel changed"):
+                attempt(D1, D2)
+            self.assertEqual(calls, expected)
+            attempt(D1, D1)
+            self.assertEqual(calls, [*expected, "switch"])
+            for tags in ("", "other\n", tag + "\ncurrent\n"):
+                with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
+                    attempt()
+                self.assertEqual(calls, [*expected, "tags"])
+            tags = tag + "\n"
+            attempt()
+            self.assertEqual(calls, [*expected, "tags", "switch"])
+
+
 class Provenance(unittest.TestCase):
     def setUp(self):
-        self.run_data = dict(id=100, workflow_id=15, path=writer.WORKFLOW, event="push", head_branch="main",
+        self.workflow = dict(id=15, path=writer.WORKFLOW)
+        self.run_data = dict(status="completed", id=100, workflow_id=15, path=writer.WORKFLOW, event="push", head_branch="main",
                              head_repository=dict(full_name=oci.REPO, id=123), head_sha=SHA, conclusion="success",
                              run_number=17, run_attempt=1, created_at="2026-09-01T00:00:00Z")
         self.jobs = [dict(id=n, name=name, run_id=100, head_sha=SHA, conclusion="success", run_attempt=1)
@@ -371,7 +518,7 @@ class Provenance(unittest.TestCase):
 
     def response(self, endpoint):
         if endpoint == "workflows/ci.yml":
-            return dict(id=15, path=writer.WORKFLOW)
+            return self.workflow
         if endpoint == "runs/100":
             return self.run_data
         if endpoint.startswith("runs/100/attempts/1/jobs?"):
@@ -393,7 +540,10 @@ class Provenance(unittest.TestCase):
         self.assertEqual(writer.preflight(), {})
 
     def test_reject_wrong_run_checks_artifacts_and_newer_success(self):
-        for key, value in (("workflow_id", 14), ("path", "other.yml"), ("head_branch", "other"),
+        with self.subTest(source="workflow lookup"), mock.patch.dict(self.workflow, path="other.yml"), \
+                self.assertRaisesRegex(ValueError, "unexpected workflow path"):
+            writer.preflight()
+        for key, value in (("status", "in_progress"), ("status", None), ("workflow_id", 14), ("path", "other.yml"), ("head_branch", "other"),
                            ("head_repository", {"full_name": "fork/repo"}), ("event", "pull_request"),
                            ("conclusion", "failure"), ("run_attempt", 2), ("head_sha", "c" * 40)):
             with self.subTest(key=key), mock.patch.dict(self.run_data, {key: value}), self.assertRaises(ValueError):
@@ -419,7 +569,7 @@ class Provenance(unittest.TestCase):
         self.event["inputs"] = dict(action="publish-from-run", run_id="100")
         self.assertEqual(writer.preflight()["number"], 17)
 
-    def test_permissions_and_pre_push_guards(self):
+    def test_permissions(self):
         workflow = (ROOT / ".github/workflows/ccache-publish.yml").read_text(encoding="utf-8")
         before, after = workflow.split("\n  publish:\n")
         self.assertNotIn("packages:", before)
@@ -428,13 +578,6 @@ class Provenance(unittest.TestCase):
         self.assertIn("ref: refs/heads/main", before)
         self.assertNotIn("actions: write", workflow)
         self.assertIn('workflows: ["ci"]', before)
-        registry = mock.Mock()
-        registry.resolve.return_value = ""
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1"), \
-                mock.patch.object(writer, "download", return_value=entry()), self.assertRaises(ValueError):
-            writer.publish(registry, CONFIG, dict(artifacts={LINUX: 1}), Path(tmp),
-                           mock.Mock(side_effect=ValueError("stale main")))
-        registry.run.assert_not_called()
 
 
 if __name__ == "__main__":

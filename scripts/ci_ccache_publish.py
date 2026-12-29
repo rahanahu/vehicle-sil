@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,7 +61,8 @@ def eligible_run(run, workflow_id):
     return (run["workflow_id"] == workflow_id and run["path"] == WORKFLOW
             and run["event"] == "push" and run["head_branch"] == "main"
             and run["head_repository"]["full_name"] == oci.REPO
-            and run["conclusion"] == "success" and integer(run["run_attempt"]) == 1)
+            and run.get("status") == "completed" and run["conclusion"] == "success"
+            and integer(run["run_attempt"]) == 1)
 
 
 def require_checks(run):
@@ -141,9 +141,15 @@ def download(directory, preset, artifact_id, plan):
         with zipfile.ZipFile(stream) as package:
             require(sorted(package.namelist()) == [oci.ARCHIVE, "metadata.json"], "unexpected candidate files")
             for name, limit in (("metadata.json", 4096), (oci.ARCHIVE, cap)):
-                require(0 < package.getinfo(name).file_size <= limit, "oversized candidate")
+                size = package.getinfo(name).file_size
+                require(0 < size <= limit, "oversized candidate")
                 with package.open(name) as src, (directory / name).open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    remaining = size
+                    while chunk := src.read(min(remaining + 1, 1024 * 1024)):
+                        remaining -= len(chunk)
+                        require(remaining >= 0, "oversized candidate stream")
+                        dst.write(chunk)
+                    require(remaining == 0, "truncated candidate stream")
     entry = oci.validate_entry(preset, load(directory / "metadata.json"), staged=False)
     archive = directory / oci.ARCHIVE
     require(entry["source_sha"] == plan["sha"] and entry["source_run_id"] == plan["run_id"]
@@ -156,7 +162,7 @@ def download(directory, preset, artifact_id, plan):
 
 def stage(registry, path, tag):
     media = "application/json" if path.name == oci.CHANNEL else "application/zstd"
-    info = registry.run("push", f"{registry.repo}:{tag}", "--format", "json",
+    info = registry.run("push", registry.tagged(tag, path.parent), "--format", "json",
                         "--annotation", f"org.opencontainers.image.source=https://github.com/{oci.REPO}",
                         f"{path.name}:{media}", cwd=path.parent, timeout=300)
     digest = json.loads(info)["digest"]
