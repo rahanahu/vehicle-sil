@@ -114,7 +114,7 @@ export function splitSignalName(name: string): readonly string[] {
             [attr.aria-labelledby]="variable.id + '-name'"
             [attr.title]="controlTitle()"
             appRunAction
-            [appRunActionContext]="variable.editContext"
+            [appRunActionContext]="inputScope.actionContext()"
             (click)="toggleBool()"
           >
             <span class="sw-track" aria-hidden="true">
@@ -155,6 +155,7 @@ export function splitSignalName(name: string): readonly string[] {
                 />
               }
             }
+            @let numberScope = inputScope.scope();
             <input
               #numField
               type="text"
@@ -167,8 +168,8 @@ export function splitSignalName(name: string): readonly string[] {
               [placeholder]="'—'"
               [value]="numberFieldValue()"
               [disabled]="blocked()"
-              (keydown)="inputScope.guardRepeat($event)"
-              (input)="draft.set(numField.value)"
+              (keydown)="inputScope.guardRepeat(numberScope, $event)"
+              (input)="inputScope.editDraft(numberScope, numField, draft, numberFieldValue)"
               (keydown.enter)="commitNumber($event)"
               (keydown.escape)="cancelDraft()"
               (blur)="commitOnBlur()"

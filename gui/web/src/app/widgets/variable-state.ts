@@ -82,13 +82,30 @@ export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
   const scope = computed(capture, {
     equal: (old, next) => old.context === next.context && lifetime.isCurrent(old.run),
   });
+  // RunAction asks at press and release. A stale render must match neither
+  // another stale check nor the next render of the same button.
+  const actionContext = computed(() => {
+    const rendered = scope();
+    return () => (isCurrent(rendered) ? rendered : {});
+  });
+  // The browser has already changed the field by the time input fires. Restore it
+  // explicitly if the previous render no longer owns the edit.
+  const editDraft = (
+    rendered: VariableInputPin,
+    field: HTMLInputElement,
+    draft: WritableSignal<string> | WritableSignal<string | null>,
+    displayed: () => string = () => draft() ?? '',
+  ) => {
+    if (isCurrent(rendered)) draft.set(field.value);
+    else field.value = displayed();
+  };
   // Native key repeats can otherwise restart a cleared draft on the replacement Run.
   let held: { code: string; pin: VariableInputPin } | undefined;
-  const guardRepeat = (event: KeyboardEvent) => {
-    if (!event.repeat) held = { code: event.code, pin: scope() };
+  const guardRepeat = (pin: VariableInputPin, event: KeyboardEvent) => {
+    if (!event.repeat) held = { code: event.code, pin };
     else if (held?.code !== event.code || !isCurrent(held.pin)) event.preventDefault();
   };
-  return { isCurrent, scope, guardRepeat };
+  return { isCurrent, scope, actionContext, editDraft, guardRepeat };
 }
 
 /** Reset a draft when its variable, configuration or Run lifetime changes. */

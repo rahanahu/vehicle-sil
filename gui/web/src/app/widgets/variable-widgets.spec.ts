@@ -1,6 +1,7 @@
 import { Component, Type, input, viewChild } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { VariableRef } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { Visibility } from './visibility';
 import { VisibleNow } from '../testing/visible-now';
 import {
@@ -505,7 +506,13 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     );
 
     // Peer restarts as inc-2/5 while button is held -> stale sample clears to waiting, draft resets, release sends 0 writes!
-    await deliver(fixture, peersMsg(true, 'inc-2', 5));
+    rig.fake.last().send({ ...peersMsg(true, 'inc-2', 5), stream_seq: rig.nextStreamSeq() });
+    vi.advanceTimersByTime(BATCH_MS);
+    // Typing on the previous render must not transfer its draft to the new peer.
+    expect(field.value).toBe('75');
+    field.value = '76';
+    field.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
     expect(text(fixture, 'widget-condition')).toContain('値はまだありません');
     expect(field.value).toBe('');
 
@@ -576,7 +583,32 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     fixture.detectChanges();
     expect(writes()).toHaveLength(0);
 
-    // Fresh click on inc-2/4 sends write pinned to inc-2/4.
+    // The catalog can advance before Angular redraws this same button. Starting
+    // a press in that gap must not adopt the new target, even after redraw.
+    for (const input of ['pointer', 'Space']) {
+      const connection = input === 'pointer' ? 5 : 6;
+      rig.fake.last().send({ ...peersMsg('inc-2', connection), stream_seq: rig.nextStreamSeq() });
+      vi.advanceTimersByTime(BATCH_MS);
+      toggleButton.dispatchEvent(
+        input === 'pointer'
+          ? new PointerEvent('pointerdown', { button: 0, pointerId: 6, bubbles: true })
+          : new KeyboardEvent('keydown', { key: ' ', bubbles: true }),
+      );
+      fixture.detectChanges();
+      expect(element(fixture, 'button[role="switch"]')).toBe(toggleButton);
+      if (input === 'Space') {
+        toggleButton.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      }
+      toggleButton.dispatchEvent(
+        input === 'pointer'
+          ? new PointerEvent('click', { button: 0, detail: 1, pointerId: 6, bubbles: true })
+          : new MouseEvent('click', { detail: 0, bubbles: true }),
+      );
+      fixture.detectChanges();
+      expect(writes()).toHaveLength(0);
+    }
+
+    // Fresh click on inc-2/6 sends write pinned to inc-2/6.
     toggleButton.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 4, bubbles: true }),
     );
@@ -587,7 +619,7 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     const [writeReq] = writes();
     expect(writeReq.request.body).toMatchObject({
       writes: { Engine: { 'engine.enabled': true } },
-      targets: { Engine: { incarnation: 'inc-2', connection_id: 4 } },
+      targets: { Engine: { incarnation: 'inc-2', connection_id: 6 } },
     });
     writeReq.flush({ run_id: '1', operation: 2 });
   });

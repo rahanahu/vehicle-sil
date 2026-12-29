@@ -29,11 +29,12 @@ import { parseNumber, variableDraft, variableInput } from './variable-state';
       <form
         class="row"
         appRunAction
-        [appRunActionContext]="variable.editContext"
+        [appRunActionContext]="inputScope.actionContext()"
         (submit)="send($event)"
       >
         <mat-form-field class="field" subscriptSizing="dynamic">
           <mat-label i18n>書く値</mat-label>
+          @let numberScope = inputScope.scope();
           <input
             #field
             matInput
@@ -44,8 +45,8 @@ import { parseNumber, variableDraft, variableInput } from './variable-state';
             [value]="draft()"
             [disabled]="variable.block() !== null"
             [attr.aria-describedby]="variable.id + '-why'"
-            (keydown)="guardRepeat($event)"
-            (input)="draft.set(field.value)"
+            (keydown)="inputScope.guardRepeat(numberScope, $event)"
+            (input)="inputScope.editDraft(numberScope, field, draft)"
           />
           @if (unit()) {
             <span matTextSuffix>{{ unit() }}</span>
@@ -107,7 +108,7 @@ export class NumberWidget {
     this.variable.text(this.variable.pending() ?? this.variable.reading()?.value),
   );
   /** 欄に入れている文字（実行・変数・ブロックの変化で初期化する）。 */
-  protected readonly guardRepeat = variableInput(this.variable).guardRepeat;
+  protected readonly inputScope = variableInput(this.variable);
   protected readonly draft = variableDraft(this.variable, '');
 
   /** 「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */
