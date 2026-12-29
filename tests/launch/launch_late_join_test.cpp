@@ -466,11 +466,15 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
     std::error_code ec;
 
     // A diagnostic that was never listed in the vehicle must not borrow a standby slot.
+    for (const bool fail_after_join : {false, true})
     {
-        const TempDir sub_dir(dir, "attach_diagnostic");
+        const TempDir sub_dir(dir, fail_after_join ? "failed_diagnostic" : "attach_diagnostic");
         const fs::path& sub = sub_dir.path;
         write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\ndiagnostic-reply CAN0\n");
-        write_file_atomic(sub / "Diag.behaviour", "pid\ntalk Port\nhear-count Port\nstep-variables\ndiagnostic-query Port\n");
+        const auto crash = sub / "crash_diag.go";
+        write_file_atomic(sub / "Diag.behaviour",
+                          "pid\ntalk Port\nhear-count Port\nstep-variables\ndiagnostic-query Port\nexit-on-file " +
+                              process::shown_path(crash) + " 42\n");
         write_sim_yaml(sub, ecu, {{"B"}}, {"CAN0"});
         const CheckedOccupants checked = check_sim_occupants(sub);
         const auto& fixed = checked.config;
@@ -560,6 +564,15 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             const auto first = attach(1);
             require(int_value_of(*h, "Diag", "fault_count") == 0 && int_value_of(*h, "Diag", "timed_out") == 0,
                     "matching response must explicitly report zero faults");
+            if (fail_after_join)
+            {
+                write_file_atomic(crash, "crash\n");
+                eventually([&] {
+                    const auto info = find_peer_info(*h, "Diag");
+                    return !info || !info->connected;
+                }, "diagnostic exited after joining");
+                return;
+            }
             stop(first);
             write_file_atomic(path, yaml + "# changed\n");
             req.expected_peer_sha256 = launch::detail::sha256_hex(yaml + "# changed\n");
@@ -582,6 +595,14 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             stop(second);
             dctx.stop();
         });
+        if (fail_after_join)
+        {
+            require(!report.ok() && report.run && report.run->end.failed_participant == "Diag",
+                    "an unexpected exit must be attributed to the added diagnostic");
+            require(confirmations(report, "Diag") == std::vector<std::string>{started, "Runner: ECU failure confirmed"},
+                    "the added diagnostic's failure must reach the recording");
+            continue;
+        }
         require(report.ok(), "attach diagnostic run failed: " + report.message());
         require(report.run && report.run->participants.size() == 2 && fixed.participants.size() == 1,
                 "retries must reuse one runtime slot without changing the vehicle");
