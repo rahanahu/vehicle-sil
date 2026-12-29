@@ -106,19 +106,7 @@ MSYS2_DEFAULT_SLOT_BYTES = 390_000_000
 MSYS2_HARD_CAP_BYTES = 800_000_000
 _MSYS2_KEY_RE = re.compile(r"^msys64-ucrt64-v\d+-(?P<imgver>.+)-(?P<pkg_hash>[0-9a-fA-F]{12})$")
 
-# Critical non-ccache, non-MSYS2 caches on `refs/heads/main`. Only entries absent
-# from `refs/heads/main` are dynamically reserved (MSYS2 is tracked per-variant above).
-NON_CCACHE_RESERVES: tuple[tuple[str, tuple[str, ...], int], ...] = (
-    ("node-modules", ("node-modules-",), 250_000_000),
-    ("workbench-node-modules", ("workbench-node-modules-",), 180_000_000),
-    ("consumer-fixtures", ("consumer-fixtures-",), 180_000_000),
-    ("apt-pw", ("apt-pw-",), 150_000_000),
-    ("apt-grpc", ("apt-grpc-",), 100_000_000),
-    ("apt-linux-tools", ("apt-linux-tools-",), 60_000_000),
-    ("grpc-src", ("grpc-src-",), 150_000_000),
-    ("cmake-3.21.7", ("cmake-3.21.7-", "cmake-"), 50_000_000),
-    ("setup-uv", ("setup-uv-",), 250_000_000),
-)
+NON_CCACHE_RESERVES = ci_msys2.NON_CCACHE_RESERVES
 
 _SIZE_UNIT_KIB: dict[str, float] = {
     "kib": 1.0,
@@ -824,16 +812,9 @@ def compute_budget_plan(
         return BudgetPlan(reason="api-usage-mismatch", current_used_bytes=max_observed)
 
     main_caches = [c for c in caches if c["ref"] == "refs/heads/main"]
-    main_keys = [str(c["key"]) for c in main_caches]
     pkg_hashes = dict(MSYS2_DEFAULT_PKG_HASHES) if msys2_pkg_hashes is None else msys2_pkg_hashes
 
-    dynamic_reserve = 0
-    missing_non_ccache: list[str] = []
-    for name, prefixes, est_bytes in NON_CCACHE_RESERVES:
-        if not any(k.startswith(prefixes) for k in main_keys):
-            dynamic_reserve += est_bytes
-            missing_non_ccache.append(name)
-
+    dynamic_reserve, missing_non_ccache = ci_msys2.dynamic_cache_reserve(caches)
     remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes - weekly_seed_reserve_bytes
     # All old entries still count toward usage. Only the adopted pair can be restored.
     msys2_urgent, msys2_synced = ([], []) if msys2_env_id else _inspect_msys2_slots(main_caches, pkg_hashes)
@@ -875,7 +856,7 @@ def compute_budget_plan(
             remaining_budget_bytes=remaining_budget,
             dynamic_reserve_bytes=dynamic_reserve,
             weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
-            missing_non_ccache=tuple(missing_non_ccache),
+            missing_non_ccache=missing_non_ccache,
             skipped_exact_hit=tuple(exact_hit_presets),
         )
 
@@ -941,7 +922,7 @@ def compute_budget_plan(
         remaining_budget_bytes=remaining_budget,
         dynamic_reserve_bytes=dynamic_reserve,
         weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
-        missing_non_ccache=tuple(missing_non_ccache),
+        missing_non_ccache=missing_non_ccache,
         skipped_exact_hit=tuple(exact_hit_presets),
     )
 

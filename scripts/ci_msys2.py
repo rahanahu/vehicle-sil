@@ -14,6 +14,19 @@ import tarfile
 CONFIG = Path(__file__).resolve().parents[1] / ".github/msys2-ci.json"
 CACHE_LIMIT_BYTES = 10_000_000_000
 MIN_HEADROOM_BYTES = 200_000_000
+# Shared by main CI and weekly seeding. MSYS2 and compiler grants are budgeted separately.
+NON_CCACHE_RESERVES: tuple[tuple[str, tuple[str, ...], int], ...] = (
+    ("node-modules", ("node-modules-",), 250_000_000),
+    ("workbench-node-modules", ("workbench-node-modules-",), 180_000_000),
+    ("consumer-fixtures", ("consumer-fixtures-",), 180_000_000),
+    ("apt-pw", ("apt-pw-",), 150_000_000),
+    ("apt-grpc", ("apt-grpc-",), 100_000_000),
+    ("apt-linux-tools", ("apt-linux-tools-",), 60_000_000),
+    ("grpc-src", ("grpc-src-",), 150_000_000),
+    ("cmake-3.21.7", ("cmake-3.21.7-", "cmake-"), 50_000_000),
+    ("setup-uv", ("setup-uv-",), 250_000_000),
+)
+
 PROFILES = ("release", "control")
 ACTIVE_STATES = ("queued", "in_progress", "waiting", "requested", "pending")
 HEX = r"[0-9a-f]{64}"
@@ -223,6 +236,14 @@ def runs_idle(response):
             and response["total_count"] == 0 and response.get("workflow_runs") == [])
 
 
+def dynamic_cache_reserve(rows):
+    """Reserve the same missing main caches even when main CI cannot grant any uploads."""
+    main_keys = [row["key"] for row in rows if row["ref"] == "refs/heads/main"]
+    missing = {name: size for name, prefixes, size in NON_CCACHE_RESERVES
+               if not any(key.startswith(prefixes) for key in main_keys)}
+    return sum(missing.values()), tuple(missing)
+
+
 def check_cache_budget(caches, usage, candidate_bytes, config, **runs_by_state):
     """Accept a single aggregated response or gh api --paginate --slurp pages."""
     try:
@@ -239,11 +260,16 @@ def check_cache_budget(caches, usage, candidate_bytes, config, **runs_by_state):
             for state in ACTIVE_STATES:
                 if not runs_idle(runs_by_state.get(state)):
                     return dict(allow_seed=False, reason="main_ci_busy_or_unknown")
-        projected = used + integer(candidate_bytes)
+        require(all(isinstance(row[field], str) and row[field].strip()
+                    for row in rows for field in ("key", "ref")), "invalid cache key or ref")
+        reserve, _ = dynamic_cache_reserve(rows)
+        projected = used + reserve + integer(candidate_bytes)
+        reason = "ok"
         if candidate_bytes > integer(config["weekly_seed_cap_bytes"]):
-            return dict(allow_seed=False, projected_bytes=projected, reason="weekly_seed_cap")
-        allowed = projected <= config["cache_limit_bytes"] - config["cache_headroom_bytes"]
-        return dict(allow_seed=allowed, projected_bytes=projected, reason="ok" if allowed else "capacity")
+            reason = "weekly_seed_cap"
+        elif projected > config["cache_limit_bytes"] - config["cache_headroom_bytes"]:
+            reason = "capacity"
+        return dict(allow_seed=reason == "ok", projected_bytes=projected, dynamic_reserve_bytes=reserve, reason=reason)
     except (KeyError, TypeError, ValueError):
         return dict(allow_seed=False, reason="invalid_cache_data")
 

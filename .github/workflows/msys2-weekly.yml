@@ -547,10 +547,36 @@ jobs:
         run: |
           set -euo pipefail
           unset GITHUB_OUTPUT
-          stage=base
+          stage=preflight
           profile=pair
           candidate=none
           trap 'echo "Stage=$stage profile=$profile base=$BASE_DIGEST candidate=$candidate" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          require_main() {
+            stage=live-main
+            main=$(git ls-remote origin refs/heads/main)
+            [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $main == "$GITHUB_SHA"$'\trefs/heads/main' ]] || {
+              echo "::error::This run no longer matches the main branch tip"
+              exit 1
+            }
+          }
+          require_live_seeds() {
+            # A failed-job rerun may inherit verify-seed success after cache eviction.
+            if [[ $MODE != rollback ]]; then
+              stage=live-seeds
+              for profile in release control; do
+                if [[ $profile == release ]]; then key=$RELEASE_KEY; else key=$CONTROL_KEY; fi
+                [[ $key == "ccache-msys2-v2-windows-mingw-$profile-$ENV_ID-"* ]]
+                gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs%2Fheads%2Fmain&key=$key" |
+                  jq -e --arg key "$key" 'any(.[].actions_caches[]; .ref == "refs/heads/main" and .key == $key and
+                    (.size_in_bytes | type == "number" and . > 0))'
+              done
+              profile=pair
+            fi
+          }
+          # A rerun can resume directly at publish, bypassing the earlier checks.
+          require_main
+          require_live_seeds
+          stage=base
           tag="run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           run=(--source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
                --run-number "$GITHUB_RUN_NUMBER" --output channel.json)
@@ -616,24 +642,8 @@ jobs:
           fi
           python3 -S scripts/ci_msys2.py validate-publish-guard "${guard[@]}" \
             --base-digest "$BASE_DIGEST" --base-sequence "$BASE_SEQUENCE" --candidate-manifest channel.json
-          # A failed-job rerun may inherit verify-seed success after cache eviction.
-          if [[ $MODE != rollback ]]; then
-            stage=live-seeds
-            for profile in release control; do
-              if [[ $profile == release ]]; then key=$RELEASE_KEY; else key=$CONTROL_KEY; fi
-              [[ $key == "ccache-msys2-v2-windows-mingw-$profile-$ENV_ID-"* ]]
-              gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs%2Fheads%2Fmain&key=$key" |
-                jq -e --arg key "$key" 'any(.[].actions_caches[]; .ref == "refs/heads/main" and .key == $key and
-                  (.size_in_bytes | type == "number" and . > 0))'
-            done
-            profile=pair
-          fi
-          stage=live-main
-          main=$(git ls-remote origin refs/heads/main)
-          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $main == "$GITHUB_SHA"$'\trefs/heads/main' ]] || {
-            echo "::error::This run no longer matches the main branch tip"
-            exit 1
-          }
+          require_live_seeds
+          require_main
           stage=switch
           oras tag "$REGISTRY@$candidate" "$CHANNEL"
       - if: failure()

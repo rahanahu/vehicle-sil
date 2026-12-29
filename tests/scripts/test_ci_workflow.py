@@ -704,8 +704,9 @@ class WorkflowInvariants(unittest.TestCase):
         jobs = MSYS2_WEEKLY["jobs"]
         stage = next(s["run"] for s in jobs["publish"]["steps"] if "oras tag " in s.get("run", ""))
         head = next(s["run"] for s in jobs["resolve"]["steps"] if "git ls-remote" in s.get("run", ""))
-        self.assertIn(head.split("\n", 1)[1], stage)
-        final = stage[stage.index("python3 -S scripts/ci_msys2.py validate-publish-guard"):]
+        checks = stage[stage.index("require_main() {"):stage.index("\nrequire_main\n")]
+        self.assertIn(head.split("\n", 1)[1], checks.replace("\n  ", "\n"))
+        final = checks + "\n" + stage[stage.index("python3 -S scripts/ci_msys2.py validate-publish-guard"):]
         self.assertTrue(stage.startswith("set -euo pipefail\n"))
         # Use only local shell functions for all external operations, including the final tag.
         mocks = r"""

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -166,10 +167,43 @@ class OfflineTests(unittest.TestCase):
             with self.assertRaises((ValueError, tarfile.TarError)):
                 verify(compressed[:-2])
 
+    @staticmethod
+    def cache_snapshot(used, absent=()):
+        # Non-main copies consume space but cannot satisfy a missing main cache.
+        stamp = "2026-01-01T00:00:00Z"
+        rows = [dict(id=i, key=prefixes[0] + "fixture", size_in_bytes=1_000_000,
+                     ref="refs/pull/1/merge" if name in absent else "refs/heads/main",
+                     created_at=stamp, last_accessed_at=stamp, version="v1")
+                for i, (name, prefixes, _) in enumerate(policy.NON_CCACHE_RESERVES, 1)]
+        rows[0]["size_in_bytes"] = used - (len(rows) - 1) * 1_000_000
+        pages = [dict(total_count=len(rows), actions_caches=page) for page in (rows[:4], rows[4:])]
+        return pages, dict(active_caches_count=len(rows), active_caches_size_in_bytes=used)
+
+    def test_weekly_reserves_missing_main_caches_even_when_main_grants_nothing(self):
+        config = {**self.config, "publish_enabled": True}
+        idle = dict.fromkeys(ci.ACTIVE_STATES, {"total_count": 0, "workflow_runs": []})
+        missing = {name for name, _, _ in policy.NON_CCACHE_RESERVES} - {"workbench-node-modules", "consumer-fixtures"}
+        for used, absent, reserve in ((9_500_000_000, {"node-modules"}, 250_000_000),
+                                      (8_700_000_000, missing, 1_010_000_000)):
+            pages, usage = self.cache_snapshot(used, absent)
+            main = policy.compute_budget_plan(
+                caches=[row for page in pages for row in page["actions_caches"]],
+                usage_bytes=used, usage_count=usage["active_caches_count"], now_epoch=0,
+                weekly_seed_reserve_bytes=config["weekly_seed_cap_bytes"])
+            self.assertEqual(main.reason, "over-budget")
+            self.assertEqual((main.allow_map, main.msys2_allow_map), ({}, {}))
+            self.assertEqual(main.dynamic_reserve_bytes, reserve)
+            room = 9_800_000_000 - used - reserve
+            for amount in (room, room + 1, 300_000_000):
+                with self.subTest(used=used, amount=amount):
+                    result = ci.check_cache_budget(pages, usage, amount, config, **idle)
+                    self.assertEqual(result["dynamic_reserve_bytes"], reserve)
+                    self.assertEqual(result["projected_bytes"], used + reserve + amount)
+                    self.assertEqual(result["allow_seed"], amount == room)
+                    self.assertEqual(result["reason"], "ok" if amount == room else "capacity")
+
     def test_cache_limits_and_coordination(self):
-        caches = [{"total_count": 2, "actions_caches": [dict(id=i, size_in_bytes=4_750_000_000)]}
-                  for i in (11, 12)]
-        usage = dict(active_caches_count=2, active_caches_size_in_bytes=9_500_000_000)
+        caches, usage = self.cache_snapshot(9_500_000_000)
         idle = dict(total_count=0, workflow_runs=[])
         busy = dict(total_count=1, workflow_runs=[{"id": 1}])
         enabled = {**self.config, "publish_enabled": True}
@@ -189,7 +223,11 @@ class OfflineTests(unittest.TestCase):
         over[0]["actions_caches"][0]["size_in_bytes"] += 1
         above = {**usage, "active_caches_size_in_bytes": 9_500_000_001}
         self.assertEqual(ci.check_cache_budget(over, above, cap, enabled, **all_idle)["reason"], "capacity")
-        self.assertEqual(measured["projected_bytes"], 1_500_000_000)
+        self.assertEqual(measured["projected_bytes"], 1_500_000_000 + 1_370_000_000)
+        for field in ("key", "ref"):
+            bad = copy.deepcopy(caches)
+            del bad[0]["actions_caches"][0][field]
+            self.assertFalse(ci.check_cache_budget(bad, usage, 1, self.config)["allow_seed"])
         for amount in (cap + 1, 1_300_000_000, 3 * 2**30, -1, True):
             self.assertFalse(ci.check_cache_budget(caches, usage, amount, self.config)["allow_seed"])
         for pages in ([], caches[:1], caches[:1] * 2, [None], [{}]):
@@ -425,7 +463,10 @@ class WorkflowTests(unittest.TestCase):
                  '--candidate-manifest channel.json\n')
         self.assertIn(guard, publish)
         final = publish.split(guard, 1)[1].split("oras tag ", 1)[0]
-        self.assertNotIn("|| true", final)
+        self.assertEqual(textwrap.dedent(final).strip(), "require_live_seeds\nrequire_main\nstage=switch")
+        before = publish.split("oras push ", 1)[0]
+        self.assertIn("\n          require_main\n          require_live_seeds\n", before)
+        self.assertNotIn("|| true", before)
         for profile in ci.PROFILES:
             self.assertIn(profile.upper() + "_KEY: ${{ needs.seed.outputs." + profile + "_key }}", publish)
         for assertion in ('if [[ $MODE != rollback ]]; then', 'for profile in release control; do',
@@ -433,9 +474,38 @@ class WorkflowTests(unittest.TestCase):
                           'actions/caches?ref=refs%2Fheads%2Fmain&key=$key', '.key == $key',
                           '.ref == "refs/heads/main"', '.size_in_bytes | type == "number" and . > 0',
                           'git ls-remote origin refs/heads/main', '$GITHUB_SHA'):
-            self.assertIn(assertion, final)
+            self.assertIn(assertion, before)
         self.assertIn("git ls-remote origin refs/heads/main", self.job("resolve"))
         self.assertEqual(self.job("seed").count("run: *require-main\n      - uses: actions/cache/save@"), 2)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_publish_rejects_stale_or_unreachable_main_before_any_registry_write(self):
+        publish = self.job("publish").split("      - if: failure()", 1)[0]
+        script = textwrap.dedent(publish.split("        run: |\n", 1)[1])
+        self.assertIn("oras push ", script)
+        # Run the entire publication shell. Record calls outside the subshell used for pushes.
+        mocks = r"""
+            git() {
+              echo "git $*" >> calls
+              printf '%s\trefs/heads/main\n' "$TIP"
+              return "$GIT_STATUS"
+            }
+            oras() { echo "oras $1" >> calls; return 1; }
+            gh() { echo "gh $1" >> calls; return 1; }
+        """
+        for mode in ("bootstrap", "update", "rollback"):
+            for tip, status in (("b" * 40, "0"), ("a" * 40, "1")):
+                with self.subTest(mode=mode, status=status), tempfile.TemporaryDirectory() as tmp:
+                    env = dict(os.environ, MODE=mode, GITHUB_SHA="a" * 40, TIP=tip, GIT_STATUS=status,
+                               GITHUB_STEP_SUMMARY="summary", BASE_DIGEST="" if mode == "bootstrap" else D1,
+                               GITHUB_RUN_ID="10", GITHUB_RUN_ATTEMPT="2", GITHUB_RUN_NUMBER="20",
+                               REGISTRY="local", CHANNEL="current")
+                    proc = subprocess.run(["bash", "-c", mocks + script], env=env, cwd=tmp,
+                                          text=True, capture_output=True)
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    calls = (Path(tmp) / "calls").read_text().splitlines()
+                    self.assertEqual(calls, ["git ls-remote origin refs/heads/main"])
+                    self.assertIn("Stage=live-main", (Path(tmp) / "summary").read_text())
 
     def test_reuse_repeats_release_flags_and_changes_one_translation_unit(self):
         reuse = self.job("validate-reuse")
