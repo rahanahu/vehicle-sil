@@ -158,15 +158,22 @@ async def start_local_peer(
     return await source._send_peer_start(request, deadline)
 
 
-def _candidates(configs: ConfigService, saved: set[str]) -> list[ConfigVersion]:
+def _origin(version: ConfigVersion) -> str:
+    return _canonical_inputs_path(version.resolved_path)
+
+
+def _receipt(version: ConfigVersion) -> str:
+    identity = f"{_origin(version)}\n{version.sha256}"
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _candidates(configs: ConfigService, saved_origins: set[str]) -> list[ConfigVersion]:
     """Only visible peer documents under the configured root. Never call a launcher here."""
     files, _ = configs.root.list()
     versions = []
     for entry in files:
-        if entry["path"] in saved:
-            continue
         version = configs._read_version_sync(entry["path"])
-        if version is None:
+        if version is None or _origin(version) in saved_origins:
             continue
         inside = version.resolved_path.relative_to(configs.root.root)
         if any(part.startswith(".") for part in inside.parts):
@@ -220,6 +227,8 @@ class LocalPeers:
                 raise _stale()
             if not saved and await configs.read_version(version.relative) != version:
                 raise _stale()
+            if saved != (_origin(version) in self.saved):
+                raise _stale()
             current()
             selection = LocalPeerSelection(version, version.relative, version.sha256, req.assignments,
                                            req.selection_id, is_disconnected)
@@ -230,10 +239,10 @@ class LocalPeers:
                 # A lost reply is not proof of acceptance. Reconcile only on a later bound Ping.
                 if not saved and (isinstance(exc, asyncio.CancelledError)
                                   or isinstance(exc.detail, dict) and exc.detail.get("mutated")):
-                    identity = f"{_canonical_inputs_path(version.resolved_path)}\n{version.sha256}"
-                    self.uncertain[hashlib.sha256(identity.encode()).hexdigest()] = (version, name)
+                    self.uncertain[_receipt(version)] = (version, name)
                 raise
-            self.saved[version.relative] = (version, name)
+            self.uncertain.pop(_receipt(version), None)
+            self.saved.setdefault(_origin(version), (version, name))
             return result
 
         try:
@@ -246,9 +255,9 @@ class LocalPeers:
                     raise _stale()
                 current()
                 await _probe(resolve, run, source, req.instance, run_id, deadline)
-                if self.listed.get(req.definition_id) != entry or saved != (version.relative in self.saved):
+                if self.listed.get(req.definition_id) != entry or saved != (_origin(version) in self.saved):
                     raise _stale()
-                request = source._pb.PreparePeerRequest(resolved_path=_canonical_inputs_path(version.resolved_path),
+                request = source._pb.PreparePeerRequest(resolved_path=_origin(version),
                                                         sha256=version.sha256, saved=saved)
                 _require_connected(is_disconnected)
                 reply = await source._unary_raw_peer(source._stub.PreparePeer, request,
@@ -268,18 +277,18 @@ class LocalPeers:
             for receipt in getattr(ping, "accepted_local_definitions", ()):
                 accepted = self.uncertain.pop(receipt, None)
                 if accepted is not None:
-                    self.saved[accepted[0].relative] = accepted
+                    self.saved.setdefault(_origin(accepted[0]), accepted)
             versions = await asyncio.to_thread(_candidates, configs, set(self.saved))
             current()
-            origins = {v.resolved_path for v, _ in self.saved.values()}
+            origins = set(self.saved)
             rows = [(v, True) for v, _ in self.saved.values()]
-            rows.extend((v, False) for v in versions if v.relative not in self.saved and v.resolved_path not in origins)
+            rows.extend((v, False) for v in versions if _origin(v) not in origins)
             # Retain ids across a refresh by another screen for identical versions only.
             existing = {item: key for key, item in self.listed.items()}
             self.listed = {existing.get(item) or secrets.token_hex(16): item for item in rows}
             return dict(target, definitions=[
                 dict(definition_id=key, file=v.relative, sha256=v.sha256, saved=saved,
-                     peer=self.saved[v.relative][1] if saved else None)
+                     peer=self.saved[_origin(v)][1] if saved else None)
                 for key, (v, saved) in self.listed.items()
             ])
         except PeerControlError as exc:

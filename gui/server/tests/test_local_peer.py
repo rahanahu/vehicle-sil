@@ -346,3 +346,232 @@ def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(sel
     call(PeerPrepareRequest, definition_id=saved["definition_id"], sha256=saved["sha256"])
     assert discovery.call_args.args[0].saved
     start.assert_called_once()
+
+
+def _make_local_peer_harness(selection, tmp_path: Path):
+    from vehicle_sil_gui.contracts.requests import PeerAttachRequest, PeerDefinitionsRequest, PeerPrepareRequest
+
+    run, source, ping, _ = selection
+    resident = _Resident("sim.yaml", Mock(returncode=None), None, run.token)
+    resident.proc.stdin.is_closing.return_value = False
+    resident.hello = {"vehicle_sil_events": 4, "launcher": "child", "features": ["gui-operator-v1"]}
+    resident.execution_status = {"instance": "child", "status_rev": 1, "launcher_state": "running"}
+    resident.status_rev = 1
+    run.handle = ServeRunHandle(resident, command_id=1, on_finished=Mock())
+    run.handle._run_id = ping.run
+    resident.current_run = run.handle
+    run.session = SimpleNamespace(
+        id="screen-id", staged=False, discarded=False, phase="running", state="running",
+        launcher_running=True, stop="none", result=None, launcher_state=None, scenario=None,
+    )
+    run.variables.state = READY
+    run.variables.kept_inputs_snapshot = lambda: {}
+    run.variables.peers = {}
+    config = ConfigService(tmp_path, Launcher(tmp_path / "unused"))
+    manager = RunManager(instance="screen", launcher=Mock(), configs=config, runtime=Mock(), source_factory=Mock())
+    manager.current = run
+
+    selections: dict[str, tuple[str, str, str]] = {}
+    sent: list[tuple[str, str]] = []
+    seq = 0
+
+    def done(value):
+        f = Future()
+        if isinstance(value, Exception):
+            f.set_exception(value)
+        else:
+            f.set_result(value)
+        return f
+
+    def receipt_of(resolved_path: str, sha256: str) -> str:
+        return hashlib.sha256(f"{resolved_path}\n{sha256}".encode()).hexdigest()
+
+    def prepare_rpc(req, **_kw):
+        nonlocal seq
+        seq += 1
+        receipt = receipt_of(req.resolved_path, req.sha256)
+        assert req.saved == (receipt in ping.accepted_local_definitions)
+        peer = Path(req.resolved_path).stem
+        reply = source._pb.PreparePeerReply(peer=peer, selection_id=f"pick-{seq}")
+        for port in ("P", "Q"):
+            reply.ports.add(executable_port=port, candidate_buses=["CAN0", "CAN1"])
+        selections[req.resolved_path] = (reply.selection_id, peer, req.sha256)
+        return done(reply)
+
+    def start_rpc(req, **_kw):
+        d = req.local_definition
+        assert not req.peer
+        assert selections.pop(d.resolved_path) == (d.selection_id, d.peer, d.sha256)
+        assert {a.executable_port: a.simulation_bus for a in d.assignments} == {"P": "CAN0", "Q": "CAN1"}
+        sent.append((d.peer, d.resolved_path))
+        receipt = receipt_of(d.resolved_path, d.sha256)
+        if receipt not in ping.accepted_local_definitions:
+            ping.accepted_local_definitions.append(receipt)
+        return done(source._pb.StartPeerReply(
+            peer=d.peer, connection_id=len(sent) + 1, incarnation=f"boot{len(sent) + 1}",
+        ))
+
+    source._stub.Ping.future.side_effect = lambda *_a, **_kw: done(ping)
+    source._stub.PreparePeer.future.side_effect = prepare_rpc
+    source._stub.StartPeer.future.side_effect = start_rpc
+
+    async def rows():
+        return (await manager.local_peer("screen-id", PeerDefinitionsRequest(instance="screen")))["definitions"]
+
+    async def pick(row):
+        return (await manager.local_peer(
+            "screen-id", PeerPrepareRequest(instance="screen", definition_id=row["definition_id"], sha256=row["sha256"]),
+        ))["selection_id"]
+
+    async def join(selection_id: str):
+        return await manager.local_peer(
+            "screen-id",
+            PeerAttachRequest(instance="screen", selection_id=selection_id, assignments={"P": "CAN0", "Q": "CAN1"}),
+        )
+
+    return SimpleNamespace(
+        root=tmp_path, ping=ping, source=source, manager=manager,
+        done=done, start_rpc=start_rpc, sent=sent, rows=rows, pick=pick, join=join,
+    )
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    link.unlink(missing_ok=True)
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlinks are unavailable in this environment: {exc}")
+
+
+@pytest.mark.parametrize("mode", ["sequential", "late_reply", "missing_reply", "both_missing", "distinct_names"])
+def test_same_display_name_preserves_both_saved_origins_across_deletion_and_rejoin(selection, tmp_path: Path, mode: str):
+    """Two distinct resolved targets sharing a display name must both remain saved, stoppable and rejoinable."""
+    h = _make_local_peer_harness(selection, tmp_path)
+    a = tmp_path / "A.yaml"
+    b = tmp_path / "B.yaml"
+    a.write_text("vehicle_sil_peer: 1\nname: A\ncommand: [diag]\n", encoding="utf-8")
+    b.write_text("vehicle_sil_peer: 1\nname: B\ncommand: [diag]\n", encoding="utf-8")
+    alias = tmp_path / "current.yaml"
+    _symlink_or_skip(alias, a)
+
+    async def scenario() -> None:
+        async def row_for(name: str):
+            return next(r for r in await h.rows() if r["file"] == name and not r["saved"])
+
+        if mode == "sequential":
+            row_a = await row_for(alias.name)
+            first = await h.pick(row_a)
+            _symlink_or_skip(alias, b)
+            row_b = await row_for(alias.name)
+            second = await h.pick(row_b)
+            assert (await h.join(second))["peer"] == "B"
+            _symlink_or_skip(alias, a)
+            assert (await h.join(first))["peer"] == "A"
+            expected_files = {"A": alias.name, "B": alias.name}
+        elif mode == "both_missing":
+            first = await h.pick(await row_for(alias.name))
+            _symlink_or_skip(alias, b)
+            second = await h.pick(await row_for(alias.name))
+
+            def lose_after_accept(req, **kw):
+                h.start_rpc(req, **kw).result()
+                return h.done(RuntimeError("reply lost after acceptance"))
+
+            h.source._stub.StartPeer.future.side_effect = lose_after_accept
+            with pytest.raises(Refused) as err_b:
+                await h.join(second)
+            assert err_b.value.status == 502 and err_b.value.detail["mutated"]
+            _symlink_or_skip(alias, a)
+            with pytest.raises(Refused) as err_a:
+                await h.join(first)
+            assert err_a.value.status == 502 and err_a.value.detail["mutated"]
+            h.source._stub.StartPeer.future.side_effect = h.start_rpc
+            expected_files = {"A": alias.name, "B": alias.name}
+        else:
+            first = await h.pick(await row_for(alias.name))
+            hold: Future = Future()
+            accepted = asyncio.Event()
+            first_reply = {}
+
+            def delay(req, **kw):
+                first_reply["value"] = h.start_rpc(req, **kw).result()
+                accepted.set()
+                return hold
+
+            h.source._stub.StartPeer.future.side_effect = delay
+            task = asyncio.create_task(h.join(first))
+            await accepted.wait()
+            _symlink_or_skip(alias, b)
+            second_name = b.name if mode == "distinct_names" else alias.name
+            second = await h.pick(await row_for(second_name))
+            if mode == "missing_reply":
+                hold.set_exception(RuntimeError("reply lost after acceptance"))
+                with pytest.raises(Refused) as err:
+                    await task
+                assert err.value.status == 502 and err.value.detail["mutated"]
+            else:
+                hold.set_result(first_reply["value"])
+                assert (await task)["peer"] == "A"
+            h.source._stub.StartPeer.future.side_effect = h.start_rpc
+            assert (await h.join(second))["peer"] == "B"
+            expected_files = {"A": alias.name, "B": second_name}
+
+        assert len(h.ping.accepted_local_definitions) == 2
+        before = await h.rows()
+        assert {(r["peer"], r["file"], r["saved"]) for r in before} == {
+            ("A", expected_files["A"], True),
+            ("B", expected_files["B"], True),
+        }
+        ids_before = {r["peer"]: r["definition_id"] for r in before}
+        assert len(set(ids_before.values())) == 2
+
+        for path in (alias, a, b):
+            path.unlink()
+
+        after = await h.rows()
+        assert {(r["peer"], r["file"], r["saved"]) for r in after} == {
+            ("A", expected_files["A"], True),
+            ("B", expected_files["B"], True),
+        }
+        assert {r["peer"]: r["definition_id"] for r in after} == ids_before
+
+        for row in after:
+            rejoin_id = await h.pick(row)
+            rejoined = await h.join(rejoin_id)
+            assert rejoined["peer"] == row["peer"]
+
+    asyncio.run(scenario())
+
+
+def test_same_display_name_allows_new_unsaved_target_after_first_is_saved(selection, tmp_path: Path):
+    """After saving current.yaml -> A.yaml, retargeting current.yaml -> B.yaml must list and attach B cleanly."""
+    h = _make_local_peer_harness(selection, tmp_path)
+    a = tmp_path / "A.yaml"
+    b = tmp_path / "B.yaml"
+    a.write_text("vehicle_sil_peer: 1\nname: A\ncommand: [diag]\n", encoding="utf-8")
+    b.write_text("vehicle_sil_peer: 1\nname: B\ncommand: [diag]\n", encoding="utf-8")
+    alias = tmp_path / "current.yaml"
+    _symlink_or_skip(alias, a)
+
+    async def scenario() -> None:
+        first_row = next(r for r in await h.rows() if r["file"] == alias.name)
+        assert (await h.join(await h.pick(first_row)))["peer"] == "A"
+
+        _symlink_or_skip(alias, b)
+        listed = await h.rows()
+        assert any(r["file"] == alias.name and r["saved"] and r["peer"] == "A" for r in listed)
+        assert not any(r["file"] == a.name and not r["saved"] for r in listed)
+        unsaved_alias = next(r for r in listed if r["file"] == alias.name and not r["saved"])
+        assert unsaved_alias["peer"] is None and unsaved_alias["sha256"] != first_row["sha256"]
+
+        assert (await h.join(await h.pick(unsaved_alias)))["peer"] == "B"
+
+        for path in (alias, a, b):
+            path.unlink()
+        final_rows = await h.rows()
+        assert {(r["peer"], r["file"], r["saved"]) for r in final_rows} == {
+            ("A", alias.name, True),
+            ("B", alias.name, True),
+        }
+
+    asyncio.run(scenario())

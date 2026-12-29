@@ -72,7 +72,7 @@ export class DiagnosticPeer {
     );
   });
   protected readonly active = computed(() => {
-    const saved = new Set(this.definitions()?.map((d) => d.peer));
+    const saved = new Set(this.definitions()?.flatMap((d) => (d.saved && d.peer ? [d.peer] : [])));
     return this.variables().peers.flatMap((p) =>
       saved.has(p.name) && p.connected && p.incarnation && p.connection_id
         ? [{ peer: p.name, incarnation: p.incarnation, connection_id: p.connection_id }]
@@ -144,12 +144,23 @@ export class DiagnosticPeer {
     if (!prep || !choice || !this.complete()) return;
     void this.execute(async (api) => {
       const joined = await api.attach(prep.selection_id, this.assignments());
+      let rows: DiagnosticDefinition[] | null = null;
+      try {
+        rows = await api.definitions();
+      } catch {
+        // Keep the attached diagnostic stoppable even if the post-attach refresh fails.
+      }
       return () => {
         this.reset();
-        this.definitions.update(
-          (rows) =>
-            rows?.map((d) => (d === choice ? { ...d, saved: true, peer: joined.peer } : d)) ?? null,
-        );
+        if (rows) {
+          this.definitions.set(rows);
+        } else {
+          this.definitions.update(
+            (current) =>
+              current?.map((d) => (d === choice ? { ...d, saved: true, peer: joined.peer } : d)) ??
+              null,
+          );
+        }
         this.message.set($localize`診断器を追加しました。`);
         this.busy.set(false);
       };

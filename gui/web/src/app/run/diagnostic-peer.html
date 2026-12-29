@@ -40,7 +40,7 @@
             <option value="" i18n>定義を選択</option>
             @for (row of rows; track row.definition_id) {
               <option [value]="row.definition_id">
-                {{ row.file }}
+                {{ row.saved && row.peer ? row.file + ' — ' + row.peer : row.file }}
                 @if (row.saved) {
                   <ng-container i18n>（この実行の保存版）</ng-container>
                 }
