@@ -329,6 +329,9 @@ public:
     /// the one before it. It is a line (Line::dither) from the first write of the variable that
     /// goes out while it is there; one that is replaced before that never was.
     void dither(Line line);
+    /// Clears any pending un-emitted dither line on `variable` (e.g. when its ECU stops before a
+    /// write carries that dither).
+    void clear_waiting_dither(std::size_t variable);
     void watch(std::size_t step, Watch watch);
     /// The step failed. Marks the points of `failure.writes` that are not known to be applied.
     void failed(std::size_t step, TimelineFailure failure);

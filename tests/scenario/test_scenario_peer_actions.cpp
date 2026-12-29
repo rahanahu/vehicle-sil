@@ -400,6 +400,7 @@ TEST_CASE(scenario_peer_actions_generation_local_flow_and_pre_stop_dither_unused
 
 TEST_CASE(scenario_engine_issue_step_rejects_start_and_stop)
 {
+    // Default ScenarioPort rejects sequential peer actions with scenario-peer.
     for (const std::string action : {"stop: Body", "start: Body"})
     {
         const Scenario s = read(kHead + "  - " + action + "\n");
@@ -407,6 +408,28 @@ TEST_CASE(scenario_engine_issue_step_rejects_start_and_stop)
         const ScenarioRun run = w.run(s);
         CHECK(run.status == ScenarioStatus::Failed);
         CHECK_EQ(run.steps.size(), std::size_t{1});
+        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK(run.steps[0].code == "scenario-peer");
+        CHECK(run.steps[0].message.find("does not support scenario peer actions") != std::string::npos);
+    }
+
+    // Non-serial fallback inside issue_step() still rejects any Start/Stop routed through a parallel group.
+    for (const StepKind kind : {StepKind::Stop, StepKind::Start})
+    {
+        Scenario s = read(kHead +
+                          "  - parallel:\n"
+                          "      branches:\n"
+                          "        - steps:\n"
+                          "            - set: { Body.level: 5 }\n"
+                          "        - steps:\n"
+                          "            - set: { Door.level: 10 }\n");
+        s.has_peer_actions = true;
+        s.steps[0].kind = kind;
+        s.steps[0].ecu = "Body";
+        s.steps[0].writes.clear();
+        World w;
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
         CHECK(run.steps[0].status == StepStatus::Failed);
         CHECK(run.steps[0].code == "scenario-peer");
         CHECK(run.steps[0].message.find("sequential") != std::string::npos);

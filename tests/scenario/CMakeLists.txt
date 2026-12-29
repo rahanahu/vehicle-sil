@@ -28,6 +28,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_scenario_parallel_reader.cpp
     test_scenario_params_variants.cpp
     test_scenario_peer_actions.cpp
+    test_scenario_peer_lifecycle.cpp
     test_scenario_templates.cpp
     test_scenario_waves.cpp
     test_scenario_yaml_contract.cpp

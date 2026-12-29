@@ -122,7 +122,7 @@ std::string format_runtime_parallel_conflict(const Scenario& scenario, SimTime g
 
 } // namespace
 
-void ScenarioEngine::issue(std::optional<SimTime> window_end)
+void ScenarioEngine::issue(std::optional<SimTime> window_end, bool observing)
 {
     while (phase_ == Phase::Running && base_ && next_ < scenario_.steps.size())
     {
@@ -172,6 +172,89 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end)
                 if (stop_at_ && G >= *stop_at_)
                 {
                     break;
+                }
+                // Preflight parallel branches before any branch write is issued: a full conflict
+                // scan requires known first steps for all active branch writes/motions/overlays.
+                if (scenario_.has_peer_actions)
+                {
+                    if (observing)
+                    {
+                        const auto has_unknown_grid = [this](const auto& item) {
+                            return !variables_[item.variable].peer_disconnected_at_bind &&
+                                   !variable_first_step_ns(item.variable);
+                        };
+                        for (const ParallelStartEntry& entry : grp.start_order)
+                        {
+                            if (entry.leaf_index >= scenario_.steps.size())
+                            {
+                                continue;
+                            }
+                            const ScenarioStep& leaf = scenario_.steps[entry.leaf_index];
+                            if (!leaf.skipped.empty())
+                            {
+                                continue;
+                            }
+                            const auto off_ns = parallel_conflict::checked_mul(entry.offset_ms, kNanosPerMilli);
+                            const auto leaf_ns =
+                                off_ns ? parallel_conflict::checked_add(*group_start_ns, *off_ns) : std::nullopt;
+                            if (!leaf_ns)
+                            {
+                                fail_group_overflow();
+                                return;
+                            }
+                            const SimTime leaf_time = SimTime{SimDuration{*leaf_ns}};
+                            if (stop_at_ && leaf_time >= *stop_at_)
+                            {
+                                continue;
+                            }
+                            if (std::any_of(leaf.writes.begin(), leaf.writes.end(), has_unknown_grid) ||
+                                std::any_of(leaf.motions.begin(), leaf.motions.end(), has_unknown_grid) ||
+                                std::any_of(leaf.overlays.begin(), leaf.overlays.end(), has_unknown_grid))
+                            {
+                                // Wait until observe(p) and observe_extra(p) finish consuming all < p samples.
+                                return;
+                            }
+                        }
+                    }
+                    for (const ParallelStartEntry& entry : grp.start_order)
+                    {
+                        if (entry.leaf_index >= scenario_.steps.size())
+                        {
+                            continue;
+                        }
+                        const ScenarioStep& leaf = scenario_.steps[entry.leaf_index];
+                        if (!leaf.skipped.empty())
+                        {
+                            continue;
+                        }
+                        const auto off_ns = parallel_conflict::checked_mul(entry.offset_ms, kNanosPerMilli);
+                        const auto leaf_ns =
+                            off_ns ? parallel_conflict::checked_add(*group_start_ns, *off_ns) : std::nullopt;
+                        if (!leaf_ns)
+                        {
+                            fail_group_overflow();
+                            return;
+                        }
+                        const SimTime leaf_time = SimTime{SimDuration{*leaf_ns}};
+                        if (stop_at_ && leaf_time >= *stop_at_)
+                        {
+                            continue;
+                        }
+                        const auto needs_preflight = [this](const auto& item) {
+                            return variables_[item.variable].peer_disconnected_at_bind ||
+                                   !variable_first_step_ns(item.variable);
+                        };
+                        if (std::any_of(leaf.writes.begin(), leaf.writes.end(), needs_preflight) ||
+                            std::any_of(leaf.motions.begin(), leaf.motions.end(), needs_preflight) ||
+                            std::any_of(leaf.overlays.begin(), leaf.overlays.end(), needs_preflight))
+                        {
+                            run_.steps[entry.leaf_index].start = leaf_time;
+                            if (unusable(entry.leaf_index, leaf_time))
+                            {
+                                return;
+                            }
+                        }
+                    }
                 }
                 if (!detail::parallel_group_fits_within_max_time(
                         scenario_, grp, *group_start_ns, tick_,
@@ -348,7 +431,7 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end)
                 max_parallel_join_ =
                     max_parallel_join_ ? std::max(*max_parallel_join_, active_group_join_) : active_group_join_;
                 active_group_.reset();
-                if (done_ == run_.steps.size() && next_ == scenario_.steps.size() &&
+                if (done_ == run_.steps.size() && writes_drained() && next_ == scenario_.steps.size() &&
                     (!max_parallel_join_ || std::max(now_, origin_) >= *max_parallel_join_) &&
                     (!end_ms_ || (std::max(now_, origin_) >= *end_ms_ && sent_.empty())))
                 {
@@ -406,6 +489,75 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end)
             }
             break;
         }
+        if (step.skipped.empty() && detail::is_peer_action(step.kind))
+        {
+            // Peer lifecycle steps act as sequential barriers: never issue during observation,
+            // before their due time, or while any earlier step is still open.
+            if (observing || now_ < time || done_ != index)
+            {
+                return;
+            }
+            if (step.kind == StepKind::Stop)
+            {
+                stopping_ = step.ecu;
+                for (const Write& ticket : sent_)
+                {
+                    const bool touches_target = std::any_of(
+                        ticket.writes.begin(), ticket.writes.end(), [this](const ScenarioWrite& w) {
+                            return scenario_.participants[scenario_.variables[w.variable].participant].name ==
+                                   stopping_;
+                        });
+                    if (touches_target)
+                    {
+                        return;
+                    }
+                }
+            }
+            const bool submit_now = !run_.steps[index].start.has_value();
+            if (submit_now)
+            {
+                run_.steps[index].start = now_;
+                started(index);
+            }
+            const PeerActionResult result = port_.peer_action(step, submit_now);
+            switch (result.status)
+            {
+            case PeerActionStatus::Pending:
+                return;
+            case PeerActionStatus::Failure:
+                fail(index, now_, "scenario-peer",
+                     result.reason.empty() ? std::string("peer action failed") : result.reason, {},
+                     /*allow_tail=*/false, /*independent_failure=*/true);
+                return;
+            case PeerActionStatus::Cancelled:
+                // Unresolved cancellation cannot pass and does not retire target state.
+                finish(ScenarioStatus::Incomplete);
+                return;
+            case PeerActionStatus::Success:
+                if (step.kind == StepKind::Stop)
+                {
+                    retire_peer(step.ecu);
+                }
+                ++next_;
+                // Completion is observed on this tick; end at the next writable tick boundary.
+                base_ = next_tick_after(now_);
+                pass(index, now_, *base_);
+                continue;
+            }
+            return;
+        }
+        if (scenario_.has_peer_actions && (observing || (window_end && time > *window_end)))
+        {
+            const auto unknown_grid = [this](const auto& item) {
+                return !variables_[item.variable].peer_disconnected_at_bind && !variable_first_step_ns(item.variable);
+            };
+            if (std::any_of(step.writes.begin(), step.writes.end(), unknown_grid) ||
+                std::any_of(step.motions.begin(), step.motions.end(), unknown_grid) ||
+                std::any_of(step.overlays.begin(), step.overlays.end(), unknown_grid))
+            {
+                return;
+            }
+        }
         ++next_;
         issue_step(index, time);
     }
@@ -416,9 +568,11 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
     const ScenarioStep& step = scenario_.steps[index];
     std::vector<std::pair<std::size_t, bool>> used; // the variable, and whether the step writes it
     const auto consider_write = [&](std::size_t var) {
-        // Check unobserved or negative first_step before stop_at_ filtering so an unobserved
-        // late-joining participant is never silently skipped or treated as 0-origin.
-        if (!variable_first_step_ns(var) || applies_before_stop(time, var))
+        // Check stopped peers (in lifecycle scenarios) and unobserved or negative first_step before
+        // stop_at_ filtering so stopped or unobserved late-joining participants are never silently
+        // skipped or treated as 0-origin.
+        if ((scenario_.has_peer_actions && variables_[var].peer_disconnected_at_bind) || !variable_first_step_ns(var) ||
+            applies_before_stop(time, var))
         {
             used.emplace_back(var, true);
         }
@@ -448,6 +602,13 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
     }
     for (const auto& [v, writes] : used)
     {
+        if (scenario_.has_peer_actions && variables_[v].peer_disconnected_at_bind)
+        {
+            fail(index, now_, "scenario-peer",
+                 "cannot access " + scenario_.variables[v].text + " while its ECU is stopped", {},
+                 /*allow_tail=*/false, /*independent_failure=*/true);
+            return true;
+        }
         std::string problem = variables_[v].problem;
         bool first_step_problem = false;
         if (problem.empty() && writes && !variable_first_step_ns(v))
@@ -588,7 +749,7 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
         {
             on_step_(run_.steps[index]);
         }
-        if (done_ == run_.steps.size() && !active_group_ &&
+        if (done_ == run_.steps.size() && writes_drained() && !active_group_ &&
             (!max_parallel_join_ || std::max(now_, origin_) >= *max_parallel_join_) &&
             (!end_ms_ || (std::max(now_, origin_) >= *end_ms_ && sent_.empty())))
         {
@@ -659,7 +820,8 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
     {
     case StepKind::Start:
     case StepKind::Stop:
-        fail(index, time, "scenario-peer", "peer actions must be sequential");
+        fail(index, time, "scenario-peer", "peer actions must be sequential", {}, /*allow_tail=*/false,
+             /*independent_failure=*/true);
         return;
     case StepKind::Set:
     {
@@ -916,7 +1078,7 @@ void ScenarioEngine::pass(std::size_t index, SimTime at, SimTime end)
     {
         on_step_(step);
     }
-    if (done_ == run_.steps.size() && !active_group_ &&
+    if (done_ == run_.steps.size() && writes_drained() && !active_group_ &&
         (!max_parallel_join_ || now_ >= *max_parallel_join_) &&
         (!end_ms_ || (now_ >= *end_ms_ && sent_.empty())))
     {
@@ -1026,6 +1188,7 @@ void ScenarioEngine::finish(ScenarioStatus status)
     watches_.clear();
     can_watches_.clear();
     can_observations_.clear();
+    stopping_ = {};
     base_.reset();
     active_group_.reset();
     samples_.clear();
