@@ -50,7 +50,9 @@ test('choose, cancel, attach and rejoin a diagnostic without restarting the vehi
         timeout: RUN_TIMEOUT,
       })
       .toBe('ready');
+    await expect.poll(() => existsSync(join(dir, 'B.pid')), { timeout: RUN_TIMEOUT }).toBe(true);
     const pid = readFileSync(join(dir, 'B.pid'), 'utf8');
+    expect(Number(pid)).toBeGreaterThan(0);
     const panel = page.locator('app-diagnostic-peer');
     const list = panel.getByRole('button', { name: '診断器の追加可否を確認' });
     const file = panel.getByLabel('診断器の定義');

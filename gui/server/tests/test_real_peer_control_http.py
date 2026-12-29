@@ -1484,9 +1484,14 @@ def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path, monkeypatc
             assert result["run_id"] == run["run_id"] and result["instance"] == run["instance"]
             return result
 
-        assert await until_async(lambda: connected({"B"}))
+        async def vehicle_stepped() -> bool:
+            # The control handshake can precede the test ECU's atomic first-step PID write.
+            return (root / "B.pid").is_file() and await connected({"B"})
+
+        assert await until_async(vehicle_stepped)
         original = await c.targets(["B"])
         pid = (root / "B.pid").read_bytes()
+        assert int(pid) > 0
         old = None
         for saved in (False, True):
             definition, = (await post("definitions"))["definitions"]
