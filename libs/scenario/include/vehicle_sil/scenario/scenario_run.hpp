@@ -51,15 +51,6 @@ struct CanObservation
 /// motion lengths, hold/within windows), saturated at `config::kMaxMillis + 1` on overflow.
 [[nodiscard]] std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept;
 
-/// Common virtual-time step alignment period for anchoring a dynamic scenario (`lcm` of controller
-/// `step` and step periods of participants used by non-skipped steps or top-level `inputs`). Returns
-/// empty on non-positive `step` or 64-bit overflow.
-[[nodiscard]] std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step);
-
-/// Smallest multiple of `align_ms` greater than or equal to `min_origin_ms`, or empty on overflow
-/// past `config::kMaxMillis` or invalid arguments.
-[[nodiscard]] std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept;
-
 struct EnginePeer;
 
 /// Computes the dynamic scenario start origin `t >= min_origin` for `scenario` given controller
@@ -83,12 +74,10 @@ struct EnginePeer;
                                                              const std::vector<EnginePeer>& peers);
 
 /// True when anchoring `scenario` at `origin` keeps every nominal time (end_ms, steps, parallel
-/// groups) AND every active write/motion's reflected ECU apply time within `config::kMaxMillis`.
-/// Shared by static/dynamic preparation, dynamic post-alignment origin checks, and post-wait checks.
-[[nodiscard]] bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept;
-
-/// Same check using each participant's observed actual first step from `peers` (in the order of
-/// `Scenario::participants`). Returns false if any active write, overlay, or motion targets a
+/// groups) AND every active write/motion's reflected ECU apply time within `config::kMaxMillis`,
+/// using each participant's observed actual first step from `peers` (in the order of
+/// `Scenario::participants`). Shared by static/dynamic preparation, dynamic post-alignment origin
+/// checks, and post-wait checks. Returns false if any active write, overlay, or motion targets a
 /// participant whose `first_step` is unobserved or invalid (< 0 or > `config::kMaxMillis`).
 [[nodiscard]] bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin,
                                                  const std::vector<EnginePeer>& peers) noexcept;

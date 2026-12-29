@@ -433,10 +433,16 @@ TEST_CASE(scenario_parallel_helpers_not_run_max_nominal_align_and_fits)
     // scenario_max_nominal_ms advances ONCE by group length (3000 + 100 = 3100, NOT 1000+3000+100).
     CHECK_EQ(scenario_max_nominal_ms(b.s), 3100);
 
-    // scenario_origin_align excludes unused/skipped-only ECU (7ms) -> LCM(10, 10, 10) = 10ms.
-    const auto align = scenario_origin_align(b.s, 10ms);
+    // scenario_aligned_origin excludes unused/skipped-only ECU (7ms) -> LCM(10, 10, 10) = 10ms.
+    std::vector<EnginePeer> zero_peers(b.s.participants.size());
+    for (EnginePeer& peer : zero_peers)
+    {
+        peer.connected = true;
+        peer.first_step = at(0ms);
+    }
+    const auto align = scenario_aligned_origin(b.s, 10ms, at(10ms), zero_peers);
     CHECK(align.has_value());
-    CHECK_EQ(align->count(), 10'000'000LL);
+    CHECK_EQ(align->time_since_epoch().count(), 10'000'000LL);
 
     // scenario_fits_within_max_time checks reflected ECU apply time: P=3ms at M=10^12ms reflects to M+2ms -> false!
     ScenarioBuilder ref3;
@@ -445,12 +451,15 @@ TEST_CASE(scenario_parallel_helpers_not_run_max_nominal_align_and_fits)
     ref3.add_parallel_group(
         5, 0, {{{{0, ScenarioBuilder::make_set(6, {ScenarioWrite{v3, control::Value{std::int64_t{1}}}})}}}},
         0, config::kMaxMillis);
-    CHECK(!scenario_fits_within_max_time(ref3.s, SimTime{}));
+    std::vector<EnginePeer> ref3_peers(ref3.s.participants.size());
+    ref3_peers[0].connected = true;
+    ref3_peers[0].first_step = at(0ms);
+    CHECK(!scenario_fits_within_max_time(ref3.s, SimTime{}, ref3_peers));
     // At M - 1 ms (999'999'999'999 ms, divisible by 3!), reflection stays at M - 1 <= M -> true!
     ref3.s.parallel_groups[0].at_ms = config::kMaxMillis - 1;
-    CHECK(scenario_fits_within_max_time(ref3.s, SimTime{}));
+    CHECK(scenario_fits_within_max_time(ref3.s, SimTime{}, ref3_peers));
     // With origin = 1ms, G = M -> reflects to M + 2 -> false!
-    CHECK(!scenario_fits_within_max_time(ref3.s, at(1ms)));
+    CHECK(!scenario_fits_within_max_time(ref3.s, at(1ms), ref3_peers));
 }
 
 TEST_CASE(scenario_parallel_compound_405_writes_and_reverse_branch_order)
