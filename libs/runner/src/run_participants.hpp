@@ -257,8 +257,15 @@ public:
     int look_at_children(bool before_start, bool bridges_only = false);
     int look_at_children(bool before_start, bool bridges_only, std::exception_ptr& error);
 
-    /// Fixed slot index for `name`, or nullopt if unknown.
+    /// Runtime slot index for `name`, or nullopt if unknown.
     [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const;
+    [[nodiscard]] bool is_virtual_ecu(std::size_t slot) const
+    {
+        // Slots appended after the fixed plan are always managed ECUs.
+        return !stops_run(outcome_.participants[slot]) &&
+               (slot >= ctx_.config.participants.size() ||
+                ctx_.config.participants[slot].role == config::ParticipantRole::Ecu);
+    }
     /// Sets the registry URI used for mid-run child spawns (also captured automatically by
     /// start_children_with() and falling back to outcome_.setup.registry_uri).
     void set_registry_uri(std::string uri) { registry_uri_ = std::move(uri); }
@@ -543,13 +550,6 @@ private:
     void record_uncommitted_mid_run_peer(std::size_t slot, control::ConnectionId connection_id,
                                          std::string incarnation);
     void release_reaped_child(std::size_t slot);
-    [[nodiscard]] bool is_virtual_ecu(std::size_t slot) const
-    {
-        // Slots appended after the fixed plan are always managed ECUs.
-        return !stops_run(outcome_.participants[slot]) &&
-               (slot >= ctx_.config.participants.size() ||
-                ctx_.config.participants[slot].role == config::ParticipantRole::Ecu);
-    }
     [[nodiscard]] static std::string_view missing_reap_reason(bool exit_ok, bool tree_ok, bool output_ok,
                                                               bool hub_ok) noexcept;
     static void restore_transient_run_state(ParticipantRun& run, const ParticipantRun& saved);

@@ -816,7 +816,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                 // One pass can reap several children before a different child fails cleanup.
                 for (const auto slot : reap_step.reaped_post_start_abnormal)
                 {
-                    if (ctx_.plan.record_events && ctx_.config.participants[slot].role == config::ParticipantRole::Ecu)
+                    if (ctx_.plan.record_events && participants_.is_virtual_ecu(slot))
                     {
                         try_notify(reap_error, [&] {
                             const auto& peer = outcome_.participants[slot];
@@ -1594,7 +1594,7 @@ int RunWatch::settle(SimulationController& controller, const Watched& over)
     {
         const auto slot = participants_.find_participant_index(outcome_.end.failed_participant);
         if (slot && !outcome_.participants[*slot].reap_unconfirmed &&
-            ctx_.config.participants[*slot].role == config::ParticipantRole::Ecu)
+            participants_.is_virtual_ecu(*slot))
         {
             samples_.record_ecu_event(outcome_.end.failed_participant,
                                       {controller.runtime().now(), control::EventLevel::Error, "Runner: ECU failure confirmed"});
