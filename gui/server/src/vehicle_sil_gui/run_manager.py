@@ -19,6 +19,7 @@ import logging
 import math
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -185,6 +186,7 @@ class RunManager:
         self.instance = instance
         self.launcher = launcher
         self._configs = configs
+        self._local_peers: weakref.WeakKeyDictionary[Run, LocalPeers] = weakref.WeakKeyDictionary()
         self._initial_file = initial_file
         self._stop_timeout_s = stop_timeout_s
         self._check_timeout_s = check_timeout_s
@@ -1892,11 +1894,12 @@ class RunManager:
                 )
         return resolved
 
-    async def local_peer(self, run_id: str, req: PeerDefinitionsRequest) -> dict:
+    async def local_peer(
+        self, run_id: str, req: PeerDefinitionsRequest, *, is_disconnected: Callable[[], bool] = lambda: False,
+    ) -> dict:
         run, source = self._resolve_peer_control_run(run_id, req.instance, "start_peer")
-        if run.local_peers is None:
-            run.local_peers = LocalPeers()
-        return await run.local_peers.handle(self, run, source, self._configs, run_id, req)
+        choices = self._local_peers.setdefault(run, LocalPeers())
+        return await choices.handle(self, run, source, self._configs, run_id, req, is_disconnected)
 
     async def start_peer(
         self, run_id: str, req: PeerStartRequest, *, local: LocalPeerSelection | None = None,

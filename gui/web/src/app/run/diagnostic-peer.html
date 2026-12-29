@@ -49,7 +49,7 @@
           </select>
         </label>
         @if (selected(); as choice) {
-          <code>SHA-256 {{ choice.sha256 }}</code>
+          <code>{{ 'SHA-256 ' + choice.sha256 }}</code>
           <button
             type="button"
             appRunAction
@@ -99,8 +99,7 @@
   }
   @if (busy()) {
     <p role="status" i18n>応答を待っています。</p>
-  }
-  @if (!busy()) {
+  } @else {
     <button
       matButton
       type="button"

@@ -875,23 +875,45 @@ class GuiServer:
         )
         return web.Response(text=encode(payload), content_type="application/json")
 
+    async def _local_peer_response(self, request: web.Request, req: PeerDefinitionsRequest) -> web.Response:
+        def disconnected() -> bool:
+            transport = request.transport
+            return transport is None or transport.is_closing()
+
+        # aiohttp keeps handlers alive on disconnect. Limit cancellation to this operation,
+        # including an outstanding gRPC future, without cancelling unrelated run services.
+        operation = asyncio.create_task(self.runs.local_peer(
+            request.match_info["run_id"], req, is_disconnected=disconnected,
+        ))
+        try:
+            while not operation.done():
+                if disconnected():
+                    operation.cancel()
+                    break
+                await asyncio.wait({operation}, timeout=0.05)
+            return web.json_response(await operation)
+        finally:
+            if not operation.done():
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
+
     async def post_run_peer_definitions(self, request: web.Request) -> web.Response:
         self.runs.not_closing()
         req, _ = await self._body_model(request, PeerDefinitionsRequest, endpoint="api/runs/{run_id}/peers/definitions",
                                         max_size=_ROUTE_MAX_BODY["post_run_peer_definitions"])
-        return web.json_response(await self.runs.local_peer(request.match_info["run_id"], req))
+        return await self._local_peer_response(request, req)
 
     async def post_run_peer_prepare(self, request: web.Request) -> web.Response:
         self.runs.not_closing()
         req, _ = await self._body_model(request, PeerPrepareRequest, endpoint="api/runs/{run_id}/peers/prepare",
                                         max_size=_ROUTE_MAX_BODY["post_run_peer_prepare"])
-        return web.json_response(await self.runs.local_peer(request.match_info["run_id"], req))
+        return await self._local_peer_response(request, req)
 
     async def post_run_peer_attach(self, request: web.Request) -> web.Response:
         self.runs.not_closing()
         req, _ = await self._body_model(request, PeerAttachRequest, endpoint="api/runs/{run_id}/peers/attach",
                                         max_size=_ROUTE_MAX_BODY["post_run_peer_attach"])
-        return web.json_response(await self.runs.local_peer(request.match_info["run_id"], req))
+        return await self._local_peer_response(request, req)
 
     async def post_run_peer_start(self, request: web.Request) -> web.Response:
         self.runs.not_closing()

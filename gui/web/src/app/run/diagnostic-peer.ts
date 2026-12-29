@@ -167,10 +167,9 @@ export class DiagnosticPeer {
       return;
     void this.execute(async (api) => {
       await api.stop(target);
-      const rows = await api.definitions();
       return () => {
         this.reset();
-        this.definitions.set(rows);
+        this.definitions.set(null);
         this.message.set($localize`診断器を停止しました。`);
         this.busy.set(false);
       };

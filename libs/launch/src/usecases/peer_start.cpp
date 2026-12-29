@@ -1074,6 +1074,13 @@ IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartReque
     auto result = prepare_start(request, options, /*mid_run=*/true);
     if (result.ready() && !result.prepared->is_registered)
     {
+        if (request.expected_selection &&
+            !std::ranges::is_permutation(result.resolved_assignments, request.explicit_assignments))
+        {
+            std::vector<Finding> findings;
+            add_error(findings, "selection-stale", "the live ports changed; choose a bus for every port again");
+            return finish_rejected(std::move(findings));
+        }
         // Runner commits this obligation only after the new process has joined. Keep the
         // standalone source definition and the vehicle's batch membership unchanged.
         result.prepared->effective_participant.required = true;
@@ -1564,6 +1571,22 @@ public:
         }
         auto lease = state_->acquire_controls();
         return lease && lease.controls->peer_start_available() && !state_->is_detached();
+    }
+
+    [[nodiscard]] std::vector<std::string> accepted_local_definitions() const
+    {
+        std::vector<std::string> receipts;
+        if (occupants_)
+        {
+            for (const auto& origin : occupants_->origins())
+            {
+                if (origin.definition)
+                {
+                    receipts.push_back(sha256_hex(origin.resolved_path + "\n" + origin.sha256));
+                }
+            }
+        }
+        return receipts;
     }
 
     PeerControlStartOutcome prepare_peer(const std::string& path, const std::string& sha256, bool saved,
@@ -2063,6 +2086,12 @@ private:
 };
 
 } // namespace
+
+std::vector<std::string> accepted_local_definitions(const PeerControlOps& ops)
+{
+    const auto* launch = dynamic_cast<const LaunchPeerControlOps*>(&ops);
+    return launch ? launch->accepted_local_definitions() : std::vector<std::string>{};
+}
 
 bool local_peer_start_available(const PeerControlOps& ops)
 {

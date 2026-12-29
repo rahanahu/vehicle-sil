@@ -288,6 +288,7 @@ TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each
         }
         return std::nullopt;
     };
+    options.accepted_local_definitions = [] { return std::vector<std::string>{"receipt"}; };
     const auto ping = [](auto& stub, const char* token, const char* run) {
         grpc::ClientContext ctx;
         prepare(ctx, token, run);
@@ -296,7 +297,14 @@ TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each
         CHECK(reply.run() == "R");
         const auto& features = reply.features();
         CHECK(std::find(features.begin(), features.end(), "peer-control-v1") != features.end());
-        return std::find(features.begin(), features.end(), "local-peer-start-v1") != features.end();
+        const bool local = std::find(features.begin(), features.end(), "local-peer-start-v1") != features.end();
+        CHECK((std::find(features.begin(), features.end(), "local-peer-prepare-v1") != features.end()) == local);
+        CHECK_EQ(reply.accepted_local_definitions_size(), local ? 1 : 0);
+        if (local)
+        {
+            CHECK(reply.accepted_local_definitions(0) == "receipt");
+        }
+        return local;
     };
     const auto connect = [](const control_grpc::ControlServer& server) {
         return v1::ControlService::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()),

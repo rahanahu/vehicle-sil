@@ -133,6 +133,10 @@ message PingReply {
   // for "bound-write-v1" and/or call WriteBound so older 0.14.0/v1 servers fail loudly instead of
   // silently dropping WriteRequest.targets.
   repeated string features = 5;
+  // Only for the designated Operator bound to this Run. Each receipt identifies
+  // a fixed definition by SHA-256 of canonical path, LF and lowercase content SHA-256.
+  // A client can reconcile a lost StartPeer reply without repeating the command.
+  repeated string accepted_local_definitions = 6;
 }
 
 // Whether an incarnation's unobserved first step defaults to virtual time 0 or is unknown

@@ -320,6 +320,13 @@ public:
                 {
                     reply->add_features("local-peer-start-v1");
                     reply->add_features("local-peer-prepare-v1");
+                    if (options_.accepted_local_definitions)
+                    {
+                        for (const auto& receipt : options_.accepted_local_definitions())
+                        {
+                            reply->add_accepted_local_definitions(receipt);
+                        }
+                    }
                 }
             }
             return grpc::Status::OK;

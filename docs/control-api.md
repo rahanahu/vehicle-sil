@@ -556,6 +556,24 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 | `SetSpeed` | Changes the speed. | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | Stops the simulation. | `sim.stop()` | `stop` | `admin` |
 
+### Adding a local diagnostic on virtual CAN
+
+Use a Run-bound Ping as the designated GUI Operator. Require both local-peer-prepare-v1
+and local-peer-start-v1. Select a permitted peer file and confirm its canonical path and
+SHA-256 before PreparePeer. Preparation runs live description but reserves no bus or
+participant. Choose a bus for every port, even when there is only one choice. StartPeer
+takes the returned selection ID, explicit assignments, peer name, path and digest in
+its local definition. Leave the registered peer field empty. A new preparation for
+the same origin replaces the previous selection.
+
+After acceptance, select the saved origin in the same Run for each restart. The original
+file can change or disappear. Executable identity, working directory, port choices and
+occupancy are checked again. If the start response is lost, never automatically retry.
+The designated Operator can reconcile a previously submitted version using Ping's
+accepted_local_definitions receipts (see control.proto). A receipt identifies a saved
+definition, not a live connection. Stop only the currently observed incarnation and
+connection ID.
+
 Notes for `StartPeer` and `StopPeer` (see [Starting and replacing SIL ECUs mid-run](simulation-connect.md#starting-and-replacing-sil-ecus-mid-run) for the full external-CAN scope):
 
 - **External transmission and no automatic retry**: Prepare external buses for safe transmission before calling `StartPeer`. Once the operation begins, the ECU may transmit frames externally before `StartPeer` reports completion, and a failed or timed-out `StartPeer` cannot undo frames already sent. `StartPeer` is never retried automatically; inspect the target Run, the ECU name, generation, and state, the cleanup result (reuse is refused on `peer-start-reap-unconfirmed`), and external bus reception or behavior.

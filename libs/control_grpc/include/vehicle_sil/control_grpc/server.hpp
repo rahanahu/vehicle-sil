@@ -664,6 +664,7 @@ struct ServerOptions
     /// backend supports local definitions. Check current admission including scenario
     /// restrictions in one snapshot. StartPeer always checks admission anew.
     std::function<bool()> local_peer_start_available{};
+    std::function<std::vector<std::string>()> accepted_local_definitions{};
 };
 
 class SimulationMonitor;

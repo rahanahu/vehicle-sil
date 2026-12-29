@@ -887,6 +887,9 @@ public:
             o.local_peer_start_available = [ops = peer_control_] {
                 return detail::local_peer_start_available(*ops);
             };
+            o.accepted_local_definitions = [ops = peer_control_] {
+                return detail::accepted_local_definitions(*ops);
+            };
         }
         server_ = std::make_unique<control_grpc::ControlServer>(std::move(o));
         runner::ControlServerInfo info;

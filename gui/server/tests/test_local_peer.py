@@ -1,6 +1,7 @@
 """Local StartPeer translation with generated messages and no live transport."""
 
 import asyncio
+import hashlib
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
@@ -238,7 +239,8 @@ def test_ping_is_bound_to_the_original_selection_and_checked_again_before_start(
     assert registered.peer == req.peer and not registered.HasField("local_definition")
 
 
-def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(selection, tmp_path):
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(selection, tmp_path, lost_reply):
     from vehicle_sil_gui.contracts.requests import PeerAttachRequest, PeerDefinitionsRequest, PeerPrepareRequest
 
     run, source, ping, args = selection
@@ -268,8 +270,9 @@ def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(sel
         f.set_result(message)
         return f
 
-    def call(model, **kwargs):
-        return asyncio.run(manager.local_peer("screen-id", model(instance="screen", **kwargs)))
+    def call(model, disconnected=lambda: False, **kwargs):
+        return asyncio.run(manager.local_peer("screen-id", model(instance="screen", **kwargs),
+                                              is_disconnected=disconnected))
 
     source._stub.Ping.future.side_effect = lambda *a, **kw: completed(ping)
     discovery = source._stub.PreparePeer.future
@@ -278,6 +281,8 @@ def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(sel
     reply.ports.add(executable_port="Port", candidate_buses=["CAN0"])
     discovery.side_effect = lambda *a, **kw: completed(reply)
     start.return_value = completed(source._pb.StartPeerReply(peer="Diag", connection_id=2, incarnation="test"))
+    path.write_text("# vehicle_sil_simulation\n#" + "x" * 4096 + '\n"vehicle_sil_\\x70eer": 1\n', encoding="utf-8")
+    (tmp_path / "note.yaml").write_text("# vehicle_sil_peer\n", encoding="utf-8")
     first, = call(PeerDefinitionsRequest)["definitions"]
     assert first["file"] == "peer.yaml" and not first["saved"]
     discovery.assert_not_called()
@@ -287,20 +292,53 @@ def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(sel
     discovery.assert_not_called()
     current, = call(PeerDefinitionsRequest)["definitions"]
     request = {key: current[key] for key in ("definition_id", "sha256")}
+    ping_calls = source._stub.Ping.future
+    before = ping_calls.call_count
+    with pytest.raises(Refused, match="interrupted"):
+        call(PeerPrepareRequest, disconnected=lambda: ping_calls.call_count > before, **request)
+    discovery.assert_not_called()
     assert call(PeerPrepareRequest, **request)["ports"] == {"Port": ["CAN0"]}
-    assert not run.local_peers.saved
+    assert not manager._local_peers[run].saved
     with pytest.raises(Refused):
         call(PeerAttachRequest, selection_id="first", assignments={"Port": "unknown"})
     start.assert_not_called()
     reply.selection_id = "second"
     call(PeerPrepareRequest, **request)
     attach = dict(selection_id="second", assignments={"Port": "CAN0"})
-    assert call(PeerAttachRequest, **attach)["peer"] == "Diag"
+    before = ping_calls.call_count
+    with pytest.raises(Refused, match="interrupted"):
+        call(PeerAttachRequest, disconnected=lambda: ping_calls.call_count > before, **attach)
+    start.assert_not_called()
+    call(PeerPrepareRequest, **request)
+    if lost_reply:
+        class Deadline(source._grpc.RpcError):
+            def code(self):
+                return source._grpc.StatusCode.DEADLINE_EXCEEDED
+
+            def details(self):
+                return "lost"
+
+            def trailing_metadata(self):
+                return ()
+
+        failed = Future()
+        failed.set_exception(Deadline())
+        start.return_value = failed
+        with pytest.raises(Refused, match="lost") as outcome:
+            call(PeerAttachRequest, **attach)
+        assert outcome.value.status == 504 and outcome.value.detail["mutated"]
+        path.unlink()
+        ping.accepted_local_definitions.append("unrelated")
+        assert call(PeerDefinitionsRequest)["definitions"] == []
+        identity = f"{_canonical_inputs_path(path)}\n{current['sha256']}"
+        ping.accepted_local_definitions.append(hashlib.sha256(identity.encode()).hexdigest())
+    else:
+        assert call(PeerAttachRequest, **attach)["peer"] == "Diag"
     with pytest.raises(Refused):
         call(PeerAttachRequest, **attach)
     start.assert_called_once()
     assert start.call_args.args[0].local_definition.selection_id == "second"
-    path.unlink()
+    path.unlink(missing_ok=True)
     saved, = call(PeerDefinitionsRequest)["definitions"]
     assert saved["saved"] and saved["sha256"] == current["sha256"]
     with pytest.raises(Refused):

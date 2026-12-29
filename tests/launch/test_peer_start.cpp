@@ -1986,6 +1986,33 @@ TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
     CHECK(start.before_spawn().ok);
     CHECK_EQ(spy.calls, std::size_t{1});
 
+    // A new port reported on the second --describe must not silently take a forced bus.
+    {
+        auto two_buses = vehicle;
+        two_buses.networks.push_back(NetworkConfig{"Second", NetworkKind::Can, 3, true, std::nullopt, {}});
+        auto select = req;
+        select.run_config = &two_buses;
+        select.request_choices = true;
+        select.explicit_assignments.clear();
+        auto discovery = prepare_mid_run_individual_start(select);
+        CHECK(discovery.selection_prerequisite.has_value());
+        CHECK(discovery.pending_choices.size() == 1 && discovery.pending_choices.front().candidate_buses.size() == 2);
+        const auto one = make_can_ecu_json("Diag", 10, "CAN0", std::nullopt, true, false, true, true);
+        auto two = one;
+        two.insert(two.find("\"networks\":[") + std::string("\"networks\":[").size(),
+                   R"({"name":"Extra","kind":"can","use":"raw","nodes":[]},)");
+        write_text(dir / "desc.json", two);
+        auto changed = req;
+        changed.run_config = &two_buses;
+        changed.expected_selection = discovery.selection_prerequisite;
+        const auto refused = prepare_mid_run_individual_start(changed);
+        CHECK(has_code(refused.findings, "selection-stale", Severity::Error));
+        changed.expected_selection.reset();
+        const auto automatic = prepare_mid_run_individual_start(changed);
+        CHECK(automatic.ready() && automatic.resolved_assignments.size() == 2);
+        write_text(dir / "desc.json", one);
+    }
+
     // Restarting the original standalone peer already carries the Run's approved definition.
     req.expected_peer_resolved_path.reset();
     req.expected_peer_sha256.reset();

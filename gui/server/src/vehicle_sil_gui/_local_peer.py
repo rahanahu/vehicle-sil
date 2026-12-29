@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import math
 import secrets
 from typing import TYPE_CHECKING, Any
 
 from vehicle_sil_control.grpc_helpers import RUN_METADATA
 from vehicle_sil_control.protocol import validate_peer_name
+from vehicle_sil_control.yaml_contract import YamlContractError, parse_yaml
 
 from .config_service import ConfigService, ConfigVersion, _canonical_inputs_path
 from .control import GrpcSource
@@ -99,6 +101,12 @@ class LocalPeerSelection:
     sha256: str
     assignments: Mapping[str, str]
     selection_id: str
+    is_disconnected: Callable[[], bool] = lambda: False
+
+
+def _require_connected(is_disconnected: Callable[[], bool]) -> None:
+    if is_disconnected():
+        raise Refused(409, "interrupted", "the request was interrupted before dispatch", {"mutated": False})
 
 
 async def _probe(resolve, run: Run, source: GrpcSource, instance: str, session_id: str, deadline: float):
@@ -146,15 +154,16 @@ async def start_local_peer(
         run, source, ping, approved=selection.approved, file=selection.file, sha256=selection.sha256, peer=peer,
         selection_id=selection.selection_id, assignments=selected, initial_inputs=inputs, timeout_ms=min(2**31 - 1, math.ceil(remaining * 1000)),
     )
+    _require_connected(selection.is_disconnected)
     return await source._send_peer_start(request, deadline)
 
 
-def _candidates(configs: ConfigService) -> list[ConfigVersion]:
+def _candidates(configs: ConfigService, saved: set[str]) -> list[ConfigVersion]:
     """Only visible peer documents under the configured root. Never call a launcher here."""
     files, _ = configs.root.list()
     versions = []
     for entry in files:
-        if entry["simulation"]:
+        if entry["path"] in saved:
             continue
         version = configs._read_version_sync(entry["path"])
         if version is None:
@@ -163,10 +172,10 @@ def _candidates(configs: ConfigService) -> list[ConfigVersion]:
         if any(part.startswith(".") for part in inside.parts):
             continue
         try:
-            with version.resolved_path.open("rb") as stream:
-                if b"vehicle_sil_peer" in stream.read(4096):
-                    versions.append(version)
-        except OSError:
+            document = parse_yaml(version.resolved_path.read_bytes())
+            if document.kind == "mapping" and "vehicle_sil_peer" in document.value:
+                versions.append(version)
+        except (OSError, YamlContractError):
             continue
     return versions
 
@@ -182,9 +191,10 @@ class LocalPeers:
         self.listed: dict[str, tuple[ConfigVersion, bool]] = {}
         self.prepared: dict[str, tuple[ConfigVersion, bool, str, dict[str, list[str]]]] = {}
         self.saved: dict[str, tuple[ConfigVersion, str]] = {}
+        self.uncertain: dict[str, tuple[ConfigVersion, str]] = {}
 
     async def handle(self, manager, run: Run, source: GrpcSource, configs: ConfigService,
-                     run_id: str, req: PeerDefinitionsRequest) -> dict:
+                     run_id: str, req: PeerDefinitionsRequest, is_disconnected: Callable[[], bool]) -> dict:
         resolve = manager._resolve_peer_control_run
         target = {"instance": req.instance, "run_id": run_id}
         deadline = asyncio.get_running_loop().time() + 60
@@ -193,6 +203,7 @@ class LocalPeers:
         launcher_run = getattr(handle, "run_id", None)
 
         def current() -> None:
+            _require_connected(is_disconnected)
             active, link = resolve(run_id, req.instance, "start_peer")
             if (active is not run or link is not source or run.handle is not handle or run.session is not session
                     or getattr(handle, "run_id", None) != launcher_run):
@@ -210,8 +221,18 @@ class LocalPeers:
             if not saved and await configs.read_version(version.relative) != version:
                 raise _stale()
             current()
-            selection = LocalPeerSelection(version, version.relative, version.sha256, req.assignments, req.selection_id)
-            result = await manager.start_peer(run_id, PeerStartRequest(instance=req.instance, peer=name), local=selection)
+            selection = LocalPeerSelection(version, version.relative, version.sha256, req.assignments,
+                                           req.selection_id, is_disconnected)
+            try:
+                result = await manager.start_peer(run_id, PeerStartRequest(instance=req.instance, peer=name),
+                                                  local=selection)
+            except (Refused, asyncio.CancelledError) as exc:
+                # A lost reply is not proof of acceptance. Reconcile only on a later bound Ping.
+                if not saved and (isinstance(exc, asyncio.CancelledError)
+                                  or isinstance(exc.detail, dict) and exc.detail.get("mutated")):
+                    identity = f"{_canonical_inputs_path(version.resolved_path)}\n{version.sha256}"
+                    self.uncertain[hashlib.sha256(identity.encode()).hexdigest()] = (version, name)
+                raise
             self.saved[version.relative] = (version, name)
             return result
 
@@ -229,6 +250,7 @@ class LocalPeers:
                     raise _stale()
                 request = source._pb.PreparePeerRequest(resolved_path=_canonical_inputs_path(version.resolved_path),
                                                         sha256=version.sha256, saved=saved)
+                _require_connected(is_disconnected)
                 reply = await source._unary_raw_peer(source._stub.PreparePeer, request,
                                                       deadline - asyncio.get_running_loop().time(),
                                                       op="start", mutating_rpc=False)
@@ -242,8 +264,12 @@ class LocalPeers:
                 self.prepared[reply.selection_id] = (version, saved, reply.peer, ports)
                 return dict(target, peer=reply.peer, selection_id=reply.selection_id, ports=ports)
 
-            await _probe(resolve, run, source, req.instance, run_id, deadline)
-            versions = await asyncio.to_thread(_candidates, configs)
+            ping = await _probe(resolve, run, source, req.instance, run_id, deadline)
+            for receipt in getattr(ping, "accepted_local_definitions", ()):
+                accepted = self.uncertain.pop(receipt, None)
+                if accepted is not None:
+                    self.saved[accepted[0].relative] = accepted
+            versions = await asyncio.to_thread(_candidates, configs, set(self.saved))
             current()
             origins = {v.resolved_path for v, _ in self.saved.values()}
             rows = [(v, True) for v, _ in self.saved.values()]
