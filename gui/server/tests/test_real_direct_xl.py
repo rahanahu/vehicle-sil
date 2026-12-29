@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
+import shutil
 import uuid
 
 import pytest
-from conftest import scaled
+from conftest import in_process_stub_gui, is_ended, is_synced, scaled
+from real_configs import examples_dir, write
 
 from vehicle_sil_gui import process
 from vehicle_sil_gui.direct_xl import DirectXlOwner, DirectXlRow
@@ -112,7 +115,6 @@ def test_diagnostic_outcome_fault_stop_and_reopen(fake_pair, tmp_path, monkeypat
 def test_real_launcher_direct_discovery_only_runs_the_approved_pair(fake_pair, tmp_path, monkeypatch):
     """One-shot discovery does not require a simulation, registry, resident or Run."""
     import hashlib
-    import json
 
     if not (launcher := os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")):
         pytest.skip("needs vehicle_sil_launch")
@@ -152,5 +154,64 @@ def test_real_launcher_direct_discovery_only_runs_the_approved_pair(fake_pair, t
         shadow.chmod(0o755)
         code, stdout, _ = await process.run_to_end(verify, cwd=tmp_path, timeout_s=scaled(10))
         assert code != 0 and not stdout
+
+    asyncio.run(run())
+
+
+def test_real_serve_forwards_pinned_xl_channel_from_http(fake_pair, tmp_path, monkeypatch):
+    """Use the requested launcher with only the compiled Fake XL bridge next to it."""
+    if not (launcher := os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")):
+        pytest.skip("needs vehicle_sil_launch")
+    bridge, _ = fake_pair
+    binary = Path(launcher).resolve()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    shutil.copy2(binary, tools)
+    shutil.copy2(bridge, tools / f"vehicle_sil_vector_xl_bridge{bridge.suffix}")
+    if os.name == "nt":
+        for directory in (binary.parent, bridge.parent):
+            for dll in directory.glob("*.dll"):
+                shutil.copy2(dll, tools)
+    root = tmp_path / "configs"
+    write(root, examples_dir(launcher))
+
+    async def run():
+        async with in_process_stub_gui(tmp_path, root=root, launcher=tools / binary.name) as (_, server, client):
+            file = "simulation.yaml"
+            network = "J1939_CAN"
+            # Linux lists only SocketCAN. Supply the Fake XL bridge's real list for discovery alone.
+            run_to_end = process.run_to_end
+
+            async def list_xl(argv, **kwargs):
+                if argv[1] != "connections":
+                    return await run_to_end(argv, **kwargs)
+                code, data, err = await run_to_end([str(bridge), "--list-targets", "--json"], **kwargs)
+                assert code == 0, err
+                row = {"name": network, "kind": "can", "backend": "xl", "list": json.loads(data)}
+                return code, json.dumps({"networks": [row]}).encode(), err
+
+            with monkeypatch.context() as patch:
+                if os.name != "nt":
+                    patch.setattr(process, "run_to_end", list_xl)
+                status, listing = await client.post("api/connections", {"file": file, "network": network})
+            assert status == 200, listing
+            request = {"file": file, "connect": {network: "physical:2"}, "stop_at_ms": 100}
+            # Missing identity and changed serial both fail before the launcher receives a run.
+            for extra in ({}, {"expect_xl": {network: [200, 0, 99999, 1]}}):
+                status, reply = await client.post("api/run", {**request, **extra})
+                assert (status, reply["error"]["code"], reply["error"]["detail"]) == (
+                    409, "selection-stale", {"mutated": False},
+                ), reply
+                assert server.runs.current is None and not server.runs.xl_owner.reserved_channels()
+
+            sock = await client.ws()
+            await sock.until(is_synced)
+            status, reply = await client.post("api/run", {**request, "expect_xl": {network: [200, 0, 12345, 1]}})
+            assert status == 200, reply
+            session = (await sock.until(is_ended, timeout=60))[-1]["session"]
+            await sock.close()
+            assert session["result"]["result"] == "passed", session["result"]
+            command = next(p["command"] for p in session["participants"] if p["name"] == "bridge.J1939_CAN")
+            assert command[command.index("--expect-xl") + 1] == "200,0,12345,1"
 
     asyncio.run(run())

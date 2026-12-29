@@ -33,7 +33,7 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 
 | `event` | When | Other keys |
 |---|---|---|
-| `hello` | First line | `vehicle_sil_events`, `vehicle_sil`, `pid`, `file`, `arguments` |
+| `hello` | First line | `vehicle_sil_events`, `vehicle_sil`, `pid`, `file`, `arguments`, `launcher`, `features` |
 | `phase` | The phase changes | `phase` |
 | `check` | The check has finished | `check` |
 | `control_server` | The Control Server of `--control` starts listening (before `registry`) | `address`, `tls`, `credentials` |
@@ -68,6 +68,8 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `pid` | Process ID of `vehicle_sil_launch` |
 | `file` | The configuration file (as given in the arguments; `null` if unknown) |
 | `arguments` | Array of the arguments received |
+| `launcher` | Instance ID of this process. The GUI uses the features in this `hello` only when the ID matches `status.instance`. |
+| `features` | Array of capabilities of this `serve` or `serve --once` process. `expect-xl-v1` means it can verify the Vector XL channels selected by `expect_xl` in a request, with or without `--control`. Builds with the Control Server also list `gui-operator-v1`. |
 
 Values of `phase` in the `phase` event:
 
@@ -604,7 +606,7 @@ All lines of a short run. `--disable Dashboard` leaves only Engine, so the outpu
 
 <!-- vehicle_sil_launch serve --once simulation.yaml -->
 ```text
-{"event":"hello","seq":0,"t_ms":<t_ms>,"vehicle_sil_events":4,"vehicle_sil":"<version>","pid":<pid>,"file":"simulation.yaml","arguments":["serve","--once","simulation.yaml"],"launcher":"<launcher>"}
+{"event":"hello","seq":0,"t_ms":<t_ms>,"vehicle_sil_events":4,"vehicle_sil":"<version>","pid":<pid>,"file":"simulation.yaml","arguments":["serve","--once","simulation.yaml"],"launcher":"<launcher>","features":["expect-xl-v1"]}
 {"event":"status","seq":1,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":0,"launcher_state":"unprepared","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":true,"reason":null,"message":null,"caution":null},"run":{"ok":true,"reason":null,"message":null,"caution":null}},"active_run_id":null,"last_run_id":null,"run_state":null}
 {"event":"run_start","seq":2,"t_ms":<t_ms>,"run":"<launcher>-1","id":null,"start_paused":false}
 {"event":"status","seq":3,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":1,"launcher_state":"running","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null},"run":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null}},"active_run_id":"<launcher>-1","last_run_id":null,"run_state":{"rev":0,"phase":"checking","paused":false,"paused_at_ms":null,"paused_at_ns":null,"time_epoch":0,"holding":false,"speed":null,"pacing":"not-paced","stop":{"requests":0,"by":null},"scenario":false,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":null},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: step works once the simulation stands still","caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1e-06,"max":1e+06},"run_until":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":false,"reason":"no-control-server","message":"this run has no control server, and only a control server's client can write a variable","caution":null}},"outside":[]}}
@@ -949,7 +951,7 @@ The example above is the output of a build without the Control Server. A build w
 
 | `event` | Scope | Meaning and keys |
 |---|---|---|
-| `hello` | Launcher (once, first) | `"vehicle_sil_events": 4`, `"vehicle_sil"`, `"pid"`, `"file"`, `"arguments"`, and `"launcher": "<instance>"` |
+| `hello` | Launcher (once, first) | `"vehicle_sil_events": 4`, `"vehicle_sil"`, `"pid"`, `"file"`, `"arguments"`, `"launcher": "<instance>"`, and `"features"` |
 | `status` | Launcher (no `run`) | Emitted on launcher state transitions (`unprepared`, `cold_only`, `preparing`, `ready`, `running`, `ending`, `contaminated`) and in reply to `{"command":"status"}`: `"id"`, `"instance"`, `"status_rev"`, `"launcher_state"`, `"config"`, `"eligibility"`, `"launcher_allowed"`, `"active_run_id"`, `"last_run_id"`, and `"run_state"` |
 | `run_start` | Run (`"run": "<ID>"`) | Opens a run's window; `"id"` echoes the `run` command's `"id"` (`null` if omitted) and `"start_paused"` (`<bool>`) gives the run's effective `start_paused` setting |
 | Run events | Run (`"run": "<ID>"`) | Every event between `run_start` and `result` (`phase`, `check`, `control_server`, `registry`, `participant`, `control_link`, `log`, `log_dropped`, `can_status`, `can_batch`, `can_dropped`, `outside`, `finding`, `scenario_start`, `scenario_step`, `scenario_result`, `time`, `state`, `command`, `heartbeat`) carries `"run": "<ID>"`. `state.rev` resets per run |

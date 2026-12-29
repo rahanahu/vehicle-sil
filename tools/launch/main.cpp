@@ -718,15 +718,16 @@ launch::EventStream* start_events(const std::string& file, const std::vector<std
 #else
     const long pid = static_cast<long>(::getpid());
 #endif
+    // Checking pinned XL channels in a run request is independent of the Control Server.
     if constexpr (kControlServerEnabled)
     {
-        // Only this serve process can say what it accepts on its run command.
-        constexpr std::string_view features[]{"gui-operator-v1"};
+        constexpr std::string_view features[]{"gui-operator-v1", "expect-xl-v1"};
         shared().events->hello(pid, file, arguments, instance, features);
     }
     else
     {
-        shared().events->hello(pid, file, arguments, instance);
+        constexpr std::string_view features[]{"expect-xl-v1"};
+        shared().events->hello(pid, file, arguments, instance, features);
     }
     return shared().events;
 }

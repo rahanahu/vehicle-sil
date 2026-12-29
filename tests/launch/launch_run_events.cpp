@@ -186,7 +186,7 @@ void events(const Options& o)
     expect_code(version, 0, "version --json");
     if (contains(version.standard_output, "\"control-server\""))
     {
-        expected.insert(expected.find('}'), R"(,"features":["gui-operator-v1"])");
+        expected.insert(expected.find(R"("expect-xl-v1")"), R"("gui-operator-v1",)");
     }
     expect_text(without_timing(with_placeholders(without_heartbeats(alone.standard_output), dir)),
                 expected,

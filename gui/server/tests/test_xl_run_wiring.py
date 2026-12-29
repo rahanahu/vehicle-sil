@@ -1013,12 +1013,14 @@ def test_expect_xl_rejects_missing_extra_replaced_and_kind_mismatched_pins_befor
     asyncio.run(scenario())
 
 
-def test_http_post_run_enforces_expect_xl_syntax_and_two_window_pinning(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("supports_xl", [False, True])
+def test_http_post_run_enforces_expect_xl_syntax_and_two_window_pinning(tmp_path: Path, monkeypatch, supports_xl):
     from fake_runtime import in_process_gui
 
     cfg = tmp_path / "sim.yaml"
     cfg.write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
-    child, commands, requests = _sim_child(features=["expect-xl-v1"], run_id="r-http-1")
+    features = ["expect-xl-v1"] if supports_xl else ["gui-operator-v1"]
+    child, commands, requests = _sim_child(features=features, run_id="r-http-1")
     launcher = FakeLauncher(features=("gui-operator-v1", "expect-xl-v1"))
     runtime = ServeRuntime(launcher, cwd=tmp_path)
     runtime._ensure_resident = AsyncMock(return_value=child)
@@ -1072,12 +1074,18 @@ def test_http_post_run_enforces_expect_xl_syntax_and_two_window_pinning(tmp_path
             assert commands == []
             assert env.server.runs.xl_owner.reserved_channels() == frozenset()
 
-            # Window 2 explicitly pinning Y succeeds over HTTP 200.
+            # Only a child advertising the capability may receive the pinned selection.
             st_ok, ok_body = await env.client.post("api/run", {
                 "file": "sim.yaml",
                 "connect": {"CAN1": "virtual:1"},
                 "expect_xl": {"CAN1": [100, 0, 23, 0]},
             })
+            if not supports_xl:
+                assert (st_ok, ok_body["error"]["code"], ok_body["error"]["detail"]) == (
+                    409, "launcher-unsupported", {"mutated": False, "command": "run", "reason": "expect-xl-unsupported"},
+                )
+                assert commands == [] and not env.server.runs.xl_owner.reserved_channels()
+                return
             assert st_ok == 200 and ok_body["run_id"]
             assert len(commands) == 1
             assert requests[0]["expect_xl"] == {"CAN1": [100, 0, 23, 0]}

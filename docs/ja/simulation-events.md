@@ -33,7 +33,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 | `event` | いつ | ほかのキー |
 |---|---|---|
-| `hello` | 最初の行 | `vehicle_sil_events`、`vehicle_sil`、`pid`、`file`、`arguments` |
+| `hello` | 最初の行 | `vehicle_sil_events`、`vehicle_sil`、`pid`、`file`、`arguments`、`launcher`、`features` |
 | `phase` | 段階が変わったとき | `phase` |
 | `check` | 照合が終わったとき | `check` |
 | `control_server` | `--control` の Control Server が待ち受けを始めたとき（`registry` の前） | `address`、`tls`、`credentials` |
@@ -68,6 +68,8 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `pid` | `vehicle_sil_launch` のプロセス ID |
 | `file` | 設定ファイル（引数に書いたとおり。わからなければ `null`） |
 | `arguments` | 受け取った引数の配列 |
+| `launcher` | このプロセスの ID。GUI は `status.instance` と一致するときにだけ、この `hello` の機能一覧を使います。 |
+| `features` | `serve` と `serve --once` が受け付ける機能名の配列。`expect-xl-v1` は `--control` の有無にかかわらず、リクエストの `expect_xl` で選択した Vector XL チャンネルを照合できることを示します。Control Server を組み込んだビルドでは `gui-operator-v1` も入ります。 |
 
 `phase` の `phase`:
 
@@ -604,7 +606,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 <!-- vehicle_sil_launch serve --once simulation.yaml -->
 ```text
-{"event":"hello","seq":0,"t_ms":<t_ms>,"vehicle_sil_events":4,"vehicle_sil":"<version>","pid":<pid>,"file":"simulation.yaml","arguments":["serve","--once","simulation.yaml"],"launcher":"<launcher>"}
+{"event":"hello","seq":0,"t_ms":<t_ms>,"vehicle_sil_events":4,"vehicle_sil":"<version>","pid":<pid>,"file":"simulation.yaml","arguments":["serve","--once","simulation.yaml"],"launcher":"<launcher>","features":["expect-xl-v1"]}
 {"event":"status","seq":1,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":0,"launcher_state":"unprepared","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":true,"reason":null,"message":null,"caution":null},"run":{"ok":true,"reason":null,"message":null,"caution":null}},"active_run_id":null,"last_run_id":null,"run_state":null}
 {"event":"run_start","seq":2,"t_ms":<t_ms>,"run":"<launcher>-1","id":null,"start_paused":false}
 {"event":"status","seq":3,"t_ms":<t_ms>,"id":null,"instance":"<launcher>","status_rev":1,"launcher_state":"running","config":"simulation.yaml","eligibility":{"eligible":false,"reason":null,"message":null},"launcher_allowed":{"prepare":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null},"run":{"ok":false,"reason":"busy","message":"a run or prepare is under way (<launcher>-1): wait for it to finish (nothing is queued)","caution":null}},"active_run_id":"<launcher>-1","last_run_id":null,"run_state":{"rev":0,"phase":"checking","paused":false,"paused_at_ms":null,"paused_at_ns":null,"time_epoch":0,"holding":false,"speed":null,"pacing":"not-paced","stop":{"requests":0,"by":null},"scenario":false,"handed_over":false,"scenario_over_at_ms":null,"allowed":{"pause":{"ok":true,"reason":null,"message":null,"caution":null},"resume":{"ok":true,"reason":null,"message":null,"caution":null},"step":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: step works once the simulation stands still","caution":null,"min_ms":1,"max_ms":1000000000000},"speed":{"ok":true,"reason":null,"message":null,"caution":null,"min":1e-06,"max":1e+06},"run_until":{"ok":false,"reason":"not-set-up","message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","caution":null},"stop":{"ok":true,"reason":null,"message":null,"caution":null},"write":{"ok":false,"reason":"no-control-server","message":"this run has no control server, and only a control server's client can write a variable","caution":null}},"outside":[]}}
@@ -949,7 +951,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 | `event` | 範囲 | 意味とキー |
 |---|---|---|
-| `hello` | ランチャー（先頭 1 回） | `"vehicle_sil_events": 4`、`"vehicle_sil"`、`"pid"`、`"file"`、`"arguments"`、`"launcher": "<instance>"` |
+| `hello` | ランチャー（先頭 1 回） | `"vehicle_sil_events": 4`、`"vehicle_sil"`、`"pid"`、`"file"`、`"arguments"`、`"launcher": "<instance>"`、`"features"` |
 | `status` | ランチャー（`run` なし） | ランチャー状態遷移時（`unprepared`、`cold_only`、`preparing`、`ready`、`running`、`ending`、`contaminated`）および `{"command":"status"}` への応答: `"id"`、`"instance"`、`"status_rev"`、`"launcher_state"`、`"config"`、`"eligibility"`、`"launcher_allowed"`、`"active_run_id"`、`"last_run_id"`、`"run_state"` |
 | `run_start` | 実行（`"run": "<ID>"`） | 実行のイベント窓を開く。`"id"` に `run` コマンドの `"id"` を返し（省略時は `null`）、`"start_paused"`（`<bool>`）にこの実行の実効 `start_paused` 設定を返す |
 | 実行イベント | 実行（`"run": "<ID>"`） | `run_start` と `result` の間のすべてのイベント（`phase`、`check`、`control_server`、`registry`、`participant`、`control_link`、`log`、`log_dropped`、`can_status`、`can_batch`、`can_dropped`、`outside`、`finding`、`scenario_start`、`scenario_step`、`scenario_result`、`time`、`state`、`command`、`heartbeat`）に `"run": "<ID>"` が付く。`state.rev` は実行ごとにリセットされる |
