@@ -1,6 +1,7 @@
 import type { GuiClient } from './client';
 import { ActionError, type Front } from './front-types';
 
+export { reconcileConnectChoice, selectConnectChoice, stepConnectLink } from './front-outside';
 export { readStartPaused } from './front-types';
 
 interface FrontLowBinding {

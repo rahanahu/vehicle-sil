@@ -477,6 +477,20 @@ struct StartPeerRequest
 {
     std::string peer{};
     std::vector<PeerInputValue> initial_inputs{};
+    /// Only for the run's designated GUI Operator. The registered peer field stays empty.
+    struct LocalDefinition
+    {
+        struct Assignment
+        {
+            std::string executable_port;
+            std::string simulation_bus;
+        };
+        std::string peer;
+        std::string resolved_path;
+        std::string sha256;
+        std::vector<Assignment> assignments;
+    };
+    std::optional<LocalDefinition> local_definition{};
 };
 
 struct StartPeerResult
@@ -510,6 +524,8 @@ struct PeerOpContext
 {
     std::chrono::steady_clock::time_point deadline{};
     std::function<bool()> is_cancelled{};
+    /// Result of this call's local peer authorization, never supplied by the client.
+    bool local_peer_authorized = false;
 
     [[nodiscard]] bool cancelled() const { return is_cancelled && is_cancelled(); }
 };
@@ -592,7 +608,8 @@ struct ServerOptions
     /// so is Stop (a simulation can always be ended).
     std::optional<ObserveOnly> observe_only{};
     /// Optional dynamic refusal checked for Effect::Write RPCs (Write, ForgetPeer) before reaching
-    /// the hub. Evaluated under the caller's own synchronization; empty permits the write.
+    /// the hub, and for eligible Ping calls before checking local peer availability.
+    /// Evaluated under the caller's own synchronization; empty permits the write.
     std::function<std::optional<WriteRefusal>()> write_refusal{};
     /// The ID of the run the server belongs to: an opaque string of printable ASCII without spaces,
     /// at most 128 bytes (std::invalid_argument otherwise). When empty, ControlServer generates
@@ -620,6 +637,13 @@ struct ServerOptions
     /// simulation()->poll() is called), and the grace of its failure check (SimulationMonitor).
     std::chrono::milliseconds monitor_period{50};
     std::chrono::steady_clock::duration leave_grace = kDefaultLeaveGrace;
+    /// Operator name designated by the launcher for local peer definitions in this run only.
+    /// Empty means no designation. This is never a bearer token.
+    std::string gui_operator{};
+    /// Optional read-only availability check for Ping. Leave unset unless this
+    /// backend supports local definitions. Check current admission including scenario
+    /// restrictions in one snapshot. StartPeer always checks admission anew.
+    std::function<bool()> local_peer_start_available{};
 };
 
 class SimulationMonitor;

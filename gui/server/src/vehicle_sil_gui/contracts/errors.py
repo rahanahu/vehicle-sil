@@ -65,6 +65,8 @@ class ErrorCode(StrEnum):
     WRITE_IN_PROGRESS = ("write-in-progress", 409)
     INTERRUPTED = ("interrupted", 409)
     LAUNCHER_UNSUPPORTED = ("launcher-unsupported", 409)
+    SELECTION_STALE = ("selection-stale", 409)
+    CHANNEL_IN_USE = ("channel-in-use", 409)
     SCENARIO_RUNNING = ("scenario-running", 409)
     RESET_PARAMETERS_UNAVAILABLE = ("reset-parameters-unavailable", 409)
     SESSION_CHANGED = ("session-changed", 409)

@@ -718,7 +718,16 @@ launch::EventStream* start_events(const std::string& file, const std::vector<std
 #else
     const long pid = static_cast<long>(::getpid());
 #endif
-    shared().events->hello(pid, file, arguments, instance);
+    if constexpr (kControlServerEnabled)
+    {
+        // Only this serve process can say what it accepts on its run command.
+        constexpr std::string_view features[]{"gui-operator-v1"};
+        shared().events->hello(pid, file, arguments, instance, features);
+    }
+    else
+    {
+        shared().events->hello(pid, file, arguments, instance);
+    }
     return shared().events;
 }
 
@@ -1430,6 +1439,34 @@ int main(int argc, char** argv)
     {
         return write_stdout(launch_cli::help_text(Subcommand::None, kControlServerEnabled)) ? cli::kExitOk
                                                                                             : cli::kExitSetupFailed;
+    }
+    // Private GUI probe with a fixed positional wire format. No forwarding of CLI options.
+    if (first == "--describe-direct-xl-v1" || first == "--verify-direct-xl-v1")
+    {
+        try
+        {
+            if (first == "--verify-direct-xl-v1")
+            {
+                if (arguments.size() != 5)
+                {
+                    return cli::kExitUsage;
+                }
+                return launch::matches_direct_xl(arguments[1], arguments[2], arguments[3], arguments[4])
+                           ? write_or_fail("verified\n", cli::kExitOk)
+                           : cli::kExitSetupFailed;
+            }
+            if (arguments.size() != 6)
+            {
+                return cli::kExitUsage;
+            }
+            const auto result = launch::describe_direct_xl(arguments[1], arguments[2], arguments[3], arguments[4],
+                                                           arguments[5]);
+            return result ? write_or_fail(*result + "\n", cli::kExitOk) : cli::kExitSetupFailed;
+        }
+        catch (const std::exception&)
+        {
+            return cli::kExitSetupFailed;
+        }
     }
     if (first == "--version")
     {

@@ -179,6 +179,7 @@ private:
     std::exception_ptr reader_error_; ///< first undelivered reader exception, under mutex_
     std::condition_variable link_lines_cv_; ///< notified when a bridge's link line is recorded under mutex_
     std::set<std::string> used_log_names_; ///< lowercased log stems already allocated; guarded by mutex_
+    std::vector<std::string> added_names_; ///< slots beyond the fixed plan, guarded by mutex_
     std::vector<std::unique_ptr<std::ofstream>> logs_; ///< per participant; guarded by mutex_ once the participants run
     std::vector<config::detail::LastLine> last_lines_;                 ///< per participant (only a bridge's is used); guarded by mutex_
     std::vector<OutsideNote> outside_; ///< per participant (only a bridge's is used); guarded by mutex_

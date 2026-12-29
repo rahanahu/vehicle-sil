@@ -100,6 +100,9 @@ export type {
   VariableWriteLatestOptions,
   WatchCallOptions,
   WriteResult,
+  XlChannelIdentity,
+  XlExpectation,
+  XlTargetKind,
 } from './front-types';
 
 export type { ManualInputs } from './manual-inputs';
@@ -124,6 +127,7 @@ export type {
   LaunchCheckMode,
   LaunchDraftPatch,
   LaunchDraftSelection,
+  SetConnectOptions,
   LaunchDraftValidation,
   LaunchFileMode,
   RealTimeLockInfo,

@@ -5,6 +5,7 @@ import { isRunBusy } from './front-staged';
 // Stateful, DOM-independent launch draft coordinator (`createLaunchDraft`).
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
+import { parseXlTargetValue } from './front-outside';
 import { bindLaunchOwner, launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { actionError } from './front-actions';
 import { until } from './front-wait';
@@ -45,6 +46,7 @@ import {
   type RealTimeLockInfo,
   type ScenarioSelection,
   type ScenariosListState,
+  type SetConnectOptions,
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
 import type { AppInfo, CheckResult, ScenarioFile } from './protocol-public';
@@ -172,7 +174,7 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
   // Tight mutation surface (all via reduceLaunchDraft with atomic commit before notify)
   update(patch: LaunchDraftPatch): void;
   setFreeRun(enabled: boolean): void;
-  setConnect(network: string, target: string | 'none'): void;
+  setConnect(network: string, target: string | 'none', options?: SetConnectOptions): void;
   /** Rejects the whole edit if the selected file identifies a non-parameter. */
   stageParameters(writes: StagedParameterInput): void;
   clearStagedParameters(targets?: readonly (string | VariableRef)[]): void;
@@ -239,7 +241,7 @@ function abortedReason(signal: AbortSignalLike | undefined, fallbackMessage: str
 // A missing key inherits the draft. An explicitly cleared key uses its
 // default. File, staged parameters and Free-Run always belong to the draft.
 const overrideKeys = Object.keys(DEFAULT_LAUNCH_DRAFT_SELECTION).filter(
-  (key) => key !== 'file' && key !== 'parameters' && key !== 'freeRun',
+  (key) => key !== 'file' && key !== 'parameters' && key !== 'freeRun' && key !== 'expect_xl',
 ) as (keyof Intent & keyof LaunchDraftPatch)[];
 
 function startPatch(intent: Intent): LaunchDraftPatch {
@@ -1371,6 +1373,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   ): Promise<RunHandle> => {
     const forward: RunStartOptions = {
       file: req.file,
+      ...(req.expect_xl && Object.keys(req.expect_xl).length > 0
+        ? { expect_xl: req.expect_xl }
+        : {}),
       ...(req.parameters && req.parameters.length > 0 ? { parameters: req.parameters } : {}),
       ...(startOptions.waitUntil !== undefined ? { waitUntil: startOptions.waitUntil } : {}),
       ...(startOptions.signal !== undefined ? { signal: startOptions.signal } : {}),
@@ -1530,8 +1535,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       applyAction({ type: 'set-free-run', enabled });
     },
 
-    setConnect: (network: string, target: string | 'none'): void => {
-      applyAction({ type: 'set-connect', network, target });
+    setConnect: (
+      network: string,
+      target: string | 'none',
+      connectOptions?: SetConnectOptions,
+    ): void => {
+      applyAction({
+        type: 'set-connect',
+        network,
+        target,
+        ...(connectOptions !== undefined ? { expect_xl: connectOptions.expect_xl } : {}),
+      });
     },
 
     stageParameters: (writes: StagedParameterInput): void => {
@@ -1839,6 +1853,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           sameRunTarget(clientPartsOf(low)?.runControl.missingParameters ?? null, pin.target)
         )
           throw resetError('reset-parameters-unavailable', 'cannot reproduce Step-0');
+        // Never auto-backfill Vector XL channel pins on reset/re-run; refuse before stopping the active run.
+        const xlResetNetworks = Object.entries(intent.connect ?? {}).filter(([net, val]) => {
+          if (val === 'none' || parseXlTargetValue(val) === null) return false;
+          return checked.networks.some((n) => n.name === net && n.kind === 'can');
+        });
+        if (xlResetNetworks.length > 0) {
+          throw resetError(
+            'selection-stale',
+            'Vector XL connections require explicit channel re-selection before restarting',
+          );
+        }
         if (isRunActive(sessionSource.get())) {
           stopped = true;
           if (front.status.get().run !== 'stopping') {

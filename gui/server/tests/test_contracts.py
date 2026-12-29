@@ -553,7 +553,7 @@ def test_connection_target_in_use_by_integer_pids_and_openapi_schema() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 38
+    assert len(specs) == 43
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -615,6 +615,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     stamp = "a" * 64
 
     http_responses: dict[tuple[str, str], dict] = {
+        ("GET", "/api/direct/candidates"): {"instance": "srv", "candidates": []},
+        ("POST", "/api/direct/prepare"): {"version": "v", "peer": "Diag", "channels": []},
+        ("POST", "/api/direct/start"): {"instance": "srv", "target": "D1"},
+        ("GET", "/api/direct"): {"instance": "srv", "targets": []},
+        ("POST", "/api/direct/stop-all"): {"instance": "srv", "results": []},
         ("GET", "/api/app"): {
             "vehicle_sil_gui": 7, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
             "initial_file": None,
@@ -1309,6 +1314,9 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # All HTTP request models (both file and text forms of POST /api/check + TimeCommandRequest)
     http_requests: dict[tuple[str, str], list[dict]] = {
+        ("POST", "/api/direct/prepare"): [{"instance": "srv", "id": "a", "version": "v"}],
+        ("POST", "/api/direct/start"): [{"instance": "srv", "id": "b", "version": "v"}],
+        ("POST", "/api/direct/stop-all"): [{"instance": "srv", "targets": ["D1"]}],
         ("POST", "/api/config"): [{"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": stamp}],
         ("POST", "/api/scenario"): [
             {"file": "scenarios/saved.yaml", "text": "vehicle_sil_scenario: 2\nsteps: []\n"},
@@ -1602,7 +1610,7 @@ def test_contracts_constants_and_request_fields_stay_in_sync() -> None:
     assert set(C.REQUEST_FIELDS) == set(C.model_allowed_fields(C.CheckFileRequest))
     assert set(C.RUN_FIELDS) == set(C.model_allowed_fields(C.RunRequest))
     assert set(C.RUN_FIELDS) == set(C.REQUEST_FIELDS) | {
-        "if_current", "reset_from_current", "requires_step0", "peer", "initial_inputs",
+        "if_current", "reset_from_current", "requires_step0", "peer", "initial_inputs", "expect_xl",
     }
     assert len(C.REQUEST_FIELDS) == len(set(C.REQUEST_FIELDS))
     assert len(C.RUN_FIELDS) == len(set(C.RUN_FIELDS))
@@ -2582,6 +2590,47 @@ def test_run_request_if_current_and_check_request_separation() -> None:
     assert cond_schema["additionalProperties"] is False
     run_id_branches = cond_schema["properties"]["run_id"]["anyOf"]
     assert {"type": "null"} in run_id_branches
+
+    # `expect_xl` is accepted only on RunRequest with strict uint32 4-tuples and minProperties: 1.
+    ok_expect = {"CAN1": [0, 0, 0, 0], "CAN2": [100, 1, 4294967295, 2]}
+    req_xl = C.RunRequest.model_validate({"file": "simulation.yaml", "expect_xl": ok_expect})
+    assert req_xl.expect_xl == ok_expect
+    assert C.RunRequest.model_validate({"file": "simulation.yaml"}).expect_xl is None
+    for bad_expect in (
+        None,
+        {},
+        [],
+        "CAN1",
+        {"": [1, 2, 3, 4]},
+        {"CAN1": [1, 2, 3]},
+        {"CAN1": [1, 2, 3, 4, 5]},
+        {"CAN1": [True, 0, 0, 0]},
+        {"CAN1": [1.0, 0, 0, 0]},
+        {"CAN1": [-1, 0, 0, 0]},
+        {"CAN1": [4294967296, 0, 0, 0]},
+        {"CAN1": "1,0,0,0"},
+    ):
+        with pytest.raises(ValidationError):
+            C.RunRequest.model_validate({"file": "simulation.yaml", "expect_xl": bad_expect})
+    with pytest.raises(ValidationError):
+        C.CheckFileRequest.model_validate({"file": "simulation.yaml", "expect_xl": ok_expect})
+    with pytest.raises(ValidationError):
+        C.CheckTextRequest.model_validate({
+            "file": "simulation.yaml",
+            "text": "vehicle_sil_simulation: 3\n",
+            "expect_xl": ok_expect,
+        })
+    assert "expect_xl" not in schemas["CheckFileRequest"]["properties"]
+    xl_schema = schemas["RunRequest"]["properties"]["expect_xl"]
+    assert xl_schema["type"] == "object"
+    assert xl_schema["minProperties"] == 1
+    assert xl_schema["propertyNames"] == {"minLength": 1}
+    assert xl_schema["additionalProperties"] == {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    }
 
 
 def test_step_and_read_variable_ref_input_and_snapshot_missing_status_contracts() -> None:

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 from typing import Literal
 
 from . import process
@@ -53,6 +54,10 @@ class DirectXlSelection:
     selection_basis: str
     definition_version: str | None = None
     executable_version: str | None = None
+    # A shared device notice is not an exclusive channel reservation. Pin the
+    # observed users so a change between selection and opening requires confirmation.
+    in_use_by: tuple[int, ...] = ()
+    in_use_count: int = 0
 
     def __post_init__(self) -> None:
         _require_clean_str(self.value, "value", code="invalid-selection")
@@ -77,6 +82,25 @@ class DirectXlSelection:
 
     @property
     def expect_xl_arg(self) -> str: return f"{self.hw_type},{self.hw_index},{self.serial},{self.hw_channel}"
+
+
+@dataclass(frozen=True)
+class ListedTarget:
+    """One usable connect value and its route in the server's verified configuration."""
+    kind: str
+    backend: str
+    channels: tuple[DirectXlSelection, ...] = ()
+
+    def accepts(self, value: str) -> bool:
+        if self.kind == "ethernet":
+            return self.backend in ("packet", "tap", "npcap")
+        if self.kind != "can":
+            return False
+        if self.backend == "xl":
+            return True  # Channel identity and selector are checked against the original selection.
+        # connect.cpp requires an explicit socketcan: prefix for an interface named like an XL channel.
+        channel = re.fullmatch(r"(?:virtual|physical):([0-9]{1,9})", value)
+        return self.backend == "socketcan" and not value.startswith("xl:") and (not channel or int(channel[1]) == 0)
 
 
 def build_direct_xl_argv(executable: Path | str, selection: DirectXlSelection, *, use_stdin_eof_stop: bool) -> list[str]:
@@ -108,7 +132,13 @@ def parse_xl_targets(listing: object, *, selection_basis: str) -> tuple[DirectXl
         if not isinstance(can, dict):
             raise Refused(502, "launcher-output", "missing Vector XL channel identity")
         try:
+            users = item.get("in_use_by", [])
+            count = item.get("in_use_count", len(users) if isinstance(users, list) else 0)
+            if (not isinstance(users, list) or any(type(pid) is not int or pid <= 0 for pid in users)
+                    or type(count) is not int or count < len(users) or item.get("in_use", count > 0) is not (count > 0)):
+                raise Refused(502, "launcher-output", "invalid Vector XL occupancy")
             selection = DirectXlSelection(
+                in_use_by=tuple(sorted(users)), in_use_count=count,
                 value=item["value"], target=can["target"], number=can["number"], hw_type=can["hw_type"],
                 hw_index=can["hw_index"], serial=can["serial"], hw_channel=can["hw_channel"],
                 selection_basis=selection_basis,

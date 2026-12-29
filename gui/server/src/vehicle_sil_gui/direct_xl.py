@@ -324,7 +324,8 @@ class DirectXlStopHandle:
         record = self._record
         with contextlib.suppress(TimeoutError):
             await _wait_until(record, lambda: self._settled is not None or record.settled() or (
-                record.retryable and not record.proc_exited() and record.force_kill_succeeded is False
+                record.retryable and not record.proc_exited()
+                and (self._owner.is_closing or record.force_kill_succeeded is False)
             ), checked)
         self._owner._reap_detached()
         return self._settled or self._owner._snapshot_stop_result(record, already_ending=self._already_ending)
@@ -495,6 +496,7 @@ class DirectXlOwner:
 
     def start(
         self, row: DirectXlRow, executable: Path | str, selection: DirectXlSelection, *,
+        cwd: Path | None = None, recheck: Callable[[], Coroutine[Any, Any, None]] | None = None,
         start_timeout_s: float | None = None, stop_grace_s: float | None = None,
         kill_wait_s: float | None = None, output_grace_s: float | None = None, use_stdin_eof_stop: bool | None = None,
     ) -> DirectXlAccepted:
@@ -544,7 +546,7 @@ class DirectXlOwner:
                 self._finalize_and_release(record)
 
         try:
-            record.task = _schedule(self._supervise(record, argv))
+            record.task = _schedule(self._supervise(record, argv, cwd or self._cwd, recheck))
         except BaseException:
             retire_unstarted()
             raise
@@ -649,6 +651,9 @@ class DirectXlOwner:
             self._deliver_cooperative_stop(record, record.proc)
         else:
             record.stop_delivery = "spawn-pending" if record.spawn_started else "not-sent"
+            if not record.spawn_started:
+                # Supervision checks stop_reason after its last await before spawn.
+                record.terminal_reason = "never-spawned"
         self._notify_record(record, external=notify)
         return DirectXlStopHandle(self, record.target_id, record=record)
 
@@ -662,11 +667,16 @@ class DirectXlOwner:
         started = self._initiate_stop_on_record(record, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline)
         return started or DirectXlStopHandle(self, target_id, record=record, already_ending=True)
 
-    def begin_stop_all(self, *, reason: str = "stop-all",
+    def begin_stop_all(self, *, reason: str = "stop-all", expected_targets: tuple[str, ...] | None = None,
                        hurry_grace_s: float | None = None, shutdown_deadline: float | None = None) -> tuple[DirectXlStopHandle, ...]:
         clean_reason, checked_hurry, checked_deadline = _check_stop_args(reason, hurry_grace_s, shutdown_deadline)
         self._reap_detached()
-        if not (records := list(self._records_by_target.values())):
+        records = list(self._records_by_target.values())
+        if expected_targets is not None and (
+            len(expected_targets) != len(records) or set(expected_targets) != {r.target_id for r in records}
+        ):
+            raise Refused(409, "selection-stale", "the direct diagnostic targets changed", {"mutated": False})
+        if not records:
             return ()
         handles: list[DirectXlStopHandle] = []
         notified = False
@@ -753,12 +763,13 @@ class DirectXlOwner:
             self._stop_all_active = False
             self._safe_notify_state_changed()
 
-    async def stop_all(self, *, timeout_s: float | None = None, reason: str = "stop-all") -> tuple[DirectXlStopResult, ...]:
+    async def stop_all(self, *, timeout_s: float | None = None, reason: str = "stop-all",
+                       expected_targets: tuple[str, ...] | None = None) -> tuple[DirectXlStopResult, ...]:
         checked, clean_reason = _opt_timeout(timeout_s), _require_clean_str(reason, "reason", code="invalid-reason")
         gate = self.stop_all_gate()
         with contextlib.ExitStack() as stack:
             stack.enter_context(gate)
-            handles = self.begin_stop_all(reason=clean_reason)
+            handles = self.begin_stop_all(reason=clean_reason, expected_targets=expected_targets)
             if not handles:
                 return ()
             self._batch = asyncio.gather(*(h.wait(checked) for h in handles))
@@ -772,6 +783,21 @@ class DirectXlOwner:
 
         self._batch.add_done_callback(finish)
         return tuple(await asyncio.shield(self._batch))
+
+    def begin_shutdown(self, *, hurry: bool = False) -> None:
+        if not self._killed_all:
+            self._phase = "closing"
+        self.begin_stop_all(reason="shutdown", hurry_grace_s=0.0 if hurry else None)
+        self._safe_notify_state_changed()
+
+    def active_pids(self) -> list[int]:
+        self._reap_detached()
+        return [
+            pid
+            for rec in self._records_by_target.values()
+            if rec.proc is not None and not delivery.has_exited(rec.proc)
+            and isinstance((pid := getattr(rec.proc, "pid", None)), int)
+        ]
 
     async def shutdown(self, *, timeout_s: float | None = None) -> tuple[DirectXlStopResult, ...]:
         checked = _opt_timeout(timeout_s)
@@ -967,16 +993,29 @@ class DirectXlOwner:
         _call_safe(self._on_terminal, settled_snap)
         self._safe_notify_state_changed()
 
-    async def _supervise(self, record: _DirectRecord, argv: list[str]) -> None:
+    async def _supervise(self, record: _DirectRecord, argv: list[str], cwd: Path | None,
+                         recheck: Callable[[], Coroutine[Any, Any, None]] | None) -> None:
         proc: asyncio.subprocess.Process | None = None
         stdout_task = stderr_task = exit_task = None
         try:
             if record.stop_reason is not None or self.is_closing:
                 self._retire_never_spawned(record)
                 return
+            # Publish the reservation before discovery. A stop during the final probes must
+            # cancel this start even when the channel is still available afterwards.
+            if recheck is not None:
+                try:
+                    async with asyncio.timeout(max(0, record.start_deadline - self._now())):
+                        await recheck()
+                except (Refused, TimeoutError, OSError):
+                    record.terminal_reason = "never-spawned"
+                    return
+                if record.stop_reason is not None or self.is_closing or self._now() >= record.start_deadline:
+                    self._retire_never_spawned(record)
+                    return
             record.spawn_started = True
             try:
-                proc = await self._spawner(argv, self._cwd, record.use_stdin_eof_stop, record.use_stdin_eof_stop)
+                proc = await self._spawner(argv, cwd, record.use_stdin_eof_stop, record.use_stdin_eof_stop)
             except Exception as exc:
                 if record.stop_reason is not None or self.is_closing:
                     self._retire_never_spawned(record)

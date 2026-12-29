@@ -49,6 +49,7 @@ from .base import (
     StampStr,
     StepMs,
     TIME_COMMANDS,
+    UINT32_MAX,
     UINT64_MAX,
     UniqueNameList,
     Utf8Str,
@@ -266,12 +267,18 @@ def _validate_single_line_utf8_name(value: str, label: str) -> str:
     return value
 
 
+XlUint32 = Annotated[StrictInt, Field(ge=0, le=UINT32_MAX)]
+XlExpectationValue = Annotated[list[XlUint32], Field(min_length=4, max_length=4)]
+ExpectXlMap = Annotated[dict[NonEmptyStr, XlExpectationValue], Field(min_length=1)]
+
+
 class RunRequest(CheckFileRequest):
     reset_from_current: OmitBool = False
     requires_step0: OmitBool = False
     if_current: Annotated[RunStartCondition | None, OmitOnly] = None
     peer: OmitNonEmptyStr = None
     initial_inputs: Annotated[dict[NonEmptyStr, InitialInputValue] | None, OmitOnly] = None
+    expect_xl: Annotated[ExpectXlMap | None, OmitOnly] = None
 
     @field_validator("peer")
     @classmethod

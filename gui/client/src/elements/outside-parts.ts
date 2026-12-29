@@ -2,6 +2,7 @@
 // show the networks that the run connected. They have no rules: the sentences are the launcher's, the bridges' and the
 // GUI server's, and whether a target can be chosen is the launcher's `usable`.
 import { onUiTextChange, uiText } from './ui-text';
+import { reconcileConnectChoice, selectConnectChoice, stepConnectLink } from '../front-low';
 import { watch } from '../index';
 import type {
   CheckResult,
@@ -11,6 +12,7 @@ import type {
   Front,
   Intent,
   Outside,
+  XlExpectation,
 } from '../index';
 import { Part, DraftPart, h, setData } from './part';
 
@@ -162,6 +164,8 @@ export class VsilConnectElement extends DraftPart {
 
     const activeFile = () => draft.get().file;
     const chosen = () => draft.get().selection.connect[network] ?? 'none';
+    const pinnedExpectXl = (): XlExpectation | null =>
+      draft.get().selection.expect_xl[network] ?? null;
     const say = (list: HTMLElement, lines: readonly string[]) =>
       list.replaceChildren(...lines.map((line) => h('li', {}, line)));
 
@@ -170,7 +174,16 @@ export class VsilConnectElement extends DraftPart {
     let reverted: string | null = null;
     const sayNotes = () => say(notes, reverted === null ? listNotes : [...listNotes, reverted]);
 
-    const write = (value: string) => draft.setConnect(network, value);
+    const write = (value: string, expectXl?: XlExpectation | null) =>
+      draft.setConnect(
+        network,
+        value,
+        expectXl !== undefined ? { expect_xl: expectXl } : undefined,
+      );
+
+    /** Targets from the last `connections()` listing, keyed by `value` (excluding duplicates). */
+    const offeredTargets = new Map<string, ConnectTarget>();
+    const ambiguousValues = new Set<string>();
 
     /** The option of a choice that the list does not have, shown as written (the page put it into the draft). */
     let written: HTMLOptionElement | null = null;
@@ -192,7 +205,7 @@ export class VsilConnectElement extends DraftPart {
     let opened = false;
     let relisted = false;
     let listSeq = 0;
-    let listing: Promise<void> | null = null;
+    let listing: Promise<boolean> | null = null;
     let listAbort: AbortController | null = null;
 
     const abortList = () => {
@@ -201,10 +214,10 @@ export class VsilConnectElement extends DraftPart {
       prev?.abort();
     };
 
-    const list = (): Promise<void> => {
+    const list = (): Promise<boolean> => {
       if (listing) return listing; // one list at a time: a press and the keys that follow ask once
       const requestedFile = activeFile();
-      if (requestedFile === null) return Promise.resolve();
+      if (requestedFile === null) return Promise.resolve(false);
       const seq = ++listSeq;
       abortList();
       const ac = new AbortController();
@@ -220,10 +233,11 @@ export class VsilConnectElement extends DraftPart {
               ac.signal.aborted ||
               activeFile() !== requestedFile
             ) {
-              return;
+              return false;
             }
             setData(this, 'error', null);
             fill(entries);
+            return true;
           },
           (error: unknown) => {
             if (
@@ -232,21 +246,24 @@ export class VsilConnectElement extends DraftPart {
               ac.signal.aborted ||
               activeFile() !== requestedFile
             ) {
-              return;
+              return false;
             }
             setData(this, 'error', codeOf(error));
             listNotes = [messageOf(error)];
             sayNotes();
+            return false;
           },
         )
         .finally(() => {
-          if (seq === listSeq && listing === current) {
-            listing = null;
-            if (listAbort === ac) listAbort = null;
+          if (listing === current) listing = null;
+          if (listAbort === ac) listAbort = null;
+          if (seq === listSeq && listing === null) {
             select.removeAttribute('aria-busy');
           }
         });
-      listing = current;
+      if (alive() && seq === listSeq && !ac.signal.aborted && activeFile() === requestedFile) {
+        listing = current;
+      }
       return current;
     };
 
@@ -255,6 +272,17 @@ export class VsilConnectElement extends DraftPart {
       select.replaceChildren(new Option(noneText(), 'none'));
       written = null;
       listNotes = [];
+      offeredTargets.clear();
+      ambiguousValues.clear();
+      for (const entry of entries) {
+        if ('error' in entry) continue;
+        if (offeredTargets.has(entry.value)) {
+          ambiguousValues.add(entry.value);
+          offeredTargets.delete(entry.value);
+        } else if (!ambiguousValues.has(entry.value)) {
+          offeredTargets.set(entry.value, entry);
+        }
+      }
       let group = null as HTMLOptGroupElement | null;
       for (const entry of entries) {
         if ('error' in entry) {
@@ -267,17 +295,15 @@ export class VsilConnectElement extends DraftPart {
           select.append(group);
         }
         const option = new Option(targetText(entry), entry.value);
-        option.disabled = !entry.usable;
+        const missingXlIdentity = entry.backend === 'xl' && !entry.xl;
+        option.disabled = !entry.usable || missingXlIdentity || ambiguousValues.has(entry.value);
         group.append(option);
       }
-      // A choice that the new list cannot take goes back to none, and says so: the run is not connected to what was
-      // not listed.
+      // Reconcile existing choice without ever auto-backfilling or silently swapping a Vector XL pin.
       const value = chosen();
-      const offered = entries.find((e): e is ConnectTarget => !('error' in e) && e.value === value);
-      if (value !== 'none' && !offered?.usable) {
-        reverted = offered
-          ? `'${value}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: back to SIL Kit only`
-          : `'${value}' is not in the list of this computer: back to SIL Kit only`;
+      const decision = reconcileConnectChoice(value, pinnedExpectXl(), entries);
+      if (decision.action === 'revert') {
+        reverted = decision.reason;
         setData(this, 'reverted', value);
         sayNotes();
         write('none');
@@ -333,8 +359,18 @@ export class VsilConnectElement extends DraftPart {
           // has opened the choice, list again once, and check again if the choice is still there.
           if (codeOf(error) !== 'target-not-listed' || !opened || relisted) return;
           relisted = true;
-          void list().then(() => {
-            if (alive() && asked === checks && chosen() !== 'none') check();
+          const retry = list();
+          const retrySeq = listSeq;
+          void retry.then((listed) => {
+            if (
+              listed &&
+              alive() &&
+              asked === checks &&
+              listSeq === retrySeq &&
+              chosen() !== 'none'
+            ) {
+              check();
+            }
           });
         },
       );
@@ -355,30 +391,37 @@ export class VsilConnectElement extends DraftPart {
       closedKeyListed = false;
     };
 
-    /** Resets local DOM options/notes/findings and aborts in-flight requests when the draft's file changes. */
-    const resetUiForFileChange = (nextFile: string | null) => {
-      observedFile = nextFile;
+    /** Invalidates cached candidates, DOM options, and in-flight requests while preserving any draft choice. */
+    const invalidateList = () => {
       listSeq++;
       listing = null;
       select.removeAttribute('aria-busy');
       opened = false;
       relisted = false;
+      offeredTargets.clear();
+      ambiguousValues.clear();
       resetOpenSession();
-      clearTimeout(timer);
       checks++;
-      checked = null;
       select.replaceChildren(new Option(noneText(), 'none'));
       written = null;
       listNotes = [];
-      reverted = null;
-      setData(this, 'reverted', null);
       setData(this, 'error', null);
       sayNotes();
-      findings.replaceChildren();
       show();
       // Abort in-flight list and check after resetting local state.
       abortList();
       stopAsking();
+    };
+
+    /** Resets local DOM options/notes/findings and aborts in-flight requests when the draft's file changes. */
+    const resetUiForFileChange = (nextFile: string | null) => {
+      observedFile = nextFile;
+      clearTimeout(timer);
+      checked = null;
+      reverted = null;
+      setData(this, 'reverted', null);
+      findings.replaceChildren();
+      invalidateList();
     };
 
     const sync = () => {
@@ -497,12 +540,45 @@ export class VsilConnectElement extends DraftPart {
     });
     select.addEventListener('change', () => {
       if (!alive()) return;
+      const value = select.value;
+      const ambiguous = ambiguousValues.has(value);
+      const offered = ambiguous ? undefined : offeredTargets.get(value);
+      const picked = selectConnectChoice(value, offered, { ambiguous });
+      if ('revert' in picked) {
+        reverted = picked.revert;
+        setData(this, 'reverted', value);
+        relisted = false;
+        sayNotes();
+        write('none');
+        if (alive()) show();
+        return;
+      }
       reverted = null;
       setData(this, 'reverted', null);
       relisted = false;
       sayNotes();
-      write(select.value);
+      write(picked.target, picked.expect_xl);
     });
+
+    // On disconnect/reconnect or server restart, invalidate cached candidates, DOM options, and
+    // in-flight listing requests without clearing or auto-backfilling any pinned draft choice.
+    const initialStatus = client.status.get();
+    let linkCursor = {
+      link: initialStatus.link,
+      instance: initialStatus.target?.instance ?? null,
+      initialConnecting: initialStatus.link === 'connecting',
+    };
+    this.own(
+      client.status.subscribe((status) => {
+        if (!alive()) return;
+        const step = stepConnectLink(linkCursor, {
+          link: status.link,
+          instance: status.target?.instance ?? null,
+        });
+        linkCursor = step.cursor;
+        if (step.invalidate) invalidateList();
+      }),
+    );
 
     this.own(draft.subscribe(sync));
     this.own(
@@ -520,6 +596,8 @@ export class VsilConnectElement extends DraftPart {
       checks++;
       listSeq++;
       listing = null;
+      offeredTargets.clear();
+      ambiguousValues.clear();
       select.removeAttribute('aria-busy');
       setData(this, 'network', null);
       setData(this, 'chosen', null);

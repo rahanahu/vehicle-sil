@@ -16,6 +16,8 @@
 // the server ever reaches a controller that has gone.
 #include "run_control_server.hpp"
 
+#include "usecases/peer_start_available.hpp"
+
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/can_log/j1939_messages.hpp"
 #include "vehicle_sil/control/hub.hpp"
@@ -711,6 +713,27 @@ public:
         }
         PeerControlStartRequest lreq;
         lreq.peer = req.peer;
+        if (req.local_definition)
+        {
+            if (!ctx.local_peer_authorized || !req.peer.empty())
+            {
+                throw control_grpc::PermissionDenied("not-authorized", "cannot start a local peer definition");
+            }
+            const auto& local = *req.local_definition;
+            if (!process::path_from_utf8(local.resolved_path).is_absolute())
+            {
+                throw std::invalid_argument("a local peer definition requires an absolute resolved path");
+            }
+            lreq.peer = local.peer;
+            auto& approved = lreq.approved_definition.emplace();
+            approved.authorized = ctx.local_peer_authorized;
+            approved.resolved_path = local.resolved_path;
+            approved.sha256 = local.sha256;
+            for (const auto& a : local.assignments)
+            {
+                approved.assignments.push_back({a.executable_port, a.simulation_bus});
+            }
+        }
         lreq.initial_inputs.reserve(req.initial_inputs.size());
         for (const auto& input : req.initial_inputs)
         {
@@ -820,6 +843,9 @@ public:
         if (peer_control_)
         {
             o.peer_control = std::make_shared<LaunchPeerControl>(peer_control_);
+            o.local_peer_start_available = [ops = peer_control_] {
+                return detail::local_peer_start_available(*ops);
+            };
         }
         server_ = std::make_unique<control_grpc::ControlServer>(std::move(o));
         runner::ControlServerInfo info;
@@ -933,6 +959,7 @@ control_grpc::ServerOptions read_control_options(const ControlHost& asked)
     // run that names it cannot act on this one, and with serve every call must name it.
     options.run = asked.run_id;
     options.run_required = asked.run_id_required;
+    options.gui_operator = asked.gui_operator;
     if (asked.tls_cert.empty() != asked.tls_key.empty())
     {
         throw Refused("--control-tls-cert and --control-tls-key go together: TLS needs the certificate chain and "

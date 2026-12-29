@@ -127,6 +127,8 @@ struct ControlHost
     std::string run_id{};
     /// Every call but Ping must carry `run_id` (serve). false: a call without it is taken (run).
     bool run_id_required = false;
+    /// The GUI Operator designated for local peer definitions in this run. Empty disables access.
+    std::string gui_operator{};
 };
 
 /// What the caller that starts the launcher decides: where things are and how long they may take.

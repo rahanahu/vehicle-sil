@@ -920,7 +920,43 @@ inline void to_proto(const control_grpc::CanJ1939MessageDetailResult& in, v1::Ge
 inline bool from_proto(const v1::StartPeerRequest& in, control_grpc::StartPeerRequest& out,
                        std::size_t max_initial_inputs, std::size_t max_string_bytes, std::string* error = nullptr)
 {
-    if (in.peer().empty())
+    out.local_definition.reset();
+    if (in.has_local_definition())
+    {
+        const auto& local = in.local_definition();
+        const auto valid_name = [max_string_bytes](const std::string& name) {
+            return !name.empty() && name.size() <= max_string_bytes && name.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+        };
+        if (!in.peer().empty() || !valid_name(local.peer()) || local.resolved_path().empty() ||
+            local.resolved_path().find('\0') != std::string::npos || local.sha256().size() != 64 ||
+            local.sha256().find_first_not_of("0123456789abcdef") != std::string::npos || local.assignments().empty())
+        {
+            if (error != nullptr)
+            {
+                *error = "a local peer requires an empty registered name, a target, path, SHA-256 and bus assignments";
+            }
+            return false;
+        }
+        auto& target = out.local_definition.emplace();
+        target.peer = local.peer();
+        target.resolved_path = local.resolved_path();
+        target.sha256 = local.sha256();
+        std::set<std::string_view> ports;
+        for (const auto& assignment : local.assignments())
+        {
+            if (!valid_name(assignment.executable_port()) || !valid_name(assignment.simulation_bus()) ||
+                !ports.insert(assignment.executable_port()).second)
+            {
+                if (error != nullptr)
+                {
+                    *error = "a local peer requires distinct ports and named buses";
+                }
+                return false;
+            }
+            target.assignments.push_back({assignment.executable_port(), assignment.simulation_bus()});
+        }
+    }
+    else if (in.peer().empty())
     {
         if (error != nullptr)
         {

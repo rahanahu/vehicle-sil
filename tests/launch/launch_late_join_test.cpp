@@ -8,6 +8,7 @@
 #include "failure_trace.hpp"
 #include "launch_late_join_support.hpp"
 #include "time_commands_internal.hpp"
+#include "usecases/sha256.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 
 namespace {
@@ -463,6 +464,170 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                                                                              const fs::path& dir)
 {
     std::error_code ec;
+
+    // A diagnostic that was never listed in the vehicle must not borrow a standby slot.
+    for (const bool fail_after_join : {false, true})
+    {
+        const TempDir sub_dir(dir, fail_after_join ? "failed_diagnostic" : "attach_diagnostic");
+        const fs::path& sub = sub_dir.path;
+        write_file_atomic(sub / "B.behaviour", "pid\ntalk CAN0\nhear-count CAN0\nstep-variables\ndiagnostic-reply CAN0\n");
+        const auto crash = sub / "crash_diag.go";
+        write_file_atomic(sub / "Diag.behaviour",
+                          "pid\ntalk Port\nhear-count Port\nstep-variables\ndiagnostic-query Port\nexit-on-file " +
+                              process::shown_path(crash) + " 42\n");
+        write_sim_yaml(sub, ecu, {{"B"}}, {"CAN0"});
+        const CheckedOccupants checked = check_sim_occupants(sub);
+        const auto& fixed = checked.config;
+        const auto occ = occupants_of(fixed, checked.results, {"B"});
+        const fs::path path = sub / "peer.yaml";
+        const std::string yaml = "vehicle_sil_peer: 1\nname: Diag\ncommand: [" + yaml_quote(process::shown_path(ecu)) + "]\n";
+        write_file_atomic(path, yaml);
+        auto asked = sim_of(sub);
+        asked.host.timeline = process::shown_path(sub / "diagnostic.timeline.json");
+        asked.intent.record_events = true;
+        // The test ECUs emit no events. Record B across both joins so the timeline
+        // has an observed end and keeps first steps within the recorded interval.
+        asked.intent.record = {"B.step_count"};
+        std::vector<SimTime> first_steps;
+        struct Endpoint final : launch::ControlEndpoint
+        {
+            std::shared_ptr<launch::PeerControlOps> ops;
+            void set_peer_control(std::shared_ptr<launch::PeerControlOps> value) override { ops = std::move(value); }
+            runner::ControlServerInfo start(std::shared_ptr<control::Hub>) override { return {"inproc://test"}; }
+            void end() override {}
+        } endpoint;
+        const auto run = [&](runner::RunObservers& observers, launch::RunLent& lent) {
+            lent.control_endpoint = &endpoint;
+            return launch::run_file(asked, observers, lent);
+        };
+        const auto report = run_with_driver(false, /*control_server=*/true, run, [&](DriverContext& dctx) {
+            const auto h = dctx.hub_latch.wait();
+            require(endpoint.ops != nullptr, "missing peer control endpoint");
+            eventually([&] { return try_int_value(*h, "B", "step_count").value_or(0) >= 3; }, "vehicle steps");
+            const auto b = connected_peer_of(*h, "B");
+            const long pid = read_pid_file(sub / "B.pid");
+            launch::detail::IndividualStartRequest req;
+            req.current_run_id = req.expected_run_id = "run-1";
+            req.run_config = &fixed;
+            req.run_participant_base = sub;
+            req.occupants = occ;
+            req.unregistered_peer_path = launch::detail::canonical_inputs_path(fs::canonical(path));
+            req.expected_peer_resolved_path = req.unregistered_peer_path;
+            req.expected_peer_sha256 = launch::detail::sha256_hex(yaml);
+            req.explicit_assignments = {{"Port", "CAN0"}};
+            req.describe_timeout = scaled_timeout(15s);
+            auto prepare = [&] {
+                auto prep = launch::detail::prepare_mid_run_individual_start(req);
+                require(prep.ready(), "diagnostic preparation failed: " + format_findings(prep.findings));
+                return make_runner_start_req(std::move(*prep.prepared), fixed, sub, occ);
+            };
+            auto refused = prepare();
+            refused.before_spawn = [] { return runner::PeerStartRevalidation{.ok = false}; };
+            const auto denied = sync_peer_start(dctx.controls, std::move(refused));
+            require(denied.decision && denied.decision->rejection == runner::PeerStartRejection::RevalidationFailed,
+                    "failed revalidation should leave no slot");
+            launch::PeerControlStartRequest start{"Diag", {}};
+            start.approved_definition = launch::PeerControlStartRequest::ApprovedDefinition{
+                req.unregistered_peer_path, *req.expected_peer_sha256, req.explicit_assignments, true};
+            const auto submit = [&] {
+                return endpoint.ops->start_peer(start, {.deadline = std::chrono::steady_clock::now() + scaled_timeout(30s)});
+            };
+            const auto attach = [&](std::int64_t query_id) {
+                const auto heard = int_value_of(*h, "B", "heard_frames");
+                start.initial_inputs = {control::Write{"query_id", query_id}};
+                const auto join_result = submit();
+                require(join_result.status == launch::PeerControlStatus::Ok, "failed to attach diagnostic: " + join_result.message);
+                eventually([&] {
+                    return try_int_value(*h, "Diag", "heard_frames").value_or(0) >= 2 &&
+                           int_value_of(*h, "B", "heard_frames") > heard;
+                }, "bidirectional traffic on selected CAN");
+                eventually([&] {
+                    return int_value_of(*h, "B", "received_query") == query_id &&
+                           (int_value_of(*h, "Diag", "fault_count") >= 0 || int_value_of(*h, "Diag", "timed_out") == 1);
+                }, "delivery of query and terminal diagnostic outcome");
+                require(int_value_of(*h, "B", "queries") == query_id, "missing or duplicate diagnostic request");
+                const auto peer = connected_peer_of(*h, "Diag");
+                require(join_result.peer == peer.participant && join_result.connection_id == peer.connection_id &&
+                            join_result.incarnation == peer.incarnation, "peer control returned a different diagnostic");
+                require(peer.generation == first_steps.size() + 1 && peer.first_step && *peer.first_step > SimTime{} &&
+                            peer.first_step_origin == control::FirstStepOrigin::Unknown,
+                        "missing diagnostic late-join generation or observed first step");
+                first_steps.push_back(*peer.first_step);
+                return peer;
+            };
+            const auto stop = [&](const control::PeerInfo& peer) {
+                const auto stop_result = sync_peer_stop(dctx.controls, "Diag", peer.connection_id, peer.incarnation);
+                require(stop_result.outcome && stop_result.outcome->completion == runner::PeerStopCompletion::Stopped,
+                        "failed to stop diagnostic");
+                require(peer_healthy(*h, b, pid) && !dctx.controls.state().paused, "vehicle interrupted");
+            };
+            const auto first = attach(1);
+            require(int_value_of(*h, "Diag", "fault_count") == 0 && int_value_of(*h, "Diag", "timed_out") == 0,
+                    "matching response must explicitly report zero faults");
+            if (fail_after_join)
+            {
+                write_file_atomic(crash, "crash\n");
+                eventually([&] {
+                    const auto info = find_peer_info(*h, "Diag");
+                    return !info || !info->connected;
+                }, "diagnostic exited after joining");
+                return;
+            }
+            stop(first);
+            write_file_atomic(path, yaml + "# changed\n");
+            req.expected_peer_sha256 = launch::detail::sha256_hex(yaml + "# changed\n");
+            const auto changed = sync_peer_start(dctx.controls, prepare());
+            require(changed.decision && changed.decision->rejection == runner::PeerStartRejection::RevalidationFailed,
+                    "stale preparation must not replace an accepted definition");
+            start.approved_definition->sha256 = *req.expected_peer_sha256;
+            require(submit().reason == "peer-version-mismatch", "replacement definition must be refused");
+            start.approved_definition->sha256 = launch::detail::sha256_hex(yaml);
+            // The approved origin remains usable even though the file changed after acceptance.
+            const auto second = attach(2);
+            require(int_value_of(*h, "Diag", "stale_replies") == 1 && int_value_of(*h, "Diag", "timed_out") == 1 &&
+                        int_value_of(*h, "Diag", "fault_count") == -1,
+                    "an unanswered query with only the previous reply must leave the fault count unknown");
+            require(second.incarnation != first.incarnation && second.connection_id > first.connection_id,
+                    "diagnostic restart must create a new instance");
+            const auto stale = sync_peer_stop(dctx.controls, "Diag", first.connection_id, first.incarnation);
+            require(stale.decision && stale.decision->rejection == runner::PeerStopRejection::ConnectionMismatch,
+                    "stale stop targeted the replacement diagnostic");
+            stop(second);
+            dctx.stop();
+        });
+        if (fail_after_join)
+        {
+            require(!report.ok() && report.run && report.run->end.failed_participant == "Diag",
+                    "an unexpected exit must be attributed to the added diagnostic");
+            require(confirmations(report, "Diag") == std::vector<std::string>{started, "Runner: ECU failure confirmed"},
+                    "the added diagnostic's failure must reach the recording");
+            continue;
+        }
+        require(report.ok(), "attach diagnostic run failed: " + report.message());
+        require(report.run && report.run->participants.size() == 2 && fixed.participants.size() == 1,
+                "retries must reuse one runtime slot without changing the vehicle");
+        const auto& diag = report.run->participants.back();
+        require(diag.name == "Diag" && diag.required && !diag.log.empty(), "missing diagnostic result or log");
+        require(diag.observed_samples > 0 && report.run->scenario.timeline_record, "diagnostic samples missing");
+        const auto& record = *report.run->scenario.timeline_record;
+        require(record.series().size() == 1 && record.series().front().gaps.empty() &&
+                    record.series().front().first_sample &&
+                    record.series().front().first_sample < first_steps.front() &&
+                    record.series().front().last_sample > first_steps.back(),
+                "vehicle recording did not span both diagnostic generations");
+        std::vector<std::uint64_t> generations;
+        for (const auto& peer : record.peer_generations())
+        {
+            if (peer.participant == "Diag")
+            {
+                require(generations.size() < first_steps.size() && peer.first_step == first_steps[generations.size()] &&
+                            peer.first_step_origin == "unknown",
+                        "diagnostic generation differs from the observed first step");
+                generations.push_back(peer.generation);
+            }
+        }
+        require(generations == std::vector<std::uint64_t>{1, 2}, "diagnostic generations lost or mixed");
+    }
 
     // (a) Defined standby (enabled: false) ECU mid-run late-join.
     {

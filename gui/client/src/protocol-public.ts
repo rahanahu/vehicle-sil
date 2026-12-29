@@ -246,6 +246,7 @@ export type {
   RunStartCondition,
   RunTiming,
   RunTraffic,
+  XlExpectation,
   RuntimeMode,
   RuntimeState,
   RuntimeStatus,

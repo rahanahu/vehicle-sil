@@ -63,6 +63,17 @@ std::chrono::milliseconds time_of(Call call)
 
 } // namespace
 
+TEST_CASE(serve_hello_lists_only_features_of_this_process)
+{
+    Sink sink;
+    auto& events = sink.start();
+    constexpr std::array<std::string_view, 2> features{"gui-operator-v1", "expect-xl-v1"};
+    events.hello(42, "sim.yaml", {"serve", "--once", "sim.yaml"}, "0123456789abcdef", features);
+    CHECK(events.wait_written(vehicle_sil::test::scaled_timeout(10s)));
+    CHECK(sink.text().find(R"("launcher":"0123456789abcdef","features":["gui-operator-v1","expect-xl-v1"])") !=
+          std::string::npos);
+}
+
 TEST_CASE(each_event_is_one_line_with_event_seq_and_t_ms_first)
 {
     Sink sink;

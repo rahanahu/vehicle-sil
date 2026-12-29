@@ -769,7 +769,7 @@ namespace {
 
 /// The members of "hello".
 std::string hello_members(long pid, const std::string& file, const std::vector<std::string>& arguments,
-                          const std::string& launcher)
+                          const std::string& launcher, std::span<const std::string_view> features)
 {
     return object([&](Writer& w) {
         w.integer("vehicle_sil_events", kEventsFormat);
@@ -783,6 +783,15 @@ std::string hello_members(long pid, const std::string& file, const std::vector<s
         }
         w.end_array();
         w.string("launcher", launcher);
+        if (!features.empty())
+        {
+            w.begin_array("features");
+            for (const auto feature : features)
+            {
+                w.string({}, feature);
+            }
+            w.end_array();
+        }
     });
 }
 
@@ -834,9 +843,9 @@ void write_command_members(Writer& w, const runner::Command& command, std::strin
 } // namespace
 
 void EventStream::hello(long pid, const std::string& file, const std::vector<std::string>& arguments,
-                        const std::string& launcher)
+                        const std::string& launcher, std::span<const std::string_view> features)
 {
-    emit("hello", hello_members(pid, file, arguments, launcher));
+    emit("hello", hello_members(pid, file, arguments, launcher, features));
 }
 
 void EventStream::refused(const runner::Command& command, std::string_view source, const std::optional<std::string>& asked_run)

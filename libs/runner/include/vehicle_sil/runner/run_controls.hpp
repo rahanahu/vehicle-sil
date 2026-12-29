@@ -7,6 +7,7 @@
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/config/detail/individual_start.hpp"
 #include "vehicle_sil/control/agent.hpp"
 #include "vehicle_sil/control/connection_id.hpp"
 #include "vehicle_sil/control/variable_map.hpp"
@@ -288,10 +289,11 @@ struct PeerStartOutcome
     std::string detail{};
 };
 
-/// Internal mid-run individual peer-start request for a Run-defined standby or reaped ECU slot.
+/// Internal mid-run individual peer-start request for a defined ECU or an approved diagnostic.
 struct PeerStartRequest
 {
     std::string participant{};
+    std::optional<config::detail::UnregisteredPeerOrigin> unregistered_origin{};
     std::optional<config::ParticipantConfig> effective_participant{};
     std::optional<config::ParticipantResult> result{};
     std::string working_directory{};
@@ -505,6 +507,9 @@ public:
     /// intake once global stop/end arrives. Never holds the intake lock during callbacks. Thread safe.
     PeerStartIntake request_peer_start(PeerStartRequest request);
 
+    /// Read-only indication for discovery. Does not reserve the operation or check a target.
+    [[nodiscard]] bool peer_start_available();
+
     /// True while a single individual peer start or stop operation is pending or in flight.
     /// Lock-free atomic snapshot for fast pre-check before expensive preparation work.
     [[nodiscard]] bool peer_op_busy() const noexcept
@@ -514,6 +519,8 @@ public:
 
 private:
     friend struct detail::RunControlsAccess;
+    /// Shared by discovery and admission under TimeCommands' mutex.
+    [[nodiscard]] PeerStartIntake check_peer_start(const TimeFacts& facts) const;
     /// The state of `facts`, the phase, the pacing and the stop requests, without `rev`. Under
     /// TimeCommands' mutex.
     [[nodiscard]] RunState compose(const TimeFacts& facts) const;

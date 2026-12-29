@@ -257,6 +257,10 @@ def validate_events_v4_event(ev: dict) -> None:
         envelope.add("t_ms")
     kind = ev["event"]
     if kind == "hello":
+        if "features" in ev:
+            features = ev["features"]
+            assert isinstance(features, list) and all(isinstance(f, str) and f for f in features), ev
+            envelope.add("features")
         assert set(ev.keys()) == envelope | {
             "vehicle_sil_events", "vehicle_sil", "pid", "file", "arguments", "launcher",
         }, ev
@@ -527,6 +531,8 @@ class FakeRuntime:
             await self.start_gate.wait()
         if self.start_error is not None:
             raise self.start_error
+        if spec.on_run_write is not None:
+            spec.on_run_write()
         self._next_pid += 1
         run = FakeRun(spec, pid=self._next_pid, on_done=self._active.discard)
         self.runs.append(run)

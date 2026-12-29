@@ -91,6 +91,7 @@ void Serve::command(const ServeCommand& line)
         submission.timeline = line.timeline;
         submission.initial_peer = line.peer;
         submission.initial_inputs = line.initial_inputs;
+        submission.gui_operator = line.gui_operator;
         submission.command_id = command.id;
         submission.source = "stdin";
         static_cast<void>(runtime_->start_run(std::move(submission)));

@@ -4661,6 +4661,118 @@
     "widgetStagingHint": {
       "source": "実行開始時の Step 0 に適用するパラメーター値を予約できます",
       "target": "Edit to stage a Step-0 parameter value for the next run"
+    },
+    "5868193341784735256": {
+      "source": "拒否",
+      "target": "Refused"
+    },
+    "4475786652966552570": {
+      "source": "送達不明。対象を確認してください。",
+      "target": "Delivery unknown. Check the targets."
+    },
+    "6241572117839803298": {
+      "source": "停止失敗",
+      "target": "Stop failed"
+    },
+    "5264200582065545735": {
+      "source": "送達不明",
+      "target": "Delivery unknown"
+    },
+    "4710120658470063568": {
+      "source": "回収済み",
+      "target": "Reaped"
+    },
+    "8028361843029079269": {
+      "source": "未回収",
+      "target": "Awaiting cleanup"
+    },
+    "1854210231870003320": {
+      "source": "対象なし",
+      "target": "No targets"
+    },
+    "4301590174407655185": {
+      "source": " 直結診断（Vector XL） ",
+      "target": " Direct diagnostics (Vector XL) "
+    },
+    "8764812382638338443": {
+      "source": "車両なしで診断",
+      "target": "Diagnose without a vehicle"
+    },
+    "1813413660050627829": {
+      "source": " 候補を更新 ",
+      "target": " Refresh candidates "
+    },
+    "2743234650732342228": {
+      "source": "準備",
+      "target": "Prepare"
+    },
+    "5321885880405663783": {
+      "source": "接続先を選ぶと診断を開始し、CAN フレームを送信します。",
+      "target": "Selecting a channel starts diagnostics and transmits CAN frames."
+    },
+    "5737030447453027166": {
+      "source": "別プロセスと共有",
+      "target": "Shared with another process"
+    },
+    "8021714781999291805": {
+      "source": "使用中",
+      "target": "In use"
+    },
+    "367060011740915067": {
+      "source": "選択できる機器がありません。",
+      "target": "No devices are available."
+    },
+    "5601254587589034652": {
+      "source": "取消",
+      "target": "Cancel"
+    },
+    "6159919611879042697": {
+      "source": "直結の状態を取得できません。表示を更新してください。",
+      "target": "Direct diagnostic status unavailable. Refresh the list."
+    },
+    "5825235600460632047": {
+      "source": "同じ仮想バス上で応答が重複する可能性があります。",
+      "target": "Diagnostics on the same virtual bus may receive the same response."
+    },
+    "525802720144883205": {
+      "source": "停止対象",
+      "target": "Stop targets"
+    },
+    "2456473707280449430": {
+      "source": " 全停止 ",
+      "target": " Stop all "
+    },
+    "5556986776100704862": {
+      "source": "直結",
+      "target": "Direct"
+    },
+    "4773527295342518668": {
+      "source": "許可された候補がありません。",
+      "target": "No approved candidates."
+    },
+    "3963057097585165779": {
+      "source": "候補を取得できません。",
+      "target": "Could not load candidates."
+    },
+    "7252002047913064729": {
+      "source": "準備中",
+      "target": "Preparing"
+    },
+    "7112485787729610337": {
+      "source": "起動中",
+      "target": "Starting"
+    },
+    "6974721076775107527": {
+      "source": "起動を確認しました。",
+      "target": "Startup confirmed."
+    },
+    "1888306076228869298": {
+      "source": "停止要求を受理",
+      "target": "Stop request accepted"
+    },
+    "3759965007855499397": {
+      "source": "Run",
+      "target": "Run"
     }
   }
 }

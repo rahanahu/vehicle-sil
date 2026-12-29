@@ -4,7 +4,15 @@
 // launcher's and the bridges', and whether a target can be used is the launcher's `usable`.
 import type { GuiClient } from './client';
 import type { CheckResult, Connections, ServerMessage } from './protocol';
-import type { ConnectEntry, Outside } from './front-types';
+import type {
+  ConnectEntry,
+  ConnectTarget,
+  Link,
+  Outside,
+  XlChannelIdentity,
+  XlExpectation,
+  XlTargetKind,
+} from './front-types';
 import { sameData } from './front-compose';
 import { isRunActive } from './session-state';
 import { ErrorSink, Readable, Writable, derived } from './values';
@@ -12,6 +20,92 @@ import { ErrorSink, Readable, Writable, derived } from './values';
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
+/** Largest unsigned 32-bit integer accepted in `expect_xl` 4-tuples. */
+export const XL_UINT32_MAX = 4_294_967_295;
+
+const XL_TARGET_RE = /^(virtual|physical):([1-9]\d*)$/;
+
+/** True when `value` is a strict unsigned 32-bit JavaScript integer (`0..4294967295`). */
+export function isXlUint32(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= XL_UINT32_MAX
+  );
+}
+
+/** Parses a Vector XL target string (`virtual:1..64` or `physical:1..64`), or returns `null`. */
+export function parseXlTargetValue(
+  value: unknown,
+): { readonly target: XlTargetKind; readonly number: number } | null {
+  if (typeof value !== 'string') return null;
+  const match = XL_TARGET_RE.exec(value);
+  if (!match) return null;
+  const number = Number(match[2]);
+  if (!Number.isInteger(number) || number < 1 || number > 64) return null;
+  return { target: match[1] as XlTargetKind, number };
+}
+
+/** Validates a `[hw_type, hw_index, serial, hw_channel]` uint32 4-tuple and returns a frozen copy, or `null`. */
+export function validateXlExpectation(value: unknown): XlExpectation | null {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const [hwType, hwIndex, serial, hwChannel] = value as unknown[];
+  if (
+    !isXlUint32(hwType) ||
+    !isXlUint32(hwIndex) ||
+    !isXlUint32(serial) ||
+    !isXlUint32(hwChannel)
+  ) {
+    return null;
+  }
+  return Object.freeze([hwType, hwIndex, serial, hwChannel] as const);
+}
+
+/** Strict element-wise equality between two Vector XL 4-tuples. */
+export function sameXlExpectation(a: XlExpectation, b: XlExpectation): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+function parseXlNetworkIdentities(
+  list: Record<string, unknown>,
+  rawTargets: readonly unknown[],
+): ReadonlyMap<string, XlChannelIdentity> | null {
+  if (list['vehicle_sil_targets'] !== 1 || text(list['tool']) !== 'vehicle_sil_vector_xl_bridge') {
+    return null;
+  }
+  const byValue = new Map<string, XlChannelIdentity>();
+  const seenKeys = new Set<string>();
+  for (const target of rawTargets) {
+    if (!isObject(target) || typeof target['usable'] !== 'boolean') return null;
+    if (!target['usable']) continue;
+    const value = text(target['value']);
+    const can = target['can'];
+    if (value === null || !isObject(can)) return null;
+    const kind = can['target'];
+    const num = can['number'];
+    if (
+      (kind !== 'virtual' && kind !== 'physical') ||
+      typeof num !== 'number' ||
+      !Number.isInteger(num) ||
+      num < 1 ||
+      num > 64
+    ) {
+      return null;
+    }
+    if (value !== `${kind}:${num}`) return null;
+    const expectXl = validateXlExpectation([
+      can['hw_type'],
+      can['hw_index'],
+      can['serial'],
+      can['hw_channel'],
+    ]);
+    if (expectXl === null) return null;
+    const key = expectXl.join(':');
+    if (byValue.has(value) || seenKeys.has(key)) return null;
+    seenKeys.add(key);
+    byValue.set(value, Object.freeze({ target: kind, number: num, expect_xl: expectXl }));
+  }
+  return byValue;
+}
 
 /**
  * The entries of every backend of the answer, in its order: the targets of a backend that listed, and one entry with
@@ -25,17 +119,24 @@ export function entriesOf(answer: Connections): ConnectEntry[] {
     if (!isObject(network) || !isObject(network['list'])) continue; // a LIN network has no list
     const list = network['list'];
     const backend = text(list['backend']) ?? text(network['backend']);
-    for (const target of Array.isArray(list['targets']) ? list['targets'] : []) {
+    const kind = text(network['kind']);
+    const rawTargets = Array.isArray(list['targets']) ? list['targets'] : [];
+    const xlIdentities =
+      kind === 'can' && backend === 'xl' ? parseXlNetworkIdentities(list, rawTargets) : null;
+    for (const target of rawTargets) {
       if (!isObject(target)) continue;
       const value = text(target['value']);
       if (value === null) continue;
+      const usable = target['usable'] === true;
+      const xl = usable && xlIdentities !== null ? xlIdentities.get(value) : undefined;
       entries.push({
         backend,
         value,
         label: text(target['label']) ?? value,
         detail: text(target['detail']) ?? '',
-        usable: target['usable'] === true,
+        usable,
         reason: text(target['reason']),
+        ...(xl !== undefined ? { xl } : {}),
       });
     }
     if (isObject(list['error'])) {
@@ -49,6 +150,144 @@ export function entriesOf(answer: Connections): ConnectEntry[] {
     }
   }
   return entries;
+}
+
+/** Result of reconciling a current draft connect choice against a fresh candidate listing. */
+export type ConnectReconcileDecision =
+  { readonly action: 'keep' } | { readonly action: 'revert'; readonly reason: string };
+
+/**
+ * Checks whether an existing `(chosen, pinned)` selection remains valid under fresh `entries`.
+ * Never auto-backfills or updates `expect_xl` to a newer channel: any unknown, ambiguous, missing-pin,
+ * backend-switched, or changed Vector XL channel reverts to `'none'` for explicit re-selection.
+ */
+export function reconcileConnectChoice(
+  chosen: string,
+  pinned: XlExpectation | null,
+  entries: readonly ConnectEntry[],
+): ConnectReconcileDecision {
+  if (chosen === 'none' || chosen === '') return { action: 'keep' };
+  const matches = entries.filter((e): e is ConnectTarget => !('error' in e) && e.value === chosen);
+  if (matches.length === 0) {
+    return {
+      action: 'revert',
+      reason: `'${chosen}' is not in the list of this computer: back to SIL Kit only`,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      action: 'revert',
+      reason: `'${chosen}' is ambiguous in the list of this computer: back to SIL Kit only`,
+    };
+  }
+  const offered = matches[0]!;
+  if (!offered.usable) {
+    return {
+      action: 'revert',
+      reason: `'${chosen}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: back to SIL Kit only`,
+    };
+  }
+  if (offered.backend === 'xl') {
+    if (!offered.xl || offered.value !== `${offered.xl.target}:${offered.xl.number}`) {
+      return {
+        action: 'revert',
+        reason: `'${chosen}' has no verified Vector XL channel identity: back to SIL Kit only`,
+      };
+    }
+    if (pinned === null) {
+      return {
+        action: 'revert',
+        reason: `'${chosen}' requires explicit Vector XL channel selection: back to SIL Kit only`,
+      };
+    }
+    if (!sameXlExpectation(pinned, offered.xl.expect_xl)) {
+      return {
+        action: 'revert',
+        reason: `'${chosen}' changed to a different Vector XL channel: back to SIL Kit only`,
+      };
+    }
+    return { action: 'keep' };
+  }
+  if (pinned !== null) {
+    return {
+      action: 'revert',
+      reason: `'${chosen}' is no longer a Vector XL channel: back to SIL Kit only`,
+    };
+  }
+  return { action: 'keep' };
+}
+
+/** Result of an explicit operator selection from a rendered `<vsil-connect>` dropdown. */
+export type ExplicitConnectSelection =
+  | { readonly target: string; readonly expect_xl: XlExpectation | null }
+  | { readonly revert: string };
+
+/**
+ * Resolves an explicit operator choice against the rendered `offered` entry.
+ * Unlisted, ambiguous, or unusable targets revert to `'none'` without committing an unpinned selection.
+ * Vector XL targets require a verified `entry.xl` 4-tuple; non-XL targets clear any prior `expect_xl`.
+ */
+export function selectConnectChoice(
+  value: string,
+  offered: ConnectTarget | undefined,
+  options?: { readonly ambiguous?: boolean | undefined },
+): ExplicitConnectSelection {
+  if (value === 'none' || value === '') return { target: 'none', expect_xl: null };
+  if (options?.ambiguous === true) {
+    return {
+      revert: `'${value}' is ambiguous in the list of this computer: back to SIL Kit only`,
+    };
+  }
+  if (!offered || offered.value !== value) {
+    return {
+      revert: `'${value}' is not in the list of this computer: back to SIL Kit only`,
+    };
+  }
+  if (!offered.usable) {
+    return {
+      revert: `'${value}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: back to SIL Kit only`,
+    };
+  }
+  if (offered.backend === 'xl') {
+    if (!offered.xl || offered.value !== `${offered.xl.target}:${offered.xl.number}`) {
+      return {
+        revert: `'${value}' has no verified Vector XL channel identity: back to SIL Kit only`,
+      };
+    }
+    return { target: value, expect_xl: offered.xl.expect_xl };
+  }
+  return { target: value, expect_xl: null };
+}
+
+/** Tracks link and server instance across `Front.status` updates for `<vsil-connect>` invalidation. */
+export interface ConnectLinkCursor {
+  readonly link: Link;
+  readonly instance: string | null;
+  readonly initialConnecting: boolean;
+}
+
+/**
+ * Advances the `<vsil-connect>` link/instance cursor and reports whether cached candidates and in-flight
+ * listing requests must be invalidated. Initial `connecting -> online` preserves a listing obtained during
+ * startup; any disconnect, reconnect, or server instance switch invalidates.
+ */
+export function stepConnectLink(
+  prev: ConnectLinkCursor,
+  next: { readonly link: Link; readonly instance: string | null },
+): { readonly cursor: ConnectLinkCursor; readonly invalidate: boolean } {
+  const instanceChanged =
+    prev.instance !== null && next.instance !== null && next.instance !== prev.instance;
+  const isInitialConnect =
+    prev.initialConnecting && (next.link === 'connecting' || next.link === 'online');
+  const linkChanged = !isInitialConnect && (next.link !== 'online' || prev.link !== 'online');
+  return {
+    cursor: {
+      link: next.link,
+      instance: next.instance ?? prev.instance,
+      initialConnecting: prev.initialConnecting && next.link === 'connecting' && !instanceChanged,
+    },
+    invalidate: linkChanged || instanceChanged,
+  };
 }
 
 /** The counts of the `outside` events of one run. */

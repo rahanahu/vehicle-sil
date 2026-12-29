@@ -154,7 +154,195 @@ struct AuditRecorder
     }
 };
 
+v1::StartPeerRequest local_start()
+{
+    v1::StartPeerRequest req;
+    auto* local = req.mutable_local_definition();
+    local->set_peer("Diag");
+    local->set_resolved_path("/vehicle/peer.yaml");
+    local->set_sha256(std::string(64, 'a'));
+    auto* assignment = local->add_assignments();
+    assignment->set_executable_port("Port");
+    assignment->set_simulation_bus("CAN0");
+    return req;
+}
+
 } // namespace
+
+TEST_CASE(control_server_peer_control_local_definition_requires_designated_operator_and_current_run)
+{
+    constexpr const char* sdk = "sdk-operator-token-0123456789";
+    auto pc = std::make_shared<ScriptedPeerControl>();
+    pc->on_start = [](const control_grpc::StartPeerRequest& req, const control_grpc::PeerOpContext& ctx) {
+        CHECK(ctx.local_peer_authorized == req.local_definition.has_value());
+        if (req.local_definition)
+        {
+            const auto& d = *req.local_definition;
+            CHECK(req.peer.empty());
+            CHECK(d.peer == "Diag" && d.resolved_path == "/vehicle/peer.yaml" && d.sha256 == std::string(64, 'a'));
+            CHECK(d.assignments.size() == 1 && d.assignments.front().executable_port == "Port" &&
+                  d.assignments.front().simulation_bus == "CAN0");
+        }
+        else
+        {
+            CHECK(req.peer == "Diag");
+        }
+        return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::Ok, "Diag", 1, "inc-1", {}};
+    };
+    control_grpc::ServerOptions o;
+    o.monitor_period = 0ms;
+    o.peer_control = pc;
+    o.run = "R";
+    o.gui_operator = "gui";
+    o.security.credentials = {{"gui", kOperator, Role::Operator}, {"sdk", sdk, Role::Operator},
+                              {"admin", kAdmin, Role::Admin}};
+    control_grpc::ControlServer server(std::move(o));
+    auto ch = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
+    auto stub = v1::ControlService::NewStub(ch);
+    const auto start = [&](const v1::StartPeerRequest& req, const char* token, const char* run) {
+        grpc::ClientContext ctx;
+        prepare(ctx, token, run);
+        v1::StartPeerReply reply;
+        return stub->StartPeer(&ctx, req, &reply).error_code();
+    };
+    const auto local = local_start();
+    CHECK(start(local, kOperator, "previous") == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(start(local, kOperator, nullptr) == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(start(local, sdk, "R") == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(start(local, kAdmin, "R") == grpc::StatusCode::PERMISSION_DENIED);
+    auto mixed = local;
+    mixed.set_peer("Diag");
+    CHECK(start(mixed, kOperator, "R") == grpc::StatusCode::INVALID_ARGUMENT);
+    auto invalid = local;
+    invalid.mutable_local_definition()->clear_assignments();
+    CHECK(start(invalid, kOperator, "R") == grpc::StatusCode::INVALID_ARGUMENT);
+    invalid = local;
+    invalid.mutable_local_definition()->set_sha256("stale");
+    CHECK(start(invalid, kOperator, "R") == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(pc->start_calls.load(), 0);
+    CHECK(start(local, kOperator, "R") == grpc::StatusCode::OK);
+    CHECK_EQ(pc->start_calls.load(), 1);
+    mixed.clear_local_definition();
+    CHECK(start(mixed, sdk, nullptr) == grpc::StatusCode::OK);
+    CHECK_EQ(pc->start_calls.load(), 2);
+}
+
+TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each_time)
+{
+    constexpr const char* sdk = "sdk-operator-token-0123456789";
+    auto pc = std::make_shared<ScriptedPeerControl>();
+    control_grpc::ServerOptions options;
+    options.monitor_period = 0ms;
+    options.peer_control = pc;
+    options.run = "R";
+    options.gui_operator = "gui";
+    options.security.credentials = {{"gui", kOperator, Role::Operator}, {"sdk", sdk, Role::Operator},
+                                    {"admin", kAdmin, Role::Admin}};
+    std::atomic<int> probes{0};
+    std::atomic<bool> writable{true};
+    std::atomic<bool> attached{true};
+    std::atomic<bool> unavailable{false};
+    options.write_refusal = [&]() -> std::optional<control_grpc::WriteRefusal> {
+        ++probes;
+        if (!writable)
+        {
+            return control_grpc::WriteRefusal{"scenario-running", "scenario active"};
+        }
+        return std::nullopt;
+    };
+    const auto ping = [](auto& stub, const char* token, const char* run) {
+        grpc::ClientContext ctx;
+        prepare(ctx, token, run);
+        v1::PingReply reply;
+        CHECK(stub->Ping(&ctx, v1::PingRequest{}, &reply).ok());
+        CHECK(reply.run() == "R");
+        const auto& features = reply.features();
+        CHECK(std::find(features.begin(), features.end(), "peer-control-v1") != features.end());
+        return std::find(features.begin(), features.end(), "local-peer-start-v1") != features.end();
+    };
+    const auto connect = [](const control_grpc::ControlServer& server) {
+        return v1::ControlService::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()),
+                                                             grpc::InsecureChannelCredentials()));
+    };
+    {
+        control_grpc::ControlServer server(options);
+        auto stub = connect(server);
+        CHECK(!ping(stub, kOperator, "R"));
+    }
+    std::atomic<bool> stopping_probe{false};
+    std::promise<void> probing;
+    std::promise<void> cancelled;
+    auto cancelled_event = cancelled.get_future();
+    options.local_peer_start_available = [&] {
+        if (stopping_probe)
+        {
+            probing.set_value();
+            return cancelled_event.wait_for(scaled_timeout(10s)) == std::future_status::ready;
+        }
+        if (unavailable)
+        {
+            throw std::runtime_error("backend unavailable");
+        }
+        return attached.load();
+    };
+    {
+        auto read_only = options;
+        read_only.observe_only = control_grpc::ObserveOnly{"read-only", "read only"};
+        control_grpc::ControlServer server(std::move(read_only));
+        auto stub = connect(server);
+        CHECK(!ping(stub, kOperator, "R"));
+    }
+    control_grpc::ControlServer server(std::move(options));
+    auto stub = connect(server);
+    CHECK(!ping(stub, kOperator, "old"));
+    CHECK(!ping(stub, kOperator, nullptr));
+    CHECK(!ping(stub, sdk, "R"));
+    CHECK(!ping(stub, kAdmin, "R"));
+    CHECK_EQ(probes.load(), 0);
+    CHECK(ping(stub, kOperator, "R"));
+    writable = false;
+    grpc::ClientContext ctx;
+    prepare(ctx, kOperator, "R");
+    v1::StartPeerReply reply;
+    CHECK(stub->StartPeer(&ctx, local_start(), &reply).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(!ping(stub, kOperator, "R"));
+    writable = true;
+    attached = false;
+    CHECK(!ping(stub, kOperator, "R"));
+    attached = true;
+    unavailable = true;
+    CHECK(!ping(stub, kOperator, "R"));
+    unavailable = false;
+    CHECK(ping(stub, kOperator, "R"));
+    CHECK_EQ(pc->start_calls.load(), 0);
+
+    // Hold a positive availability result until another RPC observes server shutdown.
+    std::promise<void> started;
+    pc->on_start = [&](const control_grpc::StartPeerRequest&, const control_grpc::PeerOpContext& op) {
+        started.set_value();
+        if (eventually([&] { return op.cancelled(); }, 10s))
+        {
+            cancelled.set_value();
+        }
+        return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::Cancelled, {}, 0, {}, "shutdown"};
+    };
+    auto pending = std::async(std::launch::async, [&] {
+        grpc::ClientContext start_ctx;
+        prepare(start_ctx, kOperator, "R");
+        v1::StartPeerRequest req;
+        req.set_peer("Registered");
+        v1::StartPeerReply rep;
+        return stub->StartPeer(&start_ctx, req, &rep);
+    });
+    CHECK(started.get_future().wait_for(scaled_timeout(10s)) == std::future_status::ready);
+    stopping_probe = true;
+    auto discovery = std::async(std::launch::async, [&] { return ping(stub, kOperator, "R"); });
+    CHECK(probing.get_future().wait_for(scaled_timeout(10s)) == std::future_status::ready);
+    server.shutdown();
+    CHECK(!pending.get().ok());
+    CHECK(!discovery.get());
+    CHECK(cancelled_event.wait_for(0s) == std::future_status::ready);
+}
 
 TEST_CASE(control_server_peer_control_features_and_unavailable_surface)
 {
@@ -699,6 +887,15 @@ TEST_CASE(control_server_peer_control_cancel_waiting_limit_global_stop_and_shutd
         return entered >= 1;
     }, 10s));
 
+    // Even the default anonymous Admin cannot use a local definition. Refusal
+    // must precede the waiting limit and leave the registered operation alone.
+    {
+        grpc::ClientContext ctx;
+        prepare(ctx);
+        v1::StartPeerReply rep;
+        CHECK(stub->StartPeer(&ctx, local_start(), &rep).error_code() == grpc::StatusCode::PERMISSION_DENIED);
+        CHECK_EQ(pc->start_calls.load(), 1);
+    }
     // 2. Second StartPeer hits max_waiting_calls -> RESOURCE_EXHAUSTED + audited.
     {
         const auto before = audit.count();

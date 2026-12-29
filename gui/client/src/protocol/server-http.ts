@@ -561,6 +561,9 @@ export interface RunStartCondition {
 }
 
 /** Body of POST api/run. */
+/** Explicit Vector XL channel identity pin `[hw_type, hw_index, serial, hw_channel]` (all uint32). */
+export type XlExpectation = readonly [number, number, number, number];
+
 export interface RunRequest extends CheckRequest {
   /** Simulation seconds per wall-clock second, or `max`; left out: as the configuration file says. */
   speed?: number | 'max';
@@ -576,6 +579,8 @@ export interface RunRequest extends CheckRequest {
   peer?: string;
   /** Optional initial inputs for `peer` (requires `peer`). */
   initial_inputs?: Record<string, boolean | number>;
+  /** Explicit Vector XL `[hw_type, hw_index, serial, hw_channel]` pins keyed by network name (Run-only). */
+  expect_xl?: Record<string, XlExpectation>;
 }
 
 export interface PrepareRequest {

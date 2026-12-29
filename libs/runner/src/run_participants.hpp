@@ -34,6 +34,7 @@ namespace vehicle_sil::runner::detail {
 
 class RunFaultSimulator;
 class RunNotes;
+class RunRecorder;
 
 /// `path` without its "." parts ("dir/./engine" as "dir/engine"); ".." stays (it may cross a
 /// symbolic link).
@@ -225,7 +226,7 @@ public:
     /// by hand (manual).
     [[nodiscard]] bool in_run(std::size_t i) const
     {
-        return children_[i] != nullptr || (ctx_.config.participants[i].enabled && ctx_.config.participants[i].manual);
+        return children_[i] != nullptr || (outcome_.participants[i].enabled && outcome_.participants[i].manual);
     }
 
     /// For OutsideState's count of the bridges outside this run: per participant, whether it is a
@@ -256,8 +257,15 @@ public:
     int look_at_children(bool before_start, bool bridges_only = false);
     int look_at_children(bool before_start, bool bridges_only, std::exception_ptr& error);
 
-    /// Fixed slot index for `name`, or nullopt if unknown.
+    /// Runtime slot index for `name`, or nullopt if unknown.
     [[nodiscard]] std::optional<std::size_t> find_participant_index(std::string_view name) const;
+    [[nodiscard]] bool is_virtual_ecu(std::size_t slot) const
+    {
+        // Slots appended after the fixed plan are always managed ECUs.
+        return !stops_run(outcome_.participants[slot]) &&
+               (slot >= ctx_.config.participants.size() ||
+                ctx_.config.participants[slot].role == config::ParticipantRole::Ecu);
+    }
     /// Sets the registry URI used for mid-run child spawns (also captured automatically by
     /// start_children_with() and falling back to outcome_.setup.registry_uri).
     void set_registry_uri(std::string uri) { registry_uri_ = std::move(uri); }
@@ -379,7 +387,8 @@ public:
     /// callbacks cleanly on any pre-commit exception.
     [[nodiscard]] BeginStartResult begin_individual_start(
         PeerStartRequest& request, SimulationController& controller, control::Hub& hub,
-        control_silkit::HubTransport& transport, RunNotes& notes, std::chrono::steady_clock::time_point now,
+        control_silkit::HubTransport& transport, RunNotes& notes, RunRecorder& recorder,
+        std::chrono::steady_clock::time_point now,
         const std::function<bool()>& global_stop_pending = {});
 
     struct ActiveStartStep

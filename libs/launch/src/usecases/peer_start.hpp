@@ -8,6 +8,7 @@
 #pragma once
 
 #include "usecases/check_describe.hpp"
+#include "usecases/peer_start_available.hpp"
 
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/config/config.hpp"
@@ -200,6 +201,8 @@ struct IndividualStartRequest
 
     /// Timeout for live --describe execution.
     std::chrono::milliseconds describe_timeout{5000};
+    /// If supplied, check the approved target before running its executable.
+    std::optional<std::string> expected_peer_name{};
 };
 
 /// Optional dependency overrides for prepare_individual_start() (used in tests; production defaults
@@ -323,7 +326,10 @@ struct IndividualInitialRunResult
 
 /// Prepares a mid-run individual peer Start into an existing Run by requiring the
 /// `autonomous-late-join` executable capability alongside all standard prepare_individual_start()
-/// validation, live --describe, and bus checks. Starts no process.
+/// validation, live --describe, and bus checks. An unregistered diagnostic peer requires an
+/// approved resolved path and digest plus an explicit CAN selection in the Run's bus table.
+/// Only the effective copy is marked required for monitoring once it joins. No participant
+/// process is started here.
 [[nodiscard]] IndividualStartPreparation prepare_mid_run_individual_start(
     IndividualStartRequest request, const IndividualStartOptions& options = {});
 

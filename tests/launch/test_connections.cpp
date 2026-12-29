@@ -932,6 +932,54 @@ TEST_CASE(connections_cli_connect_overrides_request_and_none_skips_bridge)
     }
 }
 
+TEST_CASE(connections_uses_only_the_effective_target_of_a_pinned_request)
+{
+    SimulationConfig config;
+    config.networks = {network("A", NetworkKind::Can)};
+    ConnectionsOptions options;
+    options.request = read_request_file(R"({
+        "vehicle_sil_run_request":1, "connect":{"A":"virtual:1"},
+        "expect_xl":{"A":[10,0,0,1]}
+    })", "bench.json").file;
+    CHECK(options.request.has_value());
+    FakeTools fake;
+    fake.found = {"vehicle_sil_vector_xl_bridge"};
+    fake.lists[fake.found.front()] = R"({"vehicle_sil_targets":1, "tool":"vehicle_sil_vector_xl_bridge",
+        "targets":[{"value":"virtual:1","usable":true},{"value":"virtual:2","usable":true}]})";
+    const auto list = [&] {
+        fake.asked.clear();
+        return list_connections_for(config, "simulation.yaml", options, fake.tools());
+    };
+
+    options.connect = {{"A", "virtual:2"}};
+    const auto replaced = list();
+    CHECK(replaced.exit_code() == 0 && fake.asked.size() == 1);
+    CHECK(replaced.request && replaced.request->connect.size() == 1);
+    const auto& target = replaced.request->connect.front();
+    CHECK(target.network == "A" && target.target == "virtual:2" && target.usable && !target.from_request_file);
+
+    options.connect = {{"A", "none"}};
+    const auto cleared = list();
+    CHECK(cleared.exit_code() == 0 && fake.asked.empty() && cleared.per_network.empty());
+    CHECK(cleared.request && cleared.request->connect.empty());
+    options.network = "A";
+    const auto explicit_list = list();
+    CHECK(explicit_list.exit_code() == 0 && fake.asked.size() == 1);
+    CHECK(explicit_list.request && explicit_list.request->connect.empty());
+
+    options.network.reset();
+    options.connect.clear();
+    const auto original = list();
+    CHECK(original.exit_code() == 0 && fake.asked.size() == 1);
+    CHECK(original.request && original.request->connect.size() == 1);
+    CHECK(original.request->connect.front().target == "virtual:1" && original.request->connect.front().from_request_file);
+
+    config.networks.clear();
+    const auto unused = list();
+    CHECK(unused.exit_code() == 0 && fake.asked.empty());
+    CHECK(unused.findings.size() == 1 && unused.findings.front().code == "connect-network-unused");
+}
+
 TEST_CASE(connections_cli_connect_unknown_network_fails_before_none_and_network_filter)
 {
     SimulationConfig config;

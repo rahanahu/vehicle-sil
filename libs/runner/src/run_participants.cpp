@@ -1384,9 +1384,9 @@ int RunParticipants::look_at_children(bool before_start, bool bridges_only)
 
 std::optional<std::size_t> RunParticipants::find_participant_index(std::string_view name) const
 {
-    for (std::size_t i = 0; i < ctx_.config.participants.size(); ++i)
+    for (std::size_t i = 0; i < outcome_.participants.size(); ++i)
     {
-        if (ctx_.config.participants[i].name == name)
+        if (outcome_.participants[i].name == name)
         {
             return i;
         }
@@ -1483,7 +1483,7 @@ bool RunParticipants::has_active_virtual_ecu() const noexcept
     for (std::size_t i = 0; i < children_.size() && i < outcome_.participants.size(); ++i)
     {
         const ParticipantRun& run = outcome_.participants[i];
-        if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
+        if (!is_virtual_ecu(i))
         {
             continue;
         }
@@ -1504,7 +1504,7 @@ bool RunParticipants::has_post_start_virtual_ecu() const noexcept
             continue;
         }
         const ParticipantRun& run = outcome_.participants[i];
-        if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
+        if (!is_virtual_ecu(i))
         {
             continue;
         }
@@ -1530,7 +1530,7 @@ bool RunParticipants::has_other_live_virtual_ecu(std::size_t excluding_slot) con
             continue;
         }
         const ParticipantRun& run = outcome_.participants[i];
-        if (stops_run(run) || ctx_.config.participants[i].role != config::ParticipantRole::Ecu)
+        if (!is_virtual_ecu(i))
         {
             continue;
         }

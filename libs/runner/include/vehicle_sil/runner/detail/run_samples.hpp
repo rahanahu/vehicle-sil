@@ -106,6 +106,8 @@ public:
     /// snapshot cache per participant for dynamic scenario seeding (`allow_scenarios`).
     RunSamples(std::vector<std::string> names, TrafficPlan plan, bool keep_history = false);
     ~RunSamples();
+    /// Watch thread, before the first spawn of a new name. The taps share the same lock.
+    void add_participant(std::string name);
     RunSamples(const RunSamples&) = delete;
     RunSamples& operator=(const RunSamples&) = delete;
 
@@ -249,7 +251,7 @@ private:
     static void switch_incarnation_locked(Kept& kept, const std::string& incarnation);
     void stop_generation_recording_locked();
 
-    const std::vector<std::string> names_;
+    std::vector<std::string> names_; ///< same lock and indices as kept_
     const TrafficPlan plan_;
     const bool keep_history_ = false;
     control::Hub* hub_ = nullptr;
