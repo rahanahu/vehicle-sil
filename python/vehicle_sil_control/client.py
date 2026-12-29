@@ -45,6 +45,7 @@ from ._write_verify import (
 from .can_log import normalize_can_filter_args, normalize_can_j1939_query_args
 from .grpc_helpers import (
     BOUND_WRITE_FEATURE,
+    PEER_CONTROL_FEATURE,
     REASON_KEY,
     RUN_KEY,
     build_can_filter_proto,
@@ -87,7 +88,6 @@ WriteOutcome = Literal["not-sent", "refused", "reported", "unknown"]
 _DEFAULT_WAIT_TIMEOUT_S: float = 30.0
 _UINT32_MAX: int = 0xFFFFFFFF
 _UINT64_MAX: int = (1 << 64) - 1
-_PEER_CONTROL_FEATURE: str = "peer-control-v1"
 _REFUSAL_CODES = frozenset((
     grpc.StatusCode.INVALID_ARGUMENT,
     grpc.StatusCode.FAILED_PRECONDITION,
@@ -2919,11 +2919,11 @@ class Control:
                 )
 
     def _require_peer_control_feature(self) -> None:
-        """Require `_PEER_CONTROL_FEATURE` in `PingReply.features` before sending `StartPeer`/`StopPeer`."""
-        if _PEER_CONTROL_FEATURE not in self._server_features:
+        """Require `PEER_CONTROL_FEATURE` in `PingReply.features` before sending `StartPeer`/`StopPeer`."""
+        if PEER_CONTROL_FEATURE not in self._server_features:
             raise ControlError(
                 grpc.StatusCode.UNIMPLEMENTED,
-                f"control server does not advertise required feature {_PEER_CONTROL_FEATURE!r} "
+                f"control server does not advertise required feature {PEER_CONTROL_FEATURE!r} "
                 "(individual peer start/stop is not supported by this server)",
                 reason="unsupported-server",
             )

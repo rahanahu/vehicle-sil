@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import copy
 import logging
-import math
 import threading
 import time
 import weakref
@@ -26,6 +25,7 @@ from typing import Any
 
 from vehicle_sil_control.can_export import CanExportError, CanExportFormatError
 from vehicle_sil_control.can_log import CanLogError
+from vehicle_sil_control.protocol import validate_initial_input_scalar
 from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
@@ -1840,27 +1840,7 @@ class RunManager:
         live_peer = run.variables.peers.get(req.peer)
         resolved: dict[str, bool | int | float] = {}
         for var_name, raw_val in resolved_raw.items():
-            if isinstance(raw_val, bool):
-                resolved[var_name] = bool(raw_val)
-            elif isinstance(raw_val, int):
-                if raw_val < INT64_MIN or raw_val > INT64_MAX:
-                    raise Refused(
-                        400,
-                        "invalid-field",
-                        f"initial input {var_name!r} for {req.peer!r} is out of signed 64-bit integer range",
-                        {"mutated": False, "peer": req.peer, "name": var_name},
-                    )
-                resolved[var_name] = int(raw_val)
-            elif isinstance(raw_val, float):
-                if not math.isfinite(raw_val):
-                    raise Refused(
-                        400,
-                        "invalid-field",
-                        f"initial input {var_name!r} for {req.peer!r} must be a finite number",
-                        {"mutated": False, "peer": req.peer, "name": var_name},
-                    )
-                resolved[var_name] = float(raw_val)
-            elif isinstance(raw_val, str):
+            if isinstance(raw_val, str):
                 meta = live_peer.index.get(var_name) if live_peer is not None else None
                 enum_items = meta.get("enum") if (isinstance(meta, dict) and meta.get("type") == "enum") else None
                 if not isinstance(enum_items, list):
@@ -1886,12 +1866,19 @@ class RunManager:
                     )
                 resolved[var_name] = matches[0]
             else:
-                raise Refused(
-                    400,
-                    "invalid-field",
-                    f"initial input {var_name!r} for {req.peer!r} has an unsupported value type",
-                    {"mutated": False, "peer": req.peer, "name": var_name},
-                )
+                try:
+                    resolved[var_name] = validate_initial_input_scalar(
+                        raw_val,
+                        key=var_name,
+                        name=f"initial_inputs for {req.peer!r}",
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise Refused(
+                        400,
+                        "invalid-field",
+                        str(exc),
+                        {"mutated": False, "peer": req.peer, "name": var_name},
+                    ) from None
         return resolved
 
     async def local_peer(

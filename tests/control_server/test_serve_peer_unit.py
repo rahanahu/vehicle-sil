@@ -37,6 +37,7 @@ from vehicle_sil_control.protocol import (  # noqa: E402
     PEER_NAME_MAX_BYTES,
     serve_run_command,
     serve_run_payload,
+    validate_initial_input_scalar,
     validate_initial_inputs,
     validate_peer_name,
 )
@@ -249,17 +250,21 @@ class ServePeerUnitTest(unittest.TestCase):
         env["PYTHONPATH"] = str(_PYTHON_DIR)
         code = (
             "import sys; "
-            "from vehicle_sil_control import Serve, RunHandle, Launch, protocol; "
+            "from vehicle_sil_control import Serve, RunHandle, Launch, protocol, grpc_helpers; "
             "assert 'grpc' not in sys.modules; "
             "assert 'vehicle_sil_control.client' not in sys.modules; "
             "assert protocol.PEER_NAME_MAX_BYTES == 256; "
-            "assert protocol.INITIAL_INPUTS_MAX_ENTRIES == 4096"
+            "assert protocol.INITIAL_INPUTS_MAX_ENTRIES == 4096; "
+            "assert grpc_helpers.PEER_CONTROL_FEATURE == 'peer-control-v1'; "
+            "assert grpc_helpers.LOCAL_PEER_START_FEATURE == 'local-peer-start-v1'; "
+            "assert grpc_helpers.LOCAL_PEER_PREPARE_FEATURE == 'local-peer-prepare-v1'"
         )
         proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("grpc", sys.modules)
         self.assertNotIn("vehicle_sil_control.client", sys.modules)
         self.assertIs(protocol.validate_peer_name, validate_peer_name)
+        self.assertIs(protocol.validate_initial_input_scalar, validate_initial_input_scalar)
         self.assertIs(protocol.validate_initial_inputs, validate_initial_inputs)
         self.assertIs(RunHandle, __import__("vehicle_sil_control.serve", fromlist=["RunHandle"]).RunHandle)
 
@@ -302,6 +307,27 @@ class ServePeerUnitTest(unittest.TestCase):
             with self.subTest(bad_val=bad_val):
                 with self.assertRaises(ValueError):
                     validate_peer_name(bad_val)
+
+    def test_validate_initial_input_scalar_valid_and_invalid(self) -> None:
+        self.assertIs(validate_initial_input_scalar(True, key="flag"), True)
+        self.assertIs(validate_initial_input_scalar(False, key="flag"), False)
+        self.assertIs(type(validate_initial_input_scalar(True, key="flag")), bool)
+        self.assertEqual(validate_initial_input_scalar(INT64_MIN, key="i"), INT64_MIN)
+        self.assertEqual(validate_initial_input_scalar(INT64_MAX, key="i"), INT64_MAX)
+        sub_int = validate_initial_input_scalar(_SpoofInt(42), key="i")
+        self.assertIs(type(sub_int), int)
+        self.assertEqual(sub_int, 42)
+        sub_float = validate_initial_input_scalar(_SpoofFloat(2.5), key="f")
+        self.assertIs(type(sub_float), float)
+        self.assertEqual(sub_float, 2.5)
+        for bad_val in (INT64_MIN - 1, INT64_MAX + 1, math.nan, math.inf, -math.inf, _SpoofFloat(math.nan)):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    validate_initial_input_scalar(bad_val, key="x")
+        for bad_type in ("on", None, [1], {"a": 1}):
+            with self.subTest(bad_type=bad_type):
+                with self.assertRaises(TypeError):
+                    validate_initial_input_scalar(bad_type, key="x")
 
     def test_validate_initial_inputs_valid_and_invalid(self) -> None:
         self.assertEqual(validate_initial_inputs({}), {})
