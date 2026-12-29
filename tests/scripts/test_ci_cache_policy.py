@@ -627,12 +627,453 @@ class PlanBudgetTests(unittest.TestCase):
                 sim_total += granted
                 next_id += 1
 
+    def _live_main_21_caches_8190mb(self) -> tuple[list[dict[str, object]], int]:
+        """Build the 21-entry `refs/heads/main` baseline totaling 8,190,256,915 B.
+
+        Includes all 9 non-ccache reserves, 1 extra main entry, both synced MSYS2 slots,
+        and all 9 ccache lineages with legacy unpruned sizes (including 583 MB Windows
+        Release and 1,869 MB `linux-gcc-control`).
+        """
+        msys2 = _make_msys2_main_entries(release_size=380_000_000, control_size=380_000_000)
+        ccaches = _make_ccache_main_entries(
+            {
+                "windows-mingw-release": 583_000_000,
+                "windows-mingw-control": 450_000_000,
+                "linux-gcc-control": 1_869_000_000,
+                "linux-clang-asan": 700_000_000,
+                "linux-clang-tsan": 700_000_000,
+                "linux-gcc-debug": 550_000_000,
+                "linux-gcc-release": 500_000_000,
+                "linux-gcc-static": 380_000_000,
+                "linux-oldest-cmake": 380_000_000,
+            }
+        )
+        non_ccache = _make_non_ccache_main_entries(size_each=130_000_000)
+        extra_main_bytes = 8_190_256_915 - sum(int(c["size_in_bytes"]) for c in non_ccache + msys2 + ccaches)
+        extra_main = [_cache_entry(1099, "main-extra-misc-v1", extra_main_bytes, age_days=1.0)]
+        main_21 = non_ccache + extra_main + msys2 + ccaches
+        self.assertEqual(len(main_21), 21)
+        total = sum(int(c["size_in_bytes"]) for c in main_21)
+        self.assertEqual(total, 8_190_256_915)
+        return main_21, total
+
+    def test_pruned_recovery_admission_counterfactuals_and_budget_safety(self) -> None:
+        main_21, total_8190 = self._live_main_21_caches_8190mb()
+
+        # 12 non-main PR caches totaling 946,679,059 B -> 9,136,935,974 B partial-expiry state.
+        pr_total = 946_679_059
+        pr_base, pr_rem = divmod(pr_total, 12)
+        non_main_12 = [
+            _cache_entry(
+                4000 + i,
+                f"pr-cache-{i}",
+                pr_base + (pr_rem if i == 0 else 0),
+                ref=f"refs/pull/{900 + i}/merge",
+                age_days=1.5,
+            )
+            for i in range(12)
+        ]
+        caches_9137 = main_21 + non_main_12
+        total_9137 = sum(int(c["size_in_bytes"]) for c in caches_9137)
+        self.assertEqual(total_9137, 9_136_935_974)
+
+        # 1. Over-budget live snapshot (10,438,802,395 B with 3 old 1531643... entries): 0 saves.
+        old_total = 10_438_802_395 - total_9137
+        old_base, old_rem = divmod(old_total, 3)
+        old_3 = [
+            _cache_entry(
+                5000 + i,
+                f"ccache-linux-gcc-control-1531643{i:02d}",
+                old_base + (old_rem if i == 0 else 0),
+                age_days=6.5,
+            )
+            for i in range(3)
+        ]
+        caches_10439 = caches_9137 + old_3
+        total_10439 = sum(int(c["size_in_bytes"]) for c in caches_10439)
+        self.assertEqual(total_10439, 10_438_802_395)
+        plan_over = policy.compute_budget_plan(
+            caches=caches_10439,
+            usage_bytes=total_10439,
+            usage_count=len(caches_10439),
+            now_epoch=NOW_EPOCH,
+            cpp_hash="liveover00000001",
+            run_number=50,
+        )
+        self.assertEqual(plan_over.allow_map, {})
+        self.assertEqual(plan_over.msys2_allow_map, {})
+        self.assertEqual(plan_over.reason, "over-budget")
+        self.assertLess(plan_over.remaining_budget_bytes, 0)
+
+        # 2. 9,136,935,974 B partial-expiry counterfactual: remaining after 200 MB safety margin is
+        # 663,064,026 B; 1 synced MSYS2 slot (390 MB) leaves 273,064,026 B. Both Windows presets
+        # (min_req = 100 MB) are admitted within bounded runs, while Linux presets (min_req = 350 MB
+        # > 273.1 MB) are NEVER falsely admitted with unusable < 350 MB grants.
+        seen_windows: set[str] = set()
+        tight_win_grant: int | None = None
+        for run_num in range(1, 25):
+            p = policy.compute_budget_plan(
+                caches=caches_9137,
+                usage_bytes=total_9137,
+                usage_count=len(caches_9137),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="partialexp000001",
+                run_number=run_num,
+            )
+            self.assertEqual(p.reason, "ok")
+            self.assertEqual(p.remaining_budget_bytes, 663_064_026)
+            self.assertEqual(p.msys2_allow_map, {"msys2-release": 390_000_000})
+            self.assertEqual(len(p.allow_map), 1)
+            admitted_preset, admitted_grant = next(iter(p.allow_map.items()))
+            self.assertIn(admitted_preset, ("windows-mingw-release", "windows-mingw-control"))
+            self.assertEqual(admitted_grant, 273_064_026)
+            self.assertFalse(any(k.startswith("linux-") for k in p.allow_map), f"unexpected Linux grant: {p.allow_map}")
+            self.assertLessEqual(
+                p.current_used_bytes
+                + sum(p.allow_map.values())
+                + sum(p.msys2_allow_map.values())
+                + p.dynamic_reserve_bytes
+                + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+                policy.DEFAULT_BUDGET_BYTES,
+            )
+            seen_windows.add(admitted_preset)
+            if admitted_preset == "windows-mingw-release":
+                tight_win_grant = admitted_grant
+        self.assertEqual(seen_windows, {"windows-mingw-release", "windows-mingw-control"})
+        assert tight_win_grant == 273_064_026
+
+        # 3. 8,190,256,915 B 1-gen steady-state counterfactual: remaining after 200 MB safety margin
+        # is 1,609,743,085 B; 2 synced MSYS2 slots (780 MB) leave 829,743,085 B. ALL 9 presets
+        # including linux-gcc-control (legacy 1,869 MB, pruned 269.4 MB) rotate without starvation
+        # across strides 1/2/4/7/9/18 and never exceed decimal 10 GB.
+        tight_ctrl_grant: int | None = None
+        for stride in (1, 2, 4, 7, 9, 18):
+            seen_all: set[str] = set()
+            for step in range(60):
+                p = policy.compute_budget_plan(
+                    caches=main_21,
+                    usage_bytes=total_8190,
+                    usage_count=len(main_21),
+                    now_epoch=NOW_EPOCH,
+                    cpp_hash="steady8190000001",
+                    run_number=1 + step * stride,
+                )
+                self.assertEqual(p.reason, "ok")
+                self.assertEqual(p.remaining_budget_bytes, 1_609_743_085)
+                self.assertEqual(
+                    p.msys2_allow_map,
+                    {"msys2-release": 390_000_000, "msys2-control": 390_000_000},
+                )
+                self.assertLessEqual(
+                    p.current_used_bytes
+                    + sum(p.allow_map.values())
+                    + sum(p.msys2_allow_map.values())
+                    + p.dynamic_reserve_bytes
+                    + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+                    policy.DEFAULT_BUDGET_BYTES,
+                )
+                seen_all.update(p.allow_map.keys())
+                if "linux-gcc-control" in p.allow_map and tight_ctrl_grant is None:
+                    tight_ctrl_grant = p.allow_map["linux-gcc-control"]
+            self.assertEqual(seen_all, set(policy.PRESET_ORDER), f"stride={stride} starved: {set(policy.PRESET_ORDER) - seen_all}")
+        assert tight_ctrl_grant is not None
+        self.assertGreaterEqual(tight_ctrl_grant, 269_400_000)
+        self.assertLessEqual(tight_ctrl_grant, 829_743_085)
+
+        # 4. Downstream prune-and-decide safety under tight grants: unpruned/grown candidates exceeding
+        # `grant` are strictly rejected (`size-cap-exceeded`), while real pruned snapshots save cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ccache_dir = tmp / ".ccache"
+            ccache_dir.mkdir()
+            fake_bin = _write_fake_ccache(
+                tmp,
+                "import sys\n"
+                "if sys.argv[1:] == ['--print-stats']:\n"
+                "    print('direct_cache_hit\\t500\\npreprocessed_cache_hit\\t0\\ncache_miss\\t80')\n",
+            )
+            cases = [
+                ("win-unpruned-583mb-rejected", "windows-mingw-release", tight_win_grant, 583_000_000, False, "size-cap-exceeded"),
+                ("win-grown-400mb-rejected", "windows-mingw-release", tight_win_grant, 400_000_000, False, "size-cap-exceeded"),
+                ("win-pruned-53.7mb-saved", "windows-mingw-release", tight_win_grant, 53_700_000, True, "miss-threshold"),
+                ("ctrl-unpruned-1869mb-rejected", "linux-gcc-control", tight_ctrl_grant, 1_869_000_000, False, "size-cap-exceeded"),
+                ("ctrl-pruned-269.4mb-saved", "linux-gcc-control", tight_ctrl_grant, 269_400_000, True, "miss-threshold"),
+            ]
+            for label, preset, grant, measured_zstd, exp_save, exp_reason in cases:
+                with (
+                    self.subTest(label=label),
+                    mock.patch.object(policy, "dir_size_bytes", return_value=measured_zstd * 2),
+                    mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=measured_zstd),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    dec = policy.prune_and_decide(
+                        preset=preset,
+                        ccache_dir=ccache_dir,
+                        ref="refs/heads/main",
+                        allow_json=json.dumps({preset: grant}),
+                        matched_key=f"ccache-{preset}-old",
+                        build_start_epoch=1000,
+                        now_epoch=1200,
+                        ccache_bin=str(fake_bin),
+                    )
+                self.assertEqual((dec.should_save, dec.reason), (exp_save, exp_reason), label)
+
+        # 5. Tier 1b cold-restore (unsaved preset) threshold is UNCHANGED (still 75% * hard_cap):
+        # an unsaved linux-gcc-control (75% * 2.1 GB = 1.575 GB) is NOT admitted at 830 MB remaining.
+        caches_cold_ctrl = [dict(c) for c in main_21 if not str(c["key"]).startswith("ccache-linux-gcc-control-")]
+        pad_cold = (10_000_000_000 - policy.DEFAULT_SAFETY_MARGIN_BYTES - 830_000_000) - sum(
+            int(c["size_in_bytes"]) for c in caches_cold_ctrl
+        )
+        caches_cold_ctrl[0]["size_in_bytes"] = int(caches_cold_ctrl[0]["size_in_bytes"]) + pad_cold
+        total_cold = sum(int(c["size_in_bytes"]) for c in caches_cold_ctrl)
+        ccache_first_run = next(r for r in range(50) if not policy._msys2_before_unsaved_ccache(r))
+        p_cold = policy.compute_budget_plan(
+            caches=caches_cold_ctrl,
+            usage_bytes=total_cold,
+            usage_count=len(caches_cold_ctrl),
+            now_epoch=NOW_EPOCH,
+            cpp_hash="coldunchanged001",
+            run_number=ccache_first_run,
+        )
+        self.assertEqual(p_cold.remaining_budget_bytes, 830_000_000)
+        self.assertNotIn("linux-gcc-control", p_cold.allow_map)
+
+    def test_pruned_min_req_exact_one_byte_boundaries(self) -> None:
+        main_21, base_total = self._live_main_21_caches_8190mb()
+
+        def _caches_with_remaining(rem_bytes: int) -> tuple[list[dict[str, object]], int]:
+            target_used = policy.DEFAULT_BUDGET_BYTES - policy.DEFAULT_SAFETY_MARGIN_BYTES - rem_bytes
+            pad = target_used - base_total
+            self.assertGreater(pad, 0)
+            caches = [dict(c) for c in main_21] + [
+                _cache_entry(6100, "pr-boundary-pad", pad, ref="refs/pull/991/merge", age_days=1.0)
+            ]
+            total = sum(int(c["size_in_bytes"]) for c in caches)
+            self.assertEqual(total, target_used)
+            return caches, total
+
+        # Windows existing preset boundary: 99,999,999 B denied vs 100,000,000 B admitted.
+        caches_win_below, total_win_below = _caches_with_remaining(policy.EXISTING_PRUNED_MIN_REQ_WINDOWS_BYTES - 1)
+        for run_num in range(1, 21):
+            p = policy.compute_budget_plan(
+                caches=caches_win_below,
+                usage_bytes=total_win_below,
+                usage_count=len(caches_win_below),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="boundwin00000001",
+                run_number=run_num,
+            )
+            self.assertEqual(p.remaining_budget_bytes, 99_999_999)
+            self.assertEqual((p.allow_map, p.msys2_allow_map, p.reason), ({}, {}, "budget-too-small"))
+
+        caches_win_exact, total_win_exact = _caches_with_remaining(policy.EXISTING_PRUNED_MIN_REQ_WINDOWS_BYTES)
+        seen_win: set[str] = set()
+        for run_num in range(1, 21):
+            p = policy.compute_budget_plan(
+                caches=caches_win_exact,
+                usage_bytes=total_win_exact,
+                usage_count=len(caches_win_exact),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="boundwin00000002",
+                run_number=run_num,
+            )
+            self.assertEqual(p.remaining_budget_bytes, 100_000_000)
+            self.assertEqual(p.reason, "ok")
+            self.assertEqual(p.msys2_allow_map, {})
+            self.assertEqual(len(p.allow_map), 1)
+            preset, grant = next(iter(p.allow_map.items()))
+            self.assertIn(preset, ("windows-mingw-release", "windows-mingw-control"))
+            self.assertEqual(grant, 100_000_000)
+            self.assertEqual(
+                p.current_used_bytes + grant + p.dynamic_reserve_bytes + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+                policy.DEFAULT_BUDGET_BYTES,
+            )
+            seen_win.add(preset)
+        self.assertEqual(seen_win, {"windows-mingw-release", "windows-mingw-control"})
+
+        # Linux existing preset boundary: 349,999,999 B denied (0 Linux grants) vs 350,000,000 B admitted.
+        caches_lin_below, total_lin_below = _caches_with_remaining(policy.EXISTING_PRUNED_MIN_REQ_LINUX_BYTES - 1)
+        for run_num in range(1, 31):
+            p = policy.compute_budget_plan(
+                caches=caches_lin_below,
+                usage_bytes=total_lin_below,
+                usage_count=len(caches_lin_below),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="boundlin00000001",
+                run_number=run_num,
+            )
+            self.assertEqual(p.remaining_budget_bytes, 349_999_999)
+            self.assertEqual(p.msys2_allow_map, {})
+            self.assertFalse(any(k.startswith("linux-") for k in p.allow_map), f"Linux admitted at 349,999,999 B: {p.allow_map}")
+            self.assertTrue(all(k.startswith("windows-") for k in p.allow_map))
+
+        caches_lin_exact, total_lin_exact = _caches_with_remaining(policy.EXISTING_PRUNED_MIN_REQ_LINUX_BYTES)
+        expected_linux = {p for p in policy.PRESET_ORDER if p.startswith("linux-")}
+        seen_lin: set[str] = set()
+        for run_num in range(1, 61):
+            p = policy.compute_budget_plan(
+                caches=caches_lin_exact,
+                usage_bytes=total_lin_exact,
+                usage_count=len(caches_lin_exact),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="boundlin00000002",
+                run_number=run_num,
+            )
+            self.assertEqual(p.remaining_budget_bytes, 350_000_000)
+            self.assertEqual(p.msys2_allow_map, {})
+            self.assertEqual(len(p.allow_map), 1)
+            preset, grant = next(iter(p.allow_map.items()))
+            self.assertEqual(grant, 350_000_000)
+            self.assertEqual(
+                p.current_used_bytes + grant + p.dynamic_reserve_bytes + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+                policy.DEFAULT_BUDGET_BYTES,
+            )
+            if preset.startswith("linux-"):
+                seen_lin.add(preset)
+        self.assertEqual(seen_lin, expected_linux)
+
+    def test_pruned_min_req_with_weekly_seed_reserve_stays_within_10gb(self) -> None:
+        main_21, total_8190 = self._live_main_21_caches_8190mb()
+        settings = policy.ci_msys2.read_config()
+        self.assertEqual(settings["weekly_seed_cap_bytes"], 300_000_000)
+        idle = {"total_count": 0, "workflow_runs": []}
+
+        def _make_http(rows: list[dict[str, object]], used: int):
+            listing = {"total_count": len(rows), "actions_caches": rows}
+            usage = {"active_caches_count": len(rows), "active_caches_size_in_bytes": used}
+
+            def fake_http(url: str, _token: str, _timeout: float) -> tuple[int, object]:
+                if "/actions/caches?" in url:
+                    return 200, listing
+                if url.endswith("/actions/cache/usage"):
+                    return 200, usage
+                return 200, idle
+
+            return fake_http
+
+        def _assert_unified_cap(plan: policy.BudgetPlan, expected_dynamic: int) -> None:
+            self.assertEqual(plan.weekly_seed_reserve_bytes, 300_000_000)
+            self.assertEqual(plan.dynamic_reserve_bytes, expected_dynamic)
+            projected = (
+                plan.current_used_bytes
+                + sum(plan.allow_map.values())
+                + sum(plan.msys2_allow_map.values())
+                + plan.weekly_seed_reserve_bytes
+                + plan.dynamic_reserve_bytes
+                + policy.DEFAULT_SAFETY_MARGIN_BYTES
+            )
+            self.assertLessEqual(projected, policy.DEFAULT_BUDGET_BYTES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "msys2-ci.json"
+            config.write_text(json.dumps({**settings, "publish_enabled": True, "ci_source": "cache"}), encoding="utf-8")
+
+            # 1. Steady-state 8,190,256,915 B with publish_enabled=True (300 MB weekly reserve),
+            # both with all non-ccache entries present and with setup-uv missing (+250 MB dynamic reserve).
+            for missing_setup_uv, exp_dyn in ((False, 0), (True, 250_000_000)):
+                rows = [dict(c) for c in main_21]
+                if missing_setup_uv:
+                    for entry in rows:
+                        if str(entry["key"]).startswith("setup-uv-"):
+                            entry["ref"] = "refs/pull/42/merge"
+                http = _make_http(rows, total_8190)
+                seen_presets: set[str] = set()
+                for run_num in range(1, 31):
+                    p = policy.plan_budget(
+                        repo="owner/repo",
+                        ref="refs/heads/main",
+                        event="push",
+                        sha=MAIN_SHA,
+                        token="test",
+                        cpp_hash="weeklycoord00001",
+                        run_number=run_num,
+                        msys2_config=config,
+                        remote_main_sha=MAIN_SHA,
+                        now_epoch=NOW_EPOCH,
+                        http_get=http,
+                    )
+                    self.assertEqual(p.reason, "ok")
+                    _assert_unified_cap(p, exp_dyn)
+                    seen_presets.update(p.allow_map.keys())
+                if missing_setup_uv:
+                    self.assertEqual(seen_presets, {"windows-mingw-release", "windows-mingw-control"})
+                else:
+                    self.assertIn("linux-gcc-control", seen_presets)
+                    self.assertEqual(seen_presets, set(policy.PRESET_ORDER))
+
+            # 2. Exact Windows ±1 B boundary with publish_enabled=True (300 MB weekly + 200 MB margin = 500 MB):
+            # 9,400,000,001 B -> remaining 99,999,999 B (denied); 9,400,000,000 B -> 100,000,000 B (admitted).
+            for rem, exp_reason in ((99_999_999, "budget-too-small"), (100_000_000, "ok")):
+                target_used = policy.DEFAULT_BUDGET_BYTES - policy.DEFAULT_SAFETY_MARGIN_BYTES - 300_000_000 - rem
+                rows = [dict(c) for c in main_21] + [
+                    _cache_entry(6200, "pr-weekly-pad", target_used - total_8190, ref="refs/pull/992/merge")
+                ]
+                p = policy.plan_budget(
+                    repo="owner/repo",
+                    ref="refs/heads/main",
+                    event="push",
+                    sha=MAIN_SHA,
+                    token="test",
+                    cpp_hash="weeklybound00001",
+                    run_number=5,
+                    msys2_config=config,
+                    remote_main_sha=MAIN_SHA,
+                    now_epoch=NOW_EPOCH,
+                    http_get=_make_http(rows, target_used),
+                )
+                self.assertEqual(p.remaining_budget_bytes, rem)
+                self.assertEqual(p.reason, exp_reason)
+                _assert_unified_cap(p, 0)
+                if rem == 99_999_999:
+                    self.assertEqual((p.allow_map, p.msys2_allow_map), ({}, {}))
+                else:
+                    self.assertEqual(len(p.allow_map), 1)
+                    self.assertTrue(all(k.startswith("windows-") for k in p.allow_map))
+
+            # 3. GHCR mode (ci_source="ghcr", publish_enabled=True) at 9,136,935,974 B with adopted
+            # Windows v2 entries: remaining = 363,064,026 B, all 9 presets rotate within 10 GB.
+            env_id = "a" * 16
+            config.write_text(json.dumps({**settings, "publish_enabled": True, "ci_source": "ghcr"}), encoding="utf-8")
+            ghcr_rows = [dict(c) for c in main_21]
+            for entry in ghcr_rows:
+                key = str(entry["key"])
+                for win_preset in ("windows-mingw-release", "windows-mingw-control"):
+                    if key.startswith(f"ccache-{win_preset}-"):
+                        entry["key"] = f"ccache-msys2-v2-{win_preset}-{env_id}-gcc-oldhash000000000"
+            ghcr_rows.append(
+                _cache_entry(6201, "pr-ghcr-pad", 9_136_935_974 - total_8190, ref="refs/pull/993/merge")
+            )
+            ghcr_http = _make_http(ghcr_rows, 9_136_935_974)
+            seen_ghcr: set[str] = set()
+            for run_num in range(1, 31):
+                p = policy.plan_budget(
+                    repo="owner/repo",
+                    ref="refs/heads/main",
+                    event="push",
+                    sha=MAIN_SHA,
+                    token="test",
+                    cpp_hash="weeklyghcr000001",
+                    run_number=run_num,
+                    msys2_config=config,
+                    msys2_env_id=env_id,
+                    remote_main_sha=MAIN_SHA,
+                    now_epoch=NOW_EPOCH,
+                    http_get=ghcr_http,
+                )
+                self.assertEqual(p.reason, "ok")
+                self.assertEqual(p.msys2_allow_map, {})
+                self.assertEqual(p.remaining_budget_bytes, 363_064_026)
+                _assert_unified_cap(p, 0)
+                seen_ghcr.update(p.allow_map.keys())
+            self.assertEqual(seen_ghcr, set(policy.PRESET_ORDER))
+
     def test_sha256_tier2_ordering_avoids_stride_aliasing_for_strides_1_7_9_18(self) -> None:
-        # Under 8.184 GB steady state (remaining 1.566 GB), even if Windows presets never save
-        # (below threshold) and run_number advances by stride 1, 7, 9, or 18, all 6 fitting
-        # Linux presets enter allow_map (zero stride aliasing / zero starvation).
+        # Under 8.184 GB steady state (remaining 1.616 GB, 836 MB after 2 x 390 MB MSYS2 reserves),
+        # all 7 Linux presets (including linux-gcc-control via the 350 MB pruned admission floor)
+        # enter allow_map across strides 1, 2, 4, 7, 9, and 18 (zero stride aliasing / starvation).
         caches, total = self._steady_state_8184mb()
         expected_linux = {
+            "linux-gcc-control",
             "linux-gcc-debug",
             "linux-gcc-release",
             "linux-clang-asan",
@@ -640,7 +1081,7 @@ class PlanBudgetTests(unittest.TestCase):
             "linux-gcc-static",
             "linux-oldest-cmake",
         }
-        for stride in (1, 7, 9, 18):
+        for stride in (1, 2, 4, 7, 9, 18):
             seen: set[str] = set()
             for step in range(60):
                 plan = policy.compute_budget_plan(
@@ -652,7 +1093,6 @@ class PlanBudgetTests(unittest.TestCase):
                     run_number=100 + step * stride,
                 )
                 self.assertEqual(plan.reason, "ok")
-                self.assertNotIn("linux-gcc-control", plan.allow_map)
                 self.assertEqual(plan.remaining_budget_bytes, 1_616_000_000)
                 self.assertLessEqual(
                     sum(plan.allow_map.values()) + sum(plan.msys2_allow_map.values()),
@@ -667,9 +1107,9 @@ class PlanBudgetTests(unittest.TestCase):
         caches, total = self._steady_state_8184mb(
             cpp_hashes={"windows-mingw-release": new_hash, "windows-mingw-control": new_hash}
         )
-        # Pick a run where Weyl leader falls inside Tier 2 (6 of 8 fitting presets) -> leftover
+        # Pick a run where Weyl leader falls inside Tier 2 (7 of 9 fitting presets) -> leftover
         # budget stays in Tier 2 ahead of Tier 3 exact-hit Windows presets.
-        t2_leader_run = next(r for r in range(50) if policy._weyl_leader_index(r, 8) < 6)
+        t2_leader_run = next(r for r in range(50) if policy._weyl_leader_index(r, 9) < 7)
         plan = policy.compute_budget_plan(
             caches=caches,
             usage_bytes=total,
@@ -682,18 +1122,18 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertIn("windows-mingw-control", plan.skipped_exact_hit)
         self.assertNotIn("windows-mingw-release", plan.allow_map)
         self.assertNotIn("windows-mingw-control", plan.allow_map)
-        self.assertNotIn("linux-gcc-control", plan.allow_map)
         self.assertTrue(any(p.startswith("linux-") for p in plan.allow_map))
 
         # Mixed Tier 2 (only linux-gcc-debug on old cpp_hash, never saves below-threshold) +
         # Tier 3 (other 8 presets match current cpp_hash, e.g. compiler upgrade):
-        # Across EVERY stride (1, 4, 7, 9, 18) and EVERY sliding 102-run window across start
-        # points in range(1, 500), ALL 8 fitting presets (including linux-clang-asan and
-        # windows-mingw-release) MUST have ZERO starvation windows and bounded gap <= 25 runs!
+        # Across EVERY stride (1, 2, 4, 7, 9, 18) and EVERY sliding 102-run window across start
+        # points in range(1, 500), ALL 9 fitting presets (including linux-gcc-control,
+        # linux-clang-asan, and windows-mingw-release) MUST have ZERO starvation windows and
+        # bounded gap <= 25 runs!
         tier3_hashes = {p: new_hash for p in policy.PRESET_ORDER if p != "linux-gcc-debug"}
         caches_mix, total_mix = self._steady_state_8184mb(cpp_hashes=tier3_hashes)
-        expected_fitting = [p for p in policy.PRESET_ORDER if p != "linux-gcc-control"]
-        for stride in (1, 4, 7, 9, 18):
+        expected_fitting = list(policy.PRESET_ORDER)
+        for stride in (1, 2, 4, 7, 9, 18):
             seq_len = 500 + 102
             admitted_per_step: list[set[str]] = []
             last_seen = {p: -1 for p in expected_fitting}
@@ -728,13 +1168,14 @@ class PlanBudgetTests(unittest.TestCase):
                 zero_windows = sum(1 for start in range(500) if prefix[start + 102] - prefix[start] == 0)
                 self.assertEqual(zero_windows, 0, f"stride={stride} preset={p} had {zero_windows} zero-grant 102-run windows")
 
-        # Free space so remaining after 780 MB MSYS2 reserve >= 2.10 GB -> linux-gcc-control gets admitted.
+        # Free space so remaining after 780 MB MSYS2 reserve >= 2.10 GB -> linux-gcc-control gets
+        # its full 2.10 GB hard_cap grant when it leads (and may also get >= 350 MB leftover grants).
         caches_open, _ = self._steady_state_8184mb()
         for i in range(9):
             caches_open[i]["size_in_bytes"] = 10_000_000
         total_open = sum(int(c["size_in_bytes"]) for c in caches_open)
         self.assertLessEqual(total_open, 6_920_000_000)
-        admitted_control = False
+        admitted_control_full = False
         for run_num in range(60):
             p_open = policy.compute_budget_plan(
                 caches=caches_open,
@@ -744,11 +1185,13 @@ class PlanBudgetTests(unittest.TestCase):
                 cpp_hash="openhash00000001",
                 run_number=run_num,
             )
-            if "linux-gcc-control" in p_open.allow_map:
-                admitted_control = True
-                self.assertEqual(p_open.allow_map["linux-gcc-control"], 2_100_000_000)
+            if p_open.allow_map.get("linux-gcc-control") == 2_100_000_000:
+                admitted_control_full = True
                 break
-        self.assertTrue(admitted_control, "linux-gcc-control was never admitted even with >= 2.1 GB free after MSYS2")
+        self.assertTrue(
+            admitted_control_full,
+            "linux-gcc-control never received full 2.1 GB hard_cap grant even with >= 2.1 GB free after MSYS2",
+        )
 
     def test_unsaved_cold_recovery_beats_existing_caches(self) -> None:
         caches, total = self._steady_state_8184mb(exclude_presets={"linux-gcc-debug"})
@@ -776,10 +1219,10 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertEqual(p1.reason, "ok")
         self.assertTrue(p1.allow_map or p1.msys2_allow_map)
 
-        # After uploads push usage to 9.6 GB (remaining 150 MB) -> no slot fits -> {}
-        caches_r2 = caches_r1 + [_cache_entry(5000, "ccache-uploaded-r1", 9_600_000_000 - total_r1, age_days=0.01)]
+        # After uploads push usage to 9.72 GB (remaining 80 MB < 100 MB Windows floor) -> no slot fits -> {}
+        caches_r2 = caches_r1 + [_cache_entry(5000, "ccache-uploaded-r1", 9_720_000_000 - total_r1, age_days=0.01)]
         p2 = policy.compute_budget_plan(
-            caches=caches_r2, usage_bytes=9_600_000_000, usage_count=len(caches_r2), now_epoch=NOW_EPOCH, run_number=2
+            caches=caches_r2, usage_bytes=9_720_000_000, usage_count=len(caches_r2), now_epoch=NOW_EPOCH, run_number=2
         )
         self.assertEqual(p2.allow_map, {})
         self.assertEqual(p2.msys2_allow_map, {})

@@ -96,6 +96,14 @@ PRESET_SPECS: dict[str, tuple[int, bool]] = {
 }
 PRESET_ORDER: tuple[str, ...] = tuple(PRESET_SPECS.keys())
 
+# Pruned zstd ccache snapshot admission floors for existing Tier 2 / Tier 3 presets.
+# Measured pruned snapshots on `main` are <= 62.6 MB on Windows and <= 269.4 MB on
+# Linux; capping `min_req` here with safety margin lets recovery proceed when tight
+# headroom opens while `grant` stays `min(hard_cap, left)` and downstream
+# `prune-and-decide` strictly rejects any actual pruned cache exceeding `grant`.
+EXISTING_PRUNED_MIN_REQ_WINDOWS_BYTES = 100_000_000
+EXISTING_PRUNED_MIN_REQ_LINUX_BYTES = 350_000_000
+
 # MSYS2 environment cache slots managed inside the same unified 10 GB budget.
 MSYS2_DEFAULT_PKG_HASHES: dict[str, str] = {
     "release": "799b0a974204",
@@ -768,11 +776,13 @@ def compute_budget_plan(
       3. Synced MSYS2 variants (Tier 1.5: reserved before Tier 2 ccache so ccache churn
          never exhausts the 2 x 390 MB MSYS2 recovery headroom).
       4. Existing ccache presets (Tier 2 non-exact-hit + Tier 3 exact-hit `-${cpp_hash}`):
-         pick `#1` leader deterministically across all fitting existing presets (`t2_fit + t3_fit`)
-         via Weyl low-discrepancy rotation (`WEYL_LN2`; empirically verified max gap <= 25 runs
-         on strides 1/2/4/7/9/18; stateless linear steps can still alias at rational-convergent
-         strides such as 22/44 or multiples of 2^32), then allocate any leftover budget to
-         remaining `t2_fit` before `t3_fit`.
+         admit candidates when `left >= min(latest_size, hard_cap, pruned_min_req)`
+         (100 MB Windows / 350 MB Linux), pick `#1` leader deterministically across all
+         fitting existing presets (`t2_fit + t3_fit`) via Weyl low-discrepancy rotation
+         (`WEYL_LN2`; empirically verified max gap <= 25 runs on strides 1/2/4/7/9/18;
+         stateless linear steps can still alias at rational-convergent strides such as
+         22/44 or multiples of 2^32), then allocate any leftover budget to remaining
+         `t2_fit` before `t3_fit` with `grant = min(hard_cap, left)`.
     """
     if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
         print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
@@ -837,7 +847,10 @@ def compute_budget_plan(
             newest_ts = parse_iso_timestamp(str(newest["created_at"])) or 0.0
             cache_ages_days[preset] = round(max(0.0, (now_epoch - newest_ts) / 86400.0) if newest_ts > 0 else 0.0, 2)
             latest_size = int(newest["size_in_bytes"])
-            min_req = min(latest_size, hard_cap) if latest_size > 0 else (hard_cap * 75) // 100
+            pruned_min_req = (
+                EXISTING_PRUNED_MIN_REQ_WINDOWS_BYTES if is_windows else EXISTING_PRUNED_MIN_REQ_LINUX_BYTES
+            )
+            min_req = min(latest_size, hard_cap, pruned_min_req) if latest_size > 0 else (hard_cap * 75) // 100
             item = (preset, min_req, hard_cap)
             if cpp_hash and any(str(e["key"]).endswith(f"-{cpp_hash}") for e in entries):
                 exact_hit_presets.append(preset)
