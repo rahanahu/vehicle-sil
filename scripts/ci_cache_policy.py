@@ -798,13 +798,14 @@ def compute_budget_plan(
          admit candidates when `left >= min(latest_size, hard_cap, pruned_min_req)` using
          per-preset pruned zstd floors (`EXISTING_PRUNED_MIN_REQ_BYTES`: 100/150/200/350 MB).
          When `left < 350 MB` with stale Tier 2 Windows presets and no fitting non-Windows
-         Tier 2 preset at `>= DEFAULT_REFRESH_AGE_DAYS`, rotate the leader across stale
-         Windows presets (`WEYL_LN2`) and pair a second fitting slot on 50% of runs
-         (`WEYL_PHI`, independent of `WEYL_LN2`) so single-slot recovery still gets full
-         `left` on the other 50%. Otherwise rotate `#1` leader unweighted across all
-         fitting existing presets (`t2_fit + t3_fit`) via `WEYL_LN2` and reserve `min_t2`
-         for Tier 2 whenever a Tier 3 leader and Tier 2 candidate both fit
-         (`left >= leader_min_req + min_t2`).
+         preset (`t2_fit + t3_fit`) at `>= DEFAULT_REFRESH_AGE_DAYS`, rotate the leader
+         across stale Windows presets (`WEYL_LN2`) and pair a second fitting slot on 50%
+         of runs (`WEYL_PHI`, independent of `WEYL_LN2`) so single-slot recovery still gets
+         full `left` on the other 50%. Otherwise rotate `#1` leader unweighted across all
+         fitting existing presets (`t2_fit + t3_fit`) via `WEYL_LN2`, and on 50% of runs
+         (`WEYL_PHI`) reserve `min_t2` for Tier 2 whenever a Tier 3 leader and Tier 2
+         candidate both fit (`left >= leader_min_req + min_t2`) while granting full `left`
+         on the other 50% so slightly grown Tier 3 compiler updates can still recover.
     """
     if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
         print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
@@ -931,13 +932,14 @@ def compute_budget_plan(
 
     # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing):
     # Under tight headroom (< 350 MB) with stale Tier 2 Windows presets and no fitting
-    # non-Windows Tier 2 preset at >= DEFAULT_REFRESH_AGE_DAYS, protect Windows recovery
+    # non-Windows preset (`pool`) at >= DEFAULT_REFRESH_AGE_DAYS, protect Windows recovery
     # by rotating the leader across `t2_win` (WEYL_LN2) and pairing a second fitting slot
     # on 50% of runs via an independent Weyl sequence (WEYL_PHI) so the other 50% grant
     # full `left` when a single preset exceeds `left - second_min_req`. Once any fitting
-    # non-Windows Tier 2 preset reaches >= 5 days (or `t2_win` is empty / `left >= 350 MB`),
-    # use unweighted Weyl rotation across `t2_fit + t3_fit`, capping a Tier 3 leader to
-    # `left - min_t2` whenever both fit so Tier 2 still gets a slot in the same run.
+    # non-Windows preset reaches >= 5 days (or `t2_win` is empty / `left >= 350 MB`),
+    # use unweighted Weyl rotation across `t2_fit + t3_fit`, alternating 50/50 (`WEYL_PHI`)
+    # between capping a Tier 3 leader to `left - min_t2` (leaving room for Tier 2) and
+    # granting full `left` (so slightly grown Tier 3 compiler updates can still save).
     t2_fit = [item for item in tier2_ccache if left >= item[1]]
     t3_fit = [item for item in tier3_ccache if left >= item[1]]
     pool = t2_fit + t3_fit
@@ -945,7 +947,7 @@ def compute_budget_plan(
         t2_win = [item for item in t2_fit if PRESET_SPECS[item[0]][1]]
         aged_non_win = any(
             not PRESET_SPECS[item[0]][1] and cache_ages_days.get(item[0], 0.0) >= DEFAULT_REFRESH_AGE_DAYS
-            for item in t2_fit
+            for item in pool
         )
         if left < TIGHT_BUDGET_THRESHOLD_BYTES and t2_win and not aged_non_win:
             leader = t2_win[_weyl_leader_index(run_number, len(t2_win))]
@@ -986,10 +988,11 @@ def compute_budget_plan(
                 + [item for item in t2_fit if item[0] != leader[0]]
                 + [item for item in t3_fit if item[0] != leader[0]]
             )
+            reserve_for_t2 = _weyl_index(run_number, 2, WEYL_PHI) == 0
             min_t2 = min((item[1] for item in t2_fit), default=0)
             for idx, (preset, min_req, hard_cap) in enumerate(ordered):
                 if left >= min_req:
-                    if idx == 0 and leader_is_t3 and t2_fit and left >= min_req + min_t2:
+                    if idx == 0 and leader_is_t3 and reserve_for_t2 and t2_fit and left >= min_req + min_t2:
                         grant = min(hard_cap, left - min_t2)
                     else:
                         grant = min(hard_cap, left)
