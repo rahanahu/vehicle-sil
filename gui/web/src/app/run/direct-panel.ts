@@ -135,7 +135,7 @@ interface Displayed {
           <div class="row">
             <span i18n>停止対象</span>
             @if (shown.run) {
-              <strong>Run {{ shown.run.run_id }}</strong>
+              <strong><span i18n>Run</span> {{ shown.run.run_id }}</strong>
             }
             <strong>{{ shown.targets.join(', ') }}</strong>
             <button
@@ -144,7 +144,7 @@ interface Displayed {
               appRunAction
               [appRunActionContext]="context"
               (click)="stop(shown)"
-              [disabled]="stopping() || !current()"
+              [disabled]="!current()"
               data-testid="direct-stop-all"
               i18n
             >
@@ -154,7 +154,7 @@ interface Displayed {
         }
         <div role="status">
           @if (runResult()) {
-            <p>Run · {{ runResult() }}</p>
+            <p><span i18n>Run</span> · {{ runResult() }}</p>
           }
           @if (directResult()) {
             <p><span i18n>直結</span> · {{ directResult() }}</p>
@@ -178,6 +178,7 @@ export class DirectPanel {
   readonly message = signal('');
   readonly runResult = signal('');
   readonly directResult = signal('');
+  private readonly awaitingStatus = signal(true);
   private generation = 0;
   private sequence = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -186,14 +187,15 @@ export class DirectPanel {
     () =>
       this.run.ready() &&
       !this.stale() &&
+      !this.stopping() &&
+      !this.awaitingStatus() &&
       !!this.instance() &&
       this.status()?.instance === this.instance() &&
       this.api.instance() === this.instance(),
   );
   readonly display = computed<Displayed[]>(() => {
     const status = this.status();
-    this.run.session(); // Also invalidate when one active run replaces another.
-    const run = this.run.launcherRunning() ? this.run.currentTarget() : null;
+    const run = this.run.activeTarget();
     if (!status || (!run && !status.targets.length)) return [];
     const targets = status.targets.map((t) => t.target);
     const instance = status.instance;
@@ -232,6 +234,7 @@ export class DirectPanel {
     const generation = this.generation;
     this.rows.set([]);
     this.instance.set('');
+    this.awaitingStatus.set(true);
     void this.refresh();
     try {
       const result = await this.api.candidates();
@@ -253,6 +256,7 @@ export class DirectPanel {
       if (seq !== this.sequence) return;
       this.status.set(status);
       this.stale.set(false);
+      this.awaitingStatus.set(false);
     } catch {
       if (seq === this.sequence) this.stale.set(true);
     } finally {
@@ -262,6 +266,7 @@ export class DirectPanel {
   }
 
   async prepare(row: Candidate) {
+    if (this.starting() || !this.current()) return;
     this.cancel();
     const generation = this.generation;
     this.preparing.set(true);
@@ -289,8 +294,9 @@ export class DirectPanel {
     } catch (error) {
       this.message.set(failure(error));
     } finally {
+      this.awaitingStatus.set(true);
+      await this.refresh();
       this.starting.set(false);
-      void this.refresh();
     }
   }
 
@@ -319,7 +325,8 @@ export class DirectPanel {
       (error) => this.directResult.set(shown.targets.join(', ') + ' · ' + failure(error)),
     );
     await Promise.all([stopRun, stopDirect]);
+    this.awaitingStatus.set(true);
+    await this.refresh();
     this.stopping.set(false);
-    void this.refresh();
   }
 }

@@ -4697,6 +4697,10 @@
     "1888306076228869298": {
       "source": "停止要求を受理",
       "target": "Stop request accepted"
+    },
+    "3759965007855499397": {
+      "source": "Run",
+      "target": "Run"
     }
   }
 }

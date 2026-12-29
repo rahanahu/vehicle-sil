@@ -100,14 +100,44 @@ test('vehicle-free direct selection, two screens, Run stop and exact stop-all', 
       requests++;
       return route.abort();
     });
+    let resume!: () => void;
+    const held = new Promise<void>((resolve) => (resume = resolve));
+    await page.route('**/api/stop-session', async (route) => {
+      await held;
+      await route.continue();
+    });
     const last = await start(page);
     await expect(panel(page)).toContainText('Run ' + last);
     await both.click();
+    try {
+      await expect(panel(page)).toContainText('送達不明');
+      await expect(page.getByTestId('direct-prepare')).toBeDisabled();
+      await expect(both).toBeDisabled();
+    } finally {
+      resume();
+    }
     await expect(result(page, last)).toContainText('操作で停止');
-    await expect(panel(page)).toContainText('送達不明');
     expect(requests).toBe(1);
-    await second.getByTestId('direct-stop-all').click();
-    await expect(panel(second)).toContainText('回収済み');
+    await page.unroute('**/api/stop-session');
+    await page.unroute('**/api/direct/stop-all');
+    // Conversely, a refused Run stop cannot block the direct child from being reaped.
+    const alive = await start(page);
+    await expect(panel(page)).toContainText('Run ' + alive);
+    await page.route('**/api/stop-session', (route) =>
+      route.fulfill({
+        status: 409,
+        json: {
+          error: { code: 'session-changed', message: 'changed', detail: { mutated: false } },
+        },
+      }),
+    );
+    await both.click();
+    await expect(panel(page)).toContainText('拒否');
+    await expect(panel(page)).toContainText('D3 · sent · 回収済み');
+    await expect(panel(second)).not.toContainText('D3 · Diag');
+    await page.unroute('**/api/stop-session');
+    await press(stopButton(page));
+    await expect(result(page, alive)).toContainText('操作で停止');
   } finally {
     await second.close();
     await server.stop();
