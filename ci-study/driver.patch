@@ -1,0 +1,237 @@
+diff --git a/libs/trace/include/vehicle_sil/trace/trace.hpp b/libs/trace/include/vehicle_sil/trace/trace.hpp
+index 8ba930a..5afca29 100644
+--- a/libs/trace/include/vehicle_sil/trace/trace.hpp
++++ b/libs/trace/include/vehicle_sil/trace/trace.hpp
+@@ -59,7 +59,7 @@ inline bool enabled() noexcept
+ /// `events_per_thread` is rounded up to a power of two (at least 2). Returns false, and changes
+ /// nothing, if records were taken already in this process (one start per process: the
+ /// environment's, or a test's).
+-bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread = 1U << 18);
++bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread = 1U << 18, bool flush_at_process_exit = true);
+ 
+ /// Whether flush() says on stderr that the file could not be written.
+ enum class Errors
+diff --git a/libs/trace/src/trace.cpp b/libs/trace/src/trace.cpp
+index 845289a..4bc18f6 100644
+--- a/libs/trace/src/trace.cpp
++++ b/libs/trace/src/trace.cpp
+@@ -410,7 +410,7 @@ void name_thread(const char* name) noexcept
+ 
+ } // namespace detail
+ 
+-bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread)
++bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread, bool flush_at_process_exit)
+ {
+     const std::lock_guard lock(g_start_mutex);
+     if (g_tracer.load(std::memory_order_acquire) != nullptr)
+@@ -426,7 +426,10 @@ bool start(const std::filesystem::path& directory, std::uint64_t events_per_thre
+     }
+     tracer->start_ns = detail::now_ns();
+     g_tracer.store(tracer, std::memory_order_release);
+-    std::atexit(flush_at_exit);
++    if (flush_at_process_exit)
++    {
++        std::atexit(flush_at_exit);
++    }
+     detail::g_enabled.on.store(true, std::memory_order_release);
+     return true;
+ }
+diff --git a/tests/launch/CMakeLists.txt b/tests/launch/CMakeLists.txt
+index 92db7c5..f5ca30e 100644
+--- a/tests/launch/CMakeLists.txt
++++ b/tests/launch/CMakeLists.txt
+@@ -900,3 +900,10 @@ if(TARGET vehicle_sil_launch_test_ecu)
+     _vehicle_sil_tell_ctest_timeout_factor(launch_detailed_can.${part})
+   endforeach()
+ endif()
++
++foreach(driver IN ITEMS vehicle_sil_launch_control_test vehicle_sil_launch_late_join_test
++        vehicle_sil_launch_detailed_can_test vehicle_sil_launch_can_assertions_test vehicle_sil_launch_run_launcher)
++  if(TARGET ${driver})
++    target_link_libraries(${driver} PRIVATE vehicle_sil::trace)
++  endif()
++endforeach()
+diff --git a/tests/launch/launch_control_test.cpp b/tests/launch/launch_control_test.cpp
+index e1cad2e..9d2c290 100644
+--- a/tests/launch/launch_control_test.cpp
++++ b/tests/launch/launch_control_test.cpp
+@@ -8341,7 +8341,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
+ 
+ } // namespace
+ 
+-int main(int argc, char** argv)
++static int run_trace_case(int argc, char** argv)
+ {
+     try
+     {
+@@ -8464,3 +8464,10 @@ int main(int argc, char** argv)
+         return 1;
+     }
+ }
++
++#include "test_trace_main.hpp"
++
++int main(int argc, char** argv)
++{
++    return trace_test(argc, argv, "control", run_trace_case);
++}
+diff --git a/tests/launch/launch_detailed_can_test.cpp b/tests/launch/launch_detailed_can_test.cpp
+index 2bc5970..aeb1c39 100644
+--- a/tests/launch/launch_detailed_can_test.cpp
++++ b/tests/launch/launch_detailed_can_test.cpp
+@@ -1073,7 +1073,7 @@ void detailed_can_guards_and_connection_lifetime(const fs::path& ecu, const fs::
+ 
+ } // namespace
+ 
+-int main(int argc, char** argv)
++static int run_trace_case(int argc, char** argv)
+ {
+     if (argc != 5)
+     {
+@@ -1113,3 +1113,10 @@ int main(int argc, char** argv)
+         return 1;
+     }
+ }
++
++#include "test_trace_main.hpp"
++
++int main(int argc, char** argv)
++{
++    return trace_test(argc, argv, "detailed_can", run_trace_case);
++}
+diff --git a/tests/launch/launch_late_join_test.cpp b/tests/launch/launch_late_join_test.cpp
+index 57ae5ee..414cee7 100644
+--- a/tests/launch/launch_late_join_test.cpp
++++ b/tests/launch/launch_late_join_test.cpp
+@@ -1523,7 +1523,7 @@ void capability_retry_paused_and_lifecycle_races(const fs::path& ecu, const fs::
+ 
+ } // namespace
+ 
+-int main(int argc, char** argv)
++static int run_trace_case(int argc, char** argv)
+ {
+     if (argc != 5)
+     {
+@@ -1563,3 +1563,10 @@ int main(int argc, char** argv)
+         return 1;
+     }
+ }
++
++#include "test_trace_main.hpp"
++
++int main(int argc, char** argv)
++{
++    return trace_test(argc, argv, "late_join", run_trace_case);
++}
+diff --git a/tests/launch/launch_run_launcher.cpp b/tests/launch/launch_run_launcher.cpp
+index 8fa3e1e..5fd4a21 100644
+--- a/tests/launch/launch_run_launcher.cpp
++++ b/tests/launch/launch_run_launcher.cpp
+@@ -27,7 +27,7 @@ Options parse(int argc, char** argv)
+     return o;
+ }
+ 
+-int main(int argc, char** argv)
++static int run_trace_case(int argc, char** argv)
+ {
+ #ifndef _WIN32
+     // A write to the input of a launcher that has ended fails instead of ending this test.
+@@ -183,3 +183,10 @@ int main(int argc, char** argv)
+         return 1;
+     }
+ }
++
++#include "test_trace_main.hpp"
++
++int main(int argc, char** argv)
++{
++    return trace_test(argc, argv, "run", run_trace_case);
++}
+diff --git a/tests/launch/launch_run_support.cpp b/tests/launch/launch_run_support.cpp
+index 0dba27b..b9906f0 100644
+--- a/tests/launch/launch_run_support.cpp
++++ b/tests/launch/launch_run_support.cpp
+@@ -2,6 +2,7 @@
+ //
+ // The definitions of the shared code that launch_run_support.hpp declares.
+ #include "launch_run_support.hpp"
++#include "vehicle_sil/trace/trace.hpp"
+ 
+ #include "vehicle_sil/process/paths.hpp"
+ 
+@@ -745,6 +746,7 @@ ServeOnceInvocation split_serve_once_arguments(const fs::path& dir, const std::v
+ 
+ Captured launch(const Options& o, const std::vector<std::string>& args, const fs::path& dir)
+ {
++    const vehicle_sil::trace::Span span("test.launch");
+     vehicle_sil::process::CaptureOptions options;
+     options.timeout = scaled_timeout(240s);
+     options.working_directory = dir;
+@@ -790,6 +792,7 @@ Captured launch(const Options& o, const std::vector<std::string>& args, const fs
+ 
+ void expect_code(const Captured& run, int code, const std::string& what)
+ {
++    vehicle_sil::trace::instant("test.child_exit", -1, static_cast<std::uint64_t>(run.exit_code.value_or(-1)));
+     require(run.exit_code.has_value(), what + ": vehicle_sil_launch did not end\n--- stdout ---\n" +
+                                            run.standard_output + "--- stderr ---\n" + run.standard_error);
+     require(*run.exit_code == code, what + ": exit code " + std::to_string(*run.exit_code) + ", not " +
+diff --git a/tests/launch/test_run_can_assertions.cpp b/tests/launch/test_run_can_assertions.cpp
+index 1350243..1aec049 100644
+--- a/tests/launch/test_run_can_assertions.cpp
++++ b/tests/launch/test_run_can_assertions.cpp
+@@ -1778,7 +1778,7 @@ steps:
+ 
+ } // namespace
+ 
+-int main(int argc, char** argv)
++static int run_trace_case(int argc, char** argv)
+ {
+     if (argc != 4)
+     {
+@@ -1832,3 +1832,10 @@ int main(int argc, char** argv)
+         return 1;
+     }
+ }
++
++#include "test_trace_main.hpp"
++
++int main(int argc, char** argv)
++{
++    return trace_test(argc, argv, "can_assertions", run_trace_case);
++}
+diff --git a/tests/launch/test_trace_main.hpp b/tests/launch/test_trace_main.hpp
+new file mode 100644
+index 0000000..554a77e
+--- /dev/null
++++ b/tests/launch/test_trace_main.hpp
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "vehicle_sil/trace/trace.hpp"
++#include <cstdlib>
++#include <string>
++#include <string_view>
++
++// Record the owner of the test verdict. No trace environment is passed to children.
++inline int trace_test(int argc, char** argv, const char* family, int (*body)(int, char**))
++{
++    namespace tr = vehicle_sil::trace;
++    const char* const mode = std::getenv("VS_STUDY_MODE");
++    const char* const dir = std::getenv("VS_STUDY_DIR");
++    if (!mode || !dir || std::string_view(mode) == "off" || tr::enabled())
++        return body(argc, argv);
++    const bool always = std::string_view(mode) == "all";
++    if (!tr::start(dir, 1024, false))
++        return body(argc, argv);
++    tr::set_process_name(std::string(family) + "-" + (argc > 1 ? argv[argc-1] : "unknown"));
++    tr::instant("test.begin");
++    int code = body(argc, argv);
++    if (code == 0 && std::getenv("VS_STUDY_SEED_FAILURE"))
++        code = 86; // Isolated proof only, outside the timed suite.
++    const bool failed = code != 0 && code != 77;
++    tr::instant(failed ? "test.failed" : (code == 77 ? "test.skipped" : "test.passed"), -1,
++                static_cast<std::uint64_t>(code));
++    if (failed || always)
++        static_cast<void>(tr::flush());
++    return code;
++}
