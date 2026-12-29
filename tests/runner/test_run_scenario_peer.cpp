@@ -1045,8 +1045,10 @@ TEST_CASE(scenario_peer_finish_approved_only_first_step_drain_and_cutoff)
     start_thread.join();
 
     // Inject two late FirstStep observations BEFORE finish():
-    // 1. Approved unsubscribed peer Unsub observes seq==1 at 500ms (> cutoff): must be nulled by close().
-    control.hub().agent_values(unsub_conn, control::Snapshot{SimTime{500ms}, 1, {std::int64_t{7}}});
+    // 1. Approved unsubscribed peer Unsub observes seq==1 strictly past the frozen controller time
+    //    (beyond any possible cut_short() horizon, regardless of -O3 virtual-time speed): must be nulled by close().
+    const SimTime beyond_cutoff = controller.time_state().now + 500ms;
+    control.hub().agent_values(unsub_conn, control::Snapshot{beyond_cutoff, 1, {std::int64_t{7}}});
     // 2. Armed unapproved peer Target connects and emits seq==1 at 0ms (<= cutoff): must never appear.
     auto target_link = std::make_shared<StubLink>();
     const auto target_conn =
@@ -1071,7 +1073,7 @@ TEST_CASE(scenario_peer_finish_approved_only_first_step_drain_and_cutoff)
     CHECK(outcome.scenario.timeline_record != nullptr);
     const auto& rec = *outcome.scenario.timeline_record;
     CHECK(rec.recorded_to().has_value());
-    CHECK(*rec.recorded_to() < SimTime{500ms});
+    CHECK(*rec.recorded_to() < beyond_cutoff);
 
     bool saw_base = false;
     bool saw_unsub = false;
