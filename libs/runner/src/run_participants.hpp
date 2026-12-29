@@ -521,6 +521,17 @@ private:
         std::string incarnation{};
     };
 
+    struct SlotMetadata
+    {
+        std::string startup_incarnation{};
+        /// Latest failed/handed-over uncommitted Hub identity (at most 1 per slot).
+        std::optional<UncommittedMidRunPeer> uncommitted_mid_run_peer{};
+        /// Prior Hub identity captured at handover or unconfirmed-reap failure to also exclude any
+        /// late Hello arriving from an unreaped child before note_late_maps().
+        std::optional<UncommittedMidRunPeer> handed_over_start_prior{};
+        std::optional<std::chrono::steady_clock::time_point> optional_reap_deadline{};
+    };
+
     struct ActivePeerStartOp
     {
         std::size_t slot = 0;
@@ -562,13 +573,7 @@ private:
     std::string registry_uri_;
     RunSocketDir socket_dir_; ///< before children_: destroyed after children_ are killed and reaped
     std::vector<std::filesystem::path> initial_input_files_;
-    std::vector<std::string> startup_incarnations_;
-    /// Fixed-size per-slot latest failed/handed-over uncommitted Hub identity (at most 1 per slot).
-    std::vector<std::optional<UncommittedMidRunPeer>> uncommitted_mid_run_peer_;
-    /// Fixed-size per-slot prior Hub identity captured at handover or unconfirmed-reap failure to
-    /// also exclude any late Hello arriving from an unreaped child before note_late_maps().
-    std::vector<std::optional<UncommittedMidRunPeer>> handed_over_start_prior_;
-    std::vector<std::optional<std::chrono::steady_clock::time_point>> optional_reap_deadlines_;
+    std::vector<SlotMetadata> slot_metadata_;
     bool close_on_sole_optional_exit_ = false;
     std::vector<std::shared_ptr<ChildOutputGate>> gates_; ///< before children_: outlives reader threads
     std::vector<std::unique_ptr<process::Process>> children_;
