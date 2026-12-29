@@ -340,17 +340,10 @@ void RunWatch::complete_peer_start(const RunParticipants::ActiveStartStep& step,
 
     if (result.completion == PeerStartCompletion::Started)
     {
-        const SimTime confirmed = controller.runtime().now();
-        if (ctx_.scenario != nullptr)
-        {
-            try_notify(error, [&] {
-                out_.say("scenario confirmed start " + run.name + " ns=" + std::to_string(to_ns(confirmed)));
-            });
-        }
         if (ctx_.plan.record_events)
         {
             try_notify(error, [&] {
-                samples_.record_ecu_event(run.name, {confirmed, control::EventLevel::Info,
+                samples_.record_ecu_event(run.name, {controller.runtime().now(), control::EventLevel::Info,
                                                      "Runner: ECU start confirmed"});
             });
         }
@@ -383,13 +376,6 @@ bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
     const ParticipantRun& run = outcome_.participants[step.slot];
     std::exception_ptr error;
     bool detached_for_no_virtual_ecus = false;
-    const SimTime confirmed = controller.runtime().now();
-    if (ctx_.scenario != nullptr && result.completion == PeerStopCompletion::Stopped)
-    {
-        try_notify(error, [&] {
-            out_.say("scenario confirmed stop " + run.name + " ns=" + std::to_string(to_ns(confirmed)));
-        });
-    }
     if (result.completion == PeerStopCompletion::Failed)
     {
         if (outcome_.end.failed_participant.empty())
@@ -420,7 +406,7 @@ bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
     {
         try_notify(error, [&] {
             const bool forced = result.completion == PeerStopCompletion::ForcedStop;
-            samples_.record_ecu_event(run.name, {confirmed,
+            samples_.record_ecu_event(run.name, {controller.runtime().now(),
                                                 forced ? control::EventLevel::Warning : control::EventLevel::Info,
                                                 forced ? "Runner: forced ECU stop confirmed" : "Runner: ECU stop confirmed"});
         });
@@ -1005,11 +991,6 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     } stop_unwind{ctx_.controls, participants_, *req, from_scenario,
                                   stop_op_finished, stop_notified, active_peer_op_external_};
 
-                    if (from_scenario)
-                    {
-                        out_.say("scenario request stop " + req->participant + " ns=" +
-                                 std::to_string(to_ns(controller.runtime().now())));
-                    }
                     const auto reject_and_release = [&](PeerStopRejection code, std::string detail) {
                         stop_unwind.disarmed = true;
                         stop_notified = true;
@@ -1307,11 +1288,6 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     } unwind_guard{ctx_.controls, participants_, *req, from_scenario,
                                    peer_op_finished, decision_notified, active_peer_op_external_};
 
-                    if (from_scenario)
-                    {
-                        out_.say("scenario request start " + req->participant + " ns=" +
-                                 std::to_string(to_ns(controller.runtime().now())));
-                    }
                     const auto reject_start = [&](PeerStartRejection code, std::string detail,
                                                   std::vector<config::Finding> findings = {}) {
                         unwind_guard.disarmed = true;

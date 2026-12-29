@@ -1772,3 +1772,420 @@ TEST_CASE(scenario_peer_finish_preserves_late_action_failure_and_ignores_late_su
         }
     }
 }
+
+TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
+{
+    const auto good_target_vars = [] {
+        return std::vector<control::VariableInfo>{
+            make_var("u", control::ValueType::Integer, control::Causality::Input),
+            make_var("y", control::ValueType::Integer, control::Causality::Output, /*reports_avail=*/true),
+            make_var("mode", control::ValueType::Enum, control::Causality::Input, false,
+                     {control::EnumItem{"off", 0}, control::EnumItem{"on", 1}}),
+        };
+    };
+
+    // (a) Operator stop arriving before drain(p) with a succeeded start must NOT commit
+    // peer_generations_ or early samples.
+    {
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - at_ms: 0\n    start: Target\n"
+            "  - expect: { Target.y: 55 }\n    within_ms: 200\n";
+        ValidationHarness h(yaml, /*with_timeline=*/true, /*with_record_only=*/false,
+                            /*target_initially_enabled=*/false);
+        h.samples.tap(h.control.hub(), 10ms, [] { return SimTime{0ms}; }, false, false, /*scenario_lifecycle=*/true);
+
+        const auto base_v = make_var("x", control::ValueType::Integer, control::Causality::Output);
+        const auto base_conn =
+            h.control.hub().agent_connected(make_hello("Base", "base-1", 10ms, {base_v}), h.base_link);
+        h.control.hub().agent_values(base_conn, control::Snapshot{SimTime{0ms}, 1, {std::int64_t{1}}});
+
+        InProcessRegistry reg;
+        SimulationControllerOptions ctrl_opts;
+        ctrl_opts.participant_name = std::string(config::kControllerName);
+        ctrl_opts.registry_uri = reg.uri;
+        ctrl_opts.required_participants = {"Stepper"};
+        ctrl_opts.time_control = TimeControlOptions{.step = 10ms, .late_tolerance = 10ms};
+        ctrl_opts.autonomous_participants = true;
+        SimulationController controller(std::move(ctrl_opts));
+        control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
+
+        h.scenario_runner.begin(transport, [] { return false; });
+        h.scenario_runner.start(controller, h.outcome);
+        controller.guard_from(SimTime{});
+        DummyStepper stepper(reg.uri);
+        std::thread start_thread([&] {
+            try
+            {
+                controller.start(scaled_timeout(15s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        ThreadJoinGuard join_start{start_thread};
+
+        DroppedPeerOp pending;
+        CHECK(eventually([&] {
+            pending = h.scenario_runner.take_action();
+            return pending.start.has_value();
+        }, scaled_timeout(10s)));
+
+        // Request operator stop BEFORE delivering Started so run_engine_tick() sees check_stop()
+        // before drain(p) and never commits the unapproved start.
+        h.stops.request(stop_source::kStopCommand);
+        const auto live_conn =
+            h.control.hub().agent_connected(make_hello("Target", "t-op-stop", 10ms, good_target_vars()), h.target_link);
+        h.control.hub().agent_values(
+            live_conn, control::Snapshot{SimTime{0ms}, 1, {std::int64_t{0}, std::int64_t{55}, std::int64_t{0}}});
+        PeerStartOutcome started;
+        started.completion = PeerStartCompletion::Started;
+        started.decision.accepted = true;
+        started.decision.participant = "Target";
+        started.connection_id = live_conn;
+        started.incarnation = "t-op-stop";
+        pending.start->on_complete(started);
+
+        controller.abort();
+        stepper.stop();
+        start_thread.join();
+
+        WatchResult watched;
+        watched.end = WatchEnd::Interrupted;
+        h.scenario_runner.finish(controller, watched, /*for_scenario=*/false, h.outcome);
+        h.samples.untap();
+
+        CHECK(h.outcome.scenario.result.has_value());
+        CHECK(h.outcome.scenario.result->status == ScenarioStatus::Incomplete);
+        CHECK(h.outcome.scenario.result->steps[0].status == StepStatus::Unfinished);
+        CHECK(h.outcome.scenario.timeline_record != nullptr);
+        for (const auto& pg : h.outcome.scenario.timeline_record->peer_generations())
+        {
+            CHECK(pg.participant != "Target");
+        }
+        for (const auto& series : h.outcome.scenario.timeline_record->series())
+        {
+            if (series.sampled)
+            {
+                CHECK_EQ(series.sample_count, 0U);
+            }
+        }
+    }
+
+    // (b) stop_at_ms finalization with a late-succeeded start must NOT commit peer_generations_ or early samples.
+    {
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - at_ms: 0\n    start: Target\n"
+            "  - expect: { Target.y: 55 }\n    within_ms: 200\n";
+        ValidationHarness h(yaml, /*with_timeline=*/true, /*with_record_only=*/false,
+                            /*target_initially_enabled=*/false);
+        h.plan.stop_at_ms = 20;
+        h.samples.tap(h.control.hub(), 10ms, [] { return SimTime{10ms}; }, false, false, /*scenario_lifecycle=*/true);
+
+        const auto base_v = make_var("x", control::ValueType::Integer, control::Causality::Output);
+        const auto base_conn =
+            h.control.hub().agent_connected(make_hello("Base", "base-1", 10ms, {base_v}), h.base_link);
+        h.control.hub().agent_values(base_conn, control::Snapshot{SimTime{0ms}, 1, {std::int64_t{1}}});
+
+        InProcessRegistry reg;
+        SimulationControllerOptions ctrl_opts;
+        ctrl_opts.participant_name = std::string(config::kControllerName);
+        ctrl_opts.registry_uri = reg.uri;
+        ctrl_opts.required_participants = {"Stepper"};
+        ctrl_opts.stop_at = 20ms;
+        ctrl_opts.time_control = TimeControlOptions{.step = 10ms, .late_tolerance = 10ms};
+        ctrl_opts.autonomous_participants = true;
+        SimulationController controller(std::move(ctrl_opts));
+        control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
+
+        h.scenario_runner.begin(transport, [] { return false; });
+        h.scenario_runner.start(controller, h.outcome);
+        controller.guard_from(SimTime{});
+        DummyStepper stepper(reg.uri);
+        std::thread start_thread([&] {
+            try
+            {
+                controller.start(scaled_timeout(15s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        ThreadJoinGuard join_start{start_thread};
+
+        DroppedPeerOp pending;
+        CHECK(eventually([&] {
+            pending = h.scenario_runner.take_action();
+            return pending.start.has_value();
+        }, scaled_timeout(10s)));
+
+        // Wait for controller to reach stop_at = 20ms naturally, then stop stepper so Shutdown completes.
+        CHECK(eventually([&] { return controller.wall_time_to_stop_at().has_value(); }, scaled_timeout(10s)));
+        stepper.stop();
+        CHECK(eventually(
+            [&] {
+                return controller.wait_until_finished(0ms) ==
+                       SilKit::Services::Orchestration::ParticipantState::Shutdown;
+            },
+            scaled_timeout(10s)));
+        start_thread.join();
+
+        // Deliver a late Started outcome + early sample right before finish()'s stoppedAt path runs!
+        const auto live_conn =
+            h.control.hub().agent_connected(make_hello("Target", "t-stop-at", 10ms, good_target_vars()), h.target_link);
+        h.control.hub().agent_values(
+            live_conn, control::Snapshot{SimTime{10ms}, 1, {std::int64_t{0}, std::int64_t{55}, std::int64_t{0}}});
+        PeerStartOutcome started;
+        started.completion = PeerStartCompletion::Started;
+        started.decision.accepted = true;
+        started.decision.participant = "Target";
+        started.connection_id = live_conn;
+        started.incarnation = "t-stop-at";
+        pending.start->on_complete(started);
+
+        WatchResult watched;
+        watched.end = WatchEnd::Ended;
+        watched.state = SilKit::Services::Orchestration::ParticipantState::Shutdown;
+        h.scenario_runner.finish(controller, watched, /*for_scenario=*/false, h.outcome);
+        h.samples.untap();
+
+        CHECK(h.outcome.scenario.result.has_value());
+        CHECK(h.outcome.scenario.result->status == ScenarioStatus::Incomplete);
+        CHECK(h.outcome.scenario.result->steps[0].status == StepStatus::Unfinished);
+        CHECK(h.outcome.scenario.timeline_record != nullptr);
+        for (const auto& pg : h.outcome.scenario.timeline_record->peer_generations())
+        {
+            CHECK(pg.participant != "Target");
+        }
+        for (const auto& series : h.outcome.scenario.timeline_record->series())
+        {
+            if (series.sampled)
+            {
+                CHECK_EQ(series.sample_count, 0U);
+            }
+        }
+    }
+
+    // (c) Terminal start step that DOES pass preserves its observed first_step in TimelineRecord.
+    {
+        const std::string yaml = "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 0\n    start: Target\n";
+        ValidationHarness h(yaml, /*with_timeline=*/true, /*with_record_only=*/false,
+                            /*target_initially_enabled=*/false);
+        h.samples.tap(h.control.hub(), 10ms, [] { return SimTime{0ms}; }, false, false, /*scenario_lifecycle=*/true);
+
+        const auto base_v = make_var("x", control::ValueType::Integer, control::Causality::Output);
+        const auto base_conn =
+            h.control.hub().agent_connected(make_hello("Base", "base-1", 10ms, {base_v}), h.base_link);
+        h.control.hub().agent_values(base_conn, control::Snapshot{SimTime{0ms}, 1, {std::int64_t{1}}});
+
+        InProcessRegistry reg;
+        SimulationControllerOptions ctrl_opts;
+        ctrl_opts.participant_name = std::string(config::kControllerName);
+        ctrl_opts.registry_uri = reg.uri;
+        ctrl_opts.required_participants = {"Stepper"};
+        ctrl_opts.time_control = TimeControlOptions{.step = 10ms, .late_tolerance = 10ms};
+        ctrl_opts.autonomous_participants = true;
+        SimulationController controller(std::move(ctrl_opts));
+        control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
+
+        h.scenario_runner.begin(transport, [] { return false; });
+        h.scenario_runner.start(controller, h.outcome);
+        controller.guard_from(SimTime{});
+        DummyStepper stepper(reg.uri);
+        std::thread start_thread([&] {
+            try
+            {
+                controller.start(scaled_timeout(15s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        ThreadJoinGuard join_start{start_thread};
+
+        DroppedPeerOp pending;
+        CHECK(eventually([&] {
+            pending = h.scenario_runner.take_action();
+            return pending.start.has_value();
+        }, scaled_timeout(10s)));
+
+        const auto live_conn =
+            h.control.hub().agent_connected(make_hello("Target", "t-term-ok", 10ms, good_target_vars()), h.target_link);
+        // Emit sequence==1 at 0ms (within terminal step cutoff) before completing Started.
+        h.control.hub().agent_values(
+            live_conn, control::Snapshot{SimTime{0ms}, 1, {std::int64_t{0}, std::int64_t{12}, std::int64_t{0}}});
+        PeerStartOutcome started;
+        started.completion = PeerStartCompletion::Started;
+        started.decision.accepted = true;
+        started.decision.participant = "Target";
+        started.connection_id = live_conn;
+        started.incarnation = "t-term-ok";
+        pending.start->on_complete(started);
+
+        CHECK(eventually([&] { return h.scenario_runner.over(); }, scaled_timeout(10s)));
+        controller.abort();
+        stepper.stop();
+        start_thread.join();
+
+        WatchResult watched;
+        watched.end = WatchEnd::Interrupted;
+        h.scenario_runner.finish(controller, watched, /*for_scenario=*/true, h.outcome);
+        h.samples.untap();
+
+        CHECK(h.outcome.scenario.result.has_value());
+        CHECK(h.outcome.scenario.result->status == ScenarioStatus::Passed);
+        CHECK(h.outcome.scenario.result->steps[0].status == StepStatus::Passed);
+        CHECK(h.outcome.scenario.timeline_record != nullptr);
+        bool saw_target = false;
+        for (const auto& pg : h.outcome.scenario.timeline_record->peer_generations())
+        {
+            if (pg.participant == "Target")
+            {
+                saw_target = true;
+                CHECK_EQ(pg.generation, 1U);
+                CHECK(pg.first_step_origin == "unknown");
+                CHECK(pg.first_step == std::optional<SimTime>(SimTime{0ms}));
+            }
+        }
+        CHECK(saw_target);
+    }
+}
+
+TEST_CASE(scenario_peer_stop_submission_forwards_crashed_tracked_peer_and_rejects_untracked)
+{
+    const auto good_target_vars = [] {
+        return std::vector<control::VariableInfo>{
+            make_var("u", control::ValueType::Integer, control::Causality::Input),
+            make_var("y", control::ValueType::Integer, control::Causality::Output, /*reports_avail=*/true),
+            make_var("mode", control::ValueType::Enum, control::Causality::Input, false,
+                     {control::EnumItem{"off", 0}, control::EnumItem{"on", 1}}),
+        };
+    };
+
+    // (a) Tracked peer disconnects (crashes) right before stop submission -> peer_action(Stop, true)
+    // forwards tracked (connection_id, incarnation) to RunWatch, where PrecedingFault maps to
+    // Cancelled and yields cleanly to participant-failed through superseded().
+    {
+        const std::string yaml = "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    stop: Target\n";
+        ValidationHarness h(yaml, /*with_timeline=*/false, /*with_record_only=*/false,
+                            /*target_initially_enabled=*/true);
+        h.samples.tap(h.control.hub(), 10ms, [] { return SimTime{0ms}; }, false, false, /*scenario_lifecycle=*/true);
+
+        const auto base_v = make_var("x", control::ValueType::Integer, control::Causality::Output);
+        static_cast<void>(h.control.hub().agent_connected(make_hello("Base", "base-1", 10ms, {base_v}), h.base_link));
+        const auto target_conn =
+            h.control.hub().agent_connected(make_hello("Target", "target-1", 10ms, good_target_vars()), h.target_link);
+
+        InProcessRegistry reg;
+        SimulationControllerOptions ctrl_opts;
+        ctrl_opts.participant_name = std::string(config::kControllerName);
+        ctrl_opts.registry_uri = reg.uri;
+        ctrl_opts.required_participants = {"Stepper"};
+        ctrl_opts.time_control = TimeControlOptions{.step = 10ms, .late_tolerance = 10ms};
+        ctrl_opts.autonomous_participants = true;
+        SimulationController controller(std::move(ctrl_opts));
+        control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
+
+        h.scenario_runner.begin(transport, [] { return false; });
+
+        // Simulate Target crashing on Hub before step 0 (at_ms: 10, stop: Target) submits.
+        h.control.hub().agent_disconnected(target_conn);
+
+        h.scenario_runner.start(controller, h.outcome);
+        controller.guard_from(SimTime{});
+        DummyStepper stepper(reg.uri);
+        std::thread start_thread([&] {
+            try
+            {
+                controller.start(scaled_timeout(15s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        ThreadJoinGuard join_start{start_thread};
+
+        DroppedPeerOp pending;
+        CHECK(eventually([&] {
+            pending = h.scenario_runner.take_action();
+            return pending.stop.has_value();
+        }, scaled_timeout(10s)));
+        CHECK(pending.stop->participant == "Target");
+        CHECK_EQ(pending.stop->connection_id, target_conn);
+        CHECK(pending.stop->incarnation == "target-1");
+
+        // RunWatch classifies the crashed peer as PrecedingFault -> Cancelled.
+        notify_peer_stop_rejected(std::move(*pending.stop), PeerStopRejection::PrecedingFault,
+                                  "required participant 'Target' already left the simulation");
+        CHECK(eventually([&] { return h.scenario_runner.over(); }, scaled_timeout(10s)));
+
+        controller.abort();
+        stepper.stop();
+        start_thread.join();
+
+        WatchResult watched;
+        watched.end = WatchEnd::Failed;
+        h.scenario_runner.finish(controller, watched, /*for_scenario=*/false, h.outcome);
+        h.samples.untap();
+
+        CHECK(h.outcome.scenario.result.has_value());
+        CHECK(h.outcome.scenario.result->status == ScenarioStatus::Incomplete);
+        CHECK(h.outcome.scenario.result->steps[0].code.empty());
+    }
+
+    // (b) Untracked / standby / already-stopped peer at stop submission still fails immediately
+    // with scenario-peer without forwarding to RunWatch.
+    {
+        const std::string yaml = "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 0\n    stop: Target\n";
+        ValidationHarness h(yaml, /*with_timeline=*/false, /*with_record_only=*/false,
+                            /*target_initially_enabled=*/false);
+        h.samples.tap(h.control.hub(), 10ms, [] { return SimTime{0ms}; }, false, false, /*scenario_lifecycle=*/true);
+
+        const auto base_v = make_var("x", control::ValueType::Integer, control::Causality::Output);
+        static_cast<void>(h.control.hub().agent_connected(make_hello("Base", "base-1", 10ms, {base_v}), h.base_link));
+
+        InProcessRegistry reg;
+        SimulationControllerOptions ctrl_opts;
+        ctrl_opts.participant_name = std::string(config::kControllerName);
+        ctrl_opts.registry_uri = reg.uri;
+        ctrl_opts.required_participants = {"Stepper"};
+        ctrl_opts.time_control = TimeControlOptions{.step = 10ms, .late_tolerance = 10ms};
+        ctrl_opts.autonomous_participants = true;
+        SimulationController controller(std::move(ctrl_opts));
+        control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
+
+        h.scenario_runner.begin(transport, [] { return false; });
+        h.scenario_runner.start(controller, h.outcome);
+        controller.guard_from(SimTime{});
+        DummyStepper stepper(reg.uri);
+        std::thread start_thread([&] {
+            try
+            {
+                controller.start(scaled_timeout(15s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        ThreadJoinGuard join_start{start_thread};
+
+        CHECK(eventually([&] { return h.scenario_runner.over(); }, scaled_timeout(10s)));
+        CHECK(!h.scenario_runner.has_pending_action());
+
+        controller.abort();
+        stepper.stop();
+        start_thread.join();
+
+        WatchResult watched;
+        watched.end = WatchEnd::Interrupted;
+        h.scenario_runner.finish(controller, watched, /*for_scenario=*/true, h.outcome);
+        h.samples.untap();
+
+        CHECK(h.outcome.scenario.result.has_value());
+        CHECK(h.outcome.scenario.result->status == ScenarioStatus::Failed);
+        CHECK(h.outcome.scenario.result->steps[0].code == "scenario-peer");
+        CHECK(h.outcome.scenario.result->steps[0].message.find("is not running") != std::string::npos);
+    }
+}
+

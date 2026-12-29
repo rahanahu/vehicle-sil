@@ -177,81 +177,6 @@ std::string RunScenario::validate_restarted_peer(std::size_t slot, const std::st
     return {};
 }
 
-void RunScenario::drain_action()
-{
-    {
-        const std::lock_guard lock(completion_mutex_);
-        if (!action_result_)
-        {
-            return;
-        }
-        drained_action_ = std::exchange(action_result_, std::nullopt);
-    }
-    const std::string name = std::exchange(action_peer_, {});
-    const scenario::StepKind kind = std::exchange(action_kind_, scenario::StepKind::Set);
-    ActionResult& result = *drained_action_;
-    if (result.status != ActionStatus::Succeeded)
-    {
-        if (kind == scenario::StepKind::Start)
-        {
-            samples_.disarm_start(name);
-        }
-        return;
-    }
-
-    const auto fail = [&](std::string message) {
-        if (kind == scenario::StepKind::Start)
-        {
-            samples_.disarm_start(name);
-        }
-        result.status = ActionStatus::Failed;
-        result.detail = std::move(message);
-    };
-
-    const auto& participants = ctx_.config.participants;
-    const auto slot_it = std::ranges::find(participants, name, &config::ParticipantConfig::name);
-    if (slot_it == participants.end())
-    {
-        return fail("unknown participant slot for " + name);
-    }
-    const auto slot = static_cast<std::size_t>(slot_it - participants.begin());
-    std::erase_if(pending_disconnects_, [slot](const RunSamples::DisconnectEvent& d) { return d.participant == slot; });
-
-    if (kind == scenario::StepKind::Stop)
-    {
-        samples_.commit_stop(name);
-        port_->targets->erase(name);
-        return;
-    }
-
-    const std::vector<control::PeerInfo> peers = control_.hub().peers();
-    const auto peer = std::ranges::find(peers, name, &control::PeerInfo::participant);
-    if (peer == peers.end())
-    {
-        return fail("start binding changed for " + name);
-    }
-    if (std::string err = validate_restarted_peer(slot, name, *peer, result.started); !err.empty())
-    {
-        return fail(std::move(err));
-    }
-
-    const bool subscribe_samples =
-        (slot < places_.size() && places_[slot].has_value()) ||
-        (slot < extra_places_.size() && extra_places_[slot].has_value());
-    if (!samples_.commit_start(*peer, subscribe_samples))
-    {
-        return fail("unobserved start generation for " + name);
-    }
-
-    (*port_->targets)[name] = result.started;
-    // Unknown late origins never default to zero: pass Hub-observed `peer->first_step` verbatim.
-    engine_->peer_started(name, scenario::EnginePeer{true, peer->schema, peer->first_step});
-    if (record_)
-    {
-        record_->peer_generation(scenario::PeerGeneration{name, peer->generation, peer->first_step, "unknown", 0});
-    }
-}
-
 scenario::PeerActionResult RunScenario::peer_action(const scenario::ScenarioStep& step, bool submit)
 {
     if (!ctx_.plan.autonomous_batch_start)
@@ -264,11 +189,10 @@ scenario::PeerActionResult RunScenario::peer_action(const scenario::ScenarioStep
     }
     if (!submit)
     {
-        std::optional<ActionResult> result = std::exchange(drained_action_, std::nullopt);
-        if (!result && port_->finalizing)
+        std::optional<ActionResult> result;
         {
             const std::lock_guard lock(completion_mutex_);
-            if (action_result_ && action_result_->status == ActionStatus::Failed)
+            if (action_result_)
             {
                 result = std::exchange(action_result_, std::nullopt);
             }
@@ -277,18 +201,108 @@ scenario::PeerActionResult RunScenario::peer_action(const scenario::ScenarioStep
         {
             return scenario::PeerActionResult::pending();
         }
-        switch (result->status)
+        const std::string name = action_peer_.empty() ? step.ecu : std::exchange(action_peer_, {});
+        const scenario::StepKind kind =
+            action_kind_ == scenario::StepKind::Start || action_kind_ == scenario::StepKind::Stop
+                ? std::exchange(action_kind_, scenario::StepKind::Set)
+                : step.kind;
+
+        if (port_->finalizing)
         {
-        case ActionStatus::Succeeded:
-            return scenario::PeerActionResult::success();
-        case ActionStatus::Cancelled:
+            if (kind == scenario::StepKind::Start)
+            {
+                samples_.disarm_start(name);
+            }
+            if (result->status == ActionStatus::Failed)
+            {
+                return scenario::PeerActionResult::failure(
+                    result->detail.empty() ? std::string("peer action did not complete normally")
+                                           : std::move(result->detail));
+            }
+            // During shutdown / stop_at_ms finalization, never approve or commit an unconsumed
+            // Succeeded action.
             return scenario::PeerActionResult::cancelled(std::move(result->detail));
-        case ActionStatus::Failed:
+        }
+
+        if (result->status == ActionStatus::Cancelled)
+        {
+            if (kind == scenario::StepKind::Start)
+            {
+                samples_.disarm_start(name);
+            }
+            return scenario::PeerActionResult::cancelled(std::move(result->detail));
+        }
+        if (result->status == ActionStatus::Failed)
+        {
+            if (kind == scenario::StepKind::Start)
+            {
+                samples_.disarm_start(name);
+            }
             return scenario::PeerActionResult::failure(
                 result->detail.empty() ? std::string("peer action did not complete normally")
                                        : std::move(result->detail));
         }
-        return scenario::PeerActionResult::pending();
+
+        // ActionStatus::Succeeded at the non-finalizing ScenarioEngine::issue() boundary:
+        // validate and commit only right as the engine is about to pass the step.
+        const auto fail = [&](std::string message) {
+            if (kind == scenario::StepKind::Start)
+            {
+                samples_.disarm_start(name);
+            }
+            return scenario::PeerActionResult::failure(std::move(message));
+        };
+
+        const auto& participants = ctx_.config.participants;
+        const auto slot_it = std::ranges::find(participants, name, &config::ParticipantConfig::name);
+        if (slot_it == participants.end())
+        {
+            return fail("unknown participant slot for " + name);
+        }
+        const auto slot = static_cast<std::size_t>(slot_it - participants.begin());
+        std::erase_if(pending_disconnects_,
+                      [slot](const RunSamples::DisconnectEvent& d) { return d.participant == slot; });
+
+        if (kind == scenario::StepKind::Stop)
+        {
+            samples_.commit_stop(name);
+            port_->targets->erase(name);
+            return scenario::PeerActionResult::success();
+        }
+
+        const std::vector<control::PeerInfo> peers = control_.hub().peers();
+        const auto peer = std::ranges::find(peers, name, &control::PeerInfo::participant);
+        if (peer == peers.end())
+        {
+            return fail("start binding changed for " + name);
+        }
+        if (std::string err = validate_restarted_peer(slot, name, *peer, result->started); !err.empty())
+        {
+            return fail(std::move(err));
+        }
+
+        const bool subscribe_samples =
+            (slot < places_.size() && places_[slot].has_value()) ||
+            (slot < extra_places_.size() && extra_places_[slot].has_value());
+        if (!samples_.commit_start(*peer, subscribe_samples))
+        {
+            return fail("unobserved start generation for " + name);
+        }
+
+        (*port_->targets)[name] = result->started;
+        // Unknown late origins never default to zero: pass Hub-observed `peer->first_step` verbatim.
+        engine_->peer_started(name, scenario::EnginePeer{true, peer->schema, peer->first_step});
+        if (record_)
+        {
+            record_->peer_generation(scenario::PeerGeneration{name, peer->generation, peer->first_step, "unknown", 0});
+        }
+        // Immediately drain the newly committed early samples, availability, disconnects, and
+        // first-step metadata so terminal start steps preserve observed first_step before
+        // ScenarioEngine::close_record() and successor steps see early samples on the next tick.
+        RunSamples::ScenarioEvents committed = samples_.take_scenario_events();
+        deliver_samples(committed);
+        drain_disconnects(std::move(committed.disconnects), current_tick_);
+        return scenario::PeerActionResult::success();
     }
 
     DroppedPeerOp request;
@@ -322,22 +336,19 @@ scenario::PeerActionResult RunScenario::peer_action(const scenario::ScenarioStep
     }
     else
     {
-        const std::vector<control::PeerInfo> peers = control_.hub().peers();
-        const auto it = std::ranges::find(peers, step.ecu, &control::PeerInfo::participant);
-        if (it == peers.end() || !it->connected || it->incarnation.empty() || it->connection_id == 0)
-        {
-            return scenario::PeerActionResult::failure("no active connection for " + step.ecu);
-        }
+        // Check tracked targets first so a crashed live peer forwards to RunWatch (where it is
+        // classified authoritatively as PrecedingFault -> Cancelled yielding to participant-failed)
+        // while untracked/already-stopped peers fail immediately.
         const auto target = port_->targets->find(step.ecu);
-        if (target == port_->targets->end() ||
-            target->second != control::PeerTarget{it->connection_id, it->incarnation})
+        if (target == port_->targets->end() || target->second.connection_id == 0 ||
+            target->second.incarnation.empty())
         {
-            return scenario::PeerActionResult::failure("stop binding changed for " + step.ecu);
+            return scenario::PeerActionResult::failure("participant '" + step.ecu + "' is not running");
         }
         PeerStopRequest& stop = request.stop.emplace();
         stop.participant = step.ecu;
-        stop.connection_id = it->connection_id;
-        stop.incarnation = it->incarnation;
+        stop.connection_id = target->second.connection_id;
+        stop.incarnation = target->second.incarnation;
         stop.on_complete = [this](const PeerStopOutcome& r) {
             const bool cancelled =
                 r.completion == PeerStopCompletion::HandedOver ||

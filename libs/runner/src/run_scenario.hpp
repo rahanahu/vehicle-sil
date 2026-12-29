@@ -173,9 +173,6 @@ private:
     void mark_over();
     void note_step(const scenario::ScenarioStepRun& step);
     void note_dynamic_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step);
-    /// Moves any completed private peer action from RunWatch to the scenario thread, validates
-    /// restarted/late peer identity, period, and schema, and commits approved state.
-    void drain_action();
     /// Validates a restarted/late peer's Hub identity, positive virtual period, sample cadence,
     /// checked variable schema, and live variable indices. Returns empty string on success.
     [[nodiscard]] std::string validate_restarted_peer(std::size_t slot, const std::string& name,
@@ -259,9 +256,9 @@ private:
     bool action_intake_closed_ = false;       ///< guarded by completion_mutex_
     DroppedPeerOp action_{};                  ///< guarded by completion_mutex_, at most one in flight
     std::optional<ActionResult> action_result_{}; ///< guarded by completion_mutex_
-    std::optional<ActionResult> drained_action_{}; ///< scenario thread only (main thread after join)
     std::string action_peer_{};               ///< scenario thread only (main thread after join)
     scenario::StepKind action_kind_ = scenario::StepKind::Set; ///< scenario thread only (main thread after join)
+    std::optional<SimTime> current_tick_{};   ///< active tick virtual time on scenario thread (for post-commit drain)
     std::mutex error_mutex_;
     std::string thread_error_; ///< guarded by error_mutex_
     /// Dynamic scenario worker queue & results (used only when `ctx_.plan.allow_scenarios`).

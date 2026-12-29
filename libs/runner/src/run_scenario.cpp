@@ -227,11 +227,6 @@ RunScenario::~RunScenario() = default;
 
 void RunScenario::note_step(const scenario::ScenarioStepRun& step)
 {
-    if (step.status == scenario::StepStatus::Running && step.start &&
-        (step.kind == scenario::StepKind::Start || step.kind == scenario::StepKind::Stop))
-    {
-        out_.say("scenario submit " + step.text + " ns=" + std::to_string(to_ns(*step.start)));
-    }
     if (step.status != scenario::StepStatus::Running)
     {
         out_.say("scenario: " + scenario_step_text(step));
@@ -376,10 +371,6 @@ void RunScenario::deliver_samples(RunSamples::ScenarioEvents& events)
 
 void RunScenario::drain(std::optional<SimTime> before)
 {
-    if (port_->targets && !action_peer_.empty())
-    {
-        drain_action();
-    }
     trace::Span traceDrain("scenario.drain");
     RunSamples::ScenarioEvents events = samples_.take_scenario_events();
     traceDrain.set_arg(events.samples.size());
@@ -1702,6 +1693,14 @@ RunScenario::TickOutcome RunScenario::run_engine_tick(SimulationController& cont
                                                       SimTime p)
 try
 {
+    struct TickScope
+    {
+        std::optional<SimTime>& slot;
+        explicit TickScope(std::optional<SimTime>& s, SimTime t) noexcept : slot(s) { slot = t; }
+        ~TickScope() noexcept { slot.reset(); }
+    } tick_scope{current_tick_, p};
+
+    port_->check_stop();
     drain(p);
     port_->check_stop();
     // Live SIL Kit has no cross-service CAN step-completion barrier at `t == p` while
