@@ -91,6 +91,8 @@ jobs:
       msys2_allow_json: ${{ steps.cache-budget.outputs.msys2_allow_json }}
       msys2_allow_release: ${{ steps.cache-budget.outputs.msys2_allow_release }}
       msys2_allow_control: ${{ steps.cache-budget.outputs.msys2_allow_control }}
+      msys2_max_release: ${{ steps.cache-budget.outputs.msys2_max_release }}
+      msys2_max_control: ${{ steps.cache-budget.outputs.msys2_max_control }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -978,8 +980,26 @@ jobs:
       - name: Clean MSYS2 package cache before saving
         if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true'
         run: rm -rf /var/cache/pacman/pkg/*
-      - name: Save MSYS2 environment
+      - name: Check MSYS2 cache size budget
+        id: msys2-size-check
         if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true'
+        env:
+          MSYS2_MAX_BYTES: ${{ needs.changes.outputs.msys2_max_release }}
+          MSYS2_DIR: ${{ runner.temp }}\msys64
+        run: |
+          out_path=""
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+          summary_path=""
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+          msys2_dir=$(cygpath -m "$MSYS2_DIR")
+          python -S scripts/ci_cache_policy.py check-dir-budget \
+            --label msys2-release \
+            --dir "$msys2_dir" \
+            --max-bytes "${MSYS2_MAX_BYTES:-0}" \
+            --github-output "$out_path" \
+            --step-summary "$summary_path"
+      - name: Save MSYS2 environment
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true' && steps.msys2-size-check.outputs.should_save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\msys64
@@ -1185,8 +1205,26 @@ jobs:
       - name: Clean MSYS2 package cache before saving
         if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true'
         run: rm -rf /var/cache/pacman/pkg/*
-      - name: Save MSYS2 environment
+      - name: Check MSYS2 cache size budget
+        id: msys2-size-check
         if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true'
+        env:
+          MSYS2_MAX_BYTES: ${{ needs.changes.outputs.msys2_max_control }}
+          MSYS2_DIR: ${{ runner.temp }}\msys64
+        run: |
+          out_path=""
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+          summary_path=""
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+          msys2_dir=$(cygpath -m "$MSYS2_DIR")
+          python -S scripts/ci_cache_policy.py check-dir-budget \
+            --label msys2-control \
+            --dir "$msys2_dir" \
+            --max-bytes "${MSYS2_MAX_BYTES:-0}" \
+            --github-output "$out_path" \
+            --step-summary "$summary_path"
+      - name: Save MSYS2 environment
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true' && steps.msys2-size-check.outputs.should_save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\msys64

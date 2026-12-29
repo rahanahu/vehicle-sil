@@ -540,6 +540,8 @@ class WorkflowInvariants(unittest.TestCase):
             ("msys2_allow_json", "${{ steps.cache-budget.outputs.msys2_allow_json }}"),
             ("msys2_allow_release", "${{ steps.cache-budget.outputs.msys2_allow_release }}"),
             ("msys2_allow_control", "${{ steps.cache-budget.outputs.msys2_allow_control }}"),
+            ("msys2_max_release", "${{ steps.cache-budget.outputs.msys2_max_release }}"),
+            ("msys2_max_control", "${{ steps.cache-budget.outputs.msys2_max_control }}"),
         ):
             self.assertEqual(JOBS["changes"]["outputs"][out_key], expr)
 
@@ -609,19 +611,30 @@ class WorkflowInvariants(unittest.TestCase):
                 proc = subprocess.run([BASH, "-n", "-c", substituted], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"{label}: bash -n failed: {proc.stderr}")
 
-        # MSYS2 save & clean steps in both Windows jobs are restricted to refs/heads/main AND the unified 10 GB budget.
-        for job_name, budget_out in (
-            ("windows", "needs.changes.outputs.msys2_allow_release == 'true'"),
-            ("windows-mingw-control", "needs.changes.outputs.msys2_allow_control == 'true'"),
+        # MSYS2 clean, actual size check, and save steps in both Windows jobs are restricted to refs/heads/main
+        # AND the unified 10 GB budget + per-profile actual compressed size gate.
+        for job_name, budget_out, max_out in (
+            ("windows", "needs.changes.outputs.msys2_allow_release == 'true'", "${{ needs.changes.outputs.msys2_max_release }}"),
+            ("windows-mingw-control", "needs.changes.outputs.msys2_allow_control == 'true'", "${{ needs.changes.outputs.msys2_max_control }}"),
         ):
             steps = JOBS[job_name]["steps"]
             clean_msys = next(s for s in steps if s.get("name") == "Clean MSYS2 package cache before saving")
+            size_msys = next(s for s in steps if s.get("id") == "msys2-size-check")
             save_msys = next(s for s in steps if s.get("name") == "Save MSYS2 environment")
-            for label, step_obj in (("clean", clean_msys), ("save", save_msys)):
+            self.assertLess(steps.index(clean_msys), steps.index(size_msys), job_name)
+            self.assertLess(steps.index(size_msys), steps.index(save_msys), job_name)
+            self.assertIn("scripts/ci_cache_policy.py check-dir-budget", size_msys["run"], job_name)
+            self.assertNotIn("${{", size_msys["run"], job_name)
+            self.assertEqual(size_msys["env"].get("MSYS2_MAX_BYTES"), max_out, job_name)
+            if BASH is not None:
+                proc = subprocess.run([BASH, "-n", "-c", size_msys["run"]], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"{job_name}:msys2-size-check bash -n failed: {proc.stderr}")
+            for label, step_obj in (("clean", clean_msys), ("size", size_msys), ("save", save_msys)):
                 cond = str(step_obj.get("if", ""))
                 self.assertIn("github.ref == 'refs/heads/main'", cond, f"{job_name}:{label}")
                 self.assertIn("steps.msys2-cache.outputs.cache-hit != 'true'", cond, f"{job_name}:{label}")
                 self.assertIn(budget_out, cond, f"{job_name}:{label}")
+            self.assertIn("steps.msys2-size-check.outputs.should_save == 'true'", str(save_msys.get("if", "")), job_name)
 
     def test_non_gui_scripts_allowlist_has_no_gui_script_imports(self):
         look = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "look")["run"]

@@ -54,7 +54,7 @@ import urllib.request
 from typing import Any, Callable
 
 DEFAULT_BUDGET_BYTES = 10_000_000_000  # Conservative decimal 10 GB
-DEFAULT_SAFETY_MARGIN_BYTES = 250_000_000  # 250 MB headroom
+DEFAULT_SAFETY_MARGIN_BYTES = 200_000_000  # 200 MB headroom
 DEFAULT_MIN_MISSES = 20
 DEFAULT_MAX_MISSES_THRESHOLD = 60
 DEFAULT_MISS_RATE_PCT = 5.0
@@ -87,7 +87,7 @@ MSYS2_DEFAULT_PKG_HASHES: dict[str, str] = {
     "control": "434bfe660160",
 }
 MSYS2_VARIANT_ORDER: tuple[str, ...] = ("release", "control")
-MSYS2_DEFAULT_SLOT_BYTES = 380_000_000
+MSYS2_DEFAULT_SLOT_BYTES = 390_000_000
 MSYS2_HARD_CAP_BYTES = 800_000_000
 _MSYS2_KEY_RE = re.compile(r"^msys64-ucrt64-v\d+-(?P<imgver>.+)-(?P<pkg_hash>[0-9a-fA-F]{12})$")
 
@@ -155,6 +155,25 @@ class BudgetPlan:
     def msys2_allow_control(self) -> bool:
         return "msys2-control" in self.msys2_allow_map
 
+    @property
+    def msys2_max_release(self) -> int:
+        return self.msys2_allow_map.get("msys2-release", 0)
+
+    @property
+    def msys2_max_control(self) -> int:
+        return self.msys2_allow_map.get("msys2-control", 0)
+
+
+@dataclass(frozen=True)
+class DirBudgetDecision:
+    label: str
+    should_save: bool
+    reason: str
+    raw_bytes: int
+    zstd_bytes: int
+    effective_bytes: int
+    max_bytes: int
+
 
 @dataclass(frozen=True)
 class PruneDecision:
@@ -202,11 +221,14 @@ def parse_msys2_pkg_hashes(raw: str) -> dict[str, str]:
 
 
 def parse_iso_timestamp(raw: str) -> float | None:
-    """Parse a strict ISO-8601 UTC timestamp (with optional fractional seconds) to epoch seconds."""
+    """Parse a strict ISO-8601 timestamp with validated UTC or +/-HH:MM[:SS] offset."""
     if not isinstance(raw, str):
         return None
     text = raw.strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})", text):
+    if not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)",
+        text,
+    ):
         return None
     normalized = re.sub(r"\.(\d{6})\d+(?=[Zz+-])", r".\1", text)
     if normalized.endswith(("Z", "z")):
@@ -665,11 +687,12 @@ def _tier2_hash_key(run_number: int, slot_name: str) -> bytes:
 def _inspect_msys2_slots(
     main_caches: list[dict[str, Any]],
     msys2_pkg_hashes: dict[str, str],
-) -> tuple[list[tuple[tuple[int, int], str, str, int]], list[tuple[bytes, str, str, int]]]:
+) -> tuple[list[tuple[int, str, int]], list[tuple[int, str, int]]]:
     """Inspect `msys2-release` and `msys2-control` on `refs/heads/main`.
 
-    Missing variants or a variant lagging behind a newer runner image version are
-    placed in Tier 1; synced variants participate in Tier 2.
+    Returns `(urgent_slots, synced_slots)` where each element is `(order_idx, slot_name, slot_bytes)`.
+    Missing or image-diverged variants are prioritized before unsaved ccache (Tier 1a); synced
+    variants are reserved before Tier 2 ccache (Tier 1.5) so ccache churn can never starve MSYS2 recovery.
     """
     per_variant: dict[str, tuple[str, float, int] | None] = {}
     for variant in MSYS2_VARIANT_ORDER:
@@ -696,21 +719,21 @@ def _inspect_msys2_slots(
         else:
             diverged.update(("release", "control"))
 
-    tier1: list[tuple[tuple[int, int], str, str, int]] = []
-    tier2: list[tuple[bytes, str, str, int]] = []
+    urgent: list[tuple[int, str, int]] = []
+    synced: list[tuple[int, str, int]] = []
     for idx, variant in enumerate(MSYS2_VARIANT_ORDER):
         slot_name = f"msys2-{variant}"
         info = per_variant[variant]
         if info is None:
-            tier1.append(((0, idx), "msys2", slot_name, MSYS2_DEFAULT_SLOT_BYTES))
+            urgent.append((idx, slot_name, MSYS2_DEFAULT_SLOT_BYTES))
         else:
             _img, _ts, existing_size = info
-            est_bytes = max(MSYS2_DEFAULT_SLOT_BYTES, min(MSYS2_HARD_CAP_BYTES, existing_size))
+            slot_bytes = max(MSYS2_DEFAULT_SLOT_BYTES, min(MSYS2_HARD_CAP_BYTES, existing_size))
             if variant in diverged:
-                tier1.append(((0, idx), "msys2", slot_name, est_bytes))
+                urgent.append((idx, slot_name, slot_bytes))
             else:
-                tier2.append((b"", "msys2", slot_name, est_bytes))
-    return tier1, tier2
+                synced.append((idx, slot_name, slot_bytes))
+    return urgent, synced
 
 
 def compute_budget_plan(
@@ -725,7 +748,19 @@ def compute_budget_plan(
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
 ) -> BudgetPlan:
-    """Compute unified deterministic allowlists (ccache + MSYS2) within decimal 10 GB."""
+    """Compute unified deterministic allowlists (ccache + MSYS2) within decimal 10 GB.
+
+    Packing order:
+      1. Missing or image-diverged MSYS2 variants (Tier 1a).
+      2. Unsaved ccache presets (Tier 1b: Windows first, expandable grant up to hard_cap
+         whenever `remaining >= 75% * hard_cap`).
+      3. Synced MSYS2 variants (Tier 1.5: reserved before Tier 2 ccache so ccache churn
+         never exhausts the 2 x 390 MB MSYS2 recovery headroom).
+      4. Existing non-exact-hit ccache presets (Tier 2: deterministic SHA-256 order,
+         expandable grant `min(hard_cap, remaining)` whenever `remaining >= min(latest, hard_cap)`).
+      5. Existing `-${cpp_hash}` exact-hit ccache presets (Tier 3: deterministic SHA-256 order,
+         allowing compiler upgrades on the same `cpp_hash` when budget remains without starving Tier 2).
+    """
     if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
         print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
         return BudgetPlan(reason="api-invalid-payload")
@@ -775,18 +810,15 @@ def compute_budget_plan(
             missing_non_ccache.append(name)
 
     remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
+    msys2_urgent, msys2_synced = _inspect_msys2_slots(main_caches, pkg_hashes)
 
-    # Tier 1: (group_rank, sub_rank), kind, slot_name, est_bytes
-    #   group_rank 0: missing/diverged MSYS2, 1: unsaved Windows ccache, 2: unsaved Linux ccache
-    msys2_t1, msys2_t2_raw = _inspect_msys2_slots(main_caches, pkg_hashes)
-    tier1: list[tuple[tuple[int, int], str, str, int]] = list(msys2_t1)
-    tier2: list[tuple[bytes, str, str, int]] = [
-        (_tier2_hash_key(run_number, slot_name), kind, slot_name, est_bytes)
-        for _unused, kind, slot_name, est_bytes in msys2_t2_raw
-    ]
-
+    # ccache candidates: (sort_key, preset, min_required_bytes, hard_cap_bytes)
+    tier1_ccache: list[tuple[tuple[int, int], str, int, int]] = []
+    tier2_ccache: list[tuple[bytes, str, int, int]] = []
+    tier3_ccache: list[tuple[bytes, str, int, int]] = []
     cache_ages_days: dict[str, float] = {}
-    skipped_exact_hit: list[str] = []
+    exact_hit_presets: list[str] = []
+
     for idx, preset in enumerate(PRESET_ORDER):
         hard_cap, is_windows = PRESET_SPECS[preset]
         entries = [c for c in main_caches if str(c["key"]).startswith(f"ccache-{preset}-")]
@@ -794,14 +826,17 @@ def compute_budget_plan(
             newest = max(entries, key=lambda e: parse_iso_timestamp(str(e["created_at"])) or 0.0)
             newest_ts = parse_iso_timestamp(str(newest["created_at"])) or 0.0
             cache_ages_days[preset] = round(max(0.0, (now_epoch - newest_ts) / 86400.0) if newest_ts > 0 else 0.0, 2)
-            if cpp_hash and any(str(e["key"]).endswith(f"-{cpp_hash}") for e in entries):
-                skipped_exact_hit.append(preset)
-                continue
             latest_size = int(newest["size_in_bytes"])
-            est_bytes = min(hard_cap, max(latest_size + 50_000_000, (latest_size * 115) // 100)) if latest_size > 0 else hard_cap
-            tier2.append((_tier2_hash_key(run_number, preset), "ccache", preset, est_bytes))
+            min_req = min(latest_size, hard_cap) if latest_size > 0 else (hard_cap * 75) // 100
+            item = (_tier2_hash_key(run_number, preset), preset, min_req, hard_cap)
+            if cpp_hash and any(str(e["key"]).endswith(f"-{cpp_hash}") for e in entries):
+                exact_hit_presets.append(preset)
+                tier3_ccache.append(item)
+            else:
+                tier2_ccache.append(item)
         else:
-            tier1.append(((1 if is_windows else 2, idx), "ccache", preset, hard_cap))
+            min_req = (hard_cap * 75) // 100
+            tier1_ccache.append(((0 if is_windows else 1, idx), preset, min_req, hard_cap))
 
     if remaining_budget <= 0:
         return BudgetPlan(
@@ -811,25 +846,45 @@ def compute_budget_plan(
             remaining_budget_bytes=remaining_budget,
             dynamic_reserve_bytes=dynamic_reserve,
             missing_non_ccache=tuple(missing_non_ccache),
-            skipped_exact_hit=tuple(skipped_exact_hit),
+            skipped_exact_hit=tuple(exact_hit_presets),
         )
 
-    tier1.sort(key=lambda item: item[0])
-    tier2.sort(key=lambda item: (item[0], item[2]))
-    ordered = [(k, name, est) for _, k, name, est in tier1] + [(k, name, est) for _, k, name, est in tier2]
+    tier1_ccache.sort(key=lambda item: item[0])
+    tier2_ccache.sort(key=lambda item: (item[0], item[1]))
+    tier3_ccache.sort(key=lambda item: (item[0], item[1]))
 
     allow_map: dict[str, int] = {}
     msys2_allow_map: dict[str, int] = {}
     left = remaining_budget
-    for kind, name, est_bytes in ordered:
-        if est_bytes <= left:
-            if kind == "msys2":
-                msys2_allow_map[name] = est_bytes
-            else:
-                allow_map[name] = est_bytes
-            left -= est_bytes
 
-    reason = "ok" if (allow_map or msys2_allow_map) else ("all-exact-hit" if not ordered else "budget-too-small")
+    # Tier 1a: missing or image-diverged MSYS2 variants
+    for _idx, slot_name, slot_bytes in sorted(msys2_urgent, key=lambda item: item[0]):
+        if slot_bytes <= left:
+            msys2_allow_map[slot_name] = slot_bytes
+            left -= slot_bytes
+
+    # Tier 1b: unsaved ccache presets (expandable grant up to hard_cap when left >= 75% hard_cap)
+    for _key, preset, min_req, hard_cap in tier1_ccache:
+        if left >= min_req:
+            grant = min(hard_cap, left)
+            allow_map[preset] = grant
+            left -= grant
+
+    # Tier 1.5: synced MSYS2 variants reserved before Tier 2 ccache
+    for _idx, slot_name, slot_bytes in sorted(msys2_synced, key=lambda item: item[0]):
+        if slot_bytes <= left:
+            msys2_allow_map[slot_name] = slot_bytes
+            left -= slot_bytes
+
+    # Tier 2 (non-exact-hit existing) then Tier 3 (exact-hit existing for compiler updates)
+    for tier in (tier2_ccache, tier3_ccache):
+        for _key, preset, min_req, hard_cap in tier:
+            if left >= min_req:
+                grant = min(hard_cap, left)
+                allow_map[preset] = grant
+                left -= grant
+
+    reason = "ok" if (allow_map or msys2_allow_map) else "budget-too-small"
     return BudgetPlan(
         reason=reason,
         allow_map=allow_map,
@@ -839,7 +894,7 @@ def compute_budget_plan(
         remaining_budget_bytes=remaining_budget,
         dynamic_reserve_bytes=dynamic_reserve,
         missing_non_ccache=tuple(missing_non_ccache),
-        skipped_exact_hit=tuple(skipped_exact_hit),
+        skipped_exact_hit=tuple(exact_hit_presets),
     )
 
 
@@ -1026,6 +1081,34 @@ def prune_and_decide(
     )
 
 
+def check_dir_budget(
+    *,
+    label: str,
+    target_dir: Path,
+    max_bytes: int,
+    measure_zstd: bool = True,
+    tar_bin: str | None = None,
+    zstd_bin: str | None = None,
+) -> DirBudgetDecision:
+    """Measure directory compressed (or raw fallback) size and enforce `<= max_bytes`."""
+    if max_bytes <= 0:
+        return DirBudgetDecision(label, False, "budget-not-allowed", 0, -1, 0, max(0, max_bytes))
+    if not target_dir.exists():
+        print(f"ci_cache_policy: warning: {label} directory missing ({target_dir}); skipping save", file=sys.stderr)
+        return DirBudgetDecision(label, False, "dir-missing", 0, -1, 0, max_bytes)
+    raw_bytes = dir_size_bytes(target_dir)
+    zstd_bytes = measure_zstd_tar_bytes(target_dir, tar_bin=tar_bin, zstd_bin=zstd_bin) if measure_zstd else -1
+    effective_bytes = zstd_bytes if zstd_bytes >= 0 else raw_bytes
+    if effective_bytes > max_bytes:
+        print(
+            f"ci_cache_policy: warning: {label} cache size ({effective_bytes} B) exceeds "
+            f"budget cap ({max_bytes} B); skipping save",
+            file=sys.stderr,
+        )
+        return DirBudgetDecision(label, False, "size-cap-exceeded", raw_bytes, zstd_bytes, effective_bytes, max_bytes)
+    return DirBudgetDecision(label, True, "within-budget", raw_bytes, zstd_bytes, effective_bytes, max_bytes)
+
+
 # --- CLI entrypoint -------------------------------------------------------------------------------------------------
 
 
@@ -1058,6 +1141,8 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             "msys2_allow_json": msys2_allow_json,
             "msys2_allow_release": msys2_rel,
             "msys2_allow_control": msys2_ctrl,
+            "msys2_max_release": plan.msys2_max_release,
+            "msys2_max_control": plan.msys2_max_control,
             "cache_ages_json": ages_json,
             "reason": plan.reason,
             "current_used_bytes": plan.current_used_bytes,
@@ -1069,8 +1154,9 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
     print(
         f"ci-cache-budget: reason={plan.reason} used={plan.current_used_bytes} "
         f"remaining={plan.remaining_budget_bytes} dynamic_reserve={plan.dynamic_reserve_bytes} "
-        f"allowed={len(plan.allow_map)} exact_hit_skipped={len(plan.skipped_exact_hit)} "
-        f"msys2_release={msys2_rel} msys2_control={msys2_ctrl} "
+        f"allowed={len(plan.allow_map)} exact_hit_tier3={len(plan.skipped_exact_hit)} "
+        f"msys2_release={msys2_rel}({plan.msys2_max_release}) "
+        f"msys2_control={msys2_ctrl}({plan.msys2_max_control}) "
         f"allow_json={allow_json} msys2_allow_json={msys2_allow_json}"
     )
     if args.step_summary:
@@ -1080,9 +1166,45 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             f"- Decision: `{plan.reason}` (used `{_format_mb(plan.current_used_bytes)}`, "
             f"remaining `{_format_mb(plan.remaining_budget_bytes, allow_negative=True)}`, "
             f"dynamic reserve `{_format_mb(plan.dynamic_reserve_bytes)}`, "
-            f"exact-hit skipped `{len(plan.skipped_exact_hit)}`)\n"
+            f"exact-hit Tier 3 `{len(plan.skipped_exact_hit)}`)\n"
             f"- Allowed ccache ({len(plan.allow_map)}): `{allow_json}`\n"
-            f"- Allowed MSYS2: `release={msys2_rel}`, `control={msys2_ctrl}` (`{msys2_allow_json}`)\n",
+            f"- Allowed MSYS2: `release={msys2_rel}` (`{plan.msys2_max_release}` B), "
+            f"`control={msys2_ctrl}` (`{plan.msys2_max_control}` B)\n",
+        )
+    return 0
+
+
+def _cmd_check_dir_budget(args: argparse.Namespace) -> int:
+    decision = check_dir_budget(
+        label=args.label,
+        target_dir=Path(args.dir),
+        max_bytes=args.max_bytes,
+        measure_zstd=not args.no_measure_zstd,
+    )
+    should_save_str = "true" if decision.should_save else "false"
+    write_github_outputs(
+        args.github_output,
+        {
+            "should_save": should_save_str,
+            "reason": decision.reason,
+            "raw_bytes": decision.raw_bytes,
+            "zstd_bytes": decision.zstd_bytes,
+            "effective_bytes": decision.effective_bytes,
+            "max_bytes": decision.max_bytes,
+        },
+    )
+    print(
+        f"dir-budget[{decision.label}]: should_save={should_save_str} reason={decision.reason} "
+        f"raw_bytes={decision.raw_bytes} zstd_bytes={decision.zstd_bytes} "
+        f"effective_bytes={decision.effective_bytes} max_bytes={decision.max_bytes}"
+    )
+    if args.step_summary:
+        append_step_summary(
+            args.step_summary,
+            f"### Directory cache budget (`{decision.label}`)\n\n"
+            f"- Save: `{should_save_str}` (`{decision.reason}`), raw `{_format_mb(decision.raw_bytes)}`, "
+            f"est. zstd `{_format_mb(decision.zstd_bytes)}`, effective `{_format_mb(decision.effective_bytes)}`, "
+            f"cap `{_format_mb(decision.max_bytes)}`\n",
         )
     return 0
 
@@ -1206,6 +1328,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prune.add_argument("--ccache-bin", default="ccache", help="Path to ccache executable")
     p_prune.add_argument("--no-measure-zstd", action="store_true", help="Skip tar+zstd archive size estimation")
     p_prune.set_defaults(func=_cmd_prune_and_decide)
+
+    p_dir = sub.add_parser("check-dir-budget", help="Measure directory archive size and gate upload against max bytes.")
+    p_dir.add_argument("--label", required=True, help="Logical cache label (e.g. msys2-release)")
+    p_dir.add_argument("--dir", required=True, help="Directory to measure before upload")
+    p_dir.add_argument("--max-bytes", type=int, required=True, help="Maximum permitted size in bytes (0 denies)")
+    p_dir.add_argument("--github-output", default="", help="Path to GITHUB_OUTPUT file")
+    p_dir.add_argument("--step-summary", default="", help="Path to GITHUB_STEP_SUMMARY file")
+    p_dir.add_argument("--no-measure-zstd", action="store_true", help="Skip tar+zstd archive size estimation")
+    p_dir.set_defaults(func=_cmd_check_dir_budget)
     return parser
 
 
