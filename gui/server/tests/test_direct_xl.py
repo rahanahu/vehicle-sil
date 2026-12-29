@@ -779,3 +779,42 @@ def test_retry_registration_reentry_and_late_exit_keep_single_ownership(children
         assert completed == [handle.target] and owner.reserved_channels() == batch.keys
 
     asyncio.run(run())
+
+
+def test_displayed_batch_is_exact_and_starts_before_wait(children, monkeypatch):
+    async def run():
+        owner = make_owner(children)
+        a = owner.start(ROW, "child", A)
+        assert await a.wait_ready(2)
+        b = owner.start(OTHER, "child", B)
+        for stale in ((), (a.target,), (a.target, a.target), (a.target, "D99")):
+            with pytest.raises(Refused) as exc:
+                await owner.stop_all(expected_targets=stale)
+            assert exc.value.status == 409
+            assert not any(t.stop_requested for t in owner.targets())
+        assert b.snapshot().state == "starting"
+        gather = asyncio.gather
+        def check_barrier(*coros, **kwargs):
+            assert all(t.stop_requested for t in owner.targets())
+            assert children[0].stop.is_set()
+            return gather(*coros, **kwargs)
+
+        async def competing_screen():
+            with pytest.raises(Refused) as exc:
+                await owner.stop_all(expected_targets=tuple(t.target for t in owner.targets()))
+            assert exc.value.status == 409
+            children[0].finish()
+
+        task = asyncio.create_task(competing_screen())
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "gather", check_barrier)
+            results = await owner.stop_all(expected_targets=(b.target, a.target), timeout_s=2)
+        await task
+        assert [r.release for r in results] == ["released", "released"]
+        successor = owner.start(ROW, "child", A)
+        with pytest.raises(Refused) as exc:
+            await owner.stop_all(expected_targets=(a.target,))
+        assert exc.value.status == 409 and not successor.snapshot().stop_requested
+        await owner.shutdown(timeout_s=1)
+
+    asyncio.run(run())

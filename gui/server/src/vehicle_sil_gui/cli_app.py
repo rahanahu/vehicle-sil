@@ -23,6 +23,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .direct_catalog import Registration
 from . import __version__, control, launcher as launcher_module
 from .contracts import PROTOCOL
 from .paths import ConfigRoot, PathRejected
@@ -81,6 +82,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                                   "directory of CONFIG, else the current directory)")
     p.add_argument("--port", type=int, default=0, help="the port on 127.0.0.1 (default 0: a free one)")
     p.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    p.add_argument("--direct-xl", nargs=4, action="append", default=[],
+                   metavar=("PEER", "SIL", "DIRECT", "BRIDGE"),
+                   help="approve a root-relative peer YAML and its SIL, direct and XL bridge executables "
+                        "(repeatable, requires authentication)")
     p.add_argument("--launcher", help="the path of vehicle_sil_launch")
     p.add_argument("--external-registry", metavar="URI",
                    help="connect each run to a user-started SIL Kit registry at silkit://<loopback-host>:<port> "
@@ -176,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         return usage_error(f"--port {args.port}: write 0 (a free port) or a port from 1 to 65535")
     if args.port == 80:  # a browser leaves :80 out of Host and Origin, which the checks compare
         return usage_error("--port 80 cannot be used: choose another port, or 0 for a free one")
+    if args.direct_xl and args.no_auth:
+        return usage_error("--direct-xl requires authentication")
     if args.stop_timeout is not None and (not math.isfinite(args.stop_timeout) or args.stop_timeout < 0):
         return usage_error("--stop-timeout must be a finite number of 0 or more seconds")
     if not (1 <= args.participant_start_timeout_ms <= 10**12 and
@@ -265,6 +272,9 @@ async def serve(args: argparse.Namespace, root: Path, initial: str | None, launc
                                external_registry_uri=args.external_registry,
                                check_timeout_s=args.check_timeout, silent_after_s=args.silent_after,
                                keep_runs=args.keep_runs, save=not args.no_save,
+                               direct_xl=tuple(Registration(file, Path(sil).absolute(), Path(direct).absolute(),
+                                                            Path(bridge).absolute())
+                                               for file, sil, direct, bridge in args.direct_xl),
                                command_changes_allowed=args.allow_command_changes, auth=not args.no_auth))
     runner = web.AppRunner(server.app(), access_log=None, handle_signals=False, shutdown_timeout=RUNNER_SHUTDOWN_S)
     try:

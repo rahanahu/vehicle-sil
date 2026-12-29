@@ -54,6 +54,10 @@ class DirectXlSelection:
     selection_basis: str
     definition_version: str | None = None
     executable_version: str | None = None
+    # A shared device notice is not an exclusive channel reservation. Pin the
+    # observed users so a change between selection and opening requires confirmation.
+    in_use_by: tuple[int, ...] = ()
+    in_use_count: int = 0
 
     def __post_init__(self) -> None:
         _require_clean_str(self.value, "value", code="invalid-selection")
@@ -128,7 +132,13 @@ def parse_xl_targets(listing: object, *, selection_basis: str) -> tuple[DirectXl
         if not isinstance(can, dict):
             raise Refused(502, "launcher-output", "missing Vector XL channel identity")
         try:
+            users = item.get("in_use_by", [])
+            count = item.get("in_use_count", len(users) if isinstance(users, list) else 0)
+            if (not isinstance(users, list) or any(type(pid) is not int or pid <= 0 for pid in users)
+                    or type(count) is not int or count < len(users) or item.get("in_use", count > 0) is not (count > 0)):
+                raise Refused(502, "launcher-output", "invalid Vector XL occupancy")
             selection = DirectXlSelection(
+                in_use_by=tuple(sorted(users)), in_use_count=count,
                 value=item["value"], target=can["target"], number=can["number"], hw_type=can["hw_type"],
                 hw_index=can["hw_index"], serial=can["serial"], hw_channel=can["hw_channel"],
                 selection_basis=selection_basis,

@@ -14,6 +14,7 @@ endif()
 add_library(vehicle_sil_launch_lib STATIC
   src/usecases/check.cpp
   src/usecases/connections.cpp
+  src/usecases/direct_xl.cpp
   src/usecases/execution_runtime.cpp
   src/usecases/init.cpp
   src/usecases/monitor.cpp

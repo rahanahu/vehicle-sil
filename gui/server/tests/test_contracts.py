@@ -553,7 +553,7 @@ def test_connection_target_in_use_by_integer_pids_and_openapi_schema() -> None:
 
 def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     specs = route_specs()
-    assert len(specs) == 38
+    assert len(specs) == 43
     http_resp_models = {
         (spec.method, spec.path): spec.response_model
         for spec in specs
@@ -615,6 +615,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     stamp = "a" * 64
 
     http_responses: dict[tuple[str, str], dict] = {
+        ("GET", "/api/direct/candidates"): {"instance": "srv", "candidates": []},
+        ("POST", "/api/direct/prepare"): {"version": "v", "peer": "Diag", "channels": []},
+        ("POST", "/api/direct/start"): {"instance": "srv", "target": "D1"},
+        ("GET", "/api/direct"): {"instance": "srv", "targets": []},
+        ("POST", "/api/direct/stop-all"): {"instance": "srv", "results": []},
         ("GET", "/api/app"): {
             "vehicle_sil_gui": 7, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
             "initial_file": None,
@@ -1309,6 +1314,9 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # All HTTP request models (both file and text forms of POST /api/check + TimeCommandRequest)
     http_requests: dict[tuple[str, str], list[dict]] = {
+        ("POST", "/api/direct/prepare"): [{"instance": "srv", "id": "a", "version": "v"}],
+        ("POST", "/api/direct/start"): [{"instance": "srv", "id": "b", "version": "v"}],
+        ("POST", "/api/direct/stop-all"): [{"instance": "srv", "targets": ["D1"]}],
         ("POST", "/api/config"): [{"file": "simulation.yaml", "text": "vehicle_sil_simulation: 3\n", "stamp": stamp}],
         ("POST", "/api/scenario"): [
             {"file": "scenarios/saved.yaml", "text": "vehicle_sil_scenario: 2\nsteps: []\n"},
