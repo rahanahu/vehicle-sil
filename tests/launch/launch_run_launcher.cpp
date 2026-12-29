@@ -7,6 +7,7 @@
 // The scenarios are in launch_run_<topic>.cpp, one file for each topic, and each file lists its
 // scenarios at the top. The code they share is in launch_run_support.hpp. main() runs the scenario
 // that --scenario names.
+#include "failure_trace.hpp"
 #include "launch_run_support.hpp"
 
 Options parse(int argc, char** argv)
@@ -27,7 +28,7 @@ Options parse(int argc, char** argv)
     return o;
 }
 
-int main(int argc, char** argv)
+static int run_case(int argc, char** argv)
 {
 #ifndef _WIN32
     // A write to the input of a launcher that has ended fails instead of ending this test.
@@ -182,4 +183,10 @@ int main(int argc, char** argv)
         log(std::string("FAIL: ") + e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv)
+{
+    vehicle_sil::test::FailureTrace capture("launch_run", argc > 1 ? argv[argc - 1] : "unknown");
+    return capture.finish(run_case(argc, argv));
 }

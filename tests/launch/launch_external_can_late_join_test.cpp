@@ -6,6 +6,7 @@
 //
 // usage: vehicle_sil_launch_external_can_late_join_test <test ECU> <diagnostic ECU>
 //        <connect_tools dir> <scratch dir> <process helper> <part>
+#include "failure_trace.hpp"
 #include "launch_late_join_support.hpp"
 #include "spawn_sleeper.hpp"
 
@@ -2148,7 +2149,7 @@ void final_ecu_stop_closure_scenario_exclusion_and_pure_sil_regression(const Tes
 
 } // namespace
 
-int main(int argc, char** argv)
+static int run_case(int argc, char** argv)
 {
     if (argc != 7)
     {
@@ -2197,4 +2198,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "FAIL [%s]: %s\n", part.c_str(), e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv)
+{
+    vehicle_sil::test::FailureTrace capture("launch_external_can_late_join", argc > 1 ? argv[argc - 1] : "unknown");
+    return capture.finish(run_case(argc, argv));
 }

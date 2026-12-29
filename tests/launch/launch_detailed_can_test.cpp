@@ -7,6 +7,7 @@
 // guards, and RunConnection / RunCanSimulator teardown lifetime under close-deadline overrun.
 //
 // usage: vehicle_sil_launch_detailed_can_test <test ECU executable> <scratch directory> <process helper> <part>
+#include "failure_trace.hpp"
 #include "launch_late_join_support.hpp"
 #include "run_can_simulator.hpp"
 #include "run_connection.hpp"
@@ -1073,7 +1074,7 @@ void detailed_can_guards_and_connection_lifetime(const fs::path& ecu, const fs::
 
 } // namespace
 
-int main(int argc, char** argv)
+static int run_case(int argc, char** argv)
 {
     if (argc != 5)
     {
@@ -1112,4 +1113,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "FAIL [%s]: %s\n", part.c_str(), e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv)
+{
+    vehicle_sil::test::FailureTrace capture("launch_detailed_can", argc > 1 ? argv[argc - 1] : "unknown");
+    return capture.finish(run_case(argc, argv));
 }

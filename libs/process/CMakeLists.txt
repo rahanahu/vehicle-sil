@@ -10,7 +10,7 @@ add_library(vehicle_sil_process STATIC
   src/spawn.cpp
 )
 find_package(Threads REQUIRED)
-target_link_libraries(vehicle_sil_process PUBLIC Threads::Threads)
+target_link_libraries(vehicle_sil_process PUBLIC Threads::Threads PRIVATE vehicle_sil::trace)
 add_library(vehicle_sil::process ALIAS vehicle_sil_process)
 target_include_directories(vehicle_sil_process PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 if(VEHICLE_SIL_BUILD_TESTS)

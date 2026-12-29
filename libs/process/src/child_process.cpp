@@ -2,6 +2,7 @@
 #include "vehicle_sil/process/child_process.hpp"
 
 #include "vehicle_sil/process/detail/capture.hpp"
+#include "vehicle_sil/trace/trace.hpp"
 
 #include "spawn.hpp"
 
@@ -217,6 +218,7 @@ Captured run_captured(const std::filesystem::path& executable, const std::vector
     errWrite.reset();
     nul.reset();
 
+    trace::checkpoint("capture.started");
     Captured result;
     Sink out{result.standard_output, options.max_bytes, result.output_truncated};
     Sink err{result.standard_error, options.max_bytes, result.error_truncated, true};
@@ -260,6 +262,8 @@ Captured run_captured(const std::filesystem::path& executable, const std::vector
         }
     }
     err.finish();
+    trace::checkpoint(result.exit_code ? "capture.exited" : "capture.timeout",
+                      static_cast<unsigned>(result.exit_code.value_or(0)));
     return result;
 }
 
@@ -484,6 +488,7 @@ Captured run_captured(const std::filesystem::path& executable, const std::vector
     outWrite.reset();
     errWrite.reset();
 
+    trace::checkpoint("capture.started");
     Captured result;
     Sink out{result.standard_output, options.max_bytes, result.output_truncated};
     Sink err{result.standard_error, options.max_bytes, result.error_truncated, true};
@@ -559,6 +564,8 @@ Captured run_captured(const std::filesystem::path& executable, const std::vector
         }
     }
     err.finish();
+    trace::checkpoint(result.exit_code ? "capture.exited" : "capture.timeout",
+                      static_cast<unsigned>(result.exit_code.value_or(0)));
     return result;
 }
 
