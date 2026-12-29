@@ -1751,3 +1751,121 @@ def test_real_same_display_name_diagnostics_two_origins_edit_delete_and_stale_op
         return reply["session"]["id"] == run_id and reply["session"]["state"] == "ended"
 
     run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
+
+
+def test_real_lost_diagnostic_reply_while_busy_reconciles_definitions_and_rejects_prepare_as_busy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When a StartPeer reply is lost while the diagnostic is still connecting (peer_op_busy),
+    definitions must reconcile both accepted receipts via Ping (not 409 launcher-unsupported),
+    and prepare must fail with 409 peer-op-busy until the in-flight start finishes."""
+    from conftest import until_async
+
+    if not LAUNCHER:
+        pytest.skip("requires a Control Server launcher")
+    ecu = Path(LAUNCHER).resolve().parents[2] / "tests/launch/vehicle_sil_launch_test_ecu"
+    if os.name == "nt":
+        ecu = ecu.with_suffix(".exe")
+    if not ecu.is_file():
+        pytest.skip("requires vehicle_sil_launch_test_ecu")
+
+    root = tmp_path / "configs"
+    root.mkdir()
+    command = json.dumps([str(ecu)])
+    gate = root / "diagw.go"
+    (root / "simulation.yaml").write_text(
+        "vehicle_sil_simulation: 3\nnetworks:\n  - name: CAN0\n    kind: can\n"
+        f"participants:\n  - name: Vehicle\n    command: {command}\n",
+        encoding="utf-8",
+    )
+    (root / "Vehicle.behaviour").write_text("pid\ntalk CAN0\nstep-variables\n", encoding="utf-8")
+    (root / "DiagR.behaviour").write_text("pid\ntalk Port\nstep-variables\n", encoding="utf-8")
+    (root / "DiagW.behaviour").write_text(
+        f"pid\ntalk Port\nstep-variables\nwait-file-before-connect {gate}\n", encoding="utf-8"
+    )
+    (root / "diagr.yaml").write_text(f"vehicle_sil_peer: 1\nname: DiagR\ncommand: {command}\n", encoding="utf-8")
+    (root / "diagw.yaml").write_text(f"vehicle_sil_peer: 1\nname: DiagW\ncommand: {command}\n", encoding="utf-8")
+
+    async def talk(c: Client) -> None:
+        st, run = await c.post("api/run", {"file": "simulation.yaml"})
+        assert st == 200, run
+        target = {"instance": run["instance"]}
+        prefix = f"api/runs/{run['run_id']}/peers/"
+
+        async def connected(names: set[str]) -> bool:
+            _, reply = await c.get("api/session")
+            assert reply["session"]["id"] == run["run_id"]
+            return {p["name"] for p in reply["session"]["variables"]["peers"] if p["connected"]} == names
+
+        async def vehicle_ready() -> bool:
+            return (root / "Vehicle.pid").is_file() and await connected({"Vehicle"})
+
+        async def post(op: str, **fields: Any) -> dict[str, Any]:
+            st_op, result = await c.post(prefix + op, target | fields)
+            assert st_op == 200, (op, result)
+            return result
+
+        assert await until_async(vehicle_ready)
+
+        # 1. Attach and stop DiagR so 1 saved definition already exists.
+        defs0 = (await post("definitions"))["definitions"]
+        row_r = next(d for d in defs0 if d["file"] == "diagr.yaml" and not d["saved"])
+        prep_r = await post("prepare", definition_id=row_r["definition_id"], sha256=row_r["sha256"])
+        join_r = await post("attach", selection_id=prep_r["selection_id"], assignments={"Port": "CAN0"})
+        assert await until_async(lambda: connected({"Vehicle", "DiagR"}))
+        await post("stop", target={k: join_r[k] for k in ("peer", "incarnation", "connection_id")})
+        assert await until_async(lambda: connected({"Vehicle"}))
+
+        # 2. Prepare DiagW and scope a short fault timeout ONLY to this single attach so the RPC
+        #    times out while DiagW is still blocked at wait-file-before-connect (peer_op_busy=True).
+        defs1 = (await post("definitions"))["definitions"]
+        row_w = next(d for d in defs1 if d["file"] == "diagw.yaml" and not d["saved"])
+        prep_w = await post("prepare", definition_id=row_w["definition_id"], sha256=row_w["sha256"])
+        real_send = GrpcSource._send_peer_start
+
+        async def short_timeout_once(source, request, _deadline):
+            request.timeout_ms = 500
+            return await real_send(source, request, asyncio.get_running_loop().time() + 0.5)
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(GrpcSource, "_send_peer_start", short_timeout_once)
+                st_lost, err_lost = await c.post(
+                    prefix + "attach",
+                    target | {"selection_id": prep_w["selection_id"], "assignments": {"Port": "CAN0"}},
+                )
+            assert st_lost == 504 and err_lost["error"]["code"] == "peer-start-timeout", err_lost
+            assert err_lost["error"]["detail"]["mutated"] is True
+
+            # 3. While DiagW is STILL blocked on `gate` (peer_op_busy=True), definitions must succeed
+            #    (NOT 409 launcher-unsupported) and immediately reconcile both DiagR and DiagW receipts.
+            st_defs_busy, defs_busy_body = await c.post(prefix + "definitions", target)
+            assert st_defs_busy == 200, defs_busy_body
+            defs_busy = defs_busy_body["definitions"]
+            assert {(d["file"], d["saved"], d["peer"]) for d in defs_busy} == {
+                ("diagr.yaml", True, "DiagR"),
+                ("diagw.yaml", True, "DiagW"),
+            }, defs_busy
+            saved_r = next(d for d in defs_busy if d["peer"] == "DiagR")
+
+            # 4. PreparePeer during peer_op_busy must return 409 peer-op-busy (not launcher-unsupported/not-running/empty).
+            st_prep_busy, err_prep_busy = await c.post(
+                prefix + "prepare",
+                target | {"definition_id": saved_r["definition_id"], "sha256": saved_r["sha256"]},
+            )
+            assert st_prep_busy == 409 and err_prep_busy["error"]["code"] == "peer-op-busy", err_prep_busy
+            assert err_prep_busy["error"]["detail"]["mutated"] is False
+            assert err_prep_busy["error"]["detail"]["reason"] == "peer-op-busy"
+        finally:
+            gate.write_text("go\n", encoding="utf-8")
+
+        # 5. Once DiagW connects and peer_op_busy clears, normal control: DiagR prepare + attach succeed.
+        assert await until_async(lambda: connected({"Vehicle", "DiagW"}))
+        prep_r2 = await post("prepare", definition_id=saved_r["definition_id"], sha256=saved_r["sha256"])
+        assert prep_r2["peer"] == "DiagR"
+        await post("attach", selection_id=prep_r2["selection_id"], assignments={"Port": "CAN0"})
+        assert await until_async(lambda: connected({"Vehicle", "DiagW", "DiagR"}))
+
+        assert (await c.post("api/stop-session", target | {"run_id": run["run_id"]}))[0] == 200
+
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))

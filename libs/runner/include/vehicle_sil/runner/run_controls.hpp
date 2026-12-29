@@ -507,7 +507,9 @@ public:
     /// intake once global stop/end arrives. Never holds the intake lock during callbacks. Thread safe.
     PeerStartIntake request_peer_start(PeerStartRequest request);
 
-    /// Read-only indication for discovery. Does not reserve the operation or check a target.
+    /// Read-only run eligibility for discovery (running, attached, no scenario, intake open).
+    /// Excludes transient peer_op_busy() so capabilities and accepted definitions stay visible
+    /// while admission still serializes on check_peer_start().
     [[nodiscard]] bool peer_start_available();
 
     /// True while a single individual peer start or stop operation is pending or in flight.

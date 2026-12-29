@@ -1813,6 +1813,47 @@ private:
 
         if (choices && prep.selection_prerequisite)
         {
+            {
+                auto lease = state_->acquire_controls();
+                if (!lease)
+                {
+                    return refused("not-running", "the simulation is no longer active");
+                }
+                if (lease.controls->stops().requested() || lease.controls->phase() != runner::Phase::Running)
+                {
+                    return refused("not-running", "the simulation is not running or a global stop has been requested");
+                }
+                if (const auto wr = lease.controls->write_refusal())
+                {
+                    return refused(wr->reason.empty() ? std::string("scenario-running") : wr->reason, wr->message);
+                }
+                if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
+                {
+                    return refused("not-running", ended->message);
+                }
+                runner::ControlStage control_stage = runner::ControlStage::Detached;
+                bool control_stop_requested = false;
+                bool post_scenario_running = false;
+                lease.controls->time().look([&](const runner::TimeFacts& facts) {
+                    control_stage = facts.situation.stage;
+                    control_stop_requested = facts.situation.stop_requested;
+                    post_scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
+                                            facts.situation.dynamic_scenario_running;
+                });
+                if (control_stop_requested || control_stage != runner::ControlStage::Attached)
+                {
+                    return refused("not-running", "the simulation is not running or a global stop has been requested");
+                }
+                if (post_scenario_running)
+                {
+                    return refused("scenario-running",
+                                   "cannot start an individual participant while a scenario is running");
+                }
+                if (lease.controls->peer_op_busy())
+                {
+                    return refused("peer-op-busy", "another individual peer operation is already in progress");
+                }
+            }
             if (!local_peer_start_available())
             {
                 return refused("not-running", "the selected run cannot accept a peer");
