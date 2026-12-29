@@ -18,6 +18,8 @@ export const VALUE_WORDS = {
   notFinite: $localize`数でない値`,
 };
 
+export const DEFERRED_VALUE_TEXT = $localize`表示すると値を取得します`;
+
 const ROLES: Record<string, string> = {
   input: $localize`入力`,
   output: $localize`出力`,

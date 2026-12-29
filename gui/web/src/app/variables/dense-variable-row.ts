@@ -10,6 +10,7 @@ import {
 import type { VariableValue, WriteValue } from '@vehicle-sil/gui-client';
 import { isWriteError } from '@vehicle-sil/gui-client/low';
 import {
+  DEFERRED_VALUE_TEXT,
   blockText,
   numberProblemText,
   roleLabel,
@@ -51,8 +52,7 @@ export function splitSignalName(name: string): readonly string[] {
  * Single high-density 4-column I/O row for the Precision Workbench view:
  * `pin (★/☆) | direction/kind badge | naturally wrapping signal name | right-aligned control`.
  *
- * Uses `bindVariable()` so each row automatically watches its variable only while visible in the
- * viewport via the shared IntersectionObserver (`Visibility`), keeping 400+ variable grids smooth.
+ * Large grids use the shared IntersectionObserver. Small catalogs watch all rendered rows.
  */
 @Component({
   selector: 'app-dense-variable-row',
@@ -165,7 +165,7 @@ export function splitSignalName(name: string): readonly string[] {
               [attr.autocomplete]="'off'"
               [attr.aria-labelledby]="variable.id + '-name'"
               [attr.title]="controlTitle()"
-              [placeholder]="'—'"
+              [placeholder]="emptyValue()"
               [value]="numberFieldValue()"
               [disabled]="blocked()"
               (keydown)="inputScope.guardRepeat(numberScope, $event)"
@@ -185,7 +185,7 @@ export function splitSignalName(name: string): readonly string[] {
                 <span class="level-fill" [style.inline-size.%]="levelPercent()"></span>
               </span>
             }
-            <span class="readout pw-mono" data-testid="dense-value">{{ numericReadout() }}</span>
+            <span class="readout pw-mono" data-testid="dense-value">{{ readout() }}</span>
             @if (unit()) {
               <span class="unit pw-mono" data-testid="dense-unit">{{ unit() }}</span>
             }
@@ -201,7 +201,9 @@ export function splitSignalName(name: string): readonly string[] {
               [attr.title]="controlTitle()"
               (change)="chooseEnum(scope, enumSelect.value)"
             >
-              <option value="" disabled [selected]="selectedEnum() === null">—</option>
+              <option value="" disabled [selected]="selectedEnum() === null">
+                {{ emptyValue() }}
+              </option>
               @for (opt of enumItems(); track opt.value) {
                 <option [value]="opt.value" [selected]="selectedEnum() === opt.value">
                   {{ opt.name }}
@@ -211,7 +213,7 @@ export function splitSignalName(name: string): readonly string[] {
           }
         } @else {
           <div class="grp" [attr.title]="controlTitle()">
-            <span class="readout pw-mono" data-testid="dense-value">{{ genericReadout() }}</span>
+            <span class="readout pw-mono" data-testid="dense-value">{{ readout() }}</span>
             @if (unit()) {
               <span class="unit pw-mono" data-testid="dense-unit">{{ unit() }}</span>
             }
@@ -593,6 +595,7 @@ export class DenseVariableRow {
     return dragging ?? this.variable.pending() ?? this.variable.reading()?.value;
   });
 
+  protected readonly emptyValue = computed(() => (this.variable.deferred() ? '…' : '—'));
   protected readonly boolChecked = computed(() => this.shownValue() === true);
   protected readonly boolOn = computed(() => {
     const value = this.variable.reading()?.value;
@@ -600,7 +603,7 @@ export class DenseVariableRow {
   });
   protected readonly boolText = computed(() => {
     const value = this.item().info.writable ? this.shownValue() : this.variable.reading()?.value;
-    if (typeof value !== 'boolean') return '—';
+    if (typeof value !== 'boolean') return this.emptyValue();
     return value ? 'ON' : 'OFF';
   });
 
@@ -617,12 +620,10 @@ export class DenseVariableRow {
     return this.variable.text(value);
   });
 
-  protected readonly numericReadout = computed(() =>
-    this.variable.text(this.variable.reading()?.value),
-  );
-  protected readonly genericReadout = computed(() =>
-    this.variable.text(this.variable.reading()?.value),
-  );
+  protected readonly readout = computed(() => {
+    const value = this.variable.reading()?.value;
+    return value === undefined ? this.emptyValue() : this.variable.text(value);
+  });
 
   protected readonly levelPercent = computed(() => {
     const value = this.variable.reading()?.value;
@@ -652,6 +653,7 @@ export class DenseVariableRow {
   );
 
   protected readonly controlTitle = computed(() => {
+    if (this.variable.deferred()) return DEFERRED_VALUE_TEXT;
     const why = blockText(this.variable.block(), this.variable.launcherReason()).text;
     if (why) return why;
     return this.writeError() ?? '';

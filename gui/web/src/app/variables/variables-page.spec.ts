@@ -13,7 +13,7 @@ import { FakeWebSockets, httpExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { RunCommands } from '../core/session/run-commands';
-import { provideVisibleNow } from '../testing/visible-now';
+import { VisibleNow, provideVisibleNow } from '../testing/visible-now';
 import { Visibility } from '../widgets/visibility';
 import { VariablesPage } from './variables-page';
 import { DENSITY_STORAGE_KEY, PINS_STORAGE_KEY, VIEW_MODE_STORAGE_KEY } from './workbench-model';
@@ -315,21 +315,24 @@ describe('VariablesPage', () => {
     await flush(0);
     await renderDefers();
   };
-  /** Sends one `values` message to every active watch. */
-  const sendValues = (
-    sampleMs: number,
-    peers: Record<string, Record<string, number | boolean | null>>,
-  ) => {
+  const activeWatches = () => {
     const watches = new Set<number>();
     for (const msg of fake.last().sent as Rec[]) {
       if (typeof msg['id'] !== 'number') continue;
       if (msg['type'] === 'watch') watches.add(msg['id']);
       if (msg['type'] === 'unwatch') watches.delete(msg['id']);
     }
+    return watches;
+  };
+  /** Sends one `values` message to every active watch. */
+  const sendValues = (
+    sampleMs: number,
+    peers: Record<string, Record<string, number | boolean | null>>,
+  ) => {
     const payload = Object.fromEntries(
       Object.entries(peers).map(([peer, values]) => [peer, { sample_ms: sampleMs, values }]),
     );
-    for (const watchId of watches) {
+    for (const watchId of activeWatches()) {
       send({
         type: 'values',
         watch_id: watchId,
@@ -371,15 +374,6 @@ describe('VariablesPage', () => {
         provideHttpClientTesting(),
         { provide: SOCKET_FACTORY, useValue: fake.factory },
         provideVisibleNow(),
-        {
-          provide: Visibility,
-          useValue: {
-            observe: (_el: Element, listener: (visible: boolean) => void) => {
-              listener(true);
-              return () => undefined;
-            },
-          },
-        },
       ],
     }).compileComponents();
     http = TestBed.inject(HttpTestingController);
@@ -831,6 +825,154 @@ describe('VariablesPage', () => {
       allPill.click();
       TestBed.tick();
       expect(sectionTitles()).toEqual(['Engine', 'Body']);
+    });
+
+    it('appends a late peer to a file layout and shows its named result separately from zero counts', async () => {
+      await mount(hello(), {
+        ...noDashboard,
+        found: true,
+        dashboard: {
+          title: 'Bench',
+          panels: [],
+          sections: [{ title: 'Configured', collapsed: false, items: [{ auto: 'Engine' }] }],
+        },
+      });
+      expect(sectionTitles()).toEqual(['Configured']);
+      const description = 'outcome of the diagnostic test request';
+      const diagnostic = peerOf(
+        'Diagnostic',
+        output('diagnostic.result', {
+          type: 'enum',
+          description,
+          enum: [
+            { name: 'timed_out', value: 2 },
+            { name: 'send_failed', value: 3 },
+          ],
+        }),
+        output('diagnostic.succeeded', { type: 'integer' }),
+      );
+      send(variablesMessage([...ENGINE, diagnostic]));
+      await flush();
+      await renderDefers();
+      expect(sectionTitles()).toEqual(['Configured', 'Diagnostic']);
+      click(`${tid('ecu-pill')}[data-ecu="Diagnostic"]`);
+      expect(sectionTitles()).toEqual(['Diagnostic']);
+      expect(text('variables-count')).toBe('3 個中 2 個');
+      await flush();
+      await pushValues(100, { Diagnostic: { 'diagnostic.result': 2, 'diagnostic.succeeded': 0 } });
+      const result = rowOf('Diagnostic/diagnostic.result');
+      expect(result.querySelector('.name')?.getAttribute('title')).toBe(description);
+      expect(text('widget-enum-description')).toBe(description);
+      expect(
+        rowOf('Diagnostic/diagnostic.succeeded')
+          .querySelector(tid('widget-value'))
+          ?.textContent?.trim(),
+      ).toBe('0');
+      expect(result.querySelector(tid('widget-value'))?.textContent?.trim()).toBe('timed_out');
+      await pushValues(200, { Diagnostic: { 'diagnostic.result': 3 } });
+      expect(result.querySelector(tid('widget-value'))?.textContent?.trim()).toBe('send_failed');
+      await switchView('workbench');
+      await flush();
+      await pushValues(300, { Diagnostic: { 'diagnostic.result': 2 } });
+      const dense = rowOf('Diagnostic/diagnostic.result');
+      expect(dense.querySelector(tid('dense-name'))?.getAttribute('title')).toContain(description);
+      expect(dense.querySelector(tid('dense-value'))?.textContent).toBe('timed_out');
+      await switchView('standard');
+      send(variablesMessage(ENGINE));
+      await flush();
+      expect(sectionTitles()).toEqual(['Configured']);
+    });
+
+    it('uses only the matching participant mapping for bus labels and keeps executable write keys', async () => {
+      const gates = () =>
+        ['connected', 'tx', 'rx'].map((key) => input(`ecu.bus.DIAG_CAN.${key}`, { builtin: true }));
+      const { check } = checkBody([
+        {
+          ...checkParticipant('Diagnostic', []),
+          network_map: [{ name: 'J1939_CAN', from: 'DIAG_CAN', line: 5 }],
+        },
+      ]);
+      await mount(
+        hello({
+          peers: [peerOf('Diagnostic', ...gates()), peerOf('Attached', ...gates())],
+          session: {
+            check: {
+              ...check,
+              networks: [{ name: 'J1939_CAN', kind: 'can', participants: ['Diagnostic'] }],
+            },
+          },
+        }),
+      );
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)', 'DIAG_CAN']);
+      expect(textOf(tid('bus-gate-kind'))).toEqual(['CAN']);
+      expect(q(tid('bus-gate-modes'))?.getAttribute('aria-label')).toContain(
+        'J1939_CAN (DIAG_CAN)',
+      );
+      expect(q(tid('bus-gate-mode-tx-cut'))?.getAttribute('aria-label')).toContain(
+        'J1939_CAN (DIAG_CAN)',
+      );
+      click(tid('bus-gate-mode-tx-cut'));
+      await flush();
+      expect(http.expectOne('api/write').request.body).toEqual(
+        writeBody({
+          Diagnostic: {
+            'ecu.bus.DIAG_CAN.connected': true,
+            'ecu.bus.DIAG_CAN.tx': false,
+            'ecu.bus.DIAG_CAN.rx': true,
+          },
+        }),
+      );
+    });
+
+    it('keeps small dashboards subscribed off screen and defers again when the catalog grows', async () => {
+      const peers = (size: number) => [
+        peerOf(
+          'Bench',
+          ...Array.from({ length: size }, (_, i) => output(`flag${i}`, { type: 'bool' })),
+        ),
+      ];
+      await mountPeers(peers(64));
+      const viewport = TestBed.inject(Visibility) as unknown as VisibleNow;
+      viewport.tell(false);
+      await flush();
+      await pushValues(100, { Bench: { flag63: true } });
+      const last = () => rowOf('Bench/flag63');
+      expect(last().querySelector(tid('widget-value'))?.textContent?.trim()).toBe('オン');
+      send(variablesMessage(peers(65)));
+      await flush();
+      expect(last().querySelector(tid('widget-condition'))?.textContent).toContain(
+        '表示すると値を取得します',
+      );
+      viewport.tell(true);
+      await flush();
+      expect(last().querySelector(tid('widget-condition'))?.textContent).toContain(
+        '値はまだありません',
+      );
+    });
+
+    it('watches small Workbench rows off screen and leaves large grids viewport-bound', async () => {
+      workbench();
+      await mountPeers(samplePeers());
+      const viewport = TestBed.inject(Visibility) as unknown as VisibleNow;
+      viewport.tell(false);
+      await flush();
+      await pushValues(100, idleValues);
+      const speed = () => rowOf('Engine/engine.speed').querySelector(tid('dense-value'))!;
+      expect(speed().textContent).toContain('1000');
+      send(
+        variablesMessage([
+          ...samplePeers(),
+          peerOf('Extra', ...Array.from({ length: 400 }, (_, i) => output(`x${i}`))),
+        ]),
+      );
+      await flush();
+      viewport.tell(false);
+      await flush();
+      expect(activeWatches().size).toBe(0);
+      expect(speed().textContent).toBe('…');
+      expect(speed().closest('[title]')?.getAttribute('title')).toContain(
+        '表示すると値を取得します',
+      );
     });
 
     it('toggles between Standard and Workbench modes and persists mode and S/M/L density in localStorage', async () => {

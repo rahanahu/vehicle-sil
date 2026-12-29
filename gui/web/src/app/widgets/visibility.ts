@@ -1,4 +1,9 @@
-import { Injectable } from '@angular/core';
+import { Injectable, InjectionToken, Signal, signal } from '@angular/core';
+
+/** The Variables page opts small catalogs into eager rendering and value subscriptions together. */
+export const EAGER_VARIABLE_WATCH = new InjectionToken<Signal<boolean>>('Eager variable watch', {
+  factory: () => signal(false),
+});
 
 /**
  * 要素が画面に見えているか（少し外側も含める）を知らせる。部品が、見えている間だけ値を watch するため。

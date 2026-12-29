@@ -1,5 +1,6 @@
 import type {
   DashboardFile,
+  DashboardFileSection,
   DashboardPanelModule,
   DashboardSpan,
   VariableInfo,
@@ -350,6 +351,7 @@ export function checkDashboard(
  * - `auto: <participant>`: その participant のアプリの変数のうち、ファイルに書いていないもの（`variable` と
  *   パネルの `variables` のどれにもないもの）を既定の部品で、その場所に。監視の変数（isMonitoring）は、その
  *   まとまりの後の畳んだまとまり（monitoringTitle）に。同じ participant の 2 つ目の auto は何も置かない。
+ * - auto のない ECU の残りの変数（途中参加を含む）は、末尾に ECU ごとのまとまりで追加する。
  * 部品が変数に合うかは、ここでは確かめない（描くときに checkItem）。
  */
 export function fileDashboard(
@@ -367,10 +369,11 @@ export function fileDashboard(
   }
   const infos = new Map<string, VariableInfo>();
   for (const peer of peers) for (const v of peer.variables) infos.set(key(peer.name, v.name), v);
+  const peersByName = new Map(peers.map((peer) => [peer.name, peer]));
   const autoDone = new Set<string>();
   const peerGatesByName = new Map(discoverPeerBusGates(peers).map((g) => [g.peer, g.networks]));
   const sections: DashboardSection[] = [];
-  for (const section of file.sections) {
+  const appendSection = (section: DashboardFileSection, fallback = false) => {
     const items: DashboardEntry[] = [];
     const monitoring: DashboardSection[] = [];
     const sectionBusGates: BusGateNetwork[] = [];
@@ -397,7 +400,7 @@ export function fileDashboard(
         });
       } else if (!autoDone.has(item.auto)) {
         autoDone.add(item.auto);
-        const peer = peers.find((p) => p.name === item.auto);
+        const peer = peersByName.get(item.auto);
         if (!peer && peers.length > 0) items.push({ missing: item.auto });
         let rest = (peer?.variables ?? []).filter((v) => !placed.has(key(item.auto, v.name)));
         // ecu.connected: このまとまりの見出しのスイッチ（まとまりに 1 つ。2 つ目の ECU のものは部品で並ぶ）
@@ -437,15 +440,23 @@ export function fileDashboard(
         }
       }
     }
-    sections.push({
-      title: section.title,
-      items,
-      ...(section.collapsed ? { collapsed: true } : {}),
-      ...(section.span !== undefined ? { span: section.span } : {}),
-      ...(connection ? { connection } : {}),
-      ...(sectionBusGates.length > 0 ? { busGates: sectionBusGates } : {}),
-    });
+    if (!fallback || items.length || connection || sectionBusGates.length) {
+      sections.push({
+        title: section.title,
+        items,
+        ...(section.collapsed ? { collapsed: true } : {}),
+        ...(section.span !== undefined ? { span: section.span } : {}),
+        ...(connection ? { connection } : {}),
+        ...(sectionBusGates.length > 0 ? { busGates: sectionBusGates } : {}),
+      });
+    }
     sections.push(...monitoring);
+  };
+  for (const section of file.sections) appendSection(section);
+  for (const { name } of peers) {
+    if (!autoDone.has(name)) {
+      appendSection({ title: name, collapsed: false, items: [{ auto: name }] }, true);
+    }
   }
   return {
     sections,

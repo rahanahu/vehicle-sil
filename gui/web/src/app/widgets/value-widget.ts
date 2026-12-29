@@ -16,6 +16,9 @@ import { VariableFrame } from './variable-frame';
           <span class="unit">{{ unit() }}</span>
         }
       </p>
+      @if (enumDescription(); as description) {
+        <p class="description" data-testid="widget-enum-description">{{ description }}</p>
+      }
     </app-variable-frame>
   `,
   styles: `
@@ -34,6 +37,12 @@ import { VariableFrame } from './variable-frame';
       min-inline-size: 0;
     }
 
+    .description {
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .description,
     .unit {
       color: var(--mat-sys-on-surface-variant);
     }
@@ -45,5 +54,9 @@ export class ValueWidget {
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
   protected readonly variable = bindVariable(this.ref);
   protected readonly text = computed(() => this.variable.text(this.variable.reading()?.value));
+  protected readonly enumDescription = computed(() => {
+    const info = this.variable.info();
+    return info?.type === 'enum' ? info.description : '';
+  });
   protected readonly unit = computed(() => this.variable.info()?.unit ?? '');
 }

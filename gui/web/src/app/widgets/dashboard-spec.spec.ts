@@ -351,6 +351,31 @@ describe('fileDashboard (a dashboard file, as the server checked it)', () => {
     ]);
   });
 
+  it('appends only unplaced variables, leaving explicit widgets and panel variables in place', () => {
+    const custom = {
+      ...file.sections[0],
+      title: 'Explicit',
+      items: file.sections[0].items.slice(0, 3),
+    };
+    const spec = fileDashboard(
+      { ...file, sections: [custom] },
+      peers,
+      (peer) => `${peer} monitoring`,
+    );
+    expect(spec.sections.map((s) => s.title)).toEqual([
+      'Explicit',
+      'Engine',
+      'Engine monitoring',
+      'Dashboard',
+    ]);
+    expect(spec.sections[1].items).toEqual([
+      { peer: 'Engine', name: 'engine.mode', widget: 'select' },
+    ]);
+    expect(spec.sections[2].collapsed).toBe(true);
+    expect(countItems(filterDashboard(spec, 'engine.speed'))).toBe(1);
+    expect(countItems(filterDashboard(spec, 'engine.throttle'))).toBe(1);
+  });
+
   it('keeps panels through the name filter and the check', () => {
     const spec = fileDashboard(file, peers, (peer) => `${peer} monitoring`);
     expect(countItems(filterDashboard(spec, 'rpm'))).toBe(1);

@@ -4266,6 +4266,10 @@
       "source": "数でない値",
       "target": "Not a number"
     },
+    "869884893885451395": {
+      "source": "表示すると値を取得します",
+      "target": "Values load when this variable comes into view"
+    },
     "9023816128822252513": {
       "source": "入力",
       "target": "Input"
@@ -4534,12 +4538,12 @@
       "source": "{$peer} をバスにつなぐ",
       "target": "Connect {$peer} to the bus"
     },
-    "6497667756406747543": {
-      "source": "書く値",
+    "4418203027383696445": {
+      "source": "書き込む値",
       "target": "Value to write"
     },
-    "2801277815975594602": {
-      "source": " 書く ",
+    "5977125521150943599": {
+      "source": " 書き込む ",
       "target": " Write "
     },
     "panelMissingVariablesHeading": {
@@ -4555,8 +4559,12 @@
       "target": " The slider stays locked until a value arrives. You can enter a number now. "
     },
     "sliderNumberSubmit": {
-      "source": " 書く ",
+      "source": " 書き込む ",
       "target": " Write "
+    },
+    "8414173704636694198": {
+      "source": "値を書き込む",
+      "target": "Value to write"
     },
     "widgetStagedBadge": {
       "source": "Step-0 予約済み",

@@ -185,6 +185,19 @@ describe('variable widgets', () => {
     expect(watches()).toEqual(['watch', 'unwatch', 'watch']);
   });
 
+  it('uses the same Japanese write action in number and slider widgets', async () => {
+    const number = await render(NumberWidget, 'engine.offset');
+    expect(text(number, 'widget-submit')).toBe('書き込む');
+    expect(element(number, 'mat-label').textContent?.trim()).toBe('書き込む値');
+    const slider = TestBed.createComponent(SliderWidget);
+    slider.componentRef.setInput('ref', ref('engine.demand'));
+    slider.detectChanges();
+    expect(text(slider, 'slider-number-submit')).toBe('書き込む');
+    expect(element(slider, '[data-testid="slider-number-input"]').getAttribute('aria-label')).toBe(
+      '値を書き込む',
+    );
+  });
+
   it('shows a lamp as on or off in words, not by its colour only', async () => {
     const fixture = await render(LampWidget, 'engine.warning');
     await deliver(fixture, values(100, false, { 'engine.warning': true }));

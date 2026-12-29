@@ -26,6 +26,7 @@ import { itemProblemText, missingParticipantText } from './labels';
 import { BusConnection } from './bus-connection';
 import { BusGates } from './bus-gates';
 import { PanelHost } from './panel-host';
+import { EAGER_VARIABLE_WATCH } from './visibility';
 import { WIDGETS } from './widgets';
 
 /** 描く部品 1 つ: 部品か、使えない理由。 */
@@ -47,8 +48,8 @@ type Cell =
  * ダッシュボードを描く: まとまりごとに見出しと部品を、幅に合わせて並べる。描くのは DashboardSpec だけで、
  * どこから来たか（変数の一覧から自動で作った、ファイルから読んだ）は問わない。部品の種類が変数に合わなければ
  * （checkItem）、その場所に理由を出し、ほかの部品は描く。畳んだまとまり（collapsed）は、開くまで部品を作らない
- * （値も受け取らない）。開いたまとまりの部品も、画面に近づいてから作る（@defer の viewport。それまでは変数の名前だけの
- * 枠を置く。ページ内検索で名前が見つかる）。部品は、見えている間だけ値を watch する。
+ * （値も受け取らない）。大量の変数があるときは、画面に近づいてから部品を作る（@defer の viewport。それまでは変数の名前だけの
+ * 枠を置く。ページ内検索で名前が見つかる）。少数なら画面外の部品も作って watch する。
  */
 @Component({
   selector: 'app-dashboard-view',
@@ -93,9 +94,9 @@ type Cell =
                   @if (cell.kind === 'panel') {
                     <app-panel-host [panel]="cell.panel" [modules]="modules()" />
                   } @else if (cell.kind === 'widget') {
-                    <!-- 部品は、画面に近づいてから作る（変数が数千あっても、画面に入るのが重くならない） -->
+                    <!-- 大きな一覧の部品は、画面に近づいてから作る（変数が数千あっても、画面に入るのが重くならない） -->
                     @defer (
-                      when hydratedKeys().has(cell.key);
+                      when eager() || hydratedKeys().has(cell.key);
                       on viewport({ rootMargin: '100% 0px' });
                       prefetch on immediate
                     ) {
@@ -269,6 +270,7 @@ export class DashboardView {
   private readonly variables = inject(EcuVariables);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly destroyRef = inject(DestroyRef);
+  protected readonly eager = inject(EAGER_VARIABLE_WATCH);
   readonly spec = input.required<DashboardSpec>();
   /** 畳んだまとまりも開いて出す（絞り込みの最中: 当たった部品を隠さない）。 */
   readonly expandAll = input(false);
@@ -292,6 +294,11 @@ export class DashboardView {
     });
 
     afterRenderEffect(() => {
+      if (this.eager()) {
+        this.scrollObserver?.disconnect();
+        this.observedPlaceholders.clear();
+        return;
+      }
       this.sections();
       const scrollRoot = this.host.nativeElement.closest('mat-sidenav-content');
       if (!scrollRoot || typeof IntersectionObserver === 'undefined') return;

@@ -1,6 +1,13 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { isWriteError } from '@vehicle-sil/gui-client/low';
-import { blockText, conditionText, roleLabel, unsentInputText, writeText } from './labels';
+import {
+  DEFERRED_VALUE_TEXT,
+  blockText,
+  conditionText,
+  roleLabel,
+  unsentInputText,
+  writeText,
+} from './labels';
 import { VariableBinding } from './variable-binding';
 
 /**
@@ -229,7 +236,11 @@ export class VariableFrame {
 
   protected readonly role = computed(() => roleLabel(this.variable().info()));
   protected readonly description = computed(() => this.variable().info()?.description || null);
-  protected readonly condition = computed(() => conditionText(this.variable().condition()));
+  protected readonly condition = computed(() =>
+    this.variable().deferred()
+      ? { mark: '…', text: DEFERRED_VALUE_TEXT }
+      : conditionText(this.variable().condition()),
+  );
   protected readonly write = computed(() => writeText(this.variable().writeStatus()));
   protected readonly unsentText = computed(() => {
     const variable = this.variable();
