@@ -273,6 +273,10 @@ std::map<std::string, Call> calls()
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation, [](v1::WaitOperationRequest& r) { r.set_timeout_ms(100); });
     m["ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer, [](v1::ForgetPeerRequest& r) { r.set_peer("Gone"); });
+    m["PreparePeer"] = unary<v1::PreparePeerRequest, v1::PreparePeerReply>(&S::PreparePeer, [](v1::PreparePeerRequest& r) {
+        r.set_resolved_path("/selected/peer.yaml");
+        r.set_sha256(std::string(64, 'a'));
+    });
     m["StartPeer"] = unary<v1::StartPeerRequest, v1::StartPeerReply>(&S::StartPeer, [](v1::StartPeerRequest& r) { r.set_peer("Aux"); });
     m["StopPeer"] = unary<v1::StopPeerRequest, v1::StopPeerReply>(&S::StopPeer, [](v1::StopPeerRequest& r) {
         auto* t = r.mutable_target();

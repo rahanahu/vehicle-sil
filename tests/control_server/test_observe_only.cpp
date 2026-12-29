@@ -247,6 +247,10 @@ std::map<std::string, Call> calls()
     m["GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m["WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation);
     m["ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer, [](v1::ForgetPeerRequest& r) { r.set_peer("Gone"); });
+    m["PreparePeer"] = unary<v1::PreparePeerRequest, v1::PreparePeerReply>(&S::PreparePeer, [](v1::PreparePeerRequest& r) {
+        r.set_resolved_path("/selected/peer.yaml");
+        r.set_sha256(std::string(64, 'a'));
+    });
     m["StartPeer"] = unary<v1::StartPeerRequest, v1::StartPeerReply>(&S::StartPeer, [](v1::StartPeerRequest& r) { r.set_peer("Aux"); });
     m["StopPeer"] = unary<v1::StopPeerRequest, v1::StopPeerReply>(&S::StopPeer, [](v1::StopPeerRequest& r) {
         auto* t = r.mutable_target();
@@ -296,7 +300,7 @@ std::map<std::string, Call> calls()
 const std::vector<std::string>& changing()
 {
     static const std::vector<std::string> names = {
-        "Write", "WriteBound", "ForgetPeer", "StartPeer", "StopPeer", "Pause", "Resume", "RunUntil", "Step", "SetSpeed"};
+        "Write", "WriteBound", "ForgetPeer", "PreparePeer", "StartPeer", "StopPeer", "Pause", "Resume", "RunUntil", "Step", "SetSpeed"};
     return names;
 }
 
@@ -309,8 +313,8 @@ bool changes(const std::string& method)
 /// alone (ObserveOnly::Refuses::Writes) refuses exactly these, and takes the time operations.
 bool writes(const std::string& method)
 {
-    return method == "Write" || method == "WriteBound" || method == "ForgetPeer" || method == "StartPeer" ||
-           method == "StopPeer";
+    return method == "Write" || method == "WriteBound" || method == "ForgetPeer" || method == "PreparePeer" ||
+           method == "StartPeer" || method == "StopPeer";
 }
 
 } // namespace
@@ -389,13 +393,16 @@ TEST_CASE(control_server_that_only_observes_refuses_every_change_and_serves_the_
 
 TEST_CASE(control_server_that_does_not_only_observe_takes_the_same_calls)
 {
-    // The same requests on a server without observe_only: each change gets through. (So the
-    // test above refuses calls that would have changed something.)
+    // Without observe_only, ordinary writes succeed. Preparation still requires a designated GUI Operator.
     Server server(false);
     for (const auto& [method, call] : calls())
     {
         const Answer a = call(*server.channel, nullptr);
-        if (changes(method))
+        if (method == "PreparePeer")
+        {
+            CHECK(a.status.error_code() == grpc::StatusCode::PERMISSION_DENIED);
+        }
+        else if (changes(method))
         {
             if (!a.status.ok())
             {
@@ -456,7 +463,7 @@ TEST_CASE(control_server_that_refuses_writes_alone_takes_the_time_operations)
     {
         refused += line.find("refused (scenario-running)") != std::string::npos ? 1 : 0;
     }
-    CHECK_EQ(refused, std::size_t{5});
+    CHECK_EQ(refused, std::size_t{6});
 }
 
 TEST_CASE(control_server_that_refuses_writes_alone_refuses_them_whatever_the_role)
@@ -579,7 +586,7 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     const auto table = calls();
 
     // While refuse == true: Effect::Write RPCs fail with FAILED_PRECONDITION + reason; time operations and Stop pass.
-    for (const char* method : {"Write", "WriteBound", "ForgetPeer", "StartPeer", "StopPeer"})
+    for (const char* method : {"Write", "WriteBound", "ForgetPeer", "PreparePeer", "StartPeer", "StopPeer"})
     {
         const Answer a = table.at(method)(*channel, nullptr);
         CHECK(a.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
@@ -598,6 +605,7 @@ TEST_CASE(control_server_write_refusal_blocks_writes_dynamically_until_handover_
     CHECK(table.at("Write")(*channel, nullptr).status.ok());
     CHECK(table.at("WriteBound")(*channel, nullptr).status.ok());
     CHECK(table.at("ForgetPeer")(*channel, nullptr).status.ok());
+    CHECK(table.at("PreparePeer")(*channel, nullptr).status.error_code() == grpc::StatusCode::PERMISSION_DENIED);
     CHECK(table.at("StartPeer")(*channel, nullptr).status.ok());
     CHECK(table.at("StopPeer")(*channel, nullptr).status.ok());
     CHECK_EQ(link->sent.load(), 2);
