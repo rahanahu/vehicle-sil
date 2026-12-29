@@ -339,9 +339,13 @@ function matchesConnectionQuery(group: DenseEcuGroup, words: readonly string[]):
 }
 
 /** Checks whether a per-bus gate matches the whitespace-separated search query. */
-function matchesBusGateQuery(gate: BusGateNetwork, words: readonly string[]): boolean {
+function matchesBusGateQuery(
+  gate: BusGateNetwork,
+  words: readonly string[],
+  mappedNetworks?: ReadonlyMap<string, string>,
+): boolean {
   if (words.length === 0) return true;
-  const haystack = busGateSearchText(gate).toLowerCase();
+  const haystack = busGateSearchText(gate, mappedNetworks).toLowerCase();
   return words.every((word) => haystack.includes(word));
 }
 
@@ -350,6 +354,7 @@ export function filterDenseGroups(
   groups: readonly DenseEcuGroup[],
   options: {
     selectedEcu: string | null;
+    mappedNetworks?: ReadonlyMap<string, string>;
     query: string;
     filter: WorkbenchFilter;
     showMonitoring?: boolean;
@@ -381,7 +386,9 @@ export function filterDenseGroups(
     const queryMatched = group.items.filter((item) => matchesDenseQuery(item, words));
     const matchedConnection =
       group.connection !== null && matchesConnectionQuery(group, words) ? group.connection : null;
-    const matchedBusGates = group.busGates.filter((gate) => matchesBusGateQuery(gate, words));
+    const matchedBusGates = group.busGates.filter((gate) =>
+      matchesBusGateQuery(gate, words, options.mappedNetworks),
+    );
     const matchedBuiltinCount = (matchedConnection ? 1 : 0) + matchedBusGates.length;
 
     all += matchedBuiltinCount;

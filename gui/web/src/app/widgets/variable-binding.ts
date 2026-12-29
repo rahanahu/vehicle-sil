@@ -23,7 +23,11 @@ import {
   type WriteValue,
 } from '@vehicle-sil/gui-client';
 import { hasRange, sameEditableSchema, type HistoryPoint } from '@vehicle-sil/gui-client/ui';
-import type { BoundVariable, VariableBinding as ClientBinding } from '@vehicle-sil/gui-client/low';
+import {
+  isRunActive,
+  type BoundVariable,
+  type VariableBinding as ClientBinding,
+} from '@vehicle-sil/gui-client/low';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import { ManualInputScreen } from '../core/session/manual-input-screen';
@@ -162,7 +166,7 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   const manual = options.immediate ? null : inject(ManualInputScreen);
   const ecuVariables = inject(EcuVariables);
   // 接続を始めさせる（変数の状態は WebSocket で届く）
-  inject(ServerConnection);
+  const server = inject(ServerConnection);
   const host = inject(ElementRef<HTMLElement>);
   const visibility = inject(Visibility);
 
@@ -266,7 +270,19 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   const condition = computed(() =>
     showingOtherConfig() ? UNKNOWN : (state()?.condition ?? UNKNOWN),
   );
-  const deferred = computed(() => !visible() && condition().kind === 'waiting');
+  // A missing reading also yields 'waiting' after disconnects and at run end.
+  // Only promise a value on scroll if the viewport is the reason we aren't reading.
+  const deferred = computed(
+    () =>
+      !visible() &&
+      condition().kind === 'waiting' &&
+      server.connectionState() === 'open' &&
+      server.ready() &&
+      isRunActive(server.session()) &&
+      ecuVariables.ready() &&
+      ecuVariables.reason() === null &&
+      ecuVariables.peerConnected(current().peer),
+  );
   return {
     ref: current,
     info,

@@ -44,6 +44,7 @@ import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-clien
 import { RunAction } from '../core/session/run-action';
 import { ServerConnection } from '../core/session/server-connection';
 import { CONNECTING_TEXT, REJECTED_TEXT } from './control-labels';
+import { busGateKey, mappedBusNetworks } from './dashboard-spec';
 import { ReasonLine, blockText, writeText } from './labels';
 import { EAGER_VARIABLE_WATCH, Visibility } from './visibility';
 
@@ -128,10 +129,6 @@ function pendingModeOf(write: RowWriteState | undefined): BusGateTargetMode | nu
 }
 
 let nextBusGateRowId = 0;
-
-function rowKeyOf(peer: string, network: string): string {
-  return `${peer}\u0000${network}`;
-}
 
 function readBoolValue(
   values: WatchValues | null,
@@ -708,21 +705,9 @@ export class BusGates {
     return map;
   });
 
-  // The check records executable ("from") → simulation ("name") mappings per participant.
-  // A live-only peer has no such metadata. Never infer its bus from another peer or bus kind.
-  private readonly mappedNetworks = computed(() => {
-    const names = new Map<string, string>();
-    for (const participant of this.variables.selectedCheck()?.participants ?? []) {
-      const entries = participant.raw?.['network_map'];
-      if (!participant.name || !Array.isArray(entries)) continue;
-      for (const entry of entries) {
-        if (typeof entry?.from === 'string' && typeof entry.name === 'string' && entry.name) {
-          names.set(rowKeyOf(participant.name, entry.from), entry.name);
-        }
-      }
-    }
-    return names;
-  });
+  private readonly mappedNetworks = computed(() =>
+    mappedBusNetworks(this.variables.selectedCheck()),
+  );
 
   protected readonly modes = BUS_GATE_MODES;
 
@@ -780,7 +765,7 @@ export class BusGates {
     const networkKinds = this.resolvedNetworkKinds();
 
     return this.gates().map((gate): BusGateRowView => {
-      const key = rowKeyOf(gate.peer, gate.network);
+      const key = busGateKey(gate.peer, gate.network);
       const id = this.idFor(key);
       const network = this.mappedNetworks().get(key) ?? gate.network;
       const networkLabel = network === gate.network ? network : `${network} (${gate.network})`;
@@ -885,7 +870,7 @@ export class BusGates {
   protected selectMode(row: BusGateRowView, targetMode: BusGateTargetMode): void {
     if (!this.alive) return;
     this.syncLiveState();
-    const gate = this.gates().find((g) => rowKeyOf(g.peer, g.network) === row.key);
+    const gate = this.gates().find((g) => busGateKey(g.peer, g.network) === row.key);
     const { owner } = row;
     if (!gate || !owner || row.actionContext() !== owner) return;
 

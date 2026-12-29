@@ -32,6 +32,7 @@ import {
   countItems,
   fileDashboard,
   filterDashboard,
+  mappedBusNetworks,
 } from '../widgets/dashboard-spec';
 import { DashboardView } from '../widgets/dashboard-view';
 import { EAGER_VARIABLE_WATCH } from '../widgets/visibility';
@@ -865,11 +866,14 @@ export class VariablesPage {
     },
   });
 
+  private readonly mappedNetworks = computed(() =>
+    mappedBusNetworks(this.variables.selectedCheck()),
+  );
   private readonly ecuFilteredDashboard = computed(() =>
     filterDashboardByPeer(this.dashboard(), this.selectedEcu()),
   );
   protected readonly filtered = computed(() =>
-    filterDashboard(this.ecuFilteredDashboard(), this.query()),
+    filterDashboard(this.ecuFilteredDashboard(), this.query(), this.mappedNetworks()),
   );
   protected readonly total = computed(() => countItems(this.dashboard()));
   protected readonly shown = computed(() => countItems(this.filtered()));
@@ -889,6 +893,7 @@ export class VariablesPage {
   protected readonly workbenchData = computed(() =>
     filterDenseGroups(this.denseGroups(), {
       selectedEcu: this.selectedEcu(),
+      mappedNetworks: this.mappedNetworks(),
       query: this.query(),
       filter: this.workbenchFilter(),
       showMonitoring: this.showMonitoring(),

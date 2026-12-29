@@ -653,10 +653,9 @@ export class DenseVariableRow {
   );
 
   protected readonly controlTitle = computed(() => {
-    if (this.variable.deferred()) return DEFERRED_VALUE_TEXT;
     const why = blockText(this.variable.block(), this.variable.launcherReason()).text;
     if (why) return why;
-    return this.writeError() ?? '';
+    return this.writeError() ?? (this.variable.deferred() ? DEFERRED_VALUE_TEXT : '');
   });
 
   constructor() {

@@ -185,6 +185,31 @@ describe('variable widgets', () => {
     expect(watches()).toEqual(['watch', 'unwatch', 'watch']);
   });
 
+  it.each(['ended', 'server disconnected', 'peer disconnected', 'read failing'])(
+    'does not promise off-screen values while %s',
+    async (state) => {
+      const fixture = await render(ValueWidget, 'engine.speed');
+      const visibility = TestBed.inject(Visibility) as unknown as VisibleNow;
+      visibility.tell(false);
+      await deliver(fixture);
+      expect(text(fixture, 'widget-condition')).toContain('表示すると値を取得します');
+      if (state === 'server disconnected') {
+        rig.fake.last().close(1006);
+        await deliver(fixture);
+      } else {
+        await deliver(fixture, {
+          type: 'variables',
+          run_id: '1',
+          variables: {
+            ...variables(state === 'ended' ? 'ended' : 'ready', state !== 'peer disconnected'),
+            reason: state === 'read failing' ? 'Read failed' : null,
+          },
+        });
+      }
+      expect(text(fixture, 'widget-condition')).toBe('… 値はまだありません');
+    },
+  );
+
   it('uses the same Japanese write action in number and slider widgets', async () => {
     const number = await render(NumberWidget, 'engine.offset');
     expect(text(number, 'widget-submit')).toBe('書き込む');
@@ -194,7 +219,7 @@ describe('variable widgets', () => {
     slider.detectChanges();
     expect(text(slider, 'slider-number-submit')).toBe('書き込む');
     expect(element(slider, '[data-testid="slider-number-input"]').getAttribute('aria-label')).toBe(
-      '値を書き込む',
+      '書き込む値',
     );
   });
 
@@ -1384,6 +1409,49 @@ describe('variable widgets', () => {
     expect(
       [...host.querySelectorAll('[data-testid="bus-gate-peer"]')].map((e) => e.textContent?.trim()),
     ).toEqual(['Engine', 'Body']);
+  });
+
+  it('BusGates keeps identity and malformed network mappings as executable names', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [
+      busGate({ network: 'Mapped' }),
+      busGate({ network: 'DIAG_CAN' }),
+      busGate({ network: 'Other' }),
+      busGate({ network: 'CAN1', peer: 'Body' }),
+    ]);
+    fixture.detectChanges();
+    rig.fake.last().open();
+    const message = hello();
+    const check = {
+      vehicle_sil_check: 2,
+      result: 'passed',
+      file: 'simulation.yaml',
+      errors: 0,
+      warnings: 0,
+      notes: 0,
+      networks: [],
+      findings: [],
+      participants: [
+        {
+          name: 'Engine',
+          network_map: [
+            { from: 'Mapped', name: 'Simulation' },
+            { from: 'DIAG_CAN', name: 'DIAG_CAN' },
+            null,
+            { from: 'Other', name: 12 },
+            { from: 'Other', name: '' },
+          ],
+        },
+        { name: 'Body', network_map: { from: 'CAN1', name: 'NotAnArray' } },
+      ],
+    };
+    await deliver(fixture, { ...message, session: { ...message.session, check } }, synced());
+    const host = fixture.nativeElement as HTMLElement;
+    expect(
+      [...host.querySelectorAll('[data-testid="bus-gate-network"]')].map((e) =>
+        e.textContent?.trim(),
+      ),
+    ).toEqual(['Simulation (Mapped)', 'DIAG_CAN', 'Other', 'CAN1']);
   });
 
   it('BusGates renders CAN / LIN / ETH bus-kind badges from networkKinds and omits unknown kinds', () => {

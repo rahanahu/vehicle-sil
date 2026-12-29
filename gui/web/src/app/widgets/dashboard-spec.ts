@@ -1,4 +1,5 @@
 import type {
+  CheckResult,
   DashboardFile,
   DashboardFileSection,
   DashboardPanelModule,
@@ -130,11 +131,35 @@ export function isPerBusGateVariable(variable: Pick<VariableInfo, 'name' | 'type
   return parseBusGateVariable(variable.name)?.kind === 'bus';
 }
 
+export function busGateKey(peer: string, network: string): string {
+  return `${peer}\u0000${network}`;
+}
+
+// The check records executable ("from") → simulation ("name") mappings per participant.
+// A live-only peer has no such metadata. Never infer its bus from another peer or bus kind.
+export function mappedBusNetworks(check: CheckResult | null): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const participant of check?.participants ?? []) {
+    const entries = participant.raw?.['network_map'];
+    if (!participant.name || !Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (typeof entry?.from === 'string' && typeof entry.name === 'string' && entry.name) {
+        names.set(busGateKey(participant.name, entry.from), entry.name);
+      }
+    }
+  }
+  return names;
+}
+
 /** バスごとの送受信ゲートを検索語と照合するためのテキスト。 */
-export function busGateSearchText(gate: BusGateNetwork): string {
+export function busGateSearchText(
+  gate: BusGateNetwork,
+  mappedNetworks?: ReadonlyMap<string, string>,
+): string {
   return [
     gate.peer,
     gate.network,
+    mappedNetworks?.get(busGateKey(gate.peer, gate.network)),
     gate.connected ?? `ecu.bus.${gate.network}.connected`,
     gate.tx ?? `ecu.bus.${gate.network}.tx`,
     gate.rx ?? `ecu.bus.${gate.network}.rx`,
@@ -215,7 +240,11 @@ export function autoDashboard(
  * 名前で絞り込む。空白で区切った語のすべてが、ECU の名前、変数の名前、見出しのどこかに入っている部品だけを残す
  * （大文字と小文字を区別しない）。部品が残らないまとまりは消す。語がなければ、そのまま返す。
  */
-export function filterDashboard(spec: DashboardSpec, query: string): DashboardSpec {
+export function filterDashboard(
+  spec: DashboardSpec,
+  query: string,
+  mappedNetworks?: ReadonlyMap<string, string>,
+): DashboardSpec {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return spec;
   const matchesText = (text: string) => words.every((word) => text.toLowerCase().includes(word));
@@ -236,7 +265,9 @@ export function filterDashboard(spec: DashboardSpec, query: string): DashboardSp
         const { connection, busGates, ...rest } = section;
         const keptConnection =
           connection && matchesText(`${connection.peer} ${connection.name}`) ? { connection } : {};
-        const matchedGates = busGates?.filter((gate) => matchesText(busGateSearchText(gate)));
+        const matchedGates = busGates?.filter((gate) =>
+          matchesText(busGateSearchText(gate, mappedNetworks)),
+        );
         const keptBusGates =
           matchedGates && matchedGates.length > 0 ? { busGates: matchedGates } : {};
         return {

@@ -911,6 +911,16 @@ describe('VariablesPage', () => {
       expect(q(tid('bus-gate-mode-tx-cut'))?.getAttribute('aria-label')).toContain(
         'J1939_CAN (DIAG_CAN)',
       );
+      const search = q<HTMLInputElement>(tid('variables-filter'))!;
+      typeInto(search, 'j1939_can tx');
+      TestBed.tick();
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)']);
+      await switchView('workbench');
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)']);
+      typeInto(search, 'DIAG_CAN');
+      TestBed.tick();
+      expect(textOf(tid('bus-gate-network'))).toEqual(['J1939_CAN (DIAG_CAN)', 'DIAG_CAN']);
+      await switchView('standard');
       click(tid('bus-gate-mode-tx-cut'));
       await flush();
       expect(http.expectOne('api/write').request.body).toEqual(
@@ -948,6 +958,13 @@ describe('VariablesPage', () => {
       expect(last().querySelector(tid('widget-condition'))?.textContent).toContain(
         '値はまだありません',
       );
+      viewport.tell(false);
+      await flush();
+      send(variablesMessage(peers(64)));
+      await flush();
+      await flush();
+      await pushValues(200, { Bench: { flag63: false } });
+      expect(last().querySelector(tid('widget-value'))?.textContent?.trim()).toBe('オフ');
     });
 
     it('watches small Workbench rows off screen and leaves large grids viewport-bound', async () => {
@@ -973,6 +990,25 @@ describe('VariablesPage', () => {
       expect(speed().closest('[title]')?.getAttribute('title')).toContain(
         '表示すると値を取得します',
       );
+    });
+
+    it('keeps write errors and block reasons ahead of off-screen hints in Workbench', async () => {
+      workbench();
+      await mountPeers([
+        ...samplePeers(),
+        peerOf('Extra', ...Array.from({ length: 65 }, (_, i) => output(`x${i}`))),
+      ]);
+      const offset = rowOf('Engine/engine.offset');
+      enterDense(offset, '1e20');
+      const viewport = TestBed.inject(Visibility) as unknown as VisibleNow;
+      viewport.tell(false);
+      await flush();
+      expect(denseInput(offset).title).toContain('整数を入れてください');
+      pressKey(denseInput(offset), 'Escape');
+      expect(denseInput(offset).title).toContain('表示すると値を取得します');
+      send(stateEvent(2, { allowed: scenarioRunning }));
+      await flush();
+      expect(denseInput(offset).title).toContain('シナリオの実行中は書けません');
     });
 
     it('toggles between Standard and Workbench modes and persists mode and S/M/L density in localStorage', async () => {
