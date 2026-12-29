@@ -1859,8 +1859,20 @@ def test_real_lost_diagnostic_reply_while_busy_reconciles_definitions_and_reject
         finally:
             gate.write_text("go\n", encoding="utf-8")
 
-        # 5. Once DiagW connects and peer_op_busy clears, normal control: DiagR prepare + attach succeed.
-        assert await until_async(lambda: connected({"Vehicle", "DiagW"}))
+        # 5. Wait for RunWatch to confirm DiagW's start (control_link is emitted strictly after
+        #    finish_peer_op clears peer_op_busy); then normal control: DiagR prepare + attach succeed.
+        async def diagw_start_confirmed() -> bool:
+            _, reply = await c.get("api/session")
+            sess = reply["session"]
+            assert sess["id"] == run["run_id"]
+            live = {p["name"] for p in sess["variables"]["peers"] if p["connected"]}
+            launcher_confirmed = any(
+                p.get("name") == "DiagW" and (p.get("control_link") or {}).get("state") == "connected"
+                for p in sess.get("participants", ())
+            )
+            return live == {"Vehicle", "DiagW"} and launcher_confirmed
+
+        assert await until_async(diagw_start_confirmed)
         prep_r2 = await post("prepare", definition_id=saved_r["definition_id"], sha256=saved_r["sha256"])
         assert prep_r2["peer"] == "DiagR"
         await post("attach", selection_id=prep_r2["selection_id"], assignments={"Port": "CAN0"})
