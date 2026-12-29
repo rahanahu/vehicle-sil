@@ -75,7 +75,11 @@ std::string RunScenario::validate_restarted_peer(std::size_t slot, const std::st
 
     const config::ParticipantConfig& pcfg = ctx_.config.participants[slot];
     const auto& ecu = ctx_.check.participants[slot].ecu;
-    const std::optional<SimDuration> expected_period = ecu ? config::SeenEcu(pcfg, *ecu).step() : std::nullopt;
+    if (!ecu)
+    {
+        return "missing expected virtual step period for " + name;
+    }
+    const std::optional<SimDuration> expected_period = config::SeenEcu(pcfg, *ecu).step();
     if (!expected_period || *expected_period <= SimDuration::zero())
     {
         return "missing expected virtual step period for " + name;
@@ -95,10 +99,11 @@ std::string RunScenario::validate_restarted_peer(std::size_t slot, const std::st
     }
 
     const scenario::Scenario& sc = *ctx_.scenario;
-    const std::optional<std::size_t> scenario_place = slot < places_.size() ? places_[slot] : std::nullopt;
+    const bool has_scenario_place = slot < places_.size() && places_[slot].has_value();
+    const std::size_t scenario_place = has_scenario_place ? *places_[slot] : 0;
     if (sc.samples == scenario::ScenarioSamples::EveryStep)
     {
-        const bool watched = scenario_place.has_value() && scenario::participants_read(sc)[*scenario_place];
+        const bool watched = has_scenario_place && scenario::participants_read(sc)[scenario_place];
         const bool recorded = record_ && std::ranges::any_of(ctx_.plan.recorded_variables, [&](const auto& v) {
                                   return v.participant == name;
                               });
@@ -144,12 +149,11 @@ std::string RunScenario::validate_restarted_peer(std::size_t slot, const std::st
     }
 
     // Verify all scenario-referenced variables of this participant resolve to valid live indices.
-    if (scenario_place.has_value())
+    if (has_scenario_place)
     {
-        const std::size_t target_place = *scenario_place;
         for (const scenario::ScenarioVariable& sv : sc.variables)
         {
-            if (sv.participant != target_place)
+            if (sv.participant != scenario_place)
             {
                 continue;
             }
