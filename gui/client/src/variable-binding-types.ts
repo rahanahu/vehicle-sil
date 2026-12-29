@@ -64,6 +64,14 @@ export interface WriteStatusMeta {
   readonly late: boolean;
   readonly operation: OperationView | null;
   readonly initiator: symbol | null;
+  /**
+   * Present only when an old-generation-pinned write was first dispatched after a peer restart
+   * and displayed its `not-applied` diagnostic on the current generation's empty view. Holds the
+   * exact `Reason` object written to `entry.problem` so a newer consecutive old-pin diagnostic can
+   * replace it without overwriting a same-shape current-generation diagnostic or a separately
+   * updated `entry.problem`.
+   */
+  readonly supersededDiagnosticProblem?: Reason | null;
 }
 
 /** Non-enumerable metadata attached to `VariableView` snapshots built from `VariableBinder`. */
@@ -125,6 +133,15 @@ export function attachWriteStatusMeta<T extends WriteStatus>(status: T, meta: Wr
     writable: false,
   });
   return status;
+}
+
+/** Reads non-enumerable coordinator write metadata from a `WriteStatus`, or `null` if absent. */
+export function readWriteStatusMeta(
+  status: WriteStatus | null | undefined,
+): WriteStatusMeta | null {
+  if (!status || typeof status !== 'object') return null;
+  const raw = (status as unknown as Record<symbol, unknown>)[WRITE_STATUS_META_SYMBOL];
+  return typeof raw === 'object' && raw !== null ? (raw as WriteStatusMeta) : null;
 }
 
 /** Attaches non-enumerable `VariableViewWriteMeta` without changing public `VariableView` keys. */
@@ -275,6 +292,7 @@ export interface BindingSources {
     isStale(ref: VariableRef): boolean;
     runEpoch(): number;
     defaultWatchPeriodMs?(): number;
+    peerIncarnation?(peer: string): string | undefined;
   };
   readonly connectionState?: Readable<ConnectionState>;
   readonly ready: Readable<boolean>;
@@ -304,6 +322,8 @@ export interface BinderEnqueueOptions {
   readonly initiator?: symbol | null;
   /** Internal per-call token so initiating elements avoid duplicate error events on pre-send rejections. */
   readonly callId?: symbol | null;
+  /** Internal callback invoked synchronously when `VariableBinder` assigns this admission's monotonic owner ID. */
+  readonly onOwnerAssigned?: (ownerId: number) => void;
 }
 
 /** Options for single-slot fire-and-coalesce writes (`FrontVariable.writeLatest` / `VariableBinder.writeLatest`). */
@@ -325,6 +345,8 @@ export interface WriteOwner {
   readonly runEpoch: number;
   readonly value?: WriteValue;
   readonly valuesByKey?: ReadonlyMap<string, WriteValue>;
+  readonly peerIncarnation?: string;
+  readonly targets?: Readonly<Record<string, WriteTargetRef>>;
   readonly silentView?: boolean;
   readonly initiator?: symbol | null;
   readonly callId?: symbol | null;
@@ -371,21 +393,29 @@ export interface ExplicitAdmission {
   state: 'waiting' | 'sending' | 'done';
 }
 
+export interface UnsettledOwner {
+  readonly value: WriteValue;
+  readonly peerIncarnation: string;
+}
+
 export interface SettledViewSnapshot {
   readonly ownerId: number;
   readonly status: WriteStatus;
   readonly phase: WriteOutcomePhase;
   readonly clearProblem: boolean;
   readonly problem: Reason | null;
+  readonly incarnation: string | null;
 }
 
 export interface EntrySnapshot {
   readonly entry: Entry;
   readonly status: WriteStatus;
+  readonly statusIncarnation: string | null;
   readonly phase: WriteOutcomePhase;
   readonly invalidInfo: VariableInfo | undefined;
   readonly shownOwnerId: number | null;
   readonly problem: Reason | null;
+  readonly problemIncarnation: string | null;
 }
 
 export interface Entry {
@@ -394,18 +424,24 @@ export interface Entry {
   readonly key: string;
   readonly ref: VariableRef;
   status: WriteStatus;
+  /** Peer launch incarnation owning `status` and `phase` (`null` when unpinned/idle). */
+  statusIncarnation: string | null;
   /** Lossless per-variable write phase (`idle`, `sending`, `queued`, `applied`, `not-applied`, `unknown`). */
   phase: WriteOutcomePhase;
   /** Variable schema snapshot when `status` became `invalid`, used to clear stale errors on schema changes. */
   invalidInfo: VariableInfo | undefined;
   pending: WriteValue | null;
+  /** Peer launch incarnation owning `pending` (`null` when unpinned/empty). */
+  pendingIncarnation: string | null;
   sendingOwner: WriteOwner | null;
   pendingLatest: PendingLatestSlot | null;
   waitQueue: ExplicitAdmission[];
-  unsettledOwners: Map<number, WriteValue>;
+  unsettledOwners: Map<number, UnsettledOwner>;
   lastOwnerId: number;
   shownOwnerId: number | null;
   problem: Reason | null;
+  /** Peer launch incarnation owning `problem` (`null` when unpinned/empty). */
+  problemIncarnation: string | null;
   settledBehind: SettledViewSnapshot | null;
   transitionSeq: number;
   transitions: WriteTransitionRecord[];

@@ -1,4 +1,4 @@
-// Importing @vehicle-sil/gui-client/elements registers the 21 custom elements.
+// Importing @vehicle-sil/gui-client/elements registers the 22 custom elements.
 // Launch and time controls require a session or explicit handles. Standalone
 // displays and writes may share connect(). The main entry stays DOM-free.
 import { DEFAULT_UI_TEXT, setUiText } from './ui-text';
@@ -9,10 +9,12 @@ import type { ReasonText } from './reasons';
 import type {
   BooleanAttr,
   ElementContract,
+  PeerControlOutcome,
   SliderCommitMode,
   VsilConfigSelectEventMap,
   VsilElementContracts,
   VsilPartProps,
+  VsilPeerEventMap,
   VsilSessionEventMap,
   VsilWriteEventMap,
   WriteFailure,
@@ -22,6 +24,7 @@ import type {
 } from './contracts';
 import { VsilBusGatesElement } from './bus-parts';
 import { VsilConnectElement, VsilOutsideElement } from './outside-parts';
+import { VsilPeerControlsElement } from './peer-parts';
 import { VsilRunControlsElement, VsilStatusElement, VsilTimeControlsElement } from './run-parts';
 import {
   VsilCaseSelectElement,
@@ -48,6 +51,7 @@ export { DEFAULT_UI_TEXT, setReasonText, setUiText };
 export type {
   BooleanAttr,
   ElementContract,
+  PeerControlOutcome,
   ReasonText,
   SliderCommitMode,
   UiTextDictionary,
@@ -57,6 +61,7 @@ export type {
   VsilConfigSelectEventMap,
   VsilElementContracts,
   VsilPartProps,
+  VsilPeerEventMap,
   VsilSessionEventMap,
   VsilWriteEventMap,
   WriteFailure,
@@ -74,6 +79,7 @@ export {
   VsilNumberElement,
   VsilOutsideElement,
   VsilPartElement,
+  VsilPeerControlsElement,
   VsilRunControlsElement,
   VsilScenarioResultElement,
   VsilScenarioSelectElement,
@@ -114,6 +120,7 @@ declare global {
     'vsil-connect': VsilConnectElement;
     'vsil-outside': VsilOutsideElement;
     'vsil-bus-gates': VsilBusGatesElement;
+    'vsil-peer-controls': VsilPeerControlsElement;
   }
 }
 
@@ -139,6 +146,7 @@ const PARTS: [string, CustomElementConstructor][] = [
   ['vsil-connect', VsilConnectElement],
   ['vsil-outside', VsilOutsideElement],
   ['vsil-bus-gates', VsilBusGatesElement],
+  ['vsil-peer-controls', VsilPeerControlsElement],
 ];
 
 // A name that is defined already (another copy of this module) is left alone.

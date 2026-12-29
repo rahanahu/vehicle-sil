@@ -71,6 +71,8 @@ import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variabl
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
+export { capturePeerTarget, copyWriteTargetRef } from './variables';
+
 const FRONT_WRITE_OPTION_FIELDS = new Set([
   'target',
   'targets',
@@ -1037,6 +1039,7 @@ export function enqueueFrontSingleVariable(
   const binder = clientVariableBinder(low);
   const { initiator, callId } = extractWriteInitiator(options);
   const writeRunEpoch = currentRunEpoch(low);
+  let writeOwnerId: number | null = null;
   const grouped: Record<string, Record<string, WriteValue>> = {
     [ref.peer]: { [ref.name]: value },
   };
@@ -1051,6 +1054,9 @@ export function enqueueFrontSingleVariable(
         toActionError: writeFailure,
         initiator,
         callId,
+        onOwnerAssigned: (ownerId) => {
+          writeOwnerId = ownerId;
+        },
       })
     : (low.variables.enqueue(grouped, {
         ...(toLowWriteOptions(options) ?? {}),
@@ -1077,10 +1083,16 @@ export function enqueueFrontSingleVariable(
       },
       (error: unknown) => {
         const failure = writeFailure(error);
-        binder?.recordWaitProblem(ref, queuedOp.run_id, writeRunEpoch, {
-          code: failure.code,
-          message: failure.message,
-        });
+        binder?.recordWaitProblem(
+          ref,
+          queuedOp.run_id,
+          writeRunEpoch,
+          {
+            code: failure.code,
+            message: failure.message,
+          },
+          writeOwnerId,
+        );
         throw failure;
       },
     );

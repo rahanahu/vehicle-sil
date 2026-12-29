@@ -1,4 +1,4 @@
-// Single source of truth for the attributes, JS properties and custom events of all 21 `vsil-*` custom elements.
+// Single source of truth for the attributes, JS properties and custom events of all 22 `vsil-*` custom elements.
 // Framework adapters (`@vehicle-sil/gui-client/react`, `/vue`, `/svelte`) derive their types from this map and
 // `VehicleSilTimelineContract` without duplicating element tables or pulling framework packages into core types.
 import type {
@@ -7,6 +7,8 @@ import type {
   FrontStatus,
   Intent,
   LaunchDraft,
+  PeerStartResult,
+  PeerStopResult,
   SpeedPreference,
   WriteOutcomePhase,
   WriteResult,
@@ -14,6 +16,7 @@ import type {
 } from '../index';
 import type { VsilBusGatesElement } from './bus-parts';
 import type { VsilConnectElement, VsilOutsideElement } from './outside-parts';
+import type { VsilPeerControlsElement } from './peer-parts';
 import type {
   VsilRunControlsElement,
   VsilStatusElement,
@@ -106,7 +109,33 @@ export interface VsilConfigSelectEventMap {
   'vsil-config-change': CustomEvent<{ readonly file: string | null }>;
 }
 
-/** Contracts of all 21 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements` (`exactOptionalPropertyTypes`-safe). */
+/** Detail of `vsil-peer-result` dispatched by `<vsil-peer-controls>`. */
+export type PeerControlOutcome =
+  | {
+      readonly ok: true;
+      readonly op: 'start';
+      readonly peer: string;
+      readonly result: PeerStartResult;
+    }
+  | {
+      readonly ok: true;
+      readonly op: 'stop';
+      readonly peer: string;
+      readonly result: PeerStopResult;
+    }
+  | {
+      readonly ok: false;
+      readonly op: 'start' | 'stop';
+      readonly peer: string;
+      readonly error: ActionError;
+    };
+
+/** Custom DOM events dispatched by `<vsil-peer-controls>`. */
+export interface VsilPeerEventMap {
+  'vsil-peer-result': CustomEvent<PeerControlOutcome>;
+}
+
+/** Contracts of all 22 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements` (`exactOptionalPropertyTypes`-safe). */
 export interface VsilElementContracts {
   'vsil-session': ElementContract<
     VsilSessionElement,
@@ -406,5 +435,21 @@ export interface VsilElementContracts {
       periodMs?: number | string | null | undefined;
     },
     VsilWriteEventMap
+  >;
+  'vsil-peer-controls': ElementContract<
+    VsilPeerControlsElement,
+    {
+      peer?: string | undefined;
+      'label-start'?: string | undefined;
+      'label-stop'?: string | undefined;
+      quiet?: string | undefined;
+    },
+    VsilPartProps & {
+      peer?: string | null | undefined;
+      labelStart?: string | null | undefined;
+      labelStop?: string | null | undefined;
+      quiet?: string | null | undefined;
+    },
+    VsilPeerEventMap
   >;
 }

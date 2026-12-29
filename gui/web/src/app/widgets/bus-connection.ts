@@ -5,6 +5,7 @@ import { isWriteError } from '@vehicle-sil/gui-client/low';
 import { RunAction } from '../core/session/run-action';
 import { blockText, busToggleLabel, writeText } from './labels';
 import { bindVariable } from './variable-binding';
+import { variableInput } from './variable-state';
 
 /**
  * ECU の見出しに置く「バスにつなぐ」のスイッチ（vehicle-sil がどの ECU にも付ける入力 `ecu.connected`）。
@@ -28,7 +29,7 @@ import { bindVariable } from './variable-binding';
       data-testid="bus-toggle"
       [checked]="checked()"
       appRunAction
-      [appRunActionContext]="variable.editContext"
+      [appRunActionContext]="inputScope.actionContext()"
       [disabled]="variable.block() !== null"
       disabledInteractive
       [aria-label]="toggleLabel()"
@@ -101,6 +102,7 @@ export class BusConnection {
   readonly ref = input.required<VariableRef>();
   readonly showPeer = input(false);
   protected readonly variable = bindVariable(this.ref, { immediate: true });
+  protected readonly inputScope = variableInput(this.variable);
 
   /** 読んだ値で: "true"、"false"、まだわからなければ null。 */
   protected readonly connected = computed(() => {

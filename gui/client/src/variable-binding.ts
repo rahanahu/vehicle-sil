@@ -46,12 +46,14 @@ import {
   MAX_ENTRY_TRANSITIONS,
   PendingLatestSlot,
   SettledViewSnapshot,
+  UnsettledOwner,
   VariableBinding,
   WriteOwner,
   WriteTransitionRecord,
   attachWriteStatusMeta,
   detachPendingLatestAbort,
   keyOf,
+  readWriteStatusMeta,
 } from './variable-binding-types';
 import { ExplicitAdmissionCoordinator } from './variable-binding-explicit';
 import { Binding } from './variable-binding-widget';
@@ -113,7 +115,17 @@ export class VariableBinder {
       restorePendingOwner: (entry) => this.restorePendingOwner(entry),
       restoreRolledBackView: (snap, settledBehind) =>
         this.restoreRolledBackView(snap, settledBehind),
-      applySettledView: (entry, ownerId, status, phase, clearProblem, problem, restoredOwnerId) =>
+      applySettledView: (
+        entry,
+        ownerId,
+        status,
+        phase,
+        clearProblem,
+        problem,
+        restoredOwnerId,
+        viewIncarnation,
+        supersededDispatchIncarnation,
+      ) =>
         this.applySettledView(
           entry,
           ownerId,
@@ -122,8 +134,12 @@ export class VariableBinder {
           clearProblem,
           problem,
           restoredOwnerId,
+          viewIncarnation,
+          supersededDispatchIncarnation,
         ),
-      canWriteFailureProblem: (entry, ownerId) => this.canWriteFailureProblem(entry, ownerId),
+      currentPeerIncarnation: (peer) => this.currentPeerIncarnation(peer),
+      isSupersededPeerGeneration: (peer, pinnedIncarnation) =>
+        this.isSupersededPeerGeneration(peer, pinnedIncarnation),
       evaluateFinalGate: (
         checkGate,
         signal,
@@ -360,12 +376,20 @@ export class VariableBinder {
 
   /** Status of the last write to that variable in the current run. */
   status(ref: VariableRef): WriteStatus {
-    return this.existingEntry(ref)?.status ?? IDLE_WRITE_STATUS;
+    const entry = this.existingEntry(ref);
+    if (!entry || this.isSupersededPeerGeneration(ref.peer, entry.statusIncarnation)) {
+      return IDLE_WRITE_STATUS;
+    }
+    return entry.status;
   }
 
   /** Lossless per-variable write phase in the current run (`idle` when none). */
   phase(ref: VariableRef): WriteOutcomePhase {
-    return this.existingEntry(ref)?.phase ?? 'idle';
+    const entry = this.existingEntry(ref);
+    if (!entry || this.isSupersededPeerGeneration(ref.peer, entry.statusIncarnation)) {
+      return 'idle';
+    }
+    return entry.phase;
   }
 
   /** Monotonic coordinator transition sequence for that variable (`0` when no write transitions occurred in the current run). */
@@ -399,29 +423,58 @@ export class VariableBinder {
 
   /** The value sent whose result has not arrived yet (null if none). */
   pending(ref: VariableRef): WriteValue | null {
-    return this.existingEntry(ref)?.pending ?? null;
+    const entry = this.existingEntry(ref);
+    if (!entry || this.isSupersededPeerGeneration(ref.peer, entry.pendingIncarnation)) {
+      return null;
+    }
+    return entry.pending;
   }
 
   /** Raw unsent value currently buffered in the single-slot `writeLatest` slot (null if none). */
   pendingLatestValue(ref: VariableRef): WriteValue | null {
-    return this.existingEntry(ref)?.pendingLatest?.value ?? null;
+    const slot = this.existingEntry(ref)?.pendingLatest;
+    if (!slot) return null;
+    return this.isSupersededPeerGeneration(ref.peer, slot.peerTarget.incarnation)
+      ? null
+      : slot.value;
   }
 
   /** Last write problem recorded for that variable in the current run (null if none). */
   problem(ref: VariableRef): Reason | null {
-    return this.existingEntry(ref)?.problem ?? null;
+    const entry = this.existingEntry(ref);
+    if (!entry || this.isSupersededPeerGeneration(ref.peer, entry.problemIncarnation)) {
+      return null;
+    }
+    return entry.problem;
   }
 
   /** Whether any non-silent write for this variable is queued for admission, sending, or awaiting ECU apply. */
   hasActiveWrite(ref: VariableRef): boolean {
     const entry = this.existingEntry(ref);
     if (!entry) return false;
-    return (
-      (entry.sendingOwner !== null && !entry.sendingOwner.silentView) ||
-      entry.waitQueue.some((admission) => !admission.silentView) ||
-      entry.pendingLatest !== null ||
-      entry.unsettledOwners.size > 0
-    );
+    if (
+      (entry.sendingOwner !== null &&
+        !entry.sendingOwner.silentView &&
+        !this.isSupersededOwnerForPeer(ref.peer, entry.sendingOwner)) ||
+      entry.waitQueue.some(
+        (admission) =>
+          !admission.silentView &&
+          !this.isSupersededPeerGeneration(
+            ref.peer,
+            admission.targets[ref.peer]?.incarnation ?? '',
+          ),
+      ) ||
+      (entry.pendingLatest !== null &&
+        !this.isSupersededPeerGeneration(ref.peer, entry.pendingLatest.peerTarget.incarnation))
+    ) {
+      return true;
+    }
+    for (const unsettled of entry.unsettledOwners.values()) {
+      if (!this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -457,11 +510,37 @@ export class VariableBinder {
   }
 
   /** Records a wait-only problem (e.g. `queued.applied({ signal })` abort) while the operation stays queued. */
-  recordWaitProblem(ref: VariableRef, session: string, runEpoch: number, reason: Reason): void {
+  recordWaitProblem(
+    ref: VariableRef,
+    session: string,
+    runEpoch: number,
+    reason: Reason,
+    ownerId?: number | null,
+  ): void {
     if (this.syncEntries() !== session || this.sources.variables.runEpoch() !== runEpoch) return;
     const entry = this.existingEntry(ref);
     if (!entry || entry.unsettledOwners.size === 0) return;
+    if (ownerId !== undefined && ownerId !== null) {
+      const unsettled = entry.unsettledOwners.get(ownerId);
+      if (!unsettled || this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation)) {
+        return;
+      }
+      entry.problem = reason;
+      entry.problemIncarnation = unsettled.peerIncarnation || null;
+      this.changed(entry);
+      return;
+    }
+    let newest: UnsettledOwner | null = null;
+    let newestId = -1;
+    for (const [id, unsettled] of entry.unsettledOwners) {
+      if (!this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation) && id > newestId) {
+        newestId = id;
+        newest = unsettled;
+      }
+    }
+    if (!newest) return;
     entry.problem = reason;
+    entry.problemIncarnation = newest.peerIncarnation || null;
     this.changed(entry);
   }
 
@@ -519,7 +598,8 @@ export class VariableBinder {
     if (peerTarget === null) return;
     const entrySeq = ++this.nextSeq;
     if (entry.sendingOwner !== null || entry.waitQueue.length > 0) {
-      detachPendingLatestAbort(entry.pendingLatest);
+      const prevPendingLatest = entry.pendingLatest;
+      detachPendingLatestAbort(prevPendingLatest);
       const slot: PendingLatestSlot = {
         entrySeq,
         value,
@@ -548,15 +628,29 @@ export class VariableBinder {
         slot.onAbort = onAbort;
         slot.signal.addEventListener('abort', onAbort, { once: true });
       }
+      const slotSuperseded = this.isSupersededPeerGeneration(
+        entry.ref.peer,
+        peerTarget.incarnation,
+      );
       entry.pendingLatest = slot;
-      entry.pending = value;
-      entry.lastOwnerId = entrySeq;
-      entry.invalidInfo = undefined;
-      entry.problem = null;
-      if (entry.sendingOwner?.kind === 'latest') {
-        entry.shownOwnerId = entry.sendingOwner.ownerId;
-        entry.status = { kind: 'sending', value: entry.sendingOwner.value ?? value };
-        entry.phase = 'sending';
+      if (!slotSuperseded) {
+        entry.pending = value;
+        entry.pendingIncarnation = peerTarget.incarnation || null;
+        entry.lastOwnerId = entrySeq;
+        entry.invalidInfo = undefined;
+        entry.problem = null;
+        entry.problemIncarnation = null;
+        if (
+          entry.sendingOwner?.kind === 'latest' &&
+          !this.isSupersededOwnerForPeer(entry.ref.peer, entry.sendingOwner)
+        ) {
+          entry.shownOwnerId = entry.sendingOwner.ownerId;
+          entry.status = { kind: 'sending', value: entry.sendingOwner.value ?? value };
+          entry.statusIncarnation = entry.sendingOwner.peerIncarnation || null;
+          entry.phase = 'sending';
+        }
+      } else if (prevPendingLatest !== null && entry.lastOwnerId === prevPendingLatest.entrySeq) {
+        this.restorePendingOwner(entry);
       }
       this.changed(entry);
       return;
@@ -634,6 +728,7 @@ export class VariableBinder {
         initiator,
       },
     );
+    entry.statusIncarnation = this.currentPeerIncarnation(ref.peer);
     entry.phase = 'not-applied';
     entry.invalidInfo = this.find(ref);
     this.changed(entry);
@@ -645,8 +740,15 @@ export class VariableBinder {
    */
   clearInvalid(ref: VariableRef): void {
     const entry = this.existingEntry(ref);
-    if (!entry || entry.status.kind !== 'invalid') return;
+    if (
+      !entry ||
+      entry.status.kind !== 'invalid' ||
+      this.isSupersededPeerGeneration(ref.peer, entry.statusIncarnation)
+    ) {
+      return;
+    }
     entry.status = IDLE_WRITE_STATUS;
+    entry.statusIncarnation = null;
     entry.phase = 'idle';
     entry.invalidInfo = undefined;
     this.pruneIfIdle(entry);
@@ -724,21 +826,31 @@ export class VariableBinder {
           error: new ActionError(code, msg, 'refused'),
         });
       }
-      entry.pending = null;
-      entry.shownOwnerId = nextLatest.entrySeq;
-      entry.status = attachWriteStatusMeta(
-        { kind: 'dropped', message: DROPPED_MESSAGE, value: nextLatest.value },
-        {
-          transitionSeq: tSeq,
-          run_id: entry.session,
-          late: false,
-          operation: null,
-          initiator: nextLatest.initiator,
-        },
-      );
-      entry.phase = 'not-applied';
-      entry.invalidInfo = undefined;
-      entry.problem = null;
+      const droppedIncarnation = nextLatest.peerTarget.incarnation || null;
+      const droppedSuperseded = this.isSupersededPeerGeneration(entry.ref.peer, droppedIncarnation);
+      if (!droppedSuperseded) {
+        entry.pending = null;
+        entry.pendingIncarnation = null;
+        entry.shownOwnerId = nextLatest.entrySeq;
+        entry.status = attachWriteStatusMeta(
+          { kind: 'dropped', message: DROPPED_MESSAGE, value: nextLatest.value },
+          {
+            transitionSeq: tSeq,
+            run_id: entry.session,
+            late: false,
+            operation: null,
+            initiator: nextLatest.initiator,
+          },
+        );
+        entry.statusIncarnation = droppedIncarnation;
+        entry.phase = 'not-applied';
+        entry.invalidInfo = undefined;
+        entry.problem = null;
+        entry.problemIncarnation = null;
+      } else if (entry.lastOwnerId === nextLatest.entrySeq) {
+        entry.pending = null;
+        entry.pendingIncarnation = null;
+      }
       this.changed(entry);
       // If an explicit waiter is still queued behind the dropped latest, try starting it.
       if (entry.waitQueue[0]) {
@@ -832,14 +944,23 @@ export class VariableBinder {
    * (`pendingLatest`, non-silent `sendingOwner`, or `unsettledOwners`), or clears both when none exist.
    */
   private restorePendingOwner(entry: Entry): void {
-    if (entry.pendingLatest !== null) {
+    if (
+      entry.pendingLatest !== null &&
+      !this.isSupersededPeerGeneration(entry.ref.peer, entry.pendingLatest.peerTarget.incarnation)
+    ) {
       entry.pending = entry.pendingLatest.value;
+      entry.pendingIncarnation = entry.pendingLatest.peerTarget.incarnation || null;
       entry.lastOwnerId = entry.pendingLatest.entrySeq;
       return;
     }
     let bestId = 0;
     let bestValue: WriteValue | null = null;
-    if (entry.sendingOwner !== null && !entry.sendingOwner.silentView) {
+    let bestIncarnation: string | null = null;
+    if (
+      entry.sendingOwner !== null &&
+      !entry.sendingOwner.silentView &&
+      !this.isSupersededOwnerForPeer(entry.ref.peer, entry.sendingOwner)
+    ) {
       const val =
         entry.sendingOwner.kind === 'latest'
           ? (entry.sendingOwner.value ?? null)
@@ -847,16 +968,66 @@ export class VariableBinder {
       if (val !== null) {
         bestId = entry.sendingOwner.ownerId;
         bestValue = val;
+        bestIncarnation = this.ownerIncarnationForPeer(entry.ref.peer, entry.sendingOwner) || null;
       }
     }
-    for (const [id, val] of entry.unsettledOwners) {
-      if (id > bestId) {
+    for (const [id, unsettled] of entry.unsettledOwners) {
+      if (
+        !this.isSupersededPeerGeneration(entry.ref.peer, unsettled.peerIncarnation) &&
+        id > bestId
+      ) {
         bestId = id;
-        bestValue = val;
+        bestValue = unsettled.value;
+        bestIncarnation = unsettled.peerIncarnation || null;
       }
     }
     entry.lastOwnerId = bestId;
     entry.pending = bestValue;
+    entry.pendingIncarnation = bestIncarnation;
+  }
+
+  private canShowSupersededDiagnostic(
+    entry: Entry,
+    ownerId: number,
+    dispatchIncarnation: string | null,
+  ): boolean {
+    if (
+      dispatchIncarnation === null ||
+      this.isSupersededPeerGeneration(entry.ref.peer, dispatchIncarnation)
+    ) {
+      return false;
+    }
+    if (
+      this.hasActiveWrite(entry.ref) ||
+      (entry.pending !== null &&
+        !this.isSupersededPeerGeneration(entry.ref.peer, entry.pendingIncarnation))
+    ) {
+      return false;
+    }
+    const hasCurrentStatus =
+      entry.status.kind !== 'idle' &&
+      !this.isSupersededPeerGeneration(entry.ref.peer, entry.statusIncarnation);
+    const statusMeta = hasCurrentStatus ? readWriteStatusMeta(entry.status) : null;
+    const isSupersededDiagStatus =
+      hasCurrentStatus && statusMeta?.supersededDiagnosticProblem !== undefined;
+    if (hasCurrentStatus) {
+      if (!isSupersededDiagStatus) {
+        return false;
+      }
+      if (entry.shownOwnerId !== null && ownerId < entry.shownOwnerId) {
+        return false;
+      }
+    }
+    const hasCurrentProblem =
+      entry.problem !== null &&
+      !this.isSupersededPeerGeneration(entry.ref.peer, entry.problemIncarnation);
+    if (
+      hasCurrentProblem &&
+      (!isSupersededDiagStatus || entry.problem !== statusMeta?.supersededDiagnosticProblem)
+    ) {
+      return false;
+    }
+    return true;
   }
 
   private applySettledView(
@@ -867,24 +1038,69 @@ export class VariableBinder {
     clearProblem: boolean,
     problem: Reason | null,
     restoredOwnerId: number = ownerId,
+    viewIncarnation: string | null = null,
+    supersededDispatchIncarnation: string | null = null,
   ): void {
+    if (supersededDispatchIncarnation !== null) {
+      if (!this.canShowSupersededDiagnostic(entry, ownerId, supersededDispatchIncarnation)) {
+        return;
+      }
+      const existingMeta = readWriteStatusMeta(status);
+      attachWriteStatusMeta(
+        status,
+        existingMeta
+          ? { ...existingMeta, supersededDiagnosticProblem: problem }
+          : {
+              transitionSeq: entry.transitionSeq,
+              run_id: entry.session,
+              late: false,
+              operation: null,
+              initiator: null,
+              supersededDiagnosticProblem: problem,
+            },
+      );
+      if (problem) {
+        entry.problem = problem;
+        entry.problemIncarnation = supersededDispatchIncarnation;
+      }
+      entry.status = status;
+      entry.statusIncarnation = supersededDispatchIncarnation;
+      entry.phase = phase;
+      entry.invalidInfo = undefined;
+      entry.shownOwnerId = restoredOwnerId;
+      return;
+    }
+    const superseded = this.isSupersededPeerGeneration(entry.ref.peer, viewIncarnation);
     if (clearProblem) {
-      if (entry.shownOwnerId === ownerId) entry.problem = null;
-    } else if (problem && this.canWriteFailureProblem(entry, ownerId)) {
+      if (entry.shownOwnerId === ownerId && !superseded) {
+        entry.problem = null;
+        entry.problemIncarnation = null;
+      }
+    } else if (problem && !superseded && this.canWriteFailureProblem(entry, ownerId)) {
       entry.problem = problem;
+      entry.problemIncarnation = viewIncarnation;
     }
     if (entry.shownOwnerId === ownerId) {
       entry.status = status;
+      entry.statusIncarnation = viewIncarnation;
       entry.phase = phase;
       entry.shownOwnerId = restoredOwnerId;
     } else if (
+      !superseded &&
       entry.sendingOwner !== null &&
       !entry.sendingOwner.silentView &&
       entry.shownOwnerId === entry.sendingOwner.ownerId &&
       ownerId < entry.shownOwnerId
     ) {
       if (entry.settledBehind === null || ownerId >= entry.settledBehind.ownerId) {
-        entry.settledBehind = { ownerId, status, phase, clearProblem, problem };
+        entry.settledBehind = {
+          ownerId,
+          status,
+          phase,
+          clearProblem,
+          problem,
+          incarnation: viewIncarnation,
+        };
       }
     }
   }
@@ -911,12 +1127,15 @@ export class VariableBinder {
         (snap.shownOwnerId === null || settledBehind.ownerId >= snap.shownOwnerId)
       ) {
         entry.status = settledBehind.status;
+        entry.statusIncarnation = settledBehind.incarnation;
         entry.phase = settledBehind.phase;
         entry.invalidInfo = undefined;
         if (settledBehind.clearProblem) {
           entry.problem = null;
+          entry.problemIncarnation = null;
         } else if (settledBehind.problem !== null) {
           entry.problem = settledBehind.problem;
+          entry.problemIncarnation = settledBehind.incarnation;
         }
         entry.shownOwnerId = settledBehind.ownerId;
         return;
@@ -929,21 +1148,27 @@ export class VariableBinder {
           seq: snap.status.kind === 'queued' ? snap.status.seq : null,
           value: 'value' in snap.status ? snap.status.value : null,
         };
+        entry.statusIncarnation = entry.problemIncarnation;
         entry.phase = 'unknown';
         entry.invalidInfo = undefined;
         entry.shownOwnerId = snap.shownOwnerId;
         return;
       }
       entry.status = IDLE_WRITE_STATUS;
+      entry.statusIncarnation = null;
       entry.phase = 'idle';
       entry.invalidInfo = undefined;
       entry.shownOwnerId = null;
       return;
     }
     entry.status = snap.status;
+    entry.statusIncarnation = snap.statusIncarnation;
     entry.phase = snap.phase;
     entry.invalidInfo = snap.invalidInfo;
-    entry.problem = entry.problem ?? snap.problem;
+    if (entry.problem === null) {
+      entry.problem = snap.problem;
+      entry.problemIncarnation = snap.problemIncarnation;
+    }
     entry.shownOwnerId = snap.shownOwnerId;
   }
 
@@ -973,6 +1198,37 @@ export class VariableBinder {
     if (!this.disposing && !this.connected()) {
       this.cancelOfflineWaiting();
     }
+  }
+
+  private currentPeerIncarnation(peer: string): string | null {
+    const current =
+      this.sources.variables.peerIncarnation?.(peer) ??
+      this.sources.variables.state.get().peers.find((p) => p.name === peer)?.incarnation;
+    return typeof current === 'string' && current.length > 0 ? current : null;
+  }
+
+  /**
+   * Whether `pinnedIncarnation` has been superseded by a distinct non-empty launch `incarnation`
+   * observed for `peer` in the current run (`VariablesFeed.peerIncarnation`). Same-generation
+   * reconnects and temporary disconnects/omissions keep the same incarnation and return `false`.
+   */
+  private isSupersededPeerGeneration(
+    peer: string,
+    pinnedIncarnation: string | null | undefined,
+  ): boolean {
+    if (!pinnedIncarnation) return false;
+    const currentIncarnation = this.currentPeerIncarnation(peer);
+    return currentIncarnation !== null && currentIncarnation !== pinnedIncarnation;
+  }
+
+  private ownerIncarnationForPeer(peer: string, owner: WriteOwner): string {
+    return owner.kind === 'latest'
+      ? (owner.peerIncarnation ?? '')
+      : (owner.targets?.[peer]?.incarnation ?? '');
+  }
+
+  private isSupersededOwnerForPeer(peer: string, owner: WriteOwner): boolean {
+    return this.isSupersededPeerGeneration(peer, this.ownerIncarnationForPeer(peer, owner));
   }
 
   private syncEntries(): string | null {
@@ -1026,9 +1282,11 @@ export class VariableBinder {
       if (entry.status.kind !== 'invalid') continue;
       if (
         this.block(entry.ref) !== null ||
-        !sameEditableSchema(entry.invalidInfo, this.find(entry.ref))
+        !sameEditableSchema(entry.invalidInfo, this.find(entry.ref)) ||
+        this.isSupersededPeerGeneration(entry.ref.peer, entry.statusIncarnation)
       ) {
         entry.status = IDLE_WRITE_STATUS;
+        entry.statusIncarnation = null;
         entry.phase = 'idle';
         entry.invalidInfo = undefined;
         this.pruneIfIdle(entry);
@@ -1076,9 +1334,11 @@ export class VariableBinder {
         key,
         ref: { peer: ref.peer, name: ref.name },
         status: IDLE_WRITE_STATUS,
+        statusIncarnation: null,
         phase: 'idle',
         invalidInfo: undefined,
         pending: null,
+        pendingIncarnation: null,
         sendingOwner: null,
         pendingLatest: null,
         waitQueue: [],
@@ -1086,6 +1346,7 @@ export class VariableBinder {
         lastOwnerId: 0,
         shownOwnerId: null,
         problem: null,
+        problemIncarnation: null,
         settledBehind: null,
         transitionSeq: 0,
         transitions: [],
@@ -1120,10 +1381,17 @@ export class VariableBinder {
       session: entry.session,
       runEpoch: entry.epoch,
       value,
+      peerIncarnation: peerTarget.incarnation,
       initiator,
       callId,
     };
     const { peer, name } = entry.ref;
+    const pinnedIncarnation = peerTarget.incarnation || null;
+    const dispatchIncarnation = this.currentPeerIncarnation(peer);
+    const startedSuperseded = this.isSupersededPeerGeneration(peer, pinnedIncarnation);
+    const claimsView = !startedSuperseded;
+    const supersededDispatchIncFor = (itemPhase: WriteOutcomePhase): string | null =>
+      startedSuperseded && itemPhase === 'not-applied' ? dispatchIncarnation : null;
     const singleWirePeerKeys = new Map<string, readonly string[]>([[peer, [name]]]);
     const prevStatus = entry.status;
     const prevPhase = entry.phase;
@@ -1133,15 +1401,20 @@ export class VariableBinder {
       prevStatus.kind === 'queued' ||
       prevPhase === 'sending' ||
       prevPhase === 'queued';
-    entry.settledBehind = null;
     entry.sendingOwner = owner;
-    entry.lastOwnerId = ownerId;
-    entry.shownOwnerId = ownerId;
-    entry.status = { kind: 'sending', value };
-    entry.phase = 'sending';
-    entry.invalidInfo = undefined;
-    entry.problem = null;
-    entry.pending = value;
+    if (claimsView) {
+      entry.settledBehind = null;
+      entry.lastOwnerId = ownerId;
+      entry.shownOwnerId = ownerId;
+      entry.status = { kind: 'sending', value };
+      entry.statusIncarnation = pinnedIncarnation;
+      entry.phase = 'sending';
+      entry.invalidInfo = undefined;
+      entry.problem = null;
+      entry.problemIncarnation = null;
+      entry.pending = value;
+      entry.pendingIncarnation = pinnedIncarnation;
+    }
 
     const finishSettled = (
       status: WriteStatus,
@@ -1150,14 +1423,21 @@ export class VariableBinder {
       problem: Reason | null,
       restoredOwnerId: number = ownerId,
       preservePendingLatest = false,
+      viewIncarnation: string | null = pinnedIncarnation,
+      supersededDispatchIncarnation: string | null = null,
     ) => {
       entry.unsettledOwners.delete(ownerId);
       let clearedPendingSeq: number | null = null;
       const releasedSending = entry.sendingOwner === owner;
       if (releasedSending) {
         entry.sendingOwner = null;
+        const preserveDueToNewerGen =
+          entry.pendingLatest !== null &&
+          this.isSupersededPeerGeneration(peer, pinnedIncarnation) &&
+          !this.isSupersededPeerGeneration(peer, entry.pendingLatest.peerTarget.incarnation);
         if (
           !preservePendingLatest &&
+          !preserveDueToNewerGen &&
           entry.pendingLatest !== null &&
           (entry.waitQueue.length === 0 ||
             entry.pendingLatest.entrySeq < entry.waitQueue[0].ownerId)
@@ -1172,6 +1452,7 @@ export class VariableBinder {
         entry.pendingLatest === null
       ) {
         entry.pending = null;
+        entry.pendingIncarnation = null;
       }
       if (this.entries.get(entry.key) === entry) {
         this.applySettledView(
@@ -1182,6 +1463,8 @@ export class VariableBinder {
           clearProblem,
           problem,
           restoredOwnerId,
+          viewIncarnation,
+          supersededDispatchIncarnation,
         );
         this.changed(entry);
         if (releasedSending) {
@@ -1194,7 +1477,7 @@ export class VariableBinder {
 
     // A synchronous subscriber can close the client, drop the WS, start a compound step, or switch runs.
     this.changed(entry);
-    const settledBehind = this.consumeSettledBehind(entry);
+    const settledBehind = claimsView ? this.consumeSettledBehind(entry) : null;
     if (
       signal?.aborted ||
       this.sources.connectionEpoch() !== linkEpoch ||
@@ -1215,6 +1498,7 @@ export class VariableBinder {
       const prevStillActive =
         prevShownOwnerId !== null && entry.unsettledOwners.has(prevShownOwnerId);
       if (
+        claimsView &&
         prevInProgress &&
         !prevStillActive &&
         settledBehind !== null &&
@@ -1227,6 +1511,8 @@ export class VariableBinder {
           false,
           settledBehind.problem,
           settledBehind.ownerId,
+          false,
+          settledBehind.incarnation,
         );
         return;
       }
@@ -1387,6 +1673,8 @@ export class VariableBinder {
             { code, message: outcome.message },
             ownerId,
             outcome.operation.done && itemPhase !== 'unknown',
+            pinnedIncarnation,
+            supersededDispatchIncFor(itemPhase),
           );
           return;
         }
@@ -1447,6 +1735,10 @@ export class VariableBinder {
           phase,
           false,
           { code, message: outcome.message },
+          ownerId,
+          false,
+          pinnedIncarnation,
+          supersededDispatchIncFor(phase),
         );
       } else {
         const peerResult = Object.hasOwn(outcome.peers, peer) ? outcome.peers[peer] : undefined;
@@ -1543,6 +1835,10 @@ export class VariableBinder {
             itemPhase,
             false,
             { code, message: failed.message },
+            ownerId,
+            false,
+            pinnedIncarnation,
+            supersededDispatchIncFor(itemPhase),
           );
         }
       }
@@ -1554,7 +1850,10 @@ export class VariableBinder {
       acceptedSynced = true;
       if (entry.sendingOwner !== owner) return;
       entry.sendingOwner = null;
-      entry.unsettledOwners.set(ownerId, value);
+      entry.unsettledOwners.set(ownerId, {
+        value,
+        peerIncarnation: peerTarget.incarnation,
+      });
       const queuedRunId = queued.run_id || entry.session;
       const queuedTSeq =
         this.entries.get(entry.key) === entry
@@ -1586,48 +1885,37 @@ export class VariableBinder {
 
       if (this.entries.get(entry.key) !== entry) return;
 
+      if (!settledSynchronously && claimsView && entry.shownOwnerId === ownerId) {
+        entry.status = attachWriteStatusMeta(
+          { kind: 'queued', seq, value },
+          {
+            transitionSeq: queuedTSeq,
+            run_id: queuedRunId,
+            late: false,
+            operation: null,
+            initiator,
+          },
+        );
+        entry.statusIncarnation = pinnedIncarnation;
+        entry.phase = 'queued';
+      }
+
       const hasNext = entry.waitQueue.length > 0 || entry.pendingLatest !== null;
       if (hasNext) {
         this.scheduleKey(entry);
-        // If the head waiter is blocked on another key (or started as `silentView: true`, which does
-        // not overwrite `entry.status` or emit `changed()`), still publish `queued` for this entry.
+        // If the head waiter is blocked on another key (or started with `silentView: true`,
+        // which skips `changed()`), still publish `queued` for this entry.
         const nextSending = entry.sendingOwner as WriteOwner | null;
         if (
           this.entries.get(entry.key) === entry &&
           (nextSending === null || nextSending.silentView === true) &&
           !settledSynchronously
         ) {
-          if (entry.shownOwnerId === ownerId) {
-            entry.status = attachWriteStatusMeta(
-              { kind: 'queued', seq, value },
-              {
-                transitionSeq: queuedTSeq,
-                run_id: queuedRunId,
-                late: false,
-                operation: null,
-                initiator,
-              },
-            );
-            entry.phase = 'queued';
-          }
           this.changed(entry);
         }
         return;
       }
       if (!settledSynchronously) {
-        if (entry.shownOwnerId === ownerId) {
-          entry.status = attachWriteStatusMeta(
-            { kind: 'queued', seq, value },
-            {
-              transitionSeq: queuedTSeq,
-              run_id: queuedRunId,
-              late: false,
-              operation: null,
-              initiator,
-            },
-          );
-          entry.phase = 'queued';
-        }
         this.changed(entry);
       }
     };

@@ -394,6 +394,71 @@ describe('<vsil-bus-gates>', () => {
     expect(btn.getAttribute('aria-pressed')).toBe('true');
   });
 
+  it('clears the pending mode of a replaced ECU and ignores its late reply on the same row', async () => {
+    const front = fakeFront();
+    const engine = { ...busPeer('Engine', ['CAN1']), incarnation: 'engine', connection_id: 1 };
+    startRunning(front, [engine], {});
+    const first = deferred<QueuedOperation>();
+    const fresh = deferred<QueuedOperation>();
+    front.enqueueBatch.mockReturnValueOnce(first.promise).mockReturnValueOnce(fresh.promise);
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    const button = row.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    button.click();
+    expect(row.dataset['writeStatus']).toBe('sending');
+    front.cells.variablesState.patch({ peers: [{ ...engine, connection_id: 2 }] });
+    expect(part.querySelector('button[data-mode="rx-cut"]')).toBe(button);
+    expect(row.dataset['writeStatus']).toBe('idle');
+    expect(part.dataset['writeStatus']).toBe('idle');
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.getAttribute('aria-disabled')).toBe('false');
+
+    button.click();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(2);
+    first.reject(new WriteError('no-answer', 'old connection'));
+    await settle();
+    expect(row.dataset['writeStatus']).toBe('sending');
+    expect(part.dataset['writeStatus']).toBe('sending');
+    expect(row.textContent).not.toContain('old connection');
+    fresh.reject(new WriteError('no-answer', 'new connection'));
+    await settle();
+    expect(row.dataset['writeStatus']).not.toBe('sending');
+  });
+
+  it('keeps other rows live and never shows an old queued result on a restarted peer', async () => {
+    const front = fakeFront();
+    const engine = { ...busPeer('Engine', ['CAN1']), incarnation: 'first', connection_id: 1 };
+    const body = { ...busPeer('Body', ['CAN1']), incarnation: 'body', connection_id: 1 };
+    startRunning(front, [engine, body], {});
+    const applied = deferred<OperationView>();
+    front.enqueueBatch.mockResolvedValueOnce({
+      run_id: 'r1',
+      seq: 7,
+      applied: () => applied.promise,
+    });
+    const part = await mount(front);
+    const engineRow = part.querySelector<HTMLLIElement>('li[data-peer="Engine"]')!;
+    const bodyRow = part.querySelector<HTMLLIElement>('li[data-peer="Body"]')!;
+    const button = engineRow.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!;
+    const results: WriteOutcome[] = [];
+    part.addEventListener('vsil-write-result', (e) => results.push(e.detail));
+    button.click();
+    await settle();
+    expect(engineRow.dataset['writeStatus']).toBe('queued');
+    front.cells.variablesState.patch({ peers: [engine, { ...body, connection_id: 2 }] });
+    expect(engineRow.dataset['writeStatus']).toBe('queued');
+    expect(part.dataset['writeStatus']).toBe('queued');
+    expect(bodyRow.dataset['writeStatus']).toBe('idle');
+    front.cells.variablesState.patch({ peers: [{ ...engine, incarnation: 'next' }, body] });
+    expect(engineRow.dataset['writeStatus']).toBe('idle');
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    applied.resolve({ run_id: 'r1', seq: 7, state: 'applied', done: true, peers: {} });
+    await settle();
+    expect(engineRow.dataset['writeStatus']).toBe('idle');
+    expect(part.dataset['writeStatus']).toBe('idle');
+    expect(results).toMatchObject([{ ok: true, seq: 7, peer: 'Engine' }]);
+  });
+
   it('cleanly resets pending and displayed state on run stop, run_id change, and disconnect', async () => {
     const front = fakeFront();
     startRunning(front, [busPeer('Engine', ['CAN1'])], {

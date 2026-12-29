@@ -51,26 +51,61 @@ type EditContext = ReturnType<VariableBinding['editContext']>;
 export interface VariableInputPin {
   readonly run: RunInputPin;
   readonly context: EditContext;
+  /** Stable control identity that resets only on run/link change or peer generation/connection change. */
+  readonly controlKey: object;
 }
 
 export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
   const lifetime = inject(RunInputLifetime);
-  const capture = () => ({ run: lifetime.capture(), context: variable.editContext() });
   const isCurrent = (pin: VariableInputPin) => {
     const context = variable.editContext();
     return !context.blocked && pin.context === context && lifetime.isCurrent(pin.run);
+  };
+  let lastRun: RunInputPin | null = null;
+  let lastIncarnation: string | null = null;
+  let lastConnectionId: number | null = null;
+  let controlKey: object = {};
+  const capture = (): VariableInputPin => {
+    const run = lifetime.capture();
+    const context = variable.editContext();
+    const samePeerIdentity =
+      lastIncarnation === context.incarnation && lastConnectionId === context.connectionId;
+    if (!lastRun || !lifetime.isCurrent(lastRun) || !samePeerIdentity) {
+      controlKey = {};
+    }
+    lastRun = run;
+    lastIncarnation = context.incarnation;
+    lastConnectionId = context.connectionId;
+    return { run, context, controlKey };
   };
   // Key controls with native drag or popup state to this scope; callbacks recheck it before render.
   const scope = computed(capture, {
     equal: (old, next) => old.context === next.context && lifetime.isCurrent(old.run),
   });
+  // RunAction asks at press and release. A stale render must match neither
+  // another stale check nor the next render of the same button.
+  const actionContext = computed(() => {
+    const rendered = scope();
+    return () => (isCurrent(rendered) ? rendered : {});
+  });
+  // The browser has already changed the field by the time input fires. Restore it
+  // explicitly if the previous render no longer owns the edit.
+  const editDraft = (
+    rendered: VariableInputPin,
+    field: HTMLInputElement,
+    draft: WritableSignal<string> | WritableSignal<string | null>,
+    displayed: () => string = () => draft() ?? '',
+  ) => {
+    if (isCurrent(rendered)) draft.set(field.value);
+    else field.value = displayed();
+  };
   // Native key repeats can otherwise restart a cleared draft on the replacement Run.
   let held: { code: string; pin: VariableInputPin } | undefined;
-  const guardRepeat = (event: KeyboardEvent) => {
-    if (!event.repeat) held = { code: event.code, pin: scope() };
+  const guardRepeat = (pin: VariableInputPin, event: KeyboardEvent) => {
+    if (!event.repeat) held = { code: event.code, pin };
     else if (held?.code !== event.code || !isCurrent(held.pin)) event.preventDefault();
   };
-  return { isCurrent, scope, guardRepeat };
+  return { isCurrent, scope, actionContext, editDraft, guardRepeat };
 }
 
 /** Reset a draft when its variable, configuration or Run lifetime changes. */

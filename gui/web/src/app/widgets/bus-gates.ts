@@ -17,6 +17,7 @@ import type {
   RunState,
   VariableRef,
   WriteStatus,
+  WriteTargetRef,
 } from '@vehicle-sil/gui-client';
 import {
   BUS_GATE_MODES,
@@ -69,7 +70,14 @@ interface PendingWrite {
   readonly mode: BusGateTargetMode;
 }
 
+interface WriteOwner {
+  readonly instance: string;
+  readonly runId: string;
+  readonly target: WriteTargetRef;
+}
+
 interface RowWriteState {
+  readonly owner: WriteOwner;
   readonly sending: PendingWrite | null;
   readonly queued: readonly PendingWrite[];
   readonly shownToken: number;
@@ -77,6 +85,8 @@ interface RowWriteState {
 }
 
 interface BusGateRowView {
+  readonly owner: WriteOwner | null;
+  readonly actionContext: () => object;
   readonly key: string;
   readonly id: string;
   readonly gate: BusGateNetwork;
@@ -333,6 +343,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                     [attr.aria-label]="modeButtonLabel(mode, row.gate)"
                     [attr.aria-describedby]="row.describedBy || null"
                     appRunAction
+                    [appRunActionContext]="row.actionContext"
                     (click)="selectMode(row, mode)"
                   >
                     {{ modeLabel(mode) }}
@@ -714,6 +725,27 @@ export class BusGates {
   private lastBoundaryKey: string | null = null;
   private alive = true;
 
+  // Object identity lasts only for an uninterrupted binding, including between renders.
+  private readonly owners = new Map<string, WriteOwner>();
+
+  private writeOwner(peer: string): WriteOwner | null {
+    const run = this.client.session.currentTarget();
+    const target = this.variables.peerTarget(peer);
+    if (!run || !target) return null;
+    const owner = this.owners.get(peer);
+    if (
+      owner?.instance === run.instance &&
+      owner.runId === run.run_id &&
+      owner.target.incarnation === target.incarnation &&
+      owner.target.connection_id === target.connection_id
+    ) {
+      return owner;
+    }
+    const next = { instance: run.instance, runId: run.run_id, target };
+    this.owners.set(peer, next);
+    return next;
+  }
+
   /** Live values may be displayed only while synced online and the variable API is ready. */
   private readonly isDisplayLive = computed(() =>
     this.isLiveNow(this.frontStatus(), this.variables.status(), this.server.session()),
@@ -741,7 +773,9 @@ export class BusGates {
       const busRx = readBoolValue(values, gate.peer, gate.rx);
       const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
 
-      const writeState = writes.get(key);
+      const owner = this.writeOwner(gate.peer);
+      const previous = writes.get(key);
+      const writeState = previous?.owner === owner ? previous : undefined;
       const busy = writeState?.sending != null;
       const block = this.blockLineFor(gate, status, varsStatus, session, launcher.reason);
       const blockLine = block ?? EMPTY_REASON_LINE;
@@ -760,6 +794,9 @@ export class BusGates {
         key,
         id,
         gate,
+        owner,
+        // A press on a stale render must never match, even after this button redraws.
+        actionContext: () => (owner && owner === this.writeOwner(gate.peer) ? owner : {}),
         busKind,
         state,
         statusKind: statusDisplay.kind,
@@ -796,7 +833,15 @@ export class BusGates {
 
     // Keep boundary resets and watch lifecycle synchronous with link / run / variable transitions.
     this.destroyRef.onDestroy(this.front.status.subscribe(() => this.syncLiveState()));
-    this.destroyRef.onDestroy(this.client.variables.state.subscribe(() => this.syncLiveState()));
+    this.destroyRef.onDestroy(
+      this.client.variables.state.subscribe(() => {
+        // Observe A → B → A even if Angular coalesces both updates into a single render.
+        for (const peer of this.owners.keys()) {
+          if (!this.writeOwner(peer)) this.owners.delete(peer);
+        }
+        this.syncLiveState();
+      }),
+    );
     this.destroyRef.onDestroy(this.client.session.session.subscribe(() => this.syncLiveState()));
 
     // Watch `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}` while visible and live.
@@ -819,7 +864,8 @@ export class BusGates {
     if (!this.alive) return;
     this.syncLiveState();
     const gate = this.gates().find((g) => rowKeyOf(g.peer, g.network) === row.key);
-    if (!gate) return;
+    const { owner } = row;
+    if (!gate || !owner || row.actionContext() !== owner) return;
 
     const status = this.front.status.get();
     const varsState = this.client.variables.state.get();
@@ -829,7 +875,8 @@ export class BusGates {
       return;
     }
 
-    const currentWrite = this.rowWrites().get(row.key);
+    const previous = this.rowWrites().get(row.key);
+    const currentWrite = previous?.owner === owner ? previous : undefined;
     if (currentWrite?.sending) return;
 
     const writes = busGateWritesForMode(gate.network, targetMode);
@@ -855,7 +902,8 @@ export class BusGates {
 
     const token = ++this.nextToken;
     const gen = this.boundaryGen;
-    this.mutateRowWrite(row.key, (existing) => ({
+    this.mutateRowWrite(row.key, owner, (existing) => ({
+      owner,
       sending: { token, mode: targetMode },
       queued: existing?.queued ?? [],
       shownToken: token,
@@ -863,11 +911,12 @@ export class BusGates {
     }));
     if (!this.alive || gen !== this.boundaryGen) return;
 
-    void this.dispatchBatchWrite(row.key, gate.peer, writes, targetMode, token, gen);
+    void this.dispatchBatchWrite(row.key, owner, gate.peer, writes, targetMode, token, gen);
   }
 
   private async dispatchBatchWrite(
     key: string,
+    owner: WriteOwner,
     peer: string,
     writes: Record<string, boolean>,
     targetMode: BusGateTargetMode,
@@ -876,10 +925,13 @@ export class BusGates {
   ): Promise<void> {
     let queuedOp: QueuedOperation;
     try {
-      queuedOp = await this.client.variables.enqueue({ [peer]: writes });
+      queuedOp = await this.client.variables.enqueue(
+        { [peer]: writes },
+        { instance: owner.instance, targets: { [peer]: owner.target } },
+      );
     } catch (error: unknown) {
       if (!this.alive || gen !== this.boundaryGen) return;
-      this.mutateRowWrite(key, (existing) =>
+      this.mutateRowWrite(key, owner, (existing) =>
         existing
           ? {
               ...existing,
@@ -891,7 +943,7 @@ export class BusGates {
       return;
     }
     if (!this.alive || gen !== this.boundaryGen) return;
-    this.mutateRowWrite(key, (existing) =>
+    this.mutateRowWrite(key, owner, (existing) =>
       existing
         ? {
             ...existing,
@@ -914,7 +966,7 @@ export class BusGates {
       finalStatus = writeStatusFromError(error);
     }
     if (!this.alive || gen !== this.boundaryGen) return;
-    this.mutateRowWrite(key, (existing) =>
+    this.mutateRowWrite(key, owner, (existing) =>
       existing
         ? {
             ...existing,
@@ -984,10 +1036,12 @@ export class BusGates {
 
   private mutateRowWrite(
     key: string,
+    owner: WriteOwner,
     update: (existing: RowWriteState | undefined) => RowWriteState | undefined,
   ): void {
     this.rowWrites.update((current) => {
-      const existing = current.get(key);
+      const previous = current.get(key);
+      const existing = previous?.owner === owner ? previous : undefined;
       const next = update(existing);
       if (next === existing || next === undefined) return current;
       const map = new Map(current);
@@ -1027,6 +1081,7 @@ export class BusGates {
     const prevValues = this.latestValues();
     if (prevValues !== null) this.staleWatchValues = prevValues;
     this.boundaryGen += 1;
+    this.owners.clear();
     this.rowWrites.set(new Map());
     this.latestValues.set(null);
     this.watchNeedsSeed = live;

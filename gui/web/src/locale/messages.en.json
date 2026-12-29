@@ -4570,6 +4570,78 @@
       "source": "未使用",
       "target": "Not in use"
     },
+    "peerControlBlockedConnecting": {
+      "source": "サーバーへ接続しているため操作できません",
+      "target": "Unavailable while connecting to the GUI server"
+    },
+    "peerControlBlockedNotReady": {
+      "source": "変数の準備ができていないため個別の開始・停止はできません",
+      "target": "Individual peer start/stop is unavailable until variables are ready"
+    },
+    "peerControlBlockedNotRunning": {
+      "source": "実行中のシミュレーションがありません",
+      "target": "No active run"
+    },
+    "peerControlBlockedOffline": {
+      "source": "サーバーとの接続が切れているため操作できません",
+      "target": "Unavailable while disconnected from the GUI server"
+    },
+    "peerControlBlockedScenario": {
+      "source": "シナリオ実行中は個別の開始・停止はできません（全体の停止は使えます）",
+      "target": "Individual peer start/stop is unavailable while a scenario is running (global Stop remains available)"
+    },
+    "peerControlExplicitAria": {
+      "source": "{$name} の初期入力 (var=value)",
+      "target": "Initial inputs for {$name} (var=value)"
+    },
+    "peerControlExplicitPlaceholder": {
+      "source": "var=value",
+      "target": "var=value"
+    },
+    "peerControlModeAria": {
+      "source": "{$name} の再起動時の入力設定",
+      "target": "Restart input mode for {$name}"
+    },
+    "peerControlModeExplicit": {
+      "source": "初期値を明示指定",
+      "target": "Explicit inputs"
+    },
+    "peerControlModeKeep": {
+      "source": "GUI の入力を保持",
+      "target": "Keep GUI inputs"
+    },
+    "peerControlModeReset": {
+      "source": "入力をリセット",
+      "target": "Reset inputs"
+    },
+    "peerControlOutcomeUnknown": {
+      "source": "成否不明: {$detail}",
+      "target": "Outcome unknown: {$detail}"
+    },
+    "peerControlStart": {
+      "source": "開始",
+      "target": "Start"
+    },
+    "peerControlStartAria": {
+      "source": "{$name} を開始",
+      "target": "Start {$name}"
+    },
+    "peerControlStarting": {
+      "source": "起動中…",
+      "target": "Starting…"
+    },
+    "peerControlStop": {
+      "source": "停止",
+      "target": "Stop"
+    },
+    "peerControlStopAria": {
+      "source": "{$name} を停止",
+      "target": "Stop {$name}"
+    },
+    "peerControlStopping": {
+      "source": "停止中…",
+      "target": "Stopping…"
+    },
     "startInitialCatalogFailed": {
       "source": "起動時の初期カタログを確認できませんでした。実行が残っている場合は状態を確認して停止し、設定や ECU を直してから新しい実行を始めてください: {$detail}",
       "target": "Could not confirm the initial variable catalog at startup. If a run is still active, check its status, stop it, fix the configuration or ECU, and start a new run: {$detail}"

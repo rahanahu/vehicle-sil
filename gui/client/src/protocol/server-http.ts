@@ -575,6 +575,10 @@ export interface RunRequest extends CheckRequest {
   reset_from_current?: boolean;
   /** Initial parameters will be supplied separately before the first step. */
   requires_step0?: boolean;
+  /** Optional single participant to start initially on a persistent serve resident. */
+  peer?: string;
+  /** Optional initial inputs for `peer` (requires `peer`). */
+  initial_inputs?: Record<string, boolean | number>;
   /** Explicit Vector XL `[hw_type, hw_index, serial, hw_channel]` pins keyed by network name (Run-only). */
   expect_xl?: Record<string, XlExpectation>;
 }
@@ -1965,6 +1969,87 @@ export function buildRunSnapshotPath(runId: string, params: RunSnapshotQueryPara
 export function buildStepAndReadPath(runId: string): string {
   return `api/runs/${encodeURIComponent(runId)}/step-and-read`;
 }
+
+/** Input scalar accepted by `POST api/runs/{run_id}/peers/start` (`initial_inputs`), including enum names. */
+export type PeerStartInputValue = WriteScalarValue | string;
+
+/** Body of `POST api/runs/{run_id}/peers/start`. */
+export interface PeerStartRequest {
+  instance: string;
+  peer: string;
+  keep_inputs?: 'all' | string[];
+  reset_inputs?: string[];
+  initial_inputs?: Record<string, PeerStartInputValue>;
+  timeout_ms?: number;
+}
+
+/** Answer of `POST api/runs/{run_id}/peers/start`. */
+export interface PeerStartResponse {
+  instance: string;
+  run_id: string;
+  peer: string;
+  connection_id: number;
+  incarnation: string;
+}
+
+/** Pinned peer target for `POST api/runs/{run_id}/peers/stop`. */
+export interface PeerStopTarget {
+  peer: string;
+  incarnation: string;
+  connection_id: number;
+}
+
+/** Body of `POST api/runs/{run_id}/peers/stop`. */
+export interface PeerStopRequest {
+  instance: string;
+  target: PeerStopTarget;
+  timeout_ms?: number;
+}
+
+/** Answer of `POST api/runs/{run_id}/peers/stop`. */
+export interface PeerStopResponse {
+  instance: string;
+  run_id: string;
+  peer: string;
+  connection_id: number;
+  incarnation: string;
+  forced: boolean;
+}
+
+/** Builds the relative path for `POST api/runs/{run_id}/peers/start`. */
+export function buildPeerStartPath(runId: string): string {
+  return `api/runs/${encodeURIComponent(runId)}/peers/start`;
+}
+
+/** Builds the relative path for `POST api/runs/{run_id}/peers/stop`. */
+export function buildPeerStopPath(runId: string): string {
+  return `api/runs/${encodeURIComponent(runId)}/peers/stop`;
+}
+
+/** Reads the answer of `POST api/runs/{run_id}/peers/start`. */
+export const readPeerStartResponse = (value: unknown, path = 'peer_start'): PeerStartResponse => {
+  const f = object(value, path);
+  return {
+    instance: field(f, path, 'instance', nonEmptyString),
+    run_id: field(f, path, 'run_id', nonEmptyString),
+    peer: field(f, path, 'peer', nonEmptyString),
+    connection_id: field(f, path, 'connection_id', readPositiveInteger),
+    incarnation: field(f, path, 'incarnation', nonEmptyString),
+  };
+};
+
+/** Reads the answer of `POST api/runs/{run_id}/peers/stop`. */
+export const readPeerStopResponse = (value: unknown, path = 'peer_stop'): PeerStopResponse => {
+  const f = object(value, path);
+  return {
+    instance: field(f, path, 'instance', nonEmptyString),
+    run_id: field(f, path, 'run_id', nonEmptyString),
+    peer: field(f, path, 'peer', nonEmptyString),
+    connection_id: field(f, path, 'connection_id', readPositiveInteger),
+    incarnation: field(f, path, 'incarnation', nonEmptyString),
+    forced: field(f, path, 'forced', boolean),
+  };
+};
 
 const VALID_RUN_SNAPSHOT_PEER_STATUSES = new Set<string>([
   'observed',
