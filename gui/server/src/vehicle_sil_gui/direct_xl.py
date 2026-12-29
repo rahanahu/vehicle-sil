@@ -663,11 +663,16 @@ class DirectXlOwner:
         started = self._initiate_stop_on_record(record, reason=clean_reason, hurry_grace_s=checked_hurry, shutdown_deadline=checked_deadline)
         return started or DirectXlStopHandle(self, target_id, record=record, already_ending=True)
 
-    def begin_stop_all(self, *, reason: str = "stop-all",
+    def begin_stop_all(self, *, reason: str = "stop-all", expected_targets: tuple[str, ...] | None = None,
                        hurry_grace_s: float | None = None, shutdown_deadline: float | None = None) -> tuple[DirectXlStopHandle, ...]:
         clean_reason, checked_hurry, checked_deadline = _check_stop_args(reason, hurry_grace_s, shutdown_deadline)
         self._reap_detached()
-        if not (records := list(self._records_by_target.values())):
+        records = list(self._records_by_target.values())
+        if expected_targets is not None and (
+            len(expected_targets) != len(records) or set(expected_targets) != {r.target_id for r in records}
+        ):
+            raise Refused(409, "selection-stale", "the direct diagnostic targets changed", {"mutated": False})
+        if not records:
             return ()
         handles: list[DirectXlStopHandle] = []
         notified = False
@@ -754,12 +759,13 @@ class DirectXlOwner:
             self._stop_all_active = False
             self._safe_notify_state_changed()
 
-    async def stop_all(self, *, timeout_s: float | None = None, reason: str = "stop-all") -> tuple[DirectXlStopResult, ...]:
+    async def stop_all(self, *, timeout_s: float | None = None, reason: str = "stop-all",
+                       expected_targets: tuple[str, ...] | None = None) -> tuple[DirectXlStopResult, ...]:
         checked, clean_reason = _opt_timeout(timeout_s), _require_clean_str(reason, "reason", code="invalid-reason")
         gate = self.stop_all_gate()
         with contextlib.ExitStack() as stack:
             stack.enter_context(gate)
-            handles = self.begin_stop_all(reason=clean_reason)
+            handles = self.begin_stop_all(reason=clean_reason, expected_targets=expected_targets)
             if not handles:
                 return ()
             self._batch = asyncio.gather(*(h.wait(checked) for h in handles))

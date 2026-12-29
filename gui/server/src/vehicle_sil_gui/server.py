@@ -42,6 +42,7 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         TimeCommandAck, TimeCommandRequest, WriteRequest, WriteResponse,
                         error_payload, format_validation_error, model_allowed_fields, parse_json_object,
                         validate_model_defer_file)
+from .contracts.direct import DirectStatus, DirectStopRequest, DirectStopResponse
 from .hub import encode
 from .refusal import Refused
 from .run_manager import Limits, RunManager, SILENT_AFTER_S, VariableLimits
@@ -116,6 +117,13 @@ class RouteSpec:
 
 
 API_ROUTES: tuple[RouteSpec, ...] = (
+    RouteSpec("GET", "/api/direct", "get_direct", "listDirect",
+              "List direct diagnostics, including starting, stopping and unreaped children",
+              tags=("direct",), response_model=DirectStatus, error_statuses=(401, 403)),
+    RouteSpec("POST", "/api/direct/stop-all", "post_direct_stop", "stopAllDirect",
+              "Stop exactly the displayed direct diagnostics on this instance",
+              tags=("direct",), request_model=DirectStopRequest, response_model=DirectStopResponse,
+              error_statuses=(400, 401, 403, 409, 413, 415, 503)),
     RouteSpec("GET", "/api/app", "get_app", "getApp",
               "Get GUI server capabilities, launcher status, and limits",
               tags=("server",), response_model=AppResponse, error_statuses=(401, 403)),
@@ -752,6 +760,28 @@ class GuiServer:
                               defer_file=defer_file), body
 
     # ------------------------------------------------------------ thin API route adapters
+
+    async def get_direct(self, request: web.Request) -> web.Response:
+        targets = [
+            dict(target=t.target, peer=t.peer, channel=t.value, state=t.state,
+                 result=t.diagnostic_result.outcome if t.diagnostic_result else None,
+                 shared_bus=t.virtual_bus_crosstalk)
+            for t in self.runs.xl_owner.targets()
+        ]
+        return web.json_response(dict(instance=self.instance, targets=targets))
+
+    async def post_direct_stop(self, request: web.Request) -> web.Response:
+        req, _ = await self._body_model(request, DirectStopRequest, endpoint="api/direct/stop-all",
+                                        max_size=_ROUTE_MAX_BODY["post_direct_stop"])
+        self.runs.not_closing()
+        owner = self.runs.xl_owner
+        if req.instance != self.instance or owner.is_stop_all_active:
+            raise Refused(409, "selection-stale", "refresh the direct diagnostic targets", {"mutated": False})
+        results = await owner.stop_all(expected_targets=tuple(req.targets),
+                                       timeout_s=self.o.participant_stop_timeout_ms / 1000 + 3)
+        return web.json_response(dict(instance=self.instance, results=[
+            dict(target=r.target, request=r.request, release=r.release, reason=r.reason) for r in results
+        ]))
 
     async def get_app(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runs.get_app())
