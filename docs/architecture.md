@@ -48,10 +48,12 @@ Because every boundary above is a **process boundary** (SIL Kit sockets, gRPC, C
 vehicle-sil/
 ├── libs/core/        vehicle_sil::core   SIL Kit participant, lifecycle, monitoring of other participants, time gate, bind_host() that connects a host to the participant's steps
 ├── libs/step/        vehicle_sil::step   Runs a participant's protocol processing in steps (host, virtual-time and real-time drivers, clocks; independent of the bus type and of SIL Kit)
+├── libs/signal/      vehicle_sil::signal  Test-signal waveforms as functions of time (sine, triangle, sawtooth, square, noise, chirp, first-order lag, contact bounce, table of points; header-only, standard library only; usable by both participants and scenarios)
 ├── libs/lin/         vehicle_sil::lin    LIN master and slave (schedule tables, frame transmission and reception, diagnostic frames, sleep/wakeup), LIN port abstraction, in-process virtual LIN bus (independent of SIL Kit and J1939)
 ├── libs/lin_silkit/  vehicle_sil::lin_silkit  SIL Kit implementation of the vehicle_sil::lin port (virtual time)
 ├── libs/can/         vehicle_sil::can    Backend-independent CAN foundation (frames, ports, host on top of vehicle_sil::step, virtual bus; independent of SIL Kit)
 ├── libs/can_log/     vehicle_sil::can_log  Byte-budgeted CAN ring buffer (CanRingLog), .canlog v1 binary codec, OS-handle-pinned offline reader (CanLogFileReader), query/bucket/latest/stats/diff engines, and standalone-buildable private C ABI (vehicle_sil_can_log_c) (pure: depends only on vehicle_sil::sim_base and standard library; internal)
+├── libs/can_codec/   vehicle_sil::can_codec  Runtime CAN/J1939 signal decoder, DBC parser, canonical JSON loader, and bus-scoped registry with conflict detection (standalone-buildable; links vehicle_sil::j1939_codec_core and vehicle_sil::json; zero SIL Kit, rapidyaml, or gRPC)
 ├── libs/can_silkit/  vehicle_sil::can_silkit  SIL Kit implementation of the vehicle_sil::can port (virtual time and real time)
 ├── libs/can_netsim/  vehicle_sil::can_netsim  Simple CAN Network Simulator (SIL Kit Network Simulator API)
 ├── libs/eth/         vehicle_sil::eth    Foundation for raw Ethernet frames (frames, ports, channel on top of vehicle_sil::step, virtual network; independent of SIL Kit)
@@ -73,12 +75,15 @@ vehicle-sil/
 ├── libs/control_silkit/ vehicle_sil::control_silkit  Layer that carries messages between Agent and Hub over SIL Kit publish/subscribe (AgentTransport, HubTransport)
 ├── libs/control_grpc/ vehicle_sil::control_grpc  gRPC layer of the Control API (ControlServer for clients; only with VEHICLE_SIL_BUILD_CONTROL_SERVER)
 ├── libs/trace/       vehicle_sil::trace  Profiling trace of steps and writes, taken when VEHICLE_SIL_TRACE is set (standard library only; internal)
+├── libs/json/        vehicle_sil::json  Shared JSON writer and strict RFC 8259 reader (header-only; no other vehicle-sil library and no SIL Kit; internal, not part of the library API)
+├── libs/text/        vehicle_sil::text  UTF-8 console display width for aligning launch tables and Ethernet bridge interface lists (header-only; no other vehicle-sil library and no SIL Kit; internal, not part of the library API)
 ├── proto/            Control API definition (vehicle_sil/control/v1/control.proto)
 ├── python/vehicle_sil_control/ Python client and CLI for the Control API, shared Events v4 protocol and gRPC helpers, and helpers that run `vehicle_sil_launch serve` (or `serve --once`) as a child process
 ├── bridges/common/  run_bridge(), shared by the bridge executables (stopping, monitoring loop, stop order, exit codes; internal)
 ├── bridges/can/     CanBridge (shared by the CAN bridges) and ExternalPortAdapter (a target of its own) (portable; internal)
 ├── bridges/vector-xl/ Vector XL CAN Bridge (channel selection and arguments everywhere; XL backend and executable for Windows only)
 ├── bridges/ethernet/ Ethernet Bridge (forwarding between SIL Kit Ethernet and the external interface, statistics, argument parsing, executable; built on every platform)
+├── bridges/socketcan/ SocketCAN CAN bridge (Linux only: vehicle_sil::socketcan_bridge_core static library without kernel calls, and vehicle_sil_socketcan_bridge executable with LinuxCanDevice)
 ├── tools/bench_ecu/  Deterministic synthetic ECU executable for virtual-time benchmarks (vehicle_sil_bench_ecu; gated by VEHICLE_SIL_BUILD_BENCHMARKS, unshipped)
 ├── tools/common/     Command-line parsing, exit codes and logging shared by the executables (internal, header-only)
 ├── tools/sim_controller/ System controller that starts and stops virtual-time simulations (vehicle_sil_sim_controller)
