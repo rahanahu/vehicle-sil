@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from vehicle_sil_control.protocol import EVENTS_FORMAT
+
 from . import process
 from .launcher import command_line, stop_command_line
 from .runtime_protocol import (
@@ -138,6 +140,9 @@ class ServeRunHandle:
     @property
     def control_token(self) -> str | None:
         return None if self._resident.once else self._resident.token
+
+    def supports_feature(self, name: str) -> bool:
+        return name in _serve_features(self._resident)
 
     def start(self, sink: RunSink) -> None:
         self._sink = sink
@@ -277,6 +282,22 @@ class _Resident:
             and self.proc.returncode is None
             and not self.ending
         )
+
+
+def _serve_features(resident: _Resident) -> tuple[str, ...]:
+    """Use only this child's first hello and its accepted execution status."""
+    hello = resident.hello
+    status = resident.execution_status
+    if not hello or not status or resident.status_rev < 0 or hello.get("run") is not None:
+        return ()
+    version = hello.get("vehicle_sil_events")
+    launcher = hello.get("launcher")
+    features = hello.get("features")
+    if (type(version) is not int or version != EVENTS_FORMAT
+            or not isinstance(launcher, str) or not launcher or launcher != status.get("instance")
+            or not isinstance(features, list) or not all(isinstance(name, str) and name for name in features)):
+        return ()
+    return tuple(features)
 
 
 @dataclass(frozen=True)
