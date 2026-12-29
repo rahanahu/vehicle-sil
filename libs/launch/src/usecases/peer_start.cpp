@@ -4,6 +4,7 @@
 #include "usecases/peer_start.hpp"
 
 #include "usecases/sha256.hpp"
+#include "usecases/local_peer.hpp"
 
 #include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
@@ -227,6 +228,49 @@ bool check_pre_describe_selection_prerequisite(const SelectionPrerequisite& expe
         return false;
     }
     return true;
+}
+
+std::optional<config::ParticipantConfig> read_peer_definition(
+    const std::string& path, const std::optional<std::string>& expected_path,
+    const std::optional<std::string>& expected_sha, std::string& peer_resolved_path,
+    std::string& peer_sha256, std::vector<Finding>& findings)
+{
+    const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
+    std::string problem;
+    std::optional<config::PeerDocument> doc = standalone_reader(path, problem);
+    if (!doc)
+    {
+        add_error(findings, "peer-file",
+                  problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
+                  path);
+        return std::nullopt;
+    }
+    peer_resolved_path = canonical_inputs_path(doc->resolved_path);
+    peer_sha256 = sha256_hex(doc->text);
+    if ((expected_path && *expected_path != peer_resolved_path) ||
+        (expected_sha && *expected_sha != peer_sha256))
+    {
+        add_error(findings, "peer-version-mismatch",
+                  "the peer definition file changed since it was approved: reload and confirm before starting",
+                  0, "", doc->file);
+        return std::nullopt;
+    }
+    config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
+    for (Finding& f : peer_read.findings)
+    {
+        if (f.file.empty())
+        {
+            f.file = doc->file;
+        }
+        findings.push_back(std::move(f));
+    }
+    if (!peer_read.peer ||
+        std::any_of(findings.begin(), findings.end(),
+                    [](const Finding& f) { return f.severity == Severity::Error; }))
+    {
+        return std::nullopt;
+    }
+    return config::make_standalone_participant(*peer_read.peer, *doc);
 }
 
 IndividualStartPreparation prepare_start(const IndividualStartRequest& request, const IndividualStartOptions& options,
@@ -478,42 +522,13 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
         }
         else
         {
-            const config::PeerFileReader standalone_reader = peer_files_in_directory(std::filesystem::path{});
-            std::string problem;
-            std::optional<config::PeerDocument> doc = standalone_reader(request.unregistered_peer_path, problem);
-            if (!doc)
-            {
-                add_error(findings, "peer-file",
-                          problem.empty() ? std::string("cannot read the peer definition file") : problem, 0, "",
-                          request.unregistered_peer_path);
-                return finish_rejected(std::move(findings));
-            }
-            peer_resolved_path = canonical_inputs_path(doc->resolved_path);
-            peer_sha256 = sha256_hex(doc->text);
-            if ((request.expected_peer_resolved_path && *request.expected_peer_resolved_path != peer_resolved_path) ||
-                (request.expected_peer_sha256 && *request.expected_peer_sha256 != peer_sha256))
-            {
-                add_error(findings, "peer-version-mismatch",
-                          "the peer definition file changed since it was approved: reload and confirm before starting",
-                          0, "", doc->file);
-                return finish_rejected(std::move(findings));
-            }
-            config::PeerRead peer_read = config::read_standalone_peer_config(doc->text);
-            for (Finding& f : peer_read.findings)
-            {
-                if (f.file.empty())
-                {
-                    f.file = doc->file;
-                }
-                findings.push_back(std::move(f));
-            }
-            if (!peer_read.peer ||
-                std::any_of(findings.begin(), findings.end(),
-                            [](const Finding& f) { return f.severity == Severity::Error; }))
+            unregistered_participant = read_peer_definition(request.unregistered_peer_path,
+                request.expected_peer_resolved_path, request.expected_peer_sha256,
+                peer_resolved_path, peer_sha256, findings);
+            if (!unregistered_participant)
             {
                 return finish_rejected(std::move(findings));
             }
-            unregistered_participant = config::make_standalone_participant(*peer_read.peer, *doc);
             if (default_base.empty())
             {
                 default_base = doc->base_dir;
@@ -813,6 +828,20 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
 }
 
 } // namespace
+
+std::optional<config::ParticipantConfig> read_approved_peer(
+    const std::string& resolved_path, const std::string& sha256, std::vector<config::Finding>& findings)
+{
+    if (!process::path_from_utf8(resolved_path).is_absolute() || resolved_path.find('\0') != std::string::npos ||
+        sha256.size() != 64 || sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+    {
+        add_error(findings, "peer-version-mismatch", "select an approved absolute path and SHA-256");
+        return std::nullopt;
+    }
+    std::string path;
+    std::string digest;
+    return read_peer_definition(resolved_path, resolved_path, sha256, path, digest, findings);
+}
 
 IndividualStartPreparation prepare_individual_start(const IndividualStartRequest& request,
                                                     const IndividualStartOptions& options)

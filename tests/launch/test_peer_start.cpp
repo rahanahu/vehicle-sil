@@ -13,6 +13,7 @@
 #include "silkit_test_util.hpp"
 #include "time_commands_internal.hpp"
 #include "usecases/check_describe.hpp"
+#include "usecases/local_peer.hpp"
 #include "usecases/peer_start.hpp"
 #include "usecases/sha256.hpp"
 
@@ -529,6 +530,41 @@ TEST_CASE(peer_start_executable_identity_detects_same_size_same_mtime_swap_and_f
     id2->has_os_identity = false;
     CHECK(finalize_executable_identity(*id2).empty());
     CHECK(id1->content_sha256 != id2->content_sha256);
+}
+
+TEST_CASE(peer_start_approved_standalone_discovery_without_vehicle)
+{
+    const auto root = scratch("approved_standalone");
+    const auto exe = copy_helper(root, "diag");
+    const auto yaml = "vehicle_sil_peer: 1\nname: Diag\ncommand: [./" + exe.filename().string() +
+                      ", --out-file, desc.json]\n";
+    write_text(root / "peer.yaml", yaml);
+    write_text(root / "desc.json", make_can_ecu_json("Diag", 10, "CAN0"));
+    const auto path = canonical_inputs_path(fs::canonical(root / "peer.yaml"));
+    std::vector<Finding> findings;
+    CHECK(!read_approved_peer(path, sha256_hex(yaml + "#"), findings));
+    CHECK(has_code(findings, "peer-version-mismatch", Severity::Error));
+    findings.clear();
+    auto peer = read_approved_peer(path, sha256_hex(yaml), findings);
+    CHECK(peer.has_value());
+    peer->enabled = true;
+    const auto live = describe_by_running(5000ms, peer->base_dir);
+    int calls = 0;
+    const DescribeSource counted = [&](const auto&... args) {
+        ++calls;
+        return live(args...);
+    };
+    CHECK(!describe_approved_peer(*peer, peer->base_dir, counted, {}).result.ecu);
+    CHECK(!describe_approved_peer(*peer, peer->base_dir, counted, [](const auto&, const auto&) {
+        return false;
+    }).result.ecu);
+    CHECK_EQ(calls, 0);
+    const auto report = describe_approved_peer(*peer, peer->base_dir, counted,
+        [&](const fs::path& resolved, const ExecutableIdentity& identity) {
+            return fs::equivalent(resolved, exe) && identity.working_directory == canonical_directory_utf8(root);
+        });
+    CHECK_EQ(calls, 1);
+    CHECK(report.result.ecu && report.identity_before && report.identity_before == report.identity_after);
 }
 
 TEST_CASE(peer_start_standalone_portless_single_can_empty_vehicle_zero_peer_run_and_all_standby)
