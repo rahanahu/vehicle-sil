@@ -22,7 +22,7 @@ namespace vehicle_sil::control_silkit::detail {
 inline constexpr const char* kMediaType = "application/vnd.vehicle-sil.control";
 inline constexpr const char* kHelloTopic = "vehicle_sil.control.hello";         ///< agent -> hub, history 1
 inline constexpr const char* kStepTopic = "vehicle_sil.control.step";           ///< agent -> hub, from the steps
-inline constexpr const char* kSubmittedTopic = "vehicle_sil.control.submitted"; ///< agent -> hub, from the receive handler
+inline constexpr const char* kSubmittedTopic = "vehicle_sil.control.submitted"; ///< agent -> hub, command replies and Ready
 inline constexpr const char* kCommandTopic = "vehicle_sil.control.command";     ///< hub -> the agents of a group
 
 inline SilKit::Services::PubSub::PubSubSpec spec(const char* topic)

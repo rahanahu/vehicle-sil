@@ -56,9 +56,10 @@ When full, it keeps the first 512 and the latest 512. Check `otherData.dropped`
 for a gap. Periodic steps, spans and write flows use no slots in this mode.
 Open the JSON in a trace viewer or sort its events by `ts`. The step summary
 requires profiling records. For reconnect, match the full integer `args.arg`
-of `case.b2` to the session on either side of that marker. A closed Probe before
-`agent.open` reached the agent before command admission. A publish attempt
-does not prove delivery. Retries for one session share the same argument.
+of `case.b2` to the session on either side of that marker. An `agent.probe_pending` before
+`agent.open` means the Agent received a Probe during setup. Look for one
+`agent.ready_tx` on the setup thread just before `agent.open`, then check
+`hub.ready_set` for delivery. Retries for one session share the same argument.
 
 ## Reading the summary
 
@@ -93,7 +94,8 @@ Each record has the steady clock's time, the virtual time of its step (`vt`, ns;
 | `child.stop_requested`, `child.force_stop_requested`, `child.descendants_stop_requested` | instant | Attempt to stop a process, force its tree to stop or stop descendants during cleanup | | PID |
 | `capture.started`, `capture.exited`, `capture.timeout` | instant | Synchronous child process started and result returned on this thread | | unsigned 32-bit exit code for exited, otherwise zero |
 | `agent.hello_tx`, `agent.open`, `agent.close` | instant | Hello publish attempt, command admission opened and closed | | session |
-| `agent.probe_closed`, `agent.probe_rx`, `agent.ready_tx` | instant | Addressed Probe while closed, accepted Probe, Ready publish attempt | | session |
+| `agent.probe_pending`, `agent.probe_rx`, `agent.probe_closed` | instant | Addressed Probe deferred during setup, handled immediately, or ignored after close | | session |
+| `agent.ready_tx`, `agent.ready_failed` | instant | Ready publish attempt, exception while preparing or publishing Ready | | session |
 | `agent.last_word_ack` | instant | Acknowledgement received during shutdown | | session |
 | `hub.hello_accepted`, `hub.probe_tx` | instant | Hello accepted, Probe publish attempted | | session |
 | `hub.ready_rx`, `hub.ready_set` | instant | Ready decoded and readiness assigned to the current link | | session |
