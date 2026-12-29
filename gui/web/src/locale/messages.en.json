@@ -2126,6 +2126,26 @@
       "source": "{$name} を自分で起動する",
       "target": "Start {$name} yourself"
     },
+    "6529729197811538446": {
+      "source": "ほかの操作中です。状態を確認してください。 {$detail}",
+      "target": "Another operation is in progress. Check the current status. {$detail}"
+    },
+    "5836293890854495751": {
+      "source": "すでに起動しています。 {$detail}",
+      "target": "This peer is already running. {$detail}"
+    },
+    "1705058507290819838": {
+      "source": "選択内容が古くなりました。もう一度選び直してください。 {$detail}",
+      "target": "Your selection is out of date. Select again. {$detail}"
+    },
+    "4688833680842646913": {
+      "source": "接続先が変わりました。現在の接続を確認してください。 {$detail}",
+      "target": "The connection has changed. Check the current target. {$detail}"
+    },
+    "2078311383598597581": {
+      "source": "停止対象は実行中ではありません。 {$detail}",
+      "target": "The peer you tried to stop is not running. {$detail}"
+    },
     "forceStopDialogTitle": {
       "source": "強制停止しますか",
       "target": "Force stop?"
@@ -2550,6 +2570,14 @@
       "source": "最後の知らせ: {$INTERPOLATION}",
       "target": "Last report: {$INTERPOLATION}"
     },
+    "8445216983792569071": {
+      "source": "変数名=値 の形式で、複数ある場合はカンマで区切ります。",
+      "target": "Enter variable=value pairs separated by commas."
+    },
+    "8773329605354626486": {
+      "source": "書き込める変数: {$INTERPOLATION}",
+      "target": " You can set {$INTERPOLATION}."
+    },
     "7947834462844005437": {
       "source": " 起動する前に、次の環境変数を設定します（設定の書き方は、シェルや IDE によって違います）: ",
       "target": "Before you start it, set these environment variables (how to set them depends on your shell or IDE):"
@@ -2673,6 +2701,10 @@
     "9066374331849188595": {
       "source": " 保存したファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。記録元の終了時刻（end_ms）まで自動で再現します。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。 ",
       "target": " Put the saved file in scenarios next to the configuration file to choose it under Scenario and run it. It automatically replays up to the recorded end time (end_ms). To add steps that check values (expect, wait_until), edit the file; the comments at its top have examples. Pauses and steps are not saved. "
+    },
+    "5989598064298062061": {
+      "source": " 実行は終了しましたが、終了仮想時刻（end_ms）を取得できませんでした。保存したシナリオは最後の手順の時刻で止まります。 ファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。 ",
+      "target": " The run ended without a recorded final simulation time (end_ms). Replay stops at the time of the last step. To run the saved scenario, put the file in the scenarios folder next to the configuration file and select it under Scenario. "
     },
     "7960174289672856683": {
       "source": " 保存したファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。実行中に保存したため終了仮想時刻（end_ms）はまだ入らず、最後の手順の時刻で止まります（実行が終わってから保存すると end_ms が入ります）。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。 ",
@@ -4594,9 +4626,9 @@
       "source": "{$name} の初期入力 (var=value)",
       "target": "Initial inputs for {$name} (var=value)"
     },
-    "peerControlExplicitPlaceholder": {
-      "source": "var=value",
-      "target": "var=value"
+    "peerControlExplicitExample": {
+      "source": "例: engine.throttle=85",
+      "target": "e.g. engine.throttle=85"
     },
     "peerControlModeAria": {
       "source": "{$name} の再起動時の入力設定",
@@ -4694,6 +4726,14 @@
       "source": " 直結診断（Vector XL） ",
       "target": " Direct diagnostics (Vector XL) "
     },
+    "2694238940017202851": {
+      "source": "接続先 {$INTERPOLATION} 件",
+      "target": "Targets · {$INTERPOLATION}"
+    },
+    "2469893562956698827": {
+      "source": "（前回確認時）",
+      "target": " (at last check)"
+    },
     "8764812382638338443": {
       "source": "車両なしで診断",
       "target": "Diagnose without a vehicle"
@@ -4725,6 +4765,10 @@
     "5601254587589034652": {
       "source": "取消",
       "target": "Cancel"
+    },
+    "5855795813590730976": {
+      "source": " GUI サーバーの起動時に {$START_TAG_CODE}vehicle-sil-gui --direct-xl <PEER> <SIL> <DIRECT> <BRIDGE>{$CLOSE_TAG_CODE} で診断器の YAML と 3 つの実行ファイルを指定してください（認証が必要です）。 ",
+      "target": " When starting the GUI server, use {$START_TAG_CODE}vehicle-sil-gui --direct-xl <PEER> <SIL> <DIRECT> <BRIDGE>{$CLOSE_TAG_CODE} to specify the diagnostic YAML file and the three executables. Authentication is required. "
     },
     "6159919611879042697": {
       "source": "直結の状態を取得できません。表示を更新してください。",
