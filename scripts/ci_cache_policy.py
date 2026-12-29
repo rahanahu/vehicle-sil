@@ -67,8 +67,8 @@ from typing import Any, Callable
 
 import ci_msys2
 
-DEFAULT_BUDGET_BYTES = 10_000_000_000  # Conservative decimal 10 GB
-DEFAULT_SAFETY_MARGIN_BYTES = 200_000_000  # 200 MB headroom
+DEFAULT_BUDGET_BYTES = ci_msys2.CACHE_LIMIT_BYTES
+DEFAULT_SAFETY_MARGIN_BYTES = ci_msys2.MIN_HEADROOM_BYTES
 DEFAULT_MIN_MISSES = 20
 DEFAULT_MAX_MISSES_THRESHOLD = 60
 DEFAULT_MISS_RATE_PCT = 5.0
@@ -159,6 +159,7 @@ class BudgetPlan:
     current_used_bytes: int = 0
     remaining_budget_bytes: int = 0
     dynamic_reserve_bytes: int = 0
+    weekly_seed_reserve_bytes: int = 0
     missing_non_ccache: tuple[str, ...] = ()
     skipped_exact_hit: tuple[str, ...] = ()
 
@@ -766,6 +767,7 @@ def compute_budget_plan(
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
     msys2_env_id: str = "",
+    weekly_seed_reserve_bytes: int = 0,
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
 ) -> BudgetPlan:
@@ -832,7 +834,7 @@ def compute_budget_plan(
             dynamic_reserve += est_bytes
             missing_non_ccache.append(name)
 
-    remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
+    remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes - weekly_seed_reserve_bytes
     # All old entries still count toward usage. Only the adopted pair can be restored.
     msys2_urgent, msys2_synced = ([], []) if msys2_env_id else _inspect_msys2_slots(main_caches, pkg_hashes)
 
@@ -872,6 +874,7 @@ def compute_budget_plan(
             current_used_bytes=max_observed,
             remaining_budget_bytes=remaining_budget,
             dynamic_reserve_bytes=dynamic_reserve,
+            weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
             missing_non_ccache=tuple(missing_non_ccache),
             skipped_exact_hit=tuple(exact_hit_presets),
         )
@@ -937,6 +940,7 @@ def compute_budget_plan(
         current_used_bytes=max_observed,
         remaining_budget_bytes=remaining_budget,
         dynamic_reserve_bytes=dynamic_reserve,
+        weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
         missing_non_ccache=tuple(missing_non_ccache),
         skipped_exact_hit=tuple(exact_hit_presets),
     )
@@ -996,7 +1000,12 @@ def plan_budget(
         return BudgetPlan(reason=usage_status)
 
     # Do not query a workflow which may not even be registered during initial rollout.
+    weekly_seed_reserve = 0
     if config["publish_enabled"]:
+        # Both run lists may lag. Leave room for the entire measured pair even on zero results.
+        weekly_seed_reserve = config["weekly_seed_cap_bytes"]
+        budget_bytes = min(budget_bytes, config["cache_limit_bytes"])
+        safety_margin_bytes = max(safety_margin_bytes, config["cache_headroom_bytes"])
         runs_url = f"{api_base.rstrip('/')}/repos/{repo}/actions/workflows/msys2-weekly.yml/runs"
         for state in ci_msys2.ACTIVE_STATES:
             try:
@@ -1015,6 +1024,7 @@ def plan_budget(
         run_number=run_number,
         msys2_pkg_hashes=msys2_pkg_hashes,
         msys2_env_id=msys2_env_id,
+        weekly_seed_reserve_bytes=weekly_seed_reserve,
         budget_bytes=budget_bytes,
         safety_margin_bytes=safety_margin_bytes,
     )
@@ -1218,6 +1228,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             "current_used_bytes": plan.current_used_bytes,
             "remaining_budget_bytes": plan.remaining_budget_bytes,
             "dynamic_reserve_bytes": plan.dynamic_reserve_bytes,
+            "weekly_seed_reserve_bytes": plan.weekly_seed_reserve_bytes,
             "allowed_count": len(plan.allow_map),
         },
     )
@@ -1236,6 +1247,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             f"- Decision: `{plan.reason}` (used `{_format_mb(plan.current_used_bytes)}`, "
             f"remaining `{_format_mb(plan.remaining_budget_bytes, allow_negative=True)}`, "
             f"dynamic reserve `{_format_mb(plan.dynamic_reserve_bytes)}`, "
+            f"weekly seed reserve `{_format_mb(plan.weekly_seed_reserve_bytes)}`, "
             f"exact-hit Tier 3 `{len(plan.skipped_exact_hit)}`)\n"
             f"- Allowed ccache ({len(plan.allow_map)}): `{allow_json}`\n"
             f"- Allowed MSYS2: `release={msys2_rel}` (`{plan.msys2_max_release}` B), "

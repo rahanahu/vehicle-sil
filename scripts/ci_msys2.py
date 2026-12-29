@@ -12,6 +12,8 @@ import sys
 import tarfile
 
 CONFIG = Path(__file__).resolve().parents[1] / ".github/msys2-ci.json"
+CACHE_LIMIT_BYTES = 10_000_000_000
+MIN_HEADROOM_BYTES = 200_000_000
 PROFILES = ("release", "control")
 ACTIVE_STATES = ("queued", "in_progress", "waiting", "requested", "pending")
 HEX = r"[0-9a-f]{64}"
@@ -61,7 +63,10 @@ def read_config(path=CONFIG):
             c["channel_tag"] == "current", "unexpected registry or channel")
     integer(c["recipe_version"])
     integer(c["retention_count"], 2)
-    require(integer(c["cache_headroom_bytes"]) < integer(c["cache_limit_bytes"]), "invalid budget")
+    limit = integer(c["cache_limit_bytes"])
+    margin = integer(c["cache_headroom_bytes"], MIN_HEADROOM_BYTES)
+    require(limit <= CACHE_LIMIT_BYTES and integer(c["weekly_seed_cap_bytes"]) <= limit - margin,
+            "invalid cache budget or weekly seed cap")
     for p in PROFILES:
         profile = c["profiles"][p]
         require(profile["msystem"] == "UCRT64" and profile["preset"] == f"windows-mingw-{p}",
@@ -78,7 +83,7 @@ def read_config(path=CONFIG):
 def config_outputs(c):
     out = {k: c[k] for k in ("publish_enabled", "schedule_enabled", "ci_source", "registry",
                              "channel_tag", "recipe_version", "retention_count",
-                             "cache_headroom_bytes", "cache_limit_bytes")}
+                             "cache_headroom_bytes", "cache_limit_bytes", "weekly_seed_cap_bytes")}
     for p in PROFILES:
         packages = " ".join(c["profiles"][p]["packages"])
         out[p + "_packages"] = packages
@@ -235,6 +240,8 @@ def check_cache_budget(caches, usage, candidate_bytes, config, **runs_by_state):
                 if not runs_idle(runs_by_state.get(state)):
                     return dict(allow_seed=False, reason="main_ci_busy_or_unknown")
         projected = used + integer(candidate_bytes)
+        if candidate_bytes > integer(config["weekly_seed_cap_bytes"]):
+            return dict(allow_seed=False, projected_bytes=projected, reason="weekly_seed_cap")
         allowed = projected <= config["cache_limit_bytes"] - config["cache_headroom_bytes"]
         return dict(allow_seed=allowed, projected_bytes=projected, reason="ok" if allowed else "capacity")
     except (KeyError, TypeError, ValueError):

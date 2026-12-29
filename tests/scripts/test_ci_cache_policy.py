@@ -852,6 +852,57 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertTrue(any("page=2" in u for u in requested_urls))
         self.assertFalse(any("/actions/workflows/" in u for u in requested_urls))
 
+    def test_both_run_lists_can_lag_without_double_allocating_seed_capacity(self) -> None:
+        idle = {"total_count": 0, "workflow_runs": []}
+        observed = dict.fromkeys(policy.ci_msys2.ACTIVE_STATES, idle)
+        used = 8_700_000_000
+        settings = policy.ci_msys2.read_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "settings.json"
+            for missing in (False, True):
+                rows = _make_non_ccache_main_entries()
+                if missing:
+                    rows.pop()
+                rows.append(_cache_entry(1, "ccache-linux-gcc-static-old", 20_000_000))
+                rows.append(_cache_entry(2, "other", used - sum(int(row["size_in_bytes"]) for row in rows)))
+                listing = {"total_count": len(rows), "actions_caches": rows}
+                usage = {"active_caches_count": len(rows), "active_caches_size_in_bytes": used}
+
+                def get(url, token, timeout):
+                    if "/actions/caches?" in url:
+                        return 200, listing
+                    if url.endswith("/actions/cache/usage"):
+                        return 200, usage
+                    return 200, idle
+
+                for enabled, cap in ((False, 300_000_000), (True, 300_000_000), (True, 250_000_000)):
+                    current = {**settings, "publish_enabled": enabled, "weekly_seed_cap_bytes": cap}
+                    config.write_text(json.dumps(current), encoding="utf-8")
+                    main = policy.plan_budget(
+                        repo="owner/repo", ref="refs/heads/main", event="push", sha=MAIN_SHA,
+                        token="test", remote_main_sha=MAIN_SHA, now_epoch=NOW_EPOCH,
+                        http_get=get, msys2_config=config,
+                    )
+                    grants = sum(main.allow_map.values()) + sum(main.msys2_allow_map.values())
+                    self.assertGreater(grants, 0)
+                    self.assertEqual(main.weekly_seed_reserve_bytes, cap if enabled else 0)
+                    self.assertEqual(main.dynamic_reserve_bytes, 250_000_000 if missing else 0)
+                    if not enabled:
+                        unchanged = policy.compute_budget_plan(caches=rows, usage_bytes=used,
+                                                               usage_count=len(rows), now_epoch=NOW_EPOCH)
+                        self.assertEqual(main, unchanged)
+                        if not missing:
+                            self.assertEqual(grants, 1_100_000_000)
+                        continue
+                    for candidate in (116_300_000, cap, cap + 1, 350_000_000):
+                        weekly = policy.ci_msys2.check_cache_budget(listing, usage, candidate, current, **observed)
+                        self.assertEqual(weekly["allow_seed"], candidate <= cap)
+                        if weekly["allow_seed"]:
+                            total = used + grants + main.dynamic_reserve_bytes + candidate
+                            self.assertLessEqual(total + 200_000_000, 10_000_000_000)
+                            if not missing and candidate == cap:
+                                self.assertEqual(total, 9_800_000_000)
+
     def test_weekly_coordination_only_when_enabled_and_never_cancels(self) -> None:
         states = ("queued", "in_progress", "waiting", "requested", "pending")
         idle = (200, {"total_count": 0, "workflow_runs": []})

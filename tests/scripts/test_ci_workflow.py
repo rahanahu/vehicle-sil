@@ -653,6 +653,99 @@ class WorkflowInvariants(unittest.TestCase):
                 self.assertIn("inputs.source == 'cache'", cond, f"{job_name}:{label}")
             self.assertIn("steps.msys2-size-check.outputs.should_save == 'true'", str(save_msys.get("if", "")), job_name)
 
+    def test_windows_composite_steps_and_weekly_shell_inputs(self):
+        for workflow in (JOBS, MSYS2_WEEKLY["jobs"]):
+            for job in workflow.values():
+                for step in job["steps"]:
+                    self.assertNotIn("${{", step.get("run", ""), step.get("name"))
+        for step in MSYS2_STEPS + VERIFY_STEPS:
+            self.assertNotIn("${{", step.get("run", ""), step.get("name"))
+        for step in VERIFY_STEPS:
+            self.assertNotIn("--no-werror", step.get("run", ""))
+        for name in ("windows", "windows-mingw-control"):
+            install = next(s for s in JOBS[name]["steps"] if s.get("uses") == MSYS2_ACTION)
+            self.assertNotIn("registry-token", install["with"])
+
+    @unittest.skipUnless(BASH, "requires Bash")
+    def test_weekly_disabled_dispatch_schedule_and_main_checks(self):
+        jobs = MSYS2_WEEKLY["jobs"]
+        steps = jobs["resolve"]["steps"]
+        mode = next(s for s in steps if s.get("id") == "mode")
+        head = next(s for s in steps if "git ls-remote" in s.get("run", ""))
+        self.assertEqual(head["if"], "steps.mode.outputs.action != 'validate' && steps.mode.outputs.action != 'skip'")
+        seed = jobs["seed"]["steps"]
+        saves = [i for i, step in enumerate(seed) if step.get("uses", "").startswith("actions/cache/save@")]
+        self.assertEqual(len(saves), 2)
+        for i in saves:
+            self.assertEqual(seed[i - 1]["run"], head["run"])
+            self.assertNotIn("if", seed[i - 1])
+        for action, event, publish, schedule, ref, expected in (
+            ("validate", "workflow_dispatch", "false", "false", "topic", "validate"),
+            ("update", "schedule", "false", "true", "main", "skip"),
+            ("update", "schedule", "true", "false", "main", "skip"),
+            ("update", "schedule", "true", "true", "main", "update"),
+            ("update", "workflow_dispatch", "true", "false", "topic", None),
+            *((a, "workflow_dispatch", "false", "false", "main", None) for a in ("bootstrap", "update", "rollback")),
+            *((a, "workflow_dispatch", "true", "false", "main", a) for a in ("bootstrap", "update", "rollback")),
+        ):
+            with self.subTest(action=action, event=event, publish=publish, schedule=schedule, ref=ref):
+                env = dict(os.environ, MODE=action, TARGET="sha256:" + "1" * 64, PUBLISH=publish, SCHEDULE=schedule,
+                           GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/" + ref, GITHUB_OUTPUT="/dev/stdout",
+                           GITHUB_REPOSITORY="rahanahu/vehicle-sil")
+                result = subprocess.run([BASH, "-c", mode["run"]], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                if expected:
+                    self.assertEqual(result.stdout.strip(), f"action={expected}")
+                elif publish == "false":
+                    self.assertIn("publish_enabled=true", result.stdout)
+
+    @unittest.skipUnless(BASH and shutil.which("jq"), "requires Bash and jq")
+    def test_publication_stops_on_guard_error_seed_eviction_or_stale_main(self):
+        jobs = MSYS2_WEEKLY["jobs"]
+        stage = next(s["run"] for s in jobs["publish"]["steps"] if "oras tag " in s.get("run", ""))
+        head = next(s["run"] for s in jobs["resolve"]["steps"] if "git ls-remote" in s.get("run", ""))
+        self.assertIn(head.split("\n", 1)[1], stage)
+        final = stage[stage.index("python3 -S scripts/ci_msys2.py validate-publish-guard"):]
+        self.assertTrue(stage.startswith("set -euo pipefail\n"))
+        # Use only local shell functions for all external operations, including the final tag.
+        mocks = r"""
+            set -euo pipefail
+            guard=(--bootstrap)
+            python3() { [[ $FAULT != guard ]]; }
+            git() {
+              [[ $* == 'ls-remote origin refs/heads/main' ]] || return 1
+              printf '%s\trefs/heads/main\n' "$TIP"
+              [[ $FAULT != git-error ]]
+            }
+            gh() {
+              case "$*" in
+                *"key=$RELEASE_KEY") echo "$RELEASE_JSON";;
+                *"key=$CONTROL_KEY") echo "$CONTROL_JSON";;
+                *) return 1;;
+              esac
+              [[ $FAULT != api-error ]]
+            }
+            oras() { [[ $1 == tag ]] && echo TAGGED; }
+        """
+        sha = "a" * 40
+        for mode in ("bootstrap", "update", "rollback"):
+            for fault in ("ok", "guard", "stale", "git-error", "api-error", "release", "control", "ref", "prefix", "zero"):
+                env = dict(os.environ, MODE=mode, FAULT=fault, GITHUB_SHA=sha, GITHUB_REPOSITORY="owner/repo",
+                           TIP="b" * 40 if fault == "stale" else sha, ENV_ID="e" * 16, CHANNEL="current",
+                           REGISTRY="local", candidate="candidate", BASE_DIGEST="", BASE_SEQUENCE="0")
+                for profile in ("release", "control"):
+                    key = f"ccache-msys2-v2-windows-mingw-{profile}-" + env["ENV_ID"] + "-" + "d" * 12 + "-" + "c" * 16
+                    entry = dict(key=key + ("-extra" if fault == "prefix" else ""),
+                                 ref="refs/heads/topic" if fault == "ref" else "refs/heads/main",
+                                 size_in_bytes=0 if fault == "zero" else 1)
+                    env[profile.upper() + "_KEY"] = key
+                    env[profile.upper() + "_JSON"] = json.dumps([{"actions_caches": [] if fault == profile else [entry]}])
+                with self.subTest(mode=mode, fault=fault):
+                    result = subprocess.run([BASH, "-c", mocks + final], env=env, capture_output=True, text=True)
+                    allowed = fault == "ok" or (mode == "rollback" and fault not in ("guard", "stale", "git-error"))
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                    self.assertEqual("TAGGED" in result.stdout, allowed)
+
     def test_windows_jobs_share_one_channel_and_preserve_release_and_control_proofs(self):
         self.assertIs(MSYS2_CONFIG["publish_enabled"], False)
         self.assertIs(MSYS2_CONFIG["schedule_enabled"], False)
@@ -676,9 +769,6 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertNotIn("msys2/setup-msys2", CI_TEXT)
         self.assertEqual(outputs["msys2_env_id"], "${{ steps.msys2-channel.outputs.env_id }}")
         self.assertEqual(outputs["msys2_recipe"], "${{ steps.msys2-channel.outputs.recipe_version }}")
-        for job in JOBS.values():
-            for step in job["steps"]:
-                self.assertNotIn("${{", step.get("run", ""), step.get("name"))
         for job, profile in (("windows", "release"), ("windows-mingw-control", "control")):
             steps = JOBS[job]["steps"]
             install = next(s for s in steps if s.get("uses") == MSYS2_ACTION)

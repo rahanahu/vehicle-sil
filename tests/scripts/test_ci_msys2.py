@@ -78,6 +78,9 @@ class OfflineTests(unittest.TestCase):
         self.assertIs(config["schedule_enabled"], False)
         self.assertIs(config["publish_enabled"], False)
         self.assertEqual(config["ci_source"], "cache")
+        self.assertEqual(config["weekly_seed_cap_bytes"], 300_000_000)
+        self.assertEqual(config["cache_limit_bytes"], 10_000_000_000)
+        self.assertEqual(config["cache_headroom_bytes"], 200_000_000)
         self.assertEqual(config["release_pkg_hash"], "799b0a974204")
         self.assertEqual(config["control_pkg_hash"], "434bfe660160")
         self.assertNotIn("grpc", config["release_packages"])
@@ -88,7 +91,10 @@ class OfflineTests(unittest.TestCase):
             ci.read_config(self.write("combined.json", combined))
         for key, bad in (("schema", True), ("recipe_version", 0), ("schedule_enabled", 1),
                          ("publish_enabled", "false"), ("ci_source", "latest"), ("registry", "foo"),
-                         ("retention_count", -1), ("cache_headroom_bytes", 2**40)):
+                         ("retention_count", -1), ("cache_headroom_bytes", 2**40),
+                         ("cache_limit_bytes", 10 * 2**30), ("cache_headroom_bytes", 199_999_999),
+                         ("weekly_seed_cap_bytes", True), ("weekly_seed_cap_bytes", 1.5),
+                         ("weekly_seed_cap_bytes", 0), ("weekly_seed_cap_bytes", 9_800_000_001)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 ci.read_config(self.write("bad.json", {**self.config, key: bad}))
 
@@ -161,13 +167,13 @@ class OfflineTests(unittest.TestCase):
                 verify(compressed[:-2])
 
     def test_cache_limits_and_coordination(self):
-        caches = [{"total_count": 2, "actions_caches": [dict(id=i, size_in_bytes=4 * 2**30)]}
+        caches = [{"total_count": 2, "actions_caches": [dict(id=i, size_in_bytes=4_750_000_000)]}
                   for i in (11, 12)]
-        usage = dict(active_caches_count=2, active_caches_size_in_bytes=8 * 2**30)
+        usage = dict(active_caches_count=2, active_caches_size_in_bytes=9_500_000_000)
         idle = dict(total_count=0, workflow_runs=[])
         busy = dict(total_count=1, workflow_runs=[{"id": 1}])
         enabled = {**self.config, "publish_enabled": True}
-        cap = 2**29
+        cap = 300_000_000
         self.assertTrue(ci.check_cache_budget(caches, usage, cap, self.config)["allow_seed"])
         states = ("queued", "in_progress", "waiting", "requested", "pending")
         all_idle = dict.fromkeys(states, idle)
@@ -175,7 +181,14 @@ class OfflineTests(unittest.TestCase):
         empty = {"total_count": 0, "actions_caches": []}
         unused = dict(active_caches_count=0, active_caches_size_in_bytes=0)
         measured = ci.check_cache_budget(empty, unused, 1_500_000_000, enabled, **all_idle)
-        self.assertTrue(measured["allow_seed"])
+        self.assertFalse(measured["allow_seed"])
+        self.assertEqual(measured["reason"], "weekly_seed_cap")
+        self.assertEqual(ci.check_cache_budget(caches, usage, cap, enabled, **all_idle)["projected_bytes"],
+                         9_800_000_000)
+        over = copy.deepcopy(caches)
+        over[0]["actions_caches"][0]["size_in_bytes"] += 1
+        above = {**usage, "active_caches_size_in_bytes": 9_500_000_001}
+        self.assertEqual(ci.check_cache_budget(over, above, cap, enabled, **all_idle)["reason"], "capacity")
         self.assertEqual(measured["projected_bytes"], 1_500_000_000)
         for amount in (cap + 1, 1_300_000_000, 3 * 2**30, -1, True):
             self.assertFalse(ci.check_cache_budget(caches, usage, amount, self.config)["allow_seed"])
@@ -221,7 +234,7 @@ class OfflineTests(unittest.TestCase):
             observed = dict.fromkeys(ci.ACTIVE_STATES, idle)
             if weekly_sees_main:
                 observed["in_progress"] = busy
-            weekly = ci.check_cache_budget(pages, usage, 1_600_000_000, config, **observed)
+            weekly = ci.check_cache_budget(pages, usage, 300_000_000, config, **observed)
             self.assertEqual(bool(main.allow_map), not main_sees_weekly)
             self.assertEqual(weekly["allow_seed"], not weekly_sees_main)
             # Both saves remain possible only when neither observer sees the other workflow.
@@ -233,6 +246,9 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.build_channel_manifest(first, D1, PAIR, 2, {**run(9), "run_attempt": 4}, 3)
         ci.validate_publish_guard(first, D1, D1, 10, second)
+        # The candidate can match live history perfectly while the recorded base digest differs.
+        with self.assertRaisesRegex(ValueError, "channel digest changed"):
+            ci.validate_publish_guard(first, D1, D2, 10, second)
         for live, digest, seq in ((None, D1, 10), (first, D2, 10), (first, D1, 9), (second, D2, 11)):
             with self.assertRaises(ValueError):
                 ci.validate_publish_guard(live, digest, D1, seq, second)
@@ -345,8 +361,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("actions: write", WORKFLOW)
         self.assertNotIn("gh run cancel", WORKFLOW)
         self.assertNotIn("/cancel", WORKFLOW)
-        self.assertIn("total=$((total + bytes))", self.job("seed"))
-        self.assertIn('bytes=$(stat -c%s "$dir/ccache.tar.zst")', self.job("seed"))
         self.assertEqual(WORKFLOW.count("packages: write"), 1)
         self.assertNotIn("      packages:", self.job("resolve"))
         self.assertIn("github.event_name != 'schedule' || needs.resolve.outputs.schedule_enabled == 'true'",
@@ -367,7 +381,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("github.repository == 'rahanahu/vehicle-sil'", gate)
                 self.assertIn("needs.resolve.outputs.publish_enabled == 'true'", gate)
         publish = self.job("publish")
-        for token in ("packages: write", "github.ref == 'refs/heads/main'",
+        for token in ("actions: read", "packages: write", "github.ref == 'refs/heads/main'",
                       "github.repository == 'rahanahu/vehicle-sil'", "publish_enabled == 'true'",
                       "schedule_enabled == 'true'", "action != 'validate'", "!cancelled()",
                       "needs.verify.result == 'success'", "needs.verify-seed.result == 'success'"):
@@ -385,6 +399,43 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('[[ $HIT == true', self.job("verify-seed"))
         self.assertIn('.ref == "refs/heads/main"', self.job("verify-seed"))
         self.assertIn("needs.compare.outputs.needs_update == 'true'", self.job("verify"))
+
+    def test_pair_comparison_and_seed_size_include_both_profiles(self):
+        compare = self.job("compare")
+        for profile, name in (("release", "r"), ("control", "c")):
+            self.assertIn(f'{profile}=candidate-{profile}', compare)
+            self.assertIn(f'{name}=$(hash "$' + profile + '/msys64.tar.zst")', compare)
+            self.assertIn(f'{name}h=$(hash "$' + profile + '/packages.json")', compare)
+            self.assertIn(f'--{profile}-archive-sha256 "$' + name + '"', compare)
+            self.assertIn(f'--{profile}-packages-hash "$' + name + 'h"', compare)
+        seed = self.job("seed")
+        for line in ("total=0", "for profile in release control; do", "dir=verified-$profile",
+                     'bytes=$(stat -c%s "$dir/ccache.tar.zst")', "total=$((total + bytes))",
+                     'echo "bytes=$total" >> "$GITHUB_OUTPUT"', 'CANDIDATE_BYTES: ${{ steps.keys.outputs.bytes }}',
+                     '--candidate-bytes "$CANDIDATE_BYTES"'):
+            self.assertIn(line, seed)
+
+    def test_live_publication_guards_are_mandatory_on_reruns(self):
+        publish = self.job("publish")
+        self.assertIn("needs: [resolve, baseline, prepare, compare, verify, seed, verify-seed]", publish)
+        self.assertIn("needs.seed.result == 'success' && needs.verify-seed.result == 'success'))\n", publish)
+        self.assertIn("set -euo pipefail", publish)
+        guard = ('python3 -S scripts/ci_msys2.py validate-publish-guard "${guard[@]}" \\\n'
+                 '            --base-digest "$BASE_DIGEST" --base-sequence "$BASE_SEQUENCE" '
+                 '--candidate-manifest channel.json\n')
+        self.assertIn(guard, publish)
+        final = publish.split(guard, 1)[1].split("oras tag ", 1)[0]
+        self.assertNotIn("|| true", final)
+        for profile in ci.PROFILES:
+            self.assertIn(profile.upper() + "_KEY: ${{ needs.seed.outputs." + profile + "_key }}", publish)
+        for assertion in ('if [[ $MODE != rollback ]]; then', 'for profile in release control; do',
+                          'key=$RELEASE_KEY', 'key=$CONTROL_KEY', 'gh api --paginate --slurp',
+                          'actions/caches?ref=refs%2Fheads%2Fmain&key=$key', '.key == $key',
+                          '.ref == "refs/heads/main"', '.size_in_bytes | type == "number" and . > 0',
+                          'git ls-remote origin refs/heads/main', '$GITHUB_SHA'):
+            self.assertIn(assertion, final)
+        self.assertIn("git ls-remote origin refs/heads/main", self.job("resolve"))
+        self.assertEqual(self.job("seed").count("run: *require-main\n      - uses: actions/cache/save@"), 2)
 
     def test_reuse_repeats_release_flags_and_changes_one_translation_unit(self):
         reuse = self.job("validate-reuse")
@@ -421,6 +472,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true'\n"
                       "      uses: msys2/setup-msys2@", ENV)
         self.assertNotIn("latest", ENV)
+        self.assertNotIn("--no-werror", VERIFY)
+        self.assertNotIn("github.token", ENV)
+        self.assertIn("GH_TOKEN: ${{ inputs.registry-token }}", ENV)
+        self.assertIn("if ($attempt -gt 1 -and $env:GH_TOKEN)", ENV)
+        self.assertIn("oras pull -o $dest $env:OCI_REF", ENV)
         self.assertNotIn("continue-on-error", ENV + WORKFLOW)
         for token in ("@sha256:[a-f0-9]{64}", "oras pull", "throw \"Cannot pull", "verify-archive",
                       "pacman -Q", "--expected-packages-hash", "inputs.save-cache == 'true'"):

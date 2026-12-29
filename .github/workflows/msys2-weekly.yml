@@ -32,24 +32,45 @@ jobs:
       release_packages: ${{ steps.config.outputs.release_packages }}
       control_packages: ${{ steps.config.outputs.control_packages }}
     steps:
-      - id: mode
-        env:
-          MODE: ${{ github.event_name == 'schedule' && 'update' || inputs.action }}
-          TARGET: ${{ inputs.target_digest }}
-        run: |
-          case $MODE in
-            validate) ;;
-            bootstrap|update|rollback)
-              [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == rahanahu/vehicle-sil ]]
-              if [[ $MODE == rollback ]]; then [[ $TARGET =~ ^sha256:[a-f0-9]{64}$ ]]; fi ;;
-            *) exit 1 ;;
-          esac
-          echo "action=$MODE" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: config
         run: python3 -S scripts/ci_msys2.py read-config
+      - id: mode
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'update' || inputs.action }}
+          PUBLISH: ${{ steps.config.outputs.publish_enabled }}
+          SCHEDULE: ${{ steps.config.outputs.schedule_enabled }}
+          TARGET: ${{ inputs.target_digest }}
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == schedule && ( $SCHEDULE != true || $PUBLISH != true ) ]]; then
+            echo "action=skip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case $MODE in
+            validate) ;;
+            bootstrap|update|rollback)
+              if [[ $PUBLISH != true ]]; then
+                echo "::error::Manual $MODE requires publish_enabled=true on main"
+                exit 1
+              fi
+              [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == rahanahu/vehicle-sil ]]
+              if [[ $MODE == rollback ]]; then [[ $TARGET =~ ^sha256:[a-f0-9]{64}$ ]]; fi ;;
+            *) exit 1 ;;
+          esac
+          echo "action=$MODE" >> "$GITHUB_OUTPUT"
+      - name: Require current main for publication
+        if: steps.mode.outputs.action != 'validate' && steps.mode.outputs.action != 'skip'
+        shell: bash
+        run: &require-main |
+          set -euo pipefail
+          main=$(git ls-remote origin refs/heads/main)
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $main == "$GITHUB_SHA"$'\trefs/heads/main' ]] || {
+            echo "::error::This run no longer matches the main branch tip"
+            exit 1
+          }
       - if: steps.mode.outputs.action == 'validate'
         run: python3 -S tests/scripts/test_ci_msys2.py
 
@@ -110,6 +131,8 @@ jobs:
         (needs.resolve.outputs.action == 'bootstrap' || needs.resolve.outputs.action == 'update')))
     runs-on: windows-2025
     # Each matrix leg emits only its own name. Failed-job reruns can mix producer attempts.
+    env:
+      PROFILE_NAME: ${{ matrix.profile }}
     outputs: &artifact-names
       release: ${{ steps.artifact.outputs.release }}
       control: ${{ steps.artifact.outputs.control }}
@@ -132,7 +155,7 @@ jobs:
           mkdir candidate
           inventory="$(cygpath -u "$RUNNER_TEMP")/installed.txt"
           pacman -Q > "$inventory"
-          python -S scripts/ci_msys2.py normalize-packages --profile ${{ matrix.profile }} \
+          python -S scripts/ci_msys2.py normalize-packages --profile "$PROFILE_NAME" \
             --input "$inventory" --output candidate/packages.json
       - name: Package only the clean MSYS2 root
         id: artifact
@@ -146,7 +169,7 @@ jobs:
             -C "$(cygpath -u "$RUNNER_TEMP")" msys64
           hash=$(sha256sum candidate/msys64.tar.zst | cut -d' ' -f1)
           python -S scripts/ci_msys2.py verify-archive --archive candidate/msys64.tar.zst --expected-sha256 "$hash"
-          echo "${{ matrix.profile }}=candidate-$GITHUB_RUN_ATTEMPT-${{ matrix.profile }}" >> "$GITHUB_OUTPUT"
+          echo "$PROFILE_NAME=candidate-$GITHUB_RUN_ATTEMPT-$PROFILE_NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.artifact.outputs[matrix.profile] }}
@@ -235,6 +258,7 @@ jobs:
       matrix:
         profile: [release, control]
     env: &build-env
+      PROFILE_NAME: ${{ matrix.profile }}
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: ${{ matrix.profile == 'release' && '800M' || '600M' }}
       CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -284,7 +308,7 @@ jobs:
         shell: bash
         run: |
           tar --zstd -cf ccache.tar.zst .ccache
-          echo "${{ matrix.profile }}=verified-$GITHUB_RUN_ATTEMPT-${{ matrix.profile }}" >> "$GITHUB_OUTPUT"
+          echo "$PROFILE_NAME=verified-$GITHUB_RUN_ATTEMPT-$PROFILE_NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.artifact.outputs[matrix.profile] }}
@@ -417,6 +441,9 @@ jobs:
       - if: steps.budget.outputs.allow_seed != 'true'
         shell: bash
         run: echo "::error::Insufficient capacity, inconsistent API data, or main CI active"; exit 1
+      - name: Recheck main before saving
+        shell: bash
+        run: *require-main
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -425,6 +452,9 @@ jobs:
         run: |
           mv .ccache release-cache
           tar --zstd -xf "verified-control/ccache.tar.zst"
+      - name: Recheck main before saving
+        shell: bash
+        run: *require-main
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -476,6 +506,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
       packages: write
     env:
       MODE: ${{ needs.resolve.outputs.action }}
@@ -505,6 +536,9 @@ jobs:
       - name: Stage and read back immutable artifacts before moving one channel tag
         env:
           TARGET: ${{ inputs.target_digest }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_KEY: ${{ needs.seed.outputs.release_key }}
+          CONTROL_KEY: ${{ needs.seed.outputs.control_key }}
           RELEASE_SHA: ${{ needs.compare.outputs.release_sha }}
           CONTROL_SHA: ${{ needs.compare.outputs.control_sha }}
           RELEASE_HASH: ${{ needs.compare.outputs.release_hash }}
@@ -582,6 +616,24 @@ jobs:
           fi
           python3 -S scripts/ci_msys2.py validate-publish-guard "${guard[@]}" \
             --base-digest "$BASE_DIGEST" --base-sequence "$BASE_SEQUENCE" --candidate-manifest channel.json
+          # A failed-job rerun may inherit verify-seed success after cache eviction.
+          if [[ $MODE != rollback ]]; then
+            stage=live-seeds
+            for profile in release control; do
+              if [[ $profile == release ]]; then key=$RELEASE_KEY; else key=$CONTROL_KEY; fi
+              [[ $key == "ccache-msys2-v2-windows-mingw-$profile-$ENV_ID-"* ]]
+              gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs%2Fheads%2Fmain&key=$key" |
+                jq -e --arg key "$key" 'any(.[].actions_caches[]; .ref == "refs/heads/main" and .key == $key and
+                  (.size_in_bytes | type == "number" and . > 0))'
+            done
+            profile=pair
+          fi
+          stage=live-main
+          main=$(git ls-remote origin refs/heads/main)
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $main == "$GITHUB_SHA"$'\trefs/heads/main' ]] || {
+            echo "::error::This run no longer matches the main branch tip"
+            exit 1
+          }
           stage=switch
           oras tag "$REGISTRY@$candidate" "$CHANNEL"
       - if: failure()

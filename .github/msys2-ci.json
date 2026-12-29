@@ -7,8 +7,9 @@
   "channel_tag": "current",
   "recipe_version": 1,
   "retention_count": 3,
-  "cache_headroom_bytes": 1610612736,
-  "cache_limit_bytes": 10737418240,
+  "cache_headroom_bytes": 200000000,
+  "cache_limit_bytes": 10000000000,
+  "weekly_seed_cap_bytes": 300000000,
   "profiles": {
     "release": {
       "msystem": "UCRT64",

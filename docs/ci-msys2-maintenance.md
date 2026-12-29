@@ -22,24 +22,31 @@ The comparison hashes sorted `pacman -Q` names and versions including transitive
 
 ## Cache capacity and storage
 
-Cache mode preserves `ccache-<preset>-<package_hash>-<compiler_hash>-<cpp_hash>` and the main-only MSYS2 size check. In GHCR mode Windows skips the MSYS2 Actions cache. Its compiler cache key is `ccache-msys2-v2-<preset>-<env_id>-<compiler_hash>-<cpp_hash>`. Use the same Windows runner, compression, workspace `.ccache` and restore prefix through the compiler hash. The pair ID covers both archive hashes and the recipe. Keep it out of Linux keys. Before saving, add the measured compressed sizes of both candidates to all refs' cache usage. The 10 GiB limit leaves 1.5 GiB headroom. Incomplete or inconsistent API data, active or queued main CI, or insufficient space stops seeding. A separate runner must restore each exact key and find a nonempty main entry in the API.
+Cache mode preserves `ccache-<preset>-<package_hash>-<compiler_hash>-<cpp_hash>` and the main-only MSYS2 size check. In GHCR mode Windows skips the MSYS2 Actions cache. Its compiler cache key is `ccache-msys2-v2-<preset>-<env_id>-<compiler_hash>-<cpp_hash>`. Use the same Windows runner, compression, workspace `.ccache` and restore prefix through the compiler hash. The pair ID covers both archive hashes and the recipe. Keep it out of Linux keys. Before saving, add the measured compressed sizes of both candidates to all refs' cache usage. The decimal 10 GB limit includes 200 MB of headroom. Incomplete or inconsistent API data, active or queued main CI, or insufficient space stops seeding. A separate runner must restore each exact key and find a nonempty main entry in the API.
 
-Normal main CI plans compiler and MSYS2 uploads against 10,000,000,000 bytes. With publication disabled it never queries weekly runs. Once enabled, the planner withholds both upload allowances if a weekly workflow on main is active or its status is uncertain. This includes manual validation. The weekly seed checks main CI again immediately before saving. Both sides check `queued`, `in_progress`, `waiting`, `requested` and `pending`. Neither cancels main CI.
+Normal main CI plans compiler and MSYS2 uploads against 10,000,000,000 bytes. With publication disabled it reserves no weekly capacity and never queries weekly runs. Once enabled, the planner withholds both upload allowances if a weekly workflow on main is active or its status is uncertain. This includes manual validation. The weekly seed checks main CI again immediately before saving. Both sides check `queued`, `in_progress`, `waiting`, `requested` and `pending`. Neither cancels main CI.
 
-One observation suffices to prevent these uploads from overlapping. The checks are snapshots. If both runs miss each other due to API lag or start timing, both can save. Other caches can also grow after measurement. Keep headroom for these writes and check repository usage before bootstrap.
+With publication enabled, main CI always sets aside `weekly_seed_cap_bytes` (300 MB) in addition to its dynamic reserves, even if the API reports zero weekly runs. Seeding stops if the compressed Release and Control caches together exceed that same cap. If both run lists lag, concurrent grants based on the same usage snapshot still fit within 9.8 GB including usage and dynamic reserves. Other writers can increase usage after measurement.
+
+Disabled schedules skip quietly. Manual `bootstrap`, `update` and `rollback` requests fail when publication is disabled. The publishing path checks the run SHA against the main tip at startup, before each cache save and before switching the tag. Bootstrap and update also recheck both exact, nonempty main cache entries immediately before the switch. If either has expired on a failed-job rerun, start a fresh run to rebuild both.
 
 The pointer retains the previous two generations by default. Budget for three pairs of compressed archives plus staged or failed candidates. History truncation does not delete registry objects. Review unique run tags and references before separately authorized cleanup, preserving current, retained and in-use digests. No cache deletion is automated. SIL Kit still incurs patch, configure and link time plus compilation on cache misses. Compare those timings with download and storage costs before considering another package. Release artifacts, the gRPC package and source builds stay separate.
 
 ## Failure and rollback
 
-Subscribe to Actions failure notifications and inspect the failed job and publication summary. The workflow serializes writers and checks the live digest and generation immediately before tagging. Keep this workflow the only writer. A registry tag has no conditional update here. If the last request times out, resolve it again before retrying. Leave scheduling off while investigating repeated failures. When GHCR is unavailable, retry the pinned digest once service returns.
+Subscribe to Actions failure notifications and inspect the failed job and publication summary. The workflow serializes writers and checks the live digest and generation immediately before tagging. Keep this workflow the only writer. A registry tag has no conditional update here. If `oras tag` times out, check the actual digest and contents with the commands below. Leave scheduling off while investigating repeated failures. When GHCR is unavailable, retry the pinned digest once service returns.
 
 ```sh
 registry=ghcr.io/rahanahu/vehicle-sil-msys2-ci
 digest=$(oras resolve "$registry:current")
-oras pull -o channel-check "$registry@$digest"
-jq '.history[] | {sequence,digest,env_id}' channel-check/channel.json
+printf '%s\n' "$digest"
+dir=$(mktemp -d)
+oras pull -o "$dir" "$registry@$digest"
+python3 -S scripts/ci_msys2.py inspect-channel --current-manifest "$dir/channel.json"
+jq '.history[] | {sequence,digest,env_id}' "$dir/channel.json"
 ```
+
+Compare the digest with the publication summary. A match with the candidate means the switch succeeded. Roll back if necessary. If the base is still current, confirm the main tip and both seeds before rerunning. For any other digest or a failed read, pause publication until the live generation is known.
 
 Choose a retained **channel** digest as `TARGET`. With publication enabled, run the following from main. Both archived environments are checked again. The rollback creates a new generation and keeps the displaced pair in history. Confirm the result with the next Windows CI run.
 
