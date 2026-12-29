@@ -541,8 +541,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                             choices.ports.front().candidate_buses == std::vector<std::string>{"CAN0"},
                         "diagnostic discovery must include the forced bus: " + prepared.message);
                 approved.selection_id = choices.selection_id;
-                const auto started = submit();
-                require(started.status == launch::PeerControlStatus::Ok, "failed to attach diagnostic: " + started.message);
+                const auto join_result = submit();
+                require(join_result.status == launch::PeerControlStatus::Ok, "failed to attach diagnostic: " + join_result.message);
                 eventually([&] {
                     return try_int_value(*h, "Diag", "heard_frames").value_or(0) >= 2 &&
                            int_value_of(*h, "B", "heard_frames") > heard;
@@ -553,8 +553,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 }, "delivery of query and terminal diagnostic outcome");
                 require(int_value_of(*h, "B", "queries") == query_id, "missing or duplicate diagnostic request");
                 const auto peer = connected_peer_of(*h, "Diag");
-                require(started.peer == peer.participant && started.connection_id == peer.connection_id &&
-                            started.incarnation == peer.incarnation, "peer control returned a different diagnostic");
+                require(join_result.peer == peer.participant && join_result.connection_id == peer.connection_id &&
+                            join_result.incarnation == peer.incarnation, "peer control returned a different diagnostic");
                 require(peer.generation == first_steps.size() + 1 && peer.first_step && *peer.first_step > SimTime{} &&
                             peer.first_step_origin == control::FirstStepOrigin::Unknown,
                         "missing diagnostic late-join generation or observed first step");
@@ -562,8 +562,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
                 return peer;
             };
             const auto stop = [&](const control::PeerInfo& peer) {
-                const auto stopped = sync_peer_stop(dctx.controls, "Diag", peer.connection_id, peer.incarnation);
-                require(stopped.outcome && stopped.outcome->completion == runner::PeerStopCompletion::Stopped,
+                const auto stop_result = sync_peer_stop(dctx.controls, "Diag", peer.connection_id, peer.incarnation);
+                require(stop_result.outcome && stop_result.outcome->completion == runner::PeerStopCompletion::Stopped,
                         "failed to stop diagnostic");
                 require(peer_healthy(*h, b, pid) && !dctx.controls.state().paused, "vehicle interrupted");
             };
