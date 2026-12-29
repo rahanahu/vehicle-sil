@@ -177,6 +177,45 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end, bool observing)
                 // scan requires known first steps for all active branch writes/motions/overlays.
                 if (scenario_.has_peer_actions)
                 {
+                    if (observing)
+                    {
+                        const auto has_unknown_grid = [this](const auto& item) {
+                            return !variables_[item.variable].peer_disconnected_at_bind &&
+                                   !variable_first_step_ns(item.variable);
+                        };
+                        for (const ParallelStartEntry& entry : grp.start_order)
+                        {
+                            if (entry.leaf_index >= scenario_.steps.size())
+                            {
+                                continue;
+                            }
+                            const ScenarioStep& leaf = scenario_.steps[entry.leaf_index];
+                            if (!leaf.skipped.empty())
+                            {
+                                continue;
+                            }
+                            const auto off_ns = parallel_conflict::checked_mul(entry.offset_ms, kNanosPerMilli);
+                            const auto leaf_ns =
+                                off_ns ? parallel_conflict::checked_add(*group_start_ns, *off_ns) : std::nullopt;
+                            if (!leaf_ns)
+                            {
+                                fail_group_overflow();
+                                return;
+                            }
+                            const SimTime leaf_time = SimTime{SimDuration{*leaf_ns}};
+                            if (stop_at_ && leaf_time >= *stop_at_)
+                            {
+                                continue;
+                            }
+                            if (std::any_of(leaf.writes.begin(), leaf.writes.end(), has_unknown_grid) ||
+                                std::any_of(leaf.motions.begin(), leaf.motions.end(), has_unknown_grid) ||
+                                std::any_of(leaf.overlays.begin(), leaf.overlays.end(), has_unknown_grid))
+                            {
+                                // Wait until observe(p) and observe_extra(p) finish consuming all < p samples.
+                                return;
+                            }
+                        }
+                    }
                     for (const ParallelStartEntry& entry : grp.start_order)
                     {
                         if (entry.leaf_index >= scenario_.steps.size())
@@ -507,7 +546,7 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end, bool observing)
             }
             return;
         }
-        if (scenario_.has_peer_actions && window_end && time > *window_end)
+        if (scenario_.has_peer_actions && (observing || (window_end && time > *window_end)))
         {
             const auto unknown_grid = [this](const auto& item) {
                 return !variables_[item.variable].peer_disconnected_at_bind && !variable_first_step_ns(item.variable);

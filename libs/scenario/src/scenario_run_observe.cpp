@@ -1012,6 +1012,11 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                             {
                                 ps.observed_first_step = t;
                             }
+                            if (scenario_.has_peer_actions && taken.participant < peer_connected_.size() &&
+                                peer_connected_[taken.participant] && !peer_first_step_[taken.participant].has_value())
+                            {
+                                peer_first_step_[taken.participant] = t;
+                            }
                         }
                         const auto first_ns = observed_first_step_ns(taken.participant);
                         const std::int64_t period_ns = scenario_.participants[taken.participant].step.count();
@@ -1322,9 +1327,23 @@ void ScenarioEngine::observe_extra(SimTime p, bool inclusive_p)
         const bool inc = inclusive_p && i < settled_participants_at_p_.size() && settled_participants_at_p_[i];
         while (!samples_[i].empty() && (samples_[i].front()->time < p || (inc && samples_[i].front()->time == p)))
         {
+            const std::shared_ptr<const control::Snapshot>& front = samples_[i].front();
+            const SimTime sample_time = front->time;
+            if (scenario_.has_peer_actions && i < peer_connected_.size() && peer_connected_[i] &&
+                front->sequence == 1 && sample_time >= SimTime{})
+            {
+                if (!peer_first_step_[i].has_value())
+                {
+                    peer_first_step_[i] = sample_time;
+                }
+                if (i < sampling_.size() && !sampling_[i].observed_first_step.has_value())
+                {
+                    sampling_[i].observed_first_step = sample_time;
+                }
+            }
             if (record_ != nullptr)
             {
-                writtenOnlyBatch.push_back(TakenSample{samples_[i].front()->time, i, std::move(samples_[i].front())});
+                writtenOnlyBatch.push_back(TakenSample{sample_time, i, std::move(samples_[i].front())});
             }
             samples_[i].pop_front();
         }

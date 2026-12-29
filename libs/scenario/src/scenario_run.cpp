@@ -910,6 +910,26 @@ void ScenarioEngine::retire_peer(std::string_view name)
                                                                sample->time, *sample);
                 }
             }
+            if (uses_availability_)
+            {
+                for (const auto& snap : availabilities_[p])
+                {
+                    if (!snap || snap->time > now_)
+                    {
+                        continue;
+                    }
+                    for (std::size_t v = 0; v < variables_.size(); ++v)
+                    {
+                        const Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant == p && variable.availability_supported &&
+                            variable.index && *variable.index < snap->states.size() &&
+                            (!variable.disconnected_at || snap->time > *variable.disconnected_at))
+                        {
+                            record_->availability(v, snap->time, snap->states[*variable.index]);
+                        }
+                    }
+                }
+            }
         }
         samples_[p].clear();
         availabilities_[p].clear();
@@ -1157,17 +1177,6 @@ void ScenarioEngine::sample(std::size_t participant, std::shared_ptr<const contr
 {
     if (participant < samples_.size() && sample && phase_ != Phase::Over && (!stop_at_ || sample->time < *stop_at_))
     {
-        if (scenario_.has_peer_actions && participant < peer_connected_.size() && peer_connected_[participant] &&
-            sample->sequence == 1 && !peer_first_step_[participant] && sample->time >= SimTime{})
-        {
-            // Latch the first observed step for write-grid reflection and read-side coverage
-            // (including write-only participants whose samples bypass watch evaluation).
-            peer_first_step_[participant] = sample->time;
-            if (!sampling_[participant].observed_first_step)
-            {
-                sampling_[participant].observed_first_step = sample->time;
-            }
-        }
         samples_[participant].push_back(std::move(sample));
     }
 }

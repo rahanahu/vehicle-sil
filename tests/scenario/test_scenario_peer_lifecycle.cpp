@@ -1084,3 +1084,243 @@ TEST_CASE(scenario_peer_lifecycle_superseded_preserves_independent_failures_and_
         CHECK(record.recorded_to() == at(30ms));
     }
 }
+
+TEST_CASE(scenario_peer_lifecycle_first_step_latching_is_arrival_order_invariant_and_flushes_availability)
+{
+    // 1. Counterexample A (Read-side EveryStep arrival-order invariance):
+    //    wait_until [40ms, 45ms] after start: Body (first_step == nullopt) completes at 30ms.
+    //    Whether seq==1 at t=50ms arrives before or after tick(50ms), close() at 45ms < 50ms
+    //    MUST yield Incomplete (scenario-first-step-unobserved), never flipping to scenario-timeout.
+    for (const bool deliver_early_50ms : {false, true})
+    {
+        ManualPeerPort port;
+        port.on_peer_action = [](const ScenarioStep& step, bool submit) {
+            if (step.kind == StepKind::Start && submit)
+            {
+                return PeerActionResult::pending();
+            }
+            return PeerActionResult::success();
+        };
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 10\n"
+                                 "    stop: Body\n"
+                                 "  - start: Body\n"
+                                 "  - after_ms: 0\n"
+                                 "    wait_until: { Body.level: 50 }\n"
+                                 "    timeout_ms: 5\n");
+        ScenarioEngine engine(sc, 10ms, port);
+        engine.begin({EnginePeer{true, model_variables(), at(0ms)}});
+        CHECK(!engine.tick(at(10ms))); // stop passes (end=20ms)
+        CHECK(!engine.tick(at(20ms))); // start submits Pending
+        engine.peer_started("Body", EnginePeer{true, model_variables(), std::nullopt});
+        CHECK(!engine.tick(at(30ms))); // start passes (end=40ms); wait_until [40ms, 45ms] issued
+        CHECK(!engine.tick(at(40ms)));
+        if (deliver_early_50ms)
+        {
+            // Early arrival of t == 50ms sample BEFORE tick(50ms) must NOT be peeked at!
+            engine.sample(0, make_snapshot(at(50ms), 1, 0));
+        }
+        CHECK(engine.tick(at(50ms)));
+        CHECK(engine.run().status == ScenarioStatus::Incomplete);
+        CHECK(engine.run().code == "scenario-first-step-unobserved");
+        CHECK(engine.run().steps[2].status == StepStatus::Unfinished);
+        CHECK(engine.run().steps[2].code == "scenario-first-step-unobserved");
+    }
+
+    // 2. Counterexample B (Write-side arrival-order invariance at t == P and t > P):
+    //    start: Body completes at 30ms (base_=40ms), set Body.level at after_ms: 0 has submission
+    //    window tick(30ms). Early arrival of snap(30ms, seq=1) or snap(50ms, seq=1) before tick(30ms)
+    //    MUST NOT flip Failed (scenario-write) into Passed; only < 30ms seq==1 latches before issue().
+    for (const bool write_only : {true, false})
+    {
+        for (const bool with_record : {false, true})
+        {
+            const std::string tail = write_only ? "  - after_ms: 0\n    set: { Body.level: 9 }\n"
+                                                : "  - after_ms: 0\n    set: { Body.level: 9 }\n"
+                                                  "  - after_ms: 10\n    expect: { Body.level: 9 }\n";
+            const Scenario sc = read(kHead +
+                                     "  - at_ms: 10\n"
+                                     "    stop: Body\n"
+                                     "  - start: Body\n" +
+                                     tail);
+            CHECK_EQ(participants_read(sc)[0], !write_only);
+
+            // (a) No sample, early t==30ms (== P), and early t==50ms (> P) ALL fail identically at tick(30ms).
+            for (const std::optional<SimTime> early_time :
+                 {std::optional<SimTime>{}, std::optional<SimTime>{at(30ms)}, std::optional<SimTime>{at(50ms)}})
+            {
+                ManualPeerPort port;
+                port.on_peer_action = [](const ScenarioStep& step, bool submit) {
+                    if (step.kind == StepKind::Start && submit)
+                    {
+                        return PeerActionResult::pending();
+                    }
+                    return PeerActionResult::success();
+                };
+                std::optional<TimelineRecord> rec;
+                if (with_record)
+                {
+                    rec.emplace(sc);
+                }
+                ScenarioEngine engine(sc, 10ms, port, {}, rec ? &*rec : nullptr);
+                engine.begin({EnginePeer{true, model_variables(), at(0ms)}});
+                CHECK(!engine.tick(at(10ms))); // stop passes (end=20ms)
+                CHECK(!engine.tick(at(20ms))); // start submits Pending
+                engine.peer_started("Body", EnginePeer{true, model_variables(), std::nullopt});
+                if (early_time)
+                {
+                    engine.sample(0, make_snapshot(*early_time, 1, 0));
+                }
+                CHECK(engine.tick(at(30ms))); // start passes -> set at 40ms fails scenario-write
+                CHECK(engine.run().status == ScenarioStatus::Failed);
+                CHECK(engine.run().steps[2].status == StepStatus::Failed);
+                CHECK(engine.run().steps[2].code == "scenario-write");
+                CHECK_EQ(port.write_calls(), std::size_t{0});
+            }
+
+            // (b) Deterministic < P arrival (t=20ms < 30ms) latches in observe()/observe_extra()
+            //     for both read and write-only peers, with and without TimelineRecord.
+            {
+                ManualPeerPort port;
+                port.on_peer_action = [](const ScenarioStep& step, bool submit) {
+                    if (step.kind == StepKind::Start && submit)
+                    {
+                        return PeerActionResult::pending();
+                    }
+                    return PeerActionResult::success();
+                };
+                std::optional<TimelineRecord> rec;
+                if (with_record)
+                {
+                    rec.emplace(sc);
+                }
+                ScenarioEngine engine(sc, 10ms, port, {}, rec ? &*rec : nullptr);
+                engine.begin({EnginePeer{true, model_variables(), at(0ms)}});
+                CHECK(!engine.tick(at(10ms)));
+                CHECK(!engine.tick(at(20ms)));
+                engine.peer_started("Body", EnginePeer{true, model_variables(), std::nullopt});
+                engine.sample(0, make_snapshot(at(20ms), 1, 0));
+                CHECK(!engine.tick(at(30ms))); // consumes t=20ms < 30ms, latches first_step=20ms, submits write!
+                CHECK_EQ(port.write_calls(), std::size_t{1});
+                port.apply(1, at(40ms));
+                if (write_only)
+                {
+                    CHECK(engine.tick(at(50ms)));
+                }
+                else
+                {
+                    engine.sample(0, make_snapshot(at(30ms), 2, 0));
+                    engine.sample(0, make_snapshot(at(40ms), 3, 9));
+                    engine.sample(0, make_snapshot(at(50ms), 4, 9));
+                    CHECK(!engine.tick(at(40ms)));
+                    CHECK(!engine.tick(at(50ms)));
+                    CHECK(engine.tick(at(60ms)));
+                }
+                CHECK(engine.run().status == ScenarioStatus::Passed);
+            }
+        }
+    }
+
+    // 3. Mid-observation deferral (`observing == true`): when wait_until on Door passes inside
+    //    observe(60ms), a successor write or parallel group targeting write-only Body (whose
+    //    t=50ms seq==1 sample is waiting for observe_extra(60ms)) MUST defer until !observing
+    //    rather than failing prematurely mid-batch.
+    for (const bool use_parallel : {false, true})
+    {
+        const std::string after_wait = use_parallel
+                                           ? "  - after_ms: 0\n"
+                                             "    parallel:\n"
+                                             "      branches:\n"
+                                             "        - steps:\n"
+                                             "            - set: { Door.level: 45 }\n"
+                                             "        - steps:\n"
+                                             "            - set: { Body.level: 12 }\n"
+                                           : "  - after_ms: 0\n"
+                                             "    set: { Body.level: 12 }\n";
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 10\n"
+                                 "    stop: Body\n"
+                                 "  - start: Body\n"
+                                 "  - after_ms: 0\n"
+                                 "    wait_until: { Door.level: 40 }\n"
+                                 "    timeout_ms: 100\n" +
+                                 after_wait);
+        const std::size_t body_idx = participant_index(sc, "Body");
+        const std::size_t door_idx = participant_index(sc, "Door");
+        CHECK(!participants_read(sc)[body_idx]); // Body is write-only!
+        CHECK(participants_read(sc)[door_idx]);
+
+        ManualPeerPort port;
+        port.on_peer_action = [](const ScenarioStep& step, bool submit) {
+            if (step.kind == StepKind::Start && submit)
+            {
+                return PeerActionResult::pending();
+            }
+            return PeerActionResult::success();
+        };
+        ScenarioEngine engine(sc, 10ms, port); // record_ == nullptr!
+        std::vector<EnginePeer> peers(sc.participants.size());
+        peers[body_idx] = EnginePeer{true, model_variables(), at(0ms)};
+        peers[door_idx] = EnginePeer{true, model_variables(), at(0ms)};
+        engine.begin(peers);
+        CHECK(!engine.tick(at(10ms)));
+        CHECK(!engine.tick(at(20ms)));
+        engine.peer_started("Body", EnginePeer{true, model_variables(), std::nullopt});
+        CHECK(!engine.tick(at(30ms))); // start passes (end=40ms); wait_until opens at 40ms
+        engine.sample(door_idx, make_snapshot(at(40ms), 1, 0));
+        CHECK(!engine.tick(at(40ms)));
+        CHECK(!engine.tick(at(50ms)));
+        // At tick(60ms): Door satisfies wait_until at t=50ms inside observe(60ms), while write-only
+        // Body has seq==1 at t=50ms waiting for observe_extra(60ms)!
+        engine.sample(door_idx, make_snapshot(at(50ms), 2, 40));
+        engine.sample(body_idx, make_snapshot(at(50ms), 1, 0));
+        CHECK(!engine.tick(at(60ms))); // wait_until passes (end=70ms), observe_extra latches Body=50ms, write sent!
+        CHECK_EQ(port.write_calls(), use_parallel ? std::size_t{2} : std::size_t{1});
+        for (std::uint64_t t = 1; t <= port.write_calls(); ++t)
+        {
+            port.apply(t, at(70ms));
+        }
+        CHECK(!engine.tick(at(70ms)));
+        CHECK(engine.tick(at(80ms)));
+        CHECK(engine.run().status == ScenarioStatus::Passed);
+    }
+
+    // 4. retire_peer() flushes queued availabilities_[p] with time <= now_ to TimelineRecord
+    //    (dropping time > now_) when uses_availability_ is true.
+    {
+        const ScenarioCatalog cat = lifecycle_catalog();
+        const Scenario sc = read(kHead +
+                                 "  - at_ms: 0\n"
+                                 "    expect: { Body.level: { availability: active } }\n"
+                                 "  - at_ms: 10\n"
+                                 "    stop: Body\n",
+                                 cat);
+        ManualPeerPort port;
+        TimelineRecord record(sc);
+        ScenarioEngine engine(sc, 10ms, port, {}, &record);
+        engine.begin({EnginePeer{true, model_variables_with_availability(), at(0ms)}});
+        engine.availability(0, make_availability(at(0ms), control::Availability::Active));
+        // Queued at t == 10ms (== now_ at stop) and t == 20ms (> now_ at stop).
+        engine.availability(0, make_availability(at(10ms), control::Availability::Inactive));
+        engine.availability(0, make_availability(at(20ms), control::Availability::Active));
+        CHECK(!engine.tick(at(0ms)));
+        CHECK(engine.tick(at(10ms)));
+        CHECK(engine.run().status == ScenarioStatus::Passed);
+
+        const TimelineRecord::Series* body_sampled = nullptr;
+        for (const auto& ser : record.series())
+        {
+            if (ser.sampled && sc.variables[ser.variable].text == "Body.level")
+            {
+                body_sampled = &ser;
+                break;
+            }
+        }
+        CHECK(body_sampled != nullptr);
+        CHECK_EQ(body_sampled->availability.size(), std::size_t{2});
+        CHECK(body_sampled->availability[0].at == at(0ms));
+        CHECK(body_sampled->availability[0].state == control::Availability::Active);
+        CHECK(body_sampled->availability[1].at == at(10ms));
+        CHECK(body_sampled->availability[1].state == control::Availability::Inactive);
+    }
+}
