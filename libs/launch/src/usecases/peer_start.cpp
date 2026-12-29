@@ -635,16 +635,17 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
         }
     }
 
-    if (request.may_describe && !request.may_describe())
-    {
-        add_error(findings, "not-running", "the selected run no longer permits peer discovery");
-        return finish_rejected(std::move(findings));
-    }
-
     // 6. Live --describe of the single target only (never saved descriptions).
     const DescribeSource describe =
         options.describe ? options.describe : describe_by_running(request.describe_timeout, default_base);
-    SingleDescribeOutcome described = describe_single_participant(active_candidate, default_base, describe);
+    SingleDescribeOutcome described = describe_approved_peer(
+        active_candidate, default_base, describe,
+        [&](const std::filesystem::path& executable, const ExecutableIdentity& identity) {
+            return (!request.may_describe || request.may_describe()) &&
+                   (!request.expected_selection ||
+                    (same_launch_executable_path(executable, process::path_from_utf8(request.expected_selection->executable_path)) &&
+                     identity == request.expected_selection->executable_identity));
+        });
     for (Finding& f : described.findings)
     {
         findings.push_back(std::move(f));
