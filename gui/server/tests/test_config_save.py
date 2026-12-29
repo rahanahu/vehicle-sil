@@ -545,7 +545,7 @@ def test_save_config_checks_every_variant_and_forgets_all_variant_descriptions(t
     """When the initial un-varied check returns `usage` with `variants`, `_save_locked` checks every variant in order,
     refuses if any variant fails `decide`, cleans up request files, and invalidates descriptions for all variants."""
     import asyncio
-    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path, _compute_inputs_sha256
     from vehicle_sil_gui.launcher import Launcher
 
     root = tmp_path / "root"
@@ -671,7 +671,7 @@ def test_save_config_peer_stamp_toctou_cache_invalidation_and_root_boundary(tmp_
     peer YAML changes (including same-size/mtime and mid-save TOCTOU), invalidate caches on peer edits, and
     enforce the `--root` trust boundary on launcher-reported `peer_files`."""
     import asyncio
-    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path, _compute_inputs_sha256
     from vehicle_sil_gui.launcher import Launcher
 
     root = tmp_path / "root"
@@ -705,7 +705,7 @@ def test_save_config_peer_stamp_toctou_cache_invalidation_and_root_boundary(tmp_
     def inputs_digest(sim_bytes: bytes, peer_path: Path) -> str:
         p_sha = sha(peer_path.read_bytes())
         return _compute_inputs_sha256(
-            sha(sim_bytes), [("../peers/engine/peer.yaml", _canonical_inputs_path(peer_path.resolve()), p_sha)],
+            sha(sim_bytes), [("../peers/engine/peer.yaml", canonical_inputs_path(peer_path.resolve()), p_sha)],
         )
 
     mutate_peer_during_check = {"armed": False}
@@ -844,7 +844,7 @@ def test_peer_reference_cache_propagation_describe_recovery_toctou_and_symlink_u
     B2 (resolve_run cache hit + record_staged_check keeping peer_files), B3 (describe Refused recovery),
     B4-rev (symlinked vehicle YAML save), and #7 minor (external peer edit + unreadable text -> 409)."""
     import asyncio
-    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path, _compute_inputs_sha256
     from vehicle_sil_gui.contracts import RunRequest
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.runtime_protocol import ConfigInspection, HotDecision
@@ -911,7 +911,7 @@ def test_peer_reference_cache_propagation_describe_recovery_toctou_and_symlink_u
         peer_rec = {"peer": "peers/engine/peer.yaml", "file": "peers/engine/peer.yaml", "sha256": cur_peer_sha}
         cur_sim_bytes = sim_file.read_bytes()
         checked_bytes = text if text is not None else cur_sim_bytes
-        peer_tuple = [("peers/engine/peer.yaml", _canonical_inputs_path(peer_file.resolve()), cur_peer_sha)]
+        peer_tuple = [("peers/engine/peer.yaml", canonical_inputs_path(peer_file.resolve()), cur_peer_sha)]
         inputs_sha = _compute_inputs_sha256(sha(checked_bytes), peer_tuple)
         compared_sha = _compute_inputs_sha256(sha(cur_sim_bytes), peer_tuple)
         if state["unreadable_text"] and "--text-from-stdin" in argv:
@@ -949,7 +949,7 @@ def test_peer_reference_cache_propagation_describe_recovery_toctou_and_symlink_u
         cur_peer_sha = sha(peer_file.read_bytes())
         file_sha = sha((root / relative).read_bytes())
         inputs_sha = _compute_inputs_sha256(
-            file_sha, [("peers/engine/peer.yaml", _canonical_inputs_path(peer_file.resolve()), cur_peer_sha)],
+            file_sha, [("peers/engine/peer.yaml", canonical_inputs_path(peer_file.resolve()), cur_peer_sha)],
         )
         return ConfigInspection(
             hot=HotDecision(True),
@@ -1071,13 +1071,13 @@ def test_peer_byte_hint_skips_windows_paths_and_catches_yaml_escapes() -> None:
     ):
         assert _may_reference_peers(escaped), escaped
 
-    from vehicle_sil_gui.config_service import _canonical_inputs_path
+    from vehicle_sil_gui.config_service import canonical_inputs_path
 
-    assert _canonical_inputs_path("/tmp/a/peer.yaml") == "/tmp/a/peer.yaml"
-    assert _canonical_inputs_path(r"c:\Work\peers\peer.yaml") == "C:/Work/peers/peer.yaml"
-    assert _canonical_inputs_path("C:/Work/peers/peer.yaml") == "C:/Work/peers/peer.yaml"
-    assert _canonical_inputs_path(r"\\?\c:\Work\peers\peer.yaml") == "C:/Work/peers/peer.yaml"
-    assert _canonical_inputs_path(r"\\?\UNC\srv\share\peer.yaml") == "//srv/share/peer.yaml"
+    assert canonical_inputs_path("/tmp/a/peer.yaml") == "/tmp/a/peer.yaml"
+    assert canonical_inputs_path(r"c:\Work\peers\peer.yaml") == "C:/Work/peers/peer.yaml"
+    assert canonical_inputs_path("C:/Work/peers/peer.yaml") == "C:/Work/peers/peer.yaml"
+    assert canonical_inputs_path(r"\\?\c:\Work\peers\peer.yaml") == "C:/Work/peers/peer.yaml"
+    assert canonical_inputs_path(r"\\?\UNC\srv\share\peer.yaml") == "//srv/share/peer.yaml"
 
 
 @pytest.mark.skipif(not POSIX, reason="requires POSIX symlinks")
@@ -1085,7 +1085,7 @@ def test_save_and_cache_detect_symlink_retarget_within_identical_peer_set(tmp_pa
     """When Left->A/peer.yaml, Right->B/peer.yaml, Rear->rear.yaml (symlink->A/peer.yaml) all have identical bytes,
     retargeting rear.yaml to B/peer.yaml invalidates caches and refuses stale-stamp saves with 409 config-changed."""
     import asyncio
-    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path, _compute_inputs_sha256
     from vehicle_sil_gui.launcher import Launcher
 
     root = tmp_path / "root"
@@ -1193,7 +1193,7 @@ def test_resolve_run_trace_env_preserves_peer_files_and_blocks_staged_check_pois
     """Under VEHICLE_SIL_TRACE=1 with need_metadata=False, resolve_run keeps preflight peer_files on
     checked_version and record_staged_check refuses to cache when rear.yaml flips A->B (identical bytes)."""
     import asyncio
-    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path, _compute_inputs_sha256
     from vehicle_sil_gui.contracts import RunRequest
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.runtime_protocol import ConfigInspection, HotDecision
@@ -1225,7 +1225,7 @@ def test_resolve_run_trace_env_preserves_peer_files_and_blocks_staged_check_pois
         resolved = rear_link.resolve()
         peer_sha = sha(resolved.read_bytes())
         inputs_sha = _compute_inputs_sha256(
-            sim_sha, [("rear.yaml", _canonical_inputs_path(resolved), peer_sha)],
+            sim_sha, [("rear.yaml", canonical_inputs_path(resolved), peer_sha)],
         )
         return {
             "result": "passed",
@@ -1277,7 +1277,7 @@ def test_resolve_run_resident_prepare_does_not_mix_preflight_peers_into_cache(tm
     prepare and back to Motor1 before returning, resolve_run must NOT stitch preflight's peer provenance onto
     prepare's participants or cache Motor2, while keeping checked_version peer validation and staged check caching."""
     import asyncio
-    from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path, _compute_inputs_sha256
+    from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path, _compute_inputs_sha256
     from vehicle_sil_gui.contracts import RunRequest
     from vehicle_sil_gui.launcher import Launcher
     from vehicle_sil_gui.runtime_protocol import ConfigInspection, HotDecision
@@ -1308,7 +1308,7 @@ def test_resolve_run_resident_prepare_does_not_mix_preflight_peers_into_cache(tm
         peer_sha = sha(peer_bytes)
         name = "Motor2" if b"Motor2" in peer_bytes else "Motor1"
         inputs_sha = _compute_inputs_sha256(
-            sim_sha, [("peer.yaml", _canonical_inputs_path(peer_file.resolve()), peer_sha)],
+            sim_sha, [("peer.yaml", canonical_inputs_path(peer_file.resolve()), peer_sha)],
         )
         return {
             "result": "passed",
