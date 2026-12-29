@@ -319,6 +319,7 @@ public:
                 if (local_peer_start_available(call))
                 {
                     reply->add_features("local-peer-start-v1");
+                    reply->add_features("local-peer-prepare-v1");
                 }
             }
             return grpc::Status::OK;
@@ -806,6 +807,80 @@ public:
             context->AddTrailingMetadata(kRefusalReasonKey, e.reason());
         }
         return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, e.what());
+    }
+
+    grpc::Status PreparePeer(grpc::ServerContext* context, const v1::PreparePeerRequest* request,
+                             v1::PreparePeerReply* reply) override
+    {
+        return guarded(context, "PreparePeer", [&](const Call& call) -> grpc::Status {
+            const std::string what = "prepare a peer";
+            if (!auth_.allows_local_peer(call.who, options_.gui_operator, options_.run, context->client_metadata()))
+            {
+                audit(call, what, "not authorized");
+                return {grpc::StatusCode::PERMISSION_DENIED, "cannot prepare a local definition"};
+            }
+            if (!options_.peer_control || !local_peer_start_available(call))
+            {
+                audit(call, what, "unavailable");
+                return {grpc::StatusCode::FAILED_PRECONDITION, "local peer preparation is unavailable"};
+            }
+            if (!detail::valid_peer_version(request->resolved_path(), request->sha256()))
+            {
+                audit(call, what, "invalid selection");
+                return {grpc::StatusCode::INVALID_ARGUMENT, "select a peer path and SHA-256"};
+            }
+            const auto waiting = enter_waiting();
+            if (!waiting)
+            {
+                audit(call, what, "too many waiting calls");
+                return too_many_waiting();
+            }
+            const auto timeout = request->timeout_ms() == 0
+                                     ? options_.max_wait
+                                     : std::min(options_.max_wait, std::chrono::milliseconds(request->timeout_ms()));
+            const PeerOpContext ctx{std::chrono::steady_clock::now() + timeout,
+                                    [context, this] { return context->IsCancelled() || stopping_.load(); }, true};
+            try
+            {
+                const auto result = options_.peer_control->prepare_peer(
+                    request->resolved_path(), request->sha256(), request->saved(), ctx);
+                if (result.status != PeerOpStatus::Ok)
+                {
+                    audit(call, what, "interrupted");
+                    return {result.status == PeerOpStatus::Cancelled ? grpc::StatusCode::CANCELLED
+                                                                    : grpc::StatusCode::DEADLINE_EXCEEDED,
+                            result.detail};
+                }
+                reply->set_peer(result.peer);
+                reply->set_selection_id(result.selection_id);
+                for (const auto& port : result.ports)
+                {
+                    auto* row = reply->add_ports();
+                    row->set_executable_port(port.executable_port);
+                    for (const auto& bus : port.candidate_buses)
+                    {
+                        row->add_candidate_buses(bus);
+                    }
+                }
+                audit(call, what, "ok");
+                return grpc::Status::OK;
+            }
+            catch (const PermissionDenied& e)
+            {
+                audit(call, what, e.what());
+                return permission_denied_status(context, e);
+            }
+            catch (const Refused& e)
+            {
+                audit(call, what, e.what());
+                return refused_status(context, e);
+            }
+            catch (const std::exception& e)
+            {
+                audit(call, what, e.what());
+                return {grpc::StatusCode::INVALID_ARGUMENT, e.what()};
+            }
+        });
     }
 
     grpc::Status StartPeer(grpc::ServerContext* context, const v1::StartPeerRequest* request,

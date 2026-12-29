@@ -93,6 +93,14 @@ public:
     using StopFn = std::function<control_grpc::StopPeerResult(const control_grpc::StopPeerRequest&,
                                                               const control_grpc::PeerOpContext&)>;
 
+    std::atomic<int> prepares{0};
+    control_grpc::PreparePeerResult prepare_peer(const std::string&, const std::string&, bool,
+                                                  const control_grpc::PeerOpContext& ctx) override
+    {
+        CHECK(ctx.local_peer_authorized);
+        ++prepares;
+        return {control_grpc::PeerOpStatus::Ok, "Diag", "test-selection", {{"Port", {"CAN0"}}}, {}};
+    }
     std::atomic<int> start_calls{0};
     std::atomic<int> stop_calls{0};
     StartFn on_start;
@@ -158,6 +166,7 @@ v1::StartPeerRequest local_start()
 {
     v1::StartPeerRequest req;
     auto* local = req.mutable_local_definition();
+    local->set_selection_id("test-selection");
     local->set_peer("Diag");
     local->set_resolved_path("/vehicle/peer.yaml");
     local->set_sha256(std::string(64, 'a'));
@@ -194,6 +203,7 @@ TEST_CASE(control_server_peer_control_local_definition_requires_designated_opera
     o.peer_control = pc;
     o.run = "R";
     o.gui_operator = "gui";
+    o.local_peer_start_available = [] { return true; };
     o.security.credentials = {{"gui", kOperator, Role::Operator}, {"sdk", sdk, Role::Operator},
                               {"admin", kAdmin, Role::Admin}};
     control_grpc::ControlServer server(std::move(o));
@@ -206,6 +216,34 @@ TEST_CASE(control_server_peer_control_local_definition_requires_designated_opera
         return stub->StartPeer(&ctx, req, &reply).error_code();
     };
     const auto local = local_start();
+    const auto discover = [&](const char* token, const char* run, bool duplicate = false) {
+        grpc::ClientContext ctx;
+        prepare(ctx, token, run);
+        if (duplicate)
+        {
+            ctx.AddMetadata("authorization", std::string("Bearer ") + token);
+        }
+        v1::PreparePeerRequest req;
+        req.set_resolved_path(local.local_definition().resolved_path());
+        req.set_sha256(local.local_definition().sha256());
+        v1::PreparePeerReply reply;
+        const auto status = stub->PreparePeer(&ctx, req, &reply);
+        if (status.ok())
+        {
+            CHECK(reply.selection_id() == "test-selection");
+            CHECK(reply.ports_size() == 1 && reply.ports(0).candidate_buses(0) == "CAN0");
+        }
+        return status.error_code();
+    };
+    CHECK(discover(sdk, "R") == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(discover(kAdmin, "R") == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(discover(kOperator, "previous") == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(discover(kOperator, nullptr) == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(discover(kOperator, "R", true) == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK_EQ(pc->prepares.load(), 0);
+    CHECK(discover(kOperator, "R") == grpc::StatusCode::OK);
+    CHECK_EQ(pc->prepares.load(), 1);
+    CHECK_EQ(pc->start_calls.load(), 0);
     CHECK(start(local, kOperator, "previous") == grpc::StatusCode::FAILED_PRECONDITION);
     CHECK(start(local, kOperator, nullptr) == grpc::StatusCode::PERMISSION_DENIED);
     CHECK(start(local, sdk, "R") == grpc::StatusCode::PERMISSION_DENIED);

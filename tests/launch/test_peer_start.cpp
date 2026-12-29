@@ -3102,8 +3102,29 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK_EQ(describe_calls.load(), before);
         CHECK(!controls->peer_op_busy());
         diag.approved_definition->assignments = {{"CAN0", "CAN0"}};
-        CHECK(submit().status == PeerControlStatus::TimedOut);
+        PeerPreparation options;
+        const auto discover = [&](bool saved) {
+            const auto& version = *diag.approved_definition;
+            return service->prepare_peer(version.resolved_path, version.sha256, saved,
+                                         {.deadline = std::chrono::steady_clock::now() + scaled_timeout(2s)}, options);
+        };
+        CHECK(discover(true).reason == "peer-version-mismatch");
+        CHECK_EQ(describe_calls.load(), before);
+        CHECK(discover(false).peer == "Diag");
+        CHECK(!options.selection_id.empty());
+        CHECK(options.ports.size() == 1 && options.ports.front().executable_port == "CAN0");
+        CHECK(options.ports.front().candidate_buses == std::vector<std::string>{"CAN0"});
+        CHECK(!controls->peer_op_busy());
+        CHECK(occupants->origins().empty());
+        diag.approved_definition->selection_id = options.selection_id;
+        write_text(path, text + "# edited\n");
+        CHECK(submit().reason == "peer-version-mismatch");
+        write_text(path, text);
+        CHECK(submit().reason == "selection-stale");
         CHECK_EQ(describe_calls.load(), before + 1);
+        diag.approved_definition->selection_id.clear();
+        CHECK(submit().status == PeerControlStatus::TimedOut);
+        CHECK_EQ(describe_calls.load(), before + 2);
         auto pending = RunControlsAccess::take_pending_peer_start(*controls);
         CHECK(pending && pending->unregistered_origin && pending->before_spawn);
         CHECK(pending->before_spawn().ok);
@@ -3113,7 +3134,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK(!pending->before_spawn().ok);
         RunControlsAccess::finish_peer_op(*controls);
         CHECK(submit().reason == "peer-version-mismatch");
-        CHECK_EQ(describe_calls.load(), before + 1);
+        CHECK_EQ(describe_calls.load(), before + 2);
         service->detach();
         ops->detach();
         controls->time().detach();

@@ -473,6 +473,20 @@ struct PeerInputValue
     control::Value value{};
 };
 
+struct PreparePeerResult
+{
+    struct Port
+    {
+        std::string executable_port;
+        std::vector<std::string> candidate_buses;
+    };
+    PeerOpStatus status = PeerOpStatus::Ok;
+    std::string peer;
+    std::string selection_id;
+    std::vector<Port> ports;
+    std::string detail;
+};
+
 struct StartPeerRequest
 {
     std::string peer{};
@@ -489,6 +503,7 @@ struct StartPeerRequest
         std::string resolved_path;
         std::string sha256;
         std::vector<Assignment> assignments;
+        std::string selection_id;
     };
     std::optional<LocalDefinition> local_definition{};
 };
@@ -536,6 +551,11 @@ class PeerControl
 {
 public:
     virtual ~PeerControl() = default;
+    [[nodiscard]] virtual PreparePeerResult prepare_peer(const std::string&, const std::string&, bool,
+                                                         const PeerOpContext&)
+    {
+        throw Refused("launcher-unsupported", "local peer preparation is unavailable");
+    }
     [[nodiscard]] virtual StartPeerResult start_peer(const StartPeerRequest& request, const PeerOpContext& ctx) = 0;
     [[nodiscard]] virtual StopPeerResult stop_peer(const StopPeerRequest& request, const PeerOpContext& ctx) = 0;
 };

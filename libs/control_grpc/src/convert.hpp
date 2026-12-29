@@ -917,6 +917,12 @@ inline void to_proto(const control_grpc::CanJ1939MessageDetailResult& in, v1::Ge
     }
 }
 
+inline bool valid_peer_version(const std::string& path, const std::string& sha)
+{
+    return !path.empty() && path.find('\0') == std::string::npos && sha.size() == 64 &&
+           sha.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
 inline bool from_proto(const v1::StartPeerRequest& in, control_grpc::StartPeerRequest& out,
                        std::size_t max_initial_inputs, std::size_t max_string_bytes, std::string* error = nullptr)
 {
@@ -927,9 +933,8 @@ inline bool from_proto(const v1::StartPeerRequest& in, control_grpc::StartPeerRe
         const auto valid_name = [max_string_bytes](const std::string& name) {
             return !name.empty() && name.size() <= max_string_bytes && name.find_first_of("\r\n\0", 0, 3) == std::string::npos;
         };
-        if (!in.peer().empty() || !valid_name(local.peer()) || local.resolved_path().empty() ||
-            local.resolved_path().find('\0') != std::string::npos || local.sha256().size() != 64 ||
-            local.sha256().find_first_not_of("0123456789abcdef") != std::string::npos || local.assignments().empty())
+        if (!in.peer().empty() || !valid_name(local.peer()) || !valid_name(local.selection_id()) ||
+            !valid_peer_version(local.resolved_path(), local.sha256()) || local.assignments().empty())
         {
             if (error != nullptr)
             {
@@ -939,6 +944,7 @@ inline bool from_proto(const v1::StartPeerRequest& in, control_grpc::StartPeerRe
         }
         auto& target = out.local_definition.emplace();
         target.peer = local.peer();
+        target.selection_id = local.selection_id();
         target.resolved_path = local.resolved_path();
         target.sha256 = local.sha256();
         std::set<std::string_view> ports;
