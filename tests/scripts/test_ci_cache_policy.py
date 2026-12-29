@@ -27,6 +27,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci_cache_policy.py"
+sys.path.insert(0, str(SCRIPT.parent))
 
 _SPEC = importlib.util.spec_from_file_location("ci_cache_policy", SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -850,6 +851,80 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertEqual(plan.current_used_bytes, total_bytes)
         self.assertTrue(any("page=2" in u for u in requested_urls))
         self.assertFalse(any("/actions/workflows/" in u for u in requested_urls))
+
+    def test_weekly_coordination_only_when_enabled_and_never_cancels(self) -> None:
+        states = ("queued", "in_progress", "waiting", "requested", "pending")
+        idle = (200, {"total_count": 0, "workflow_runs": []})
+        urls = []
+        responses = {}
+
+        def fake_http(url, token, timeout):
+            urls.append(url)
+            if "/actions/caches?" in url:
+                return 200, {"total_count": 0, "actions_caches": []}
+            if url.endswith("/actions/cache/usage"):
+                return 200, {"active_caches_size_in_bytes": 0, "active_caches_count": 0}
+            state = url.split("&status=")[1].split("&")[0]
+            result = responses.get(state, idle)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "settings.json"
+            settings = json.loads((ROOT / ".github/msys2-ci.json").read_bytes())
+            def plan(**options):
+                urls.clear()
+                return policy.plan_budget(
+                    repo="owner/repo", ref="refs/heads/main", event="push", sha=MAIN_SHA,
+                    token="test", remote_main_sha=MAIN_SHA, now_epoch=NOW_EPOCH,
+                    http_get=fake_http, msys2_config=config, **options,
+                )
+
+            self.assertEqual(plan().reason, "invalid-msys2-config")
+            config.write_text(json.dumps({**settings, "publish_enabled": False}), encoding="utf-8")
+            self.assertTrue(plan().allow_map)
+            self.assertFalse(any("/workflows/" in url for url in urls))
+
+            config.write_text(json.dumps({**settings, "publish_enabled": True}), encoding="utf-8")
+            self.assertTrue(plan().allow_map)
+            endpoint = "https://api.github.com/repos/owner/repo/actions/workflows/msys2-weekly.yml/runs"
+            self.assertCountEqual([u for u in urls if "/workflows/" in u],
+                                  [f"{endpoint}?branch=main&status={state}&per_page=1" for state in states])
+            for state in states:
+                for response in ((200, {"total_count": 1, "workflow_runs": [{"status": state}]}),
+                                 (403, {}), (404, {}), (503, {}), TimeoutError(), (200, {}),
+                                 (200, {"total_count": False, "workflow_runs": []}),
+                                 (200, {"total_count": 0, "workflow_runs": [{"status": state}]})):
+                    with self.subTest(state=state, response=response):
+                        responses[state] = response
+                        blocked = plan()
+                        self.assertEqual((blocked.allow_map, blocked.msys2_allow_map), ({}, {}))
+                        self.assertFalse(any("cancel" in u for u in urls))
+                    responses.clear()
+
+            config.write_text(json.dumps({**settings, "ci_source": "ghcr"}), encoding="utf-8")
+            self.assertEqual(plan().reason, "missing-msys2-env-id")
+            adopted = plan(msys2_env_id="b" * 16)
+            self.assertTrue(adopted.allow_map)
+            self.assertEqual(adopted.msys2_allow_map, {})
+
+    def test_only_adopted_windows_namespace_contributes_to_age_and_exact_hit(self) -> None:
+        preset = "windows-mingw-release"
+        cpp_hash = "d" * 16
+        env_id = "a" * 16
+        caches = [
+            _cache_entry(1, f"ccache-{preset}-legacy-{cpp_hash}", 100, age_days=1),
+            _cache_entry(2, f"ccache-msys2-v2-{preset}-{'b' * 16}-gcc-{cpp_hash}", 200, age_days=2),
+            _cache_entry(3, f"ccache-msys2-v2-{preset}-{env_id}-gcc-old", 300, age_days=3),
+            _cache_entry(4, f"ccache-linux-gcc-debug-gcc-{cpp_hash}", 400, age_days=4),
+        ]
+        plan = policy.compute_budget_plan(caches=caches, usage_bytes=1000, usage_count=4, now_epoch=NOW_EPOCH,
+                                          cpp_hash=cpp_hash, msys2_env_id=env_id)
+        self.assertEqual(plan.current_used_bytes, 1000)
+        self.assertEqual(plan.cache_ages_days[preset], 3)
+        self.assertEqual(plan.skipped_exact_hit, ("linux-gcc-debug",))
+        self.assertFalse(plan.msys2_allow_map)
 
     def test_pagination_drift_duplicate_id_usage_count_and_malformed_payloads(self) -> None:
         items_100 = [_cache_entry(i, f"k-{i}", 1_000_000) for i in range(1, 101)]

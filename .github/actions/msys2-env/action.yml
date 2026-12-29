@@ -34,6 +34,9 @@ inputs:
   save-cache:
     description: Allow legacy environment cache writes on main
     default: 'false'
+  max-cache-bytes:
+    description: Maximum measured MSYS2 upload size allowed by the main cache budget
+    default: '0'
 outputs:
   msys2-key-hash:
     description: Legacy package key
@@ -88,10 +91,32 @@ runs:
         update: true
         cache: false
         install: ${{ inputs.packages }}
-    - if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
+    - name: Clean MSYS2 package cache before saving
+      if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
       shell: msys2 {0}
       run: rm -rf /var/cache/pacman/pkg/*
-    - if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
+    - name: Check MSYS2 cache size budget
+      id: msys2-size-check
+      if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
+      shell: msys2 {0}
+      env:
+        PROFILE_NAME: ${{ inputs.profile }}
+        MSYS2_MAX_BYTES: ${{ inputs.max-cache-bytes }}
+        MSYS2_DIR: ${{ runner.temp }}\msys64
+      run: |
+        out_path=""
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+        summary_path=""
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+        msys2_dir=$(cygpath -m "$MSYS2_DIR")
+        python -S scripts/ci_cache_policy.py check-dir-budget \
+          --label "msys2-$PROFILE_NAME" \
+          --dir "$msys2_dir" \
+          --max-bytes "${MSYS2_MAX_BYTES:-0}" \
+          --github-output "$out_path" \
+          --step-summary "$summary_path"
+    - name: Save MSYS2 environment
+      if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && steps.msys2-size-check.outputs.should_save == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}\msys64

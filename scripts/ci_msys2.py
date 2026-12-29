@@ -212,6 +212,12 @@ def validate_publish_guard(live, live_digest, base_digest, base_sequence, candid
             "candidate does not extend live channel")
 
 
+def runs_idle(response):
+    """Require affirmative evidence of zero runs, including the API's count and list."""
+    return (isinstance(response, dict) and type(response.get("total_count")) is int
+            and response["total_count"] == 0 and response.get("workflow_runs") == [])
+
+
 def check_cache_budget(caches, usage, candidate_bytes, config, **runs_by_state):
     """Accept a single aggregated response or gh api --paginate --slurp pages."""
     try:
@@ -226,9 +232,7 @@ def check_cache_budget(caches, usage, candidate_bytes, config, **runs_by_state):
         require(used == integer(usage["active_caches_size_in_bytes"], 0), "inconsistent usage")
         if config["publish_enabled"]:
             for state in ACTIVE_STATES:
-                runs = runs_by_state.get(state)
-                if (not isinstance(runs, dict) or type(runs.get("total_count")) is not int
-                        or runs["total_count"] != 0 or runs.get("workflow_runs") != []):
+                if not runs_idle(runs_by_state.get(state)):
                     return dict(allow_seed=False, reason="main_ci_busy_or_unknown")
         projected = used + integer(candidate_bytes)
         allowed = projected <= config["cache_limit_bytes"] - config["cache_headroom_bytes"]

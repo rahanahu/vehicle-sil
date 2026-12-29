@@ -65,6 +65,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+import ci_msys2
+
 DEFAULT_BUDGET_BYTES = 10_000_000_000  # Conservative decimal 10 GB
 DEFAULT_SAFETY_MARGIN_BYTES = 200_000_000  # 200 MB headroom
 DEFAULT_MIN_MISSES = 20
@@ -763,6 +765,7 @@ def compute_budget_plan(
     cpp_hash: str = "",
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
+    msys2_env_id: str = "",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
 ) -> BudgetPlan:
@@ -830,7 +833,8 @@ def compute_budget_plan(
             missing_non_ccache.append(name)
 
     remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
-    msys2_urgent, msys2_synced = _inspect_msys2_slots(main_caches, pkg_hashes)
+    # All old entries still count toward usage. Only the adopted pair can be restored.
+    msys2_urgent, msys2_synced = ([], []) if msys2_env_id else _inspect_msys2_slots(main_caches, pkg_hashes)
 
     # ccache candidates:
     #   tier1_ccache: (sort_key, preset, min_required_bytes, hard_cap_bytes)
@@ -843,7 +847,8 @@ def compute_budget_plan(
 
     for idx, preset in enumerate(PRESET_ORDER):
         hard_cap, is_windows = PRESET_SPECS[preset]
-        entries = [c for c in main_caches if str(c["key"]).startswith(f"ccache-{preset}-")]
+        prefix = f"ccache-msys2-v2-{preset}-{msys2_env_id}-" if is_windows and msys2_env_id else f"ccache-{preset}-"
+        entries = [c for c in main_caches if str(c["key"]).startswith(prefix)]
         if entries:
             newest = max(entries, key=lambda e: parse_iso_timestamp(str(e["created_at"])) or 0.0)
             newest_ts = parse_iso_timestamp(str(newest["created_at"])) or 0.0
@@ -947,6 +952,8 @@ def plan_budget(
     cpp_hash: str = "",
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
+    msys2_config: Path = ci_msys2.CONFIG,
+    msys2_env_id: str = "",
     api_base: str = "https://api.github.com",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
@@ -970,6 +977,16 @@ def plan_budget(
         print("ci_cache_policy: warning: missing GITHUB_TOKEN or repository; disabling cache saves", file=sys.stderr)
         return BudgetPlan(reason="missing-token")
 
+    try:
+        config = ci_msys2.read_config(msys2_config)
+    except (OSError, ValueError, KeyError, TypeError):
+        return BudgetPlan(reason="invalid-msys2-config")
+    if config["ci_source"] == "ghcr":
+        if not re.fullmatch(r"[a-f0-9]{16}", msys2_env_id):
+            return BudgetPlan(reason="missing-msys2-env-id")
+    elif msys2_env_id:
+        return BudgetPlan(reason="unexpected-msys2-env-id")
+
     caches, caches_status = fetch_all_caches(api_base=api_base, repo=repo, token=token, timeout_seconds=timeout_seconds, http_get=http_get)
     if caches is None:
         return BudgetPlan(reason=caches_status)
@@ -977,6 +994,17 @@ def plan_budget(
     usage, usage_status = fetch_cache_usage(api_base=api_base, repo=repo, token=token, timeout_seconds=timeout_seconds, http_get=http_get)
     if usage is None:
         return BudgetPlan(reason=usage_status)
+
+    # Do not query a workflow which may not even be registered during initial rollout.
+    if config["publish_enabled"]:
+        runs_url = f"{api_base.rstrip('/')}/repos/{repo}/actions/workflows/msys2-weekly.yml/runs"
+        for state in ci_msys2.ACTIVE_STATES:
+            try:
+                status, payload = http_get(f"{runs_url}?branch=main&status={state}&per_page=1", token, timeout_seconds)
+            except Exception:
+                return BudgetPlan(reason="weekly-api-error")
+            if status != 200 or not ci_msys2.runs_idle(payload):
+                return BudgetPlan(reason="weekly-busy-or-unknown")
 
     return compute_budget_plan(
         caches=caches,
@@ -986,6 +1014,7 @@ def plan_budget(
         cpp_hash=cpp_hash,
         run_number=run_number,
         msys2_pkg_hashes=msys2_pkg_hashes,
+        msys2_env_id=msys2_env_id,
         budget_bytes=budget_bytes,
         safety_margin_bytes=safety_margin_bytes,
     )
@@ -1161,6 +1190,8 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         cpp_hash=args.cpp_hash,
         run_number=args.run_number,
         msys2_pkg_hashes=args.msys2_pkg_hashes,
+        msys2_config=args.msys2_config,
+        msys2_env_id=args.msys2_env_id,
         api_base=args.api_base,
         budget_bytes=args.budget_bytes,
         safety_margin_bytes=args.safety_margin_bytes,
@@ -1332,6 +1363,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Current C++ build input hash (demote exact-hit presets to Tier 3 behind Tier 2 with Weyl leader rotation)",
     )
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
+    p_plan.add_argument("--msys2-config", type=Path, default=ci_msys2.CONFIG, help="MSYS2 channel settings")
+    p_plan.add_argument("--msys2-env-id", default="", help="Adopted GHCR pair ID, empty in legacy cache mode")
     p_plan.add_argument(
         "--msys2-pkg-hashes",
         type=parse_msys2_pkg_hashes,

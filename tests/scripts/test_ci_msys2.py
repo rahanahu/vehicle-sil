@@ -16,6 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+import ci_cache_policy as policy
 import ci_msys2 as ci
 
 WORKFLOW = (ROOT / ".github/workflows/msys2-weekly.yml").read_text(encoding="utf-8")
@@ -200,6 +201,32 @@ class OfflineTests(unittest.TestCase):
         self.write("usage", b"{")
         self.assertFalse(self.cli(*args)["allow_seed"])
 
+    def test_either_observer_can_stop_overlapping_compiler_cache_uploads(self):
+        config = {**self.config, "publish_enabled": True}
+        settings = self.write("enabled.json", config)
+        idle = {"total_count": 0, "workflow_runs": []}
+        busy = {"total_count": 1, "workflow_runs": [{"status": "in_progress"}]}
+        pages = {"total_count": 0, "actions_caches": []}
+        usage = {"active_caches_count": 0, "active_caches_size_in_bytes": 0}
+        for main_sees_weekly, weekly_sees_main in ((True, False), (False, True), (True, True), (False, False)):
+            def get(url, token, timeout):
+                if "/actions/caches?" in url:
+                    return 200, pages
+                if url.endswith("/actions/cache/usage"):
+                    return 200, usage
+                return 200, busy if main_sees_weekly and "status=in_progress" in url else idle
+
+            main = policy.plan_budget(repo="owner/repo", ref="refs/heads/main", event="push", sha="a" * 40,
+                                      remote_main_sha="a" * 40, token="dummy", http_get=get, msys2_config=settings)
+            observed = dict.fromkeys(ci.ACTIVE_STATES, idle)
+            if weekly_sees_main:
+                observed["in_progress"] = busy
+            weekly = ci.check_cache_budget(pages, usage, 1_600_000_000, config, **observed)
+            self.assertEqual(bool(main.allow_map), not main_sees_weekly)
+            self.assertEqual(weekly["allow_seed"], not weekly_sees_main)
+            # Both saves remain possible only when neither observer sees the other workflow.
+            self.assertEqual(bool(main.allow_map) and weekly["allow_seed"], not (main_sees_weekly or weekly_sees_main))
+
     def test_guard_rejects_invalid_pair_stale_rerun_and_conflicting_candidate(self):
         first = ci.build_channel_manifest(None, "", PAIR, 1, run(10), 3, bootstrap=True)
         second = ci.build_channel_manifest(first, D1, PAIR, 2, run(11), 3)
@@ -316,6 +343,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("\npermissions:\n  contents: read\nconcurrency:\n  group: msys2-weekly-main\n"
                       "  cancel-in-progress: false", WORKFLOW)
         self.assertNotIn("actions: write", WORKFLOW)
+        self.assertNotIn("gh run cancel", WORKFLOW)
+        self.assertNotIn("/cancel", WORKFLOW)
+        self.assertIn("total=$((total + bytes))", self.job("seed"))
+        self.assertIn('bytes=$(stat -c%s "$dir/ccache.tar.zst")', self.job("seed"))
         self.assertEqual(WORKFLOW.count("packages: write"), 1)
         self.assertNotIn("      packages:", self.job("resolve"))
         self.assertIn("github.event_name != 'schedule' || needs.resolve.outputs.schedule_enabled == 'true'",

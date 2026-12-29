@@ -202,8 +202,10 @@ jobs:
           python3 -S scripts/ci_msys2.py compare-channel "${args[@]}" --release-packages-hash "$rh" --control-packages-hash "$ch"
       - id: cpp-hash
         run: |
+          # Explicit version marker for workflow-level C++ build flags or cache layout: bump only
+          # when those build inputs change so unrelated ci.yml edits do not rotate all 9 ccache keys.
+          cache_epoch="cpp-build-input-v1"
           trees=$(git rev-parse \
-            HEAD:.github/workflows/ci.yml \
             HEAD:CMakeLists.txt \
             HEAD:CMakePresets.json \
             HEAD:.gitmodules \
@@ -214,10 +216,11 @@ jobs:
             HEAD:libs \
             HEAD:tools \
             HEAD:bridges \
-            HEAD:tests \
             HEAD:examples \
             HEAD:template)
-          hash=$(printf '%s\n' "$trees" | sha256sum | cut -c1-16)
+          test_trees=$(git ls-tree HEAD:tests | awk -F'\t' '$2 != "scripts" { split($1, m, " "); print m[3] " " $2 }' | LC_ALL=C sort)
+          test -n "$test_trees"
+          hash=$(printf '%s\n%s\n%s\n' "$cache_epoch" "$trees" "$test_trees" | sha256sum | cut -c1-16)
           test -n "$hash"
           echo "hash=$hash" | tee -a "$GITHUB_OUTPUT"
 
