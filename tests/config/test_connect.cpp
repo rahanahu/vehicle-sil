@@ -106,6 +106,11 @@ TEST_CASE(a_target_reads_a_backend_only_where_the_table_has_the_word)
     check_text(read(NetworkKind::Ethernet, "Ethernet 2", Os::Windows), "npcap|Ethernet 2");
     check_text(read(NetworkKind::Can, "can0"), "socketcan|can0");
     check_text(read(NetworkKind::Can, "vcan0"), "socketcan|vcan0");
+    for (const std::string selector : {"npcap:vcan0", "packet:vcan0", "tap:vcan0", "eth0:1", "TAP:x", "pcap:x"})
+    {
+        check_text(read(NetworkKind::Can, selector), "socketcan|" + selector);
+        CHECK(!target_problem(NetworkKind::Can, selector, Os::Linux));
+    }
     check_text(read(NetworkKind::Can, "virtual:1"), "xl|virtual:1");
     check_text(read(NetworkKind::Can, "physical:2"), "xl|physical:2");
     check_text(read(NetworkKind::Can, "virtual:0"), "socketcan|virtual:0");

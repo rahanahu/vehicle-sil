@@ -1078,9 +1078,18 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
                                  (target.reason.empty() ? std::string("the bridge cannot use it") : target.reason) +
                                  "): choose a usable target from the list, or " + fix_source);
     }
-    return requested_bad(request, from_request_file, "target-not-listed",
-                         request.target + " is not in the list of " + entry->tool + " (" + entry->backend + ") for " +
-                             request.network + ": choose a target from the list, or " + fix_source);
+    std::string reason = request.target + " is not in the list of " + entry->tool + " (" + entry->backend + ") for " +
+                         request.network + ": choose a target from the list, or " + fix_source;
+    // A prefix of another kind belongs to the selector. Explain it only after the literal lookup failed.
+    const auto colon = wanted.selector.find(':');
+    if (wanted.backend == "socketcan" && colon != std::string_view::npos &&
+        config::find_backend(NetworkKind::Ethernet, wanted.selector.substr(0, colon)))
+    {
+        reason += ". '" + std::string(wanted.selector.substr(0, colon + 1)) +
+                  "' is an Ethernet backend prefix. On CAN it is part of the interface name. "
+                  "For SocketCAN, give the interface name alone or socketcan:<interface>";
+    }
+    return requested_bad(request, from_request_file, "target-not-listed", std::move(reason));
 }
 
 } // namespace

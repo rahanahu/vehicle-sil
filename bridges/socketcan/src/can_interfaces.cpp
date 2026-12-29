@@ -176,6 +176,23 @@ std::string bitrate_text(const CanInterfaceInfo& info)
     return info.bitrate ? std::to_string(*info.bitrate) + " bit/s" : "no bit rate set";
 }
 
+std::string bring_up_command(const CanInterfaceInfo& info)
+{
+    // A kernel interface name can contain shell metacharacters.
+    std::string name = info.name;
+    if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos)
+    {
+        name = "'";
+        for (char c : info.name)
+        {
+            name += c == '\'' ? "'\\''" : std::string(1, c);
+        }
+        name += "'";
+    }
+    const std::string set = "sudo ip link set " + name;
+    return (info.is_virtual() || info.bitrate ? "" : set + " type can bitrate <bit/s> && ") + set + " up";
+}
+
 std::string peers_text(const InterfaceInUse& in_use, const CanInterfaceInfo& info, bridge_runtime::DevicePeers& peers)
 {
     peers = in_use ? in_use(info) : bridge_runtime::DevicePeers{};
@@ -304,9 +321,7 @@ InterfaceCheck check_interface(const CanInterfaceInfo& info, std::optional<std::
     }
     if (!info.up)
     {
-        check.failure = "interface " + name + " is down. Bring it up, then start again: " +
-                        (info.is_virtual() || info.bitrate ? std::string("sudo ip link set ") + name + " up"
-                                                           : "sudo ip link set " + name + " type can bitrate <bit/s> && sudo ip link set " + name + " up");
+        check.failure = "interface " + name + " is down. Bring it up, then start again: " + bring_up_command(info);
         return check;
     }
     if (!info.is_virtual() && info.restart_ms && *info.restart_ms == 0)
@@ -333,6 +348,12 @@ std::string missing_interface_message(std::string_view name, const std::vector<C
             text += " " + info.name;
         }
         text += " (--list-targets tells more)";
+    }
+    if (name.starts_with("npcap:") || name.starts_with("packet:") || name.starts_with("tap:"))
+    {
+        text += ". '" + std::string(name.substr(0, name.find(':') + 1)) +
+                "' is an Ethernet backend prefix. SocketCAN takes the whole name literally. "
+                "Give --interface the CAN interface name alone, for example vcan0 (with --connect, vcan0 or socketcan:vcan0)";
     }
     return text;
 }
@@ -431,6 +452,13 @@ std::string interfaces_json(const std::vector<CanInterfaceInfo>& interfaces, con
     }
     w.end_array();
     w.begin_array("notes");
+    for (const auto& info : interfaces)
+    {
+        if (!info.up)
+        {
+            w.string("", "interface " + info.name + " is down. Bring it up before starting the bridge: " + bring_up_command(info));
+        }
+    }
     w.end_array();
     w.null("error");
     w.end_object();

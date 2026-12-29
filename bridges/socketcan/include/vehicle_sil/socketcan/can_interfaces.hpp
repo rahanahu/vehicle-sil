@@ -97,7 +97,8 @@ using InterfaceInUse = std::function<bridge_runtime::DevicePeers(const CanInterf
 
 /// --list-targets --json, for programs (vehicle_sil_launch, the GUI): one target per interface,
 /// "value" the interface name, "usable" true also for an interface that is down ("detail" says
-/// down), "in_use", "in_use_by" and "in_use_count" as the lists of the other bridges have them, and
+/// down and "notes" says how to bring it up before starting the bridge),
+/// "in_use", "in_use_by" and "in_use_count" as the lists of the other bridges have them, and
 /// "can": {"kind", "up", "bitrate", "state", "restart_ms"}. Ends with a newline.
 [[nodiscard]] std::string interfaces_json(const std::vector<CanInterfaceInfo>& interfaces, const InterfaceInUse& in_use = {});
 

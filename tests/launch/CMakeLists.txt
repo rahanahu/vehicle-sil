@@ -3,6 +3,11 @@
 if(NOT TARGET vehicle_sil::launch)
   return()
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Exercise the bridge's actual target JSON through the launcher without opening a device.
+  set(_socketcan_connections_source test_socketcan_connections.cpp)
+  set(_socketcan_connections_lib vehicle_sil::socketcan_bridge_core)
+endif()
 vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
   PREFIX launch LABELS unit launch TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
   RUN_SERIAL "^check_parallel_live_processes_run_faster_than_serial$"
@@ -37,6 +42,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_config_executables.cpp
     test_connect_tool.cpp
     test_connections.cpp
+    ${_socketcan_connections_source}
     test_control_metrics.cpp
     test_event_stream.cpp
     test_events.cpp
@@ -63,6 +69,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
        vehicle_sil_launch_cli # pure CLI spec and request building of tools/launch (test_cli_*.cpp)
        vehicle_sil::signal # the shapes of a scenario's timeline (test_scenario_timeline.cpp)
        vehicle_sil::j1939 # the networks that the check's reports show (test_check_reports.cpp)
+       ${_socketcan_connections_lib}
        rapidyaml) # parsing schema/*.json in test_shared_values.cpp
 # Standalone standard SIL Kit dual-bus test fixture (zero vehicle_sil headers or libs).
 add_executable(standard_silkit_dual_bus_peer standard_silkit_dual_bus_peer/main.cpp)
