@@ -317,7 +317,9 @@ TEST_CASE(control_server_allows_and_audits_every_rpc_by_role)
                 ++refused_on_server;
             }
             const bool audited = server->lines() > before;
-            const bool want_allowed = may(c, rule.need);
+            // This fixture designates no GUI operator. Preparation requires one even on
+            // an otherwise unauthenticated server. The positive case uses a run-bound stub.
+            const bool want_allowed = may(c, rule.need) && !method.ends_with("/PreparePeer");
             const bool want_audited = !want_allowed || rule.audited;
             if (allowed != want_allowed || audited != want_audited)
             {
