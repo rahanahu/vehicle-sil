@@ -322,6 +322,44 @@ describe('PR 5b U1 write elements', () => {
     await settle();
   });
 
+  it('keeps the old slider position out of the replacement until its first sample', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const slider = await mountPart('vsil-slider', rig.front, { variable: 'Engine.e.throttle' });
+    await rig.pushValues({ Engine: { 'e.throttle': 81 } });
+    const input = slider.querySelector('input')!;
+    expect(input.value).toBe('81');
+    input.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1 }));
+    input.value = '68';
+    input.dispatchEvent(new Event('input'));
+    const next = { incarnation: 'inc-2', connection_id: 4 };
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([{ ...DEFAULT_PEERS[0], ...next }]),
+    });
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }));
+    input.dispatchEvent(new Event('change'));
+    expect(input.hidden).toBe(true);
+    expect(input.disabled).toBe(true);
+    input.dispatchEvent(new Event('change'));
+    rig.http.expectNone('api/write');
+
+    await rig.pushValues({ Engine: { 'e.throttle': 12 } }, 200);
+    expect(input.hidden).toBe(false);
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe('12');
+    input.value = '13';
+    input.dispatchEvent(new Event('change'));
+    const req = rig.http.expectOne('api/write');
+    expect(req.request.body).toMatchObject({
+      writes: { Engine: { 'e.throttle': 13 } },
+      targets: { Engine: next },
+    });
+    req.flush({ run_id: '1', operation: 1 });
+    await settle();
+  });
+
   it('<vsil-number> discards draft on run/instance switch and preserves pin across submit blur', async () => {
     vi.useFakeTimers();
     const rig = await openRig();

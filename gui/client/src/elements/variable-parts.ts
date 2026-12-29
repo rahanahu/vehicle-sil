@@ -856,8 +856,16 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
     root.append(input, ' ', output);
 
     let knobLocked = false;
+    let hadPosition = false;
     const syncDisplay = (v: VariableView, locked: boolean, ranged: boolean): void => {
       knobLocked = locked;
+      // A native range has no empty value. While waiting for the new ECU, its
+      // last thumb position must not be read aloud or used by the arrow keys.
+      const hasValue = typeof (ctx.manualPending() ?? v.display_value) === 'number';
+      if (hasValue) hadPosition = true;
+      if (hadPosition && !hasValue && v.condition.kind === 'waiting') input.hidden = true;
+      else if (hasValue && !locked) input.hidden = false;
+      if (input.hidden) input.disabled = true;
       if (!ranged && v.can_write && !v.problem) {
         note.textContent = 'this variable has no range to set';
         note.hidden = this.isReasonSuppressed('no-range', false);
@@ -882,7 +890,7 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
     Object.defineProperty(bindOpts, BIND_RANGE_INTERNAL_SYMBOL, {
       value: {
         initiator,
-        alive,
+        alive: () => alive() && !input.hidden,
         attrMin,
         attrMax,
         attrStep,

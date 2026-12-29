@@ -265,6 +265,17 @@ describe('<vsil-peer-controls>', () => {
     expect(btn.disabled).toBe(true);
     expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Starting…');
 
+    // Presentation changes must not recreate the tracker or drop the original event.
+    const onResult = vi.fn();
+    el.addEventListener('vsil-peer-result', onResult);
+    el.labelStart = 'Launch';
+    await settle();
+    expect(el.querySelector('button.vsil-peer-toggle')).toBe(btn);
+    expect(btn.textContent).toBe('Launch');
+    expect(btn.disabled).toBe(true);
+    btn.click();
+    expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+
     // Early HTTP 200 before WS peer connects re-enables the button immediately (0 auto-retries).
     startDef.resolve({
       instance: 'inst-1',
@@ -277,6 +288,7 @@ describe('<vsil-peer-controls>', () => {
     expect(btn.disabled).toBe(false);
     expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Stopped');
     expect(front.spies.startPeer).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledTimes(1);
 
     // One manual re-click before WS update is allowed and surfaces server refusal without auto-retry.
     front.spies.startPeer.mockRejectedValueOnce(
@@ -320,6 +332,14 @@ describe('<vsil-peer-controls>', () => {
     });
     expect(btn.disabled).toBe(true);
     expect(el.querySelector('.vsil-peer-state')!.textContent).toBe('Stopping…');
+    el.labelStop = 'Halt';
+    el.quiet = 'connection-mismatch';
+    await settle();
+    expect(el.querySelector('button.vsil-peer-toggle')).toBe(btn);
+    expect(btn.textContent).toBe('Halt');
+    expect(btn.disabled).toBe(true);
+    btn.click();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
     stopDef.resolve({
       instance: 'inst-1',
       run_id: '1',

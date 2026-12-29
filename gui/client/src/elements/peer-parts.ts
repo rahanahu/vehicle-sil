@@ -174,6 +174,18 @@ function phaseStatusText(connected: boolean, phase: PeerOpPhase): string {
 export class VsilPeerControlsElement extends Part {
   static override observedAttributes = ['peer', 'label-start', 'label-stop', 'quiet'];
 
+  #render: (() => void) | undefined;
+
+  override attributeChangedCallback(
+    name: string,
+    before: string | null,
+    after: string | null,
+  ): void {
+    // A label or quiet-mode change must not dispose an in-flight operation.
+    if (name === 'peer') super.attributeChangedCallback(name, before, after);
+    else if (before !== after) this.#render?.();
+  }
+
   get peer(): string {
     return this.getAttribute('peer') ?? '';
   }
@@ -693,6 +705,10 @@ export class VsilPeerControlsElement extends Part {
       pinTracker.notify();
     };
 
+    this.#render = render;
+    this.own(() => {
+      this.#render = undefined;
+    });
     this.own(watch(client.status, render));
     this.own(watch(client.controls, render));
     this.own(watch(client.scenario, render));
