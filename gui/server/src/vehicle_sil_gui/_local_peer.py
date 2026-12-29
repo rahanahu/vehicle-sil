@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from vehicle_sil_control.protocol import validate_peer_name
 from vehicle_sil_control.yaml_contract import YamlContractError, parse_yaml
 
-from .config_service import ConfigService, ConfigVersion, _canonical_inputs_path
+from .config_service import ConfigService, ConfigVersion, canonical_inputs_path
 from .control import GrpcSource
 from .refusal import Refused
 from .runtime_handle import ServeRunHandle
@@ -73,7 +73,7 @@ def build_local_peer_start(
     except (TypeError, ValueError) as exc:
         raise Refused(400, "invalid-field", str(exc), {"mutated": False}) from None
     return source.build_local_peer_start_request(
-        resolved_path=_canonical_inputs_path(approved.resolved_path),
+        resolved_path=canonical_inputs_path(approved.resolved_path),
         sha256=approved.sha256,
         selection_id=selection_id,
         peer=validated_peer,
@@ -147,7 +147,7 @@ async def start_local_peer(
 
 
 def _origin(version: ConfigVersion) -> str:
-    return _canonical_inputs_path(version.resolved_path)
+    return canonical_inputs_path(version.resolved_path)
 
 
 def _receipt(version: ConfigVersion) -> str:
@@ -160,7 +160,7 @@ def _candidates(configs: ConfigService, saved_origins: set[str]) -> list[ConfigV
     files, _ = configs.root.list()
     versions = []
     for entry in files:
-        version = configs._read_version_sync(entry["path"])
+        version = configs.read_version_sync(entry["path"])
         if version is None or _origin(version) in saved_origins:
             continue
         inside = version.resolved_path.relative_to(configs.root.root)

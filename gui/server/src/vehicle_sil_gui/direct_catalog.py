@@ -12,7 +12,7 @@ import secrets
 from typing import Callable
 
 from . import process
-from .config_service import ConfigService, ConfigVersion, _canonical_inputs_path
+from .config_service import ConfigService, ConfigVersion, canonical_inputs_path
 from .direct_xl import DirectXlOwner, DirectXlRow
 from .paths import PathRejected
 from .refusal import Refused
@@ -58,7 +58,7 @@ class DirectCatalog:
         self.prepared: OrderedDict[str, Prepared] = OrderedDict()
 
     def _snapshot(self, row: Registration) -> Candidate:
-        definition = self.configs._read_version_sync(row.file)
+        definition = self.configs.read_version_sync(row.file)
         if not definition:
             raise stale()
         try:
@@ -114,7 +114,7 @@ class DirectCatalog:
             sil_hash = await asyncio.to_thread(digest)
             self._check(candidate)
             command = [*self.configs.launcher.prefix, "--describe-direct-xl-v1",
-                       _canonical_inputs_path(definition.resolved_path), definition.sha256,
+                       canonical_inputs_path(definition.resolved_path), definition.sha256,
                        str(row.sil), sil_hash, str(candidate.cwd)]
             code, stdout, _ = await process.run_to_end(command, cwd=candidate.cwd, timeout_s=15,
                                                       max_output=65536, track=self.configs.checks)
@@ -128,7 +128,7 @@ class DirectCatalog:
             raise Refused(504, "check-timeout", "direct diagnostic discovery timed out") from None
         except (OSError, ValueError, RecursionError):
             raise stale() from None
-        peer = DirectXlRow(answer["peer"], _canonical_inputs_path(definition.resolved_path), definition.sha256)
+        peer = DirectXlRow(answer["peer"], canonical_inputs_path(definition.resolved_path), definition.sha256)
         return resolve_xl_pair(peer, sil=row.sil, features=[answer["feature"]],
                                pairs=[(row.sil, row.direct)], bridge=row.bridge)
 
@@ -175,7 +175,7 @@ class DirectCatalog:
             # bridge was enumerating. Use the launcher's resolver one last time.
             definition = candidate.definition
             command = [*self.configs.launcher.prefix, "--verify-direct-xl-v1",
-                       _canonical_inputs_path(definition.resolved_path), definition.sha256,
+                       canonical_inputs_path(definition.resolved_path), definition.sha256,
                        str(pair.sil), str(candidate.cwd)]
             code, stdout, _ = await process.run_to_end(command, cwd=candidate.cwd, timeout_s=5,
                                                       max_output=128, track=self.configs.checks)
