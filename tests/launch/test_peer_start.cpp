@@ -3242,7 +3242,17 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
                         gate_cv.wait(lock, [&] { return release_describe; });
                     }
                 }
-                return fast_describe(p, e, a);
+                std::optional<DescribeRun> out = fast_describe(p, e, a);
+                if (out)
+                {
+                    constexpr std::string_view kDiagName = "\"name\":\"Diag\"";
+                    const auto pos = out->standard_output.find(kDiagName);
+                    if (pos != std::string::npos)
+                    {
+                        out->standard_output.replace(pos, kDiagName.size(), "\"name\":\"" + p.name + "\"");
+                    }
+                }
+                return out;
             };
             auto gated_service = make_launch_peer_control_ops(vehicle, *controls, occupants, gated_opts);
 
