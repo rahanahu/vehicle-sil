@@ -1,0 +1,171 @@
+name: Prepare Windows MSYS2
+description: Restore the legacy cache or a verified, digest-pinned UCRT64 archive
+inputs:
+  profile:
+    description: release or control
+    required: true
+  source:
+    description: cache, ghcr or archive
+    required: true
+  packages:
+    description: Configured package list for the legacy cache
+    default: ''
+  runner-image-version:
+    description: Runner image version for the legacy cache
+    default: unknown
+  oci-ref:
+    description: Immutable registry reference for ghcr
+    default: ''
+  archive-path:
+    description: Local archive for validation
+    default: ''
+  expected-archive-sha256:
+    description: Trusted archive hash
+    default: ''
+  expected-packages-hash:
+    description: Trusted inventory hash
+    default: ''
+  recipe-version:
+    description: Recipe from the adopted manifest or candidate
+    default: ''
+  env-id:
+    description: Combined namespace computed from both archives before the build
+    default: ''
+  save-cache:
+    description: Allow legacy environment cache writes on main
+    default: 'false'
+outputs:
+  msys2-key-hash:
+    description: Legacy package key
+    value: ${{ steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}
+  cache-hit:
+    description: Exact legacy cache hit
+    value: ${{ steps.restore.outputs.cache-hit || 'false' }}
+  env-id:
+    description: Pair namespace or legacy package key
+    value: ${{ inputs.env-id || steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}
+  packages-hash:
+    description: Verified pacman inventory for pinned environments
+    value: ${{ steps.inventory.outputs.packages_hash }}
+runs:
+  using: composite
+  steps:
+    - id: config
+      shell: pwsh
+      env:
+        SOURCE: ${{ inputs.source }}
+        PROFILE_NAME: ${{ inputs.profile }}
+        PACKAGES: ${{ inputs.packages }}
+        ENV_ID: ${{ inputs.env-id }}
+        RECIPE: ${{ inputs.recipe-version }}
+        ARCHIVE_SHA: ${{ inputs.expected-archive-sha256 }}
+        INVENTORY_SHA: ${{ inputs.expected-packages-hash }}
+        OCI_REF: ${{ inputs.oci-ref }}
+      run: |
+        $config = python -S scripts/ci_msys2.py read-config | ConvertFrom-Json
+        if ($LASTEXITCODE -or $env:PROFILE_NAME -cnotin 'release','control') { throw 'Invalid MSYS2 profile' }
+        if ($env:SOURCE -ceq 'cache') {
+          $expected = $config.($env:PROFILE_NAME + '_packages')
+          if (($env:PACKAGES.Trim() -split '\s+' -join ' ') -cne $expected) { throw 'Package list differs from config' }
+        } elseif ($env:SOURCE -cin 'archive','ghcr') {
+          if ($env:ENV_ID -cnotmatch '^[a-f0-9]{16}$' -or $env:RECIPE -notmatch '^[1-9][0-9]*$' -or
+              $env:ARCHIVE_SHA -cnotmatch '^[a-f0-9]{64}$' -or $env:INVENTORY_SHA -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'Missing or invalid pinned MSYS2 metadata'
+          }
+          $pattern = '^' + [regex]::Escape($config.registry) + '@sha256:[a-f0-9]{64}$'
+          if ($env:SOURCE -ceq 'ghcr' -and $env:OCI_REF -cnotmatch $pattern) { throw 'Expected immutable GHCR digest' }
+        } else { throw 'Unknown MSYS2 source' }
+    - id: restore
+      if: inputs.source == 'cache'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}\msys64
+        key: msys64-ucrt64-v1-${{ inputs.runner-image-version }}-${{ steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}
+    - if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true'
+      uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+      with:
+        msystem: UCRT64
+        update: true
+        cache: false
+        install: ${{ inputs.packages }}
+    - if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
+      shell: msys2 {0}
+      run: rm -rf /var/cache/pacman/pkg/*
+    - if: inputs.source == 'cache' && steps.restore.outputs.cache-hit != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}\msys64
+        key: ${{ steps.restore.outputs.cache-primary-key }}
+    - if: inputs.source == 'ghcr'
+      uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+    - if: inputs.source == 'ghcr'
+      id: pull
+      shell: pwsh
+      env:
+        OCI_REF: ${{ inputs.oci-ref }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        foreach ($attempt in 1..3) {
+          $dest = Join-Path $env:RUNNER_TEMP "pinned-$attempt"
+          if ($attempt -gt 1 -and $env:GH_TOKEN) {
+            $env:GH_TOKEN | oras pull -o $dest --username $env:GITHUB_ACTOR --password-stdin $env:OCI_REF
+          } else {
+            oras pull -o $dest $env:OCI_REF
+          }
+          if ($LASTEXITCODE -eq 0) {
+            "path=$dest\msys64.tar.zst" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Start-Sleep -Seconds (2 * $attempt)
+        }
+        throw "Cannot pull $env:OCI_REF. Check GHCR availability and package read permission."
+    - name: Verify before extracting into a clean directory
+      if: inputs.source != 'cache'
+      shell: pwsh
+      env:
+        ARCHIVE: ${{ steps.pull.outputs.path || inputs.archive-path }}
+        EXPECTED: ${{ inputs.expected-archive-sha256 }}
+      run: |
+        if (Test-Path "$env:RUNNER_TEMP\msys64") { throw 'MSYS2 destination already exists' }
+        python -S scripts/ci_msys2.py verify-archive --archive $env:ARCHIVE --expected-sha256 $env:EXPECTED
+        if ($LASTEXITCODE) { throw 'Invalid MSYS2 archive' }
+    - name: Extract with the same tar used to prepare the archive
+      if: inputs.source != 'cache'
+      shell: bash
+      env:
+        ARCHIVE: ${{ steps.pull.outputs.path || inputs.archive-path }}
+      run: |
+        set -euo pipefail
+        dest=$(cygpath -u "$RUNNER_TEMP")
+        tar --zstd -xf "$(cygpath -u "$ARCHIVE")" -C "$dest"
+        mkdir -p "$dest/msys64/home" "$dest/msys64/tmp" "$dest/msys64/var/tmp"
+    - name: Configure restored MSYS2 shell
+      if: inputs.source != 'cache' || steps.restore.outputs.cache-hit == 'true'
+      shell: pwsh
+      run: |
+        $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
+        $wrapDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+        New-Item -ItemType Directory -Force -Path $wrapDir | Out-Null
+        $cmd = @(
+          '@echo off',
+          'setlocal',
+          'IF NOT DEFINED MSYSTEM set MSYSTEM=UCRT64',
+          'IF NOT DEFINED MSYS2_PATH_TYPE set MSYS2_PATH_TYPE=minimal',
+          'set CHERE_INVOKING=1',
+          "$msysRoot\usr\bin\bash.exe -leo pipefail %*"
+        ) -join "`r`n"
+        Set-Content -Path (Join-Path $wrapDir 'msys2.cmd') -Value ($cmd + "`r`n") -Encoding Ascii -NoNewline
+        $wrapDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        'MSYSTEM=UCRT64' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    - name: Check restored inventory
+      id: inventory
+      if: inputs.source != 'cache'
+      shell: msys2 {0}
+      env:
+        PROFILE_NAME: ${{ inputs.profile }}
+        RECIPE: ${{ inputs.recipe-version }}
+        EXPECTED: ${{ inputs.expected-packages-hash }}
+      run: |
+        pacman -Q > installed.txt
+        python -S scripts/ci_msys2.py normalize-packages --input installed.txt --profile "$PROFILE_NAME" \
+          --recipe-version "$RECIPE" --expected-packages-hash "$EXPECTED"
