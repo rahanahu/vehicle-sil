@@ -6,8 +6,10 @@
 
 #include "test_harness.hpp"
 
+#include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/process/paths.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 
@@ -1105,5 +1107,203 @@ TEST_CASE(plan_run_autonomous_batch_start_external_can_matrix)
         Given g = make_can_run({"CAN1"}, {});
         g.report.time_lock.locked = true;
         CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+}
+
+TEST_CASE(plan_common_recording_can_output_and_limit_fields_parity)
+{
+    using namespace std::chrono_literals;
+
+    const vehicle_sil::ControlOffer good_control{"silkit", static_cast<int>(vehicle_sil::control::wire::kVersion),
+                                                 static_cast<int>(vehicle_sil::control::wire::kRevision)};
+    const std::vector<std::string> expected_cans{"CAN_Z", "CAN_A", "CAN_M"};
+
+    auto make_mixed_networks = []() {
+        std::vector<NetworkConfig> nets;
+        auto add = [&](std::string name, vehicle_sil::NetworkKind kind, bool valid) {
+            NetworkConfig net;
+            net.name = std::move(name);
+            net.kind = kind;
+            net.valid = valid;
+            nets.push_back(std::move(net));
+        };
+        add("CAN_Z", vehicle_sil::NetworkKind::Can, true);
+        add("ETH_1", vehicle_sil::NetworkKind::Ethernet, true);
+        add("CAN_BAD", vehicle_sil::NetworkKind::Can, false);
+        add("LIN_1", vehicle_sil::NetworkKind::Lin, true);
+        add("CAN_A", vehicle_sil::NetworkKind::Can, true);
+        add("LIN_BAD", vehicle_sil::NetworkKind::Lin, false);
+        add("CAN_M", vehicle_sil::NetworkKind::Can, true);
+        return nets;
+    };
+
+    auto make_normal = [&]() {
+        Given g = checked({10000, 10000});
+        g.report.config->networks = make_mixed_networks();
+        for (auto& res : g.report.participants)
+        {
+            res.ecu->description.control = good_control;
+            res.ecu->description.features.push_back(
+                std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+            res.ecu->description.features.push_back(
+                std::string(vehicle_sil::ecu_executable::kFeatureSampleEveryStep));
+        }
+        return g;
+    };
+
+    auto make_individual = [&]() {
+        IndividualInitialStartInput in;
+        in.file = "vehicle.yaml";
+        in.participant_base = "base";
+        in.working_directory = "base";
+        in.fixed_config.networks = make_mixed_networks();
+
+        ParticipantConfig active;
+        active.name = "Ecu0";
+        active.enabled = true;
+        active.required = true;
+        in.fixed_config.participants.push_back(active);
+
+        ParticipantConfig standby;
+        standby.name = "Ecu1";
+        standby.enabled = true;
+        standby.required = false;
+        in.fixed_config.participants.push_back(standby);
+
+        in.effective_participant = active;
+        in.result.status = ParticipantStatus::Described;
+        in.result.ecu.emplace();
+        in.result.ecu->description.name = "Ecu0";
+        in.result.ecu->description.step = 10ms;
+        in.result.ecu->description.control = good_control;
+        in.result.ecu->description.features.push_back(
+            std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+        in.result.ecu->description.features.push_back(
+            std::string(vehicle_sil::ecu_executable::kFeatureSampleEveryStep));
+        in.initial_timing.time_step_ms = 10;
+        return in;
+    };
+
+    // 1. Default can_max_bytes (0 -> kDefaultCanMaxBytes), mixed network filtering/order,
+    //    empty paths, default limits, and all recording/sample flags off on both entry points.
+    {
+        const RunChoices defaults;
+        const RunLimits default_limits;
+        const RunPlan normal = plan_run(make_normal().report, nullptr, "base", defaults, default_limits, false);
+        const RunPlan individual = plan_individual_initial_run(make_individual(), defaults, default_limits, false);
+
+        for (const RunPlan* plan : {&normal, &individual})
+        {
+            CHECK_EQ(plan->can_max_bytes, vehicle_sil::can_log::kDefaultCanMaxBytes);
+            CHECK(plan->can_networks == expected_cans);
+            CHECK(plan->recorded_variables.empty());
+            CHECK(!plan->record_after_fail.has_value());
+            CHECK(!plan->record_events);
+            CHECK(!plan->record_can);
+            CHECK(!plan->allow_scenarios);
+            CHECK(!plan->sample_every_step_all);
+            CHECK(!plan->live_can);
+            CHECK(plan->log_dir.empty());
+            CHECK(plan->timeline.empty());
+            CHECK(plan->timeline_shown.empty());
+            CHECK(plan->poll == default_limits.poll);
+            CHECK(plan->outside_lost_after == default_limits.outside_lost_after);
+            CHECK(!plan->timeout.has_value());
+            CHECK(plan->control_hello_timeout == default_limits.control_hello_timeout);
+            CHECK(plan->ecu_start_margin == default_limits.ecu_start_margin);
+        }
+    }
+
+    // 2. Non-default can_max_bytes, recording/live flags, EveryStep sample mode, non-ASCII UTF-8
+    //    output paths, and distinct non-default RunLimits + timeout on both entry points.
+    {
+        RecordedVariable rv;
+        rv.participant = "Ecu0";
+        rv.name = "rpm";
+        rv.text = "Ecu0.rpm";
+
+        const std::string utf8_log_dir = "\xE3\x83\xAD\xE3\x82\xB0/\xE5\x87\xBA\xE5\x8A\x9B_dir";
+        const std::string utf8_timeline =
+            "\xE3\x82\xBF\xE3\x82\xA4\xE3\x83\xA0\xE3\x83\xA9\xE3\x82\xA4\xE3\x83\xB3/"
+            "\xE8\xA8\x98\xE9\x8C\xB2_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.json";
+
+        RunChoices choices;
+        choices.recorded_variables = {rv};
+        choices.record_events = true;
+        choices.record_can = true;
+        choices.can_max_bytes = 131072;
+        choices.allow_scenarios = true;
+        choices.samples.mode = SamplesSelection::Mode::EveryStep;
+        choices.live_can = true;
+        choices.log_dir = vehicle_sil::process::path_from_utf8(utf8_log_dir);
+        choices.timeline = utf8_timeline;
+        choices.timeout = 4321ms;
+
+        RunLimits limits;
+        limits.poll = 13ms;
+        limits.outside_lost_after = 777ms;
+        limits.control_hello_timeout = 888ms;
+        limits.ecu_start_margin = 999ms;
+
+        const RunPlan normal = plan_run(make_normal().report, nullptr, "base", choices, limits, true);
+        const RunPlan individual = plan_individual_initial_run(make_individual(), choices, limits, true);
+
+        for (const RunPlan* plan : {&normal, &individual})
+        {
+            CHECK_EQ(plan->can_max_bytes, std::uint64_t{131072});
+            CHECK(plan->can_networks == expected_cans);
+            CHECK_EQ(plan->recorded_variables.size(), std::size_t{1});
+            if (plan->recorded_variables.size() == 1)
+            {
+                CHECK(plan->recorded_variables[0].participant == "Ecu0");
+                CHECK(plan->recorded_variables[0].name == "rpm");
+                CHECK(plan->recorded_variables[0].text == "Ecu0.rpm");
+            }
+            CHECK(!plan->record_after_fail.has_value());
+            CHECK(plan->record_events);
+            CHECK(plan->record_can);
+            CHECK(plan->allow_scenarios);
+            CHECK(plan->sample_every_step_all);
+            CHECK(plan->live_can);
+            CHECK(plan->log_dir == choices.log_dir);
+            CHECK(vehicle_sil::process::utf8_from_path(plan->log_dir) == utf8_log_dir);
+            CHECK(plan->timeline == vehicle_sil::process::path_from_utf8(utf8_timeline));
+            CHECK(plan->timeline_shown == utf8_timeline);
+            CHECK(plan->poll == 13ms);
+            CHECK(plan->outside_lost_after == 777ms);
+            CHECK(plan->timeout == std::optional<std::chrono::milliseconds>(4321ms));
+            CHECK(plan->control_hello_timeout == 888ms);
+            CHECK(plan->ecu_start_margin == 999ms);
+        }
+
+        // Explicit Participants mode must leave sample_every_step_all false on both entry points.
+        choices.samples.mode = SamplesSelection::Mode::Participants;
+        choices.samples.participants = {"Ecu0"};
+        CHECK(!plan_run(make_normal().report, nullptr, "base", choices, limits, true).sample_every_step_all);
+        CHECK(!plan_individual_initial_run(make_individual(), choices, limits, true).sample_every_step_all);
+    }
+
+    // 3. record_after_fail is copied by plan_run() (with scenario) and rejected by plan_individual_initial_run().
+    {
+        RunChoices with_tail;
+        with_tail.record_after_fail = 250ms;
+
+        const Given with_sc = with_scenario(make_normal());
+        const RunPlan normal = plan_run(with_sc.report, with_sc.scenario_check(), "base", with_tail);
+        CHECK(normal.record_after_fail == std::optional<std::chrono::milliseconds>(250ms));
+
+        bool rejected = false;
+        std::string what;
+        try
+        {
+            static_cast<void>(plan_individual_initial_run(make_individual(), with_tail));
+        }
+        catch (const std::invalid_argument& e)
+        {
+            rejected = true;
+            what = e.what();
+        }
+        CHECK(rejected);
+        CHECK(what == "plan_individual_initial_run: static scenario options are not supported");
     }
 }
