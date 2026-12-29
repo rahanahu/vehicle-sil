@@ -1510,7 +1510,7 @@ void check_stop_rejection(ExitCase path)
         CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(SimTime{}));
     }
     controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(controls);
+    RunControlsAccess::open_peer_op_intake(controls);
 
     kill_and_wait_os_exit(pidC.load(std::memory_order_acquire));
     if (before_scan)
@@ -1876,7 +1876,7 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     vehicle_sil::unit::start_together(controller, {&peerA, &peerB}, scaled_timeout(30s));
     CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(SimTime{}));
     controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(controls);
+    RunControlsAccess::open_peer_op_intake(controls);
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = watch.watch(controller); });
@@ -2094,7 +2094,7 @@ void check_individual_stop_target_binding(bool explicit_incarnation)
     vehicle_sil::unit::start_together(controller, {peerA.get(), peerB.get()}, scaled_timeout(30s));
     CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = stack.watch.watch(controller); });
@@ -2444,7 +2444,7 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
     vehicle_sil::unit::start_together(controller, {peerA.get(), peerB.get()}, scaled_timeout(30s));
     CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = stack.watch.watch(controller); });
@@ -2753,7 +2753,7 @@ void check_hub_disconnect_preceding_fault(HubFaultCase mode)
     stack.participants.record_startup_incarnation(1, b_inc);
 
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     bool injected = false;
     bool decision_seen = false;
@@ -3016,7 +3016,7 @@ void check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode mode, bo
     }
 
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     std::atomic<bool> injected{false};
     std::atomic<bool> decision_seen{false};
@@ -3325,7 +3325,7 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
                                           scaled_timeout(30s));
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
         stack.controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(stack.controls);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
 
         RunWatch::Watched watched;
         std::thread watcher([&] { watched = stack.watch.watch(controller); });
@@ -3487,7 +3487,7 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
         CHECK(p1 != 0);
 
         stack.controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(stack.controls);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
 
         peerA->report_failure("simulated SIL Kit error on A");
         CHECK(vehicle_sil::unit::eventually(
@@ -3972,7 +3972,7 @@ TEST_CASE(run_watch_peer_stop_failure_detaches_before_finish_and_preserves_fault
 
     // Subcase 1: Unexpected exit code 42 during individual stop (tested under both time_lock.locked
     // and pure SIL, for regular and diagnostic-named ECUs): complete_peer_stop() must detach intake
-    // before finish_peer_stop() so peer start, peer stop, and dynamic scenario are all refused even
+    // before finish_peer_op() so peer start, peer stop, and dynamic scenario are all refused even
     // inside on_complete, while preserving WatchEnd::Failed and failed_participant.
     for (const bool time_locked : {true, false})
     {

@@ -377,7 +377,7 @@ bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
         detached_for_no_virtual_ecus =
             TimeCommandsAccess::try_detach_for_no_virtual_ecus(ctx_.commands, error);
     }
-    RunControlsAccess::finish_peer_stop(ctx_.controls);
+    RunControlsAccess::finish_peer_op(ctx_.controls);
 
     // Publish only committed results. A failed observer cannot change a completion to HandedOver.
     if (ctx_.plan.record_events && (result.completion == PeerStopCompletion::Stopped ||
@@ -903,7 +903,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                 if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
                 {
                     const auto reject_and_release = [&](PeerStopRejection code, std::string detail) {
-                        RunControlsAccess::finish_peer_stop(ctx_.controls);
+                        RunControlsAccess::finish_peer_op(ctx_.controls);
                         notify_peer_stop_rejected(std::move(*req), code, std::move(detail));
                     };
                     if (global_stop_claimed() || !controller_running())

@@ -3630,7 +3630,7 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
             20s));
         const control::ConnectionId connA = control.hub().latest_of({"A"}).front().connection_id;
         controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(controls);
+        RunControlsAccess::open_peer_op_intake(controls);
 
         std::future<RunWatch::Watched> watch_future =
             std::async(std::launch::async, [&] { return watch.watch(controller); });
@@ -3856,7 +3856,7 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
             20s));
         const control::ConnectionId connA = control.hub().latest_of({"A"}).front().connection_id;
         controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(controls);
+        RunControlsAccess::open_peer_op_intake(controls);
 
         std::future<RunWatch::Watched> watch_future =
             std::async(std::launch::async, [&] { return watch.watch(controller); });
@@ -4018,7 +4018,7 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
         vehicle_sil::unit::start_together(controller, {&peerA, &*peerB}, scaled_timeout(30s));
         CHECK(controller.wait_until_paused(scaled_timeout(20s)) == std::optional(SimTime{}));
         controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(controls);
+        RunControlsAccess::open_peer_op_intake(controls);
 
         // Optional B leaves SIL Kit while its OS process stays alive past stop_timeout_ms -> reap fails!
         peerB->stop("leave silkit");
