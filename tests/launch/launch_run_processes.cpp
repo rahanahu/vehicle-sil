@@ -1332,6 +1332,19 @@ void autonomous_batch_start(const Options& o)
         "    command: [" + ecu(o) + "]\n"
         "  - name: B\n"
         "    command: [" + ecu(o) + "]\n";
+    const auto wait_file_exists = [](const fs::path& path, std::chrono::seconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            std::error_code ec;
+            if (fs::exists(path, ec) && !ec)
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    };
 
     // 1. A (5 ms) and B (10 ms) with deterministic delayed & reversed readiness order (no sleep):
     //    - Both bounded stop_at_ms=100 AND unbounded run_until 100 -> Pause -> Stop (including
@@ -1346,9 +1359,9 @@ void autonomous_batch_start(const Options& o)
 
         const fs::path dir = scenario_dir(
             o, twoSimYaml,
-            {{"A", std::string("step-ms 5 sample-ms 5 step-variables pid") +
+            {{"A", std::string("step-ms 5 sample-ms 5 step-variables pid mark-at-ms 100 A.at100") +
                        (first == "A" ? "" : " wait-file-before-connect " + gate)},
-             {"B", std::string("step-ms 10 sample-ms 10 step-variables slow-at-ms 100 80 pid") +
+             {"B", std::string("step-ms 10 sample-ms 10 step-variables slow-at-ms 100 80 pid mark-at-ms 100 B.at100") +
                        (first == "B" ? "" : " wait-file-before-connect " + gate)}});
         write_file(dir / "req_unbounded.json",
                    R"({"vehicle_sil_run_request": 1, "start_paused": true, "samples": "every_step", )"
@@ -1362,6 +1375,8 @@ void autonomous_batch_start(const Options& o)
         // (a) Unbounded serve + run_until 100 -> Pause -> Stop: 0..100 ms inclusive (21 & 11 points).
         {
             fs::remove(dir / gate);
+            fs::remove(dir / "A.at100");
+            fs::remove(dir / "B.at100");
             fs::remove(dir / "tl_unbounded.json");
             Live live(o, dir,
                       {"serve", "--once", "--stdin-commands", "--request", "req_unbounded.json", "--timeline",
@@ -1373,6 +1388,12 @@ void autonomous_batch_start(const Options& o)
             live.wait_standing(0);
             live.write("{\"command\":\"run_until\",\"at_ms\":100,\"id\":1}\n");
             live.wait_standing(100);
+            // Controller pause at 100 ms holds the gate before 100 ms completes while peer 100 ms
+            // steps enter asynchronously over peer-to-peer NextSimTask links. Confirm both peers
+            // have entered step 100 ms (mark-at-ms fires in on_step before B's 80 ms slow-at-ms
+            // callback) before issuing Stop so Stop still races B's in-flight slow final step.
+            require(wait_file_exists(dir / "A.at100", 30s) && wait_file_exists(dir / "B.at100", 30s),
+                    "A and B entered step 100 ms while paused (" + first + " first)");
             live.write("{\"command\":\"stop\",\"id\":2}\n");
             const auto [status, lines] = live.finish();
             require(status && status->code == 0, "unbounded run_until 100 exit 0 (" + first + " first)");
@@ -1420,6 +1441,8 @@ void autonomous_batch_start(const Options& o)
         //     series (21 steps for A, 11 steps for B including B's slow 80 ms final step at 100 ms).
         {
             fs::remove(dir / gate);
+            fs::remove(dir / "A.at100");
+            fs::remove(dir / "B.at100");
             fs::remove(dir / "tl_bounded.json");
             Live live(o, dir,
                       {"serve", "--once", "--request", "req_bounded.json", "--timeline", "tl_bounded.json", "sim.yaml"});
@@ -1427,6 +1450,8 @@ void autonomous_batch_start(const Options& o)
             write_file(dir / gate, "go\n");
             const auto [status, lines] = live.finish();
             require(status && status->code == 0, "bounded stop_at_ms=100 exit 0 (" + first + " first)");
+            require(fs::exists(dir / "A.at100") && fs::exists(dir / "B.at100"),
+                    "bounded stop_at_ms=100 waited for A and B step 100 ms (" + first + " first)");
             const std::string& result = lines.back();
             require(contains(result, "\"result\":\"passed\"") && contains(result, "\"end\":\"completed\"") &&
                         contains(result, "\"simulation\":\"reached_stop_at\"") &&
@@ -1763,19 +1788,6 @@ void autonomous_batch_start(const Options& o)
                    R"({"vehicle_sil_run_request": 1, "stop_at_ms": 50, "start_paused": true, )"
                    R"("allow_scenarios": true, "samples": "every_step", )"
                    R"("record": ["A.step_count", "B.step_count"]})");
-        const auto wait_file_exists = [](const fs::path& path, std::chrono::seconds timeout) {
-            const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
-            while (std::chrono::steady_clock::now() < deadline)
-            {
-                std::error_code ec;
-                if (fs::exists(path, ec) && !ec)
-                {
-                    return true;
-                }
-                std::this_thread::sleep_for(5ms);
-            }
-            return false;
-        };
 
         // (a) 0 Pause -> pre-T dynamic scenario completes -> run_until 45 -> 45->50 Step ->
         //     Pause & new run_scenario rejected (not-running, epoch unchanged) during T -> pass.
