@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/trace/trace.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -68,7 +69,13 @@ struct Buffer
     std::uint64_t tid = 0;
     std::unique_ptr<Record[]> ring;
     std::uint64_t capacity = 0; ///< a power of two
-    std::atomic<std::uint64_t> count{0}; ///< records ever written; the last `capacity` are kept
+    std::uint64_t prefix = 0;   ///< checkpoints keep the first half as well as the latest half
+    std::atomic<std::uint64_t> count{0};
+
+    Record& slot(std::uint64_t i) const noexcept
+    {
+        return ring[i < prefix ? i : prefix + (i & (capacity - prefix - 1))];
+    }
     std::atomic<const char*> name{nullptr};
 };
 
@@ -80,6 +87,7 @@ struct Tracer
     bool flushed = false;                         ///< under mutex
     std::filesystem::path directory;
     std::uint64_t capacity = 0;
+    std::uint64_t prefix = 0;
     std::int64_t start_ns = 0;
 };
 
@@ -126,14 +134,15 @@ Buffer* thread_buffer() noexcept
         auto buffer = std::make_unique<Buffer>();
         buffer->tid = current_tid();
         buffer->capacity = tracer->capacity;
+        buffer->prefix = tracer->prefix;
         buffer->ring.reset(new Record[tracer->capacity]); // default-initialised: not touched
         const std::lock_guard lock(tracer->mutex);
         if (tracer->flushed)
         {
             return nullptr;
         }
-        t_buffer = buffer.get();
         tracer->buffers.push_back(std::move(buffer));
+        t_buffer = tracer->buffers.back().get();
     }
     catch (const std::bad_alloc&)
     {
@@ -289,9 +298,14 @@ std::optional<std::filesystem::path> write_file(Tracer& tracer, Errors errors)
         }
         std::fputs("}}", f);
         const std::uint64_t n = b->count.load(std::memory_order_acquire);
-        for (std::uint64_t i = n > b->capacity ? n - b->capacity : 0; i < n; ++i)
+        for (std::uint64_t i = 0; i < std::min(n, b->prefix); ++i)
         {
-            write_record(f, pid, b->tid, b->ring[i & (b->capacity - 1)]);
+            write_record(f, pid, b->tid, b->slot(i));
+        }
+        const auto skipped = n > b->capacity ? n - b->capacity : 0;
+        for (std::uint64_t i = b->prefix + skipped; i < n; ++i)
+        {
+            write_record(f, pid, b->tid, b->slot(i));
         }
     }
     std::fputs("\n]}\n", f);
@@ -390,7 +404,7 @@ void record(Kind kind, const char* name, std::int64_t start_ns, std::int64_t dur
         return;
     }
     const std::uint64_t i = b->count.load(std::memory_order_relaxed);
-    Record& r = b->ring[i & (b->capacity - 1)];
+    Record& r = b->slot(i);
     put(r.start, start_ns);
     put(r.duration, duration_ns);
     put(r.vt, vt);
@@ -410,7 +424,7 @@ void name_thread(const char* name) noexcept
 
 } // namespace detail
 
-bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread)
+static bool start_trace(const std::filesystem::path& directory, std::uint64_t events_per_thread, detail::Mode mode)
 {
     const std::lock_guard lock(g_start_mutex);
     if (g_tracer.load(std::memory_order_acquire) != nullptr)
@@ -424,14 +438,28 @@ bool start(const std::filesystem::path& directory, std::uint64_t events_per_thre
     {
         tracer->capacity <<= 1;
     }
+    tracer->prefix = mode == detail::Mode::Checkpoints ? tracer->capacity / 2 : 0;
     tracer->start_ns = detail::now_ns();
     g_tracer.store(tracer, std::memory_order_release);
-    std::atexit(flush_at_exit);
-    detail::g_enabled.on.store(true, std::memory_order_release);
+    if (mode == detail::Mode::Profile)
+    {
+        std::atexit(flush_at_exit);
+    }
+    detail::g_enabled.mode.store(mode, std::memory_order_release);
     return true;
 }
 
-std::optional<std::filesystem::path> flush(Errors errors)
+bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread)
+{
+    return start_trace(directory, events_per_thread, detail::Mode::Profile);
+}
+
+bool start_checkpoints(const std::filesystem::path& directory, std::uint64_t events_per_thread)
+{
+    return start_trace(directory, events_per_thread, detail::Mode::Checkpoints);
+}
+
+static std::optional<std::filesystem::path> finish(bool save, Errors errors)
 {
     Tracer* tracer = g_tracer.load(std::memory_order_acquire);
     if (tracer == nullptr)
@@ -444,8 +472,8 @@ std::optional<std::filesystem::path> flush(Errors errors)
         return std::nullopt;
     }
     tracer->flushed = true;
-    detail::g_enabled.on.store(false, std::memory_order_relaxed);
-    if (tracer->buffers.empty())
+    detail::g_enabled.mode.store(detail::Mode::Off, std::memory_order_relaxed);
+    if (!save || tracer->buffers.empty())
     {
         return std::nullopt; // no thread recorded (an ECU asked only for --describe, say): no file
     }
@@ -462,6 +490,16 @@ std::optional<std::filesystem::path> flush(Errors errors)
         std::fprintf(stderr, "vehicle-sil trace: the file was not written: %s\n", e.what());
         return std::nullopt;
     }
+}
+
+std::optional<std::filesystem::path> flush(Errors errors)
+{
+    return finish(true, errors);
+}
+
+void discard()
+{
+    static_cast<void>(finish(false, Errors::Silent));
 }
 
 void set_process_name(std::string_view name)

@@ -26,13 +26,25 @@ namespace vehicle_sil::trace {
 
 namespace detail {
 
-/// Whether records are taken. Constant-initialised, so it is false before any constructor runs.
+enum class Mode : std::uint8_t
+{
+    Off,
+    Profile,
+    Checkpoints,
+};
+
+/// Constant-initialised, so it is off before any constructor runs.
 /// A cache line of its own: every place that records reads it, and nothing else shares the line.
 struct alignas(64) Enabled
 {
-    std::atomic<bool> on{false};
+    std::atomic<Mode> mode{Mode::Off};
 };
 extern Enabled g_enabled;
+
+inline bool profiling() noexcept
+{
+    return g_enabled.mode.load(std::memory_order_relaxed) == Mode::Profile;
+}
 
 enum class Kind : std::uint8_t
 {
@@ -52,7 +64,7 @@ void name_thread(const char* name) noexcept;
 /// Whether records are taken.
 inline bool enabled() noexcept
 {
-    return detail::g_enabled.on.load(std::memory_order_relaxed);
+    return detail::g_enabled.mode.load(std::memory_order_relaxed) != detail::Mode::Off;
 }
 
 /// Starts taking records, to be written to `directory` (made at flush() if it does not exist).
@@ -60,6 +72,11 @@ inline bool enabled() noexcept
 /// nothing, if records were taken already in this process (one start per process: the
 /// environment's, or a test's).
 bool start(const std::filesystem::path& directory, std::uint64_t events_per_thread = 1U << 18);
+
+/// Test diagnostics. Only checkpoints, with the first half of each ring reserved for startup.
+/// No exit handler. The owner calls flush() on failure or discard() on success.
+bool start_checkpoints(const std::filesystem::path& directory, std::uint64_t events_per_thread = 1024);
+void discard();
 
 /// Whether flush() says on stderr that the file could not be written.
 enum class Errors
@@ -70,7 +87,7 @@ enum class Errors
 
 /// Writes the file of this process and stops taking records; later calls do nothing. Returns the
 /// file's path, or nothing when the trace was not started, no thread recorded anything (no file is
-/// written), or the file could not be written. Runs at exit by itself; a process that ends without
+/// written), or the file could not be written. For profiling it runs at exit by itself; a process that ends without
 /// running atexit (std::_Exit) calls it first. A record that a thread writes meanwhile may come out
 /// mixed with the older record of its slot.
 std::optional<std::filesystem::path> flush(Errors errors = Errors::ToStderr);
@@ -88,9 +105,18 @@ inline void set_thread_name(const char* name) noexcept
     }
 }
 
-inline void instant(const char* name, std::int64_t vt = -1, std::uint64_t arg = 0) noexcept
+/// Rare changes of state. The argument is an existing identifier or status, never a pointer.
+inline void checkpoint(const char* name, std::uint64_t arg = 0) noexcept
 {
     if (enabled())
+    {
+        detail::record(detail::Kind::Instant, name, detail::now_ns(), 0, -1, arg);
+    }
+}
+
+inline void instant(const char* name, std::int64_t vt = -1, std::uint64_t arg = 0) noexcept
+{
+    if (detail::profiling())
     {
         detail::record(detail::Kind::Instant, name, detail::now_ns(), 0, vt, arg);
     }
@@ -99,7 +125,7 @@ inline void instant(const char* name, std::int64_t vt = -1, std::uint64_t arg = 
 /// The start of an arrow to the flow_in() with the same name and id (in another thread or process).
 inline void flow_out(const char* name, std::uint64_t id) noexcept
 {
-    if (enabled())
+    if (detail::profiling())
     {
         detail::record(detail::Kind::FlowOut, name, detail::now_ns(), 0, -1, id);
     }
@@ -107,7 +133,7 @@ inline void flow_out(const char* name, std::uint64_t id) noexcept
 
 inline void flow_in(const char* name, std::uint64_t id) noexcept
 {
-    if (enabled())
+    if (detail::profiling())
     {
         detail::record(detail::Kind::FlowIn, name, detail::now_ns(), 0, -1, id);
     }
@@ -130,12 +156,12 @@ class Span
 {
 public:
     explicit Span(const char* name, std::int64_t vt = -1, std::uint64_t arg = 0) noexcept :
-      name_(name), vt_(vt), arg_(arg), start_(enabled() ? detail::now_ns() : -1)
+      name_(name), vt_(vt), arg_(arg), start_(detail::profiling() ? detail::now_ns() : -1)
     {
     }
     ~Span()
     {
-        if (start_ >= 0 && enabled())
+        if (start_ >= 0 && detail::profiling())
         {
             detail::record(detail::Kind::Span, name_, start_, detail::now_ns() - start_, vt_, arg_);
         }

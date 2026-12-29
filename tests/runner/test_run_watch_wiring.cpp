@@ -4,6 +4,7 @@
 // routes RunOutput::outside_lost(), StandStill::look()/stopping() -> RunOutput::say(),
 // and that RunOutput::outside_shared() clears its foreign-bridge timer when sharing
 // ends within the grace period.
+#include "failure_trace.hpp"
 #include "run_support.hpp"
 #include "launch_test_util.hpp"
 #include "silkit_test_util.hpp"
@@ -32,12 +33,14 @@
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
+#include "vehicle_sil/trace/trace.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -2296,14 +2299,25 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
 
         peerB2 = make_peer_b();
         agent_tx2 = std::make_unique<control_silkit::AgentTransport>(agentB2, *peerB2, agent_opts);
+        vehicle_sil::trace::checkpoint("case.b2", agent_tx2->session());
         peerB2->start(scaled_timeout(30s));
+        // B2 is a non-stepping autonomous ParticipantRuntime started after wait_for_hellos() has
+        // already returned. Match RunParticipants mid-run start (run_peer_start.cpp) by re-probing
+        // the new unready connection if the initial on_hello() probe raced with SIL Kit command
+        // topic matching.
         CHECK(vehicle_sil::unit::eventually(
             [&] {
                 const auto l = transport_ptr->link("B");
-                return l && l->state == control_silkit::LinkState::Connected && l->ready && l->connection_id != 0 &&
-                       l->connection_id != frozen_conn && !l->incarnation.empty() && l->incarnation != frozen_inc;
+                const bool new_link = l && l->state == control_silkit::LinkState::Connected && l->connection_id != 0 &&
+                                      l->connection_id != frozen_conn && !l->incarnation.empty() &&
+                                      l->incarnation != frozen_inc;
+                if (new_link && !l->ready)
+                {
+                    static_cast<void>(transport_ptr->probe("B"));
+                }
+                return new_link && l->ready;
             },
-            30s));
+            30s, 10ms));
         const auto replaced = transport_ptr->link("B");
         CHECK(replaced.has_value());
         replaced_conn = replaced->connection_id;
@@ -2319,21 +2333,36 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
     CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
     CHECK(ready.wait(scaled_timeout(30s)));
 
-    peerB1->start(scaled_timeout(30s));
-    controller.set_start_window([&](const StartWindow& window) { stack.start.window(transport, controller, window); });
-    std::thread start_peer([&] { peerA->start(scaled_timeout(30s)); });
-    CHECK(stack.start.wait_for_start(controller, transport));
-    start_peer.join();
+    // The harness can batch other cases in this process. End our capture inside this case.
+    vehicle_sil::test::FailureTrace capture("runner", "reconnect");
+    std::exception_ptr failure;
+    try
+    {
+        peerB1->start(scaled_timeout(30s));
+        controller.set_start_window([&](const StartWindow& window) { stack.start.window(transport, controller, window); });
+        auto start_peer = std::async(std::launch::async, [&] { peerA->start(scaled_timeout(30s)); });
+        const bool started = stack.start.wait_for_start(controller, transport);
+        start_peer.get();
+        CHECK(started);
 
-    // Even though BOTH HubTransport::links() and Hub::peers() now hold replaced_conn/replaced_inc,
-    // RunStart::note_control() deterministically recovered frozen_inc from ControlStart::links.
-    CHECK(hub_ptr != nullptr);
-    const auto live_link = transport.link("B");
-    CHECK(live_link.has_value());
-    CHECK_EQ(live_link->connection_id, replaced_conn);
-    CHECK(live_link->incarnation == replaced_inc);
-    CHECK_EQ(stack.outcome.participants[1].startup_connection_id, frozen_conn);
-    CHECK(stack.participants.active_incarnation(1) == frozen_inc);
+        // Even though BOTH HubTransport::links() and Hub::peers() now hold replaced_conn/replaced_inc,
+        // RunStart::note_control() deterministically recovered frozen_inc from ControlStart::links.
+        CHECK(hub_ptr != nullptr);
+        const auto live_link = transport.link("B");
+        CHECK(live_link.has_value());
+        CHECK_EQ(live_link->connection_id, replaced_conn);
+        CHECK(live_link->incarnation == replaced_inc);
+        CHECK_EQ(stack.outcome.participants[1].startup_connection_id, frozen_conn);
+        CHECK(stack.participants.active_incarnation(1) == frozen_inc);
+    }
+    catch (...)
+    {
+        failure = std::current_exception();
+    }
+    if (failure)
+    {
+        capture.finish(1); // save the startup failure before attempting cleanup
+    }
 
     agent_tx2.reset();
     if (peerB2)
@@ -2341,10 +2370,21 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
         peerB2->stop("done");
         peerB2.reset();
     }
+    agent_tx1.reset();
+    if (peerB1)
+    {
+        peerB1->stop("done");
+        peerB1.reset();
+    }
     peerA->stop("done");
     controller.stop("done");
     std::exception_ptr cleanup_error;
     stack.participants.end_children(false, 0, cleanup_error);
+    capture.finish(cleanup_error ? 1 : 0);
+    if (failure)
+    {
+        std::rethrow_exception(failure);
+    }
     CHECK(!cleanup_error);
 }
 
