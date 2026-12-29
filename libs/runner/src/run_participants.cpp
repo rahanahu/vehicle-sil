@@ -764,10 +764,7 @@ RunParticipants::RunParticipants(const RunContext& ctx, RunOutput& out, RunOutco
 {
     const std::size_t n = ctx.config.participants.size();
     initial_input_files_.resize(n);
-    startup_incarnations_.resize(n);
-    uncommitted_mid_run_peer_.resize(n);
-    handed_over_start_prior_.resize(n);
-    optional_reap_deadlines_.resize(n);
+    slot_metadata_.resize(n);
     gates_.resize(n);
     children_.resize(n);
 }
@@ -1400,7 +1397,7 @@ bool RunParticipants::is_slot_active(std::size_t i) const noexcept
     {
         return false;
     }
-    return children_[i] != nullptr || optional_reap_deadlines_[i].has_value() ||
+    return children_[i] != nullptr || slot_metadata_[i].optional_reap_deadline.has_value() ||
            (active_op_ && active_op_->slot == i) || (active_start_op_ && active_start_op_->slot == i);
 }
 
@@ -1442,37 +1439,38 @@ void RunParticipants::emit_child_exit(const ParticipantRun& run, std::exception_
 
 void RunParticipants::record_startup_incarnation(std::size_t i, std::string incarnation)
 {
-    if (i < startup_incarnations_.size())
+    if (i < slot_metadata_.size())
     {
-        startup_incarnations_[i] = std::move(incarnation);
+        slot_metadata_[i].startup_incarnation = std::move(incarnation);
     }
 }
 
 std::string_view RunParticipants::active_incarnation(std::size_t i) const noexcept
 {
-    if (i >= startup_incarnations_.size() || i >= children_.size() || !children_[i])
+    if (i >= slot_metadata_.size() || i >= children_.size() || !children_[i])
     {
         return {};
     }
-    return startup_incarnations_[i];
+    return slot_metadata_[i].startup_incarnation;
 }
 
 void RunParticipants::begin_optional_reap(std::size_t i, std::chrono::steady_clock::time_point deadline)
 {
-    if (i < optional_reap_deadlines_.size() && !optional_reap_deadlines_[i])
+    if (i < slot_metadata_.size() && !slot_metadata_[i].optional_reap_deadline)
     {
-        optional_reap_deadlines_[i] = deadline;
+        slot_metadata_[i].optional_reap_deadline = deadline;
     }
 }
 
 std::optional<std::chrono::steady_clock::time_point> RunParticipants::earliest_optional_reap_deadline() const noexcept
 {
     std::optional<std::chrono::steady_clock::time_point> earliest;
-    for (std::size_t i = 0; i < optional_reap_deadlines_.size(); ++i)
+    for (std::size_t i = 0; i < slot_metadata_.size(); ++i)
     {
-        if (i < children_.size() && children_[i] && optional_reap_deadlines_[i])
+        if (i < children_.size() && children_[i] && slot_metadata_[i].optional_reap_deadline)
         {
-            earliest = earliest ? std::min(*earliest, *optional_reap_deadlines_[i]) : *optional_reap_deadlines_[i];
+            earliest = earliest ? std::min(*earliest, *slot_metadata_[i].optional_reap_deadline)
+                                : *slot_metadata_[i].optional_reap_deadline;
         }
     }
     return earliest;
@@ -1535,7 +1533,7 @@ bool RunParticipants::has_other_live_virtual_ecu(std::size_t excluding_slot) con
             continue;
         }
         if ((children_[i] != nullptr && run.ending != Ending::ExitedBeforeStart && !run.exit &&
-             !optional_reap_deadlines_[i]) ||
+             !slot_metadata_[i].optional_reap_deadline) ||
             (run.enabled && run.manual))
         {
             return true;
@@ -1557,7 +1555,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
         {
             continue;
         }
-        if (!optional_reap_deadlines_[i])
+        if (!slot_metadata_[i].optional_reap_deadline)
         {
             if (run.exit.has_value() || has_finished(controller.runtime().peer_status(run.name)))
             {
@@ -1565,7 +1563,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
                 {
                     emit_child_exit(run, error);
                 }
-                optional_reap_deadlines_[i] = now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms);
+                slot_metadata_[i].optional_reap_deadline = now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms);
             }
             else
             {
@@ -1583,7 +1581,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
         const auto fail_reap = [&](std::string reason) -> OptionalReapStep {
             run.reap_unconfirmed = true;
             cleanup_initial_input_file(i);
-            optional_reap_deadlines_[i].reset();
+            slot_metadata_[i].optional_reap_deadline.reset();
             step.failure = OptionalReapFailure{run.name, std::move(reason)};
             return step;
         };
@@ -1597,7 +1595,8 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
         {
             return fail_reap("output stream reading failed after participant exit");
         }
-        if (run.exit && desc.state == process::DescendantsState::Running && now < *optional_reap_deadlines_[i])
+        if (run.exit && desc.state == process::DescendantsState::Running &&
+            now < *slot_metadata_[i].optional_reap_deadline)
         {
             run.left_processes = true;
             static_cast<void>(proc.request_force_stop_descendants());
@@ -1608,9 +1607,9 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
             {
                 return true;
             }
-            if (i < startup_incarnations_.size() && !startup_incarnations_[i].empty())
+            if (i < slot_metadata_.size() && !slot_metadata_[i].startup_incarnation.empty())
             {
-                return latest.front().incarnation != startup_incarnations_[i];
+                return latest.front().incarnation != slot_metadata_[i].startup_incarnation;
             }
             return false;
         };
@@ -1639,7 +1638,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
             }
             release_reaped_child(i);
             cleanup_initial_input_file(i);
-            optional_reap_deadlines_[i].reset();
+            slot_metadata_[i].optional_reap_deadline.reset();
             if (!exited_before_start &&
                 (failed_exit(run) || run.optional_exit_warning != OptionalExitWarning::None))
             {
@@ -1648,7 +1647,7 @@ RunParticipants::OptionalReapStep RunParticipants::step_optional_child_reaps(
             }
             continue;
         }
-        if (now < *optional_reap_deadlines_[i])
+        if (now < *slot_metadata_[i].optional_reap_deadline)
         {
             continue;
         }
@@ -1671,9 +1670,9 @@ void RunParticipants::release_reaped_child(std::size_t slot)
     {
         gates_[slot].reset();
     }
-    if (slot < startup_incarnations_.size())
+    if (slot < slot_metadata_.size())
     {
-        startup_incarnations_[slot].clear();
+        slot_metadata_[slot].startup_incarnation.clear();
     }
     if (active_occupants_)
     {
