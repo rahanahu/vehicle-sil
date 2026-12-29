@@ -4,6 +4,32 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.15.0-rc.1] - 2026-12-30
+
+This first release candidate for 0.15.0 lets you start a single ECU, add others to a running simulation, and stop or restart one ECU while observing the rest. Try the [GUI](docs/gui.md) or the [Python Control API](docs/control-api.md).
+
+### Upgrading from 0.14.0
+
+- Update the tools, template, GUI server and Python SDK together. Rebuild your ECUs with the matching libraries. For custom screens, install `npm install --save-exact @vehicle-sil/gui-client@0.15.0-rc.1`. See the [custom screen guide](docs/gui-custom-screen.md).
+- **Timeline format change** (#909, #919, #923). Newly recorded files use `vehicle_sil_timeline: 4`. Upgrade readers before opening these recordings. Readers for formats 2 and 3 reject the new files. Current readers also accept existing formats 2 and 3. See [timeline compatibility](docs/timeline.md).
+- **Timing change** (#872, #889, #894, #904). For an ECU that joins late, use its actual first step as the origin of the sample grid. Check assumptions about periodic callbacks, LIN idle timeouts and dynamic scenario writes that previously used time zero.
+
+### Added
+
+- Reuse standalone peer definitions from simulation format 3, select an initial ECU and supply initial inputs before its first step. Supported configurations allow a standby ECU to join later and a stopped ECU to restart under the same name (#874, #877, #880, #885, #901, #916, #918, #924). See [simulation configuration](docs/simulation-config.md).
+- Control individual ECUs from the GUI or with `start_peer()` and `PeerHandle.stop()` in Python. Handles bind to a specific connection so a stale command cannot stop a replacement ECU (#907, #925, #929, #943). Timelines distinguish peer generations and gaps in observations.
+- Attach a diagnostic tool to a running virtual CAN network or run a direct Vector XL diagnostic session separately from the simulation (#873, #927, #940, #941, #942). See [connecting to a simulation](docs/simulation-connect.md).
+
+### Changed
+
+- Updated SIL Kit to 5.0.9 (#878). Scenario checks distinguish incomplete observations from failed expectations and check every-step sample coverage (#911).
+
+### Fixed
+
+- Fixed false shared-bus warnings and loop errors when the XL driver identifies distinct Vector Virtual CAN devices by (`hwType`, `hwIndex`). Channels on the same virtual device are still treated as sharing a bus (#876).
+- Improved diagnostics for unavailable SocketCAN targets and advertised pinned XL channel support in the launcher greeting (#947, #948).
+- The GUI shows unplaced ECU variables, distinguishes deferred readings and pending writes from completed actions, and clears stale participant details on restart. Reopening a watch in the same turn refreshes evicted readings even while paused (#950, #951, #952).
+
 ## [0.14.0] - 2026-12-24
 
 The first stable release of 0.14.0, following 0.13.0 and 0.14.0-rc.1. The changes below describe 0.14.0 as a whole since 0.13.0, covering **(1) unified Python Control SDK writes, real-stop time operations, single-Ping Run ID pinning, startup readiness preparation, strict snapshot observation, and exact-time `sample()` / `step_until()` / `wait_until()`**, **(2) deterministic command deadlines, monotonic command IDs, and owned-run reaping verification across `Serve` / `Launch` and the C++ runner**, **(3) scenario `parallel` fixed-time execution, `after_steps` delay conversion, mixed-absent diagnostics, dynamic findings parity, and unified `int64_t` / `int32_t` write range validation**, **(4) unified relative `step` admission, strict duplicate-key JSON / `SIG_VALTYPE_` DBC / GUI input validation, tri-state `Cancelled` `applied_writes`, `rerun_args` & wall-clock filter alignment, and C2 batch/rerun/compare examples**, and **(5) Windows Vector XL SDK auto-detection, shared-gRPC runtime DLL bundling, hardened packaged wrappers and Python environment isolation, Windows documentation/diagnostics, standard-build panel client bundles, and post-rc.1 stabilization across dynamic scenario `time_epoch`, GUI slider/speed visuals, stale-tab rejection handling, live CAN frame counts, and `WriteError` formatting (#863–#869)**. **Includes breaking changes in `vehicle_sil_control`, relative `step` admission, and `@vehicle-sil/gui-client`**—see **Breaking changes** and **Upgrading from 0.13.0** below. Upgrade the launcher/tools, the GUI server, `@vehicle-sil/gui-client`, `vehicle_sil_control`, bundled user skills, and ECUs built with the C++ libraries together.
