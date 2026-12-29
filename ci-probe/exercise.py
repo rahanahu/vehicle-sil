@@ -17,15 +17,15 @@ p.with_name('probe_study.hpp').write_text("""
 #include <cstdlib>
 #include <functional>
 namespace study {
-inline std::atomic<int> early{0}, foreign{0}, sent{0}, late{0};
-inline thread_local std::function<void(std::uint64_t)> before_open;
+inline std::atomic<int> early{0}, foreign{0}, sent{0}, late{0}, inject{0};
+inline std::function<void(std::uint64_t)> before_open;
 }
 """)
 inc='#include "probe_study.hpp"\n'
 t.write_text(inc+t.read_text()+'\n'+Path('ci-probe/case.inc').read_text())
 for i,source in enumerate([orig,fixed]):
     print('CHECK_REAL variant',i)
-    closed=['command_closed','admission != Admission::Open'][i]
+    closed=['command_closed','!admission.is_open()'][i]
     for anchor,extra in [
         ('const auto to = wire::addressed(bytes);',"""
         if (to && to->kind == wire::Kind::Probe)
@@ -39,6 +39,11 @@ for i,source in enumerate([orig,fixed]):
         ('state->hello->Publish(detail::span_of(hello_bytes));','\n    if (study::before_open) { study::before_open(state->session); }')]:
         assert source.count(anchor)==1,anchor
         source=source.replace(anchor,anchor+extra)
+    if i:
+        publish='submitted->Publish(detail::span_of(submitted_bytes));'
+        source=source.replace(publish, """if (study::inject == 1) { study::inject = 0; throw std::runtime_error("before Ready"); }
+            submitted->Publish(detail::span_of(submitted_bytes));
+            if (study::inject == 2) { study::inject = 0; throw std::runtime_error("after Ready"); }""",1)
     p.write_text(inc+source)
     if not i: run('cmake','--preset',preset,'-DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON','-DVEHICLE_SIL_BATCH_UNIT_TESTS=OFF')
     run('cmake','--build','--preset',preset,'--target','vehicle_sil_control_silkit_tests','-j','4')
