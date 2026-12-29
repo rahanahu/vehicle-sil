@@ -881,21 +881,21 @@ config::Finding peer_action_error(std::string message, const PeerActionSource& s
                 {
                     continue;
                 }
-                const auto first_start = std::ranges::find_if(read.peer_actions, [&](const PeerActionSource& act) {
-                    return act.kind == scenario::StepKind::Start && act.ecu == p.name;
-                });
-                if (first_start == read.peer_actions.end())
-                {
-                    continue;
-                }
                 if (p.manual || !p.required || !p.describe || p.role != config::ParticipantRole::Ecu)
                 {
                     if (rejected_slots.insert(i).second)
                     {
                         report.findings.push_back(peer_action_error(
                             "scenario peer actions require managed, required autonomous virtual ECUs: " + p.name,
-                            *first_start, named, p.name));
+                            *first_action, named, p.name));
                     }
+                    continue;
+                }
+                const auto first_start = std::ranges::find_if(read.peer_actions, [&](const PeerActionSource& act) {
+                    return act.kind == scenario::StepKind::Start && act.ecu == p.name;
+                });
+                if (first_start == read.peer_actions.end())
+                {
                     continue;
                 }
                 if (prepare_start(i, *first_start, named))
@@ -1536,6 +1536,7 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
         req.strict = report.strict;
         req.required_features.emplace_back(ecu_executable::kFeatureAutonomousBatchStart);
         bool missing = false;
+        std::optional<SavedDescription> pending_saved;
         IndividualStartOptions source;
         source.describe = [&](const config::ParticipantConfig& participant, const std::filesystem::path& exe,
                               const std::vector<std::string>& args) {
@@ -1543,11 +1544,15 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
             const auto before = save ? executable_stamp(exe) : std::nullopt;
             auto run = executables.describe(participant, exe, args);
             missing = !run;
-            if (before && run && before == executable_stamp(exe))
+            if (before && run && !run->start_error && run->exit_code == 0 && !run->signal &&
+                before == executable_stamp(exe))
             {
                 const std::string cwd =
                     p.base_dir.empty() ? defaultWorkingDirectory : canonical_directory_utf8(p.base_dir);
-                described.push_back({p.name, p.command, *before, run->standard_output, cwd});
+                if (!cwd.empty())
+                {
+                    pending_saved = SavedDescription{p.name, p.command, *before, run->standard_output, cwd};
+                }
             }
             return run;
         };
@@ -1555,11 +1560,33 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
         if (!prep.ready())
         {
             const auto error = std::ranges::find(prep.findings, config::Severity::Error, &config::Finding::severity);
-            reject("cannot prepare scenario start " + p.name + ": " +
-                   (missing ? std::string("no matching saved description, check again without --descriptions")
-                            : error == prep.findings.end() ? std::string("no unambiguous bus assignment")
-                                                           : error->message));
+            std::string reason;
+            if (missing)
+            {
+                reason = "no matching saved description, check again without --descriptions";
+            }
+            else if (error != prep.findings.end())
+            {
+                reason = error->message;
+            }
+            else if (prep.status == config::detail::IndividualStartStatus::SelectionRequired)
+            {
+                reason = "no unambiguous bus assignment";
+            }
+            else
+            {
+                const auto warning =
+                    report.strict
+                        ? std::ranges::find(prep.findings, config::Severity::Warning, &config::Finding::severity)
+                        : prep.findings.end();
+                reason = warning != prep.findings.end() ? warning->message : std::string("preparation rejected");
+            }
+            reject("cannot prepare scenario start " + p.name + ": " + std::move(reason));
             return false;
+        }
+        if (pending_saved)
+        {
+            described.push_back(std::move(*pending_saved));
         }
         if (!p.enabled)
         {

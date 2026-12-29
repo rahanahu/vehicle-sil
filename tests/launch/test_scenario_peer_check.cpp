@@ -355,6 +355,132 @@ TEST_CASE(scenario_peer_check_standby_preparation_explicit_disable_and_provenanc
         CHECK_EQ(peer_errs[0].line, std::size_t{3});
         CHECK_EQ(peer_errs[0].call_stack.size(), std::size_t{1});
     }
+
+    // 6. --write-descriptions saves valid standby descriptions, but NEVER caches failed or invalid standby output.
+    {
+        const std::string helper_name = base_exe.filename().string();
+        const FakeFixture broken = FakeFixture::create(
+            "standby-write-descriptions",
+            "  - name: GoodStandby\n"
+            "    enabled: false\n"
+            "    command: [./" + helper_name + ", --out-file, goodstandby.json]\n"
+            "  - name: BrokenExit\n"
+            "    enabled: false\n"
+            "    command: [./" + helper_name + ", --out, NOT_JSON_BROKEN, --exit, \"1\"]\n"
+            "  - name: BrokenJson\n"
+            "    enabled: false\n"
+            "    command: [./" + helper_name + ", --out, NOT_JSON_BROKEN, --exit, \"0\"]\n");
+        write_text(broken.dir / "goodstandby.json", make_ecu_json("GoodStandby", 10, true, true));
+        const auto read_file_text = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+
+        // Failing exit code standby: must NOT be written into saved descriptions, so replay reports missing description.
+        {
+            const fs::path scn = broken.dir / "start_broken_exit.yaml";
+            write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - start: BrokenExit\n");
+            const fs::path saved = broken.dir / "saved_broken_exit.json";
+            RunRequest req = broken.request_for(scn);
+            req.host.write_descriptions = process::utf8_from_path(saved);
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            const std::string saved_text = read_file_text(saved);
+            CHECK(saved_text.find("BrokenExit") == std::string::npos);
+            CHECK(saved_text.find("NOT_JSON_BROKEN") == std::string::npos);
+
+            RunRequest replay = broken.request_for(scn);
+            replay.host.descriptions = process::utf8_from_path(saved);
+            const Checked rr = check_file(replay);
+            CHECK(!rr.passed());
+            const auto errs = findings_with_code(rr.findings, "scenario-peer", Severity::Error);
+            CHECK_EQ(errs.size(), std::size_t{1});
+            CHECK(errs[0].message.find("no matching saved description") != std::string::npos);
+        }
+
+        // Exit 0 with invalid JSON standby: must also NOT be saved.
+        {
+            const fs::path scn = broken.dir / "start_broken_json.yaml";
+            write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - start: BrokenJson\n");
+            const fs::path saved = broken.dir / "saved_broken_json.json";
+            RunRequest req = broken.request_for(scn);
+            req.host.write_descriptions = process::utf8_from_path(saved);
+            CHECK(!check_file(req).passed());
+            const std::string saved_text = read_file_text(saved);
+            CHECK(saved_text.find("BrokenJson") == std::string::npos);
+            CHECK(saved_text.find("NOT_JSON_BROKEN") == std::string::npos);
+        }
+
+        // Valid standby: IS saved, and offline replay with --descriptions passes.
+        {
+            const fs::path scn = broken.dir / "start_good.yaml";
+            write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - start: GoodStandby\n  - set: { GoodStandby.throttle: 10 }\n");
+            const fs::path saved = broken.dir / "saved_good.json";
+            RunRequest req = broken.request_for(scn);
+            req.host.write_descriptions = process::utf8_from_path(saved);
+            CHECK(check_file(req).passed());
+            const std::string saved_text = read_file_text(saved);
+            CHECK(saved_text.find("GoodStandby") != std::string::npos);
+
+            RunRequest replay = broken.request_for(scn);
+            replay.host.descriptions = process::utf8_from_path(saved);
+            CHECK(check_file(replay).passed());
+        }
+    }
+
+    // 7. --strict warning rejection during standby preparation surfaces the warning, not "no unambiguous bus assignment".
+    {
+        const std::string helper_name = base_exe.filename().string();
+        const FakeFixture strict_f = FakeFixture::create(
+            "standby-strict-warning",
+            "  - name: OldWire\n"
+            "    enabled: false\n"
+            "    command: [./" + helper_name + ", --out-file, old_wire.json]\n");
+        std::string old_wire_json = make_ecu_json("OldWire", 10, true, true);
+        const std::string needle = "\"wire_version\":" + std::to_string(control::wire::kVersion);
+        const auto pos = old_wire_json.find(needle);
+        CHECK(pos != std::string::npos);
+        old_wire_json.replace(pos, needle.size(), "\"wire_version\":1");
+        write_text(strict_f.dir / "old_wire.json", old_wire_json);
+
+        const fs::path scn = strict_f.dir / "start_old_wire.yaml";
+        write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - start: OldWire\n");
+        RunRequest req = strict_f.request_for(scn);
+        req.intent.strict = true;
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        const auto errs = findings_with_code(r.findings, "scenario-peer", Severity::Error);
+        CHECK_EQ(errs.size(), std::size_t{1});
+        CHECK(errs[0].message.find("no unambiguous bus assignment") == std::string::npos);
+        CHECK(errs[0].message.find("version 1") != std::string::npos);
+    }
+
+    // 8. Incompatible standby peer with stop before start attributes error to the first action (stop), not start.
+    {
+        const std::string helper_name = base_exe.filename().string();
+        const FakeFixture incompat_f = FakeFixture::create(
+            "standby-stop-before-start-incompat",
+            "  - name: OptStandby\n"
+            "    enabled: false\n"
+            "    required: false\n"
+            "    command: [./" + helper_name + ", --out-file, sparea.json]\n");
+        write_text(incompat_f.dir / "templates" / "incompat_inner.yaml",
+                   "vehicle_sil_scenario_template: 2\n"
+                   "steps:\n"
+                   "  - stop: OptStandby\n"
+                   "  - start: OptStandby\n");
+        const fs::path scn = incompat_f.dir / "incompat.yaml";
+        write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/incompat_inner.yaml\n");
+        const Checked r = check_file(incompat_f.request_for(scn));
+        CHECK(!r.passed());
+        const auto errs = findings_with_code(r.findings, "scenario-peer", Severity::Error);
+        CHECK_EQ(errs.size(), std::size_t{1});
+        CHECK(errs[0].message.find("OptStandby") != std::string::npos);
+        CHECK(errs[0].file.find("incompat_inner.yaml") != std::string::npos);
+        CHECK_EQ(errs[0].line, std::size_t{3});
+        CHECK_EQ(errs[0].call_stack.size(), std::size_t{1});
+        CHECK(!r.participants[2].ecu.has_value());
+    }
 }
 
 TEST_CASE(scenario_peer_check_eligibility_and_last_live_ecu)
