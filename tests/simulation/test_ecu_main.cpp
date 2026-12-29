@@ -2916,12 +2916,7 @@ namespace {
 template <class Pred>
 bool wait_for_cond(const Pred& pred)
 {
-    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
-    while (!pred() && std::chrono::steady_clock::now() < deadline)
-    {
-        std::this_thread::sleep_for(5ms);
-    }
-    return pred();
+    return vehicle_sil::unit::eventually(pred, 30s, 5ms);
 }
 
 bool hub_has_ready(const vehicle_sil::control::Hub& hub, std::string_view name)
