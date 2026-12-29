@@ -10,7 +10,7 @@ The initial settings are `publish_enabled: false`, `schedule_enabled: false` and
 gh workflow run msys2-weekly.yml --ref main -f action=validate
 ```
 
-Only read access to repository contents is needed. Each UCRT64 profile gets a full update. Release includes Python jsonschema, Control includes shared gRPC. A second Windows runner checks the pre-build archive hash, paths and installed inventory, then runs the [Windows build checks](../.github/actions/windows-verify/action.yml). A third restores the same archive and the verified compiler cache from one-day artifacts. Check each job summary for successful restoration, then compare ccache hits, misses and build time at the same SHA and after a one-line launcher comment. Validation uses neither GHCR nor the shared Actions cache.
+Only read access to repository contents is needed. Each UCRT64 profile gets a full update. Release includes Python jsonschema, Control includes shared gRPC. A second Windows runner checks the pre-build archive hash, paths and installed inventory, then runs the [Windows build checks](../.github/actions/windows-verify/action.yml). A third restores the same archive and the verified compiler cache from one-day artifacts. Check each job summary for successful restoration, then compare ccache hits, misses and build time at the same SHA and after adding a temporary constant to one launcher source file. Validation uses neither GHCR nor the shared Actions cache.
 
 ## Enable in stages
 

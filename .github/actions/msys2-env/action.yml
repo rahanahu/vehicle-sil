@@ -121,24 +121,36 @@ runs:
         throw "Cannot pull $env:OCI_REF. Check GHCR availability and package read permission."
     - name: Verify before extracting into a clean directory
       if: inputs.source != 'cache'
+      id: archive
       shell: pwsh
       env:
         ARCHIVE: ${{ steps.pull.outputs.path || inputs.archive-path }}
         EXPECTED: ${{ inputs.expected-archive-sha256 }}
       run: |
         if (Test-Path "$env:RUNNER_TEMP\msys64") { throw 'MSYS2 destination already exists' }
+        $zstd = (Get-Command zstd.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+        if (-not $zstd) {
+          $zstd = @("$env:ProgramFiles\Git\usr\bin\zstd.exe", "$env:ProgramFiles\zstd\zstd.exe",
+                    'C:\msys64\usr\bin\zstd.exe') |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $zstd) { throw 'zstd.exe is required to verify and extract MSYS2' }
+          $env:PATH += ';' + (Split-Path $zstd)
+        }
+        "zstd_dir=$(Split-Path $zstd)" >> $env:GITHUB_OUTPUT
         python -S scripts/ci_msys2.py verify-archive --archive $env:ARCHIVE --expected-sha256 $env:EXPECTED
         if ($LASTEXITCODE) { throw 'Invalid MSYS2 archive' }
     - name: Extract with the same tar used to prepare the archive
       if: inputs.source != 'cache'
       shell: bash
       env:
+        ZSTD_DIR: ${{ steps.archive.outputs.zstd_dir }}
         ARCHIVE: ${{ steps.pull.outputs.path || inputs.archive-path }}
       run: |
         set -euo pipefail
+        export PATH="$PATH:$(cygpath -u "$ZSTD_DIR")"
         dest=$(cygpath -u "$RUNNER_TEMP")
         tar --zstd -xf "$(cygpath -u "$ARCHIVE")" -C "$dest"
-        mkdir -p "$dest/msys64/home" "$dest/msys64/tmp" "$dest/msys64/var/tmp"
+        mkdir -p "$dest/msys64/dev" "$dest/msys64/home" "$dest/msys64/tmp" "$dest/msys64/var/tmp"
     - name: Configure restored MSYS2 shell
       if: inputs.source != 'cache' || steps.restore.outputs.cache-hit == 'true'
       shell: pwsh
@@ -166,6 +178,7 @@ runs:
         RECIPE: ${{ inputs.recipe-version }}
         EXPECTED: ${{ inputs.expected-packages-hash }}
       run: |
-        pacman -Q > installed.txt
-        python -S scripts/ci_msys2.py normalize-packages --input installed.txt --profile "$PROFILE_NAME" \
+        inventory="$(cygpath -u "$RUNNER_TEMP")/installed.txt"
+        pacman -Q > "$inventory"
+        python -S scripts/ci_msys2.py normalize-packages --input "$inventory" --profile "$PROFILE_NAME" \
           --recipe-version "$RECIPE" --expected-packages-hash "$EXPECTED"

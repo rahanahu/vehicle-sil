@@ -109,6 +109,10 @@ jobs:
        (needs.baseline.result == 'success' && needs.resolve.outputs.publish_enabled == 'true' &&
         (needs.resolve.outputs.action == 'bootstrap' || needs.resolve.outputs.action == 'update')))
     runs-on: windows-2025
+    # Each matrix leg emits only its own name. Failed-job reruns can mix producer attempts.
+    outputs: &artifact-names
+      release: ${{ steps.artifact.outputs.release }}
+      control: ${{ steps.artifact.outputs.control }}
     strategy:
       matrix:
         profile: [release, control]
@@ -126,22 +130,26 @@ jobs:
         shell: msys2 {0}
         run: |
           mkdir candidate
-          pacman -Q > installed.txt
+          inventory="$(cygpath -u "$RUNNER_TEMP")/installed.txt"
+          pacman -Q > "$inventory"
           python -S scripts/ci_msys2.py normalize-packages --profile ${{ matrix.profile }} \
-            --input installed.txt --output candidate/packages.json
+            --input "$inventory" --output candidate/packages.json
       - name: Package only the clean MSYS2 root
+        id: artifact
         shell: bash
         run: |
           set -euo pipefail
           tar --zstd --hard-dereference -cf candidate/msys64.tar.zst \
+            --exclude=msys64/dev --exclude=msys64/etc/mtab \
             --exclude=msys64/home --exclude=msys64/tmp --exclude=msys64/var/tmp \
             --exclude=msys64/var/cache/pacman/pkg --exclude=msys64/etc/pacman.d/gnupg \
             -C "$(cygpath -u "$RUNNER_TEMP")" msys64
           hash=$(sha256sum candidate/msys64.tar.zst | cut -d' ' -f1)
           python -S scripts/ci_msys2.py verify-archive --archive candidate/msys64.tar.zst --expected-sha256 "$hash"
+          echo "${{ matrix.profile }}=candidate-$GITHUB_RUN_ATTEMPT-${{ matrix.profile }}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: candidate-${{ github.run_attempt }}-${{ matrix.profile }}
+          name: ${{ steps.artifact.outputs[matrix.profile] }}
           path: candidate
           compression-level: 0
           if-no-files-found: error
@@ -165,15 +173,20 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: candidate-${{ github.run_attempt }}-*
+          name: ${{ needs.prepare.outputs.release || 'missing-candidate' }}
+          path: candidate-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.prepare.outputs.control || 'missing-candidate' }}
+          path: candidate-control
       - id: pair
         env:
           MODE: ${{ needs.resolve.outputs.action }}
           BASE: ${{ needs.baseline.outputs.manifest }}
         run: |
           set -euo pipefail
-          release=candidate-$GITHUB_RUN_ATTEMPT-release
-          control=candidate-$GITHUB_RUN_ATTEMPT-control
+          release=candidate-release
+          control=candidate-control
           hash() { sha256sum "$1" | cut -d' ' -f1; }
           r=$(hash "$release/msys64.tar.zst")
           c=$(hash "$control/msys64.tar.zst")
@@ -209,7 +222,8 @@ jobs:
           echo "hash=$hash" | tee -a "$GITHUB_OUTPUT"
 
   verify:
-    needs: [resolve, compare]
+    needs: [resolve, prepare, compare]
+    outputs: *artifact-names
     if: "!cancelled() && needs.compare.result == 'success' && needs.compare.outputs.needs_update == 'true'"
     runs-on: windows-2025
     timeout-minutes: 150
@@ -238,7 +252,7 @@ jobs:
       - &candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: candidate-${{ github.run_attempt }}-${{ matrix.profile }}
+          name: ${{ needs.prepare.outputs[matrix.profile] || 'missing-candidate' }}
           path: candidate
       - &environment
         uses: ./.github/actions/msys2-env
@@ -263,11 +277,14 @@ jobs:
           ccache -s
           g++ --version | sed -n '1p' | sha256sum | cut -c1-12 > compiler.txt
       - name: Preserve the cache tree and timestamps
+        id: artifact
         shell: bash
-        run: tar --zstd -cf ccache.tar.zst .ccache
+        run: |
+          tar --zstd -cf ccache.tar.zst .ccache
+          echo "${{ matrix.profile }}=verified-$GITHUB_RUN_ATTEMPT-${{ matrix.profile }}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: verified-${{ github.run_attempt }}-${{ matrix.profile }}
+          name: ${{ steps.artifact.outputs[matrix.profile] }}
           path: |
             compiler.txt
             ccache.tar.zst
@@ -282,7 +299,7 @@ jobs:
           retention-days: 1
 
   validate-reuse:
-    needs: [resolve, compare, verify]
+    needs: [resolve, prepare, compare, verify]
     if: >-
       !cancelled() && needs.verify.result == 'success' && needs.resolve.outputs.action == 'validate'
     runs-on: windows-2025
@@ -297,7 +314,7 @@ jobs:
       - *cache-dir
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: verified-${{ github.run_attempt }}-${{ matrix.profile }}
+          name: ${{ needs.verify.outputs[matrix.profile] || 'missing-cache' }}
       - name: Restore verified cache artifact
         shell: bash
         run: |
@@ -309,15 +326,18 @@ jobs:
         run: |
           set -euo pipefail
           if [[ $PRESET == windows-mingw-release ]]; then
-            cmake --preset "$PRESET" -DVEHICLE_SIL_BATCH_UNIT_TESTS=ON
+            cmake --preset "$PRESET" -DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON -DVEHICLE_SIL_BATCH_UNIT_TESTS=ON
             targets=()
           else
             cmake --preset "$PRESET" -DCMAKE_C_FLAGS_DEBUG=-g1 -DCMAKE_CXX_FLAGS_DEBUG=-g1
             targets=(--target vehicle_sil_launch)
           fi
-          for change in same-sha one-line-comment; do
-            if [[ $change == one-line-comment ]]; then
-              printf '\n// MSYS2 reuse measurement\n' >> tools/launch/main.cpp
+          for change in same-sha one-tu-change; do
+            if [[ $change == one-tu-change ]]; then
+              git diff --quiet -- tools/launch/main.cpp
+              trap 'git restore --worktree -- tools/launch/main.cpp' EXIT
+              # Comments disappear during preprocessing and can still yield a cache hit.
+              printf '\n[[maybe_unused]] static constexpr int kMsys2ReuseProbe = 1;\n' >> tools/launch/main.cpp
             fi
             ccache -z
             start=$SECONDS
@@ -349,7 +369,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: verified-${{ github.run_attempt }}-*
+          name: ${{ needs.verify.outputs.release || 'missing-verified' }}
+          path: verified-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.verify.outputs.control || 'missing-verified' }}
+          path: verified-control
       - id: keys
         shell: bash
         env:
@@ -359,7 +384,7 @@ jobs:
           set -euo pipefail
           total=0
           for profile in release control; do
-            dir=verified-$GITHUB_RUN_ATTEMPT-$profile
+            dir=verified-$profile
             compiler=$(tr -d '\r\n' < "$dir/compiler.txt")
             [[ $compiler =~ ^[0-9a-f]{12}$ ]]
             bytes=$(stat -c%s "$dir/ccache.tar.zst")
@@ -369,7 +394,7 @@ jobs:
             echo "${profile}_key=ccache-msys2-v2-windows-mingw-$profile-$ENV_ID-$compiler-$CPP_HASH" >> "$GITHUB_OUTPUT"
           done
           echo "bytes=$total" >> "$GITHUB_OUTPUT"
-          tar --zstd -xf "verified-$GITHUB_RUN_ATTEMPT-release/ccache.tar.zst"
+          tar --zstd -xf "verified-release/ccache.tar.zst"
       - id: budget
         shell: bash
         env:
@@ -380,11 +405,12 @@ jobs:
           api="repos/$GITHUB_REPOSITORY/actions"
           gh api --paginate --slurp "$api/caches?per_page=100" > caches.json
           gh api "$api/cache/usage" > usage.json
-          for state in queued in_progress; do
+          for state in queued in_progress waiting requested pending; do
             gh api "$api/workflows/ci.yml/runs?branch=main&status=$state&per_page=1" > "$state.json"
           done
           python -S scripts/ci_msys2.py check-cache-budget --caches caches.json --usage usage.json \
-            --candidate-bytes "$CANDIDATE_BYTES" --in-progress in_progress.json --queued queued.json
+            --candidate-bytes "$CANDIDATE_BYTES" --in-progress in_progress.json --queued queued.json \
+            --waiting waiting.json --requested requested.json --pending pending.json
       - if: steps.budget.outputs.allow_seed != 'true'
         shell: bash
         run: echo "::error::Insufficient capacity, inconsistent API data, or main CI active"; exit 1
@@ -395,7 +421,7 @@ jobs:
       - shell: bash
         run: |
           mv .ccache release-cache
-          tar --zstd -xf "verified-$GITHUB_RUN_ATTEMPT-control/ccache.tar.zst"
+          tar --zstd -xf "verified-control/ccache.tar.zst"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -435,7 +461,7 @@ jobs:
           exit 1
 
   publish:
-    needs: [resolve, baseline, compare, verify, seed, verify-seed]
+    needs: [resolve, baseline, prepare, compare, verify, seed, verify-seed]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && github.repository == 'rahanahu/vehicle-sil' &&
       needs.resolve.result == 'success' && needs.baseline.result == 'success' &&
@@ -462,7 +488,13 @@ jobs:
       - if: env.MODE != 'rollback'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: candidate-${{ github.run_attempt }}-*
+          name: ${{ needs.prepare.outputs.release || 'missing-candidate' }}
+          path: candidate-release
+      - if: env.MODE != 'rollback'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.prepare.outputs.control || 'missing-candidate' }}
+          path: candidate-control
       - name: Authenticate publisher
         env:
           GH_TOKEN: ${{ github.token }}
@@ -508,7 +540,7 @@ jobs:
             profiles=()
             for profile in release control; do
               stage=stage-archive
-              dir=candidate-$GITHUB_RUN_ATTEMPT-$profile
+              dir=candidate-$profile
               if [[ $profile == release ]]; then
                 archive=$RELEASE_SHA; packages=$RELEASE_HASH
               else

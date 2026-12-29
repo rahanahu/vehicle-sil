@@ -13,6 +13,7 @@ import tarfile
 
 CONFIG = Path(__file__).resolve().parents[1] / ".github/msys2-ci.json"
 PROFILES = ("release", "control")
+ACTIVE_STATES = ("queued", "in_progress", "waiting", "requested", "pending")
 HEX = r"[0-9a-f]{64}"
 DIGEST = "sha256:" + HEX
 PACKAGE = r"[A-Za-z0-9_+][A-Za-z0-9_+@.-]*"
@@ -111,7 +112,7 @@ def validate_generation(g):
     for key in ("sequence", "run_id", "run_number", "run_attempt", "recipe_version"):
         integer(g[key])
     profiles = g["profiles"]
-    require(set(profiles) == set(PROFILES), "both profiles required")
+    require(isinstance(profiles, dict) and set(profiles) == set(PROFILES), "both profiles required")
     for p, entry in profiles.items():
         require(matches(DIGEST, entry["digest"]) and matches(HEX, entry["packages_hash"]),
                 f"invalid {p} digest or package hash")
@@ -211,7 +212,7 @@ def validate_publish_guard(live, live_digest, base_digest, base_sequence, candid
             "candidate does not extend live channel")
 
 
-def check_cache_budget(caches, usage, candidate_bytes, config, *, in_progress=None, queued=None):
+def check_cache_budget(caches, usage, candidate_bytes, config, **runs_by_state):
     """Accept a single aggregated response or gh api --paginate --slurp pages."""
     try:
         pages = caches if isinstance(caches, list) else [caches]
@@ -224,7 +225,8 @@ def check_cache_budget(caches, usage, candidate_bytes, config, *, in_progress=No
         used = sum(integer(row["size_in_bytes"]) for row in rows)
         require(used == integer(usage["active_caches_size_in_bytes"], 0), "inconsistent usage")
         if config["publish_enabled"]:
-            for runs in (in_progress, queued):
+            for state in ACTIVE_STATES:
+                runs = runs_by_state.get(state)
                 if (not isinstance(runs, dict) or type(runs.get("total_count")) is not int
                         or runs["total_count"] != 0 or runs.get("workflow_runs") != []):
                     return dict(allow_seed=False, reason="main_ci_busy_or_unknown")
@@ -240,15 +242,19 @@ def check_member(member):
     require(parts[0] == "msys64" and (member.isdir() or (member.isfile() and len(parts) > 1))
             and not member.linkname and not member.issparse(), f"unsafe tar entry {member.name!r}")
     forbidden = {".git", ".git-credentials", ".gitconfig", ".ssh", ".gnupg", ".aws", ".azure",
-                 ".docker", ".netrc", "_netrc", ".npmrc", ".pypirc", ".env", "credentials",
-                 "credentials.json", "id_rsa", "id_ed25519", "hosts.yml", "private-keys-v1.d",
+                 ".docker", ".netrc", "_netrc", ".npmrc", ".pypirc", ".env",
+                 "id_rsa", "id_ed25519", "private-keys-v1.d",
                  ".bash_history", ".kube", ".authinfo", ".gitcookies", ".wget-hsts"}
     for part in parts:
-        require(part and part == part.rstrip(" .") and not re.search(r'[\\:\x00-\x1f<>"|?*]', part)
+        require(part and part == part.rstrip(" .") and not re.search(r'[\\:\x00-\x1f\x7f<>"|?*]', part)
                 and not matches(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", part)
                 and part not in forbidden, f"unsafe archive path {member.name!r}")
     path = "/".join(parts[1:]) + "/"
-    require(not path.startswith(("home/", "users/", "root/", "tmp/", "var/tmp/", "var/cache/pacman/pkg/",
+    # Package trees include documentation and modules named "credentials".
+    if parts[-1] in ("credentials", "credentials.json", "hosts.yml"):
+        require(path.startswith(("usr/share/", "usr/lib/", "ucrt64/share/", "ucrt64/lib/")),
+                f"unexpected credential file {member.name!r}")
+    require(not path.startswith(("dev/", "etc/mtab/", "home/", "users/", "root/", "tmp/", "var/tmp/", "var/cache/pacman/pkg/",
                                  "etc/pacman.d/gnupg/")), f"private or temporary data {member.name!r}")
 
 
@@ -323,8 +329,8 @@ def parser():
     budget.add_argument("--caches", required=True)
     budget.add_argument("--usage", required=True)
     budget.add_argument("--candidate-bytes", type=int, required=True, help="sum of both compressed cache sizes")
-    budget.add_argument("--in-progress", help="main CI runs API response when publishing")
-    budget.add_argument("--queued", help="queued main CI runs API response when publishing")
+    for state in ACTIVE_STATES:
+        budget.add_argument("--" + state.replace("_", "-"), help=f"main CI {state} runs API response")
     build = commands.add_parser("build-channel-manifest", help="assemble a verified profile pair")
     rollback = commands.add_parser("plan-rollback", help="promote a retained pair as a new generation")
     rollback.add_argument("--target-digest", required=True)
@@ -382,7 +388,7 @@ def execute(args):
         try:
             runs = {}
             if c["publish_enabled"]:
-                runs = {k: load(getattr(args, k)) for k in ("in_progress", "queued") if getattr(args, k)}
+                runs = {k: load(getattr(args, k)) for k in ACTIVE_STATES if getattr(args, k)}
             return check_cache_budget(load(args.caches), load(args.usage), args.candidate_bytes, c, **runs)
         except (ValueError, OSError):
             return dict(allow_seed=False, reason="unreadable_cache_data")

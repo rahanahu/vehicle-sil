@@ -10,7 +10,7 @@
 gh workflow run msys2-weekly.yml --ref main -f action=validate
 ```
 
-必要な権限はリポジトリの内容の読み取りだけです。UCRT64 の Release には Python の jsonschema、Control には共有 gRPC を導入し、構成ごとに全体を更新します。2 台目の Windows ランナーがビルド前のアーカイブのハッシュ、パス、導入済みパッケージを検査し、[Windows のビルド検証](../../.github/actions/windows-verify/action.yml)を実行します。3 台目は保存期間 1 日の artifact から同じアーカイブと検証済みのコンパイラキャッシュを復元します。ジョブのサマリーで復元成功を確認し、同一 SHA とランチャーにコメントを 1 行加えた場合の ccache のヒット数、ミス数、ビルド時間を比較します。検証では GHCR と共有の Actions キャッシュを使いません。
+必要な権限はリポジトリの内容の読み取りだけです。UCRT64 の Release には Python の jsonschema、Control には共有 gRPC を導入し、構成ごとに全体を更新します。2 台目の Windows ランナーがビルド前のアーカイブのハッシュ、パス、導入済みパッケージを検査し、[Windows のビルド検証](../../.github/actions/windows-verify/action.yml)を実行します。3 台目は保存期間 1 日の artifact から同じアーカイブと検証済みのコンパイラキャッシュを復元します。ジョブのサマリーで復元成功を確認し、同一 SHA とランチャーのソースファイル 1 つに定数を一時的に加えた場合の ccache のヒット数、ミス数、ビルド時間を比較します。検証では GHCR と共有の Actions キャッシュを使いません。
 
 ## 段階的に有効化する
 

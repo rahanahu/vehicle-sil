@@ -136,10 +136,17 @@ class OfflineTests(unittest.TestCase):
                  "--expected-sha256", hashlib.sha256(raw).hexdigest())
         with self.assertRaises(ValueError):
             verify(raw, "f" * 64)
+        for path in ("msys64/usr/share/git/credentials", "msys64/ucrt64/lib/python/site-packages/credentials.py",
+                     "msys64/usr/lib/python/credentials/__init__.py", "msys64/usr/share/doc/git/credentials.json"):
+            with self.subTest(allowed=path):
+                verify(archive(path))
         for path in ("../file", "msys64/../file", "msys64/.. /file", "/msys64/file", "C:/file",
                      r"msys64\..\file", "msys64/usr/x:stream", "msys64/.GIT/config", "msys64/home/a",
                      "msys64/var/cache/pacman/pkg/foo", "msys64/root/.netrc", "msys64/etc/pacman.d/gnupg/a",
-                     "msys64/etc/.ssh/private", "msys64/.git-credentials", "msys64/.aws/config"):
+                     "msys64/etc/.ssh/private", "msys64/.git-credentials", "msys64/.aws/config",
+                     "msys64/.docker/config.json", "msys64/etc/.netrc", "msys64/etc/credentials",
+                     "msys64/etc/id_rsa", "msys64/usr/lib/id_ed25519", "msys64/etc/.gnupg/private-keys-v1.d/k",
+                     "msys64/usr/file\x7f", "msys64/dev/null", "msys64/etc/mtab"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 verify(archive(path))
         for data in (b"broken", raw[:1024], raw[:1024] + b"x" + raw[1025:], raw + raw, archive(kind=tarfile.SYMTYPE),
@@ -161,11 +168,12 @@ class OfflineTests(unittest.TestCase):
         enabled = {**self.config, "publish_enabled": True}
         cap = 2**29
         self.assertTrue(ci.check_cache_budget(caches, usage, cap, self.config)["allow_seed"])
-        self.assertTrue(ci.check_cache_budget(caches, usage, cap, enabled,
-                                              in_progress=idle, queued=idle)["allow_seed"])
+        states = ("queued", "in_progress", "waiting", "requested", "pending")
+        all_idle = dict.fromkeys(states, idle)
+        self.assertTrue(ci.check_cache_budget(caches, usage, cap, enabled, **all_idle)["allow_seed"])
         empty = {"total_count": 0, "actions_caches": []}
         unused = dict(active_caches_count=0, active_caches_size_in_bytes=0)
-        measured = ci.check_cache_budget(empty, unused, 1_500_000_000, enabled, in_progress=idle, queued=idle)
+        measured = ci.check_cache_budget(empty, unused, 1_500_000_000, enabled, **all_idle)
         self.assertTrue(measured["allow_seed"])
         self.assertEqual(measured["projected_bytes"], 1_500_000_000)
         for amount in (cap + 1, 1_300_000_000, 3 * 2**30, -1, True):
@@ -174,12 +182,21 @@ class OfflineTests(unittest.TestCase):
             self.assertFalse(ci.check_cache_budget(pages, usage, 1, self.config)["allow_seed"])
         for u in ({}, {**usage, "active_caches_size_in_bytes": 0}, {**usage, "active_caches_count": 1}):
             self.assertFalse(ci.check_cache_budget(caches, u, 1, self.config)["allow_seed"])
-        for a, b in ((None, idle), (idle, {}), (busy, idle), (idle, busy), (idle, {**busy, "workflow_runs": []})):
-            self.assertFalse(ci.check_cache_budget(caches, usage, 1, enabled, in_progress=a, queued=b)["allow_seed"])
+        for state in states:
+            for response in (None, {}, busy, {**busy, "workflow_runs": []}, {**busy, "total_count": 0}):
+                with self.subTest(state=state, response=response):
+                    runs = {**all_idle, state: response}
+                    self.assertFalse(ci.check_cache_budget(caches, usage, 1, enabled, **runs)["allow_seed"])
         args = ["check-cache-budget", "--caches", self.write("pages", caches),
                 "--usage", self.write("usage", usage), "--candidate-bytes", str(cap)]
         self.assertTrue(self.cli(*args)["allow_seed"])
-        self.assertFalse(self.cli("--config", self.write("config", enabled), *args)["allow_seed"])
+        publish = ["--config", self.write("config", enabled), *args]
+        self.assertFalse(self.cli(*publish)["allow_seed"])
+        for state in states:
+            publish.extend(["--" + state.replace("_", "-"), self.write(state, idle)])
+        self.assertTrue(self.cli(*publish)["allow_seed"])
+        self.write("waiting", busy)
+        self.assertFalse(self.cli(*publish)["allow_seed"])
         self.write("usage", b"{")
         self.assertFalse(self.cli(*args)["allow_seed"])
 
@@ -193,7 +210,8 @@ class OfflineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci.validate_publish_guard(live, digest, D1, seq, second)
         for patch in ({"sequence": 10}, {"run_number": 9}, {"env_id": "wrong"}, {"history": []},
-                      {"profiles": {"control": PAIR["control"]}}, {"run_attempt": True}):
+                      {"profiles": {"control": PAIR["control"]}}, {"profiles": list(ci.PROFILES)},
+                      {"run_attempt": True}):
             with self.assertRaises(ValueError):
                 ci.validate_publish_guard(first, D1, D1, 10, {**second, **patch})
         with self.assertRaises(ValueError):
@@ -311,6 +329,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn("oras ", self.job(job))
         self.assertNotIn("actions/cache", self.job("validate-reuse"))
         self.assertEqual(WORKFLOW.count("actions/cache/save@"), 2)
+        for name in ("baseline", "seed", "publish"):
+            gate = self.job(name).split("    if: >-\n", 1)[1].split("\n    runs-on:", 1)[0]
+            with self.subTest(gate=name):
+                self.assertIn("github.ref == 'refs/heads/main'", gate)
+                self.assertIn("github.repository == 'rahanahu/vehicle-sil'", gate)
+                self.assertIn("needs.resolve.outputs.publish_enabled == 'true'", gate)
         publish = self.job("publish")
         for token in ("packages: write", "github.ref == 'refs/heads/main'",
                       "github.repository == 'rahanahu/vehicle-sil'", "publish_enabled == 'true'",
@@ -322,16 +346,40 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(publish.index("validate-publish-guard"), publish.index("oras tag "))
         seed = self.job("seed")
         for token in ("publish_enabled == 'true'", "needs.verify.result == 'success'", "actions: read",
-                      "queued in_progress", "ci.yml/runs?branch=main", "--candidate-bytes", "--paginate --slurp"):
+                      "queued in_progress waiting requested pending", "ci.yml/runs?branch=main",
+                      "--candidate-bytes", "--paginate --slurp"):
             self.assertIn(token, seed)
         self.assertLess(seed.index("allow_seed != 'true'"), seed.index("actions/cache/save@"))
         self.assertIn("fail-on-cache-miss: true", self.job("verify-seed"))
         self.assertIn('[[ $HIT == true', self.job("verify-seed"))
         self.assertIn('.ref == "refs/heads/main"', self.job("verify-seed"))
         self.assertIn("needs.compare.outputs.needs_update == 'true'", self.job("verify"))
-        for token in ("same-sha one-line-comment", "ccache -z", "ccache -s", "--clean-first",
-                      "GITHUB_STEP_SUMMARY", "needs.resolve.outputs.action == 'validate'"):
-            self.assertIn(token, self.job("validate-reuse"))
+
+    def test_reuse_repeats_release_flags_and_changes_one_translation_unit(self):
+        reuse = self.job("validate-reuse")
+        release = reuse.split("if [[ $PRESET == windows-mingw-release ]]; then")[1].split("else")[0]
+        self.assertIn('cmake --preset "$PRESET" -DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON '
+                      '-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON', release)
+        for token in ("same-sha one-tu-change", "ccache -z", "ccache -s", "--clean-first",
+                      "GITHUB_STEP_SUMMARY", "needs.resolve.outputs.action == 'validate'",
+                      "[[maybe_unused]] static constexpr int kMsys2ReuseProbe", ">> tools/launch/main.cpp",
+                      "trap 'git restore --worktree -- tools/launch/main.cpp' EXIT"):
+            self.assertIn(token, reuse)
+
+    def test_reruns_use_each_producers_artifact_name(self):
+        for profile in ci.PROFILES:
+            self.assertIn(f"{profile}: ${{{{ steps.artifact.outputs.{profile} }}}}", self.job("prepare"))
+            for consumer in ("compare", "publish"):
+                self.assertIn(f"needs.prepare.outputs.{profile} ", self.job(consumer))
+            self.assertIn(f"needs.verify.outputs.{profile} ", self.job("seed"))
+        self.assertIn("outputs: *artifact-names", self.job("verify"))
+        self.assertIn("needs.prepare.outputs[matrix.profile]", self.job("verify"))
+        self.assertIn("- *candidate", self.job("validate-reuse"))
+        self.assertIn("needs.verify.outputs[matrix.profile]", self.job("validate-reuse"))
+        for step in WORKFLOW.split("uses: actions/download-artifact@")[1:]:
+            download = step.split("\n      - ", 1)[0]
+            self.assertNotIn("github.run_attempt", download)
+            self.assertIn("name: ${{ needs.", download)
 
     def test_pinned_actions_no_fallback_and_build_proofs(self):
         for text in (WORKFLOW, ENV, VERIFY):
@@ -347,6 +395,13 @@ class WorkflowTests(unittest.TestCase):
                       "pacman -Q", "--expected-packages-hash", "inputs.save-cache == 'true'"):
             self.assertIn(token, ENV)
         self.assertLess(ENV.index("verify-archive"), ENV.index("-xf"))
+        for path in ("dev", "etc/mtab", "home", "tmp", "var/cache/pacman/pkg"):
+            self.assertIn("--exclude=msys64/" + path, self.job("prepare"))
+        for text in (ENV, self.job("prepare")):
+            self.assertIn('inventory="$(cygpath -u "$RUNNER_TEMP")/installed.txt"', text)
+            self.assertNotIn("> installed.txt", text)
+        self.assertIn(r"Git\usr\bin\zstd.exe", ENV)
+        self.assertIn("steps.archive.outputs.zstd_dir", ENV)
         for token in ("startup rechecked", "extra+=(--no-build)", "mingw_runtime_dlls_standalone",
                       "shared: [^)]+", "copy_dlls_script", "--no-tests=error", "System32",
                       "version --json", "control-server"):

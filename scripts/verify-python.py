@@ -17,6 +17,7 @@ needs no C++ build:
            tests/scripts/test_doctor.py (scripts/doctor.py),
            tests/scripts/test_job_summary.py (scripts/job_summary.py), tests/scripts/test_check_docs.py
            (scripts/check-docs.py), tests/scripts/test_check_commits.py (scripts/check-commits.py),
+           tests/scripts/test_ci_msys2.py (scripts/ci_msys2.py and the MSYS2 workflow),
            tests/scripts/test_ci_workflow.py (.github/workflows/ci.yml),
            tests/scripts/test_ci_cache_policy.py (scripts/ci_cache_policy.py), tests/scripts/test_verify.py
            (scripts/verify.py), tests/scripts/test_verify_web.py (scripts/verify-web.py),
@@ -275,6 +276,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
                     s.run([python, "tests/scripts/test_check_commits.py"]),
                     s.run([python, "scripts/check-repo-rules.py"]),
                     s.run([python, "tests/scripts/test_check_repo_rules.py"]),
+                    s.run([python, "-B", "-S", "tests/scripts/test_ci_msys2.py"]),
                     s.run([python, "tests/scripts/test_ci_workflow.py"]),
                     s.run([python, "tests/scripts/test_ci_cache_policy.py"]),
                     s.run([python, "tests/scripts/test_verify.py"]),
