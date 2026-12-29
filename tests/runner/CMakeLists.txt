@@ -37,6 +37,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_stop_requests.cpp
     test_traffic.cpp
   LINK vehicle_sil::runner vehicle_sil::core # core: the time commands with a controller (test_control_rules.cpp)
+       vehicle_sil::trace
        vehicle_sil::can_log_j1939 # J1939 message reconstruction parity checks (test_run_can_recorder.cpp)
        vehicle_sil::control # the hub that the run's samples come from (test_traffic.cpp)
        vehicle_sil::control_silkit # the hub's transport of a real connection (test_run.cpp)

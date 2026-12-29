@@ -822,6 +822,7 @@ jobs:
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-release
+      VEHICLE_SIL_RECONNECT_TRACE: ${{ github.workspace }}/build/logs/reconnect
       MSYS2_PACKAGES: >-
         git
         mingw-w64-ucrt-x86_64-gcc
@@ -947,6 +948,20 @@ jobs:
             extra+=(--no-build)
           fi
           python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}" || exit $?
+          # Surface the handshake even when the job passes and no logs are uploaded.
+          for capture in build/logs/reconnect/trace-*.json; do
+            [ -f "$capture" ] || continue
+            python - "$capture" <<'PYTHON' || echo "::warning::Cannot summarize reconnect trace"
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              trace = json.load(stream)
+          events = sorted(trace["traceEvents"], key=lambda e: e.get("ts", 0))
+          session = next(e["args"]["arg"] for e in events if e["name"] == "case.b2")
+          names = [e["name"] for e in events if e["ph"] == "i" and e["args"]["arg"] == session]
+          print("Reconnect trace", "dropped", trace["otherData"]["dropped"], "probes", names.count("hub.probe_tx"),
+                "ready", names.count("hub.ready_set"), "first events", names[:16])
+          PYTHON
+          done
           # CTest can truncate a passing batch's JUnit output before the last startup records.
           startup_log=build/logs/ci-windows-mingw-release.junit.xml
           last_test=build/windows-mingw-release/Testing/Temporary/LastTest.log

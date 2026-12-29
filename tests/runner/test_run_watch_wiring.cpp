@@ -32,12 +32,15 @@
 #include "vehicle_sil/runner/run_events.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 #include "vehicle_sil/runner/stop_requests.hpp"
+#include "vehicle_sil/trace/trace.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -2296,6 +2299,7 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
 
         peerB2 = make_peer_b();
         agent_tx2 = std::make_unique<control_silkit::AgentTransport>(agentB2, *peerB2, agent_opts);
+        vehicle_sil::trace::instant("case.b2", -1, agent_tx2->session());
         peerB2->start(scaled_timeout(30s));
         // B2 is a non-stepping autonomous ParticipantRuntime started after wait_for_hellos() has
         // already returned. Match RunParticipants mid-run start (run_peer_start.cpp) by re-probing
@@ -2329,21 +2333,38 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
     CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
     CHECK(ready.wait(scaled_timeout(30s)));
 
-    peerB1->start(scaled_timeout(30s));
-    controller.set_start_window([&](const StartWindow& window) { stack.start.window(transport, controller, window); });
-    std::thread start_peer([&] { peerA->start(scaled_timeout(30s)); });
-    CHECK(stack.start.wait_for_start(controller, transport));
-    start_peer.join();
+    // Trace this case only. Preserve an externally owned profiling session.
+    const char* dir = std::getenv("VEHICLE_SIL_RECONNECT_TRACE");
+    const bool owns_trace = dir && *dir && vehicle_sil::trace::start(dir, 65536);
+    std::exception_ptr failure;
+    try
+    {
+        peerB1->start(scaled_timeout(30s));
+        controller.set_start_window([&](const StartWindow& window) { stack.start.window(transport, controller, window); });
+        auto start_peer = std::async(std::launch::async, [&] { peerA->start(scaled_timeout(30s)); });
+        const bool started = stack.start.wait_for_start(controller, transport);
+        start_peer.get();
+        CHECK(started);
 
-    // Even though BOTH HubTransport::links() and Hub::peers() now hold replaced_conn/replaced_inc,
-    // RunStart::note_control() deterministically recovered frozen_inc from ControlStart::links.
-    CHECK(hub_ptr != nullptr);
-    const auto live_link = transport.link("B");
-    CHECK(live_link.has_value());
-    CHECK_EQ(live_link->connection_id, replaced_conn);
-    CHECK(live_link->incarnation == replaced_inc);
-    CHECK_EQ(stack.outcome.participants[1].startup_connection_id, frozen_conn);
-    CHECK(stack.participants.active_incarnation(1) == frozen_inc);
+        // Even though BOTH HubTransport::links() and Hub::peers() now hold replaced_conn/replaced_inc,
+        // RunStart::note_control() deterministically recovered frozen_inc from ControlStart::links.
+        CHECK(hub_ptr != nullptr);
+        const auto live_link = transport.link("B");
+        CHECK(live_link.has_value());
+        CHECK_EQ(live_link->connection_id, replaced_conn);
+        CHECK(live_link->incarnation == replaced_inc);
+        CHECK_EQ(stack.outcome.participants[1].startup_connection_id, frozen_conn);
+        CHECK(stack.participants.active_incarnation(1) == frozen_inc);
+    }
+    catch (...)
+    {
+        failure = std::current_exception();
+    }
+    vehicle_sil::trace::instant(failure ? "case.failed" : "case.passed");
+    if (owns_trace)
+    {
+        static_cast<void>(vehicle_sil::trace::flush());
+    }
 
     agent_tx2.reset();
     if (peerB2)
@@ -2351,10 +2372,20 @@ TEST_CASE(run_start_note_control_preserves_frozen_link_incarnation_across_reconn
         peerB2->stop("done");
         peerB2.reset();
     }
+    agent_tx1.reset();
+    if (peerB1)
+    {
+        peerB1->stop("done");
+        peerB1.reset();
+    }
     peerA->stop("done");
     controller.stop("done");
     std::exception_ptr cleanup_error;
     stack.participants.end_children(false, 0, cleanup_error);
+    if (failure)
+    {
+        std::rethrow_exception(failure);
+    }
     CHECK(!cleanup_error);
 }
 

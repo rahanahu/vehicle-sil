@@ -379,6 +379,7 @@ struct HubTransport::State
             // incarnation's commands; its connection is only taken off the hub's books.
             hub->agent_disconnected(replaced->connection);
         }
+        trace::instant("hub.hello_accepted", -1, hello.session);
         ++n_hellos;
         changed.notify_all();
         // The participant's lifecycle state is not looked at here: what is known of it may be the
@@ -551,6 +552,7 @@ struct HubTransport::State
         }
         if (const auto ready = wire::addressed(span_of(event)); ready && ready->kind == wire::Kind::Ready)
         {
+            trace::instant("hub.ready_rx", -1, ready->session);
             if (const auto link = find(ready->session))
             {
                 bool is_current = false;
@@ -574,6 +576,7 @@ struct HubTransport::State
                             it != current.end() && it->second == link->session)
                         {
                             link->info.ready = true;
+                            trace::instant("hub.ready_set", -1, ready->session);
                             names[link->info.participant].ready = true;
                         }
                     }
@@ -676,6 +679,7 @@ bool HubTransport::State::Link::probe()
     }
     // On the publisher its commands take: an answer says that they arrive, and in this order.
     wire::encode_session(wire::Kind::Probe, session, sender->bytes);
+    trace::instant("hub.probe_tx", -1, session);
     commands->Publish(detail::span_of(sender->bytes));
     return true;
 }

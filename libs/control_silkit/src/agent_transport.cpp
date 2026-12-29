@@ -159,6 +159,10 @@ struct AgentTransport::State
         const auto to = wire::addressed(bytes);
         if (command_closed)
         {
+            if (trace::enabled() && to && to->kind == wire::Kind::Probe && to->session == session)
+            {
+                trace::instant("agent.probe_closed", -1, session);
+            }
             // The transport is closing or has gone: only the hub's answer to the last word is
             // still of interest (the destructor may be waiting for it).
             if (to && to->kind == wire::Kind::LastWordReceived && to->session == session)
@@ -187,8 +191,10 @@ struct AgentTransport::State
         hub_heard = true;
         if (to->kind == wire::Kind::Probe)
         {
+            trace::instant("agent.probe_rx", -1, session);
             // The hub's commands arrive here: say so (each time it asks).
             wire::encode_session(wire::Kind::Ready, session, submitted_bytes);
+            trace::instant("agent.ready_tx", -1, session);
             submitted->Publish(detail::span_of(submitted_bytes));
             availability_asked.store(true, std::memory_order_release);
             return;
@@ -294,12 +300,14 @@ AgentTransport::AgentTransport(control::Agent& agent, ParticipantRuntime& runtim
                                          state->on_command(event.data);
                                      });
     // Kept by SIL Kit (history 1) for a hub that subscribes later.
+    trace::instant("agent.hello_tx", -1, state->session);
     state->hello->Publish(detail::span_of(hello_bytes));
 
     lease_ = std::make_unique<control::TransportLease>(agent);
     {
         const std::lock_guard lock(state->command_mutex);
         state->command_closed = false;
+        trace::instant("agent.open", -1, state->session);
     }
     {
         const std::lock_guard lock(state->step_mutex);

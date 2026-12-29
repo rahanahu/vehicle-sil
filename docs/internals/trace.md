@@ -36,6 +36,22 @@ On Windows, set the variable in the shell in the same way before you start the l
 - Trace one run per process: `vehicle_sil_launch run`. `vehicle_sil_launch test` runs every scenario in one process, so its file mixes the runs (their virtual times start from 0 each), and the rings of every run's threads stay allocated until the end. `test` says so on stderr when the trace is on, and `scripts/trace-report.py` refuses such a file.
 - Do not take a speed baseline with the trace on.
 
+### Diagnosing a replacement connection
+
+The Windows MinGW Release job sets `VEHICLE_SIL_RECONNECT_TRACE` to
+`build/logs/reconnect`. Only the frozen-link reconnect test starts this trace,
+just before starting the first B. It keeps 65,536 records per recording thread
+and flushes after the startup checks, before cleanup. An existing
+`VEHICLE_SIL_TRACE` session retains control of its own output. A failed job
+uploads the directory with its other logs. A hard kill can still prevent a file.
+
+In the raw JSON, match the full integer `args.arg` of `case.b2` to the transport
+events and sort by `ts`. The marker follows construction, so look on both sides.
+A closed Probe before `agent.open` reached the agent before command admission.
+A publish attempt alone cannot establish delivery. Repeated attempts share
+a session. Check `otherData.dropped` before interpreting missing events.
+The step summary requires virtual steps and may be unavailable during startup.
+
 ## Reading the summary
 
 `scripts/trace-report.py` prints one block per part, with the mean, p50, p90 and p99 in µs over the steps after `--skip-ms` (200 by default) and before the last five. The details, with every participant's step, go to `build/logs/trace-report.json` (`--json`).
@@ -63,6 +79,11 @@ Each record has the steady clock's time, the virtual time of its step (`vt`, ns;
 
 | Name | Kind | Where | `vt` | `arg` |
 |---|---|---|---|---|
+| `agent.hello_tx`, `agent.open` | instant | Before Hello publish and at command admission | | session |
+| `hub.hello_accepted`, `hub.probe_tx` | instant | Accepted Hello and attempted Probe publish | | session |
+| `agent.probe_closed`, `agent.probe_rx`, `agent.ready_tx` | instant | Addressed Probe while closed, accepted Probe, attempted Ready publish | | session |
+| `hub.ready_rx`, `hub.ready_set` | instant | Ready decoded and readiness assigned to the current link | | session |
+| `case.b2`, `case.failed`, `case.passed` | instant | Replacement created and reconnect checks complete before cleanup | | B2 session for case.b2, otherwise zero |
 | `step` | span | `ParticipantRuntime`: the whole step on SIL Kit's thread, up to the hold's decision | the step | 1 when the step was held |
 | `step.handler` | span | The step handler (the participant's own work) | the step | |
 | `step.release` | instant | `release_step()` of a held step | the step | |
