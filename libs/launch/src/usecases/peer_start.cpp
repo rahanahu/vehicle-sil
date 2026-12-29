@@ -1619,6 +1619,101 @@ private:
         return std::to_string(random()) + "/" + std::to_string(random()) + "/";
     }();
 
+    enum class ControlsCheckMode
+    {
+        PreDescribe,
+        PostDescribeChoices,
+        Revalidate,
+    };
+
+    struct ControlsCheckResult
+    {
+        std::optional<PeerControlStartOutcome> refusal;
+        bool scenario_running = false;
+        bool run_stopping = false;
+    };
+
+    // Checks RunControls eligibility under a short ControlsLease (never held across --describe
+    // or condition-variable waits). Static so revalidation callbacks never capture `this`.
+    static ControlsCheckResult check_controls_for_start(PeerControlState& state, ControlsCheckMode mode)
+    {
+        const auto refused = [](std::string reason, std::string message) {
+            return ControlsCheckResult{
+                PeerControlStartOutcome{PeerControlStatus::Refused, std::move(reason), std::move(message), {}, 0, {}},
+                false,
+                false,
+            };
+        };
+
+        auto lease = state.acquire_controls();
+        if (!lease)
+        {
+            if (mode == ControlsCheckMode::Revalidate)
+            {
+                return {std::nullopt, false, true};
+            }
+            return refused("not-running", "the simulation is no longer active");
+        }
+
+        const auto stop_or_not_running = [&] {
+            return lease.controls->stops().requested() || lease.controls->phase() != runner::Phase::Running;
+        };
+        if (mode != ControlsCheckMode::Revalidate)
+        {
+            if (stop_or_not_running())
+            {
+                return refused("not-running", "the simulation is not running or a global stop has been requested");
+            }
+            if (const auto wr = lease.controls->write_refusal())
+            {
+                return refused(wr->reason.empty() ? std::string("scenario-running") : wr->reason, wr->message);
+            }
+            if (mode == ControlsCheckMode::PreDescribe && lease.controls->peer_op_busy())
+            {
+                return refused("peer-op-busy", "another individual peer operation is already in progress");
+            }
+            if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
+            {
+                return refused("not-running", ended->message);
+            }
+        }
+
+        runner::ControlStage control_stage = runner::ControlStage::Detached;
+        bool control_stop_requested = false;
+        bool scenario_running = false;
+        lease.controls->time().look([&](const runner::TimeFacts& facts) {
+            control_stage = facts.situation.stage;
+            control_stop_requested = facts.situation.stop_requested;
+            scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
+                               facts.situation.dynamic_scenario_running;
+        });
+        const bool control_not_attached = control_stop_requested || control_stage != runner::ControlStage::Attached;
+
+        if (mode == ControlsCheckMode::Revalidate)
+        {
+            const bool run_stopping = stop_or_not_running() || control_not_attached;
+            return {std::nullopt, lease.controls->write_refusal().has_value(), run_stopping};
+        }
+
+        if (control_not_attached)
+        {
+            return refused("not-running", "the simulation is not running or a global stop has been requested");
+        }
+        if (mode == ControlsCheckMode::PostDescribeChoices)
+        {
+            if (scenario_running)
+            {
+                return refused("scenario-running",
+                               "cannot start an individual participant while a scenario is running");
+            }
+            if (lease.controls->peer_op_busy())
+            {
+                return refused("peer-op-busy", "another individual peer operation is already in progress");
+            }
+        }
+        return {std::nullopt, scenario_running, false};
+    }
+
     PeerControlStartOutcome evaluate(const std::string& peer, const std::vector<control::Write>& initial_inputs,
                                      const std::optional<PeerControlStartRequest::ApprovedDefinition>& definition,
                                      const PeerControlCallContext& ctx, PeerPreparation* choices, bool saved)
@@ -1645,42 +1740,12 @@ private:
         }
 
         // Fast pre-describe checks under a short ControlsLease (never held across --describe).
-        bool scenario_running = false;
+        const auto pre_check = check_controls_for_start(*state_, ControlsCheckMode::PreDescribe);
+        if (pre_check.refusal)
         {
-            auto lease = state_->acquire_controls();
-            if (!lease)
-            {
-                return refused("not-running", "the simulation is no longer active");
-            }
-            if (lease.controls->stops().requested() || lease.controls->phase() != runner::Phase::Running)
-            {
-                return refused("not-running", "the simulation is not running or a global stop has been requested");
-            }
-            if (const auto wr = lease.controls->write_refusal())
-            {
-                return refused(wr->reason.empty() ? std::string("scenario-running") : wr->reason, wr->message);
-            }
-            if (lease.controls->peer_op_busy())
-            {
-                return refused("peer-op-busy", "another individual peer operation is already in progress");
-            }
-            if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
-            {
-                return refused("not-running", ended->message);
-            }
-            runner::ControlStage control_stage = runner::ControlStage::Detached;
-            bool control_stop_requested = false;
-            lease.controls->time().look([&](const runner::TimeFacts& facts) {
-                control_stage = facts.situation.stage;
-                control_stop_requested = facts.situation.stop_requested;
-                scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
-                                   facts.situation.dynamic_scenario_running;
-            });
-            if (control_stop_requested || control_stage != runner::ControlStage::Attached)
-            {
-                return refused("not-running", "the simulation is not running or a global stop has been requested");
-            }
+            return *pre_check.refusal;
         }
+        const bool scenario_running = pre_check.scenario_running;
 
         // Snapshot occupants outside any RunControls access. Fail closed when occupant tracking
         // is unavailable so start_peer never proceeds with an empty snapshot.
@@ -1813,46 +1878,10 @@ private:
 
         if (choices && prep.selection_prerequisite)
         {
+            if (const auto post_check = check_controls_for_start(*state_, ControlsCheckMode::PostDescribeChoices);
+                post_check.refusal)
             {
-                auto lease = state_->acquire_controls();
-                if (!lease)
-                {
-                    return refused("not-running", "the simulation is no longer active");
-                }
-                if (lease.controls->stops().requested() || lease.controls->phase() != runner::Phase::Running)
-                {
-                    return refused("not-running", "the simulation is not running or a global stop has been requested");
-                }
-                if (const auto wr = lease.controls->write_refusal())
-                {
-                    return refused(wr->reason.empty() ? std::string("scenario-running") : wr->reason, wr->message);
-                }
-                if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
-                {
-                    return refused("not-running", ended->message);
-                }
-                runner::ControlStage control_stage = runner::ControlStage::Detached;
-                bool control_stop_requested = false;
-                bool post_scenario_running = false;
-                lease.controls->time().look([&](const runner::TimeFacts& facts) {
-                    control_stage = facts.situation.stage;
-                    control_stop_requested = facts.situation.stop_requested;
-                    post_scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
-                                            facts.situation.dynamic_scenario_running;
-                });
-                if (control_stop_requested || control_stage != runner::ControlStage::Attached)
-                {
-                    return refused("not-running", "the simulation is not running or a global stop has been requested");
-                }
-                if (post_scenario_running)
-                {
-                    return refused("scenario-running",
-                                   "cannot start an individual participant while a scenario is running");
-                }
-                if (lease.controls->peer_op_busy())
-                {
-                    return refused("peer-op-busy", "another individual peer operation is already in progress");
-                }
+                return *post_check.refusal;
             }
             if (!local_peer_start_available())
             {
@@ -1937,23 +1966,9 @@ private:
             }
             rctx.expected_run_id = ctx_ptr->run_id;
             rctx.current_run_id = ctx_ptr->run_id;
-            if (auto lease = state_ptr->acquire_controls())
-            {
-                runner::ControlStage control_stage = runner::ControlStage::Detached;
-                bool control_stop_requested = false;
-                lease.controls->time().look([&](const runner::TimeFacts& facts) {
-                    control_stage = facts.situation.stage;
-                    control_stop_requested = facts.situation.stop_requested;
-                });
-                rctx.run_stopping = lease.controls->stops().requested() || control_stop_requested ||
-                                    lease.controls->phase() != runner::Phase::Running ||
-                                    control_stage != runner::ControlStage::Attached;
-                rctx.scenario_running = lease.controls->write_refusal().has_value();
-            }
-            else
-            {
-                rctx.run_stopping = true;
-            }
+            const auto reval_check = check_controls_for_start(*state_ptr, ControlsCheckMode::Revalidate);
+            rctx.run_stopping = reval_check.run_stopping;
+            rctx.scenario_running = reval_check.scenario_running;
             if (selected && (abandoned->load() || std::chrono::steady_clock::now() >= deadline))
             {
                 rctx.run_stopping = true;
