@@ -8,6 +8,7 @@ action SHA pinning, cross-file allowlist/include-closure guards, release CI gate
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -533,18 +534,34 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertNotRegex(CI_TEXT, r"\bpackages:\s*write\b")
 
         # `changes` exposes cache budget outputs via scripts/ci_cache_policy.py plan-budget.
-        self.assertEqual(
-            JOBS["changes"]["outputs"]["ccache_allow_json"],
-            "${{ steps.cache-budget.outputs.allow_json }}",
-        )
-        self.assertEqual(
-            JOBS["changes"]["outputs"]["ccache_ages_json"],
-            "${{ steps.cache-budget.outputs.cache_ages_json }}",
-        )
+        for out_key, expr in (
+            ("ccache_allow_json", "${{ steps.cache-budget.outputs.allow_json }}"),
+            ("ccache_ages_json", "${{ steps.cache-budget.outputs.cache_ages_json }}"),
+            ("msys2_allow_json", "${{ steps.cache-budget.outputs.msys2_allow_json }}"),
+            ("msys2_allow_release", "${{ steps.cache-budget.outputs.msys2_allow_release }}"),
+            ("msys2_allow_control", "${{ steps.cache-budget.outputs.msys2_allow_control }}"),
+        ):
+            self.assertEqual(JOBS["changes"]["outputs"][out_key], expr)
+
         budget_step = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "cache-budget")
         self.assertIn("scripts/ci_cache_policy.py plan-budget", budget_step["run"])
         self.assertIn("--cpp-hash", budget_step["run"])
         self.assertIn("--run-number", budget_step["run"])
+        self.assertIn("--msys2-pkg-hashes", budget_step["run"])
+        # Verify MSYS2_PKG_HASHES in `changes` stays in exact sync with both Windows jobs' MSYS2_PACKAGES.
+        expected_hashes = {}
+        for variant, job_name in (("release", "windows"), ("control", "windows-mingw-control")):
+            norm = " ".join(JOBS[job_name]["env"]["MSYS2_PACKAGES"].split())
+            expected_hashes[variant] = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+        self.assertEqual(
+            budget_step["env"]["MSYS2_PKG_HASHES"],
+            f"release={expected_hashes['release']},control={expected_hashes['control']}",
+        )
+
+        # All 6 cache-policy shell steps (changes:cache-budget + 5 ccache-policy steps) must pass
+        # dynamic expressions through env: (never inline `${{ ... }}` in run:) so valid Git refs
+        # containing quotes such as `refs/heads/rc"2` never break Bash syntax.
+        policy_steps_to_lint: list[tuple[str, dict]] = [("changes:cache-budget", budget_step)]
 
         # All 5 ccache job blocks (9 lineages total): record build start epoch, measure/prune on unfiltered
         # success(), and gate actions/cache/save on success() + main + non-exact-hit + ccache-policy should_save.
@@ -566,6 +583,7 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertIn("scripts/ci_cache_policy.py prune-and-decide", policy_step["run"], job_name)
             if job_name.startswith("windows"):
                 self.assertIn("cygpath -m", policy_step["run"], job_name)
+            policy_steps_to_lint.append((f"{job_name}:ccache-policy", policy_step))
 
             save_steps = [
                 s
@@ -581,8 +599,21 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertIn("steps.ccache-restore.outputs.cache-hit != 'true'", save_if, job_name)
             self.assertIn("steps.ccache-policy.outputs.should_save == 'true'", save_if, job_name)
 
-        # MSYS2 save & clean steps in both Windows jobs are restricted to refs/heads/main.
-        for job_name in ("windows", "windows-mingw-control"):
+        self.assertEqual(len(policy_steps_to_lint), 6)
+        for label, step_obj in policy_steps_to_lint:
+            run_text = str(step_obj["run"])
+            self.assertNotIn("${{", run_text, f"{label}: must pass dynamic expressions via env:, not inline in run:")
+            self.assertEqual(step_obj["env"].get("POLICY_REF"), "${{ github.ref }}", label)
+            if BASH is not None:
+                substituted = run_text.replace("${{ github.ref }}", 'refs/heads/rc"2')
+                proc = subprocess.run([BASH, "-n", "-c", substituted], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"{label}: bash -n failed: {proc.stderr}")
+
+        # MSYS2 save & clean steps in both Windows jobs are restricted to refs/heads/main AND the unified 10 GB budget.
+        for job_name, budget_out in (
+            ("windows", "needs.changes.outputs.msys2_allow_release == 'true'"),
+            ("windows-mingw-control", "needs.changes.outputs.msys2_allow_control == 'true'"),
+        ):
             steps = JOBS[job_name]["steps"]
             clean_msys = next(s for s in steps if s.get("name") == "Clean MSYS2 package cache before saving")
             save_msys = next(s for s in steps if s.get("name") == "Save MSYS2 environment")
@@ -590,6 +621,7 @@ class WorkflowInvariants(unittest.TestCase):
                 cond = str(step_obj.get("if", ""))
                 self.assertIn("github.ref == 'refs/heads/main'", cond, f"{job_name}:{label}")
                 self.assertIn("steps.msys2-cache.outputs.cache-hit != 'true'", cond, f"{job_name}:{label}")
+                self.assertIn(budget_out, cond, f"{job_name}:{label}")
 
     def test_non_gui_scripts_allowlist_has_no_gui_script_imports(self):
         look = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "look")["run"]

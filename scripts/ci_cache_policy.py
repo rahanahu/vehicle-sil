@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
-"""GitHub Actions compiler cache budget planner, local pruner, and save gate.
+"""GitHub Actions compiler & MSYS2 cache budget planner, local pruner, and save gate.
 
 Used by `.github/workflows/ci.yml` to keep repository Actions cache usage below
-the 10 GB eviction boundary without deleting caches or adding write permissions:
+the decimal 10 GB eviction boundary without deleting caches or adding write
+permissions:
 
   scripts/ci_cache_policy.py plan-budget ...
       Runs once in `changes` (job-scoped `actions: read`). On current-HEAD
-      `refs/heads/main` `push` / `workflow_dispatch` runs, reads all pages of
-      `/actions/caches` and `/actions/cache/usage`, deducts dynamic reserves
-      only for missing `main` non-ccache entries, excludes presets that already
-      have an exact-hit `-{cpp_hash}` on `main`, and packs eligible presets
-      (Tier 1: unsaved cold recovery, Windows first; Tier 2: existing caches
-      rotated by `run_number` over oldest-first order) into `preset -> max_save_bytes`.
-      Fails closed (`{}`) on API errors, truncation, usage mismatch, stale SHA,
-      or over-budget without failing CI.
+      `refs/heads/main` `push` / `workflow_dispatch` runs, fetches all pages of
+      `/actions/caches` and `/actions/cache/usage`, validates pagination and
+      usage consistency strictly, deducts dynamic reserves only for missing
+      non-ccache `main` entries, excludes exact-hit `-{cpp_hash}` ccache
+      presets, and packs both MSYS2 variants (`msys2-release`, `msys2-control`)
+      and all 9 ccache lineages into one unified decimal-10 GB budget:
+        - Tier 1: missing/diverged MSYS2 variants and unsaved ccache presets
+          (allocated full `hard_cap_bytes` for cold recovery, Windows first).
+        - Tier 2: existing non-exact-hit ccache presets and synced MSYS2
+          variants, ordered by deterministic SHA-256 `(run_number, slot)` hash
+          to avoid periodic stride aliasing and starvation.
+      Fails closed (empty allowlists, exit 0) on API errors, pagination drift,
+      usage/count mismatch, malformed payloads, stale SHA, or over-budget.
 
   scripts/ci_cache_policy.py prune-and-decide ...
       Runs in all 9 ccache lineages after a successful build. Measures pre-prune
       `.ccache` size, prunes stale objects on unfiltered builds (`--evict-older-than`
-      + `ccache -c` with safe fallback), measures post-prune raw and estimated
-      zstd tar sizes (even when upload is skipped), and gates `actions/cache/save`
-      on ref, budget allowlist, miss/age threshold, and per-preset size cap.
+      + `ccache -c` with non-blocking fallback on unsupported versions), measures
+      post-prune raw and estimated zstd tar sizes (even when upload is skipped),
+      and gates `actions/cache/save` on ref, budget allowlist, miss/age rule,
+      and per-preset size cap.
 
 Requires Python 3.11+ (standard library only, `python -S` safe).
 """
@@ -31,6 +38,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+import hashlib
 import json
 import math
 import os
@@ -55,26 +63,37 @@ DEFAULT_MARGIN_SECONDS = 120
 DEFAULT_MIN_AGE_SECONDS = 600
 DEFAULT_HTTP_TIMEOUT_SECONDS = 20.0
 MAX_CACHE_PAGES = 100
+MAX_SAFE_INT = 10**15  # 1 PB / upper sanity bound to prevent float/int anomalies
+MAX_USAGE_COUNT_DRIFT = 2
 
 # All 9 ccache lineages in `.github/workflows/ci.yml`:
-#   preset -> (default_estimate_bytes, hard_cap_bytes, is_windows)
-PRESET_SPECS: dict[str, tuple[int, int, bool]] = {
-    "windows-mingw-release": (650_000_000, 800_000_000, True),
-    "windows-mingw-control": (500_000_000, 600_000_000, True),
-    "linux-gcc-control": (1_200_000_000, 2_000_000_000, False),
-    "linux-clang-asan": (700_000_000, 1_000_000_000, False),
-    "linux-clang-tsan": (700_000_000, 1_000_000_000, False),
-    "linux-gcc-debug": (600_000_000, 800_000_000, False),
-    "linux-gcc-release": (550_000_000, 700_000_000, False),
-    "linux-gcc-static": (350_000_000, 400_000_000, False),
-    "linux-oldest-cmake": (350_000_000, 400_000_000, False),
+#   preset -> (hard_cap_bytes aligned with CCACHE_MAXSIZE, is_windows)
+PRESET_SPECS: dict[str, tuple[int, bool]] = {
+    "windows-mingw-release": (860_000_000, True),
+    "windows-mingw-control": (660_000_000, True),
+    "linux-gcc-control": (2_100_000_000, False),
+    "linux-clang-asan": (1_080_000_000, False),
+    "linux-clang-tsan": (1_080_000_000, False),
+    "linux-gcc-debug": (860_000_000, False),
+    "linux-gcc-release": (760_000_000, False),
+    "linux-gcc-static": (450_000_000, False),
+    "linux-oldest-cmake": (450_000_000, False),
 }
 PRESET_ORDER: tuple[str, ...] = tuple(PRESET_SPECS.keys())
 
-# Critical non-ccache caches on `refs/heads/main`. Only entries currently absent
-# from `refs/heads/main` are reserved dynamically so steady-state runs do not lock out.
+# MSYS2 environment cache slots managed inside the same unified 10 GB budget.
+MSYS2_DEFAULT_PKG_HASHES: dict[str, str] = {
+    "release": "799b0a974204",
+    "control": "434bfe660160",
+}
+MSYS2_VARIANT_ORDER: tuple[str, ...] = ("release", "control")
+MSYS2_DEFAULT_SLOT_BYTES = 380_000_000
+MSYS2_HARD_CAP_BYTES = 800_000_000
+_MSYS2_KEY_RE = re.compile(r"^msys64-ucrt64-v\d+-(?P<imgver>.+)-(?P<pkg_hash>[0-9a-fA-F]{12})$")
+
+# Critical non-ccache, non-MSYS2 caches on `refs/heads/main`. Only entries absent
+# from `refs/heads/main` are dynamically reserved (MSYS2 is tracked per-variant above).
 NON_CCACHE_RESERVES: tuple[tuple[str, tuple[str, ...], int], ...] = (
-    ("msys64", ("msys64-",), 1_450_000_000),
     ("node-modules", ("node-modules-",), 250_000_000),
     ("workbench-node-modules", ("workbench-node-modules-",), 180_000_000),
     ("consumer-fixtures", ("consumer-fixtures-",), 180_000_000),
@@ -120,12 +139,21 @@ class CcacheStats:
 class BudgetPlan:
     reason: str
     allow_map: dict[str, int] = field(default_factory=dict)
+    msys2_allow_map: dict[str, int] = field(default_factory=dict)
     cache_ages_days: dict[str, float] = field(default_factory=dict)
     current_used_bytes: int = 0
     remaining_budget_bytes: int = 0
     dynamic_reserve_bytes: int = 0
     missing_non_ccache: tuple[str, ...] = ()
     skipped_exact_hit: tuple[str, ...] = ()
+
+    @property
+    def msys2_allow_release(self) -> bool:
+        return "msys2-release" in self.msys2_allow_map
+
+    @property
+    def msys2_allow_control(self) -> bool:
+        return "msys2-control" in self.msys2_allow_map
 
 
 @dataclass(frozen=True)
@@ -153,19 +181,41 @@ def parse_bool_flag(raw: str) -> bool:
     raise argparse.ArgumentTypeError(f"expected true or false, got {raw!r}")
 
 
+def parse_msys2_pkg_hashes(raw: str) -> dict[str, str]:
+    """Parse `release=<hex12>,control=<hex12>` into a validated variant -> hash dict."""
+    if not raw or not raw.strip():
+        return dict(MSYS2_DEFAULT_PKG_HASHES)
+    parsed: dict[str, str] = {}
+    for item in raw.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise argparse.ArgumentTypeError(f"expected variant=hash, got {part!r}")
+        variant, pkg_hash = (s.strip().lower() for s in part.split("=", 1))
+        if variant not in MSYS2_VARIANT_ORDER or not re.fullmatch(r"[0-9a-f]{12}", pkg_hash):
+            raise argparse.ArgumentTypeError(f"invalid MSYS2 pkg hash spec: {part!r}")
+        parsed[variant] = pkg_hash
+    if set(parsed) != set(MSYS2_VARIANT_ORDER):
+        raise argparse.ArgumentTypeError("must provide both release=<hash> and control=<hash>")
+    return parsed
+
+
 def parse_iso_timestamp(raw: str) -> float | None:
-    """Parse an ISO-8601 UTC timestamp (including 7-digit fractional seconds) to Unix epoch."""
-    text = raw.strip()
-    if not text:
+    """Parse a strict ISO-8601 UTC timestamp (with optional fractional seconds) to epoch seconds."""
+    if not isinstance(raw, str):
         return None
-    normalized = re.sub(r"\.(\d{6})\d+(?=[Zz+-]|$)", r".\1", text)
+    text = raw.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})", text):
+        return None
+    normalized = re.sub(r"\.(\d{6})\d+(?=[Zz+-])", r".\1", text)
     if normalized.endswith(("Z", "z")):
         normalized = normalized[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(normalized)
     except ValueError:
         return None
-    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
+    return dt.timestamp()
 
 
 def write_github_outputs(path: str | Path | None, values: dict[str, Any]) -> None:
@@ -300,14 +350,12 @@ def parse_human_stats(text: str) -> CcacheStats | None:
         if m_max3:
             max_cache_size_kib = _parse_size_to_kib(m_max3.group(1), m_max3.group(2))
 
-    # ccache 3.x format
     m3_dir = re.search(r"^\s*cache hit \(direct\)\s+(\d+)\b", text, re.M)
     m3_pre = re.search(r"^\s*cache hit \(preprocessed\)\s+(\d+)\b", text, re.M)
     m3_miss = re.search(r"^\s*cache miss\s+(\d+)\b", text, re.M)
     if m3_dir and m3_pre and m3_miss:
         return CcacheStats(int(m3_dir.group(1)), int(m3_pre.group(1)), int(m3_miss.group(1)), cache_size_kib, max_cache_size_kib, "human-s-v3")
 
-    # ccache 4.x format: parse counters before "Local/Remote storage:" section
     call_lines: list[str] = []
     for line in text.splitlines():
         if re.match(r"^\s*(?:Local|Remote)\s+storage:", line):
@@ -324,7 +372,6 @@ def parse_human_stats(text: str) -> CcacheStats | None:
         preprocessed = int(m4_pre.group(1)) if m4_pre else 0
         return CcacheStats(direct, preprocessed, int(m4_miss.group(1)), cache_size_kib, max_cache_size_kib, "human-s-v4")
 
-    # ccache 4.x omits "Cacheable calls" when 0 compilations occurred.
     if re.search(r"^\s*Local storage:", text, re.M) and m_size4 and not re.search(r"^\s*(?:Cacheable calls|Hits|Misses):", call_section, re.M):
         return CcacheStats(0, 0, 0, cache_size_kib, max_cache_size_kib, "human-s-v4-zero")
     return None
@@ -497,19 +544,26 @@ def _default_http_get_json(url: str, token: str, timeout_seconds: float) -> tupl
             return exc.code, None
 
 
-def _is_nonneg_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+def _is_bounded_int(val: Any, upper: int = MAX_SAFE_INT) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= upper
 
 
 def _validate_cache_entry(entry: Any) -> dict[str, Any] | None:
     if not isinstance(entry, dict):
         return None
+    key, ref, version = entry.get("key"), entry.get("ref"), entry.get("version")
+    created_at, last_accessed_at = entry.get("created_at"), entry.get("last_accessed_at")
     if (
-        not _is_nonneg_int(entry.get("id"))
-        or not isinstance(entry.get("key"), str)
-        or not isinstance(entry.get("ref"), str)
-        or not _is_nonneg_int(entry.get("size_in_bytes"))
-        or not isinstance(entry.get("created_at"), str)
+        not _is_bounded_int(entry.get("id"))
+        or not isinstance(key, str)
+        or not key.strip()
+        or not isinstance(ref, str)
+        or not ref.strip()
+        or not isinstance(version, str)
+        or not version.strip()
+        or not _is_bounded_int(entry.get("size_in_bytes"))
+        or parse_iso_timestamp(created_at) is None
+        or parse_iso_timestamp(last_accessed_at) is None
     ):
         return None
     return entry
@@ -523,7 +577,7 @@ def fetch_all_caches(
     timeout_seconds: float,
     http_get: HttpGetter = _default_http_get_json,
 ) -> tuple[list[dict[str, Any]] | None, str]:
-    """Fetch every page of `GET /repos/{repo}/actions/caches` across all refs."""
+    """Fetch every page of `GET /repos/{repo}/actions/caches` with strict pagination integrity."""
     base = api_base.rstrip("/")
     by_id: dict[int, dict[str, Any]] = {}
     expected_total: int | None = None
@@ -540,26 +594,41 @@ def fetch_all_caches(
             return None, "api-error"
 
         total_count, items = payload.get("total_count"), payload.get("actions_caches")
-        if not _is_nonneg_int(total_count) or not isinstance(items, list):
+        if not _is_bounded_int(total_count) or not isinstance(items, list):
             print(f"ci_cache_policy: warning: invalid payload from {url}", file=sys.stderr)
             return None, "api-invalid-payload"
 
-        expected_total = total_count if expected_total is None else min(expected_total, total_count)
+        if expected_total is None:
+            expected_total = total_count
+        elif total_count != expected_total:
+            print(
+                f"ci_cache_policy: warning: total_count changed across pages ({expected_total} -> {total_count})",
+                file=sys.stderr,
+            )
+            return None, "api-pagination-drift"
+
         for raw_entry in items:
             validated = _validate_cache_entry(raw_entry)
             if validated is None:
                 print(f"ci_cache_policy: warning: invalid cache entry from {url}", file=sys.stderr)
                 return None, "api-invalid-payload"
-            by_id[validated["id"]] = validated
+            cid = validated["id"]
+            if cid in by_id:
+                print(f"ci_cache_policy: warning: duplicate cache id {cid} across pages", file=sys.stderr)
+                return None, "api-pagination-drift"
+            by_id[cid] = validated
 
         if not items or len(by_id) >= expected_total or len(items) < 100:
             break
 
     if expected_total is None:
         return None, "api-error"
-    if len(by_id) < expected_total:
-        print(f"ci_cache_policy: warning: incomplete cache pagination ({len(by_id)} < {expected_total})", file=sys.stderr)
-        return None, "api-incomplete-pages"
+    if len(by_id) != expected_total:
+        print(
+            f"ci_cache_policy: warning: cache pagination count mismatch ({len(by_id)} != {expected_total})",
+            file=sys.stderr,
+        )
+        return None, "api-pagination-drift"
     return list(by_id.values()), "ok"
 
 
@@ -582,10 +651,66 @@ def fetch_cache_usage(
         print(f"ci_cache_policy: warning: GET {url} returned status {status}", file=sys.stderr)
         return None, "api-usage-error"
     size, count = payload.get("active_caches_size_in_bytes"), payload.get("active_caches_count")
-    if not _is_nonneg_int(size) or not _is_nonneg_int(count):
+    if not _is_bounded_int(size) or not _is_bounded_int(count):
         print(f"ci_cache_policy: warning: invalid payload from {url}", file=sys.stderr)
         return None, "api-usage-error"
     return (size, count), "ok"
+
+
+def _tier2_hash_key(run_number: int, slot_name: str) -> bytes:
+    """Deterministic SHA-256 permutation key (avoids periodic stride aliasing)."""
+    return hashlib.sha256(f"{int(run_number)}:{slot_name}".encode("utf-8")).digest()
+
+
+def _inspect_msys2_slots(
+    main_caches: list[dict[str, Any]],
+    msys2_pkg_hashes: dict[str, str],
+) -> tuple[list[tuple[tuple[int, int], str, str, int]], list[tuple[bytes, str, str, int]]]:
+    """Inspect `msys2-release` and `msys2-control` on `refs/heads/main`.
+
+    Missing variants or a variant lagging behind a newer runner image version are
+    placed in Tier 1; synced variants participate in Tier 2.
+    """
+    per_variant: dict[str, tuple[str, float, int] | None] = {}
+    for variant in MSYS2_VARIANT_ORDER:
+        target_hash = msys2_pkg_hashes[variant].lower()
+        matches: list[tuple[float, str, int]] = []
+        for entry in main_caches:
+            m = _MSYS2_KEY_RE.match(str(entry["key"]))
+            if m and m.group("pkg_hash").lower() == target_hash:
+                ts = parse_iso_timestamp(str(entry["created_at"])) or 0.0
+                matches.append((ts, m.group("imgver"), int(entry["size_in_bytes"])))
+        if matches:
+            newest_ts, newest_img, newest_size = max(matches, key=lambda item: item[0])
+            per_variant[variant] = (newest_img, newest_ts, newest_size)
+        else:
+            per_variant[variant] = None
+
+    rel_info, ctrl_info = per_variant["release"], per_variant["control"]
+    diverged: set[str] = set()
+    if rel_info is not None and ctrl_info is not None and rel_info[0] != ctrl_info[0]:
+        if rel_info[1] < ctrl_info[1]:
+            diverged.add("release")
+        elif ctrl_info[1] < rel_info[1]:
+            diverged.add("control")
+        else:
+            diverged.update(("release", "control"))
+
+    tier1: list[tuple[tuple[int, int], str, str, int]] = []
+    tier2: list[tuple[bytes, str, str, int]] = []
+    for idx, variant in enumerate(MSYS2_VARIANT_ORDER):
+        slot_name = f"msys2-{variant}"
+        info = per_variant[variant]
+        if info is None:
+            tier1.append(((0, idx), "msys2", slot_name, MSYS2_DEFAULT_SLOT_BYTES))
+        else:
+            _img, _ts, existing_size = info
+            est_bytes = max(MSYS2_DEFAULT_SLOT_BYTES, min(MSYS2_HARD_CAP_BYTES, existing_size))
+            if variant in diverged:
+                tier1.append(((0, idx), "msys2", slot_name, est_bytes))
+            else:
+                tier2.append((b"", "msys2", slot_name, est_bytes))
+    return tier1, tier2
 
 
 def compute_budget_plan(
@@ -596,29 +721,51 @@ def compute_budget_plan(
     now_epoch: float,
     cpp_hash: str = "",
     run_number: int = 0,
+    msys2_pkg_hashes: dict[str, str] | None = None,
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
 ) -> BudgetPlan:
-    """Compute deterministic preset save allowlist from observed caches and usage."""
-    listed_bytes = sum(int(c["size_in_bytes"]) for c in caches)
+    """Compute unified deterministic allowlists (ccache + MSYS2) within decimal 10 GB."""
+    if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
+        print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
+        return BudgetPlan(reason="api-invalid-payload")
+
+    seen_ids: set[int] = set()
+    listed_bytes = 0
+    for entry in caches:
+        if _validate_cache_entry(entry) is None:
+            print("ci_cache_policy: warning: invalid cache entry in budget input", file=sys.stderr)
+            return BudgetPlan(reason="api-invalid-payload")
+        cid = int(entry["id"])
+        if cid in seen_ids:
+            print(f"ci_cache_policy: warning: duplicate cache id {cid}", file=sys.stderr)
+            return BudgetPlan(reason="api-pagination-drift")
+        seen_ids.add(cid)
+        listed_bytes += int(entry["size_in_bytes"])
+        if listed_bytes > MAX_SAFE_INT:
+            print("ci_cache_policy: warning: aggregate cache size exceeds sanity bound", file=sys.stderr)
+            return BudgetPlan(reason="api-invalid-payload")
+
     listed_count = len(caches)
     max_observed = max(listed_bytes, usage_bytes)
-    allowed_drift = max(500_000_000, int(max_observed * 0.15))
-
-    if (
-        (usage_count > 0 and listed_count == 0)
-        or (listed_count > 0 and usage_count == 0 and listed_bytes > 100_000_000)
-        or abs(listed_bytes - usage_bytes) > allowed_drift
-    ):
+    if abs(usage_count - listed_count) > MAX_USAGE_COUNT_DRIFT:
         print(
-            f"ci_cache_policy: warning: cache API mismatch (listed={listed_count}/{listed_bytes}, "
-            f"usage={usage_count}/{usage_bytes})",
+            f"ci_cache_policy: warning: cache count mismatch (listed={listed_count}, usage={usage_count})",
+            file=sys.stderr,
+        )
+        return BudgetPlan(reason="api-usage-count-mismatch", current_used_bytes=max_observed)
+
+    allowed_drift = max(500_000_000, (max_observed * 15) // 100)
+    if (listed_count > 0 and usage_count == 0 and listed_bytes > 100_000_000) or abs(listed_bytes - usage_bytes) > allowed_drift:
+        print(
+            f"ci_cache_policy: warning: cache size mismatch (listed={listed_bytes}, usage={usage_bytes})",
             file=sys.stderr,
         )
         return BudgetPlan(reason="api-usage-mismatch", current_used_bytes=max_observed)
 
-    main_caches = [c for c in caches if c.get("ref") == "refs/heads/main"]
-    main_keys = [str(c.get("key", "")) for c in main_caches]
+    main_caches = [c for c in caches if c["ref"] == "refs/heads/main"]
+    main_keys = [str(c["key"]) for c in main_caches]
+    pkg_hashes = dict(MSYS2_DEFAULT_PKG_HASHES) if msys2_pkg_hashes is None else msys2_pkg_hashes
 
     dynamic_reserve = 0
     missing_non_ccache: list[str] = []
@@ -628,26 +775,33 @@ def compute_budget_plan(
             missing_non_ccache.append(name)
 
     remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
-    tier1_unsaved: list[tuple[tuple[int, int], str, int]] = []
-    tier2_existing: list[tuple[tuple[float, int], str, int]] = []
+
+    # Tier 1: (group_rank, sub_rank), kind, slot_name, est_bytes
+    #   group_rank 0: missing/diverged MSYS2, 1: unsaved Windows ccache, 2: unsaved Linux ccache
+    msys2_t1, msys2_t2_raw = _inspect_msys2_slots(main_caches, pkg_hashes)
+    tier1: list[tuple[tuple[int, int], str, str, int]] = list(msys2_t1)
+    tier2: list[tuple[bytes, str, str, int]] = [
+        (_tier2_hash_key(run_number, slot_name), kind, slot_name, est_bytes)
+        for _unused, kind, slot_name, est_bytes in msys2_t2_raw
+    ]
+
     cache_ages_days: dict[str, float] = {}
     skipped_exact_hit: list[str] = []
-
     for idx, preset in enumerate(PRESET_ORDER):
-        default_est, hard_cap, is_windows = PRESET_SPECS[preset]
-        entries = [c for c in main_caches if str(c.get("key", "")).startswith(f"ccache-{preset}-")]
+        hard_cap, is_windows = PRESET_SPECS[preset]
+        entries = [c for c in main_caches if str(c["key"]).startswith(f"ccache-{preset}-")]
         if entries:
-            newest = max(entries, key=lambda e: parse_iso_timestamp(str(e.get("created_at", ""))) or 0.0)
-            newest_ts = parse_iso_timestamp(str(newest.get("created_at", ""))) or 0.0
+            newest = max(entries, key=lambda e: parse_iso_timestamp(str(e["created_at"])) or 0.0)
+            newest_ts = parse_iso_timestamp(str(newest["created_at"])) or 0.0
             cache_ages_days[preset] = round(max(0.0, (now_epoch - newest_ts) / 86400.0) if newest_ts > 0 else 0.0, 2)
-            if cpp_hash and any(str(e.get("key", "")).endswith(f"-{cpp_hash}") for e in entries):
+            if cpp_hash and any(str(e["key"]).endswith(f"-{cpp_hash}") for e in entries):
                 skipped_exact_hit.append(preset)
                 continue
-            existing_size = int(newest["size_in_bytes"])
-            est_bytes = min(hard_cap, max(existing_size + 50_000_000, int(existing_size * 1.15))) if existing_size > 0 else default_est
-            tier2_existing.append(((newest_ts, idx), preset, est_bytes))
+            latest_size = int(newest["size_in_bytes"])
+            est_bytes = min(hard_cap, max(latest_size + 50_000_000, (latest_size * 115) // 100)) if latest_size > 0 else hard_cap
+            tier2.append((_tier2_hash_key(run_number, preset), "ccache", preset, est_bytes))
         else:
-            tier1_unsaved.append(((0 if is_windows else 1, idx), preset, default_est))
+            tier1.append(((1 if is_windows else 2, idx), "ccache", preset, hard_cap))
 
     if remaining_budget <= 0:
         return BudgetPlan(
@@ -660,24 +814,26 @@ def compute_budget_plan(
             skipped_exact_hit=tuple(skipped_exact_hit),
         )
 
-    tier1_unsaved.sort(key=lambda item: item[0])
-    tier2_existing.sort(key=lambda item: item[0])
-    offset = max(0, int(run_number)) % len(tier2_existing) if tier2_existing else 0
-    ordered = [(p, est) for _, p, est in tier1_unsaved] + [
-        (p, est) for _, p, est in (tier2_existing[offset:] + tier2_existing[:offset])
-    ]
+    tier1.sort(key=lambda item: item[0])
+    tier2.sort(key=lambda item: (item[0], item[2]))
+    ordered = [(k, name, est) for _, k, name, est in tier1] + [(k, name, est) for _, k, name, est in tier2]
 
     allow_map: dict[str, int] = {}
+    msys2_allow_map: dict[str, int] = {}
     left = remaining_budget
-    for preset, est_bytes in ordered:
+    for kind, name, est_bytes in ordered:
         if est_bytes <= left:
-            allow_map[preset] = est_bytes
+            if kind == "msys2":
+                msys2_allow_map[name] = est_bytes
+            else:
+                allow_map[name] = est_bytes
             left -= est_bytes
 
-    reason = "ok" if allow_map else ("all-exact-hit" if not ordered else "budget-too-small")
+    reason = "ok" if (allow_map or msys2_allow_map) else ("all-exact-hit" if not ordered else "budget-too-small")
     return BudgetPlan(
         reason=reason,
         allow_map=allow_map,
+        msys2_allow_map=msys2_allow_map,
         cache_ages_days=cache_ages_days,
         current_used_bytes=max_observed,
         remaining_budget_bytes=remaining_budget,
@@ -696,6 +852,7 @@ def plan_budget(
     token: str,
     cpp_hash: str = "",
     run_number: int = 0,
+    msys2_pkg_hashes: dict[str, str] | None = None,
     api_base: str = "https://api.github.com",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
@@ -734,6 +891,7 @@ def plan_budget(
         now_epoch=time.time() if now_epoch is None else now_epoch,
         cpp_hash=cpp_hash,
         run_number=run_number,
+        msys2_pkg_hashes=msys2_pkg_hashes,
         budget_bytes=budget_bytes,
         safety_margin_bytes=safety_margin_bytes,
     )
@@ -753,7 +911,7 @@ def _parse_allow_map(raw_json: str) -> dict[str, int]:
     if not isinstance(parsed, dict):
         print("ci_cache_policy: warning: allow_json must be a JSON object; treating as empty", file=sys.stderr)
         return {}
-    return {k: v for k, v in parsed.items() if isinstance(k, str) and _is_nonneg_int(v) and v > 0}
+    return {k: v for k, v in parsed.items() if isinstance(k, str) and _is_bounded_int(v) and v > 0}
 
 
 def _parse_ages_map(raw_json: str) -> dict[str, float]:
@@ -880,6 +1038,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         token=os.environ.get(args.token_env, ""),
         cpp_hash=args.cpp_hash,
         run_number=args.run_number,
+        msys2_pkg_hashes=args.msys2_pkg_hashes,
         api_base=args.api_base,
         budget_bytes=args.budget_bytes,
         safety_margin_bytes=args.safety_margin_bytes,
@@ -888,11 +1047,17 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         timeout_seconds=args.timeout_seconds,
     )
     allow_json = json.dumps(plan.allow_map, separators=(",", ":"), sort_keys=True)
+    msys2_allow_json = json.dumps(plan.msys2_allow_map, separators=(",", ":"), sort_keys=True)
     ages_json = json.dumps(plan.cache_ages_days, separators=(",", ":"), sort_keys=True)
+    msys2_rel = "true" if plan.msys2_allow_release else "false"
+    msys2_ctrl = "true" if plan.msys2_allow_control else "false"
     write_github_outputs(
         args.github_output,
         {
             "allow_json": allow_json,
+            "msys2_allow_json": msys2_allow_json,
+            "msys2_allow_release": msys2_rel,
+            "msys2_allow_control": msys2_ctrl,
             "cache_ages_json": ages_json,
             "reason": plan.reason,
             "current_used_bytes": plan.current_used_bytes,
@@ -905,7 +1070,8 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         f"ci-cache-budget: reason={plan.reason} used={plan.current_used_bytes} "
         f"remaining={plan.remaining_budget_bytes} dynamic_reserve={plan.dynamic_reserve_bytes} "
         f"allowed={len(plan.allow_map)} exact_hit_skipped={len(plan.skipped_exact_hit)} "
-        f"allow_json={allow_json}"
+        f"msys2_release={msys2_rel} msys2_control={msys2_ctrl} "
+        f"allow_json={allow_json} msys2_allow_json={msys2_allow_json}"
     )
     if args.step_summary:
         append_step_summary(
@@ -915,7 +1081,8 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             f"remaining `{_format_mb(plan.remaining_budget_bytes, allow_negative=True)}`, "
             f"dynamic reserve `{_format_mb(plan.dynamic_reserve_bytes)}`, "
             f"exact-hit skipped `{len(plan.skipped_exact_hit)}`)\n"
-            f"- Allowed presets ({len(plan.allow_map)}): `{allow_json}`\n",
+            f"- Allowed ccache ({len(plan.allow_map)}): `{allow_json}`\n"
+            f"- Allowed MSYS2: `release={msys2_rel}`, `control={msys2_ctrl}` (`{msys2_allow_json}`)\n",
         )
     return 0
 
@@ -993,13 +1160,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_plan = sub.add_parser("plan-budget", help="Compute deterministic preset save allowlist from Actions cache API.")
+    p_plan = sub.add_parser("plan-budget", help="Compute deterministic preset + MSYS2 save allowlists.")
     p_plan.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="GitHub owner/repo")
     p_plan.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""), help="Git ref (e.g. refs/heads/main)")
     p_plan.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""), help="GitHub event name")
     p_plan.add_argument("--sha", default=os.environ.get("GITHUB_SHA", ""), help="Current commit SHA")
     p_plan.add_argument("--cpp-hash", default="", help="Current C++ build input hash (exclude exact-hit presets)")
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
+    p_plan.add_argument(
+        "--msys2-pkg-hashes",
+        type=parse_msys2_pkg_hashes,
+        default=dict(MSYS2_DEFAULT_PKG_HASHES),
+        help="MSYS2 package hashes as release=<hex12>,control=<hex12>",
+    )
     p_plan.add_argument("--token-env", default="GITHUB_TOKEN", help="Env var holding read-only GitHub token")
     p_plan.add_argument("--api-base", default="https://api.github.com", help="GitHub REST API base URL")
     p_plan.add_argument("--budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES, help="Total cache budget in bytes")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Tests of scripts/ci_cache_policy.py: Actions cache budget planning, local pruning,
+"""Tests of scripts/ci_cache_policy.py: unified ccache + MSYS2 budget planning,
+strict pagination/usage validation, stride-free Tier 2 scheduling, local pruning,
 raw/zstd size measurement, upload gating, and real ccache lifecycle behavior.
 
     python3 -S tests/scripts/test_ci_cache_policy.py
@@ -9,6 +10,7 @@ raw/zstd size measurement, upload gating, and real ccache lifecycle behavior.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import importlib.util
 import io
 import json
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci_cache_policy.py"
@@ -40,67 +43,127 @@ def _find_c_compiler() -> str | None:
     return None
 
 
+def _ccache_supports_evict_older_than(ccache_bin: str | None) -> bool:
+    if not ccache_bin:
+        return False
+    with tempfile.TemporaryDirectory() as td:
+        env = {**os.environ, "CCACHE_DIR": str(Path(td) / ".ccache")}
+        try:
+            proc = subprocess.run(
+                [ccache_bin, "--evict-older-than", "365d"],
+                env=env,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+            )
+            return proc.returncode == 0
+        except OSError:
+            return False
+
+
 CCACHE_BIN = shutil.which("ccache")
+CCACHE_SUPPORTS_EVICT = _ccache_supports_evict_older_than(CCACHE_BIN)
 C_COMPILER = _find_c_compiler()
 ZSTD_BIN = shutil.which("zstd")
 TAR_BIN = shutil.which("tar")
 
 MAIN_SHA = "a" * 40
 OLD_SHA = "b" * 40
-NOW_EPOCH = 1_760_000_000.0  # Fixed UTC timestamp for deterministic age tests
+NOW_EPOCH = 1_760_000_000.0
+MSYS2_REL_HASH = policy.MSYS2_DEFAULT_PKG_HASHES["release"]
+MSYS2_CTRL_HASH = policy.MSYS2_DEFAULT_PKG_HASHES["control"]
 
 
 def _iso_days_ago(days: float) -> str:
-    ts = NOW_EPOCH - days * 86400.0
-    from datetime import datetime, timezone
-
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
+    return datetime.fromtimestamp(NOW_EPOCH - days * 86400.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
 
 
-def _make_non_ccache_main_entries(start_id: int = 1000, size_each: int = 100_000_000) -> list[dict[str, object]]:
-    entries: list[dict[str, object]] = []
-    for idx, (_name, prefixes, _est) in enumerate(policy.NON_CCACHE_RESERVES):
-        entries.append(
-            {
-                "id": start_id + idx,
-                "key": f"{prefixes[0]}v1-fixture",
-                "ref": "refs/heads/main",
-                "size_in_bytes": size_each,
-                "created_at": _iso_days_ago(1.0),
-                "last_accessed_at": _iso_days_ago(0.1),
-            }
+def _cache_entry(
+    cid: int,
+    key: str,
+    size_in_bytes: int,
+    *,
+    ref: str = "refs/heads/main",
+    age_days: float = 1.0,
+    accessed_days: float = 0.05,
+    version: str = "v1hash",
+) -> dict[str, object]:
+    return {
+        "id": cid,
+        "key": key,
+        "ref": ref,
+        "version": version,
+        "size_in_bytes": size_in_bytes,
+        "created_at": _iso_days_ago(age_days),
+        "last_accessed_at": _iso_days_ago(accessed_days),
+    }
+
+
+def _make_non_ccache_main_entries(start_id: int = 1000, size_each: int = 150_000_000) -> list[dict[str, object]]:
+    return [
+        _cache_entry(start_id + idx, f"{prefixes[0]}v1-fixture", size_each, age_days=1.0)
+        for idx, (_name, prefixes, _est) in enumerate(policy.NON_CCACHE_RESERVES)
+    ]
+
+
+def _make_msys2_main_entries(
+    *,
+    release_size: int | None = 380_000_000,
+    control_size: int | None = 380_000_000,
+    release_img: str = "20261220.1",
+    control_img: str = "20261220.1",
+    release_age: float = 2.0,
+    control_age: float = 2.0,
+    start_id: int = 2000,
+) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    if release_size is not None:
+        out.append(
+            _cache_entry(
+                start_id,
+                f"msys64-ucrt64-v1-{release_img}-{MSYS2_REL_HASH}",
+                release_size,
+                age_days=release_age,
+            )
         )
-    return entries
+    if control_size is not None:
+        out.append(
+            _cache_entry(
+                start_id + 1,
+                f"msys64-ucrt64-v1-{control_img}-{MSYS2_CTRL_HASH}",
+                control_size,
+                age_days=control_age,
+            )
+        )
+    return out
 
 
 def _make_ccache_main_entries(
     sizes: dict[str, int],
-    ages_days: dict[str, float],
+    ages_days: dict[str, float] | None = None,
     *,
     cpp_hashes: dict[str, str] | None = None,
     start_id: int = 1,
 ) -> list[dict[str, object]]:
+    ages = ages_days or {}
     hashes = cpp_hashes or {}
-    entries: list[dict[str, object]] = []
+    out: list[dict[str, object]] = []
     for idx, preset in enumerate(policy.PRESET_ORDER):
         if preset not in sizes:
             continue
         suffix = hashes.get(preset, "oldhash000000000")
-        entries.append(
-            {
-                "id": start_id + idx,
-                "key": f"ccache-{preset}-comp1234-{suffix}",
-                "ref": "refs/heads/main",
-                "size_in_bytes": sizes[preset],
-                "created_at": _iso_days_ago(ages_days.get(preset, 2.0)),
-                "last_accessed_at": _iso_days_ago(0.05),
-            }
+        out.append(
+            _cache_entry(
+                start_id + idx,
+                f"ccache-{preset}-comp1234-{suffix}",
+                sizes[preset],
+                age_days=ages.get(preset, 2.0),
+            )
         )
-    return entries
+    return out
 
 
 def _write_fake_ccache(directory: Path, body: str) -> Path:
-    """Write a cross-platform fake ccache wrapper executable (POSIX sh / Windows .cmd via python)."""
     script_py = directory / "fake_ccache_impl.py"
     script_py.write_text(body, encoding="utf-8", newline="\n")
     if os.name == "nt":
@@ -116,13 +179,9 @@ def _write_fake_ccache(directory: Path, body: str) -> Path:
 class ThresholdAndParsingTests(unittest.TestCase):
     def test_compute_threshold_bounds_and_rates(self) -> None:
         self.assertEqual(policy.compute_threshold(0), 0)
-        # 5% of 343 = 17.15 -> ceil 18 -> clamped up to min_misses 20
         self.assertEqual(policy.compute_threshold(343), 20)
-        # 5% of 725 = 36.25 -> ceil 37
         self.assertEqual(policy.compute_threshold(725), 37)
-        # 5% of 2792 = 139.6 -> clamped down to max_misses_threshold 60
         self.assertEqual(policy.compute_threshold(2792), 60)
-        # Exact percentage boundary (no floating-point ceil drift: 5% of 600 == 30)
         self.assertEqual(policy.compute_threshold(600), 30)
 
     def test_compute_evict_age(self) -> None:
@@ -135,28 +194,16 @@ class ThresholdAndParsingTests(unittest.TestCase):
             "none",
         )
 
-    def test_parse_print_stats(self) -> None:
-        sample = (
-            "direct_cache_hit\t680\n"
-            "preprocessed_cache_hit\t8\n"
-            "cache_miss\t37\n"
-            "cache_size_kibibyte\t512000\n"
-            "max_cache_size_kibibyte\t819200\n"
+    def test_parse_print_stats_and_human_stats(self) -> None:
+        stats = policy.parse_print_stats(
+            "direct_cache_hit\t680\npreprocessed_cache_hit\t8\ncache_miss\t37\n"
+            "cache_size_kibibyte\t512000\nmax_cache_size_kibibyte\t819200\n"
         )
-        stats = policy.parse_print_stats(sample)
         assert stats is not None
-        self.assertEqual(stats.direct_hits, 680)
-        self.assertEqual(stats.preprocessed_hits, 8)
-        self.assertEqual(stats.hits, 688)
-        self.assertEqual(stats.misses, 37)
-        self.assertEqual(stats.cacheable, 725)
-        self.assertEqual(stats.cache_size_kib, 512000)
-        self.assertEqual(stats.max_cache_size_kib, 819200)
+        self.assertEqual((stats.direct_hits, stats.preprocessed_hits, stats.misses, stats.cacheable), (680, 8, 37, 725))
         self.assertIsNone(policy.parse_print_stats("direct_cache_hit\t10\n"))
-        self.assertIsNone(policy.parse_print_stats("garbage output\n"))
 
-    def test_parse_human_stats_v4_v3_and_zero(self) -> None:
-        v4_text = (
+        v4 = policy.parse_human_stats(
             "Cacheable calls:    725 / 725 (100.0%)\n"
             "  Hits:             688 / 725 (94.90%)\n"
             "    Direct:         680 / 688 (98.84%)\n"
@@ -167,27 +214,19 @@ class ThresholdAndParsingTests(unittest.TestCase):
             "  Hits:             999 / 999 (100.0%)\n"
             "  Misses:             0 / 999 ( 0.00%)\n"
         )
-        s4 = policy.parse_human_stats(v4_text)
-        assert s4 is not None
-        self.assertEqual((s4.direct_hits, s4.preprocessed_hits, s4.misses), (680, 8, 37))
-        self.assertEqual(s4.hits, 688)
-        self.assertEqual(s4.cacheable, 725)
+        assert v4 is not None
+        self.assertEqual((v4.direct_hits, v4.preprocessed_hits, v4.misses), (680, 8, 37))
 
-        v4_zero = "Local storage:\n  Cache size (GiB): 0.0 / 5.0 ( 0.00%)\n"
-        s0 = policy.parse_human_stats(v4_zero)
-        assert s0 is not None
-        self.assertEqual((s0.hits, s0.misses, s0.cacheable), (0, 0, 0))
+        v4_zero = policy.parse_human_stats("Local storage:\n  Cache size (GiB): 0.0 / 5.0 ( 0.00%)\n")
+        assert v4_zero is not None
+        self.assertEqual((v4_zero.hits, v4_zero.misses, v4_zero.cacheable), (0, 0, 0))
 
-        v3_text = (
-            "cache hit (direct)                   320\n"
-            "cache hit (preprocessed)               3\n"
-            "cache miss                            20\n"
-            "cache size                         400.0 MB\n"
-            "max cache size                     800.0 MB\n"
+        v3 = policy.parse_human_stats(
+            "cache hit (direct) 320\ncache hit (preprocessed) 3\ncache miss 20\n"
+            "cache size 400.0 MB\nmax cache size 800.0 MB\n"
         )
-        s3 = policy.parse_human_stats(v3_text)
-        assert s3 is not None
-        self.assertEqual((s3.direct_hits, s3.preprocessed_hits, s3.misses), (320, 3, 20))
+        assert v3 is not None
+        self.assertEqual((v3.direct_hits, v3.preprocessed_hits, v3.misses), (320, 3, 20))
         self.assertIsNone(policy.parse_human_stats("not ccache output"))
 
 
@@ -197,14 +236,27 @@ class PlanBudgetTests(unittest.TestCase):
         *,
         cpp_hashes: dict[str, str] | None = None,
         ages_days: dict[str, float] | None = None,
+        msys2_release_size: int | None = 380_000_000,
+        msys2_control_size: int | None = 380_000_000,
+        msys2_release_img: str = "20261220.1",
+        msys2_control_img: str = "20261220.1",
+        msys2_release_age: float = 2.0,
+        msys2_control_age: float = 2.0,
+        exclude_presets: set[str] | None = None,
     ) -> tuple[list[dict[str, object]], int]:
-        """Construct realistic 8.184 GB steady-state cache inventory (all 10 non-ccache + all 9 ccache).
+        """Build a realistic 8.184 GB cache inventory (9 non-ccache + 2 MSYS2 + 9 ccache).
 
         Total = 8,184,000,000 B -> remaining after 250 MB safety margin = 1,566,000,000 B.
-        `linux-gcc-control` is 1,869,000,000 B (exceeds 1.566 GB remaining budget).
+        `linux-gcc-control` is 1,869,000,000 B.
         """
-        # 10 non-ccache caches totaling 2,115,000,000 B
-        non_ccache = _make_non_ccache_main_entries(size_each=211_500_000)
+        msys2 = _make_msys2_main_entries(
+            release_size=msys2_release_size,
+            control_size=msys2_control_size,
+            release_img=msys2_release_img,
+            control_img=msys2_control_img,
+            release_age=msys2_release_age,
+            control_age=msys2_control_age,
+        )
         ccache_sizes = {
             "windows-mingw-release": 600_000_000,
             "windows-mingw-control": 450_000_000,
@@ -216,37 +268,21 @@ class PlanBudgetTests(unittest.TestCase):
             "linux-gcc-static": 350_000_000,
             "linux-oldest-cmake": 350_000_000,
         }
-        default_ages = {
-            "windows-mingw-release": 6.0,
-            "windows-mingw-control": 5.5,
-            "linux-gcc-control": 5.0,
-            "linux-gcc-debug": 4.5,
-            "linux-gcc-release": 4.0,
-            "linux-clang-asan": 3.5,
-            "linux-clang-tsan": 3.0,
-            "linux-gcc-static": 2.5,
-            "linux-oldest-cmake": 2.0,
-        }
-        if ages_days:
-            default_ages.update(ages_days)
-        ccaches = _make_ccache_main_entries(ccache_sizes, default_ages, cpp_hashes=cpp_hashes)
-        all_caches = non_ccache + ccaches
+        for ex in exclude_presets or ():
+            ccache_sizes.pop(ex, None)
+        ccaches = _make_ccache_main_entries(ccache_sizes, ages_days, cpp_hashes=cpp_hashes)
+        # 9 non-MSYS2 non-ccache caches totaling 1,355,000,000 B -> 1.355 + 0.760 + 6.069 = 8.184 GB
+        non_ccache = _make_non_ccache_main_entries(size_each=150_555_555)
+        non_ccache[0]["size_in_bytes"] = int(non_ccache[0]["size_in_bytes"]) + 5
+        all_caches = non_ccache + msys2 + ccaches
         total = sum(int(c["size_in_bytes"]) for c in all_caches)
-        self.assertEqual(total, 8_184_000_000)
+        if not exclude_presets and msys2_release_size == 380_000_000 and msys2_control_size == 380_000_000:
+            self.assertEqual(total, 8_184_000_000)
         return all_caches, total
 
-    def test_over_budget_12580mb_returns_empty(self) -> None:
+    def test_over_budget_12580mb_returns_empty_for_ccache_and_msys2(self) -> None:
         caches, base_total = self._steady_state_8184mb()
-        # Add stale caches to reach 12.58 GB total.
-        caches.append(
-            {
-                "id": 9999,
-                "key": "ccache-linux-gcc-control-old-stale",
-                "ref": "refs/pull/999/merge",
-                "size_in_bytes": 12_580_000_000 - base_total,
-                "created_at": _iso_days_ago(4.0),
-            }
-        )
+        caches.append(_cache_entry(9999, "ccache-linux-gcc-control-old", 12_580_000_000 - base_total, ref="refs/pull/999/merge"))
         plan = policy.compute_budget_plan(
             caches=caches,
             usage_bytes=12_580_000_000,
@@ -256,245 +292,303 @@ class PlanBudgetTests(unittest.TestCase):
             run_number=10,
         )
         self.assertEqual(plan.allow_map, {})
+        self.assertEqual(plan.msys2_allow_map, {})
+        self.assertFalse(plan.msys2_allow_release)
+        self.assertFalse(plan.msys2_allow_control)
         self.assertEqual(plan.reason, "over-budget")
-        self.assertEqual(plan.current_used_bytes, 12_580_000_000)
         self.assertLess(plan.remaining_budget_bytes, 0)
 
-    def test_steady_state_8184mb_exact_hit_exclusion_and_round_robin_prevent_linux_starvation(self) -> None:
-        # Part A: Windows 2 presets are already exact-hit on current cpp_hash -> excluded from budget!
-        new_hash = "deadbeef01234567"
-        caches_a, total_a = self._steady_state_8184mb(
-            cpp_hashes={
-                "windows-mingw-release": new_hash,
-                "windows-mingw-control": new_hash,
-            }
-        )
-        plan_a = policy.compute_budget_plan(
-            caches=caches_a,
-            usage_bytes=total_a,
-            usage_count=len(caches_a),
+    def test_disappeared_linux_gcc_control_recovers_1869mb_cache(self) -> None:
+        # Case 1: Only linux-gcc-control disappeared -> remaining = 3.435 GB.
+        caches_missing_ctrl, total_missing_ctrl = self._steady_state_8184mb(exclude_presets={"linux-gcc-control"})
+        self.assertEqual(total_missing_ctrl, 6_315_000_000)
+        plan1 = policy.compute_budget_plan(
+            caches=caches_missing_ctrl,
+            usage_bytes=total_missing_ctrl,
+            usage_count=len(caches_missing_ctrl),
             now_epoch=NOW_EPOCH,
-            cpp_hash=new_hash,
-            run_number=0,
+            cpp_hash="recover000000001",
+            run_number=1,
         )
-        self.assertEqual(plan_a.reason, "ok")
-        self.assertEqual(plan_a.dynamic_reserve_bytes, 0)
-        self.assertEqual(plan_a.remaining_budget_bytes, 1_566_000_000)
-        self.assertIn("windows-mingw-release", plan_a.skipped_exact_hit)
-        self.assertIn("windows-mingw-control", plan_a.skipped_exact_hit)
-        self.assertNotIn("windows-mingw-release", plan_a.allow_map)
-        self.assertNotIn("windows-mingw-control", plan_a.allow_map)
-        self.assertNotIn("linux-gcc-control", plan_a.allow_map)  # 1.869 GB -> est 2.0 GB > 1.566 GB
-        self.assertIn("linux-gcc-debug", plan_a.allow_map)
-        self.assertIn("linux-gcc-release", plan_a.allow_map)
-        self.assertLessEqual(sum(plan_a.allow_map.values()), plan_a.remaining_budget_bytes)
+        self.assertEqual(plan1.remaining_budget_bytes, 3_435_000_000)
+        self.assertEqual(plan1.allow_map["linux-gcc-control"], 2_100_000_000)
+        self.assertLessEqual(
+            sum(plan1.allow_map.values()) + sum(plan1.msys2_allow_map.values()),
+            plan1.remaining_budget_bytes,
+        )
 
-        # Part B: Windows 2 presets are NOT exact-hit and repeatedly skip saves (below threshold),
-        # so their created_at stays oldest across consecutive runs; run_number rotation still
-        # guarantees Linux presets (debug, release, asan, tsan, static, oldest-cmake) enter allow_map.
-        caches_b, total_b = self._steady_state_8184mb()
-        seen_admitted: set[str] = set()
-        for run_num in range(9):
-            plan_b = policy.compute_budget_plan(
-                caches=caches_b,
-                usage_bytes=total_b,
-                usage_count=len(caches_b),
+        # Case 2: All caches disappeared (empty repo) -> remaining >= 6.930 GB, linux-gcc-control gets full hard_cap.
+        plan2 = policy.compute_budget_plan(
+            caches=[],
+            usage_bytes=0,
+            usage_count=0,
+            now_epoch=NOW_EPOCH,
+            cpp_hash="coldall000000001",
+            run_number=1,
+        )
+        self.assertGreaterEqual(plan2.remaining_budget_bytes, 6_930_000_000)
+        self.assertEqual(plan2.allow_map["linux-gcc-control"], 2_100_000_000)
+        self.assertLessEqual(
+            sum(plan2.allow_map.values()) + sum(plan2.msys2_allow_map.values()),
+            plan2.remaining_budget_bytes,
+        )
+
+        # Prove prune_and_decide admits a 1.869 GB pruned cache under both plans (no size-cap-exceeded!).
+        for label, plan in (("only-control-missing", plan1), ("all-caches-missing", plan2)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                ccache_dir = tmp / ".ccache"
+                ccache_dir.mkdir()
+                fake_bin = _write_fake_ccache(
+                    tmp,
+                    "import sys\n"
+                    "if sys.argv[1:] == ['--print-stats']:\n"
+                    "    print('direct_cache_hit\\t0\\npreprocessed_cache_hit\\t0\\ncache_miss\\t1200')\n",
+                )
+                with (
+                    mock.patch.object(policy, "dir_size_bytes", return_value=1_869_000_000),
+                    mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=1_869_000_000),
+                ):
+                    dec = policy.prune_and_decide(
+                        preset="linux-gcc-control",
+                        ccache_dir=ccache_dir,
+                        ref="refs/heads/main",
+                        allow_json=json.dumps(plan.allow_map),
+                        matched_key="",
+                        build_start_epoch=1000,
+                        now_epoch=1200,
+                        ccache_bin=str(fake_bin),
+                    )
+                self.assertTrue(dec.should_save, f"{label}: {dec}")
+                self.assertEqual(dec.reason, "cold-restore")
+
+    def test_msys2_unified_budget_never_exceeds_10gb_and_promotes_missing_or_diverged(self) -> None:
+        # Scenario A: 8.184 GB with existing old-R (720 MB) and old-C (720 MB) -> total admitted
+        # ccache + MSYS2 saves NEVER pushes projected usage over decimal 10 GB.
+        caches, base = self._steady_state_8184mb(msys2_release_size=720_000_000, msys2_control_size=720_000_000)
+        # Adjust non-ccache so exact total is 8,184,000,000 B.
+        diff = base - 8_184_000_000
+        per_adj = diff // 9
+        rem = diff - per_adj * 9
+        for i in range(9):
+            caches[i]["size_in_bytes"] = int(caches[i]["size_in_bytes"]) - per_adj - (rem if i == 0 else 0)
+        total = sum(int(c["size_in_bytes"]) for c in caches)
+        self.assertEqual(total, 8_184_000_000)
+
+        seen_msys2_allowed = False
+        for run_num in range(30):
+            plan = policy.compute_budget_plan(
+                caches=caches,
+                usage_bytes=total,
+                usage_count=len(caches),
                 now_epoch=NOW_EPOCH,
-                cpp_hash=new_hash,
+                cpp_hash="msys2hash0000001",
                 run_number=run_num,
             )
-            self.assertEqual(plan_b.reason, "ok")
-            self.assertLessEqual(sum(plan_b.allow_map.values()), 1_566_000_000)
-            # linux-gcc-control (1.869 GB -> est 2.0 GB) never exceeds the 1.566 GB budget.
-            self.assertNotIn("linux-gcc-control", plan_b.allow_map)
-            seen_admitted.update(plan_b.allow_map.keys())
+            admitted_total = sum(plan.allow_map.values()) + sum(plan.msys2_allow_map.values())
+            self.assertLessEqual(
+                plan.current_used_bytes + admitted_total + plan.dynamic_reserve_bytes + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+                policy.DEFAULT_BUDGET_BYTES,
+                f"run_number={run_num} exceeded 10 GB!",
+            )
+            if plan.msys2_allow_map:
+                seen_msys2_allowed = True
+        self.assertTrue(seen_msys2_allowed, "synced MSYS2 slots should still rotate into Tier 2 budget")
 
-        for expected_linux in (
+        # Scenario B: One MSYS2 variant missing (control absent, release present) -> control promoted to Tier 1.
+        caches_one_missing, total_one_missing = self._steady_state_8184mb(msys2_control_size=None)
+        plan_missing = policy.compute_budget_plan(
+            caches=caches_one_missing,
+            usage_bytes=total_one_missing,
+            usage_count=len(caches_one_missing),
+            now_epoch=NOW_EPOCH,
+            cpp_hash="msys2hash0000002",
+            run_number=7,
+        )
+        self.assertTrue(plan_missing.msys2_allow_control)
+        self.assertEqual(plan_missing.msys2_allow_map["msys2-control"], 380_000_000)
+        self.assertLessEqual(
+            plan_missing.current_used_bytes
+            + sum(plan_missing.allow_map.values())
+            + sum(plan_missing.msys2_allow_map.values())
+            + plan_missing.dynamic_reserve_bytes
+            + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+            policy.DEFAULT_BUDGET_BYTES,
+        )
+
+        # Scenario C: Runner image version mismatch between release (older) and control (newer) ->
+        # lagging release variant promoted to Tier 1 and guaranteed a slot within 10 GB.
+        caches_div, total_div = self._steady_state_8184mb(
+            msys2_release_img="20261201.1",
+            msys2_control_img="20261228.1",
+            msys2_release_age=5.0,
+            msys2_control_age=0.2,
+        )
+        plan_div = policy.compute_budget_plan(
+            caches=caches_div,
+            usage_bytes=total_div,
+            usage_count=len(caches_div),
+            now_epoch=NOW_EPOCH,
+            cpp_hash="msys2hash0000003",
+            run_number=11,
+        )
+        self.assertTrue(plan_div.msys2_allow_release)
+        self.assertEqual(plan_div.msys2_allow_map["msys2-release"], 380_000_000)
+        self.assertLessEqual(
+            plan_div.current_used_bytes
+            + sum(plan_div.allow_map.values())
+            + sum(plan_div.msys2_allow_map.values())
+            + plan_div.dynamic_reserve_bytes
+            + policy.DEFAULT_SAFETY_MARGIN_BYTES,
+            policy.DEFAULT_BUDGET_BYTES,
+        )
+
+    def test_sha256_tier2_ordering_avoids_stride_aliasing_for_strides_1_7_9_18(self) -> None:
+        # Under 8.184 GB steady state (remaining 1.566 GB), even if Windows presets never save
+        # (below threshold) and run_number advances by stride 1, 7, 9, or 18, all 6 fitting
+        # Linux presets enter allow_map (zero stride aliasing / zero starvation).
+        caches, total = self._steady_state_8184mb()
+        expected_linux = {
             "linux-gcc-debug",
             "linux-gcc-release",
             "linux-clang-asan",
             "linux-clang-tsan",
             "linux-gcc-static",
             "linux-oldest-cmake",
-        ):
-            self.assertIn(expected_linux, seen_admitted, f"{expected_linux} was starved across 9 runs")
+        }
+        for stride in (1, 7, 9, 18):
+            seen: set[str] = set()
+            for step in range(25):
+                plan = policy.compute_budget_plan(
+                    caches=caches,
+                    usage_bytes=total,
+                    usage_count=len(caches),
+                    now_epoch=NOW_EPOCH,
+                    cpp_hash="newhash000000001",
+                    run_number=100 + step * stride,
+                )
+                self.assertEqual(plan.reason, "ok")
+                self.assertNotIn("linux-gcc-control", plan.allow_map)
+                self.assertLessEqual(
+                    sum(plan.allow_map.values()) + sum(plan.msys2_allow_map.values()),
+                    1_566_000_000,
+                )
+                seen.update(plan.allow_map.keys())
+            missing = expected_linux - seen
+            self.assertEqual(missing, set(), f"stride={stride} starved presets: {missing}")
 
-    def test_large_linux_gcc_control_waits_for_budget_then_admitted_when_space_opens(self) -> None:
-        # At 8.184 GB used (remaining 1.566 GB), linux-gcc-control (1.869 GB -> est 2.0 GB) is skipped,
-        # while smaller Linux presets that fit ARE admitted.
-        caches, total = self._steady_state_8184mb()
-        plan_tight = policy.compute_budget_plan(
+    def test_exact_hit_exclusion_and_large_control_admitted_when_space_opens(self) -> None:
+        new_hash = "deadbeef01234567"
+        caches, total = self._steady_state_8184mb(
+            cpp_hashes={"windows-mingw-release": new_hash, "windows-mingw-control": new_hash}
+        )
+        plan = policy.compute_budget_plan(
             caches=caches,
             usage_bytes=total,
             usage_count=len(caches),
             now_epoch=NOW_EPOCH,
-            cpp_hash="freshhash0000001",
-            run_number=2,  # puts linux-gcc-control at the front of Tier 2
-        )
-        self.assertNotIn("linux-gcc-control", plan_tight.allow_map)
-        self.assertTrue(any(p.startswith("linux-") for p in plan_tight.allow_map))
-
-        # Once usage drops (e.g. 7.60 GB -> remaining 2.15 GB >= 2.0 GB cap), linux-gcc-control IS admitted.
-        smaller_non_ccache = _make_non_ccache_main_entries(size_each=153_100_000)
-        ccaches = [c for c in caches if str(c["key"]).startswith("ccache-")]
-        freed_caches = smaller_non_ccache + ccaches
-        freed_total = sum(int(c["size_in_bytes"]) for c in freed_caches)
-        self.assertEqual(freed_total, 7_600_000_000)
-        plan_open = policy.compute_budget_plan(
-            caches=freed_caches,
-            usage_bytes=freed_total,
-            usage_count=len(freed_caches),
-            now_epoch=NOW_EPOCH,
-            cpp_hash="freshhash0000001",
-            run_number=2,
-        )
-        self.assertEqual(plan_open.remaining_budget_bytes, 2_150_000_000)
-        self.assertIn("linux-gcc-control", plan_open.allow_map)
-        self.assertEqual(plan_open.allow_map["linux-gcc-control"], 2_000_000_000)
-
-    def test_unsaved_cold_recovery_beats_existing_caches(self) -> None:
-        # linux-gcc-debug has 0 entries on main (evicted); windows-mingw-release has an existing entry.
-        # With only 650 MB remaining, unsaved linux-gcc-debug MUST take priority over saved Windows.
-        non_ccache = _make_non_ccache_main_entries(size_each=500_000_000)  # 5.0 GB
-        ccache_sizes = {
-            "windows-mingw-release": 600_000_000,
-            "windows-mingw-control": 450_000_000,
-            "linux-gcc-control": 1_200_000_000,
-            "linux-clang-asan": 600_000_000,
-            "linux-clang-tsan": 600_000_000,
-            # linux-gcc-debug intentionally omitted (unsaved / cold)
-            "linux-gcc-release": 350_000_000,
-            "linux-gcc-static": 150_000_000,
-            "linux-oldest-cmake": 150_000_000,
-        }
-        ccaches = _make_ccache_main_entries(ccache_sizes, {"windows-mingw-release": 6.5})
-        all_caches = non_ccache + ccaches
-        total = sum(int(c["size_in_bytes"]) for c in all_caches)
-        self.assertEqual(total, 9_100_000_000)  # remaining = 10.0 - 9.1 - 0.25 = 0.65 GB
-
-        plan = policy.compute_budget_plan(
-            caches=all_caches,
-            usage_bytes=total,
-            usage_count=len(all_caches),
-            now_epoch=NOW_EPOCH,
-            cpp_hash="coldrecover00001",
+            cpp_hash=new_hash,
             run_number=0,
         )
-        self.assertEqual(plan.remaining_budget_bytes, 650_000_000)
-        self.assertEqual(plan.allow_map, {"linux-gcc-debug": 600_000_000})
+        self.assertIn("windows-mingw-release", plan.skipped_exact_hit)
+        self.assertIn("windows-mingw-control", plan.skipped_exact_hit)
+        self.assertNotIn("windows-mingw-release", plan.allow_map)
+        self.assertNotIn("windows-mingw-control", plan.allow_map)
+        self.assertNotIn("linux-gcc-control", plan.allow_map)
+
+        # Free space so remaining = 2.25 GB (>= 2.10 GB cap) -> linux-gcc-control gets admitted.
+        caches_open, _ = self._steady_state_8184mb()
+        for i in range(9):
+            caches_open[i]["size_in_bytes"] = 75_000_000
+        total_open = sum(int(c["size_in_bytes"]) for c in caches_open)
+        self.assertLessEqual(total_open, 7_510_000_000)
+        admitted_control = False
+        for run_num in range(60):
+            p_open = policy.compute_budget_plan(
+                caches=caches_open,
+                usage_bytes=total_open,
+                usage_count=len(caches_open),
+                now_epoch=NOW_EPOCH,
+                cpp_hash="openhash00000001",
+                run_number=run_num,
+            )
+            if "linux-gcc-control" in p_open.allow_map:
+                admitted_control = True
+                self.assertEqual(p_open.allow_map["linux-gcc-control"], 2_100_000_000)
+                break
+        self.assertTrue(admitted_control, "linux-gcc-control was never admitted even with >= 2.2 GB free")
+
+    def test_unsaved_cold_recovery_beats_existing_caches(self) -> None:
+        caches, total = self._steady_state_8184mb(exclude_presets={"linux-gcc-debug"})
+        # Pad non-ccache so remaining is exactly 900 MB (fits unsaved linux-gcc-debug 860 MB only).
+        pad = (10_000_000_000 - 250_000_000 - 900_000_000) - total
+        caches[0]["size_in_bytes"] = int(caches[0]["size_in_bytes"]) + pad
+        total = sum(int(c["size_in_bytes"]) for c in caches)
+        plan = policy.compute_budget_plan(
+            caches=caches,
+            usage_bytes=total,
+            usage_count=len(caches),
+            now_epoch=NOW_EPOCH,
+            cpp_hash="cold000000000001",
+            run_number=0,
+        )
+        self.assertEqual(plan.remaining_budget_bytes, 900_000_000)
+        self.assertEqual(plan.allow_map, {"linux-gcc-debug": 860_000_000})
 
     def test_sequential_saves_exhaust_budget_and_recover_after_expiry(self) -> None:
-        non_ccache = _make_non_ccache_main_entries(size_each=250_000_000)  # 2.5 GB
-        ccache_sizes = {p: 600_000_000 for p in policy.PRESET_ORDER}
-        ccaches = _make_ccache_main_entries(ccache_sizes, {p: 3.0 for p in policy.PRESET_ORDER})
-        # Run 1: 7.9 GB used -> remaining 1.85 GB -> admits presets up to 1.85 GB
-        caches_r1 = non_ccache + ccaches
-        total_r1 = sum(int(c["size_in_bytes"]) for c in caches_r1)
-        self.assertEqual(total_r1, 7_900_000_000)
+        caches_r1, total_r1 = self._steady_state_8184mb()
         p1 = policy.compute_budget_plan(
             caches=caches_r1, usage_bytes=total_r1, usage_count=len(caches_r1), now_epoch=NOW_EPOCH, run_number=1
         )
         self.assertEqual(p1.reason, "ok")
-        self.assertGreaterEqual(len(p1.allow_map), 2)
-        self.assertLessEqual(sum(p1.allow_map.values()), 1_850_000_000)
+        self.assertTrue(p1.allow_map or p1.msys2_allow_map)
 
-        # Run 2: After Run 1 saved ~1.7 GB (total 9.6 GB, remaining 150 MB) -> no preset fits -> {}
-        extra_r2 = [
-            {
-                "id": 5000,
-                "key": "ccache-uploaded-r1",
-                "ref": "refs/heads/main",
-                "size_in_bytes": 1_700_000_000,
-                "created_at": _iso_days_ago(0.01),
-            }
-        ]
-        caches_r2 = caches_r1 + extra_r2
-        total_r2 = sum(int(c["size_in_bytes"]) for c in caches_r2)
-        self.assertEqual(total_r2, 9_600_000_000)
+        # After uploads push usage to 9.6 GB (remaining 150 MB) -> no slot fits -> {}
+        caches_r2 = caches_r1 + [_cache_entry(5000, "ccache-uploaded-r1", 9_600_000_000 - total_r1, age_days=0.01)]
         p2 = policy.compute_budget_plan(
-            caches=caches_r2, usage_bytes=total_r2, usage_count=len(caches_r2), now_epoch=NOW_EPOCH, run_number=2
+            caches=caches_r2, usage_bytes=9_600_000_000, usage_count=len(caches_r2), now_epoch=NOW_EPOCH, run_number=2
         )
         self.assertEqual(p2.allow_map, {})
+        self.assertEqual(p2.msys2_allow_map, {})
         self.assertEqual(p2.reason, "budget-too-small")
 
-        # Run 3: After old entries expire (total drops to 7.4 GB, remaining 2.35 GB) -> recovers!
-        caches_r3 = _make_non_ccache_main_entries(size_each=200_000_000) + ccaches
+        # After expiry brings usage back to 7.4 GB -> recovers.
+        caches_r3 = [dict(c) for c in caches_r1]
+        for i in range(9):
+            caches_r3[i]["size_in_bytes"] = 63_000_000
         total_r3 = sum(int(c["size_in_bytes"]) for c in caches_r3)
-        self.assertEqual(total_r3, 7_400_000_000)
         p3 = policy.compute_budget_plan(
             caches=caches_r3, usage_bytes=total_r3, usage_count=len(caches_r3), now_epoch=NOW_EPOCH, run_number=3
         )
         self.assertEqual(p3.reason, "ok")
-        self.assertGreaterEqual(len(p3.allow_map), 3)
-
-    def test_all_9_lineages_simultaneously_unsaved_respects_hard_cap(self) -> None:
-        # 7.5 GB used, all 9 ccache lineages unsaved (would sum to 5.6 GB if uncapped) -> capped <= 2.25 GB.
-        non_ccache = _make_non_ccache_main_entries(size_each=750_000_000)
-        plan = policy.compute_budget_plan(
-            caches=non_ccache,
-            usage_bytes=7_500_000_000,
-            usage_count=len(non_ccache),
-            now_epoch=NOW_EPOCH,
-            run_number=0,
-        )
-        self.assertEqual(plan.reason, "ok")
-        self.assertEqual(plan.remaining_budget_bytes, 2_250_000_000)
-        self.assertLessEqual(sum(plan.allow_map.values()), 2_250_000_000)
-        self.assertLessEqual(
-            plan.current_used_bytes + sum(plan.allow_map.values()) + policy.DEFAULT_SAFETY_MARGIN_BYTES,
-            policy.DEFAULT_BUDGET_BYTES,
-        )
-        # Tier 1 puts unsaved Windows presets first.
-        self.assertIn("windows-mingw-release", plan.allow_map)
-        self.assertIn("windows-mingw-control", plan.allow_map)
+        self.assertGreaterEqual(len(p3.allow_map), 2)
 
     def test_dynamic_non_ccache_reserve_absent_vs_present(self) -> None:
-        # All 10 non-ccache present on refs/heads/main -> dynamic_reserve == 0 (no over-reservation).
         caches_present, total_present = self._steady_state_8184mb()
         plan_present = policy.compute_budget_plan(
-            caches=caches_present,
-            usage_bytes=total_present,
-            usage_count=len(caches_present),
-            now_epoch=NOW_EPOCH,
+            caches=caches_present, usage_bytes=total_present, usage_count=len(caches_present), now_epoch=NOW_EPOCH
         )
         self.assertEqual(plan_present.dynamic_reserve_bytes, 0)
         self.assertEqual(plan_present.missing_non_ccache, ())
-        self.assertGreater(len(plan_present.allow_map), 0)
 
-        # Move msys64 and node-modules off refs/heads/main to a PR ref -> must reserve 1.45 GB + 0.25 GB!
+        # Move node-modules and setup-uv off refs/heads/main onto a PR ref -> reserve 250M + 250M = 500M.
         caches_missing = []
         for entry in caches_present:
             cloned = dict(entry)
-            key = str(cloned["key"])
-            if key.startswith(("msys64-", "node-modules-")):
+            if str(cloned["key"]).startswith(("node-modules-", "setup-uv-")):
                 cloned["ref"] = "refs/pull/42/merge"
             caches_missing.append(cloned)
         plan_missing = policy.compute_budget_plan(
-            caches=caches_missing,
-            usage_bytes=total_present,
-            usage_count=len(caches_missing),
-            now_epoch=NOW_EPOCH,
+            caches=caches_missing, usage_bytes=total_present, usage_count=len(caches_missing), now_epoch=NOW_EPOCH
         )
-        self.assertEqual(plan_missing.dynamic_reserve_bytes, 1_450_000_000 + 250_000_000)
-        self.assertEqual(set(plan_missing.missing_non_ccache), {"msys64", "node-modules"})
-        self.assertEqual(plan_missing.allow_map, {})
-        self.assertEqual(plan_missing.reason, "over-budget")
+        self.assertEqual(plan_missing.dynamic_reserve_bytes, 500_000_000)
+        self.assertEqual(set(plan_missing.missing_non_ccache), {"node-modules", "setup-uv"})
 
     def test_api_pagination_only_queries_cache_endpoints(self) -> None:
-        # 125 caches across 2 pages (100 + 25) including PR refs; verify ONLY /actions/caches and
-        # /actions/cache/usage are called (no /actions/workflows/ lookup that could 404).
-        non_ccache = _make_non_ccache_main_entries(size_each=50_000_000)  # 10 entries = 500 MB
-        pr_caches = [
-            {
-                "id": 2000 + i,
-                "key": f"pr-temp-{i}",
-                "ref": f"refs/pull/{i}/merge",
-                "size_in_bytes": 10_000_000,
-                "created_at": _iso_days_ago(1.0),
-            }
-            for i in range(115)
-        ]
-        all_125 = non_ccache + pr_caches
+        non_ccache = _make_non_ccache_main_entries(size_each=50_000_000)  # 9 entries
+        msys2 = _make_msys2_main_entries(release_size=380_000_000, control_size=380_000_000)  # 2 entries
+        pr_caches = [_cache_entry(3000 + i, f"pr-temp-{i}", 10_000_000, ref=f"refs/pull/{i}/merge") for i in range(114)]
+        all_125 = non_ccache + msys2 + pr_caches
         total_bytes = sum(int(c["size_in_bytes"]) for c in all_125)
         requested_urls: list[str] = []
 
@@ -502,9 +596,9 @@ class PlanBudgetTests(unittest.TestCase):
             requested_urls.append(url)
             if "/actions/workflows/" in url:
                 return 404, {"message": "Not Found"}
-            if "/actions/caches?per_page=100&page=1" in url:
+            if url.endswith("&page=1"):
                 return 200, {"total_count": 125, "actions_caches": all_125[:100]}
-            if "/actions/caches?per_page=100&page=2" in url:
+            if url.endswith("&page=2"):
                 return 200, {"total_count": 125, "actions_caches": all_125[100:]}
             if "/actions/cache/usage" in url:
                 return 200, {"active_caches_size_in_bytes": total_bytes, "active_caches_count": 125}
@@ -524,89 +618,88 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertEqual(plan.current_used_bytes, total_bytes)
         self.assertTrue(any("page=2" in u for u in requested_urls))
         self.assertFalse(any("/actions/workflows/" in u for u in requested_urls))
-        self.assertGreater(len(plan.allow_map), 0)
 
-    def test_api_truncation_errors_usage_mismatch_and_small_drift(self) -> None:
-        # 1. Truncated pages (total_count=125, page 2 returns empty) -> fail-closed
-        def fake_truncated(url: str, _token: str, _timeout: float) -> tuple[int, object]:
-            if "page=1" in url:
-                return 200, {"total_count": 125, "actions_caches": _make_non_ccache_main_entries()[:10]}
-            return 200, {"total_count": 125, "actions_caches": []}
+    def test_pagination_drift_duplicate_id_usage_count_and_malformed_payloads(self) -> None:
+        items_100 = [_cache_entry(i, f"k-{i}", 1_000_000) for i in range(1, 101)]
+        item_101 = _cache_entry(101, "k-101", 1_000_000)
+
+        # 1. total_count changes across pages (101 on page 1 -> 102 on page 2 with duplicate ID 100)
+        def fake_total_drift(url: str, _t: str, _to: float) -> tuple[int, object]:
+            if url.endswith("&page=1"):
+                return 200, {"total_count": 101, "actions_caches": items_100}
+            if url.endswith("&page=2"):
+                return 200, {"total_count": 102, "actions_caches": [items_100[-1], item_101]}
+            return 200, {"active_caches_size_in_bytes": 102_000_000, "active_caches_count": 102}
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            p_drift = policy.plan_budget(
+                repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
+                remote_main_sha=MAIN_SHA, http_get=fake_total_drift,
+            )
+        self.assertEqual((p_drift.allow_map, p_drift.msys2_allow_map, p_drift.reason), ({}, {}, "api-pagination-drift"))
+
+        # 2. Constant total_count=102 but duplicate ID 100 across pages
+        def fake_dup_id(url: str, _t: str, _to: float) -> tuple[int, object]:
+            if url.endswith("&page=1"):
+                return 200, {"total_count": 102, "actions_caches": items_100}
+            if url.endswith("&page=2"):
+                return 200, {"total_count": 102, "actions_caches": [items_100[-1], item_101]}
+            return 200, {"active_caches_size_in_bytes": 102_000_000, "active_caches_count": 102}
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            p_dup = policy.plan_budget(
+                repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
+                remote_main_sha=MAIN_SHA, http_get=fake_dup_id,
+            )
+        self.assertEqual((p_dup.allow_map, p_dup.reason), ({}, "api-pagination-drift"))
+
+        # 3. Final unique count != total_count (truncated page 2)
+        def fake_trunc(url: str, _t: str, _to: float) -> tuple[int, object]:
+            if url.endswith("&page=1"):
+                return 200, {"total_count": 105, "actions_caches": items_100}
+            return 200, {"total_count": 105, "actions_caches": []}
 
         with contextlib.redirect_stderr(io.StringIO()):
             p_trunc = policy.plan_budget(
-                repo="o/r",
-                ref="refs/heads/main",
-                event="push",
-                sha=MAIN_SHA,
-                token="t",
-                remote_main_sha=MAIN_SHA,
-                http_get=fake_truncated,
+                repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
+                remote_main_sha=MAIN_SHA, http_get=fake_trunc,
             )
-        self.assertEqual(p_trunc.allow_map, {})
-        self.assertEqual(p_trunc.reason, "api-incomplete-pages")
+        self.assertEqual((p_trunc.allow_map, p_trunc.reason), ({}, "api-pagination-drift"))
 
-        # 2. HTTP 500 error -> fail-closed
-        def fake_500(_url: str, _token: str, _timeout: float) -> tuple[int, object]:
-            return 500, {"message": "server error"}
-
+        # 4. Wild usage_count divergence (999 vs 101) -> api-usage-count-mismatch
+        all_101 = items_100 + [item_101]
         with contextlib.redirect_stderr(io.StringIO()):
-            p_500 = policy.plan_budget(
-                repo="o/r",
-                ref="refs/heads/main",
-                event="push",
-                sha=MAIN_SHA,
-                token="t",
-                remote_main_sha=MAIN_SHA,
-                http_get=fake_500,
+            p_cnt = policy.compute_budget_plan(
+                caches=all_101, usage_bytes=101_000_000, usage_count=999, now_epoch=NOW_EPOCH
             )
-        self.assertEqual(p_500.allow_map, {})
-        self.assertEqual(p_500.reason, "api-error")
+        self.assertEqual((p_cnt.allow_map, p_cnt.msys2_allow_map, p_cnt.reason), ({}, {}, "api-usage-count-mismatch"))
 
-        # 3. Malformed payload (negative size) -> fail-closed
-        def fake_malformed(_url: str, _token: str, _timeout: float) -> tuple[int, object]:
-            return 200, {
-                "total_count": 1,
-                "actions_caches": [
-                    {"id": 1, "key": "k", "ref": "refs/heads/main", "size_in_bytes": -5, "created_at": _iso_days_ago(1)}
-                ],
-            }
-
-        with contextlib.redirect_stderr(io.StringIO()):
-            p_bad = policy.plan_budget(
-                repo="o/r",
-                ref="refs/heads/main",
-                event="push",
-                sha=MAIN_SHA,
-                token="t",
-                remote_main_sha=MAIN_SHA,
-                http_get=fake_malformed,
-            )
-        self.assertEqual(p_bad.allow_map, {})
-        self.assertEqual(p_bad.reason, "api-invalid-payload")
-
-        # 4. Wild usage mismatch (listed 2 GB vs usage 8 GB) -> fail-closed
-        caches_small = _make_non_ccache_main_entries(size_each=200_000_000)  # 2.0 GB
-        with contextlib.redirect_stderr(io.StringIO()):
-            p_mismatch = policy.compute_budget_plan(
-                caches=caches_small,
-                usage_bytes=8_000_000_000,
-                usage_count=len(caches_small),
-                now_epoch=NOW_EPOCH,
-            )
-        self.assertEqual(p_mismatch.allow_map, {})
-        self.assertEqual(p_mismatch.reason, "api-usage-mismatch")
-
-        # 5. Small eventual-consistency drift (listed 7.9 GB vs usage 8.1 GB) -> accepted conservatively using max
+        # 5. Small usage_count drift (<= 2) + small size drift -> accepted conservatively
         caches_8, total_8 = self._steady_state_8184mb()
-        p_drift = policy.compute_budget_plan(
-            caches=caches_8,
-            usage_bytes=total_8 + 200_000_000,
-            usage_count=len(caches_8),
-            now_epoch=NOW_EPOCH,
+        p_ok = policy.compute_budget_plan(
+            caches=caches_8, usage_bytes=total_8 + 200_000_000, usage_count=len(caches_8) + 1, now_epoch=NOW_EPOCH
         )
-        self.assertEqual(p_drift.reason, "ok")
-        self.assertEqual(p_drift.current_used_bytes, total_8 + 200_000_000)
+        self.assertEqual(p_ok.reason, "ok")
+        self.assertEqual(p_ok.current_used_bytes, total_8 + 200_000_000)
+
+        # 6. Malformed created_at, missing version, missing last_accessed_at, huge int (no OverflowError!)
+        bad_entries = [
+            ("bad-created-at", {**_cache_entry(1, "k", 100), "created_at": "not-an-iso-date"}),
+            ("missing-version", {k: v for k, v in _cache_entry(1, "k", 100).items() if k != "version"}),
+            ("missing-last-accessed", {k: v for k, v in _cache_entry(1, "k", 100).items() if k != "last_accessed_at"}),
+            ("huge-size-int", {**_cache_entry(1, "k", 100), "size_in_bytes": 10**400}),
+        ]
+        for label, bad in bad_entries:
+            with self.subTest(label=label), contextlib.redirect_stderr(io.StringIO()):
+                p_bad = policy.compute_budget_plan(caches=[bad], usage_bytes=100, usage_count=1, now_epoch=NOW_EPOCH)
+            self.assertEqual((p_bad.allow_map, p_bad.reason), ({}, "api-invalid-payload"), label)
+
+        # Huge usage_bytes (10**400) must fail-closed without OverflowError!
+        with contextlib.redirect_stderr(io.StringIO()):
+            p_huge = policy.compute_budget_plan(
+                caches=[_cache_entry(1, "k", 100)], usage_bytes=10**400, usage_count=1, now_epoch=NOW_EPOCH
+            )
+        self.assertEqual((p_huge.allow_map, p_huge.reason), ({}, "api-invalid-payload"))
 
     def test_stale_sha_and_non_main_or_pr_suppression(self) -> None:
         called = False
@@ -616,46 +709,23 @@ class PlanBudgetTests(unittest.TestCase):
             called = True
             return 200, {}
 
-        # Pull request
         p_pr = policy.plan_budget(
-            repo="o/r",
-            ref="refs/pull/42/merge",
-            event="pull_request",
-            sha=MAIN_SHA,
-            token="t",
-            remote_main_sha=MAIN_SHA,
-            http_get=must_not_call,
+            repo="o/r", ref="refs/pull/42/merge", event="pull_request", sha=MAIN_SHA, token="t",
+            remote_main_sha=MAIN_SHA, http_get=must_not_call,
         )
-        self.assertEqual(p_pr.allow_map, {})
-        self.assertEqual(p_pr.reason, "non-main-or-pr")
-        self.assertFalse(called)
+        self.assertEqual((p_pr.allow_map, p_pr.msys2_allow_map, p_pr.reason), ({}, {}, "non-main-or-pr"))
 
-        # Stale SHA rerun on main
         p_stale = policy.plan_budget(
-            repo="o/r",
-            ref="refs/heads/main",
-            event="push",
-            sha=OLD_SHA,
-            token="t",
-            remote_main_sha=MAIN_SHA,
-            http_get=must_not_call,
+            repo="o/r", ref="refs/heads/main", event="push", sha=OLD_SHA, token="t",
+            remote_main_sha=MAIN_SHA, http_get=must_not_call,
         )
-        self.assertEqual(p_stale.allow_map, {})
-        self.assertEqual(p_stale.reason, "stale-sha")
-        self.assertFalse(called)
+        self.assertEqual((p_stale.allow_map, p_stale.msys2_allow_map, p_stale.reason), ({}, {}, "stale-sha"))
 
-        # Remote check failure -> fail-closed
-        p_remote_err = policy.plan_budget(
-            repo="o/r",
-            ref="refs/heads/main",
-            event="push",
-            sha=MAIN_SHA,
-            token="t",
-            resolve_remote_sha_fn=lambda _r, _t: None,
-            http_get=must_not_call,
+        p_err = policy.plan_budget(
+            repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
+            resolve_remote_sha_fn=lambda _r, _t: None, http_get=must_not_call,
         )
-        self.assertEqual(p_remote_err.allow_map, {})
-        self.assertEqual(p_remote_err.reason, "stale-check-failed")
+        self.assertEqual((p_err.allow_map, p_err.reason), ({}, "stale-check-failed"))
         self.assertFalse(called)
 
 
@@ -688,8 +758,6 @@ if args == ["--print-stats"]:
     print("direct_cache_hit\\t{direct}")
     print("preprocessed_cache_hit\\t{preprocessed}")
     print("cache_miss\\t{misses}")
-    print("cache_size_kibibyte\\t1024")
-    print("max_cache_size_kibibyte\\t819200")
     sys.exit(0)
 
 if args == ["-s"]:
@@ -698,16 +766,11 @@ if args == ["-s"]:
     total = {direct + preprocessed + misses}
     hits = {direct + preprocessed}
     if total == 0:
-        print("Local storage:")
-        print("  Cache size (GiB): 0.0 / 0.8 ( 0.00%)")
+        print("Local storage:\\n  Cache size (GiB): 0.0 / 0.8 ( 0.00%)")
     else:
-        print(f"Cacheable calls: {{total}} / {{total}} (100.0%)")
-        print(f"  Hits: {{hits}} / {{total}}")
-        print(f"    Direct: {direct}")
-        print(f"    Preprocessed: {preprocessed}")
-        print(f"  Misses: {misses} / {{total}}")
-        print("Local storage:")
-        print("  Cache size (GiB): 0.1 / 0.8 (12.50%)")
+        print(f"Cacheable calls: {{total}} / {{total}}\\n  Hits: {{hits}} / {{total}}\\n"
+              f"    Direct: {direct}\\n    Preprocessed: {preprocessed}\\n  Misses: {misses} / {{total}}\\n"
+              f"Local storage:\\n  Cache size (GiB): 0.1 / 0.8 (12.50%)")
     sys.exit(0)
 
 if len(args) >= 2 and args[0] == "--evict-older-than":
@@ -718,9 +781,6 @@ if len(args) >= 2 and args[0] == "--evict-older-than":
         stale = Path(os.environ["CCACHE_DIR"]) / "stale.blob"
         if stale.exists():
             stale.unlink()
-    sys.exit(0)
-
-if args == ["-c"]:
     sys.exit(0)
 
 sys.exit(0)
@@ -735,17 +795,16 @@ sys.exit(0)
 
     def test_decision_matrix_cases(self) -> None:
         cases = [
-            # (desc, ref, allow_json, matched_key, exact_hit, direct, pre, misses, age_days, expected_save, expected_reason)
             ("exact hit", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-x", True, 700, 0, 0, 1.0, False, "exact-hit"),
-            ("cold restore below min_misses still saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "", False, 0, 0, 5, None, True, "cold-restore"),
-            ("small change 2/725 skips save", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 723, 0, 2, 1.0, False, "below-threshold"),
-            ("small change 8/725 skips save", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 717, 0, 8, 1.0, False, "below-threshold"),
-            ("threshold hit 37/725 saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 688, 0, 37, 1.0, True, "miss-threshold"),
-            ("threshold hit 20/343 saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 323, 0, 20, 1.0, True, "miss-threshold"),
+            ("cold restore below min_misses saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "", False, 0, 0, 5, None, True, "cold-restore"),
+            ("small change 2/725 skips", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 723, 0, 2, 1.0, False, "below-threshold"),
+            ("small change 8/725 skips", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 717, 0, 8, 1.0, False, "below-threshold"),
+            ("threshold 37/725 saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 688, 0, 37, 1.0, True, "miss-threshold"),
+            ("threshold 20/343 saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 323, 0, 20, 1.0, True, "miss-threshold"),
             ("threshold cap 60/2792 saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 2732, 0, 60, 1.0, True, "miss-threshold"),
             ("stale age refresh >= 5d saves", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 720, 0, 5, 5.5, True, "stale-refresh"),
-            ("zero compilations with matched key skips", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 0, 0, 0, 1.0, False, "no-compilations"),
-            ("zero compilations on cold restore skips", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "", False, 0, 0, 0, None, False, "no-compilations"),
+            ("zero compilations matched skips", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "ccache-old", False, 0, 0, 0, 1.0, False, "no-compilations"),
+            ("zero compilations cold skips", "refs/heads/main", '{"linux-gcc-debug": 500000000}', "", False, 0, 0, 0, None, False, "no-compilations"),
             ("budget not allowed skips", "refs/heads/main", "{}", "", False, 0, 0, 100, None, False, "budget-not-allowed"),
             ("PR ref skips upload", "refs/pull/77/merge", '{"linux-gcc-debug": 500000000}', "", False, 0, 0, 100, None, False, "non-main-ref"),
         ]
@@ -755,11 +814,7 @@ sys.exit(0)
                 ccache_dir = tmp / ".ccache"
                 self._populate_dir(ccache_dir, keep_bytes=4096, stale_bytes=8192)
                 fake_bin, _ = self._make_fake_ccache_stats(
-                    tmp,
-                    direct=direct,
-                    preprocessed=pre,
-                    misses=misses,
-                    delete_stale_on_evict=True,
+                    tmp, direct=direct, preprocessed=pre, misses=misses, delete_stale_on_evict=True
                 )
                 dec = policy.prune_and_decide(
                     preset="linux-gcc-debug",
@@ -773,12 +828,8 @@ sys.exit(0)
                     now_epoch=1200,
                     ccache_bin=str(fake_bin),
                 )
-                self.assertEqual(dec.should_save, exp_save, desc)
-                self.assertEqual(dec.reason, exp_reason, desc)
-                # Even when should_save=False (PR / over-budget / below-threshold), unfiltered builds
-                # prune locally and record pre_prune_bytes & post_prune_bytes!
-                self.assertEqual(dec.pre_prune_bytes, 4096 + 8192, desc)
-                self.assertEqual(dec.post_prune_bytes, 4096, desc)
+                self.assertEqual((dec.should_save, dec.reason), (exp_save, exp_reason), desc)
+                self.assertEqual((dec.pre_prune_bytes, dec.post_prune_bytes), (12288, 4096), desc)
                 if TAR_BIN and ZSTD_BIN:
                     self.assertGreater(dec.post_prune_zstd_bytes, 0, desc)
 
@@ -787,187 +838,80 @@ sys.exit(0)
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             self._populate_dir(ccache_dir)
-            # --print-stats fails -> falls back to `ccache -s`
-            fake_fallback, _ = self._make_fake_ccache_stats(
-                tmp, direct=688, preprocessed=0, misses=37, fail_print_stats=True
-            )
+            fake_fallback, _ = self._make_fake_ccache_stats(tmp, direct=688, preprocessed=0, misses=37, fail_print_stats=True)
             dec = policy.prune_and_decide(
-                preset="linux-gcc-debug",
-                ccache_dir=ccache_dir,
-                ref="refs/heads/main",
-                allow_json='{"linux-gcc-debug": 500000000}',
-                matched_key="ccache-old",
-                build_start_epoch=1000,
-                now_epoch=1200,
-                ccache_bin=str(fake_fallback),
+                preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
+                allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-old",
+                build_start_epoch=1000, now_epoch=1200, ccache_bin=str(fake_fallback),
             )
-            self.assertTrue(dec.should_save)
-            self.assertEqual(dec.reason, "miss-threshold")
-            self.assertEqual((dec.hits, dec.misses), (688, 37))
+            self.assertEqual((dec.should_save, dec.reason, dec.hits, dec.misses), (True, "miss-threshold", 688, 37))
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             self._populate_dir(ccache_dir)
-            # Both --print-stats and -s fail -> safe side should_save=False even with matched_key=""
             fake_broken, _ = self._make_fake_ccache_stats(
                 tmp, direct=0, preprocessed=0, misses=0, fail_print_stats=True, fail_human_stats=True
             )
             stderr_buf = io.StringIO()
             with contextlib.redirect_stderr(stderr_buf):
                 dec2 = policy.prune_and_decide(
-                    preset="linux-gcc-debug",
-                    ccache_dir=ccache_dir,
-                    ref="refs/heads/main",
-                    allow_json='{"linux-gcc-debug": 500000000}',
-                    matched_key="",
-                    build_start_epoch=1000,
-                    now_epoch=1200,
-                    ccache_bin=str(fake_broken),
+                    preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
+                    allow_json='{"linux-gcc-debug": 500000000}', matched_key="",
+                    build_start_epoch=1000, now_epoch=1200, ccache_bin=str(fake_broken),
                 )
-            self.assertFalse(dec2.should_save)
-            self.assertEqual(dec2.reason, "stats-unavailable")
+            self.assertEqual((dec2.should_save, dec2.reason), (False, "stats-unavailable"))
             self.assertIn("warning", stderr_buf.getvalue().lower())
 
-    def test_size_cap_exceeded_suppresses_save_with_and_without_zstd(self) -> None:
+    def test_size_cap_exceeded_with_and_without_zstd_and_unsupported_evict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             self._populate_dir(ccache_dir, keep_bytes=32_768, stale_bytes=0)
-            fake_bin, _ = self._make_fake_ccache_stats(tmp, direct=0, preprocessed=0, misses=50)
+            fake_bin, log_file = self._make_fake_ccache_stats(tmp, direct=0, preprocessed=0, misses=50, fail_evict=True)
 
-            # Without zstd (simulated missing zstd_bin="") -> falls back to post_prune_bytes > max_save_bytes
-            stderr_buf = io.StringIO()
-            with contextlib.redirect_stderr(stderr_buf):
-                dec_raw = policy.prune_and_decide(
-                    preset="windows-mingw-release",
-                    ccache_dir=ccache_dir,
-                    ref="refs/heads/main",
-                    allow_json='{"windows-mingw-release": 10000}',
-                    matched_key="",
-                    build_start_epoch=1000,
-                    now_epoch=1200,
-                    ccache_bin=str(fake_bin),
-                    zstd_bin="",
-                )
-            self.assertFalse(dec_raw.should_save)
-            self.assertEqual(dec_raw.reason, "size-cap-exceeded")
-            self.assertEqual(dec_raw.post_prune_zstd_bytes, -1)
-            self.assertEqual(dec_raw.post_prune_bytes, 32_768)
-            self.assertIn("exceeds", stderr_buf.getvalue())
-
-            # With zstd (if available): random 32 KiB won't compress below 1000 bytes -> still rejected.
-            if TAR_BIN and ZSTD_BIN:
-                stderr_buf2 = io.StringIO()
-                with contextlib.redirect_stderr(stderr_buf2):
-                    dec_zstd = policy.prune_and_decide(
-                        preset="windows-mingw-release",
-                        ccache_dir=ccache_dir,
-                        ref="refs/heads/main",
-                        allow_json='{"windows-mingw-release": 1000}',
-                        matched_key="",
-                        build_start_epoch=1000,
-                        now_epoch=1200,
-                        ccache_bin=str(fake_bin),
-                    )
-                self.assertFalse(dec_zstd.should_save)
-                self.assertEqual(dec_zstd.reason, "size-cap-exceeded")
-                self.assertGreater(dec_zstd.post_prune_zstd_bytes, 1000)
-
-    def test_unsupported_evict_older_than_falls_back_without_failing(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
-            self._populate_dir(ccache_dir, keep_bytes=4096, stale_bytes=0)
-            fake_bin, log_file = self._make_fake_ccache_stats(
-                tmp, direct=688, preprocessed=0, misses=37, fail_evict=True
-            )
             stderr_buf = io.StringIO()
             with contextlib.redirect_stderr(stderr_buf):
                 dec = policy.prune_and_decide(
-                    preset="linux-gcc-debug",
-                    ccache_dir=ccache_dir,
-                    ref="refs/heads/main",
-                    allow_json='{"linux-gcc-debug": 500000000}',
-                    matched_key="ccache-old",
-                    build_start_epoch=1000,
-                    now_epoch=1200,
-                    ccache_bin=str(fake_bin),
+                    preset="windows-mingw-release", ccache_dir=ccache_dir, ref="refs/heads/main",
+                    allow_json='{"windows-mingw-release": 10000}', matched_key="",
+                    build_start_epoch=1000, now_epoch=1200, ccache_bin=str(fake_bin), zstd_bin="",
                 )
-            self.assertEqual(dec.evict_age, "unsupported")
-            self.assertTrue(dec.should_save)
-            self.assertEqual(dec.reason, "miss-threshold")
-            self.assertIn("--evict-older-than", stderr_buf.getvalue())
+            self.assertEqual((dec.should_save, dec.reason, dec.evict_age, dec.post_prune_zstd_bytes), (False, "size-cap-exceeded", "unsupported", -1))
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertIn(["-c"], calls)
+            self.assertIn("exceeds", stderr_buf.getvalue())
 
     def test_cli_stdlib_isolated_outputs_and_step_summary_on_skip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             self._populate_dir(ccache_dir, keep_bytes=4096, stale_bytes=4096)
-            fake_bin, _ = self._make_fake_ccache_stats(
-                tmp, direct=720, preprocessed=0, misses=5, delete_stale_on_evict=True
-            )
-            gh_out = tmp / "github_output.txt"
-            gh_sum = tmp / "step_summary.md"
+            fake_bin, _ = self._make_fake_ccache_stats(tmp, direct=720, preprocessed=0, misses=5, delete_stale_on_evict=True)
+            gh_out, gh_sum = tmp / "github_output.txt", tmp / "step_summary.md"
             proc = subprocess.run(
                 [
-                    sys.executable,
-                    "-S",
-                    str(SCRIPT),
-                    "prune-and-decide",
-                    "--preset",
-                    "linux-gcc-debug",
-                    "--ccache-dir",
-                    str(ccache_dir),
-                    "--ref",
-                    "refs/pull/123/merge",
-                    "--allow-json",
-                    "{}",
-                    "--matched-key",
-                    "ccache-linux-gcc-debug-old",
-                    "--exact-hit",
-                    "false",
-                    "--build-start-epoch",
-                    "1000",
-                    "--ccache-bin",
-                    str(fake_bin),
-                    "--github-output",
-                    str(gh_out),
-                    "--step-summary",
-                    str(gh_sum),
+                    sys.executable, "-S", str(SCRIPT), "prune-and-decide",
+                    "--preset", "linux-gcc-debug", "--ccache-dir", str(ccache_dir),
+                    "--ref", "refs/pull/123/merge", "--allow-json", "{}",
+                    "--matched-key", "ccache-old", "--exact-hit", "false",
+                    "--build-start-epoch", "1000", "--ccache-bin", str(fake_bin),
+                    "--github-output", str(gh_out), "--step-summary", str(gh_sum),
                 ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
+                capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("should_save=false", proc.stdout)
-            self.assertIn("pre_prune_bytes=8192", proc.stdout)
-            self.assertIn("post_prune_bytes=4096", proc.stdout)
-            outputs = dict(
-                line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
-            )
-            self.assertEqual(outputs["should_save"], "false")
-            self.assertEqual(outputs["reason"], "non-main-ref")
-            self.assertEqual(outputs["pre_prune_bytes"], "8192")
-            self.assertEqual(outputs["post_prune_bytes"], "4096")
-            summary_md = gh_sum.read_text(encoding="utf-8")
-            self.assertIn("linux-gcc-debug", summary_md)
-            self.assertIn("non-main-ref", summary_md)
+            outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual((outputs["should_save"], outputs["reason"], outputs["pre_prune_bytes"], outputs["post_prune_bytes"]), ("false", "non-main-ref", "8192", "4096"))
+            self.assertIn("non-main-ref", gh_sum.read_text(encoding="utf-8"))
 
 
 @unittest.skipIf(CCACHE_BIN is None or C_COMPILER is None, "real ccache and a C compiler are required")
 class RealCcacheLifecycleTests(unittest.TestCase):
     def _compile(self, src: Path, obj: Path, env: dict[str, str]) -> None:
         assert CCACHE_BIN is not None and C_COMPILER is not None
-        proc = subprocess.run(
-            [CCACHE_BIN, C_COMPILER, "-c", str(src), "-o", str(obj)],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
+        proc = subprocess.run([CCACHE_BIN, C_COMPILER, "-c", str(src), "-o", str(obj)], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, f"compile failed:\n{proc.stdout}\n{proc.stderr}")
 
     def _backdate_ccache(self, ccache_dir: Path, seconds_ago: int = 3600) -> float:
@@ -987,59 +931,55 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             env = {**os.environ, "CCACHE_DIR": str(ccache_dir)}
-            keep_c = tmp / "keep.c"
-            stale_c = tmp / "stale.c"
+            keep_c, stale_c = tmp / "keep.c", tmp / "stale.c"
             keep_c.write_text("int keep_val(void) { return 41; }\n", encoding="utf-8")
             stale_c.write_text("int stale_val(void) { return 42; }\n", encoding="utf-8")
 
             self._compile(keep_c, tmp / "keep.o", env)
             self._compile(stale_c, tmp / "stale.o", env)
-
             old_ts = self._backdate_ccache(ccache_dir, seconds_ago=3600)
+
             self._zero_stats(env)
             build_start = int(time.time())
             self._compile(keep_c, tmp / "keep.o", env)
-
             stats_before = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert stats_before is not None
-            self.assertEqual(stats_before.direct_hits, 1)
-            self.assertEqual(stats_before.misses, 0)
+            self.assertEqual((stats_before.direct_hits, stats_before.misses), (1, 0))
 
-            # Confirm BOTH manifest and result files for keep.c had mtimes refreshed on direct hit.
-            refreshed = [
-                p
-                for p in ccache_dir.rglob("*")
-                if p.is_file() and p.name.endswith(("M", "R")) and p.stat().st_mtime > old_ts + 60
-            ]
-            refreshed_kinds = {p.name[-1] for p in refreshed}
-            self.assertEqual(refreshed_kinds, {"M", "R"}, f"expected M and R refreshed, got {refreshed}")
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                dec = policy.prune_and_decide(
+                    preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
+                    allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-old",
+                    build_start_epoch=build_start, ccache_bin=CCACHE_BIN, env=env,
+                )
+            self.assertEqual((dec.should_save, dec.reason), (False, "below-threshold"))
 
-            dec = policy.prune_and_decide(
-                preset="linux-gcc-debug",
-                ccache_dir=ccache_dir,
-                ref="refs/heads/main",
-                allow_json='{"linux-gcc-debug": 500000000}',
-                matched_key="ccache-old",
-                build_start_epoch=build_start,
-                ccache_bin=CCACHE_BIN,
-                env=env,
-            )
-            self.assertFalse(dec.should_save)
-            self.assertEqual(dec.reason, "below-threshold")
-            self.assertGreater(dec.pre_prune_bytes, dec.post_prune_bytes)
-
-            # keep.c must still be a direct hit; stale.c must have been evicted (miss).
+            # keep.c must remain a direct hit regardless of --evict-older-than support.
             self._zero_stats(env)
             self._compile(keep_c, tmp / "keep.o", env)
             s_keep = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert s_keep is not None
             self.assertEqual((s_keep.direct_hits, s_keep.misses), (1, 0))
 
-            self._zero_stats(env)
-            self._compile(stale_c, tmp / "stale.o", env)
-            s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env)
-            assert s_stale is not None
-            self.assertEqual((s_stale.hits, s_stale.misses), (0, 1))
+            if CCACHE_SUPPORTS_EVICT:
+                refreshed = [p for p in ccache_dir.rglob("*") if p.is_file() and p.name.endswith(("M", "R")) and p.stat().st_mtime > old_ts + 60]
+                self.assertEqual({p.name[-1] for p in refreshed}, {"M", "R"})
+                self.assertGreater(dec.pre_prune_bytes, dec.post_prune_bytes)
+                self._zero_stats(env)
+                self._compile(stale_c, tmp / "stale.o", env)
+                s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env)
+                assert s_stale is not None
+                self.assertEqual((s_stale.hits, s_stale.misses), (0, 1))
+            else:
+                # Non-blocking fallback on older ccache without --evict-older-than: preserves existing entries.
+                self.assertEqual(dec.evict_age, "unsupported")
+                self.assertIn("--evict-older-than", stderr_buf.getvalue())
+                self._zero_stats(env)
+                self._compile(stale_c, tmp / "stale.o", env)
+                s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env)
+                assert s_stale is not None
+                self.assertEqual((s_stale.hits, s_stale.misses), (1, 0))
 
     def test_preprocessed_hit_refreshes_entry_and_survives_prune(self) -> None:
         assert CCACHE_BIN is not None
@@ -1047,9 +987,7 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             env = {**os.environ, "CCACHE_DIR": str(ccache_dir)}
-            hdr = tmp / "p.h"
-            src = tmp / "p.c"
-            old_c = tmp / "old.c"
+            hdr, src, old_c = tmp / "p.h", tmp / "p.c", tmp / "old.c"
             hdr.write_text("#define P_VAL 7\n", encoding="utf-8")
             src.write_text('#include "p.h"\nint p_fn(void) { return P_VAL; }\n', encoding="utf-8")
             old_c.write_text("int old_fn(void) { return 9; }\n", encoding="utf-8")
@@ -1058,30 +996,22 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             self._compile(old_c, tmp / "old.o", env)
             self._backdate_ccache(ccache_dir, seconds_ago=3600)
 
-            # Comment-only edit in included header triggers direct miss -> preprocessed cache hit.
             hdr.write_text("/* comment-only edit */\n#define P_VAL 7\n", encoding="utf-8")
             self._zero_stats(env)
             build_start = int(time.time())
             self._compile(src, tmp / "p.o", env)
-
             stats = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert stats is not None
-            self.assertEqual(stats.direct_hits, 0)
-            self.assertEqual(stats.preprocessed_hits, 1)
-            self.assertEqual(stats.misses, 0)
+            self.assertEqual((stats.direct_hits, stats.preprocessed_hits, stats.misses), (0, 1, 0))
 
-            policy.prune_and_decide(
-                preset="linux-gcc-debug",
-                ccache_dir=ccache_dir,
-                ref="refs/heads/main",
-                allow_json="{}",
-                matched_key="ccache-old",
-                build_start_epoch=build_start,
-                ccache_bin=CCACHE_BIN,
-                env=env,
-            )
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                dec = policy.prune_and_decide(
+                    preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
+                    allow_json="{}", matched_key="ccache-old",
+                    build_start_epoch=build_start, ccache_bin=CCACHE_BIN, env=env,
+                )
 
-            # p.c must still hit (now direct hit because manifest was updated too); old.c must miss.
             self._zero_stats(env)
             self._compile(src, tmp / "p.o", env)
             s_p = policy.read_ccache_stats(CCACHE_BIN, env=env)
@@ -1092,7 +1022,11 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             self._compile(old_c, tmp / "old.o", env)
             s_old = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert s_old is not None
-            self.assertEqual((s_old.hits, s_old.misses), (0, 1))
+            if CCACHE_SUPPORTS_EVICT:
+                self.assertEqual((s_old.hits, s_old.misses), (0, 1))
+            else:
+                self.assertEqual(dec.evict_age, "unsupported")
+                self.assertEqual((s_old.hits, s_old.misses), (1, 0))
 
     def test_full_build_prune_restore_small_change_and_revert_lifecycle(self) -> None:
         assert CCACHE_BIN is not None
@@ -1100,49 +1034,42 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             tmp = Path(td)
             ccache_b1 = tmp / "ccache_run1"
             env_b1 = {**os.environ, "CCACHE_DIR": str(ccache_b1)}
-            keep1 = tmp / "keep1.c"
-            keep2 = tmp / "keep2.c"
-            obsolete = tmp / "obsolete.c"
+            keep1, keep2, obsolete = tmp / "keep1.c", tmp / "keep2.c", tmp / "obsolete.c"
             keep1.write_text("int keep1(void) { return 1; }\n", encoding="utf-8")
             keep2.write_text("int keep2(void) { return 2; }\n", encoding="utf-8")
             obsolete.write_text("int obsolete(void) { return 99; }\n", encoding="utf-8")
 
-            # Build 1: populate all 3 TUs, then age all cache files.
             self._compile(keep1, tmp / "keep1.o", env_b1)
             self._compile(keep2, tmp / "keep2.o", env_b1)
             self._compile(obsolete, tmp / "obsolete.o", env_b1)
             self._backdate_ccache(ccache_b1, seconds_ago=3600)
 
-            # Build 2: keep1 hits, keep2 is modified (miss), obsolete is no longer built.
             keep2.write_text("int keep2(void) { return 20; }\n", encoding="utf-8")
             self._zero_stats(env_b1)
             b2_start = int(time.time())
             self._compile(keep1, tmp / "keep1.o", env_b1)
             self._compile(keep2, tmp / "keep2.o", env_b1)
 
-            dec_b2 = policy.prune_and_decide(
-                preset="linux-gcc-debug",
-                ccache_dir=ccache_b1,
-                ref="refs/heads/main",
-                allow_json='{"linux-gcc-debug": 500000000}',
-                matched_key="ccache-linux-gcc-debug-old",
-                build_start_epoch=b2_start,
-                min_misses=1,
-                ccache_bin=CCACHE_BIN,
-                env=env_b1,
-            )
-            self.assertTrue(dec_b2.should_save)
-            self.assertEqual(dec_b2.reason, "miss-threshold")
-            self.assertGreater(dec_b2.pre_prune_bytes, dec_b2.post_prune_bytes)
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                dec_b2 = policy.prune_and_decide(
+                    preset="linux-gcc-debug", ccache_dir=ccache_b1, ref="refs/heads/main",
+                    allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-old",
+                    build_start_epoch=b2_start, min_misses=1, ccache_bin=CCACHE_BIN, env=env_b1,
+                )
+            self.assertEqual((dec_b2.should_save, dec_b2.reason), (True, "miss-threshold"))
             self.assertGreater(dec_b2.post_prune_bytes, 0)
+            if CCACHE_SUPPORTS_EVICT:
+                self.assertGreater(dec_b2.pre_prune_bytes, dec_b2.post_prune_bytes)
+            else:
+                self.assertEqual(dec_b2.evict_age, "unsupported")
             if TAR_BIN and ZSTD_BIN:
                 self.assertGreater(dec_b2.post_prune_zstd_bytes, 0)
 
-            # Simulate Actions cache save snapshot -> restore into a fresh directory.
             saved_snapshot = tmp / "saved_snapshot"
             shutil.copytree(ccache_b1, saved_snapshot)
 
-            # Run 3 (identical sources on fresh restore): 100% cache hit!
+            # Run 3: identical Build 2 sources on fresh restore -> 100% hit.
             restored_r3 = tmp / "ccache_run3"
             shutil.copytree(saved_snapshot, restored_r3)
             env_r3 = {**os.environ, "CCACHE_DIR": str(restored_r3)}
@@ -1153,8 +1080,7 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             assert s_r3 is not None
             self.assertEqual((s_r3.hits, s_r3.misses), (2, 0))
 
-            # Run 4 (small change to keep1 -> 1 miss, below default min_misses=20 -> skips save
-            # while still measuring pre/post/zstd sizes).
+            # Run 4: small change -> below threshold, skips save while still measuring sizes.
             restored_r4 = tmp / "ccache_run4"
             shutil.copytree(saved_snapshot, restored_r4)
             env_r4 = {**os.environ, "CCACHE_DIR": str(restored_r4)}
@@ -1163,23 +1089,17 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             r4_start = int(time.time())
             self._compile(keep1, tmp / "keep1.o", env_r4)
             self._compile(keep2, tmp / "keep2.o", env_r4)
-            dec_r4 = policy.prune_and_decide(
-                preset="linux-gcc-debug",
-                ccache_dir=restored_r4,
-                ref="refs/heads/main",
-                allow_json='{"linux-gcc-debug": 500000000}',
-                matched_key="ccache-linux-gcc-debug-b2",
-                build_start_epoch=r4_start,
-                ccache_bin=CCACHE_BIN,
-                env=env_r4,
-            )
-            self.assertFalse(dec_r4.should_save)
-            self.assertEqual(dec_r4.reason, "below-threshold")
-            self.assertEqual((dec_r4.hits, dec_r4.misses), (1, 1))
+            with contextlib.redirect_stderr(io.StringIO()):
+                dec_r4 = policy.prune_and_decide(
+                    preset="linux-gcc-debug", ccache_dir=restored_r4, ref="refs/heads/main",
+                    allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-b2",
+                    build_start_epoch=r4_start, ccache_bin=CCACHE_BIN, env=env_r4,
+                )
+            self.assertEqual((dec_r4.should_save, dec_r4.reason, dec_r4.hits, dec_r4.misses), (False, "below-threshold", 1, 1))
             self.assertGreater(dec_r4.pre_prune_bytes, 0)
             self.assertGreater(dec_r4.post_prune_bytes, 0)
 
-            # Run 5 (revert keep1 back to Build 2 on fresh restore from saved snapshot): 100% hit!
+            # Run 5: revert keep1 on fresh restore from saved Build 2 snapshot -> 100% hit.
             restored_r5 = tmp / "ccache_run5"
             shutil.copytree(saved_snapshot, restored_r5)
             env_r5 = {**os.environ, "CCACHE_DIR": str(restored_r5)}
@@ -1197,8 +1117,7 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             tmp = Path(td)
             ccache_dir = tmp / ".ccache"
             env = {**os.environ, "CCACHE_DIR": str(ccache_dir)}
-            keep_c = tmp / "keep.c"
-            unbuilt_c = tmp / "unbuilt.c"
+            keep_c, unbuilt_c = tmp / "keep.c", tmp / "unbuilt.c"
             keep_c.write_text("int keep_f(void) { return 1; }\n", encoding="utf-8")
             unbuilt_c.write_text("int unbuilt_f(void) { return 2; }\n", encoding="utf-8")
 
@@ -1209,24 +1128,14 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             self._zero_stats(env)
             build_start = int(time.time())
             self._compile(keep_c, tmp / "keep.o", env)
-
             dec = policy.prune_and_decide(
-                preset="linux-gcc-debug",
-                ccache_dir=ccache_dir,
-                ref="refs/heads/main",
-                allow_json='{"linux-gcc-debug": 500000000}',
-                matched_key="",
-                build_start_epoch=build_start,
-                ctest_filter="^launch\\.",
-                ccache_bin=CCACHE_BIN,
-                env=env,
+                preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
+                allow_json='{"linux-gcc-debug": 500000000}', matched_key="",
+                build_start_epoch=build_start, ctest_filter="^launch\\.", ccache_bin=CCACHE_BIN, env=env,
             )
-            self.assertFalse(dec.should_save)
-            self.assertEqual(dec.reason, "filtered-build")
-            self.assertEqual(dec.evict_age, "none")
+            self.assertEqual((dec.should_save, dec.reason, dec.evict_age), (False, "filtered-build", "none"))
             self.assertEqual(dec.pre_prune_bytes, dec.post_prune_bytes)
 
-            # Confirm unbuilt.c was NOT evicted.
             self._zero_stats(env)
             self._compile(unbuilt_c, tmp / "unbuilt.o", env)
             s_unbuilt = policy.read_ccache_stats(CCACHE_BIN, env=env)

@@ -88,6 +88,9 @@ jobs:
       cpp_hash: ${{ steps.cpp-hash.outputs.hash }}
       ccache_allow_json: ${{ steps.cache-budget.outputs.allow_json }}
       ccache_ages_json: ${{ steps.cache-budget.outputs.cache_ages_json }}
+      msys2_allow_json: ${{ steps.cache-budget.outputs.msys2_allow_json }}
+      msys2_allow_release: ${{ steps.cache-budget.outputs.msys2_allow_release }}
+      msys2_allow_control: ${{ steps.cache-budget.outputs.msys2_allow_control }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -260,15 +263,22 @@ jobs:
         id: cache-budget
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          POLICY_REPO: ${{ github.repository }}
+          POLICY_REF: ${{ github.ref }}
+          POLICY_EVENT: ${{ github.event_name }}
+          POLICY_SHA: ${{ github.sha }}
+          POLICY_RUN_NUMBER: ${{ github.run_number }}
           CPP_HASH: ${{ steps.cpp-hash.outputs.hash }}
+          MSYS2_PKG_HASHES: release=799b0a974204,control=434bfe660160
         run: >-
           python3 -S scripts/ci_cache_policy.py plan-budget
-          --repo "${{ github.repository }}"
-          --ref "${{ github.ref }}"
-          --event "${{ github.event_name }}"
-          --sha "${{ github.sha }}"
+          --repo "$POLICY_REPO"
+          --ref "$POLICY_REF"
+          --event "$POLICY_EVENT"
+          --sha "$POLICY_SHA"
           --cpp-hash "$CPP_HASH"
-          --run-number "${{ github.run_number }}"
+          --run-number "${POLICY_RUN_NUMBER:-0}"
+          --msys2-pkg-hashes "$MSYS2_PKG_HASHES"
           --github-output "$GITHUB_OUTPUT"
           --step-summary "$GITHUB_STEP_SUMMARY"
 
@@ -584,6 +594,8 @@ jobs:
         id: ccache-policy
         if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
         env:
+          POLICY_PRESET: ${{ matrix.preset }}
+          POLICY_REF: ${{ github.ref }}
           CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
           CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
           CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
@@ -591,8 +603,8 @@ jobs:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: >-
           python3 -S scripts/ci_cache_policy.py prune-and-decide
-          --preset "${{ matrix.preset }}"
-          --ref "${{ github.ref }}"
+          --preset "$POLICY_PRESET"
+          --ref "$POLICY_REF"
           --allow-json "$CCACHE_ALLOW_JSON"
           --cache-ages-json "$CCACHE_AGES_JSON"
           --matched-key "$CCACHE_MATCHED_KEY"
@@ -717,6 +729,8 @@ jobs:
         id: ccache-policy
         if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
         env:
+          POLICY_PRESET: linux-clang-tsan
+          POLICY_REF: ${{ github.ref }}
           CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
           CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
           CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
@@ -724,8 +738,8 @@ jobs:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: >-
           python3 -S scripts/ci_cache_policy.py prune-and-decide
-          --preset linux-clang-tsan
-          --ref "${{ github.ref }}"
+          --preset "$POLICY_PRESET"
+          --ref "$POLICY_REF"
           --allow-json "$CCACHE_ALLOW_JSON"
           --cache-ages-json "$CCACHE_AGES_JSON"
           --matched-key "$CCACHE_MATCHED_KEY"
@@ -859,6 +873,8 @@ jobs:
         id: ccache-policy
         if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
         env:
+          POLICY_PRESET: linux-oldest-cmake
+          POLICY_REF: ${{ github.ref }}
           CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
           CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
           CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
@@ -866,8 +882,8 @@ jobs:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: >-
           python3 -S scripts/ci_cache_policy.py prune-and-decide
-          --preset linux-oldest-cmake
-          --ref "${{ github.ref }}"
+          --preset "$POLICY_PRESET"
+          --ref "$POLICY_REF"
           --allow-json "$CCACHE_ALLOW_JSON"
           --cache-ages-json "$CCACHE_AGES_JSON"
           --matched-key "$CCACHE_MATCHED_KEY"
@@ -960,10 +976,10 @@ jobs:
           cache: false
           install: ${{ env.MSYS2_PACKAGES }}
       - name: Clean MSYS2 package cache before saving
-        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true'
         run: rm -rf /var/cache/pacman/pkg/*
       - name: Save MSYS2 environment
-        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\msys64
@@ -1056,6 +1072,8 @@ jobs:
         id: ccache-policy
         if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
         env:
+          POLICY_PRESET: windows-mingw-release
+          POLICY_REF: ${{ github.ref }}
           CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
           CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
           CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
@@ -1067,8 +1085,8 @@ jobs:
           summary_path=""
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
           python -S scripts/ci_cache_policy.py prune-and-decide \
-            --preset windows-mingw-release \
-            --ref "${{ github.ref }}" \
+            --preset "$POLICY_PRESET" \
+            --ref "$POLICY_REF" \
             --allow-json "$CCACHE_ALLOW_JSON" \
             --cache-ages-json "$CCACHE_AGES_JSON" \
             --matched-key "$CCACHE_MATCHED_KEY" \
@@ -1165,10 +1183,10 @@ jobs:
           cache: false
           install: ${{ env.MSYS2_PACKAGES }}
       - name: Clean MSYS2 package cache before saving
-        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true'
         run: rm -rf /var/cache/pacman/pkg/*
       - name: Save MSYS2 environment
-        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\msys64
@@ -1262,6 +1280,8 @@ jobs:
         id: ccache-policy
         if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
         env:
+          POLICY_PRESET: windows-mingw-control
+          POLICY_REF: ${{ github.ref }}
           CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
           CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
           CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
@@ -1273,8 +1293,8 @@ jobs:
           summary_path=""
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
           python -S scripts/ci_cache_policy.py prune-and-decide \
-            --preset windows-mingw-control \
-            --ref "${{ github.ref }}" \
+            --preset "$POLICY_PRESET" \
+            --ref "$POLICY_REF" \
             --allow-json "$CCACHE_ALLOW_JSON" \
             --cache-ages-json "$CCACHE_AGES_JSON" \
             --matched-key "$CCACHE_MATCHED_KEY" \
