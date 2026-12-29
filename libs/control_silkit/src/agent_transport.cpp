@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/control_silkit/agent_transport.hpp"
 
+#include "command_admission.hpp"
 #include "topics.hpp"
 
 #include "vehicle_sil/trace/trace.hpp"
@@ -84,13 +85,13 @@ struct AgentTransport::State
     bool reports_availability = false;            ///< a variable of the schema reports (fixed)
     std::uint64_t availability_sent = 0;          ///< the version last sent (0: what the hello says)
     std::optional<SimTime> availability_sent_at;  ///< the step it was last sent in (empty: not yet sent)
-    /// Set by the receive handler when it answers a probe: the hub that asked may have connected
+    /// Set when answering a probe: the hub that asked may have connected
     /// after the last change, so the next step sends the states again.
     std::atomic<bool> availability_asked{false};
 
-    // The receive handler against the destructor.
+    // Serialize the receive handler with setup and teardown.
     std::mutex command_mutex;
-    bool command_closed = false; ///< guarded by command_mutex
+    detail::CommandAdmission admission; ///< guarded by command_mutex
     /// Guarded by command_mutex: a hub has asked this agent (a probe) or sent it a command, so
     /// there is one that can answer the last word.
     bool hub_heard = false;
@@ -147,6 +148,27 @@ struct AgentTransport::State
         publish(now, sample, availability, false);
     }
 
+    /// With command_mutex held, including when the setup thread answers an early probe.
+    void answer_probe()
+    {
+        hub_heard = true;
+        // The hub's commands arrive here: say so (each time it asks).
+        try
+        {
+            wire::encode_session(wire::Kind::Ready, session, submitted_bytes);
+            trace::checkpoint("agent.ready_tx", session);
+            submitted->Publish(detail::span_of(submitted_bytes));
+        }
+        catch (const std::exception&)
+        {
+            // Publish may already have handed Ready off. Stay available for commands
+            // in that case, and for the hub's next probe if Ready never arrived.
+            trace::checkpoint("agent.ready_failed", session);
+        }
+        // A real-time step can run during Publish. Request the refresh after the reply.
+        availability_asked.store(true, std::memory_order_release);
+    }
+
     /// SIL Kit's thread, outside the steps.
     void on_command(SilKit::Util::Span<const std::uint8_t> data)
     {
@@ -157,15 +179,17 @@ struct AgentTransport::State
         // Whom it is for, before anything else is read: the agents of a group receive each
         // other's commands (detail::command_group()).
         const auto to = wire::addressed(bytes);
-        if (command_closed)
+        if (!admission.is_open())
         {
-            if (trace::enabled() && to && to->kind == wire::Kind::Probe && to->session == session)
+            if (to && admission.defer_probe(*to, session))
+            {
+                trace::checkpoint("agent.probe_pending", session);
+            }
+            else if (to && to->session == session && to->kind == wire::Kind::Probe)
             {
                 trace::checkpoint("agent.probe_closed", session);
             }
-            // The transport is closing or has gone: only the hub's answer to the last word is
-            // still of interest (the destructor may be waiting for it).
-            if (to && to->kind == wire::Kind::LastWordReceived && to->session == session)
+            else if (to && admission.is_closed() && to->session == session && to->kind == wire::Kind::LastWordReceived)
             {
                 trace::checkpoint("agent.last_word_ack", session);
                 last_word_received = true;
@@ -189,17 +213,13 @@ struct AgentTransport::State
             n_undecodable.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        hub_heard = true;
         if (to->kind == wire::Kind::Probe)
         {
             trace::checkpoint("agent.probe_rx", session);
-            // The hub's commands arrive here: say so (each time it asks).
-            wire::encode_session(wire::Kind::Ready, session, submitted_bytes);
-            trace::checkpoint("agent.ready_tx", session);
-            submitted->Publish(detail::span_of(submitted_bytes));
-            availability_asked.store(true, std::memory_order_release);
+            answer_probe();
             return;
         }
+        hub_heard = true;
         if (wire::decode_command(bytes, command))
         {
             n_undecodable.fetch_add(1, std::memory_order_relaxed);
@@ -291,10 +311,6 @@ AgentTransport::AgentTransport(control::Agent& agent, ParticipantRuntime& runtim
         s->n_messages.fetch_add(1, std::memory_order_relaxed);
         s->n_bytes.fetch_add(message.size(), std::memory_order_relaxed);
     };
-    {
-        const std::lock_guard lock(state->command_mutex);
-        state->command_closed = true; // until the constructor is through
-    }
     // The commands of this participant's group only (and what the hub sends to every agent).
     participant.CreateDataSubscriber(detail::kCommandTopic, detail::command_spec(detail::command_group(runtime.name())),
                                      [state](pubsub::IDataSubscriber*, const pubsub::DataMessageEvent& event) {
@@ -307,7 +323,12 @@ AgentTransport::AgentTransport(control::Agent& agent, ParticipantRuntime& runtim
     lease_ = std::make_unique<control::TransportLease>(agent);
     {
         const std::lock_guard lock(state->command_mutex);
-        state->command_closed = false;
+        // No Ready until Hello succeeded and the lease is held. Serialize with the handler
+        // so a command sent in response cannot arrive between the answer and admission.
+        if (state->admission.open())
+        {
+            state->answer_probe();
+        }
         trace::checkpoint("agent.open", state->session);
     }
     {
@@ -326,7 +347,7 @@ AgentTransport::~AgentTransport()
     {
         // Waits for a command being submitted; later ones are ignored.
         const std::lock_guard lock(state_->command_mutex);
-        state_->command_closed = true;
+        state_->admission.close();
         trace::checkpoint("agent.close", state_->session);
         wait = state_->hub_heard && last_word_wait_ > std::chrono::milliseconds::zero();
     }

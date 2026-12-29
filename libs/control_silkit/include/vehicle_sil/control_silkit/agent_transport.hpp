@@ -59,7 +59,9 @@ struct AgentTransportStats
 ///   submit() said goes back from there at once (outside the steps: in order, but without a time).
 ///   An agent receives the commands of its group of agents (a hash of the participant's name; with
 ///   few agents, mostly its own) and looks first at whom each is for (the session); the hub's
-///   probe ("do you receive my commands?") is answered from the same handler.
+///   probe ("do you receive my commands?") is normally answered from the same handler.
+///   Probes for this session received during setup get one answer from the constructor,
+///   after publishing the hello and acquiring the transport lease. Commands are never buffered.
 /// - The destructor publishes the agent's last word: the results not sent yet (after Peer::stop()
 ///   those of the writes it cancelled). The hub answers it after it has ended the connection, and
 ///   the destructor waits for that answer, at most AgentTransportOptions::last_word_wait: the
