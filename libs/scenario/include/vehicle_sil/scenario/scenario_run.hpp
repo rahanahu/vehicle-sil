@@ -531,6 +531,7 @@ private:
     [[nodiscard]] SimTime applied_step(const Write& write) const;
     [[nodiscard]] bool can_settle_at(SimTime p) const;
     void settle_at(SimTime p);
+    void settle_and_check_passed(SimTime p);
     [[nodiscard]] bool has_write_in_window(SimTime from_exclusive, SimTime to_inclusive) const;
     [[nodiscard]] SettleRequest collect_settle_request(SimTime p) const;
     [[nodiscard]] bool watch_participants_settled(const Watch& watch) const noexcept;
@@ -554,6 +555,7 @@ private:
               bool allow_tail = false, std::optional<bool> independent_failure = std::nullopt);
     void incomplete_observation(std::size_t step, SimTime at, std::string code, std::string message);
     void begin_failing_tail(SimTime at);
+    [[nodiscard]] bool step_failing_tail(SimTime p);
     void finish_failing_tail(SimTime to);
     void finish(ScenarioStatus status);
     [[nodiscard]] bool unusable(std::size_t step, SimTime time);
