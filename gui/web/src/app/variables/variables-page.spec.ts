@@ -1011,6 +1011,40 @@ describe('VariablesPage', () => {
       expect(denseInput(offset).title).toContain('シナリオの実行中は書けません');
     });
 
+    it('receives the paused sample after switching to Workbench without a new step', async () => {
+      const throttle = input('engine.throttle', { type: 'real', min: 0, max: 100, step: 5 });
+      await mount(hello({ peers: [peerOf('Engine', throttle)], state: handedOver() }));
+      // At a pause the server only sends an initial frame for each new watch.
+      const replied = new Set<number>();
+      const answerNewWatches = async () => {
+        await flush();
+        for (const id of activeWatches()) {
+          if (replied.has(id)) continue;
+          replied.add(id);
+          send({
+            type: 'values',
+            watch_id: id,
+            run_id: '1',
+            paused: true,
+            sim_ms: 500,
+            sim_ns: 500_000_000,
+            time_epoch: 1,
+            peers: { Engine: { sample_ms: 500, values: { 'engine.throttle': 20 } } },
+          });
+        }
+        await flush();
+      };
+      await answerNewWatches();
+      expect(text('widget-value')).toBe('20');
+      await switchView('workbench');
+      await answerNewWatches();
+      const row = rowOf('Engine/engine.throttle');
+      expect(row.querySelector<HTMLInputElement>(tid('dense-slider'))?.value).toBe('20');
+      enterDense(row, '50');
+      expect(text('dense-unsent')).toBe('未送信（受信値 20）');
+      http.expectNone('api/write');
+    });
+
     it('toggles between Standard and Workbench modes and persists mode and S/M/L density in localStorage', async () => {
       await mountPeers(samplePeers());
 
@@ -1138,6 +1172,7 @@ describe('VariablesPage', () => {
 
       // Back to All, then mutate Engine/engine.speed from 1000 -> 2500
       click(tid('workbench-filter-all'));
+      await flush(0); // Let the re-created rows register their watches before replying.
       await pushValues(200, {
         ...idleValues,
         Engine: { ...idleValues.Engine, 'engine.speed': 2500 },

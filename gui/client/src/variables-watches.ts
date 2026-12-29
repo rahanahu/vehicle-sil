@@ -166,6 +166,8 @@ export class WatchRegistry {
   private readonly pausedByWatchId = new Map<number, PausedSettlement>();
   /** Cached keys kept across a reconnect until a post-reconnect `values` sample arrives. */
   private readonly awaitingRefresh = new Set<string>();
+  /** Keys evicted on last close since the previous server subscription sync. */
+  private readonly evictedBeforeSync = new Set<string>();
   private readonly histories = new HistoryStore();
   private nextId = 1;
   private frameGen = 0;
@@ -177,6 +179,7 @@ export class WatchRegistry {
   /** Messages sent right after connecting (after authentication): all current subscriptions. */
   resume(): unknown[] {
     this.syncQueued = false;
+    this.evictedBeforeSync.clear();
     this.unregisteredBuckets = false;
     this.markAwaitingRefresh();
     this.activeBucketsById.clear();
@@ -552,6 +555,12 @@ export class WatchRegistry {
     }
   }
 
+  private dropUnwatchedReading(key: string): void {
+    if (this.readings.delete(key)) this.evictedBeforeSync.add(key);
+    this.readingFrameGens.delete(key);
+    this.awaitingRefresh.delete(key);
+  }
+
   /** Incrementally unregisters a handle in O(|handle.keys|) and drops unwatched keys immediately. */
   private unregisterHandle(handle: Handle): void {
     const p = handle.periodMs;
@@ -574,11 +583,7 @@ export class WatchRegistry {
       }
       if (this.allHandles.size === 0) {
         for (const key of [...this.readings.keys()]) {
-          if (!this.keyEntries.has(key)) {
-            this.readings.delete(key);
-            this.readingFrameGens.delete(key);
-            this.awaitingRefresh.delete(key);
-          }
+          if (!this.keyEntries.has(key)) this.dropUnwatchedReading(key);
         }
       }
       return;
@@ -598,11 +603,7 @@ export class WatchRegistry {
           this.namedHistoryDemand.delete(key);
           historyChanged = true;
         }
-        if (!hasAll) {
-          this.readings.delete(key);
-          this.readingFrameGens.delete(key);
-          this.awaitingRefresh.delete(key);
-        }
+        if (!hasAll) this.dropUnwatchedReading(key);
         continue;
       }
       if (decrementCount(entry.periodCounts, p) && p === entry.fastestPeriod) {
@@ -744,6 +745,14 @@ export class WatchRegistry {
 
   private sync(): void {
     const wanted = this.wanted();
+    // A view can close and reopen the same keys before this microtask. Even with an
+    // unchanged payload, a paused server needs a new watch to refill evicted readings.
+    const renew = new Set<number>();
+    for (const key of this.evictedBeforeSync) {
+      const period = this.owningPeriodFor(key);
+      if (period !== null) renew.add(period);
+    }
+    this.evictedBeforeSync.clear();
     for (const [periodMs, bucket] of [...this.buckets]) {
       if (wanted.has(periodMs)) continue;
       this.buckets.delete(periodMs);
@@ -762,7 +771,7 @@ export class WatchRegistry {
     for (const [periodMs, keys] of orderedWanted) {
       const bucket = this.bucket(periodMs);
       const { message, variablesKey } = this.watchPayload(bucket.id, bucket.periodMs, keys);
-      if (variablesKey === bucket.askedKey) continue;
+      if (variablesKey === bucket.askedKey && !renew.has(periodMs)) continue;
       if (bucket.askedKey !== null) {
         // Rotate bucket id so in-flight `values` frames from the previous variable set cannot
         // falsely satisfy paused settlement for newly added variables.
