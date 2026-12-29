@@ -30,6 +30,20 @@ PAIR = {p: dict(digest="sha256:" + ci.sha(p), archive_sha256=ci.sha("archive-" +
                 packages_hash=ci.sha("packages-" + p)) for p in ci.PROFILES}
 
 
+def find_bash() -> str | None:
+    """Find POSIX Bash, skipping the Windows System32 WSL launcher."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory or "system32" in directory.lower():
+            continue
+        candidate = shutil.which("bash", path=directory)
+        if candidate:
+            return candidate
+    return None
+
+
+BASH = find_bash()
+
+
 def run(n):
     return dict(run_number=n, run_id=n + 100, run_attempt=1, source_sha="a" * 40)
 
@@ -70,7 +84,7 @@ class OfflineTests(unittest.TestCase):
             return
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout)
-        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
         self.assertEqual(fields, {k: v if isinstance(v, str) else ci.encode(v) for k, v in result.items()})
         return result
 
@@ -341,7 +355,8 @@ class OfflineTests(unittest.TestCase):
             candidate["annotations"] = {"org.opencontainers.image.ref.name": "current"}
             self.write("next", dict(schemaVersion=2, manifests=[candidate])).replace(self.root / "index.json")
             if shutil.which("skopeo"):
-                raw = subprocess.check_output(["skopeo", "inspect", "--raw", f"oci:{self.root}:current"])
+                # Keep Windows drive letters out of the colon-delimited OCI reference.
+                raw = subprocess.check_output(["skopeo", "inspect", "--raw", "oci:.:current"], cwd=self.root)
                 self.assertEqual(raw, read(candidate))
             return candidate["digest"]
 
@@ -478,7 +493,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("git ls-remote origin refs/heads/main", self.job("resolve"))
         self.assertEqual(self.job("seed").count("run: *require-main\n      - uses: actions/cache/save@"), 2)
 
-    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    @unittest.skipUnless(BASH, "requires POSIX Bash")
     def test_publish_rejects_stale_or_unreachable_main_before_any_registry_write(self):
         publish = self.job("publish").split("      - if: failure()", 1)[0]
         script = textwrap.dedent(publish.split("        run: |\n", 1)[1])
@@ -493,19 +508,32 @@ class WorkflowTests(unittest.TestCase):
             oras() { echo "oras $1" >> calls; return 1; }
             gh() { echo "gh $1" >> calls; return 1; }
         """
+        def diagnostics(proc):
+            return f"{proc.args!r} rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
         for mode in ("bootstrap", "update", "rollback"):
-            for tip, status in (("b" * 40, "0"), ("a" * 40, "1")):
+            for tip, status, expected in (("b" * 40, "0", 1), ("a" * 40, "1", 1), ("a" * 40, "128", 128)):
                 with self.subTest(mode=mode, status=status), tempfile.TemporaryDirectory() as tmp:
                     env = dict(os.environ, MODE=mode, GITHUB_SHA="a" * 40, TIP=tip, GIT_STATUS=status,
                                GITHUB_STEP_SUMMARY="summary", BASE_DIGEST="" if mode == "bootstrap" else D1,
                                GITHUB_RUN_ID="10", GITHUB_RUN_ATTEMPT="2", GITHUB_RUN_NUMBER="20",
                                REGISTRY="local", CHANNEL="current")
-                    proc = subprocess.run(["bash", "-c", mocks + script], env=env, cwd=tmp,
-                                          text=True, capture_output=True)
-                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
-                    calls = (Path(tmp) / "calls").read_text().splitlines()
-                    self.assertEqual(calls, ["git ls-remote origin refs/heads/main"])
-                    self.assertIn("Stage=live-main", (Path(tmp) / "summary").read_text())
+                    # Keep multiline shell quoting and absolute paths out of Win32-to-MSYS2 argv.
+                    root = Path(tmp)
+                    (root / "run.sh").write_text(mocks + script, encoding="utf-8", newline="\n")
+                    syntax = subprocess.run([BASH, "-n", "run.sh"], env=env, cwd=tmp,
+                                            capture_output=True, encoding="utf-8", errors="replace")
+                    self.assertEqual(syntax.returncode, 0, diagnostics(syntax))
+                    proc = subprocess.run([BASH, "run.sh"], env=env, cwd=tmp,
+                                          capture_output=True, encoding="utf-8", errors="replace")
+                    detail = diagnostics(proc)
+                    self.assertEqual(proc.returncode, expected, detail)
+                    calls, summary = root / "calls", root / "summary"
+                    self.assertTrue(calls.is_file(), f"Missing calls: {detail}")
+                    self.assertTrue(summary.is_file(), f"Missing summary: {detail}")
+                    self.assertEqual(calls.read_text(encoding="utf-8").splitlines(),
+                                     ["git ls-remote origin refs/heads/main"], detail)
+                    self.assertIn("Stage=live-main", summary.read_text(encoding="utf-8"), detail)
 
     def test_reuse_repeats_release_flags_and_changes_one_translation_unit(self):
         reuse = self.job("validate-reuse")
