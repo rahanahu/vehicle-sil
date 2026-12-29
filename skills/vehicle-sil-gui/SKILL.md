@@ -29,6 +29,9 @@ Start from the files shipped inside the prebuilt tools directory (`tools/current
 
 Keep the GUI server (`vehicle-sil-gui --version`), launcher (`vehicle_sil_launch version`, requiring `control-server` and `initial-control-v1`), and client (`@vehicle-sil/gui-client@<version>` or copied `client/` including `chunks/`) on the same distribution version (Protocol v7 rejects mismatches).
 
+- **Source-checkout invocation**: When running `vehicle-sil-gui --root <dir> <config>` from a repository checkout, the positional `<config>` path is resolved relative to the current working directory (not relative to `--root`) and must lie inside `--root`.
+- **Standard GUI features vs custom screens**: Mid-run individual ECU stop/restart (`peers/start`, `peers/stop`), unregistered diagnostics (`peers/prepare`, `peers/attach`), and direct Vector XL diagnostics (`vehicle-sil-gui --direct-xl PEER SIL DIRECT BRIDGE`) are provided by the standard GUI and GUI server HTTP API (see `docs/gui.md` and `gui/protocol/README.md`)—do not reimplement them in custom screens.
+
 Discover exact ECU participant names, variable names, ranges, enum items, and built-in bus gates (`ecu.connected`, `ecu.bus.<net>.*`) with `vehicle_sil_launch check simulation.yaml --json` (see `vehicle-sil-scenarios`) before hardcoding variable refs.
 
 ## 2. Choose the delivery mode and CSP rules
@@ -81,6 +84,8 @@ async function onStep(stepMs) {
 ```
 
 Key `ManualInputs` rules:
+- **Gate writes on `can_write`**: Even right after `paused 0 ms` appears, `front.variable(ref).get().can_write` can briefly be `false` (`why.code === 'not-ready'`) until the variable catalog settles; gate custom write controls with `watch(front.variable(ref), (v) => { writeBtn.disabled = !v.can_write; })` before calling `inputs.write(...)`.
+- **Avoid duplicate `ManualInputs` alongside `<vsil-session>` built-ins**: `<vsil-session>` already owns an internal `ManualInputs` shared by `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-time-controls>`. Do not create a separate `front.createManualInputs()` on the same control panel alongside those built-in `<vsil-*>` input/time elements; either use the built-in elements together, or route all custom edits and Step/Resume on that panel through a single `front.createManualInputs()`.
 - Use `inputs.write(ref, value, pin)` (or `inputs.stage(ref, value, pin)` returning `'running' | 'staged' | 'refused'`) for ordinary edits/presets. Do not create separate `ManualInputs` instances on the same control panel.
 - Read unsent local edits with `inputs.pending(ref)` and subscribe to `inputs.changes` (not `watch(inputs, ...)`). Drafts clear automatically on time advance, disconnect, run replacement, or `inputs.close()`, so nothing carries over into the next run.
 - Direct `front.variable(ref).write(value)` is an immediate in-run write that waits for application and is **refused while paused** (`ActionError` with `code: 'run-paused'`, `outcome: 'refused'`). Do not use `variable.write()` for a control meant to stage or work while paused.

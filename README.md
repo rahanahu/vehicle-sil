@@ -18,6 +18,8 @@ A set of tools for simulating vehicle ECUs (electronic control units) in softwar
 | Write tests and run them automatically | A YAML scenario lists steps that set values, wait, and check ECU variables or CAN/J1939 bus messages (`expect_can`). | [Write tests with scenarios](docs/howto/scenario-tests.md), [CAN and J1939 assertions](docs/scenario.md#can-and-j1939-assertions-codecs-expect_can) |
 | Read and write values of a running simulation from Python | The Control API (gRPC) and its Python client. | [Read and write signals from outside](docs/howto/operate-signals.md) |
 | Watch and change values in a browser | `vehicle-sil-gui` shows variables as sliders and charts. | [gui.md](docs/gui.md) |
+| Stop/restart individual ECUs or add unregistered diagnostics mid-run | Control individual ECUs (`StartPeer`/`StopPeer`, `reset`/`keep`/`explicit` inputs) and attach standalone diagnostic peers (`vehicle_sil_peer: 1`) without restarting the simulation. | [gui.md](docs/gui.md#individual-ecu-control-and-unregistered-diagnostics), [control-api.md](docs/control-api.md#list-of-calls), [simulation-config.md](docs/simulation-config.md#standalone-peer-definitions-peer-vehicle_sil_peer-1) |
+| Run direct Vector XL diagnostics without SIL Kit | `vehicle_sil_diagnostic_xl` and `vehicle-sil-gui --direct-xl` run a diagnostic client directly against a Vector XL CAN channel. | [examples/diagnostic](examples/diagnostic/README.md), [bridges.md](docs/bridges.md#direct-vector-xl-diagnostics) |
 | Observe, decode, and export CAN / J1939 traffic | Live and post-run `/can` trace (1-row J1939 BAM/RTS-CTS reconstruction), runtime DBC/YAML signal decoding, offline `timeline` CLI, and Vector ASC export. | [CAN monitor (`/can`)](docs/gui-screens.md#the-can-monitor-screen-can), [Runtime signal decoding](docs/j1939-codec.md#runtime-signal-decoding-yaml-dbc-python-sdk-and-gui-rest-api), [4-source CAN/J1939 matrix](docs/control-api.md#can--j1939-and-signal-decode-capability-matrix-4-data-sources) |
 | Observe participants, CAN topology, and metrics in Vector SIL Kit Dashboard | Run existing ECUs and `vehicle_sil_sim_controller` with Vector's official `sil-kit-registry` and `--silkit-config`. | [Observe a simulation in Vector SIL Kit Dashboard](docs/howto/vector-dashboard.md) |
 | Observe bus traffic without affecting ECUs | A listen-only participant (`vehicle_sil::spy::Spy`) turns J1939 traffic into ECU variables for scenarios and the GUI without sending on the bus. | [Listen-only participants](docs/j1939-guide.md#listen-only-participants) |
@@ -169,6 +171,9 @@ scripts/run-gui.py                   # opens a browser (add --no-browser to only
 ```
 
 The `scripts/run-gui.py` script starts the GUI server with `examples/ecu_main/simulation.live.yaml` from the build and opens a browser. To start it without a browser, add `--no-browser`; the terminal prints the URL. To stop the GUI, press Ctrl+C in that terminal, or run `kill <PID>` (SIGTERM) from another terminal. Either way, a running simulation stops too.
+
+> [!TIP]
+> **Headless Linux VM / container & detached commits**: If you check out a specific commit or cloned without `--recursive`, run `git submodule update --init --recursive` (or clone with `git clone --recursive`). On a headless Linux VM or container without a local desktop browser, start the GUI with `scripts/run-gui.py --no-browser --port <port>` and open the printed `http://127.0.0.1:<port>/#token=...` URL in your local browser over SSH local port forwarding (`ssh -L <port>:127.0.0.1:<port> <host>`).
 
 ### Use the template and the prebuilt tools
 

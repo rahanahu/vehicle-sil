@@ -135,6 +135,14 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 
 1. `GET api/direct/candidates` は何も起動せずインスタンスと候補を返します。明示選択後、候補の `{instance, id, version}` を `POST api/direct/prepare` に送ります。ランチャーが定義、実行体、作業先を確認してから `--describe` を実行し、機器一覧と新しい版を返します。取消時は選択を破棄します。
 2. `POST api/direct/start` は同じ 3 項目に機器 ID と準備時の版を使います。選択は一度限りです。最初の待機前に診断器とチャンネルを予約し、ファイルと機器を再確認して機器 4 値を直結実行体に渡します。外部プロセスとの共有表示と GUI 内の排他予約は異なります。起動確認前に CAN フレームが送られる場合があります。自動再送はしません。
+
+```json
+{
+  "instance": "<instance from GET api/direct/candidates>",
+  "id": "<channel id from POST api/direct/prepare>",
+  "version": "<version from POST api/direct/prepare>"
+}
+```
 3. `GET api/direct` は未回収の全対象を返します。通常の Run 停止では直結を維持します。全停止では、表示した Run の停止と `POST api/direct/stop-all` の `{instance, targets}` を独立に送ります。起動中、停止中、回収待ちも含め、全直結 ID を 1 回ずつ指定します。不一致、重複、処理中の一括要求は 409 で拒否し、新たに停止しません。各結果の request と release を個別に確認します。応答がなければ送達不明として再操作前に表示を更新します。回収確認までは予約を維持します。
 
 ### `disable` と `manual`

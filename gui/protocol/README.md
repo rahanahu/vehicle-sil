@@ -135,6 +135,14 @@ Start the authenticated GUI server with `--direct-xl PEER SIL DIRECT BRIDGE` for
 
 1. `GET api/direct/candidates` returns the server instance and approved candidates without starting any tools. Only after explicit selection, send `{instance, id, version}` to `POST api/direct/prepare` using the candidate's opaque ID and version. The launcher checks the definition, executable and directory before running live `--describe`. The response lists channels under a new version. Cancel by discarding the selection.
 2. `POST api/direct/start` takes the same three fields with the channel ID and preparation version. This consumes the selection once. The server reserves the row and channel before waiting, verifies the files and device again and passes the pinned hardware tuple to the direct executable. An external sharing notice is distinct from an exclusive GUI reservation. Starting may send CAN frames even if readiness is never confirmed. Never retry automatically.
+
+```json
+{
+  "instance": "<instance from GET api/direct/candidates>",
+  "id": "<channel id from POST api/direct/prepare>",
+  "version": "<version from POST api/direct/prepare>"
+}
+```
 3. `GET api/direct` returns all outstanding targets. A normal Run stop leaves them alone. Stop all sends the pinned Run stop and `POST api/direct/stop-all` with `{instance, targets}` independently. Include every displayed direct ID exactly once, even while starting, stopping or awaiting cleanup. A changed set, duplicate or concurrent batch returns 409 with no new stops. Check each result's request and release independently. A lost reply leaves delivery unknown. Refresh before another explicit operation. The channel remains reserved until cleanup is confirmed.
 
 ### `disable` and `manual`

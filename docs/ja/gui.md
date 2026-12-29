@@ -9,6 +9,7 @@
 | ブラウザで値を見て操作する | 「[GUI を使う](#gui-を使う)」 |
 | 自分の画面を作って GUI サーバーに配信させる | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | 引数、終了コード、止まり方を調べる | 「[起動の引数と終了コード](#起動の引数と終了コード)」「[停止と終了](#停止と終了)」 |
+| 個別 ECU の停止・再起動、未登録診断器の追加、Vector XL 直結診断を使う | 「[ECU の個別制御と未登録診断器の追加](#ecu-の個別制御と未登録診断器の追加)」 |
 | プロジェクト単位の GUI 既定パスを設定する（`vehicle-sil.yaml`） | 「[プロジェクト設定ファイル（`vehicle-sil.yaml`）](#プロジェクト設定ファイルvehicle-silyaml)」 |
 | 何を守り、何を守らないかを確認する | 「[セキュリティ](#セキュリティ)」 |
 | 「変数」の画面の並べ方をファイルに書く | 「[ダッシュボードのファイル](gui-screens.md#ダッシュボードのファイル)」 |
@@ -228,6 +229,7 @@ vehicle-sil-gui [options] [<configuration file>]
 | `--root <dir>` | 画面で選べるファイルの範囲。既定は、渡した設定ファイルのディレクトリ、なければカレントディレクトリ |
 | `--port <n>` | 待ち受けるポート（127.0.0.1）。既定の 0 は空いているポート。80 は使えない（ブラウザが `Host` からポートを省くため） |
 | `--no-browser` | ブラウザを開かない |
+| `--direct-xl PEER SIL DIRECT BRIDGE` | `--root` 相対の独立した peer YAML（`vehicle_sil_peer: 1`）と、対応する SIL 実行ファイル・Vector XL 直結実行ファイル・Vector XL ブリッジ実行ファイルの組を許可する（複数指定可。実行ファイル 3 件の相対パスは GUI サーバー起動時のディレクトリ基準。認証必須のため `--no-auth` とは併用不可） |
 | `--launcher <path>` | `vehicle_sil_launch` のパス（`.py` で終わるパスは、この Python で実行する） |
 | `--external-registry <uri>` | 各実行を起動済みのループバック SIL Kit registry（`silkit://<loopback-host>:<port>`。ポートは 1 から 65535、パスなし。`--dashboard-uri` を付けた公式 `sil-kit-registry` など）へ接続する（「[Vector SIL Kit Dashboard で GUI の実行を観測する](#vector-sil-kit-dashboard-で-gui-の実行を観測する)」） |
 | `--web <dir>` | 自分の画面を配信する: そのビルドの出力のディレクトリ（`index.html` があること）。既定はサンプルの画面（「[`--web` で配信するファイル](gui-custom-screen.md#--web-で配信するファイル)」） |
@@ -630,6 +632,39 @@ steps:
 - 保存される YAML は、手書きシナリオやテンプレート＋ケースのシナリオとまったく同じ `vehicle_sil_scenario: 2` の手順構文と `<participant>.<変数>` の信号表記を使います（[scenario.md](scenario.md#シナリオの-3-つの書き方を比べる) の「シナリオの 3 つの書き方を比べる」）。別の方言を覚えることなく、`expect`/`wait_until` の追記や `vehicle_sil_scenario_template: 2` と `cases:` への切り出しが行えます。
 - **複数の起動世代（`segments`）と GUI 保持入力（`kept_inputs`）**: 起動世代のメタデータが追跡されている場合、`GET api/recording` は反映された書き込みを peer の起動世代ごとに分けます。全書き込みが単一世代ならトップレベルの `yaml` はそのセグメントと一致し、複数世代にまたがる場合はトップレベルの `yaml` が `null` になり、各世代が書き込み時の列挙定義を使った独立再生可能な `vehicle_sil_scenario: 2` YAML として `segments[]` に返されます（ECU の起動・停止は再生しません）。反映分のみの YAML とは別に、任意の `kept_inputs` が peer・変数ごとの GUI サーバーで最後に受け付けられた値（`queued`、`disconnected`、`applied`、`cancelled`）を記録上限や `available: false` と独立に保持します。peer の停止・切断後も保持され（再起動後のスキーマが非互換になった場合のみ除去）、未受付の書き込みや Control Server への直接書き込みは入りません。たとえば `40` が反映され、`50` が受付後に反映前にキャンセルされ、直接クライアントが `60` を書き込んだ場合、`kept_inputs` は `50`、記録 YAML は `40` をその反映時刻で再生します（`50` も反映された場合は YAML にも `50` が記録されます）。
 - サーバーの API は `GET api/recording`（`run_id`、`end_ms`、記録したシナリオの YAML、および任意の `kept_inputs` / `segments` を返します。[gui/protocol/README.md](../../gui/protocol/README.ja.md#操作の記録apirecording) の「操作の記録」）、ライブラリでは `client.recording()` です。
+
+## ECU の個別制御と未登録診断器の追加
+
+シミュレーションを実行したまま、個別の ECU を停止・再起動したり、構成ファイルに未登録の診断器を途中追加したり、SIL Kit を介さない Vector XL 直結診断を実行したりできます。
+
+### 個別 ECU の停止と再起動
+
+「実行」画面の「participant の状態」カードでは、制御可能な ECU ごとに個別の停止・開始を操作できます（`POST api/runs/<run_id>/peers/stop` および `POST api/runs/<run_id>/peers/start`。[gui/protocol/README.md](../../gui/protocol/README.ja.md#個別-peer-の起動と停止apirunsrun_idpeersstartapirunsrun_idpeersstop)）。停止中の ECU を再起動する際は、書き込み可能な入力変数の初期値モードを選べます。
+
+- **入力をリセット**（`reset`）: ECU 既定の初期値で起動します。
+- **GUI の入力を保持**（`keep`）: GUI サーバーがその peer 向けに保持している最後の受付済み GUI 入力値（`kept_inputs`）を引き継ぎます。
+- **初期値を明示指定**（`explicit`）: その再起動に適用する `var=value` の初期値を明示的に指定します。
+
+### 実行中に未登録の診断器を追加する
+
+診断ツールを `simulation.yaml` にあらかじめ登録しておく必要はありません。`--root` 配下に独立した Peer 定義ファイル（`vehicle_sil_peer: 1`。[simulation-config.md](simulation-config.md#独立した-peer-定義peervehicle_sil_peer-1) の「独立した Peer 定義（`peer`、`vehicle_sil_peer: 1`）」）を保存します。
+
+```yaml
+vehicle_sil_peer: 1
+name: Diagnostic
+command: [./vehicle_sil_diagnostic]
+```
+
+純 SIL の実行中（CAN ネットワークが 1 つ以上あり、固定シナリオ・外部レジストリ/`registry_uri`・CAN `faults`・外部接続 `--connect`/`role: bridge`・実時間ロックのいずれも使わない実行）に、「実行」画面の未登録診断器の操作から次のように追加します。
+
+1. **診断器の追加可否を確認**（`POST api/runs/<run_id>/peers/definitions`、本文 `{"instance": "..."}`）を押し、`--root` 配下の対象定義一覧を取得します。
+2. 対象の peer YAML を選んで **定義を確認（--describe を実行）**（`POST api/runs/<run_id>/peers/prepare`）を押します。ランチャーが `--describe` を実行し、診断器の CAN ポートと接続候補の仮想バスを返します。
+3. すべてのポートに接続先の仮想 CAN バスを選び、**診断器を追加**（`POST api/runs/<run_id>/peers/attach`）を押すと 1 回だけ実行に参加します。
+4. 使い終えたら **この診断器を停止** を押します。GUI サーバーは準備時の定義の保存コピーを保持しているため、元の定義ファイルが後から編集・削除されても同じ実行中に同じ診断器を再参加させられます。
+
+### Vector XL 直結診断（`--direct-xl`）
+
+SIL Kit の実行を起動せずに診断クライアントを Vector XL の CAN チャネルへ直接接続するには、認証を有効にした `vehicle-sil-gui` へ `--direct-xl PEER SIL DIRECT BRIDGE`（複数指定可、`--no-auth` とは併用不可）を渡して起動します。「実行」画面の **直結診断（Vector XL）** パネルで許可済み候補を選び、チャネル一覧を準備（`POST api/direct/prepare`）してチャネルを選択・開始（`POST api/direct/start`）します。通常の SIL Run の **停止** は稼働中の直結診断を維持します。パネルの **全停止** ボタンは表示中の SIL Run（稼働時）と表示中の全直結対象の**両方**を停止します（Run 停止と直結専用の `POST api/direct/stop-all` を独立に送信）。直結対象だけを止める場合は HTTP エンドポイント `POST api/direct/stop-all` を直接呼び出します。詳しくは [examples/diagnostic/README.md](../../examples/diagnostic/README.ja.md) および `gui/protocol/README.ja.md` の「[Vector XL 直結診断](../../gui/protocol/README.ja.md#vector-xl-直結診断)」を参照してください。
 
 ## ECU の変数
 

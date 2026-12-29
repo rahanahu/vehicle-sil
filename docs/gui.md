@@ -9,6 +9,7 @@
 | Watch and change values in the browser | "[Use the GUI](#use-the-gui)" |
 | Build your own screen and have the GUI server serve it | The guide [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | Look up the arguments, the exit codes and how the GUI stops | "[Arguments and exit codes](#arguments-and-exit-codes)", "[Stopping and exiting](#stopping-and-exiting)" |
+| Stop/restart individual ECUs, add unregistered diagnostics, or run direct Vector XL diagnostics | "[Individual ECU control and unregistered diagnostics](#individual-ecu-control-and-unregistered-diagnostics)" |
 | Set project-wide GUI defaults (`vehicle-sil.yaml`) | "[Project configuration (`vehicle-sil.yaml`)](#project-configuration-vehicle-silyaml)" |
 | See what the GUI protects against, and what it does not | "[Security](#security)" |
 | Describe the layout of the Variables screen in a file | "[Dashboard files](gui-screens.md#dashboard-files)" |
@@ -220,6 +221,7 @@ vehicle-sil-gui [options] [<configuration file>]
 | `--root <dir>` | The directory whose files the screen can choose from. Default: the directory of the given configuration file, otherwise the current directory |
 | `--port <n>` | The port to listen on (127.0.0.1). The default 0 picks a free port. 80 cannot be used (browsers drop the port from `Host`) |
 | `--no-browser` | Do not open the browser |
+| `--direct-xl PEER SIL DIRECT BRIDGE` | Approve a `--root`-relative standalone peer YAML (`vehicle_sil_peer: 1`) together with its SIL executable, direct Vector XL executable, and Vector XL bridge executable (repeatable; executable relative paths resolve from the GUI server's startup directory; requires authentication, so cannot be combined with `--no-auth`) |
 | `--launcher <path>` | The path of `vehicle_sil_launch` (a path that ends in `.py` is run with this Python) |
 | `--external-registry <uri>` | Connect each run to a user-started loopback SIL Kit registry at `silkit://<loopback-host>:<port>` (port 1 to 65535, no path), such as official `sil-kit-registry` started with `--dashboard-uri` (see "[Observing GUI runs in Vector SIL Kit Dashboard](#observing-gui-runs-in-vector-sil-kit-dashboard)") |
 | `--web <dir>` | Serve your own screen: its build output directory (must contain `index.html`). Default: the sample screens (see "[Files served with `--web`](gui-custom-screen.md#files-served-with---web)") |
@@ -622,6 +624,39 @@ steps:
 - The recorded YAML uses the exact same `vehicle_sil_scenario: 2` step syntax and `<participant>.<variable>` signal notation as hand-written and template/case scenarios (see "[Comparing the 3 ways to write a scenario](scenario.md#comparing-the-3-ways-to-write-a-scenario)"): you can add `expect`/`wait_until` steps or extract steps into a `vehicle_sil_scenario_template: 2` file and `cases:` without learning a different dialect.
 - **Multiple launch generations (`segments`) and retained GUI inputs (`kept_inputs`)**: `GET api/recording` separates applied writes by peer launch generation when generation metadata is tracked. If all applied writes belong to one generation, top-level `yaml` matches that segment; if writes span multiple peer launch generations, top-level `yaml` is `null` and each generation is returned as its own replayable `vehicle_sil_scenario: 2` YAML in `segments[]` (using the enum definitions captured at write time; ECU start/stop is not replayed). Separately from the applied-only YAML, optional `kept_inputs` holds the last value accepted through the GUI server (`queued`, `disconnected`, `applied`, or `cancelled`) per peer and variable, independent of recording limits and `available: false`, retained across peer stop/disconnect unless a restarted peer's schema becomes incompatible, and excluding unaccepted or direct Control Server writes. For example, if `40` is applied, `50` is accepted and then cancelled before application, and a direct Control Server client writes `60`, `kept_inputs` holds `50` while the recorded YAML replays `40` at its applied time (and when `50` is also applied, the YAML records `50`).
 - The server API is `GET api/recording` (returns `run_id`, `end_ms`, the recorded scenario YAML, and optional `kept_inputs` / `segments`; see "Recording actions (`api/recording`)" in [gui/protocol/README.md](../gui/protocol/README.md#recording-actions-apirecording)); in the library, `client.recording()`.
+
+## Individual ECU control and unregistered diagnostics
+
+While a simulation is running, you can stop or restart individual ECUs, attach unregistered standalone diagnostics without restarting the vehicle simulation, or run approved direct Vector XL diagnostics outside SIL Kit.
+
+### Individual ECU stop and restart
+
+In the **Participant status** card on the Run screen, controllable ECUs show individual **Stop** and **Start** controls (`POST api/runs/<run_id>/peers/stop` and `POST api/runs/<run_id>/peers/start`; see [gui/protocol/README.md](../gui/protocol/README.md#individual-peer-start-and-stop-apirunsrun_idpeersstart-apirunsrun_idpeersstop)). Before restarting a stopped ECU, choose how its writable inputs are initialized:
+
+- **Reset inputs** (`reset`): start the ECU with its default initial values.
+- **Keep GUI inputs** (`keep`): restore the last GUI-accepted input values (`kept_inputs`) held by the GUI server for that peer.
+- **Explicit inputs** (`explicit`): pass explicit `var=value` initial inputs for that restart.
+
+### Adding an unregistered diagnostic mid-run
+
+A diagnostic tool does not need to be listed in `simulation.yaml`. Save a standalone peer definition (`vehicle_sil_peer: 1`; see "[Standalone peer definitions (`peer`, `vehicle_sil_peer: 1`)](simulation-config.md#standalone-peer-definitions-peer-vehicle_sil_peer-1)") under `--root`:
+
+```yaml
+vehicle_sil_peer: 1
+name: Diagnostic
+command: [./vehicle_sil_diagnostic]
+```
+
+During a running pure-SIL simulation (at least one CAN network, no fixed scenario, no external registry/`registry_uri`, no CAN `faults`, no external `--connect` or `role: bridge` participants, and no real-time lock), use the unregistered diagnostic controls on the Run screen:
+
+1. Click **Check whether a diagnostic can join** (`POST api/runs/<run_id>/peers/definitions` with `{"instance": "..."}`) to list eligible peer definitions under `--root`.
+2. Select the peer YAML and click **Check definition (run --describe)** (`POST api/runs/<run_id>/peers/prepare`). The launcher runs `--describe` and returns the tool's CAN ports and candidate virtual buses.
+3. Choose the target virtual CAN bus for every port and click **Add diagnostic** (`POST api/runs/<run_id>/peers/attach`) to join the run once.
+4. Click **Stop this diagnostic** when done. The GUI server keeps a saved copy of the prepared definition so you can rejoin with the same peer definition during the run even if the source file is later edited or removed.
+
+### Direct diagnostics on Vector XL (`--direct-xl`)
+
+To run a diagnostic client directly against a Vector XL CAN channel without starting a SIL Kit run, pass `--direct-xl PEER SIL DIRECT BRIDGE` (repeatable) to an authenticated `vehicle-sil-gui` server (cannot be used with `--no-auth`). Open the **Direct diagnostics (Vector XL)** panel on the Run screen to select an approved candidate, prepare its channel list (`POST api/direct/prepare`), and pick a channel to start (`POST api/direct/start`). A normal SIL Run **Stop** leaves active direct diagnostics running; the panel's **Stop all** button stops **both** the displayed SIL run (if active) and every displayed direct target (issuing the Run stop and the direct-only `POST api/direct/stop-all` request independently), while calling `POST api/direct/stop-all` directly stops only the direct targets. See [examples/diagnostic/README.md](../examples/diagnostic/README.md) and "[Direct Vector XL diagnostics](../gui/protocol/README.md#direct-vector-xl-diagnostics)" in `gui/protocol/README.md`.
 
 ## ECU variables
 

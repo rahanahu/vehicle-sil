@@ -152,6 +152,11 @@ tools/current/bin/vehicle-sil-control timeline export fail.timeline.json \
 
 Check `limits` in `summary` and `dropped_gaps` in `window`/`stats`. Note that `--limit` in `timeline window` is a **per-signal (`limit_per_series`) limit**, so always pass `--var` / `--participant` as well when many variables exist. If points, events, or CAN frames were dropped at limits, re-run with a narrower variable list, larger `--can-max-bytes`, or shorter duration before drawing conclusions across a dropped gap.
 
+**Quick `--json` key reference (avoid one-liner key mismatches):**
+- `timeline summary --json`: variable entries use `variables.items[].name` (whereas `timeline diff --json` uses `variables.items[].variable`).
+- `timeline j1939 --detail <FIRST_SEQ> --codec ... --json`: when `found` is `true`, `decoded` is at the top level (`d["decoded"]`, omitted when `found` is `false`), whereas list mode places `decoded` on each row (`d["items"][i]["decoded"]`).
+- Offline helper `can_log_path_for` lives in `vehicle_sil_control.can_log` (`from vehicle_sil_control.can_log import can_log_path_for`), not at package root.
+
 ### Reconstructed J1939 (`timeline j1939`), `--codec`, and ASC export rules
 
 - **Raw `timeline can --pgn` vs reconstructed `timeline j1939 --pgn`**: `timeline can --pgn` filters raw 29-bit CAN wire headers (so multi-packet BAM / RTS-CTS frames appear under TP.CM `0xEC00` and TP.DT `0xEB00`), whereas `timeline j1939 --pgn` filters **reconstructed original payload PGNs** (single-frame + BAM + RTS/CTS). `timeline j1939` requires a `.canlog` file or a `.timeline.json` with a verified sibling `.canlog` sidecar (inline-only `.timeline.json` files without `can_log` exit with code 1).

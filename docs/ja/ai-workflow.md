@@ -22,6 +22,7 @@
 
 - **プロジェクトテンプレート（`vehicle-sil-template-<version>.zip`）**: 上記 5 つの公式スキルが実体ファイルとして `.agents/skills/vehicle-sil-*` に、対応する JSON Schema が `schema/` にあらかじめ同梱されています。`.agents/skills/` に対応するエージェント（Codex、Copilot、Gemini CLI など）は自動で読み込みます。
 - **ビルド済みツールアーカイブ（`vehicle-sil-tools-<version>-<platform>`）**: 同じ 5 つのスキルが `skills/vehicle-sil-*` に、JSON Schema が `schema/` に入っています。既存プロジェクトの `.agents/skills/` へ `skills/vehicle-sil-*` をコピーして使います。
+- **リポジトリのソースチェックアウト**: 利用者向け 5 スキルは `skills/vehicle-sil-*` に置かれています（リポジトリ直下の `.agents/skills/` は `vehicle-sil` 本体開発用の内部スキルです）。ソースチェックアウトでオフラインの `python3 -S` ヘルパーを実行するときは `PYTHONPATH=python` を設定し、読み取り専用チェックアウトでライブ gRPC を使う場合は `uv run python -m vehicle_sil_control.generate --out <dir>`（`.venv` 未作成時は `UV_PROJECT_ENVIRONMENT=<venv-dir>` も指定）と `VEHICLE_SIL_CONTROL_STUBS=<dir>` を指定します。
 - **Claude Code**: 別コピーを持たず、`.claude/skills/` からリンクします。
 
 ```sh
@@ -251,7 +252,7 @@ python -m vehicle_sil_control j1939 --network J1939_CAN --pgn 0x1FF20 --codec ve
 python -m vehicle_sil_control j1939 --detail 3 --codec J1939_CAN=vehicle.dbc --json
 ```
 
-`set` は仮想時間を進めません。入力不正時は接続前に終了コード `2`、`--wait` が `queued` または `done` で対象失敗・タイムアウト・検証不一致となったときは既知の `seq`・`run`・対象別結果を残したまま終了コード `1` で終了します。
+`set` は仮想時間を進めません。入力不正時は接続前に終了コード `2`、`--wait` が `queued` または `done` で対象失敗・タイムアウト・検証不一致となったときは既知の `seq`・`run`・対象別結果を残したまま終了コード `1` で終了します。`--control-credentials` が有効なとき、全体の `stop` には `admin` ロールのトークンが必要です（`operator` は `PERMISSION_DENIED` で拒否されます）。また、`peers --json` は `"participant"` キーを持つ要素のトップレベル配列を返し、`time --json` と `show --json` には `"run"` キーは含まれません。
 
 ### 仮想時間の主な境界ルール
 

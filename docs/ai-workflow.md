@@ -22,6 +22,7 @@ What each distribution includes:
 
 - **Project template (`vehicle-sil-template-<version>.zip`)**: Already includes the five official skills as real files under `.agents/skills/vehicle-sil-*` and matching JSON Schemas under `schema/`. Agents that read `.agents/skills/` (such as Codex, Copilot, and Gemini CLI) discover them automatically.
 - **Prebuilt tools archive (`vehicle-sil-tools-<version>-<platform>`)**: Includes the same five skills under `skills/vehicle-sil-*` and JSON Schemas under `schema/`. Copy `skills/vehicle-sil-*` into your existing project's `.agents/skills/` directory.
+- **Repository source checkout**: The five user-facing skills live under `skills/vehicle-sil-*` (repository-root `.agents/skills/` holds internal skills for developing `vehicle-sil` itself). When running `python3 -S` offline helpers from a source checkout, set `PYTHONPATH=python`; for live gRPC on a read-only checkout, generate stubs with `uv run python -m vehicle_sil_control.generate --out <dir>` (setting `UV_PROJECT_ENVIRONMENT=<venv-dir>` if `.venv` is not already built) and set `VEHICLE_SIL_CONTROL_STUBS=<dir>`.
 - **Claude Code**: Link each skill directory under `.claude/skills/` instead of keeping a separate copy:
 
 ```sh
@@ -251,7 +252,7 @@ python -m vehicle_sil_control j1939 --network J1939_CAN --pgn 0x1FF20 --codec ve
 python -m vehicle_sil_control j1939 --detail 3 --codec J1939_CAN=vehicle.dbc --json
 ```
 
-`set` never advances simulation time; it exits with code `2` on invalid input before connecting and code `1` when `--wait` is `queued` or `done` and any target fails, times out, or fails verification (preserving known `seq`, `run`, and per-target results).
+`set` never advances simulation time; it exits with code `2` on invalid input before connecting and code `1` when `--wait` is `queued` or `done` and any target fails, times out, or fails verification (preserving known `seq`, `run`, and per-target results). When `--control-credentials` is enabled, global `stop` requires an `admin` role token (`operator` tokens are rejected with `PERMISSION_DENIED`). Note that `peers --json` returns a top-level list keyed by `"participant"`, and `time --json` / `show --json` omit `"run"`.
 
 ### Key virtual-time boundaries
 

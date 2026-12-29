@@ -27,6 +27,7 @@ vehicle_sil_add_ecu(engine_ecu
 
 - `vehicle_sil_add_ecu(<target> SOURCES ... [INCLUDE_DIRS ...] [J1939_PARTS] [CODECS ...])`: generates `<target>_codecs` via `vehicle_sil_generate_j1939_codec()` (alias of `vehicle_sil_add_j1939_codec()`) when `CODECS` is passed; outputs `<stem>.hpp` per YAML file.
 - `vehicle_sil::j1939_parts` (`libs/j1939/CMakeLists.txt`): aggregate `INTERFACE` target linking `vehicle_sil::j1939_periodic_sender`, `vehicle_sil::j1939_diagnostics`, `vehicle_sil::j1939_monitor`, `vehicle_sil::j1939_requester`, and `vehicle_sil::j1939_address_commander`.
+- **Template against a local checkout**: When configuring a project copied from `template/` against a local `vehicle-sil` checkout instead of the tagged GitHub release, pass `-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=<repo>` to `cmake`.
 
 | `#include` header | CMake target | Namespace | Key symbols |
 |---|---|---|---|
@@ -135,6 +136,7 @@ messages:
 ```
 
 - Follow YAML 1.2 Core: lowercase `0x` hex, no `010`/`0o`/`0b`/`1_000`/`<<`/anchors, quote `"on"`/`"off"` if used as strings (or enum keys), omit unused optional fields instead of `null`, use rational strings like `"1/8"` for exact scaling.
+- **`indicators: j1939` special-value reservation**: Under `indicators: j1939`, the top two raw values of a 2-bit signal are reserved (`2` = error, `3` = not_available), so a 2-bit enum cannot hold 3+ values (`0, 1, 2` fails codegen). Use `length: 4` (or larger) with file-level inherited `indicators: j1939` — or `indicators: none` — for enums with 3 or more values; note that setting `indicators: j1939` explicitly on a 4-bit signal fails codegen (`profile 'j1939' has no rule for a 4-bit unsigned signal`, so signal-level overrides require an unsigned 8/16/32-bit signal or `indicators: none`).
 - Include generated `<stem>.hpp` and use `codec::attach_sender<EngineStatus>(node, 20ms, fill)`, `codec::on_message<SpeedRequest>(node, fn)`, `codec::send(node, msg, dst)`, `codec::decode<M>(msg)`, or `M::decode(monitor.data())`. Signals initialize to Not Available (`value()` returns `std::optional`).
 - **Generated `values` enum types (`j1939_codegen.py`)**: A signal with `values:` generates a scoped `enum class` inside the message struct using `PascalCase` of the signal name (`Msg::SignalPascalCase::enumerator`, keeping enumerator spellings as written). For example, `name: state` in `EngineStatus` generates `EngineStatus::State::running`, and `name: engine_state` generates `EngineStatus::EngineState`:
   ```cpp
