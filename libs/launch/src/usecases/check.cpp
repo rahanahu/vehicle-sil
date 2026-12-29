@@ -10,6 +10,7 @@
 #include "format/exit_codes.hpp"
 #include "usecases/check_describe.hpp"
 #include "usecases/local_peer.hpp"
+#include "usecases/peer_start.hpp"
 #include "usecases/sha256.hpp"
 
 #include "vehicle_sil/config/check.hpp"
@@ -38,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -790,14 +792,24 @@ namespace {
                    0, "", ""};
 }
 
+using PeerActionSource = scenario::ScenarioRead::PeerActionSource;
+
+config::Finding peer_action_error(std::string message, const PeerActionSource& source, const std::string& root,
+                                  std::string participant = {})
+{
+    return config::Finding{config::Severity::Error, "scenario-peer", std::move(message), source.line,
+                           std::move(participant), "", config::format_call_stack_text(source.call_stack),
+                           source.file.empty() ? root : source.file, source.call_stack};
+}
+
 /// --scenario: reads the scenario file and checks it against the participants of `report`.
 /// @returns the usage errors that only the scenario can tell (ScenarioRead::usage_errors); then
 /// `report` has no scenario.
-[[nodiscard]] std::vector<config::Finding> check_scenario_file(Checked& report, const RunIntent& intent, const std::string& named,
-                                                       bool params_for_many,
-                                                       const config::RequestOrigin& origin,
-                                                       const std::filesystem::path& config_dir,
-                                                       bool& network_codecs_checked)
+[[nodiscard]] std::vector<config::Finding> check_scenario_file(
+    Checked& report, const RunIntent& intent, const std::string& named, bool params_for_many,
+    const config::RequestOrigin& origin, const std::filesystem::path& config_dir, bool& network_codecs_checked,
+    const std::function<bool(std::size_t, const PeerActionSource&, const std::string&)>& prepare_start,
+    std::set<std::size_t>& rejected_slots, bool& prepared_any_standby)
 {
     network_codecs_checked = false;
     scenario::ScenarioCheck check;
@@ -845,6 +857,62 @@ namespace {
             context.controller_step = std::chrono::milliseconds(report.run_timing->time_step_ms);
         }
         scenario::ScenarioRead read = scenario::read_scenario(text, scenario::scenario_catalog(report), context);
+        if (read.usage_errors.empty() && !read.peer_actions.empty())
+        {
+            bool prepared = false;
+            for (std::size_t i = 0; i < report.config->participants.size(); ++i)
+            {
+                const config::ParticipantConfig& p = report.config->participants[i];
+                const auto first_action = std::ranges::find(read.peer_actions, p.name, &PeerActionSource::ecu);
+                if (first_action == read.peer_actions.end())
+                {
+                    continue;
+                }
+                if (std::ranges::find(intent.disable, p.name) != intent.disable.end())
+                {
+                    if (rejected_slots.insert(i).second)
+                    {
+                        report.findings.push_back(peer_action_error(
+                            "cannot operate an explicitly disabled ECU: " + p.name, *first_action, named, p.name));
+                    }
+                    continue;
+                }
+                if (p.enabled)
+                {
+                    continue;
+                }
+                const auto first_start = std::ranges::find_if(read.peer_actions, [&](const PeerActionSource& act) {
+                    return act.kind == scenario::StepKind::Start && act.ecu == p.name;
+                });
+                if (first_start == read.peer_actions.end())
+                {
+                    continue;
+                }
+                if (p.manual || !p.required || !p.describe || p.role != config::ParticipantRole::Ecu)
+                {
+                    if (rejected_slots.insert(i).second)
+                    {
+                        report.findings.push_back(peer_action_error(
+                            "scenario peer actions require managed, required autonomous virtual ECUs: " + p.name,
+                            *first_start, named, p.name));
+                    }
+                    continue;
+                }
+                if (prepare_start(i, *first_start, named))
+                {
+                    prepared = true;
+                }
+                else
+                {
+                    rejected_slots.insert(i);
+                }
+            }
+            if (prepared)
+            {
+                prepared_any_standby = true;
+                read = scenario::read_scenario(text, scenario::scenario_catalog(report, /*lifecycle=*/true), context);
+            }
+        }
         network_codecs_checked = read.network_codecs_checked;
         check.name = std::move(read.name);
         check.case_name = std::move(read.case_name);
@@ -987,7 +1055,14 @@ HotEligibility evaluate_hot_eligibility(const Checked& checked, bool trace_enabl
 }
 
 Checked check_file(const RunRequest& request, const CheckOptions& options,
-                       const std::function<void(const config::TimeLock& lock)>& on_time_lock)
+                   const std::function<void(const config::TimeLock& lock)>& on_time_lock)
+{
+    return detail::check_file_with_starts(request, options, on_time_lock, nullptr);
+}
+
+Checked detail::check_file_with_starts(const RunRequest& request, const CheckOptions& options,
+                                       const std::function<void(const config::TimeLock&)>& on_time_lock,
+                                       std::vector<PreparedIndividualPeer>* starts)
 {
     const RunIntent& intent = request.intent;
     const RunHost& host = request.host;
@@ -1382,20 +1457,22 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         }
         report.participants.push_back(std::move(entry.result));
     }
-    if (!host.write_descriptions.empty())
-    {
-        if (const std::string problem =
-                write_saved_descriptions(process::path_from_utf8(host.write_descriptions), described);
-            !problem.empty())
+    const auto save_descriptions = [&]() {
+        if (!host.write_descriptions.empty())
         {
-            report.findings.push_back(config::Finding{config::Severity::Error, "descriptions-write",
-                                              "cannot write the descriptions to " + host.write_descriptions +
-                                                  " (--write-descriptions): " + problem +
-                                                  "; the rest of this check is not affected: name a file in a directory "
-                                                  "that exists and may be written",
-                                              0, "", ""});
+            if (const std::string problem =
+                    write_saved_descriptions(process::path_from_utf8(host.write_descriptions), described);
+                !problem.empty())
+            {
+                report.findings.push_back(config::Finding{config::Severity::Error, "descriptions-write",
+                                                  "cannot write the descriptions to " + host.write_descriptions +
+                                                      " (--write-descriptions): " + problem +
+                                                      "; the rest of this check is not affected: name a file in a directory "
+                                                      "that exists and may be written",
+                                                  0, "", ""});
+            }
         }
-    }
+    };
     if (!connect.empty())
     {
         config::ConnectCheck checked = config::check_connections(*report.config, report.participants, connect,
@@ -1433,6 +1510,75 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         }
     };
     bool network_codecs_checked = false;
+    std::set<std::size_t> prepared_slots;
+    std::set<std::size_t> rejected_slots;
+    bool prepared_any_standby = false;
+    const auto prepare_start = [&](std::size_t i, const PeerActionSource& action, const std::string& file) {
+        if (!prepared_slots.insert(i).second)
+        {
+            return false;
+        }
+        const config::SimulationConfig& cfg = *report.config;
+        const config::ParticipantConfig& p = cfg.participants[i];
+        const auto reject = [&](std::string message) {
+            report.findings.push_back(peer_action_error(std::move(message), action, file, p.name));
+        };
+        if (starts != nullptr && !host.descriptions.empty())
+        {
+            reject("scenario start requires live descriptions for execution");
+            return false;
+        }
+        IndividualStartRequest req;
+        req.current_run_id = req.expected_run_id = "static";
+        req.run_config = &cfg;
+        req.run_participant_base = report.participant_base;
+        req.registered_name = p.name;
+        req.strict = report.strict;
+        req.required_features.emplace_back(ecu_executable::kFeatureAutonomousBatchStart);
+        bool missing = false;
+        IndividualStartOptions source;
+        source.describe = [&](const config::ParticipantConfig& participant, const std::filesystem::path& exe,
+                              const std::vector<std::string>& args) {
+            const bool save = !p.enabled && !host.write_descriptions.empty();
+            const auto before = save ? executable_stamp(exe) : std::nullopt;
+            auto run = executables.describe(participant, exe, args);
+            missing = !run;
+            if (before && run && before == executable_stamp(exe))
+            {
+                const std::string cwd =
+                    p.base_dir.empty() ? defaultWorkingDirectory : canonical_directory_utf8(p.base_dir);
+                described.push_back({p.name, p.command, *before, run->standard_output, cwd});
+            }
+            return run;
+        };
+        IndividualStartPreparation prep = prepare_mid_run_individual_start(std::move(req), source);
+        if (!prep.ready())
+        {
+            const auto error = std::ranges::find(prep.findings, config::Severity::Error, &config::Finding::severity);
+            reject("cannot prepare scenario start " + p.name + ": " +
+                   (missing ? std::string("no matching saved description, check again without --descriptions")
+                            : error == prep.findings.end() ? std::string("no unambiguous bus assignment")
+                                                           : error->message));
+            return false;
+        }
+        if (!p.enabled)
+        {
+            // Keep Disabled status and batch membership. Only schema, recording and sampling need this description.
+            report.participants[i].ecu = prep.prepared->result.ecu;
+            for (config::Finding& note : report.findings)
+            {
+                if (note.code == "participant-disabled" && note.participant == p.name)
+                {
+                    note.message = "participant '" + p.name + "': initially disabled, checked for scenario start";
+                }
+            }
+        }
+        if (starts != nullptr)
+        {
+            starts->push_back(std::move(*prep.prepared));
+        }
+        return true;
+    };
     if (intent.scenario && !intent.scenario->empty())
     {
         // A request file's scenario is beside the configuration, as the file's own paths are.
@@ -1442,9 +1588,11 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             named = process::shown_path(path.parent_path() / process::path_from_utf8(named));
         }
         if (auto wrong = check_scenario_file(report, intent, named, options.params_for_many, request.origin,
-                                             path.parent_path(), network_codecs_checked);
+                                             path.parent_path(), network_codecs_checked, prepare_start, rejected_slots,
+                                             prepared_any_standby);
             !wrong.empty())
         {
+            save_descriptions();
             if (report.scenario)
             {
                 if (!network_codecs_checked)
@@ -1503,14 +1651,129 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     }
     if (!intent.record.empty())
     {
+        const bool lifecycle_catalog =
+            prepared_any_standby ||
+            (report.scenario && report.scenario->scenario && report.scenario->scenario->has_peer_actions);
         scenario::RecordedVariablesCheck recorded =
-            scenario::check_recorded_variables(intent.record, scenario::scenario_catalog(report));
+            scenario::check_recorded_variables(intent.record, scenario::scenario_catalog(report, lifecycle_catalog));
         report.recorded_variables = std::move(recorded.variables);
         for (config::Finding& finding : recorded.findings)
         {
             report.findings.push_back(std::move(finding));
         }
     }
+    if (report.scenario && report.scenario->scenario && report.scenario->scenario->has_peer_actions)
+    {
+        const scenario::Scenario& sc = *report.scenario->scenario;
+        const config::SimulationConfig& cfg = *report.config;
+        const auto lifecycle = [](const scenario::ScenarioStep& step) {
+            return step.kind == scenario::StepKind::Start || step.kind == scenario::StepKind::Stop;
+        };
+        const auto first = std::ranges::find_if(sc.steps, lifecycle);
+        const auto reject = [&](std::string message, auto action, std::string participant = {}) {
+            // An incompatible peer or run mode can apply to the whole batch even when not named directly.
+            if (action == sc.steps.end())
+            {
+                action = first;
+            }
+            if (action != sc.steps.end())
+            {
+                report.findings.push_back(peer_action_error(std::move(message), PeerActionSource(*action),
+                                                            report.scenario->file, std::move(participant)));
+                return;
+            }
+            report.findings.push_back(config::Finding{config::Severity::Error, "scenario-peer", std::move(message), 0,
+                                                      std::move(participant), "", "", report.scenario->file});
+        };
+        if (!report.outside.empty() || !intent.connect.empty() || report.time_lock.locked || intent.detailed_can ||
+            config::registry_on_network(cfg) || (cfg.registry_uri && !cfg.registry_uri->empty()) ||
+            !host.external_registry_uri.empty() || !cfg.faults.empty() || !sc.faults.empty() ||
+            !intent.faults.empty() || intent.after_scenario == config::AfterScenario::Pause)
+        {
+            reject("scenario peer actions require local pure SIL, simple buses and no handover or faults", first);
+        }
+        for (std::size_t i = 0; i < cfg.participants.size(); ++i)
+        {
+            const config::ParticipantConfig& p = cfg.participants[i];
+            const auto action = std::ranges::find_if(sc.steps, [&](const scenario::ScenarioStep& step) {
+                return lifecycle(step) && step.ecu == p.name;
+            });
+            if (!p.enabled && action == sc.steps.end())
+            {
+                continue;
+            }
+            if (rejected_slots.contains(i))
+            {
+                continue;
+            }
+            if (std::ranges::find(intent.disable, p.name) != intent.disable.end())
+            {
+                reject("cannot operate an explicitly disabled ECU: " + p.name, action, p.name);
+                continue;
+            }
+            if (p.manual || !p.required || !p.describe || p.role != config::ParticipantRole::Ecu ||
+                (p.enabled && (i >= report.participants.size() || !report.participants[i].ecu ||
+                               !config::SeenEcu(p, *report.participants[i].ecu).step() ||
+                               !config::SeenEcu(p, *report.participants[i].ecu)
+                                    .takes(ecu_executable::kFeatureAutonomousBatchStart))))
+            {
+                reject("scenario peer actions require managed, required autonomous virtual ECUs: " + p.name, action,
+                       p.name);
+                continue;
+            }
+            const auto start = std::ranges::find_if(sc.steps, [&](const scenario::ScenarioStep& step) {
+                return step.kind == scenario::StepKind::Start && step.ecu == p.name;
+            });
+            if (start == sc.steps.end() || !p.enabled)
+            {
+                continue;
+            }
+            if (starts == nullptr)
+            {
+                if (!config::SeenEcu(p, *report.participants[i].ecu).takes(ecu_executable::kFeatureAutonomousLateJoin))
+                {
+                    reject("scenario start requires autonomous-late-join: " + p.name, start, p.name);
+                }
+                continue;
+            }
+            prepare_start(i, PeerActionSource(*start), report.scenario->file);
+        }
+        // Static check: a scenario may never stop the last live virtual ECU.
+        std::set<std::string> live_ecus;
+        for (const config::ParticipantConfig& p : cfg.participants)
+        {
+            if (p.enabled)
+            {
+                live_ecus.insert(p.name);
+            }
+        }
+        for (const std::size_t idx : sc.execution_step_order())
+        {
+            const scenario::ScenarioStep& step = sc.steps[idx];
+            if (!step.skipped.empty() || step.ecu.empty())
+            {
+                continue;
+            }
+            if (step.kind == scenario::StepKind::Stop)
+            {
+                if (live_ecus.contains(step.ecu))
+                {
+                    if (live_ecus.size() <= 1)
+                    {
+                        report.findings.push_back(peer_action_error(
+                            "cannot stop the last running virtual ECU: " + step.ecu, PeerActionSource(step),
+                            report.scenario->file, step.ecu));
+                    }
+                    live_ecus.erase(step.ecu);
+                }
+            }
+            else if (step.kind == scenario::StepKind::Start)
+            {
+                live_ecus.insert(step.ecu);
+            }
+        }
+    }
+    save_descriptions();
     check_samples_selection(report, intent, request.origin, /*file_only=*/false);
     if (options.note_unused_record && host.timeline.empty() && !request.origin.file.empty())
     {

@@ -137,6 +137,12 @@ struct PreparedIndividualPeer
     std::vector<std::string> required_features{};
 };
 
+/// Run entry point. Retains only live, validated preparations for this invocation.
+[[nodiscard]] Checked check_file_with_starts(
+    const RunRequest& request, const CheckOptions& options,
+    const std::function<void(const config::TimeLock&)>& on_time_lock,
+    std::vector<PreparedIndividualPeer>* starts);
+
 /// Request for preparing a single individual peer Start (initial without vehicle, initial with
 /// vehicle, or adding to an existing Run).
 struct IndividualStartRequest

@@ -48,8 +48,9 @@ using YamlNodeKind = config::detail::YamlNodeKind;
 // kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
 inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",       "after_ms",   "after_steps", "set",        "ramp",
                                                    "wave",       "dither",      "wait_until", "timeout_ms",  "expect",     "expect_can",
-                                                   "within_ms",  "hold_for_ms", "undersampled", "template",  "params",     "parallel"};
-inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template", "parallel"};
+                                                   "within_ms",  "hold_for_ms", "undersampled", "template",  "params",     "parallel",
+                                                   "start",      "stop"};
+inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template", "parallel", "start", "stop"};
 inline const std::vector<std::string> kParallelKeys = {"branches"};
 inline const std::vector<std::string> kParallelBranchKeys = {"steps"};
 inline const std::vector<std::string> kTemplateTopKeys = {"vehicle_sil_scenario_template", "name", "parameters", "steps"};
