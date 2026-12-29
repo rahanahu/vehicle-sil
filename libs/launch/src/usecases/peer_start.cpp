@@ -530,7 +530,7 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
             }
             if (default_base.empty())
             {
-                default_base = doc->base_dir;
+                default_base = unregistered_participant->base_dir;
             }
         }
     }
