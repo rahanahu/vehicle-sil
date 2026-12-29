@@ -773,6 +773,21 @@ class DirectXlOwner:
         self._batch.add_done_callback(finish)
         return tuple(await asyncio.shield(self._batch))
 
+    def begin_shutdown(self, *, hurry: bool = False) -> None:
+        if not self._killed_all:
+            self._phase = "closing"
+        self.begin_stop_all(reason="shutdown", hurry_grace_s=0.0 if hurry else None)
+        self._safe_notify_state_changed()
+
+    def active_pids(self) -> list[int]:
+        self._reap_detached()
+        return [
+            pid
+            for rec in self._records_by_target.values()
+            if rec.proc is not None and not delivery.has_exited(rec.proc)
+            and isinstance((pid := getattr(rec.proc, "pid", None)), int)
+        ]
+
     async def shutdown(self, *, timeout_s: float | None = None) -> tuple[DirectXlStopResult, ...]:
         checked = _opt_timeout(timeout_s)
         if not self._killed_all:

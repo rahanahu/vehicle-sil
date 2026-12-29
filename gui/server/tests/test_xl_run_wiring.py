@@ -1093,3 +1093,187 @@ def test_http_post_run_enforces_expect_xl_syntax_and_two_window_pinning(tmp_path
             assert env.server.runs.xl_owner.reserved_channels() == frozenset()
 
     asyncio.run(scenario())
+
+
+def test_run_manager_shutdown_reaps_direct_xl_rejects_new_admission_and_keeps_unconfirmed_bridge(
+    tmp_path: Path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from vehicle_sil_gui import direct_xl_process as delivery
+    from vehicle_sil_gui.direct_xl import DirectXlRow
+
+    children = []
+
+    class StubDirectChild:
+        def __init__(self, pid: int):
+            self.pid = pid
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.exit = asyncio.Event()
+            self.stop = asyncio.Event()
+            self.stdin = SimpleNamespace(close=self._on_stop)
+            self.returncode = None
+
+        def _on_stop(self) -> None:
+            self.stop.set()
+            asyncio.get_running_loop().call_soon(self.finish, 0)
+
+        async def wait(self) -> int:
+            await self.exit.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+        def finish(self, code: int = 0) -> None:
+            if self.returncode is None:
+                self.returncode = code
+                self.exit.set()
+                self.stdout.feed_eof()
+                self.stderr.feed_eof()
+
+    async def kill_bounded(proc, timeout_s):
+        return delivery.kill_tree(proc)
+
+    monkeypatch.setattr(delivery, "kill_tree_bounded", kill_bounded)
+    monkeypatch.setattr(delivery, "kill_tree", lambda proc: False)
+    monkeypatch.setattr(delivery, "os_process_gone", lambda proc: proc.returncode is not None)
+
+    async def spawner(argv, cwd, stdin, no_window):
+        proc = StubDirectChild(4100 + len(children))
+        children.append(proc)
+        proc.stdout.feed_data(b"vector-xl-ready\n")
+        return proc
+
+    async def scenario() -> None:
+        owner = DirectXlOwner(
+            instance="srv",
+            spawner=spawner,
+            use_stdin_eof_stop=True,
+            participant_stop_timeout_ms=500,
+        )
+        manager, configs, _runtime, _cfg = _make_harness(tmp_path, resident=None, xl_owner=owner)
+        try:
+            direct_sel = DirectXlSelection("virtual:1", "virtual", 1, 100, 0, 1, 0, "list")
+            bridge_sel = DirectXlSelection("virtual:2", "virtual", 2, 100, 0, 2, 1, "list")
+            other_sel = DirectXlSelection("physical:1", "physical", 1, 200, 1, 9, 0, "list")
+            accepted = owner.start(DirectXlRow("Diag"), "/fake/diag_xl", direct_sel)
+            assert await accepted.wait_ready(1.0)
+            batch = owner.reserve_bridge([bridge_sel])
+            assert owner.active_pids() == [4100]
+
+            # begin_shutdown immediately blocks new direct/bridge admission and delivers polite stop.
+            assert manager.begin_shutdown() is True
+            assert owner.is_closing is True
+            assert children[0].stop.is_set()
+            with pytest.raises(Refused) as direct_exc:
+                owner.start(DirectXlRow("Diag2"), "/fake/diag_xl", other_sel)
+            assert (direct_exc.value.status, direct_exc.value.code) == (503, "shutting-down")
+            with pytest.raises(Refused) as bridge_exc:
+                owner.reserve_bridge([other_sel])
+            assert (bridge_exc.value.status, bridge_exc.value.code) == (503, "shutting-down")
+
+            await manager.shutdown_runtime()
+            assert owner.targets() == ()
+            assert owner.active_pids() == []
+            settled = owner.last_settled(accepted.target)
+            assert settled is not None and settled.released is True and settled.terminal_reason == "stopped"
+            # Adjacent path: unconfirmed bridge stays reserved across shutdown until explicitly settled.
+            assert owner.reserved_channels() == frozenset({bridge_sel.channel_key})
+            assert owner.settle_bridge(batch, children_reaped=True) is True
+            assert owner.reserved_channels() == frozenset()
+        finally:
+            await configs.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_run_manager_hurry_warn_and_kill_all_cover_direct_xl(tmp_path: Path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from vehicle_sil_gui import direct_xl_process as delivery
+    from vehicle_sil_gui.direct_xl import DirectXlRow
+
+    killed = []
+    children = []
+
+    class StuckDirectChild:
+        def __init__(self, pid: int):
+            self.pid = pid
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.exit = asyncio.Event()
+            self.stop = asyncio.Event()
+            self.stdin = SimpleNamespace(close=self.stop.set)
+            self.returncode = None
+
+        async def wait(self) -> int:
+            await self.exit.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+        def finish(self, code: int = -9) -> None:
+            if self.returncode is None:
+                self.returncode = code
+                self.exit.set()
+                self.stdout.feed_eof()
+                self.stderr.feed_eof()
+
+    def fake_kill(proc) -> bool:
+        killed.append(proc.pid)
+        return False
+
+    async def fake_kill_bounded(proc, timeout_s):
+        return fake_kill(proc)
+
+    monkeypatch.setattr(delivery, "kill_tree", fake_kill)
+    monkeypatch.setattr(delivery, "kill_tree_bounded", fake_kill_bounded)
+    monkeypatch.setattr(delivery, "os_process_gone", lambda proc: proc.returncode is not None)
+
+    async def spawner(argv, cwd, stdin, no_window):
+        proc = StuckDirectChild(5200 + len(children))
+        children.append(proc)
+        proc.stdout.feed_data(b"vector-xl-ready\n")
+        return proc
+
+    async def scenario() -> None:
+        owner = DirectXlOwner(
+            instance="srv",
+            spawner=spawner,
+            use_stdin_eof_stop=True,
+            participant_stop_timeout_ms=60_000,
+            kill_wait_s=0.05,
+        )
+        manager, configs, _runtime, _cfg = _make_harness(tmp_path, resident=None, xl_owner=owner)
+        try:
+            sel = DirectXlSelection("virtual:1", "virtual", 1, 100, 0, 1, 0, "list")
+            accepted = owner.start(DirectXlRow("Diag"), "/fake/diag_xl", sel)
+            assert await accepted.wait_ready(1.0)
+
+            assert manager.begin_shutdown() is True
+            assert children[0].stop.is_set()
+            assert killed == []
+
+            # Second begin_shutdown (hurry) cuts grace to 0 and escalates immediately during shutdown_runtime.
+            assert manager.begin_shutdown() is False
+            await manager.shutdown_runtime()
+            assert 5200 in killed
+            assert owner.active_pids() == [5200]
+            assert owner.reserved_channels() == frozenset({sel.channel_key})
+
+            with caplog.at_level("WARNING", logger="vehicle_sil_gui"):
+                manager.warn_active_pids()
+            assert any("5200" in rec.getMessage() for rec in caplog.records)
+
+            # kill_all forwards to xl_owner and preserves killed phase.
+            before_kills = len(killed)
+            manager.kill_all()
+            assert len(killed) > before_kills
+            assert owner._killed_all is True
+
+            # Late child exit still reaps and releases cleanly.
+            children[0].finish(-9)
+            await accepted.wait_closed(1.0)
+            assert owner.active_pids() == []
+            assert owner.reserved_channels() == frozenset()
+        finally:
+            await configs.cleanup()
+
+    asyncio.run(scenario())
