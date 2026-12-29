@@ -6,7 +6,7 @@ import { By } from '@angular/platform-browser';
 import { BATCH_MS, type ParticipantView } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
-import { SOCKET_FACTORY } from '../core/session/gui-client';
+import { GUI_CLIENT, GUI_FRONT, SOCKET_FACTORY } from '../core/session/gui-client';
 import { RunCommands } from '../core/session/run-commands';
 import { ParticipantStatus } from './participant-status';
 
@@ -1975,4 +1975,102 @@ describe('ParticipantStatus peer controls', () => {
     await vi.advanceTimersByTimeAsync(0);
     http.verify();
   });
+
+  for (const scenario of ['start-to-stop', 'run-swap'] as const) {
+    for (const input of ['pointer', 'Space'] as const) {
+      it(`discards a ${input} press before the ${scenario} render and accepts the next Stop`, async () => {
+        const generation = { incarnation: 'inc-e3', connection_id: 8 };
+        const connected = { name: 'Brake', connected: true, ...generation };
+        const oldOp = scenario === 'run-swap' ? 'stop' : 'start';
+        const newRun = scenario === 'run-swap' ? '2' : '1';
+        fixture.componentInstance.participants.set([
+          participant('Brake', { state: 'ended', stopRequested: true }),
+        ]);
+        await deliver(
+          makeHello('1', [oldOp === 'stop' ? connected : { name: 'Brake', connected: false }]),
+          { type: 'synced', run_id: '1', last_seq: 1 },
+        );
+        const button = toggleButton('Brake')!;
+        const expectDisplay = (runId: string, op: 'start' | 'stop') => {
+          expect(toggleButton('Brake')).toBe(button);
+          expect(button.isConnected).toBe(true);
+          expect(button.disabled).toBe(false);
+          expect(button.getAttribute('aria-disabled')).toBeNull();
+          expect(button.getAttribute('data-action')).toBe(op);
+          expect(button.textContent?.trim()).toBe(op === 'stop' ? '停止' : '開始');
+          // The Run can change without changing the label. Inspect the rendered row binding.
+          const row = fixture.debugElement.query(By.css('[data-testid="peer-controls-Brake"]'));
+          expect(row.context).toMatchObject({
+            runTarget: { instance: 'inst-1', run_id: runId },
+            op,
+            peerTarget: op === 'stop' ? generation : null,
+            phase: 'idle',
+          });
+        };
+        const expectLiveStop = () => {
+          expect(TestBed.inject(GUI_FRONT).status.get().target).toEqual({
+            instance: 'inst-1',
+            run_id: newRun,
+          });
+          expect(TestBed.inject(GUI_CLIENT).variables.state.get().peers).toContainEqual(
+            expect.objectContaining(connected),
+          );
+        };
+        const press = (pointerId: number) => {
+          button.dispatchEvent(
+            input === 'pointer'
+              ? new PointerEvent('pointerdown', { button: 0, pointerId, bubbles: true })
+              : new KeyboardEvent('keydown', { key: ' ', bubbles: true }),
+          );
+        };
+        const release = (pointerId: number) => {
+          if (input === 'Space') {
+            button.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+            button.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+          } else {
+            button.dispatchEvent(
+              new PointerEvent('click', { button: 0, detail: 1, pointerId, bubbles: true }),
+            );
+          }
+        };
+
+        expectDisplay('1', oldOp);
+        if (scenario === 'run-swap') {
+          await deliverWithoutRender(makeHello('2', [connected]), {
+            type: 'synced',
+            run_id: '2',
+            last_seq: 1,
+          });
+        } else {
+          await deliverWithoutRender({
+            type: 'variables',
+            run_id: '1',
+            variables: makeVarsPayload([connected]),
+          });
+        }
+        expectDisplay('1', oldOp);
+        expectLiveStop();
+        press(51);
+        expectDisplay('1', oldOp);
+        expectLiveStop();
+        fixture.detectChanges();
+        expectDisplay(newRun, 'stop');
+        expectLiveStop();
+        release(51);
+        await vi.advanceTimersByTimeAsync(0);
+        http.expectNone(() => true);
+
+        expectDisplay(newRun, 'stop');
+        press(52);
+        release(52);
+        await vi.advanceTimersByTimeAsync(0);
+        const stop = http.expectOne({ method: 'POST', url: `api/runs/${newRun}/peers/stop` });
+        const target = { peer: 'Brake', ...generation };
+        expect(stop.request.body).toEqual({ instance: 'inst-1', target });
+        stop.flush({ instance: 'inst-1', run_id: newRun, ...target, forced: false });
+        await vi.advanceTimersByTimeAsync(0);
+        http.verify();
+      });
+    }
+  }
 });

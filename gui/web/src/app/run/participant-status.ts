@@ -57,6 +57,10 @@ const UNCONTROLLABLE_LINK_STATES: ReadonlySet<string> = new Set([
 
 type RestartInputMode = 'reset' | 'keep' | 'explicit';
 
+function stopContext(incarnation: string, connectionId: number): string {
+  return `stop:${incarnation}:${connectionId}`;
+}
+
 interface PeerRowNote {
   readonly text: string;
   readonly outcome: 'local-error' | 'refused' | 'unknown' | 'blocked';
@@ -536,7 +540,6 @@ export class ParticipantStatus implements OnInit {
    * while untouched by unrelated notifications.
    */
   private readonly peerContextTokens = new Map<string, { readonly value: string }>();
-  private readonly peerContextFns = new Map<string, () => object>();
 
   constructor() {
     effect(() => {
@@ -662,7 +665,6 @@ export class ParticipantStatus implements OnInit {
       for (const off of unsubs) off();
       tracker.close();
       this.peerContextTokens.clear();
-      this.peerContextFns.clear();
       this.opTracker = null;
       this.front = null;
       this.low = null;
@@ -726,7 +728,7 @@ export class ParticipantStatus implements OnInit {
         typeof livePeer.connection_id === 'number' &&
         Number.isSafeInteger(livePeer.connection_id) &&
         livePeer.connection_id >= 1
-        ? `stop:${livePeer.incarnation}:${livePeer.connection_id}`
+        ? stopContext(livePeer.incarnation, livePeer.connection_id)
         : 'blocked';
     }
     const part = this.liveParticipantOf(peer);
@@ -745,20 +747,33 @@ export class ParticipantStatus implements OnInit {
     }
   }
 
-  private peerContextFn(peer: string): () => object {
-    let fn = this.peerContextFns.get(peer);
-    if (!fn) {
-      fn = () => {
-        const value = this.peerActionContextValue(peer);
-        const existing = this.peerContextTokens.get(peer);
-        if (existing && existing.value === value) return existing;
-        const fresh = { value };
-        this.peerContextTokens.set(peer, fresh);
-        return fresh;
-      };
-      this.peerContextFns.set(peer, fn);
-    }
-    return fn;
+  private peerContextFn(
+    peer: string,
+    run: RunTarget | null,
+    op: PeerRowControl['op'],
+    target: WriteTargetRef | null,
+  ): () => object {
+    const rendered =
+      op === 'stop' && target ? stopContext(target.incarnation, target.connection_id) : op;
+    return () => {
+      const liveRun = this.front?.status.get().target;
+      const value = this.peerActionContextValue(peer);
+      // Rows reuse buttons by name. A press on an outdated render must never match
+      // a later RunAction read, even if the same button has caught up by click time.
+      if (
+        !run ||
+        run.instance !== liveRun?.instance ||
+        run.run_id !== liveRun.run_id ||
+        rendered !== value
+      ) {
+        return {};
+      }
+      const existing = this.peerContextTokens.get(peer);
+      if (existing?.value === value) return existing;
+      const fresh = { value };
+      this.peerContextTokens.set(peer, fresh);
+      return fresh;
+    };
   }
 
   private readonly globalBlockReason = computed<{ code: string; text: string } | null>(() => {
@@ -902,7 +917,7 @@ export class ParticipantStatus implements OnInit {
       explicitText,
       explicitAriaLabel: $localize`:@@peerControlExplicitAria:${p.name}:name: の初期入力 (var=value)`,
       note,
-      actionContext: this.peerContextFn(p.name),
+      actionContext: this.peerContextFn(p.name, renderedRunTarget, op, renderedPeerTarget),
     };
   }
 
