@@ -158,7 +158,7 @@ void check_start_boundary(bool deadline)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
@@ -927,7 +927,7 @@ TEST_CASE(run_watch_wakes_immediately_on_non_signal_stop_for_plain_and_scenario_
             RunNotes notes(ctx, participants);
             RunScenario scenario(ctx, output, control, samples, can_recorder);
             RunRecorder recorder(ctx, control, samples, can_recorder);
-            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
             RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
             vehicle_sil::unit::InProcessRegistry registry;
@@ -1722,7 +1722,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
         RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
@@ -1817,7 +1817,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
         RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
@@ -2257,7 +2257,7 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
         auto sub = control.hub().subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
         CHECK(sub->poll(0, 0ms).empty());
@@ -2347,7 +2347,7 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;
@@ -2419,7 +2419,7 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;
@@ -2539,7 +2539,7 @@ TEST_CASE(start_catalog_before_start_error_with_start_paused_never_holds_or_publ
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     auto sub = control.hub().subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
 

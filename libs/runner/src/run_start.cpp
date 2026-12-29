@@ -229,16 +229,7 @@ void wait_for_pause_at_start(SimulationController& controller)
 RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
                    RunRecorder& recorder, RunCanRecorder& can_recorder, RunSamples& samples,
                    RunParticipants& participants, RunFaultSimulator& fault_sim, RunOutcome& outcome) :
-  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), samples_(&samples),
-  participants_(participants), fault_sim_(fault_sim), outcome_(outcome),
-  window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
-{
-}
-
-RunStart::RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
-                   RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants,
-                   RunFaultSimulator& fault_sim, RunOutcome& outcome) :
-  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), samples_(nullptr),
+  ctx_(ctx), out_(out), control_(control), notes_(notes), scenario_(scenario), samples_(samples),
   participants_(participants), fault_sim_(fault_sim), outcome_(outcome),
   window_(ctx, out, control, scenario, recorder, can_recorder, shared_)
 {
@@ -491,9 +482,8 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
                 const std::vector<control::LatestValues> latest = control_.hub().latest_of({run.name});
                 const auto first =
                     (!latest.empty() && latest.front().connected &&
-                     latest.front().connection_id == link->connection_id && !latest.front().incarnation.empty() &&
-                     samples_ != nullptr)
-                        ? samples_->current_connection_first_sample(0, latest.front().incarnation)
+                     latest.front().connection_id == link->connection_id && !latest.front().incarnation.empty())
+                        ? samples_.current_connection_first_sample(0, latest.front().incarnation)
                         : nullptr;
                 if (first)
                 {
@@ -597,9 +587,7 @@ bool RunStart::confirm_initial_peer_startup(SimulationController& controller, co
                         return;
                     }
                     static_cast<void>(control_.hub().with_live_connection(run.name, live_h, live_incarnation, [&] {
-                        const auto first2 = samples_ != nullptr
-                                                ? samples_->current_connection_first_sample(0, live_incarnation)
-                                                : nullptr;
+                        const auto first2 = samples_.current_connection_first_sample(0, live_incarnation);
                         if (first2 == nullptr || first2->time != SimTime{} || first2->sequence != 1)
                         {
                             commit_state = StartupCommitState::ConnectionInvalidated;
@@ -1165,7 +1153,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         return false;
     }
     note_control(transport);
-    if (samples_ && ctx_.plan.record_events && !ctx_.plan.timeline.empty())
+    if (ctx_.plan.record_events && !ctx_.plan.timeline.empty())
     {
         // Individual startup has already committed under the controller guard. For a batch,
         // a configured slot or a control hello alone does not establish participation.
@@ -1186,7 +1174,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
             }
             else if (first)
             {
-                samples_->record_ecu_event(run.name, {*first, control::EventLevel::Info, "Runner: ECU start confirmed"});
+                samples_.record_ecu_event(run.name, {*first, control::EventLevel::Info, "Runner: ECU start confirmed"});
             }
             else if (!run.required && !run.manual)
             {
@@ -1195,7 +1183,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         }
         if (!pending.empty())
         {
-            samples_->watch_optional_starts(std::move(pending), [&runtime = controller.runtime()](const std::string& name) {
+            samples_.watch_optional_starts(std::move(pending), [&runtime = controller.runtime()](const std::string& name) {
                 return runtime.peer_first_running(name);
             });
         }
@@ -1205,7 +1193,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
         }
         else
         {
-            samples_->record_initial_starts(started);
+            samples_.record_initial_starts(started);
         }
     }
     if (ctx_.plan.autonomous_batch_start)
