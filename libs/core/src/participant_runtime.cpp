@@ -1852,10 +1852,9 @@ bool ParticipantRuntime::is_peer_must_stay_running(const std::string& participan
     return it != peers_.end() && it->second.must_stay_running;
 }
 
-std::optional<std::string> ParticipantRuntime::first_finished_required_peer(
+std::optional<std::string> ParticipantRuntime::first_finished_required_peer_locked(
     const std::vector<std::string>& preferred_order) const
 {
-    const std::lock_guard lock(peers_mutex_);
     for (const auto& name : preferred_order)
     {
         const auto it = peers_.find(name);
@@ -1874,8 +1873,15 @@ std::optional<std::string> ParticipantRuntime::first_finished_required_peer(
     return std::nullopt;
 }
 
-PeerStopAcceptResult ParticipantRuntime::commit_individual_stop_acceptance(
-    const std::string& target, const std::vector<std::string>& preferred_order,
+std::optional<std::string> ParticipantRuntime::first_finished_required_peer(
+    const std::vector<std::string>& preferred_order) const
+{
+    const std::lock_guard lock(peers_mutex_);
+    return first_finished_required_peer_locked(preferred_order);
+}
+
+PeerStopAcceptResult ParticipantRuntime::commit_peer_obligation_change(
+    const std::string& target, bool must_stay_running, const std::vector<std::string>& preferred_order,
     const std::function<bool()>& global_stop_pending)
 {
     // Single commitment point under fixed lock order (control_mutex_, peers_mutex_): neither mutex
@@ -1892,54 +1898,27 @@ PeerStopAcceptResult ParticipantRuntime::commit_individual_stop_acceptance(
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
-    const auto check_failed = [&](const std::string& name, const PeerRecord& record)
-        -> std::optional<PeerStopAcceptResult> {
-        if (!record.must_stay_running || !has_finished(record.status))
-        {
-            return std::nullopt;
-        }
-        if (name == target)
-        {
-            return PeerStopAcceptResult{PeerStopAcceptStatus::TargetAlreadyLeft, name};
-        }
-        return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, name};
-    };
-    for (const auto& name : preferred_order)
+    if (auto failed = first_finished_required_peer_locked(preferred_order))
     {
-        if (const auto it = peers_.find(name); it != peers_.end())
-        {
-            if (auto res = check_failed(name, it->second))
-            {
-                return *res;
-            }
-        }
-    }
-    for (const auto& [name, record] : peers_)
-    {
-        if (auto res = check_failed(name, record))
-        {
-            return *res;
-        }
+        const auto status = (*failed == target) ? PeerStopAcceptStatus::TargetAlreadyLeft
+                                                : PeerStopAcceptStatus::OtherRequiredFailed;
+        return PeerStopAcceptResult{status, std::move(*failed)};
     }
     const auto target_it = peers_.find(target);
-    if (target_it == peers_.end())
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
-    }
-    // A finished target with a running obligation was caught by check_failed.
-    // An optional or already released target can only reject this request.
-    if (!is_running(target_it->second.status))
+    // A finished target with a running obligation was caught above.
+    // A missing, optional, or already released non-Running target can only reject this request.
+    if (target_it == peers_.end() || !is_running(target_it->second.status))
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
     }
     // Read global stop sources last inside the commitment lock; if a global stop preceded this
-    // point, lift zero obligations and reject. Once cleared below, never restore: a later global
-    // stop hands over cleanly via HandedOver.
+    // point, leave obligations unchanged and reject. When an individual stop clears the
+    // obligation below, never restore it: a later global stop hands over cleanly via HandedOver.
     if (global_stop_pending && global_stop_pending())
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
-    target_it->second.must_stay_running = false;
+    target_it->second.must_stay_running = must_stay_running;
     return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
 }
 
@@ -1951,7 +1930,7 @@ PeerStopAcceptResult ParticipantRuntime::accept_individual_stop(
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
-    return commit_individual_stop_acceptance(target, preferred_order, global_stop_pending);
+    return commit_peer_obligation_change(target, /*must_stay_running=*/false, preferred_order, global_stop_pending);
 }
 
 std::optional<PeerStopAcceptResult> ParticipantRuntime::accept_individual_stop_guarded(
@@ -1972,7 +1951,8 @@ std::optional<PeerStopAcceptResult> ParticipantRuntime::accept_individual_stop_g
     const std::function<void()> commit = [&] {
         if (!result)
         {
-            result = commit_individual_stop_acceptance(target, preferred_order, global_stop_pending);
+            result = commit_peer_obligation_change(target, /*must_stay_running=*/false, preferred_order,
+                                                   global_stop_pending);
         }
     };
     with_gate(commit);
@@ -1997,20 +1977,9 @@ PeerStopAcceptResult ParticipantRuntime::check_individual_stop_commit(
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
-    for (const auto& name : preferred_order)
+    if (auto failed = first_finished_required_peer_locked(preferred_order))
     {
-        if (const auto it = peers_.find(name);
-            it != peers_.end() && it->second.must_stay_running && has_finished(it->second.status))
-        {
-            return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, name};
-        }
-    }
-    for (const auto& [name, record] : peers_)
-    {
-        if (record.must_stay_running && has_finished(record.status))
-        {
-            return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, name};
-        }
+        return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, std::move(*failed)};
     }
     // Read global stop sources last, matching accept_individual_stop().
     if (global_stop_pending && global_stop_pending())
@@ -2028,57 +1997,7 @@ PeerStopAcceptResult ParticipantRuntime::commit_startup_peer_obligation(
     {
         return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
     }
-    const std::scoped_lock lock(control_mutex_, peers_mutex_);
-    if (stop_requested_ || failed_)
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
-    }
-    if (const auto self_it = peers_.find(options_.participant_name);
-        self_it != peers_.end() && self_it->second.status.state &&
-        *self_it->second.status.state != orch::ParticipantState::Running)
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
-    }
-    const auto check_failed = [&](const std::string& name, const PeerRecord& record)
-        -> std::optional<PeerStopAcceptResult> {
-        if (!record.must_stay_running || !has_finished(record.status))
-        {
-            return std::nullopt;
-        }
-        if (name == target)
-        {
-            return PeerStopAcceptResult{PeerStopAcceptStatus::TargetAlreadyLeft, name};
-        }
-        return PeerStopAcceptResult{PeerStopAcceptStatus::OtherRequiredFailed, name};
-    };
-    for (const auto& name : preferred_order)
-    {
-        if (const auto it = peers_.find(name); it != peers_.end())
-        {
-            if (auto res = check_failed(name, it->second))
-            {
-                return *res;
-            }
-        }
-    }
-    for (const auto& [name, record] : peers_)
-    {
-        if (auto res = check_failed(name, record))
-        {
-            return *res;
-        }
-    }
-    const auto target_it = peers_.find(target);
-    if (target_it == peers_.end() || !is_running(target_it->second.status))
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::TargetNotRunning, {}};
-    }
-    if (global_stop_pending && global_stop_pending())
-    {
-        return PeerStopAcceptResult{PeerStopAcceptStatus::ControllerNotRunning, {}};
-    }
-    target_it->second.must_stay_running = must_stay_running;
-    return PeerStopAcceptResult{PeerStopAcceptStatus::Accepted, {}};
+    return commit_peer_obligation_change(target, must_stay_running, preferred_order, global_stop_pending);
 }
 
 std::optional<PeerStopAcceptResult> ParticipantRuntime::commit_startup_peer_obligation_guarded(
