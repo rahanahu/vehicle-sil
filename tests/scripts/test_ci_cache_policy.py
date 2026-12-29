@@ -1255,6 +1255,76 @@ class RealCcacheLifecycleTests(unittest.TestCase):
         assert CCACHE_BIN is not None
         subprocess.run([CCACHE_BIN, "-z"], env=env, check=True, capture_output=True)
 
+    @staticmethod
+    def _ccache_entry_files(ccache_dir: Path) -> list[Path]:
+        """Return cache entry files (manifest + result) across ccache 4.9/4.12/4.13+ layouts."""
+        entries: list[Path] = []
+        for path in ccache_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(ccache_dir).parts
+            name = path.name
+            if (
+                name in ("stats", "CACHEDIR.TAG", "ccache.conf")
+                or name.endswith(".lock")
+                or name.startswith("tmp.")
+                or "tmp" in rel_parts[:-1]
+            ):
+                continue
+            entries.append(path)
+        return entries
+
+    def _restore_ccache_copy(self, src_dir: Path, dst_parent: Path) -> Path:
+        """Restore a pruned ccache directory into a fresh parent via tar (preserving mtimes) or copytree."""
+        dst_parent.mkdir(parents=True, exist_ok=True)
+        restored = dst_parent / src_dir.name
+        if TAR_BIN:
+            resolved_src = src_dir.resolve()
+            p_pack: subprocess.Popen[bytes] | None = None
+            p_unpack: subprocess.Popen[bytes] | None = None
+            try:
+                p_pack = subprocess.Popen(
+                    [TAR_BIN, "-cf", "-", resolved_src.name],
+                    cwd=str(resolved_src.parent),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                )
+                p_unpack = subprocess.Popen(
+                    [TAR_BIN, "-xf", "-"],
+                    cwd=str(dst_parent.resolve()),
+                    stdin=p_pack.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if p_pack.stdout is not None:
+                    p_pack.stdout.close()
+                out_u, err_u = p_unpack.communicate()
+                err_p = p_pack.stderr.read() if p_pack.stderr is not None else b""
+                rc_p = p_pack.wait()
+                self.assertEqual(rc_p, 0, f"tar pack failed: {err_p.decode('utf-8', errors='replace')}")
+                self.assertEqual(
+                    p_unpack.returncode,
+                    0,
+                    f"tar unpack failed: {out_u.decode('utf-8', errors='replace')} {err_u.decode('utf-8', errors='replace')}",
+                )
+            finally:
+                for proc in (p_unpack, p_pack):
+                    if proc is None:
+                        continue
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            return restored
+        shutil.copytree(src_dir, restored)
+        return restored
+
     def test_direct_hit_refreshes_result_and_manifest_and_survives_prune(self) -> None:
         assert CCACHE_BIN is not None
         with tempfile.TemporaryDirectory() as td:
@@ -1267,6 +1337,8 @@ class RealCcacheLifecycleTests(unittest.TestCase):
 
             self._compile(keep_c, tmp / "keep.o", env)
             self._compile(stale_c, tmp / "stale.o", env)
+            before_entries = self._ccache_entry_files(ccache_dir)
+            self.assertGreaterEqual(len(before_entries), 4, f"expected >= 4 cache entries, got {before_entries}")
             old_ts = self._backdate_ccache(ccache_dir, seconds_ago=3600)
 
             self._zero_stats(env)
@@ -1285,30 +1357,44 @@ class RealCcacheLifecycleTests(unittest.TestCase):
                 )
             self.assertEqual((dec.should_save, dec.reason), (False, "below-threshold"))
 
-            # keep.c must remain a direct hit regardless of --evict-older-than support.
-            self._zero_stats(env)
-            self._compile(keep_c, tmp / "keep.o", env)
-            s_keep = policy.read_ccache_stats(CCACHE_BIN, env=env)
+            after_entries = self._ccache_entry_files(ccache_dir)
+            refreshed = [p for p in after_entries if p.stat().st_mtime > old_ts + 60]
+
+            # Restore pruned cache into a fresh directory (tar if available, else copytree) and prove
+            # both manifest + result survival via observable direct-hit and preprocessed-hit behavior.
+            restored_dir = self._restore_ccache_copy(ccache_dir, tmp / "restored")
+            env_restored = {**os.environ, "CCACHE_DIR": str(restored_dir)}
+
+            # 1. Identical rebuild of keep.c -> direct hit (proves manifest + result both survived & restored).
+            self._zero_stats(env_restored)
+            self._compile(keep_c, tmp / "keep.o", env_restored)
+            s_keep = policy.read_ccache_stats(CCACHE_BIN, env=env_restored)
             assert s_keep is not None
-            self.assertEqual((s_keep.direct_hits, s_keep.misses), (1, 0))
+            self.assertEqual((s_keep.direct_hits, s_keep.preprocessed_hits, s_keep.misses), (1, 0, 0))
+
+            # 2. Same-line comment append on keep.c -> direct miss, preprocessed hit (proves result survived independently).
+            keep_c.write_text("int keep_val(void) { return 41; } /* same-line comment */\n", encoding="utf-8")
+            self._zero_stats(env_restored)
+            self._compile(keep_c, tmp / "keep.o", env_restored)
+            s_pre = policy.read_ccache_stats(CCACHE_BIN, env=env_restored)
+            assert s_pre is not None
+            self.assertEqual((s_pre.direct_hits, s_pre.preprocessed_hits, s_pre.misses), (0, 1, 0))
+
+            # 3. stale.c evicted when --evict-older-than is supported, preserved on older ccache fallback.
+            self._zero_stats(env_restored)
+            self._compile(stale_c, tmp / "stale.o", env_restored)
+            s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env_restored)
+            assert s_stale is not None
 
             if CCACHE_SUPPORTS_EVICT:
-                refreshed = [p for p in ccache_dir.rglob("*") if p.is_file() and p.name.endswith(("M", "R")) and p.stat().st_mtime > old_ts + 60]
-                self.assertEqual({p.name[-1] for p in refreshed}, {"M", "R"})
+                self.assertLess(len(after_entries), len(before_entries), f"expected pruning: before={before_entries}, after={after_entries}")
+                self.assertGreaterEqual(len(refreshed), 2, f"expected >= 2 refreshed entries (manifest + result), got {refreshed}")
                 self.assertGreater(dec.pre_prune_bytes, dec.post_prune_bytes)
-                self._zero_stats(env)
-                self._compile(stale_c, tmp / "stale.o", env)
-                s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env)
-                assert s_stale is not None
                 self.assertEqual((s_stale.hits, s_stale.misses), (0, 1))
             else:
                 # Non-blocking fallback on older ccache without --evict-older-than: preserves existing entries.
                 self.assertEqual(dec.evict_age, "unsupported")
                 self.assertIn("--evict-older-than", stderr_buf.getvalue())
-                self._zero_stats(env)
-                self._compile(stale_c, tmp / "stale.o", env)
-                s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env)
-                assert s_stale is not None
                 self.assertEqual((s_stale.hits, s_stale.misses), (1, 0))
 
     def test_preprocessed_hit_refreshes_entry_and_survives_prune(self) -> None:
