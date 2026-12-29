@@ -1885,50 +1885,37 @@ export class VariableBinder {
 
       if (this.entries.get(entry.key) !== entry) return;
 
+      if (!settledSynchronously && claimsView && entry.shownOwnerId === ownerId) {
+        entry.status = attachWriteStatusMeta(
+          { kind: 'queued', seq, value },
+          {
+            transitionSeq: queuedTSeq,
+            run_id: queuedRunId,
+            late: false,
+            operation: null,
+            initiator,
+          },
+        );
+        entry.statusIncarnation = pinnedIncarnation;
+        entry.phase = 'queued';
+      }
+
       const hasNext = entry.waitQueue.length > 0 || entry.pendingLatest !== null;
       if (hasNext) {
         this.scheduleKey(entry);
-        // If the head waiter is blocked on another key (or started as `silentView: true`, which does
-        // not overwrite `entry.status` or emit `changed()`), still publish `queued` for this entry.
+        // If the head waiter is blocked on another key (or started with `silentView: true`,
+        // which skips `changed()`), still publish `queued` for this entry.
         const nextSending = entry.sendingOwner as WriteOwner | null;
         if (
           this.entries.get(entry.key) === entry &&
           (nextSending === null || nextSending.silentView === true) &&
           !settledSynchronously
         ) {
-          if (claimsView && entry.shownOwnerId === ownerId) {
-            entry.status = attachWriteStatusMeta(
-              { kind: 'queued', seq, value },
-              {
-                transitionSeq: queuedTSeq,
-                run_id: queuedRunId,
-                late: false,
-                operation: null,
-                initiator,
-              },
-            );
-            entry.statusIncarnation = pinnedIncarnation;
-            entry.phase = 'queued';
-          }
           this.changed(entry);
         }
         return;
       }
       if (!settledSynchronously) {
-        if (claimsView && entry.shownOwnerId === ownerId) {
-          entry.status = attachWriteStatusMeta(
-            { kind: 'queued', seq, value },
-            {
-              transitionSeq: queuedTSeq,
-              run_id: queuedRunId,
-              late: false,
-              operation: null,
-              initiator,
-            },
-          );
-          entry.statusIncarnation = pinnedIncarnation;
-          entry.phase = 'queued';
-        }
         this.changed(entry);
       }
     };

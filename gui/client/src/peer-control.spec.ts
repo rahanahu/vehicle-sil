@@ -14,6 +14,7 @@ import {
   type PeerStopResponse,
 } from './index';
 import {
+  type PeerStartRequest,
   type RunRequest,
   buildPeerStartPath,
   buildPeerStopPath,
@@ -517,6 +518,34 @@ describe('RunHandle and FrontRun startPeer / stopPeer', () => {
     expect(rigInc.http.requests).toHaveLength(0);
   });
 
+  it('restricts RunRequest.initial_inputs to boolean/number and allows peer-start strings', () => {
+    const initialRunReq: RunRequest = {
+      file: 'sim.yaml',
+      disable: [],
+      peer: 'Brake',
+      initial_inputs: { enabled: true, voltage: 22.5 },
+    };
+    const rejectedInitialString: RunRequest = {
+      file: 'sim.yaml',
+      disable: [],
+      peer: 'Brake',
+      // @ts-expect-error RunRequest.initial_inputs accepts only boolean | number, not strings
+      initial_inputs: { mode: 'Sport' },
+    };
+    const peerStartReq: PeerStartRequest = {
+      instance: 'x',
+      peer: 'Brake',
+      initial_inputs: { enabled: true, voltage: 22.5, mode: 'Sport' },
+    };
+    const peerStartOpts: PeerStartOptions = {
+      initialInputs: { enabled: true, voltage: 22.5, mode: 'Sport' },
+    };
+    expect(initialRunReq.initial_inputs).toEqual({ enabled: true, voltage: 22.5 });
+    expect(rejectedInitialString.initial_inputs).toEqual({ mode: 'Sport' });
+    expect(peerStartReq.initial_inputs).toEqual({ enabled: true, voltage: 22.5, mode: 'Sport' });
+    expect(peerStartOpts.initialInputs).toEqual({ enabled: true, voltage: 22.5, mode: 'Sport' });
+  });
+
   it('keeps peer and initial_inputs off Intent while preserving low-level RunRequest and PeerStartOptions.initialInputs', async () => {
     const noIntentPeer: 'peer' extends keyof Intent ? never : true = true;
     const noIntentInitialInputs: 'initial_inputs' extends keyof Intent ? never : true = true;
@@ -547,6 +576,81 @@ describe('RunHandle and FrontRun startPeer / stopPeer', () => {
       outcome: 'refused',
     });
     expect(rig.http.requests).toHaveLength(0);
+  });
+
+  it('applies peer timeout default 65000, max 120000, and 120001 refusal', async () => {
+    const rig = await h.running();
+    await rig.deliver(
+      makePeersVars([{ name: 'Brake', connected: true, incarnation: 'inc-1', connection_id: 2 }]),
+    );
+    const run = rig.front.run.current()!;
+
+    const ops: {
+      path: string;
+      baseBody: Record<string, unknown>;
+      response: Record<string, unknown>;
+      call: (timeoutMs?: number) => Promise<unknown>;
+    }[] = [
+      {
+        path: 'api/runs/1/peers/start',
+        baseBody: { instance: 'x', peer: 'Brake' },
+        response: {
+          instance: 'x',
+          run_id: '1',
+          peer: 'Brake',
+          connection_id: 2,
+          incarnation: 'inc-1',
+        },
+        call: (timeoutMs) => {
+          if (timeoutMs === undefined) return run.startPeer('Brake');
+          return run.startPeer('Brake', { timeoutMs });
+        },
+      },
+      {
+        path: 'api/runs/1/peers/stop',
+        baseBody: {
+          instance: 'x',
+          target: { peer: 'Brake', incarnation: 'inc-1', connection_id: 2 },
+        },
+        response: {
+          instance: 'x',
+          run_id: '1',
+          peer: 'Brake',
+          connection_id: 2,
+          incarnation: 'inc-1',
+          forced: false,
+        },
+        call: (timeoutMs) => {
+          if (timeoutMs === undefined) return run.stopPeer('Brake');
+          return run.stopPeer('Brake', { timeoutMs });
+        },
+      },
+    ];
+
+    for (const op of ops) {
+      const omittedP = op.call();
+      const omittedReq = rig.http.expectOne(op.path);
+      expect(omittedReq.request.body).toEqual(op.baseBody);
+      expect(Object.hasOwn(omittedReq.request.body as object, 'timeout_ms')).toBe(false);
+      expect(omittedReq.request.timeoutMs).toBe(65_000);
+      omittedReq.flush(op.response);
+      await expect(omittedP).resolves.toEqual(op.response);
+
+      const maxP = op.call(120_000);
+      const maxReq = rig.http.expectOne(op.path);
+      expect(maxReq.request.body).toEqual({ ...op.baseBody, timeout_ms: 120_000 });
+      expect(maxReq.request.timeoutMs).toBe(125_000);
+      maxReq.flush(op.response);
+      await expect(maxP).resolves.toEqual(op.response);
+
+      await expect(op.call(120_001)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      expect(rig.http.requests).toHaveLength(0);
+    }
+
+    rig.http.verify();
   });
 });
 
@@ -3130,6 +3234,148 @@ describe('stale sample invalidation on peer incarnation change', () => {
         problem: null,
       });
 
+      cleanup();
+    });
+
+    it('publishes queued seq for current-generation writeLatest while a waiting stale-pin enqueue dispatches and fails', async () => {
+      const { rig, brkVar, lowBind, cleanup } = await setupPendingLatestSupersededRig();
+      const seen: { phase: string; status: unknown }[] = [];
+      const offSeen = brkVar.subscribe((v) => {
+        seen.push({ phase: v.write_phase, status: v.write_status });
+      });
+
+      brkVar.writeLatest(10);
+      const cur10Req = rig.http.expectOne('api/write');
+      expect(cur10Req.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 10 } },
+        targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+      });
+
+      const stale90P = brkVar
+        .enqueue(90, { targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } } })
+        .catch((e: unknown) => e);
+      expect(rig.http.requests).toHaveLength(0);
+
+      cur10Req.flush({ run_id: '1', operation: 1, all_queued: true });
+      const stale90Req = rig.http.expectOne('api/write');
+      expect(stale90Req.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 90 } },
+        targets: { Brake: { incarnation: 'brk-1', connection_id: 2 } },
+      });
+      expect(brkVar.get()).toMatchObject({
+        writing: true,
+        write_phase: 'queued',
+        write_status: { kind: 'queued', seq: 1, value: 10 },
+        display_value: 10,
+        problem: null,
+      });
+      expect(lowBind.state.get()).toMatchObject({
+        writeStatus: { kind: 'queued', seq: 1, value: 10 },
+        pending: 10,
+        block: null,
+      });
+      expect(seen).toContainEqual({
+        phase: 'queued',
+        status: { kind: 'queued', seq: 1, value: 10 },
+      });
+
+      stale90Req.flush(staleInvalidRecord(2, 'stale after writeLatest 10'));
+      expect(await stale90P).toMatchObject({ code: 'invalid', outcome: 'refused' });
+      expect(rig.http.requests).toHaveLength(0);
+      expect(brkVar.get()).toMatchObject({
+        writing: true,
+        write_phase: 'queued',
+        write_status: { kind: 'queued', seq: 1, value: 10 },
+        display_value: 10,
+        problem: null,
+      });
+
+      await rig.deliver(appliedBrakeOperation(1, 510));
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'applied',
+        write_status: { kind: 'applied', seq: 1, at_ms: 510, value: 10 },
+        problem: null,
+      });
+      expect(lowBind.state.get()).toMatchObject({ pending: null, block: 'no-value' });
+
+      brkVar.writeLatest(30);
+      const next30Req = rig.http.expectOne('api/write');
+      expect(next30Req.request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        writes: { Brake: { u: 30 } },
+        targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+      });
+      next30Req.flush({ run_id: '1', operation: 3, all_queued: true });
+      expect(brkVar.get()).toMatchObject({
+        writing: true,
+        write_phase: 'queued',
+        write_status: { kind: 'queued', seq: 3, value: 30 },
+        display_value: 30,
+        problem: null,
+      });
+      await rig.deliver(appliedBrakeOperation(3, 520));
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'applied',
+        write_status: { kind: 'applied', seq: 3, at_ms: 520, value: 30 },
+        problem: null,
+      });
+
+      offSeen();
+      cleanup();
+    });
+
+    it('rolls back an aborted promoted current-generation enqueue to queued seq instead of stale sending', async () => {
+      const { rig, brkVar, lowBind, cleanup } = await setupPendingLatestSupersededRig();
+
+      brkVar.writeLatest(10);
+      const cur10Req = rig.http.expectOne('api/write');
+
+      const ac = new AbortController();
+      const eq20P = brkVar.enqueue(20, { signal: ac.signal }).catch((e: unknown) => e);
+
+      const seen: { phase: string; status: unknown }[] = [];
+      let aborted = false;
+      const offSeen = brkVar.subscribe((v) => {
+        seen.push({ phase: v.write_phase, status: v.write_status });
+        if (!aborted && v.write_status.kind === 'sending' && v.write_status.value === 20) {
+          aborted = true;
+          ac.abort();
+        }
+      });
+
+      cur10Req.flush({ run_id: '1', operation: 1, all_queued: true });
+      expect(aborted).toBe(true);
+      expect(await eq20P).toMatchObject({ code: 'aborted', outcome: 'refused' });
+      expect(rig.http.requests).toHaveLength(0);
+      expect(seen).toEqual([
+        { phase: 'sending', status: { kind: 'sending', value: 20 } },
+        { phase: 'queued', status: { kind: 'queued', seq: 1, value: 10 } },
+      ]);
+      expect(brkVar.get()).toMatchObject({
+        writing: true,
+        write_phase: 'queued',
+        write_status: { kind: 'queued', seq: 1, value: 10 },
+        display_value: 10,
+        problem: null,
+      });
+
+      await rig.deliver(appliedBrakeOperation(1, 510));
+      expect(brkVar.get()).toMatchObject({
+        writing: false,
+        write_phase: 'applied',
+        write_status: { kind: 'applied', seq: 1, at_ms: 510, value: 10 },
+        problem: null,
+      });
+      expect(lowBind.state.get()).toMatchObject({ pending: null, block: 'no-value' });
+
+      offSeen();
       cleanup();
     });
   });

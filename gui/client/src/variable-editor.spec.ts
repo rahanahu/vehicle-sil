@@ -37,13 +37,13 @@ const SCHEMA = [
 
 const BRAKE_SCHEMA = [makeVarDef('enabled', { type: 'bool' })];
 
-type PeerSpec = {
+interface PeerSpec {
   name: string;
   connected: boolean;
   incarnation?: string;
   connection_id?: number;
   variables?: ReturnType<typeof makeVarDef>[];
-};
+}
 
 const runningState = RUNNING_STATE;
 const variablesSummary = (state = 'ready', connected = true) =>

@@ -575,7 +575,7 @@ export interface RunRequest extends CheckRequest {
   /** Optional single participant to start initially on a persistent serve resident. */
   peer?: string;
   /** Optional initial inputs for `peer` (requires `peer`). */
-  initial_inputs?: Record<string, WriteScalarValue>;
+  initial_inputs?: Record<string, boolean | number>;
 }
 
 export interface PrepareRequest {

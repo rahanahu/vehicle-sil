@@ -82,9 +82,9 @@ export const STEP_AND_READ_TIMEOUT_MS_DEFAULT = 10_000;
 /** Maximum server timeout budget for `run.stepAndRead()` in milliseconds. */
 export const STEP_AND_READ_TIMEOUT_MS_MAX = 60_000;
 /** Default server timeout budget for `startPeer()` / `stopPeer()` in milliseconds. */
-export const PEER_CONTROL_TIMEOUT_MS_DEFAULT = 15_000;
+export const PEER_CONTROL_TIMEOUT_MS_DEFAULT = 60_000;
 /** Maximum server timeout budget for `startPeer()` / `stopPeer()` in milliseconds. */
-export const PEER_CONTROL_TIMEOUT_MS_MAX = 60_000;
+export const PEER_CONTROL_TIMEOUT_MS_MAX = 120_000;
 /** Extra client fetch timeout grace above `timeoutMs` so structured server `504` arrives first. */
 export const STEP_AND_READ_FETCH_GRACE_MS = 5_000;
 /** Default page limit for `run.queryCanWindow()`. */
