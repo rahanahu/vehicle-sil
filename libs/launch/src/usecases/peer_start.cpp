@@ -1551,11 +1551,11 @@ public:
 
     [[nodiscard]] bool local_peer_start_available() const
     {
-        const auto& cfg = context_->run_fixed_config;
+        const auto& config = context_->run_fixed_config;
         if (!occupants_ || context_->has_fixed_scenario || context_->has_external_registry ||
-            (cfg.registry_uri && !cfg.registry_uri->empty()) || context_->has_faults || !cfg.faults.empty() ||
+            (config.registry_uri && !config.registry_uri->empty()) || context_->has_faults || !config.faults.empty() ||
             !context_->outside.empty() || !context_->generated_bridges.empty() || context_->time_lock_realtime ||
-            std::none_of(cfg.networks.begin(), cfg.networks.end(), [](const auto& network) {
+            std::none_of(config.networks.begin(), config.networks.end(), [](const auto& network) {
                 return network.valid && network.kind == NetworkKind::Can;
             }))
         {
