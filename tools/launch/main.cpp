@@ -1440,6 +1440,24 @@ int main(int argc, char** argv)
         return write_stdout(launch_cli::help_text(Subcommand::None, kControlServerEnabled)) ? cli::kExitOk
                                                                                             : cli::kExitSetupFailed;
     }
+    // Private GUI probe with a fixed positional wire format. No forwarding of CLI options.
+    if (first == "--describe-direct-xl-v1")
+    {
+        if (arguments.size() != 6)
+        {
+            return cli::kExitUsage;
+        }
+        try
+        {
+            const auto result = launch::describe_direct_xl(arguments[1], arguments[2], arguments[3], arguments[4],
+                                                           arguments[5]);
+            return result ? write_or_fail(*result + "\n", cli::kExitOk) : cli::kExitSetupFailed;
+        }
+        catch (const std::exception&)
+        {
+            return cli::kExitSetupFailed;
+        }
+    }
     if (first == "--version")
     {
         std::vector<std::string> rest(arguments.begin() + 1, arguments.end());

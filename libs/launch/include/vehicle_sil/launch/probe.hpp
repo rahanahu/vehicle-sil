@@ -25,6 +25,12 @@
 
 namespace vehicle_sil::launch {
 
+/// Private one-shot GUI query. Only a live description of the selected, approved SIL
+/// executable can establish direct XL capability. No vehicle or Run is created.
+[[nodiscard]] std::optional<std::string> describe_direct_xl(const std::string& path, const std::string& sha256,
+                                                             const std::string& sil, const std::string& sil_sha256,
+                                                             const std::string& directory);
+
 /// One run of `executable` with `arguments` (process::run_captured(): at most 1 MiB kept of each
 /// output) in `directory` (empty: the launcher's), killed after `timeout`; shown in messages as
 /// `shown` followed by the arguments. A participant's --describe, a bridge's --describe or list.

@@ -107,3 +107,36 @@ def test_diagnostic_outcome_fault_stop_and_reopen(fake_pair, tmp_path, monkeypat
             assert not owner.reserved_channels()
 
     asyncio.run(run())
+
+
+def test_real_launcher_direct_discovery_only_runs_the_approved_pair(fake_pair, tmp_path):
+    """One-shot discovery does not require a simulation, registry, resident or Run."""
+    import hashlib
+    import json
+
+    if not (launcher := os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")):
+        pytest.skip("needs vehicle_sil_launch")
+    bridge, direct = fake_pair
+    sil = bridge.parents[2] / "examples/diagnostic" / ("vehicle_sil_diagnostic.exe" if os.name == "nt"
+                                                      else "vehicle_sil_diagnostic")
+    assert sil.is_file()
+    peer = tmp_path / "peer.yaml"
+    peer.write_text(f'vehicle_sil_peer: 1\nname: Diag\ncommand: [{json.dumps(str(sil))}]\n', encoding="utf-8")
+    with sil.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    args = [peer.resolve().as_posix(), hashlib.sha256(peer.read_bytes()).hexdigest(),
+            str(sil), digest, str(tmp_path)]
+
+    async def run():
+        for index, wrong in ((1, "0" * 64), (2, str(direct)), (3, "0" * 64), (4, str(tmp_path.parent))):
+            changed = args.copy()
+            changed[index] = wrong
+            code, stdout, _ = await process.run_to_end(
+                [launcher, "--describe-direct-xl-v1", *changed], cwd=tmp_path, timeout_s=scaled(15))
+            assert code != 0 and not stdout
+        code, stdout, stderr = await process.run_to_end(
+            [launcher, "--describe-direct-xl-v1", *args], cwd=tmp_path, timeout_s=scaled(15))
+        assert code == 0, stderr
+        assert json.loads(stdout) == {"direct_xl": 1, "feature": "vector-xl-direct", "peer": "Diag"}
+
+    asyncio.run(run())
