@@ -8,10 +8,17 @@ import {
   type VariableInfo,
   type VariablePeer,
 } from '../index';
-import { BATCH_MS, type SessionView } from '../low';
+import { BATCH_MS, getLowClient, type SessionView } from '../low';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
-import { helloMsg } from '../testing/front-harness';
+import {
+  alreadyRunning,
+  helloMsg,
+  serverAllowed,
+  stateEvent,
+  summary,
+} from '../testing/front-harness';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { fakeFront, ok, refused, viewOf, type FakeFront } from './fake-front';
 import { snapshotPeerTarget } from './target-pin';
 import { scope } from './test-scope';
@@ -1303,10 +1310,13 @@ describe('<vsil-peer-controls>', () => {
       scope(front).append(el);
       await vi.advanceTimersByTimeAsync(0);
 
+      http
+        .expectOne('api/app')
+        .flush((buildProtocolExample('app') as { response: unknown }).response);
       const ws = sockets.last();
       ws.open();
       let streamSeq = 0;
-      let evSeq = 10;
+      let evSeq = 11;
       const sendBatch = async (...msgs: Record<string, unknown>[]) => {
         for (const msg of msgs) {
           ws.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
@@ -1326,7 +1336,6 @@ describe('<vsil-peer-controls>', () => {
           ...(state === 'ended' ? { exit_code: 0, signal: null } : {}),
         },
       });
-      const okAllowed = { ok: true, reason: null, message: null, caution: null };
       const varsPayload = (noAgentConnected: boolean) => ({
         state: 'ready',
         reason: null,
@@ -1353,72 +1362,38 @@ describe('<vsil-peer-controls>', () => {
       await sendBatch(
         helloMsg({
           instance: 'inst-1',
-          session: {
-            id: '1',
-            file: 'sim.yaml',
-            state: 'running',
-            launcher: {
-              pid: 1,
-              running: true,
-              mode: 'cold',
-              process_alive: true,
-              exit_code: null,
-              signal: null,
-              silent_s: null,
-            },
-            stop: 'none',
-            phase: 'running',
-            launcher_state: {
-              event: 'state',
-              seq: 1,
-              t_ms: 100,
-              rev: 1,
-              phase: 'running',
-              paused: false,
-              paused_at_ms: null,
-              holding: false,
-              speed: 1,
-              pacing: 'on-time',
-              stop: { requests: 0, by: null },
-              scenario: false,
-              allowed: {
-                pause: okAllowed,
-                resume: { ok: false, reason: 'not-paused', message: 'not paused', caution: null },
-                step: {
-                  ok: false,
-                  reason: 'not-paused',
-                  message: 'not paused',
-                  caution: null,
-                  min_ms: 10,
-                  max_ms: 5000,
+          allowed: serverAllowed(1, alreadyRunning),
+          session: summary(
+            {
+              launcher_state: stateEvent(1),
+              participants: [
+                { name: 'Brake', state: 'ended', pid: null, exit_code: 0, stop_requested: true },
+                { name: 'Engine', state: 'ended', pid: null, exit_code: 0, stop_requested: true },
+                {
+                  name: 'NoAgent',
+                  state: 'ended',
+                  pid: null,
+                  exit_code: 0,
+                  control_link: { state: 'not_offered', variables: null, version: null },
                 },
-                speed: { ...okAllowed, min: 0.5, max: 100 },
-                run_until: okAllowed,
-                stop: okAllowed,
-                write: okAllowed,
-              },
-              outside: [],
+              ],
+              variables: varsPayload(true),
             },
-            participants: [
-              { name: 'Brake', state: 'ended', pid: null, exit_code: 0, stop_requested: true },
-              { name: 'Engine', state: 'ended', pid: null, exit_code: 0, stop_requested: true },
-              {
-                name: 'NoAgent',
-                state: 'ended',
-                pid: null,
-                exit_code: 0,
-                control_link: { state: 'not_offered', variables: null, version: null },
-              },
-            ],
-            variables: varsPayload(true),
-          },
+            1,
+          ),
         }),
-        { type: 'synced', run_id: '1', last_seq: 1 },
+        { type: 'synced', run_id: '1', last_seq: 11 },
       );
+
+      expect(getLowClient(front).session.ready.get()).toBe(true);
+      expect(front.status.get().link).toBe('online');
+      expect(front.status.get().run).toBe('running');
+      expect(front.status.get().target).toEqual({ instance: 'inst-1', run_id: '1' });
 
       const brakeBtn = el.querySelector<HTMLButtonElement>(
         'li.vsil-peer-row[data-peer="Brake"] button.vsil-peer-toggle',
       )!;
+      expect(brakeBtn).not.toBeNull();
       expect(brakeBtn.textContent).toBe('Start');
       expect(brakeBtn.disabled).toBe(false);
 
