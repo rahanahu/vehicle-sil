@@ -1301,13 +1301,43 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
 
     // 5. Multi-rate origin alignment helpers & immediate-over begin_at over_at == start_at invariant.
     {
+        const auto zero_peers = [](std::size_t count) {
+            std::vector<EnginePeer> peers(count);
+            for (EnginePeer& peer : peers)
+            {
+                peer.connected = true;
+                peer.first_step = at(0ms);
+            }
+            return peers;
+        };
+        const auto make_active_period = [](SimDuration period) {
+            Scenario s;
+            s.participants.push_back(ScenarioParticipant{"P", period});
+            ScenarioVariable v;
+            v.participant = 0;
+            v.name = "P.level";
+            s.variables.push_back(v);
+            ScenarioStep st;
+            st.kind = StepKind::Set;
+            st.line = 1;
+            st.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{1}}, "P.level = 1"});
+            s.steps.push_back(st);
+            return s;
+        };
+
         const Scenario empty;
-        CHECK(scenario_origin_align(empty, 5ms) == std::optional<SimDuration>(5ms));
-        CHECK(align_origin_ms(15, 10) == std::optional<std::int64_t>(20));
-        CHECK(align_origin_ms(20, 10) == std::optional<std::int64_t>(20));
-        CHECK(align_origin_ms(config::kMaxMillis, 10) == std::optional<std::int64_t>(config::kMaxMillis));
-        CHECK(!align_origin_ms(config::kMaxMillis - 5, 30).has_value());
-        CHECK(!align_origin_ms(config::kMaxMillis + 1, 10).has_value());
+        CHECK(scenario_aligned_origin(empty, 5ms, at(0ms), {}) == std::optional<SimTime>(at(0ms)));
+        CHECK(scenario_aligned_origin(empty, 5ms, at(15ms), {}) == std::optional<SimTime>(at(15ms)));
+
+        const Scenario align10 = make_active_period(10ms);
+        const Scenario align30 = make_active_period(30ms);
+        const std::vector<EnginePeer> oneZeroPeer = zero_peers(1);
+        const SimTime maxOrigin = at(std::chrono::milliseconds(config::kMaxMillis));
+        CHECK(scenario_aligned_origin(align10, 5ms, at(15ms), oneZeroPeer) == std::optional<SimTime>(at(20ms)));
+        CHECK(scenario_aligned_origin(align10, 5ms, at(20ms), oneZeroPeer) == std::optional<SimTime>(at(20ms)));
+        CHECK(scenario_aligned_origin(align10, 5ms, maxOrigin, oneZeroPeer) == std::optional<SimTime>(maxOrigin));
+        CHECK(!scenario_aligned_origin(align30, 5ms, maxOrigin - 5ms, oneZeroPeer).has_value());
+        CHECK(!scenario_aligned_origin(align10, 5ms, maxOrigin + 1ms, oneZeroPeer).has_value());
 
         World emptyWorld;
         emptyWorld.tick = 10ms;
@@ -1324,7 +1354,8 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         skippedStep.text = "set Body.level = 5";
         skippedStep.skipped = "absent in variant";
         allSkipped.steps.push_back(skippedStep);
-        CHECK(scenario_origin_align(allSkipped, 5ms) == std::optional<SimDuration>(5ms));
+        CHECK(scenario_aligned_origin(allSkipped, 5ms, at(15ms), zero_peers(allSkipped.participants.size())) ==
+              std::optional<SimTime>(at(15ms)));
         World skipWorld;
         skipWorld.tick = 10ms;
         const ScenarioRun rSkip = skipWorld.run_at(allSkipped, at(20ms));
@@ -1363,7 +1394,8 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         activeFast.line = 4;
         activeFast.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{1}}, "Fast.level = 1"});
         mixedAlign.steps.push_back(activeFast);
-        CHECK(scenario_origin_align(mixedAlign, 5ms) == std::optional<SimDuration>(5ms));
+        CHECK(scenario_aligned_origin(mixedAlign, 5ms, at(5ms), zero_peers(mixedAlign.participants.size())) ==
+              std::optional<SimTime>(at(5ms)));
 
         Scenario inputDitherAlign;
         inputDitherAlign.participants.push_back(ScenarioParticipant{"Slow", 100ms});
@@ -1375,12 +1407,15 @@ TEST_CASE(dynamic_scenario_engine_anchors_at_t_base_seeds_ramps_shifts_dither_an
         ov.variable = 0;
         inputDitherAlign.inputs.push_back(ov);
         inputDitherAlign.steps.push_back(skippedStep);
-        CHECK(scenario_origin_align(inputDitherAlign, 5ms) == std::optional<SimDuration>(100ms));
+        CHECK(scenario_aligned_origin(inputDitherAlign, 5ms, at(5ms),
+                                      zero_peers(inputDitherAlign.participants.size())) ==
+              std::optional<SimTime>(at(100ms)));
 
         // Non-skipped multi-rate participant step folds into lcm.
         const Scenario active = read("vehicle_sil_scenario: 2\nsteps:\n"
                                      "  - set: { Body.level: 5 }\n");
-        CHECK(scenario_origin_align(active, 5ms) == std::optional<SimDuration>(10ms));
+        CHECK(scenario_aligned_origin(active, 5ms, at(5ms), zero_peers(active.participants.size())) ==
+              std::optional<SimTime>(at(10ms)));
     }
 }
 

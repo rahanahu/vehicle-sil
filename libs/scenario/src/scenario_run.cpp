@@ -353,55 +353,6 @@ std::vector<bool> scenario_active_participants(const Scenario& scenario)
 
 } // namespace
 
-std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step)
-{
-    std::int64_t align_ns = step.count();
-    if (align_ns <= 0)
-    {
-        return std::nullopt;
-    }
-    const std::vector<bool> used = scenario_active_participants(scenario);
-    for (std::size_t i = 0; i < scenario.participants.size(); ++i)
-    {
-        if (!used[i])
-        {
-            continue;
-        }
-        const std::int64_t b = scenario.participants[i].step.count();
-        if (b <= 0)
-        {
-            continue;
-        }
-        const std::int64_t g = std::gcd(align_ns, b);
-        const std::int64_t q = b / g;
-        if (align_ns > std::numeric_limits<std::int64_t>::max() / q)
-        {
-            return std::nullopt;
-        }
-        align_ns *= q;
-    }
-    return SimDuration(align_ns);
-}
-
-std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept
-{
-    if (align_ms <= 0 || min_origin_ms < 0 || min_origin_ms > config::kMaxMillis)
-    {
-        return std::nullopt;
-    }
-    const std::int64_t rem = min_origin_ms % align_ms;
-    if (rem == 0)
-    {
-        return min_origin_ms;
-    }
-    const std::int64_t add = align_ms - rem;
-    if (min_origin_ms > config::kMaxMillis - add)
-    {
-        return std::nullopt;
-    }
-    return min_origin_ms + add;
-}
-
 std::optional<SimTime> scenario_aligned_origin(const Scenario& scenario, SimDuration step, SimTime min_origin,
                                                const std::vector<EnginePeer>& peers)
 {
@@ -578,11 +529,6 @@ bool scenario_fits_within_max_time_impl(const Scenario& scenario, SimTime origin
 }
 
 } // namespace
-
-bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept
-{
-    return scenario_fits_within_max_time_impl(scenario, origin, detail::FirstStepLookup{});
-}
 
 bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin,
                                    const std::vector<EnginePeer>& peers) noexcept
