@@ -128,7 +128,8 @@ std::uint64_t ScenarioHubPort::write(std::vector<control::PeerWrite> writes, Sim
     // makes the GUI server's exclusion stop working without an error; control_server.launcher and shared-constants tests guard it.
     request.client = std::string(kScenarioClient);
     check_stop();
-    const std::uint64_t seq = hub_.write(std::move(request));
+    const std::uint64_t seq =
+        targets ? hub_.write_bound_targets(std::move(request), *targets) : hub_.write(std::move(request));
     traceWrite.set_arg(seq);
     open_.push_back(seq);
     return seq;
@@ -226,6 +227,11 @@ RunScenario::~RunScenario() = default;
 
 void RunScenario::note_step(const scenario::ScenarioStepRun& step)
 {
+    if (step.status == scenario::StepStatus::Running && step.start &&
+        (step.kind == scenario::StepKind::Start || step.kind == scenario::StepKind::Stop))
+    {
+        out_.say("scenario submit " + step.text + " ns=" + std::to_string(to_ns(*step.start)));
+    }
     if (step.status != scenario::StepStatus::Running)
     {
         out_.say("scenario: " + scenario_step_text(step));
@@ -331,14 +337,22 @@ void RunScenario::drain_disconnects(std::vector<RunSamples::DisconnectEvent> tak
     pending_disconnects_ = std::move(remaining);
 }
 
-void RunScenario::drain(std::optional<SimTime> before)
+void RunScenario::deliver_samples(RunSamples::ScenarioEvents& events)
 {
-    trace::Span traceDrain("scenario.drain");
-    RunSamples::ScenarioEvents events = samples_.take_scenario_events();
-    traceDrain.set_arg(events.samples.size());
+    if (record_ && port_->targets)
+    {
+        for (const RunSamples::FirstStepEvent& ev : events.first_steps)
+        {
+            if (ev.participant < ctx_.config.participants.size())
+            {
+                record_->update_peer_generation_first_step(ctx_.config.participants[ev.participant].name,
+                                                           ev.generation, ev.at);
+            }
+        }
+    }
     for (auto& [participant, sample] : events.samples)
     {
-        // RunSamples gives only the samples of the control agents begin() named.
+        // RunSamples gives only the samples of the control agents begin() or commit_start() named.
         if (places_[participant])
         {
             engine_->sample(*places_[participant], std::move(sample));
@@ -358,6 +372,18 @@ void RunScenario::drain(std::optional<SimTime> before)
             }
         }
     }
+}
+
+void RunScenario::drain(std::optional<SimTime> before)
+{
+    if (port_->targets && !action_peer_.empty())
+    {
+        drain_action();
+    }
+    trace::Span traceDrain("scenario.drain");
+    RunSamples::ScenarioEvents events = samples_.take_scenario_events();
+    traceDrain.set_arg(events.samples.size());
+    deliver_samples(events);
     drain_disconnects(std::move(events.disconnects), before);
     drain_events(before);
     if (can_bridge_ && before && !engine_->in_failing_tail())
@@ -386,27 +412,7 @@ void RunScenario::drain_settled(SimTime p, const std::vector<std::size_t>& settl
     trace::Span traceDrain("scenario.drain_settled");
     RunSamples::ScenarioEvents events = samples_.take_scenario_events();
     traceDrain.set_arg(events.samples.size());
-    for (auto& [participant, sample] : events.samples)
-    {
-        if (places_[participant])
-        {
-            engine_->sample(*places_[participant], std::move(sample));
-        }
-        else if (participant < extra_places_.size() && extra_places_[participant])
-        {
-            engine_->extra_sample(*extra_places_[participant], std::move(sample));
-        }
-    }
-    if (uses_availability_)
-    {
-        for (auto& [participant, snapshot] : events.availability)
-        {
-            if (participant < places_.size() && places_[participant])
-            {
-                engine_->availability(*places_[participant], std::move(snapshot));
-            }
-        }
-    }
+    deliver_samples(events);
     pending_disconnects_.insert(pending_disconnects_.end(), events.disconnects.begin(), events.disconnects.end());
     std::vector<RunSamples::DisconnectEvent> remaining;
     for (const RunSamples::DisconnectEvent& ev : pending_disconnects_)
@@ -510,6 +516,7 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     }
     port_ = std::make_unique<ScenarioHubPort>(control_.hub(), ctx_.controls);
     port_->give_up = cancelled;
+    port_->action = [this](const scenario::ScenarioStep& step, bool submit) { return peer_action(step, submit); };
     if (!ctx_.plan.timeline.empty())
     {
         record_ = std::make_shared<scenario::TimelineRecord>(*ctx_.scenario, scenario::TimelineLimits{},
@@ -568,7 +575,37 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     // From here on the scenario gets the samples and disconnects of these agents, and none that came before.
     pending_disconnects_.clear();
     uses_availability_ = ctx_.scenario->uses_availability();
-    samples_.scenario_begins(incarnations, uses_availability_);
+    std::vector<std::uint64_t> approved_generations;
+    if (ctx_.scenario->has_peer_actions)
+    {
+        port_->targets.emplace();
+        approved_generations.assign(ctx_.config.participants.size(), 0);
+        for (const control::PeerInfo& peer : peers)
+        {
+            if (!peer.connected || peer.connection_id == 0 || peer.incarnation.empty() || peer.generation == 0)
+            {
+                continue;
+            }
+            const auto slot = std::find_if(ctx_.config.participants.begin(), ctx_.config.participants.end(),
+                                           [&peer](const config::ParticipantConfig& p) {
+                                               return p.name == peer.participant;
+                                           });
+            if (slot == ctx_.config.participants.end())
+            {
+                continue;
+            }
+            const auto idx = static_cast<std::size_t>(slot - ctx_.config.participants.begin());
+            port_->targets->emplace(peer.participant, control::PeerTarget{peer.connection_id, peer.incarnation});
+            approved_generations[idx] = peer.generation;
+            if (record_)
+            {
+                const char* origin = peer.first_step_origin == control::FirstStepOrigin::Unknown ? "unknown" : "zero";
+                record_->peer_generation(
+                    scenario::PeerGeneration{peer.participant, peer.generation, peer.first_step, origin, 0});
+            }
+        }
+    }
+    samples_.scenario_begins(incarnations, uses_availability_, std::move(approved_generations));
     if (ctx_.scenario->uses_can_assertions())
     {
         can_recorder_.scenario_begins(/*gated=*/true);
@@ -579,6 +616,16 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
     // disconnected in between, bind it as disconnected from the start.
     {
         const std::vector<control::PeerInfo> current_peers = control_.hub().peers();
+        if (record_ && port_->targets)
+        {
+            for (const control::PeerInfo& peer : current_peers)
+            {
+                if (peer.connected && peer.generation != 0 && peer.first_step)
+                {
+                    record_->update_peer_generation_first_step(peer.participant, peer.generation, *peer.first_step);
+                }
+            }
+        }
         for (std::size_t place = 0; place < places_.size(); ++place)
         {
             if (!places_[place] || incarnations[place].empty())
@@ -595,6 +642,10 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
             {
                 found[idx].connected = false;
                 found[idx].first_step = std::nullopt;
+                if (port_->targets)
+                {
+                    port_->targets->erase(name);
+                }
             }
             else
             {
@@ -1455,6 +1506,7 @@ void RunScenario::finish_dynamic(SimulationController& controller, const WatchRe
         quit_.store(true);
     }
     queue_cv_.notify_all();
+    static_cast<void>(close_action_intake());
     if (thread_.joinable())
     {
         thread_.join();
@@ -1954,7 +2006,23 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
             else
             {
                 drain_events(std::nullopt);
+                if (record_ && port_->targets)
+                {
+                    // Preserve Hub first-step observations for already approved generations
+                    // without advancing the scenario, approving pending starts, or draining samples.
+                    // TimelineRecord::close() trims first steps beyond the inclusive cutoff chosen
+                    // by cut_short().
+                    for (const RunSamples::FirstStepEvent& ev : samples_.take_first_steps())
+                    {
+                        if (ev.participant < ctx_.config.participants.size())
+                        {
+                            record_->update_peer_generation_first_step(ctx_.config.participants[ev.participant].name,
+                                                                       ev.generation, ev.at);
+                        }
+                    }
+                }
             }
+            port_->finalizing = true;
             engine_->cut_short();
             if (record_ != nullptr)
             {
@@ -2009,6 +2077,7 @@ void RunScenario::end()
         quit_.store(true);
     }
     queue_cv_.notify_all();
+    static_cast<void>(close_action_intake());
     if (thread_.joinable())
     {
         thread_.join();

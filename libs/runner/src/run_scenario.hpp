@@ -116,6 +116,13 @@ public:
     /// Wakes wait_for_completion() early (for non-signal stop requests while watching a scenario).
     /// Thread safe; must NOT be called from a signal handler.
     void wake_waiters();
+    /// True while a private scenario peer action is waiting for RunWatch to consume it.
+    [[nodiscard]] bool has_pending_action() const;
+    /// Only the watch consumes this private slot. External requests never enter it.
+    [[nodiscard]] DroppedPeerOp take_action();
+    /// Closes private peer-action intake on shutdown/exception and returns any unconsumed request
+    /// so the caller can invoke its rejection callbacks outside all locks.
+    [[nodiscard]] DroppedPeerOp close_action_intake();
 
     /// The simulation is over (main thread): ends the scenario's thread and decides what is left.
     void finish(SimulationController& controller, const WatchResult& watched, bool for_scenario, RunOutcome& outcome);
@@ -149,9 +156,37 @@ private:
         Aborted,
     };
 
+    enum class ActionStatus : std::uint8_t
+    {
+        Succeeded,
+        Failed,
+        Cancelled,
+    };
+
+    struct ActionResult
+    {
+        ActionStatus status = ActionStatus::Failed;
+        std::string detail{};
+        control::PeerTarget started{};
+    };
+
     void mark_over();
     void note_step(const scenario::ScenarioStepRun& step);
     void note_dynamic_step(std::uint64_t scenario_id, const scenario::ScenarioStepRun& step);
+    /// Moves any completed private peer action from RunWatch to the scenario thread, validates
+    /// restarted/late peer identity, period, and schema, and commits approved state.
+    void drain_action();
+    /// Validates a restarted/late peer's Hub identity, positive virtual period, sample cadence,
+    /// checked variable schema, and live variable indices. Returns empty string on success.
+    [[nodiscard]] std::string validate_restarted_peer(std::size_t slot, const std::string& name,
+                                                      const control::PeerInfo& peer,
+                                                      const control::PeerTarget& expected) const;
+    /// Delivers drained scenario samples, availability snapshots, and approved first-step metadata.
+    void deliver_samples(RunSamples::ScenarioEvents& events);
+    /// ScenarioPort::peer_action implementation (scenario thread, or main thread during finish()).
+    [[nodiscard]] scenario::PeerActionResult peer_action(const scenario::ScenarioStep& step, bool submit);
+    /// Records terminal peer action outcome from RunWatch callbacks (outside locks).
+    void completed_action(ActionStatus status, std::string detail, control::PeerTarget started = {});
     /// Targeted virtual-time settle for `req` while `SimulationController` holds guard step `p`.
     /// Appends to `settled_participants_out` only those requested participants for which `Hub`
     /// guarantees step `p` cannot still emit an unobserved event.
@@ -221,6 +256,12 @@ private:
     mutable std::mutex completion_mutex_;
     mutable std::condition_variable completion_changed_;
     std::uint64_t completion_generation_ = 0; ///< guarded by completion_mutex_
+    bool action_intake_closed_ = false;       ///< guarded by completion_mutex_
+    DroppedPeerOp action_{};                  ///< guarded by completion_mutex_, at most one in flight
+    std::optional<ActionResult> action_result_{}; ///< guarded by completion_mutex_
+    std::optional<ActionResult> drained_action_{}; ///< scenario thread only (main thread after join)
+    std::string action_peer_{};               ///< scenario thread only (main thread after join)
+    scenario::StepKind action_kind_ = scenario::StepKind::Set; ///< scenario thread only (main thread after join)
     std::mutex error_mutex_;
     std::string thread_error_; ///< guarded by error_mutex_
     /// Dynamic scenario worker queue & results (used only when `ctx_.plan.allow_scenarios`).

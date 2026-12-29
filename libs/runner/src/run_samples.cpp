@@ -21,6 +21,10 @@ void RunSamples::add_participant(std::string name)
     {
         scenario_.resize(names_.size() + 1);
     }
+    if (!scenario_generations_.empty())
+    {
+        scenario_generations_.resize(names_.size() + 1, 0);
+    }
     if (!recorder_.empty())
     {
         recorder_.resize(names_.size() + 1);
@@ -71,7 +75,8 @@ void RunSamples::stop_generation_recording_locked()
     }
 }
 
-void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_events, bool tap_generations)
+void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_events, bool tap_generations,
+                     bool scenario_lifecycle)
 {
     hub_ = &hub;
     step_ = step;
@@ -80,6 +85,11 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
     {
         const std::lock_guard lock(mutex_);
         stop_generation_recording_locked();
+        scenario_lifecycle_ = scenario_lifecycle;
+        scenario_begun_ = false;
+        armed_.reset();
+        first_step_queue_.clear();
+        scenario_generations_.clear();
         if (tap_generations)
         {
             generation_phase_ = GenerationRecordingPhase::PendingBegin;
@@ -127,6 +137,11 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         if (!scenario_.empty() && !scenario_[i].empty() && scenario_[i] == incarnation)
         {
             scenario_queue_.emplace_back(i, sample);
+        }
+        else if (armed_ && armed_->participant == participant && armed_->generation != 0 &&
+                 !armed_->incarnation.empty() && armed_->incarnation == incarnation)
+        {
+            armed_->events.samples.emplace_back(i, sample);
         }
         if (!recorder_.empty() && !recorder_[i].empty() && recorder_[i] == incarnation)
         {
@@ -198,6 +213,11 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         {
             availability_queue_.emplace_back(i, snapshot);
         }
+        else if (scenario_availability_ && armed_ && armed_->participant == participant && armed_->generation != 0 &&
+                 !armed_->incarnation.empty() && armed_->incarnation == incarnation)
+        {
+            armed_->events.availability.emplace_back(i, snapshot);
+        }
     });
     hub.set_disconnect_tap([this](const std::string& participant, const std::string& incarnation) {
         // Stamp with controller virtual time (lock-free atomic read) before acquiring mutex_;
@@ -225,6 +245,11 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
         if (!scenario_.empty() && !scenario_[i].empty() && scenario_[i] == incarnation)
         {
             disconnect_queue_.push_back(DisconnectEvent{i, at});
+        }
+        else if (armed_ && armed_->participant == participant && armed_->generation != 0 &&
+                 !armed_->incarnation.empty() && armed_->incarnation == incarnation)
+        {
+            armed_->events.disconnects.push_back(DisconnectEvent{i, at});
         }
         if (generation_phase_ != GenerationRecordingPhase::Inactive)
         {
@@ -321,11 +346,11 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
             }
         }
     });
-    if (tap_generations)
+    if (tap_generations || scenario_lifecycle)
     {
         lifecycle_tapped_ = true;
         std::vector<control::PeerLifecycleEvent> initial_peers =
-            hub.set_lifecycle_tap([this](const control::PeerLifecycleEvent& ev) {
+            hub.set_lifecycle_tap([this, scenario_lifecycle](const control::PeerLifecycleEvent& ev) {
                 const bool ending = hub_->is_run_ending();
                 const std::lock_guard lock(mutex_);
                 const auto name = std::find(names_.begin(), names_.end(), ev.participant);
@@ -334,6 +359,41 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
                     return;
                 }
                 const auto i = static_cast<std::size_t>(name - names_.begin());
+                if (scenario_lifecycle && !ending && ev.kind == control::PeerLifecycleKind::Connected &&
+                    armed_ && ev.participant == armed_->participant && ev.generation != 0 &&
+                    !ev.incarnation.empty())
+                {
+                    if (armed_->generation != ev.generation)
+                    {
+                        // Discard any stale or superseded pre-confirmation observations before
+                        // adopting the newly connected generation.
+                        armed_->events = {};
+                        armed_->generation = ev.generation;
+                        armed_->incarnation = ev.incarnation;
+                    }
+                }
+                // First steps belong to generations, independent of variable subscriptions.
+                // Keep a pending start's observation private until commit_start() admits that
+                // exact generation, and discard stale or unapproved generations.
+                if (scenario_lifecycle && ev.kind == control::PeerLifecycleKind::FirstStep && ev.first_step)
+                {
+                    if (armed_ && armed_->participant == ev.participant)
+                    {
+                        if (armed_->generation != 0 && armed_->generation == ev.generation)
+                        {
+                            armed_->events.first_steps.push_back(FirstStepEvent{i, ev.generation, *ev.first_step});
+                        }
+                    }
+                    else if (!scenario_begun_)
+                    {
+                        first_step_queue_.push_back(FirstStepEvent{i, ev.generation, *ev.first_step});
+                    }
+                    else if (i < scenario_generations_.size() && scenario_generations_[i] != 0 &&
+                             scenario_generations_[i] == ev.generation)
+                    {
+                        first_step_queue_.push_back(FirstStepEvent{i, ev.generation, *ev.first_step});
+                    }
+                }
                 if (generation_phase_ == GenerationRecordingPhase::Inactive)
                 {
                     return;
@@ -529,13 +589,27 @@ void RunSamples::untap()
     }
     const std::lock_guard lock(mutex_);
     stop_generation_recording_locked();
+    armed_.reset();
+    first_step_queue_.clear();
+    scenario_generations_.clear();
+    scenario_begun_ = false;
+    scenario_lifecycle_ = false;
 }
 
-void RunSamples::scenario_begins(std::vector<std::string> incarnations, bool capture_availability)
+void RunSamples::scenario_begins(std::vector<std::string> incarnations, bool capture_availability,
+                                 std::vector<std::uint64_t> approved_generations)
 {
     const std::lock_guard lock(mutex_);
     incarnations.resize(names_.size());
     scenario_ = std::move(incarnations);
+    approved_generations.resize(names_.size(), 0);
+    scenario_generations_ = std::move(approved_generations);
+    scenario_begun_ = true;
+    // Retain only pre-begin first-step observations belonging to initially approved generations.
+    std::erase_if(first_step_queue_, [this](const FirstStepEvent& ev) {
+        return ev.participant >= scenario_generations_.size() || scenario_generations_[ev.participant] == 0 ||
+               scenario_generations_[ev.participant] != ev.generation;
+    });
     scenario_availability_ = capture_availability;
     scenario_queue_.clear();
     availability_queue_.clear();
@@ -606,10 +680,94 @@ std::vector<std::shared_ptr<const control::Snapshot>> RunSamples::dynamic_scenar
     return seeds;
 }
 
+void RunSamples::arm_start(const std::string& participant)
+{
+    const std::lock_guard lock(mutex_);
+    armed_ = ArmedStart{participant};
+}
+
+void RunSamples::disarm_start(const std::string& participant)
+{
+    const std::lock_guard lock(mutex_);
+    if (armed_ && armed_->participant == participant)
+    {
+        armed_.reset();
+    }
+}
+
+bool RunSamples::commit_start(const control::PeerInfo& peer, bool subscribe_samples)
+{
+    const std::lock_guard lock(mutex_);
+    const auto it = std::find(names_.begin(), names_.end(), peer.participant);
+    if (!armed_ || it == names_.end() || armed_->participant != peer.participant || armed_->generation == 0 ||
+        peer.generation == 0 || peer.incarnation.empty() || armed_->generation != peer.generation ||
+        armed_->incarnation != peer.incarnation)
+    {
+        if (armed_ && armed_->participant == peer.participant)
+        {
+            armed_.reset();
+        }
+        return false;
+    }
+    const auto i = static_cast<std::size_t>(it - names_.begin());
+    if (scenario_.size() < names_.size())
+    {
+        scenario_.resize(names_.size());
+    }
+    if (scenario_generations_.size() < names_.size())
+    {
+        scenario_generations_.resize(names_.size(), 0);
+    }
+    scenario_generations_[i] = peer.generation;
+    const auto append = [](auto& to, auto& from) {
+        to.insert(to.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+    };
+    if (subscribe_samples)
+    {
+        scenario_[i] = peer.incarnation;
+        append(scenario_queue_, armed_->events.samples);
+        append(availability_queue_, armed_->events.availability);
+        append(disconnect_queue_, armed_->events.disconnects);
+    }
+    else
+    {
+        scenario_[i].clear();
+    }
+    append(first_step_queue_, armed_->events.first_steps);
+    armed_.reset();
+    return true;
+}
+
+void RunSamples::commit_stop(const std::string& participant)
+{
+    const std::lock_guard lock(mutex_);
+    const auto it = std::find(names_.begin(), names_.end(), participant);
+    if (it != names_.end())
+    {
+        const auto i = static_cast<std::size_t>(it - names_.begin());
+        if (i < scenario_.size())
+        {
+            scenario_[i].clear();
+        }
+        if (i < scenario_generations_.size())
+        {
+            scenario_generations_[i] = 0;
+        }
+    }
+    if (armed_ && armed_->participant == participant)
+    {
+        armed_.reset();
+    }
+}
+
 void RunSamples::scenario_ends()
 {
     const std::lock_guard lock(mutex_);
+    armed_.reset();
     scenario_.clear();
+    scenario_generations_.clear();
+    scenario_begun_ = false;
+    first_step_queue_.clear();
     scenario_availability_ = false;
     scenario_queue_.clear();
     availability_queue_.clear();
@@ -770,6 +928,12 @@ std::vector<RunSamples::DisconnectEvent> RunSamples::take_disconnects()
     return taken;
 }
 
+std::vector<RunSamples::FirstStepEvent> RunSamples::take_first_steps()
+{
+    const std::lock_guard lock(mutex_);
+    return std::exchange(first_step_queue_, {});
+}
+
 RunSamples::ScenarioEvents RunSamples::take_scenario_events()
 {
     ScenarioEvents taken;
@@ -777,6 +941,7 @@ RunSamples::ScenarioEvents RunSamples::take_scenario_events()
     taken.samples.swap(scenario_queue_);
     taken.availability.swap(availability_queue_);
     taken.disconnects.swap(disconnect_queue_);
+    taken.first_steps.swap(first_step_queue_);
     return taken;
 }
 

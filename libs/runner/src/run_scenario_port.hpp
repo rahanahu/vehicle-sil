@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace vehicle_sil::runner::detail {
@@ -53,6 +55,17 @@ public:
 
     // Once the watch has selected a planned end, stopped_at() may still read results.
     bool finalizing = false;
+    std::optional<std::map<std::string, control::PeerTarget>> targets{};
+    std::function<scenario::PeerActionResult(const scenario::ScenarioStep&, bool)> action{};
+
+    scenario::PeerActionResult peer_action(const scenario::ScenarioStep& step, bool submit) override
+    {
+        if (submit || !finalizing)
+        {
+            check_stop();
+        }
+        return action ? action(step, submit) : ScenarioPort::peer_action(step, submit);
+    }
 
     /// Ends the wait of settle() (the run is ending). Set while no write runs.
     std::function<bool()> give_up{};
