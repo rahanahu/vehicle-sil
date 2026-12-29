@@ -988,6 +988,7 @@ describe('PR 5b U1 write elements', () => {
     });
     const inEl = inputSlider.querySelector('input')!;
     expect(inEl.value).toBe('15');
+    inEl.focus();
     inEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: true }));
     inEl.value = '16';
     inEl.dispatchEvent(new Event('input'));
@@ -995,6 +996,7 @@ describe('PR 5b U1 write elements', () => {
     inEl.dispatchEvent(new Event('change'));
     rig.http.expectNone('api/write');
     expect(inEl.value).toBe('15');
+    expect(document.activeElement).toBe(inEl);
     // Fresh non-repeat ArrowRight after release succeeds!
     inEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: false }));
     inEl.value = '16';

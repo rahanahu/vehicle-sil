@@ -389,7 +389,9 @@ export function bindRangeControl(
     }
     if (internal?.onStaleInput) {
       inputPin = pin ?? undefined;
-      if (!valid(pin)) internal.onStaleInput();
+      // A stray key repeat also lacks a valid pin. If the current value can
+      // be restored on release, hiding the slider here would steal focus.
+      if (!valid(pin) && view.condition.kind === 'waiting') internal.onStaleInput();
     }
     notifySync(view, ranged);
     if (!valid(pin)) return;
