@@ -969,7 +969,12 @@ describe('createVariableEditor', () => {
       shown: false,
       waiting: true,
       canWrite: false,
-      view: { value: true, write_status: { kind: 'applied', seq: 1 } },
+      view: {
+        value: true,
+        display_value: false,
+        pending_value: false,
+        write_status: { kind: 'applied', seq: 1 },
+      },
     });
 
     // Past 500 ms while still buffered: must not consume prior applied or expire early.
@@ -989,6 +994,16 @@ describe('createVariableEditor', () => {
       instance: 'x',
       writes: { Brake: { enabled: false } },
       targets: { Brake: { incarnation: 'brk-2', connection_id: 4 } },
+    });
+    expect(editor.state.get()).toMatchObject({
+      shown: false,
+      waiting: true,
+      canWrite: false,
+      view: {
+        value: true,
+        display_value: false,
+        pending_value: null,
+      },
     });
     falseReq.flush({ run_id: '1', operation: 3 });
     await deliver(makeOperationMsg(3, 'applied', true, { applied_at_ms: 30 }, 1, 'Brake'));
