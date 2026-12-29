@@ -4,6 +4,8 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import type { RunTarget } from '@vehicle-sil/gui-client';
 import { normalizeNumberText } from '@vehicle-sil/gui-client/ui';
+import { queuedInputWarning } from '../control-bar';
+import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { MeasurePipe } from '../core/format/measure-pipe';
 import { RunAction } from '../core/session/run-action';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
@@ -240,6 +242,7 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
   `,
 })
 export class TimePanel {
+  private readonly manual = inject(ManualInputScreen);
   protected readonly time = inject(SimulationTime);
   /** 押せるか、押せない理由、範囲（正面の口が言う）。 */
   protected readonly controls = this.time.controls;
@@ -318,6 +321,8 @@ export class TimePanel {
    * ランチャーが受け付けなかったこと（最後の command の事象。停止の命令を除く。正面の口にないので下の口から）。
    */
   protected readonly refusal = computed<{ text: string; english: boolean } | null>(() => {
+    const warning = queuedInputWarning(this.manual, this.time.failure());
+    if (warning) return { text: warning, english: false };
     const failure = failureLine(this.time.failure(), this.time.answerTimeoutMs);
     if (failure) return failure;
     const last = this.time.lastCommand();

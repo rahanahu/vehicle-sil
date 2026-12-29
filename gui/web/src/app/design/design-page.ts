@@ -328,6 +328,7 @@ export class DesignPage {
       this.file();
       this.editProblem.set(null);
       this.describeProblem.set(null);
+      this.saveProblem.set(null);
       this.justSaved.set(false);
     });
   }

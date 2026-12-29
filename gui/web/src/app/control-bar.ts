@@ -13,12 +13,13 @@ import {
   signal,
 } from '@angular/core';
 import { MatDialog, MatDialogRef } from '@angular/material/dialog';
-import { Router } from '@angular/router';
+import { Router, isActive } from '@angular/router';
 import type { DraftSpeed, RunTarget } from '@vehicle-sil/gui-client';
 import { normalizeNumberText } from '@vehicle-sil/gui-client/ui';
 import { isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client/low';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
-import { ANSWER_TIMEOUT } from './core/session/gui-client';
+import { ANSWER_TIMEOUT, type OperationFailure } from './core/session/gui-client';
+import { ManualInputScreen } from './core/session/manual-input-screen';
 import { RunAction } from './core/session/run-action';
 import { RunCommands } from './core/session/run-commands';
 import { RunInputLifetime, RunInputPin } from './core/session/run-input-lifetime';
@@ -36,6 +37,19 @@ import {
   isCanMonitorStartBlock,
   reasonText,
 } from './widgets/control-labels';
+
+/** Only the manual scope has the batch receipt. A partial write refusal can also have a sequence number. */
+export function queuedInputWarning(manual: ManualInputScreen, failure: OperationFailure | null) {
+  manual.changes();
+  const queued = manual.inputs.queuedFailure;
+  if (!queued || queued.op !== failure?.op || queued.error.code !== failure.problem.code)
+    return null;
+  const { operation, outcome } = queued.error;
+  if (outcome !== 'unknown' || !operation) return null;
+  const action =
+    queued.op === 'step' ? $localize`:@@headerStep:ステップ送り` : $localize`:@@headerResume:再開`;
+  return $localize`:@@headerInputsQueued:入力は受付済みです（書き込み #${operation.seq}:seq:）。${action}:action:の完了を確認できません（${queued.error.code}:code:）。再試行する前に現在の値を確認してください。`;
+}
 
 export interface SpeedPreset {
   readonly id: string;
@@ -63,6 +77,7 @@ export interface HeaderActionError {
   readonly text: string;
   readonly english: boolean;
   readonly canClearStaged: boolean;
+  readonly queued?: boolean;
 }
 
 @Component({
@@ -92,9 +107,12 @@ export interface HeaderActionError {
       <div class="inline-alert-strip" data-testid="header-action-error" role="alert">
         <span class="alert-mark" aria-hidden="true">✕</span>
         <span class="alert-text">
-          <ng-container i18n="@@headerActionErrorPrefix"
-            >操作を受け付けられませんでした:</ng-container
-          >&ngsp;<span [attr.lang]="err.english ? 'en' : null">{{ err.text }}</span>
+          @if (!err.queued) {
+            <ng-container i18n="@@headerActionErrorPrefix"
+              >操作を受け付けられませんでした:</ng-container
+            >&ngsp;
+          }
+          <span [attr.lang]="err.english ? 'en' : null">{{ err.text }}</span>
         </span>
         <div class="crash-alert-actions">
           @if (err.canClearStaged) {
@@ -366,13 +384,13 @@ class ControlBarAlerts {
             [attr.data-armed]="startArmed()"
             [attr.aria-disabled]="startArmed() ? null : 'true'"
             [attr.aria-describedby]="startDescribedBy()"
-            [attr.title]="startBlocked() ?? startLabel"
+            [attr.title]="startBlocked() ?? startTitle()"
             appRunAction
             [appRunActionContext]="launchRevision"
             (click)="pressStart()"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
-            <span>{{ startLabel }}</span>
+            <span>{{ startLabel() }}</span>
           </button>
 
           @if (canDisconnectMonitorAndStart()) {
@@ -396,6 +414,14 @@ class ControlBarAlerts {
             </button>
           }
 
+          @if (runFile(); as file) {
+            <span class="bar-label bar-detail" data-testid="header-run-file" [title]="file">
+              <ng-container i18n="@@headerSharedRun">共有実行</ng-container>&ngsp;<bdi>{{
+                file
+              }}</bdi>
+            </span>
+          }
+
           <button
             type="button"
             class="exec-btn exec-danger"
@@ -403,7 +429,10 @@ class ControlBarAlerts {
             [attr.data-armed]="stopArmed()"
             [attr.aria-disabled]="stopArmed() ? null : 'true'"
             [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
-            [attr.title]="stopBlocked() ?? (stopInProgress() ? stoppingLabel : stopLabel)"
+            [attr.aria-label]="withRunFile(stopLabel)"
+            [attr.title]="
+              withRunFile(stopBlocked() ?? (stopInProgress() ? stoppingLabel : stopLabel))
+            "
             appRunAction
             (click)="pressStop(target)"
           >
@@ -447,8 +476,8 @@ class ControlBarAlerts {
             data-testid="pause"
             [attr.aria-disabled]="time.controls().pause.ok ? null : 'true'"
             [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
-            [attr.aria-label]="pauseLabel"
-            [attr.title]="pauseWhy()?.text ?? pauseLabel"
+            [attr.aria-label]="withRunFile(pauseLabel)"
+            [attr.title]="withRunFile(pauseWhy()?.text ?? pauseLabel)"
             appRunAction
             (click)="pause(target)"
           >
@@ -536,7 +565,8 @@ class ControlBarAlerts {
               data-testid="header-step"
               [disabled]="!canStep()"
               [attr.aria-label]="stepLabel"
-              [attr.title]="stepLabel"
+              [attr.aria-describedby]="stepWhy() ? 'header-step-why' : null"
+              [attr.title]="stepWhy()?.text ?? stepLabel"
             >
               <span class="btn-mark" aria-hidden="true">⇥</span>
               <span class="btn-label">{{ stepLabel }}</span>
@@ -575,19 +605,27 @@ class ControlBarAlerts {
             </span>
           }
 
-          <span class="sr-only" id="header-start-why">{{ startBlocked() }}</span>
-          <span
-            class="sr-only"
-            id="header-pause-why"
-            [attr.lang]="pauseWhy()?.english ? 'en' : null"
-            >{{ pauseWhy()?.text }}</span
-          >
-          <span
-            class="sr-only"
-            id="header-resume-why"
-            [attr.lang]="resumeWhy()?.english ? 'en' : null"
-            >{{ resumeWhy()?.text }}</span
-          >
+          @if (startBlocked(); as reason) {
+            <span class="sr-only" id="header-start-why">{{ startLabel() }}: {{ reason }}</span>
+          }
+          @if (pauseWhy(); as why) {
+            <span class="sr-only" id="header-pause-why"
+              >{{ pauseLabel }}:
+              <span [attr.lang]="why.english ? 'en' : null">{{ why.text }}</span></span
+            >
+          }
+          @if (resumeWhy(); as why) {
+            <span class="sr-only" id="header-resume-why"
+              >{{ resumeLabel }}:
+              <span [attr.lang]="why.english ? 'en' : null">{{ why.text }}</span></span
+            >
+          }
+          @if (stepWhy(); as why) {
+            <span class="sr-only" id="header-step-why"
+              >{{ stepLabel }}:
+              <span [attr.lang]="why.english ? 'en' : null">{{ why.text }}</span></span
+            >
+          }
         </div>
 
         <div class="speed-section">
@@ -650,13 +688,13 @@ class ControlBarAlerts {
             </button>
           </form>
           <span
-            class="bar-label speed-explanation"
+            class="bar-label bar-detail"
             id="header-speed-limits"
             data-testid="header-speed-limits"
             >{{ speedLimitsText() }}</span
           >
           <span
-            class="bar-label speed-explanation"
+            class="bar-label bar-detail"
             id="header-speed-reason"
             [class.sr-only]="speedWaiting()"
             data-testid="header-speed-reason"
@@ -735,6 +773,17 @@ class ControlBarAlerts {
           ><span class="status-tooltip" aria-hidden="true">{{ outcomeFullText() }}</span>
         </div>
       </div>
+
+      @if (discarded()) {
+        <div
+          class="bar-label"
+          role="status"
+          data-testid="header-input-discarded"
+          i18n="@@headerInputsDiscarded"
+        >
+          一時停止の位置が変わったため、このタブの未送信の入力を破棄しました。必要な値は再入力してください。
+        </div>
+      }
 
       <app-control-bar-alerts
         [disconnectStartError]="disconnectStartError()"
@@ -888,10 +937,6 @@ class ControlBarAlerts {
       outline-offset: -2px;
     }
 
-    .freerun-toggle {
-      white-space: nowrap;
-    }
-
     .freerun-toggle[aria-pressed='true'] {
       box-shadow:
         0 0 10px var(--pw-accent-soft),
@@ -1019,7 +1064,7 @@ class ControlBarAlerts {
       max-inline-size: 100%;
     }
 
-    .speed-explanation {
+    .bar-detail {
       max-inline-size: 100%;
       overflow-wrap: anywhere;
     }
@@ -1224,6 +1269,7 @@ export class ControlBar {
   private readonly dialog = inject(MatDialog);
   private readonly router = inject(Router, { optional: true });
   protected readonly time = inject(SimulationTime);
+  private readonly manual = inject(ManualInputScreen);
   protected readonly runCommands = inject(RunCommands);
   private readonly server = inject(ServerConnection);
   private readonly guardMs = inject(ACTION_GUARD);
@@ -1235,7 +1281,22 @@ export class ControlBar {
   protected readonly speedPresets = SPEED_PRESETS;
   protected readonly stepUnit = 'ms';
   protected readonly canNavigateLogs = this.router !== null;
-  protected readonly startLabel = $localize`開始`;
+  private readonly onDesign = this.router?.parseUrl ? isActive('/design', this.router) : null;
+  protected readonly startLabel = computed(() =>
+    this.onDesign?.() ? $localize`:@@headerStartSaved:保存済みの構成で開始` : $localize`開始`,
+  );
+  protected readonly startTitle = computed(() => {
+    const file = this.draftSnapshot().file;
+    return file ? `${this.startLabel()} — ${file}` : this.startLabel();
+  });
+  protected readonly runFile = computed(() => {
+    const session = this.server.session();
+    return session && isRunActive(session) && !session.result ? session.file : null;
+  });
+  protected withRunFile(label: string): string {
+    const file = this.runFile();
+    return file ? `${label} — ${file}` : label;
+  }
   private readonly freeRunNoScenarioTitle = $localize`:@@headerFreeRunNoScenarioTitle:フリーラン（シナリオ未選択）`;
   private readonly freeRunOverrideTitle = $localize`:@@headerFreeRunOverrideTitle:フリーラン上書き中 — クリックでシナリオに戻す`;
   private readonly freeRunScenarioTitle = $localize`:@@headerFreeRunScenarioTitle:シナリオ選択中 — クリックでフリーランに切り替え`;
@@ -1243,7 +1304,7 @@ export class ControlBar {
   protected readonly transportLabel = $localize`:@@headerTransportGroup:シミュレーション操作`;
   protected readonly pauseLabel = $localize`:@@headerPause:一時停止`;
   protected readonly resumeLabel = $localize`:@@headerResume:再開`;
-  protected readonly stepLabel = $localize`:@@headerStep:ステップ`;
+  protected readonly stepLabel = $localize`:@@headerStep:ステップ送り`;
   protected readonly stepMsLabel = $localize`:@@headerStepMsLabel:ステップ送りの量（ms）`;
   protected readonly stopLabel = $localize`:@@headerStop:停止`;
   protected readonly stoppingLabel = $localize`止めています…`;
@@ -1375,11 +1436,25 @@ export class ControlBar {
       return { text, english };
     },
   );
+  protected readonly discarded = computed(() => {
+    this.manual.changes();
+    return this.manual.inputs.discarded;
+  });
+  private readonly queuedWarning = computed(() =>
+    queuedInputWarning(this.manual, this.time.failure?.() ?? null),
+  );
   private readonly dismissedActionErrorKey = signal<string | null>(null);
   protected readonly actionError = computed<HeaderActionError | null>(() => {
     if (this.runCommands.onRunPage?.() ?? false) return null;
+    const runFailure = this.runCommands.failure?.() ?? null;
+    const warning = this.queuedWarning();
+    if (!runFailure && warning) {
+      const key = `${this.manual.inputs.queuedFailure?.error.operation?.run_id}:${warning}`;
+      if (key === this.dismissedActionErrorKey()) return null;
+      return { key, text: warning, english: false, queued: true, canClearStaged: false };
+    }
     const timeFailure = this.time.failure?.() ?? null;
-    const failure = this.runCommands.failure?.() ?? timeFailure;
+    const failure = runFailure ?? timeFailure;
     const line = failureLine(failure, timeFailure ? this.time.answerTimeoutMs : undefined);
     if (!failure || !line) return null;
     const key = `${failure.op}:${failure.problem.code}:${line.text}`;
@@ -1411,10 +1486,15 @@ export class ControlBar {
 
   protected readonly startDescribedBy = computed(() => {
     if (this.startBlocked() === null) return null;
-    if (this.stopApplies()) return 'run-outcome';
+    if (this.stopApplies()) return 'header-start-why run-outcome';
     return (this.runCommands.onRunPage?.() ?? false) ? 'run-reason' : 'header-start-why';
   });
 
+  protected readonly stepWhy = computed(() =>
+    this.stepMs() === null
+      ? { text: this.stepError(), english: false }
+      : controlLine('step', this.time.controls().step),
+  );
   protected readonly pauseWhy = computed(() => this.timeWhy('pause'));
   protected readonly resumeWhy = computed(() => this.timeWhy('resume'));
 
@@ -1586,11 +1666,11 @@ export class ControlBar {
 
   private timeWhy(op: 'pause' | 'resume'): { text: string; english: boolean } | null {
     if (this.time.waiting?.()) return { text: WAITING_TEXT, english: false };
-    const failure = failureLine(
-      this.time.failure?.() ?? null,
-      this.time.answerTimeoutMs ?? ANSWER_TIMEOUT,
-    );
-    if (failure) return failure;
+    const failure = this.time.failure?.();
+    if (failure?.op === op && !this.queuedWarning()) {
+      const line = failureLine(failure, this.time.answerTimeoutMs ?? ANSWER_TIMEOUT);
+      if (line) return line;
+    }
     return controlLine(op, this.time.controls()[op]);
   }
 

@@ -140,7 +140,9 @@ export function noteReasonOf(condition: ValueCondition): Reason | null {
         },
         reading: {
           code: 'stale-reading',
-          message: 'reading the values keeps failing: the value may be out of date',
+          message: condition.awaitingStopPoint
+            ? 'waiting for a value confirmed at the current simulation time'
+            : 'reading the values keeps failing: the value may be out of date',
         },
       }[condition.why];
   }

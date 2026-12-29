@@ -40,6 +40,28 @@ describe('the life of a part', () => {
     expect(part.querySelector('.vsil')).toBeNull();
   });
 
+  it('distinguishes a paused launcher from variable readiness without another clock event', async () => {
+    const front = fakeFront();
+    const part = document.createElement('vsil-status');
+    part.client = front;
+    front.cells.status.patch({ run: 'paused', run_id: '1' });
+    front.cells.clock.patch({ sim_ms: 0 });
+    front.cells.variablesState.patch({ run_id: '1', status: 'connecting' });
+    document.body.append(part);
+    await settle();
+    expect(part.dataset['run']).toBe('paused');
+    expect(part.textContent).toContain('paused (preparing variables) 0 ms');
+    front.cells.variablesState.patch({ status: 'failed' });
+    expect(part.textContent).toContain('variables unavailable');
+    front.cells.variablesState.patch({ status: 'off' });
+    expect(part.textContent).toContain('variables unavailable');
+    front.cells.variablesState.patch({ status: 'ready' });
+    expect(part.textContent).toContain('paused 0 ms');
+    part.remove();
+    await settle();
+    expect(front.subscriptions()).toBe(0);
+  });
+
   it('draws nothing when it leaves while it waits for the connection', async () => {
     const front = fakeFront();
     let arrive: (value: typeof front) => void = () => undefined;

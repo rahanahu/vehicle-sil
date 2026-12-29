@@ -65,6 +65,12 @@ export function conditionText(condition: ValueCondition): MarkedText {
       return { mark: '⏸', text: $localize`止まっている時刻 ${at}:time: s の値` };
     }
     case 'stale': {
+      if (condition.why === 'reading' && condition.awaitingStopPoint) {
+        return {
+          mark: '…',
+          text: $localize`:@@widgetAwaitingStopPoint:停止時点の値を取得しています`,
+        };
+      }
       const why = {
         connection: $localize`古い値: 画面とサーバーの接続が切れています`,
         reconnecting: $localize`古い値: ランチャーにつなぎ直しています`,

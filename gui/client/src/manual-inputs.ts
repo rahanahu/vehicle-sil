@@ -13,6 +13,7 @@ import {
 } from './front-types';
 import { enqueueFrontVariables, refOf } from './front-variable';
 import { sameInputPoint, createRunInputLifetime } from './run-input-lifetime';
+import { isRunActive } from './session-state';
 import { keyOf } from './variable-binding-types';
 import {
   pauseStopPointOf,
@@ -33,6 +34,10 @@ export interface ManualInputs {
   readonly changes: Readable<number>;
   /** True while this screen's Step or Resume is in flight, including its write admission. */
   readonly busy: boolean;
+  /** Unsent edits were discarded when the simulation left their pause. Cleared on the next edit or advance. */
+  readonly discarded: boolean;
+  /** Only after confirmed batch receipt and an unsuccessful Step/Resume. Observe via changes. */
+  readonly queuedFailure: { readonly op: 'step' | 'resume'; readonly error: ActionError } | null;
   capture(): RunInputPin;
   /** Latest unsent edit in this scope. Continue to read measurements from `front.variable(ref)`. */
   pending(ref: InputRef): WriteValue | null;
@@ -86,6 +91,9 @@ export function ownedManualInputs(front: Front): ManualInputs {
   // Advancing consumes the draft. Its local batch belongs only to that call,
   // even when the screen closes before admission returns.
   let state: 'idle' | Draft | 'advancing' = 'idle';
+  let discarded = false;
+  let queuedFailure: ManualInputs['queuedFailure'] = null;
+  let noticePin: RunInputPin | null = null;
   const scope = new AbortController();
   const closed = () => scope.signal.aborted;
 
@@ -112,6 +120,15 @@ export function ownedManualInputs(front: Front): ManualInputs {
     pin.ready &&
     lifetime.isCurrent(pin) &&
     front.status.get().link === 'online';
+  // An ended Run keeps its target. Its input notices must not outlive the active simulation.
+  const canShowNotice = (pin: RunInputPin) => {
+    const run = front.status.get().run;
+    return (
+      active(pin) &&
+      isRunActive(low.session.session.get()) &&
+      (run === 'paused' || run === 'running')
+    );
+  };
   const atSamePause = (batch: Draft) => {
     if (!active(batch.pin) || front.status.get().run !== 'paused') return false;
     const now = stopPoint();
@@ -123,7 +140,18 @@ export function ownedManualInputs(front: Front): ManualInputs {
   };
   const reconcile = () => {
     if (typeof state === 'object' && !atSamePause(state)) {
+      const { pin } = state;
       state = 'idle';
+      if (canShowNotice(pin) && (stopPoint() === null || !sameInputPoint(pin))) {
+        discarded = true;
+        noticePin = pin;
+      }
+      notify();
+    }
+    if (noticePin && !canShowNotice(noticePin)) {
+      noticePin = null;
+      discarded = false;
+      queuedFailure = null;
       notify();
     }
   };
@@ -138,7 +166,13 @@ export function ownedManualInputs(front: Front): ManualInputs {
     reconcile();
     if (state === 'advancing' || !active(pin) || !sameInputPoint(pin)) return 'refused';
     const now = stopPoint();
-    if (now?.paused === false) return 'running';
+    if (now?.paused === false) {
+      if (discarded) {
+        discarded = false;
+        notify();
+      }
+      return 'running';
+    }
     const { info, can_write: canWrite } = front.variable(ref).get();
     if (now?.holding && info?.role === 'parameter') return 'running';
     if (!canWrite || !info || !acceptsValue(info, value)) return 'refused';
@@ -173,6 +207,7 @@ export function ownedManualInputs(front: Front): ManualInputs {
       existing.target.incarnation !== peerTarget.incarnation ||
       existing.target.connection_id !== peerTarget.connection_id
     ) {
+      discarded = false;
       state.edits.set(key, { ref, info, value, target: peerTarget });
       notify();
     }
@@ -254,6 +289,9 @@ export function ownedManualInputs(front: Front): ManualInputs {
     if (invalidStep) throw invalidStep;
     // Consume once. An unsuccessful or missing reply can still mean some ECUs accepted a write.
     let queued: FrontQueuedOperation | undefined;
+    discarded = false;
+    queuedFailure = null;
+    noticePin = null;
     state = 'advancing';
     try {
       notify();
@@ -292,7 +330,7 @@ export function ownedManualInputs(front: Front): ManualInputs {
       const operation =
         active(pin) &&
         low.variables.operations.get().find((op) => op.run_id === run_id && op.seq === seq);
-      throw new ActionError(
+      const error = new ActionError(
         err.code,
         err.message,
         'unknown',
@@ -300,6 +338,11 @@ export function ownedManualInputs(front: Front): ManualInputs {
         err.detail,
         operation || { run_id, seq, state: 'queued', done: false, peers: {} },
       );
+      if (canShowNotice(pin)) {
+        queuedFailure = { op: name, error };
+        noticePin = pin;
+      }
+      throw error;
     } finally {
       if (!closed()) {
         state = 'idle';
@@ -313,6 +356,12 @@ export function ownedManualInputs(front: Front): ManualInputs {
     changes,
     get busy() {
       return state === 'advancing';
+    },
+    get discarded() {
+      return discarded;
+    },
+    get queuedFailure() {
+      return queuedFailure;
     },
     capture: lifetime.capture,
     pending(ref) {
@@ -353,6 +402,9 @@ export function ownedManualInputs(front: Front): ManualInputs {
     close() {
       if (closed()) return;
       state = 'idle';
+      discarded = false;
+      queuedFailure = null;
+      noticePin = null;
       scope.abort();
       for (const stop of stops) stop();
       notify();

@@ -95,6 +95,23 @@ describe('the condition of a value and whether it can be written', () => {
     );
   });
 
+  it('distinguishes stop-point lag from read failures on the same cached sample', () => {
+    const input = {
+      ...base,
+      reading,
+      pauseStopPoint: {
+        paused: true,
+        pausedAtNs: 500_000_000n,
+        timeEpoch: 2,
+        holding: false,
+      },
+    };
+    const waiting = valueCondition(input);
+    const failed = valueCondition({ ...input, readFailing: true });
+    expect(sameCondition(waiting, failed)).toBe(false);
+    expect(failed).toEqual({ kind: 'stale', why: 'reading', reading });
+  });
+
   it('downgrades paused reading to live when simulation resumes past its time_epoch', () => {
     const pausedEpoch4 = { ...reading, paused: true, timeEpoch: 4, simNs: 100_000_000n };
     // Resumed to time_epoch 5 -> older epoch 4 paused reading becomes live immediately

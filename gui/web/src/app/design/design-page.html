@@ -532,6 +532,10 @@
               <p class="error" role="alert" data-testid="save-problem">
                 <ng-container i18n>保存できませんでした:</ng-container>
                 <span lang="en">{{ problem.message }}</span>
+                <br />
+                <strong i18n="@@designSaveFailedStart"
+                  >「開始」では保存済みの構成ファイルを使います。未保存の編集内容は実行に反映されません。</strong
+                >
               </p>
               @for (message of problem.findings; track $index) {
                 <p class="error" lang="en">{{ message }}</p>

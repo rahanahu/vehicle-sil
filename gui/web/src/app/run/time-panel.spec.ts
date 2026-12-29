@@ -1,6 +1,8 @@
 import { signal } from '@angular/core';
 import { Control, FrontControls, RunTarget } from '@vehicle-sil/gui-client';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { ActionError } from '@vehicle-sil/gui-client';
+import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { OperationFailure } from '../core/session/gui-client';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { mockRunInputLifetime } from '../testing/run-input-lifetime-mock';
@@ -177,10 +179,12 @@ describe('TimePanel: why an operation cannot be used', () => {
   let fixture: ComponentFixture<TimePanel>;
   const controls = signal<FrontControls>(realTime());
   const failure = signal<OperationFailure | null>(null);
+  const queued = signal<ManualInputScreen['inputs']['queuedFailure']>(null);
 
   beforeEach(async () => {
     controls.set(realTime());
     failure.set(null);
+    queued.set(null);
     const time = createFakeTime({
       simMs: signal(1000),
       actualSpeed: signal(1),
@@ -190,7 +194,21 @@ describe('TimePanel: why an operation cannot be used', () => {
       failure,
     });
     TestBed.configureTestingModule({
-      providers: [mockRunInputLifetime(), { provide: SimulationTime, useValue: time }],
+      providers: [
+        mockRunInputLifetime(),
+        { provide: SimulationTime, useValue: time },
+        {
+          provide: ManualInputScreen,
+          useValue: {
+            changes: signal(0),
+            inputs: {
+              get queuedFailure() {
+                return queued();
+              },
+            },
+          },
+        },
+      ],
     });
     fixture = TestBed.createComponent(TimePanel);
     await fixture.whenStable();
@@ -258,6 +276,24 @@ describe('TimePanel: why an operation cannot be used', () => {
     await fixture.whenStable();
     expect(query('pause-hint')!.textContent?.trim()).toBe(unsupported);
     expect(shownText('step-hint')).toBe('');
+  });
+
+  it('does not advise resending after the input batch was accepted', async () => {
+    const problem = { code: 'no-answer', message: 'no answer' };
+    queued.set({
+      op: 'step',
+      error: new ActionError(problem.code, problem.message, 'unknown', [], undefined, {
+        run_id: '1',
+        seq: 7,
+        state: 'queued',
+        done: false,
+        peers: {},
+      }),
+    });
+    failure.set({ op: 'step', problem });
+    await fixture.whenStable();
+    expect(query('time-refused')?.textContent).toContain('入力は受付済みです');
+    expect(query('time-refused')?.textContent).not.toContain('もう一度送れます');
   });
 
   it("shows the last time command's failure from status.problem, and not what the screen leaves out", async () => {
