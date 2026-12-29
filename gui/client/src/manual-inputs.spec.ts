@@ -32,6 +32,14 @@ const variables = makeVariablesSummary([
   },
   { name: 'Brake', connected: true, variables: [makeVarDef('input.on', { type: 'bool' })] },
 ]);
+const ended = {
+  type: 'session',
+  session: summary({
+    state: 'ended',
+    phase: 'ended',
+    launcher: { ...summary().launcher, running: false, process_alive: false, exit_code: 0 },
+  }),
+};
 const throttle = 'Engine.input.throttle';
 const brake = 'Brake.input.on';
 
@@ -175,6 +183,38 @@ describe('screen manual inputs', () => {
     other.close();
   });
 
+  it('clears a discard notice when the same Run ends', async () => {
+    const rig = await start();
+    const manual = rig.front.createManualInputs();
+    expect(manual.write(throttle, 60)).toBe(true);
+    await rig.deliver(event(pausedAt(2, 2, 110)));
+    expect(manual.discarded).toBe(true);
+    await rig.deliver(ended);
+    expect(rig.front.status.get().run_id).toBe('1');
+    expect(manual.discarded).toBe(false);
+    manual.close();
+  });
+
+  it('never reports a changed pause point when stopping with an unsent draft', async () => {
+    const rig = await start();
+    const manual = rig.front.createManualInputs();
+    expect(manual.write(throttle, 60)).toBe(true);
+    const notices: boolean[] = [];
+    const unsubscribe = manual.changes.subscribe(() => notices.push(manual.discarded));
+    await rig.deliver(
+      event(stateEvent(2, { phase: 'stopping', stop: { requests: 1, by: 'control_server' } })),
+    );
+    expect(rig.front.status.get().run).toBe('stopping');
+    expect(manual.pending(throttle)).toBeNull();
+    expect(manual.discarded).toBe(false);
+    await rig.deliver(ended);
+    expect(manual.discarded).toBe(false);
+    expect(notices).not.toContain(true);
+    rig.http.verify();
+    unsubscribe();
+    manual.close();
+  });
+
   it.each([false, undefined])(
     'blocks advancement and consumes the batch when all_queued is %s',
     async (allQueued) => {
@@ -225,7 +265,9 @@ describe('screen manual inputs', () => {
         op,
         error: { outcome: 'unknown', operation: { seq: 10 } },
       });
-      await rig.deliver({ type: 'session', session: summary({ variables }, '2') });
+      await rig.deliver(
+        op === 'step' ? ended : { type: 'session', session: summary({ variables }, '2') },
+      );
       expect(manual.queuedFailure).toBeNull();
       rig.http.verify();
       manual.close();

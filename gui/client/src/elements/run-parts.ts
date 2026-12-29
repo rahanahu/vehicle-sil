@@ -57,7 +57,7 @@ export class VsilStatusElement extends Part {
         const snapshot = variables.get();
         const status = snapshot.run_id === s.run_id ? snapshot.status : 'unknown';
         if (status !== 'ready') {
-          const unavailable = status === 'failed' || status === 'ended';
+          const unavailable = status === 'off' || status === 'failed' || status === 'ended';
           state.textContent += ` (${uiText(unavailable ? 'variables-unavailable' : 'preparing-variables')})`;
         }
       }

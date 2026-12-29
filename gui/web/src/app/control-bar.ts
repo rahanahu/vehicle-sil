@@ -1445,15 +1445,16 @@ export class ControlBar {
   );
   private readonly dismissedActionErrorKey = signal<string | null>(null);
   protected readonly actionError = computed<HeaderActionError | null>(() => {
+    if (this.runCommands.onRunPage?.() ?? false) return null;
+    const runFailure = this.runCommands.failure?.() ?? null;
     const warning = this.queuedWarning();
-    if (warning) {
+    if (!runFailure && warning) {
       const key = `${this.manual.inputs.queuedFailure?.error.operation?.run_id}:${warning}`;
       if (key === this.dismissedActionErrorKey()) return null;
       return { key, text: warning, english: false, queued: true, canClearStaged: false };
     }
-    if (this.runCommands.onRunPage?.() ?? false) return null;
     const timeFailure = this.time.failure?.() ?? null;
-    const failure = this.runCommands.failure?.() ?? timeFailure;
+    const failure = runFailure ?? timeFailure;
     const line = failureLine(failure, timeFailure ? this.time.answerTimeoutMs : undefined);
     if (!failure || !line) return null;
     const key = `${failure.op}:${failure.problem.code}:${line.text}`;

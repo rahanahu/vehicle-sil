@@ -4326,6 +4326,10 @@
       "source": "古い値: ECU がつながっていません",
       "target": "Stale value: the ECU is not connected"
     },
+    "widgetAwaitingStopPoint": {
+      "source": "停止時点の値を取得しています",
+      "target": "Fetching values at the stop point"
+    },
     "8070348216591545448": {
       "source": "古い値: 値を読めていません",
       "target": "Stale value: cannot read values"

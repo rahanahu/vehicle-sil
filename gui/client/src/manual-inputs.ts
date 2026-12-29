@@ -13,6 +13,7 @@ import {
 } from './front-types';
 import { enqueueFrontVariables, refOf } from './front-variable';
 import { sameInputPoint, createRunInputLifetime } from './run-input-lifetime';
+import { isRunActive } from './session-state';
 import { keyOf } from './variable-binding-types';
 import {
   pauseStopPointOf,
@@ -119,6 +120,15 @@ export function ownedManualInputs(front: Front): ManualInputs {
     pin.ready &&
     lifetime.isCurrent(pin) &&
     front.status.get().link === 'online';
+  // An ended Run keeps its target. Its input notices must not outlive the active simulation.
+  const canShowNotice = (pin: RunInputPin) => {
+    const run = front.status.get().run;
+    return (
+      active(pin) &&
+      isRunActive(low.session.session.get()) &&
+      (run === 'paused' || run === 'running')
+    );
+  };
   const atSamePause = (batch: Draft) => {
     if (!active(batch.pin) || front.status.get().run !== 'paused') return false;
     const now = stopPoint();
@@ -132,13 +142,13 @@ export function ownedManualInputs(front: Front): ManualInputs {
     if (typeof state === 'object' && !atSamePause(state)) {
       const { pin } = state;
       state = 'idle';
-      if (active(pin) && (stopPoint() === null || !sameInputPoint(pin))) {
+      if (canShowNotice(pin) && (stopPoint() === null || !sameInputPoint(pin))) {
         discarded = true;
         noticePin = pin;
       }
       notify();
     }
-    if (noticePin && !active(noticePin)) {
+    if (noticePin && !canShowNotice(noticePin)) {
       noticePin = null;
       discarded = false;
       queuedFailure = null;
@@ -328,7 +338,7 @@ export function ownedManualInputs(front: Front): ManualInputs {
         err.detail,
         operation || { run_id, seq, state: 'queued', done: false, peers: {} },
       );
-      if (active(pin)) {
+      if (canShowNotice(pin)) {
         queuedFailure = { op: name, error };
         noticePin = pin;
       }

@@ -5,6 +5,7 @@ import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets, httpExamples, webSocketExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../auth/auth-interceptor';
 import { SOCKET_FACTORY } from './gui-client';
+import { ManualInputScreen } from './manual-input-screen';
 import { ServerInfo } from './server-info';
 import { ANSWER_TIMEOUT, DEFAULT_STEP_MS, SimulationTime } from './simulation-time';
 
@@ -150,6 +151,37 @@ describe('SimulationTime', () => {
     expect(time.waiting()).toBe(false);
     expect(time.failure()).toMatchObject({ op: 'step', problem: { code: 'no-answer' } });
     expect(time.answerTimeoutMs).toBe(ANSWER_MS);
+  });
+
+  it('retires the queued-input error on Run end even though the target ID is retained', async () => {
+    const time = openPaused();
+    const target = time.target();
+    const inputs = TestBed.inject(ManualInputScreen).inputs;
+    const ready = server.get('ws-variables')!.find((msg) => {
+      const frame = msg as { type: string; variables?: { state: string } };
+      return frame.type === 'variables' && frame.variables?.state === 'ready';
+    });
+    fake.last().send({ ...(ready as object), stream_seq: 98 });
+    vi.advanceTimersByTime(BATCH_MS);
+    expect(inputs.write('Engine.engine.demand', 40)).toBe(true);
+    const sent = time.step(25);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
+    await vi.advanceTimersByTimeAsync(0);
+    http
+      .expectOne('api/time')
+      .flush(
+        { error: { code: 'epoch-mismatch', message: 'another step won' } },
+        { status: 409, statusText: 'Conflict' },
+      );
+    await sent;
+    expect(time.failure()).toMatchObject({ op: 'step', problem: { code: 'epoch-mismatch' } });
+    expect(inputs.queuedFailure?.error.operation?.seq).toBe(10);
+    fake.last().send({ ...(server.get('ws-time')!.at(-1) as object), stream_seq: 99 });
+    vi.advanceTimersByTime(BATCH_MS);
+    expect(time.target()).toEqual(target);
+    expect(time.paused()).toBeNull();
+    expect(time.failure()).toBeNull();
+    expect(inputs.queuedFailure).toBeNull();
   });
 
   it('shows the words of the server when it refused a command', async () => {

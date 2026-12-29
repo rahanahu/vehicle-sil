@@ -53,6 +53,8 @@ describe('the life of a part', () => {
     expect(part.textContent).toContain('paused (preparing variables) 0 ms');
     front.cells.variablesState.patch({ status: 'failed' });
     expect(part.textContent).toContain('variables unavailable');
+    front.cells.variablesState.patch({ status: 'off' });
+    expect(part.textContent).toContain('variables unavailable');
     front.cells.variablesState.patch({ status: 'ready' });
     expect(part.textContent).toContain('paused 0 ms');
     part.remove();

@@ -43,7 +43,7 @@ describe('ControlBar operation feedback', () => {
   it.each(['step', 'resume'] as const)(
     'distinguishes admitted inputs from a failed %s',
     async (op) => {
-      const { fixture, get, manual, failure } = await mount();
+      const { fixture, get, manual, failure, mocks } = await mount();
       const problem = { code: 'epoch-mismatch', message: 'the time epoch changed' };
       failure.set({ op, problem });
       await fixture.whenStable();
@@ -66,6 +66,14 @@ describe('ControlBar operation feedback', () => {
       expect(text).toContain(op === 'step' ? 'ステップ送り' : '再開');
       expect(text).toContain('現在の値を確認');
       expect(text).not.toContain('操作を受け付けられませんでした');
+
+      mocks.onRunPage.set(true);
+      await fixture.whenStable();
+      expect(get('header-action-error')).toBeNull();
+      mocks.onRunPage.set(false);
+      mocks.failure.set({ op: 'stop', problem: { code: 'stop-failed', message: 'stop failed' } });
+      await fixture.whenStable();
+      expect(get('header-action-error')?.textContent).toContain('stop failed');
     },
   );
 

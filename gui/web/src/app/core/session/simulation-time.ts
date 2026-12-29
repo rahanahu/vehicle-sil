@@ -120,7 +120,11 @@ export class SimulationTime {
    */
   readonly failure = computed(() => {
     const input = this.inputFailure();
-    return input && this.inputLifetime.isCurrent(input.pin) ? input.failure : this.last.failure();
+    if (!input || !this.inputLifetime.isCurrent(input.pin)) return this.last.failure();
+    const run = this.status().run;
+    return isRunActive(this.session()) && (run === 'paused' || run === 'running')
+      ? input.failure
+      : null;
   });
 
   /** 一時停止を送る。失敗は `status.problem` に出る（この Promise は断られても失敗しない）。 */
