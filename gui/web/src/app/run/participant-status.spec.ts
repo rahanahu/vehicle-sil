@@ -1,6 +1,6 @@
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
-import { Component, signal } from '@angular/core';
+import { ChangeDetectorRef, Component, inject, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { BATCH_MS, type ParticipantView } from '@vehicle-sil/gui-client/low';
@@ -264,6 +264,7 @@ describe('ParticipantStatus', () => {
   />`,
 })
 class PeerControlHost {
+  readonly changeDetector = inject(ChangeDetectorRef);
   readonly participants = signal<readonly ParticipantView[]>([]);
   readonly gone = signal(false);
   readonly ended = signal(false);
@@ -435,7 +436,7 @@ describe('ParticipantStatus peer controls', () => {
     };
   }
 
-  async function deliverWithoutRender(...messages: Record<string, unknown>[]): Promise<void> {
+  async function deliverBatch(...messages: Record<string, unknown>[]): Promise<void> {
     const sock = fake.last();
     for (const msg of messages) {
       sock.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
@@ -443,8 +444,19 @@ describe('ParticipantStatus peer controls', () => {
     await vi.advanceTimersByTimeAsync(BATCH_MS);
   }
 
+  async function deliverWithoutRender(...messages: Record<string, unknown>[]): Promise<void> {
+    // Keep the displayed button unchanged while the WebSocket batch updates live state.
+    const view = fixture.componentInstance.changeDetector;
+    view.detach();
+    try {
+      await deliverBatch(...messages);
+    } finally {
+      view.reattach();
+    }
+  }
+
   async function deliver(...messages: Record<string, unknown>[]): Promise<void> {
-    await deliverWithoutRender(...messages);
+    await deliverBatch(...messages);
     fixture.detectChanges();
     await fixture.whenStable();
   }
@@ -1248,6 +1260,9 @@ describe('ParticipantStatus peer controls', () => {
     http.verify();
 
     // Fresh Start press after round-trip succeeds.
+    expect(toggleButton('Brake')).toBe(brakeBtn);
+    expect(brakeBtn.isConnected).toBe(true);
+    expect(brakeBtn.getAttribute('data-action')).toBe('start');
     brakeBtn.dispatchEvent(
       new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
     );
@@ -1829,6 +1844,9 @@ describe('ParticipantStatus peer controls', () => {
       makeHello('2', [{ name: 'Brake', connected: true, incarnation: 'inc-e3', connection_id: 8 }]),
       { type: 'synced', run_id: '2', last_seq: 1 },
     );
+    expect(toggleButton('Brake')).toBe(run1StopBtn);
+    expect(run1StopBtn.isConnected).toBe(true);
+    expect(run1StopBtn.getAttribute('data-action')).toBe('stop');
     await clickAllWays(run1StopBtn, 24);
     http.verify();
 
