@@ -1182,7 +1182,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                     {
                         close(watches_[i], t);
                     }
-                    issue(now_ + tick_);
+                    issue(now_ + tick_, /*observing=*/true);
                 }
             }
         }
@@ -1202,14 +1202,14 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                 {
                     open_watch(watches_[i]);
                     evaluate(watches_[i], t);
-                    issue(now_ + tick_);
+                    issue(now_ + tick_, /*observing=*/true);
                 }
                 else if (watches_[i].opened && watches_[i].until == t)
                 {
                     close(watches_[i], t, final_boundary && t == p);
                     if (!final_boundary || t < p)
                     {
-                        issue(now_ + tick_);
+                        issue(now_ + tick_, /*observing=*/true);
                     }
                 }
             }
@@ -1243,7 +1243,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                     evaluate_can_observation(can_watches_[i], obs);
                     if (phase_ == Phase::Running)
                     {
-                        issue(now_ + tick_);
+                        issue(now_ + tick_, /*observing=*/true);
                     }
                 }
             }
@@ -1261,7 +1261,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                 close_can_watch(can_watches_[i], t);
                 if (phase_ == Phase::Running)
                 {
-                    issue(now_ + tick_);
+                    issue(now_ + tick_, /*observing=*/true);
                 }
             }
         }
