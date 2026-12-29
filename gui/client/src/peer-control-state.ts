@@ -15,7 +15,7 @@ import { sameRunTarget, type RunTarget } from './session';
 import { runOutcome } from './session-state';
 import { callEach, rethrowLater, type ErrorSink } from './values';
 import type { WriteValue } from './variable-state';
-import { copyWriteTargetRef, type WriteTargetRef } from './variables';
+import { copyWriteTargetRef, type VariablePeer, type WriteTargetRef } from './variables';
 
 /** Transient operation phase for one peer on this view (never persisted across runs or tabs). */
 export type PeerOpPhase = 'idle' | 'starting' | 'stopping';
@@ -57,6 +57,7 @@ export interface PeerOpTracker {
 interface ActiveSlot {
   phase: PeerOpPhase;
   problem: PeerOpProblem | null;
+  stopTarget: WriteTargetRef | null;
   opId: number;
 }
 
@@ -194,6 +195,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       slot = {
         phase: 'idle',
         problem: null,
+        stopTarget: null,
         opId: 0,
       };
       slots.set(peer, slot);
@@ -238,8 +240,32 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
   const isCurrentSlot = (peer: string, gen: number, slot: ActiveSlot, opId: number): boolean =>
     !closed && gen === runGeneration && slots.get(peer) === slot && slot.opId === opId;
 
+  // A disconnect alone keeps the last diagnostic. Seeing a replacement retires it
+  // permanently, even if the replacement leaves before the old HTTP request settles.
+  const retireReplacedStops = (peers: readonly VariablePeer[]): void => {
+    if (!slots.size) return;
+    let changed = false;
+    for (const peer of peers) {
+      const slot = slots.get(peer.name);
+      if (!slot?.stopTarget) continue;
+      const replaced =
+        (peer.incarnation && peer.incarnation !== slot.stopTarget.incarnation) ||
+        (peer.connection_id && peer.connection_id !== slot.stopTarget.connection_id);
+      if (!replaced) continue;
+
+      // Suppress the old result without releasing the in-flight slot.
+      slot.stopTarget = null;
+      if (slot.problem !== null) {
+        slot.problem = null;
+        changed = true;
+      }
+    }
+    if (changed) emit();
+  };
+
   const unsubs: (() => void)[] = [];
   unsubs.push(front.status.subscribe(reconcile));
+  if (front.peers) unsubs.push(front.peers.subscribe(retireReplacedStops));
   if (low?.session.session) unsubs.push(low.session.session.subscribe(reconcile));
 
   return {
@@ -279,6 +305,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       const gen = runGeneration;
       const opId = ++opSeq;
       slot.phase = 'starting';
+      slot.stopTarget = null;
       slot.problem = null;
       slot.opId = opId;
       emit();
@@ -328,8 +355,10 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       const gen = runGeneration;
       const opId = ++opSeq;
       slot.phase = 'stopping';
+      slot.stopTarget = pinnedPeer;
       slot.problem = null;
       slot.opId = opId;
+      if (front.peers) retireReplacedStops(front.peers.get());
       emit();
 
       reconcile();
@@ -346,7 +375,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         reconcile();
         if (isCurrentSlot(peer, gen, slot, opId)) {
           slot.phase = 'idle';
-          slot.problem = toPeerProblem(error);
+          slot.problem = slot.stopTarget ? toPeerProblem(error) : null;
           emit();
         }
         throw error;
@@ -354,6 +383,7 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
       reconcile();
       if (!isCurrentSlot(peer, gen, slot, opId)) return result;
       slot.phase = 'idle';
+      slot.stopTarget = null;
       slot.problem = null;
       emit();
       return result;
@@ -364,12 +394,14 @@ export function createPeerOpTracker(front: Front): PeerOpTracker {
         const slot = slots.get(peer);
         if (slot && slot.problem !== null) {
           slot.problem = null;
+          slot.stopTarget = null;
           changed = true;
         }
       } else {
         for (const slot of slots.values()) {
           if (slot.problem !== null) {
             slot.problem = null;
+            slot.stopTarget = null;
             changed = true;
           }
         }

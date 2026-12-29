@@ -183,6 +183,45 @@ describe('<vsil-peer-controls>', () => {
     });
   });
 
+  it('reports a late Stop failure to the caller without showing it on the replacement', async () => {
+    const front = fakeFront();
+    setRunningSession(front);
+    const brake = { name: 'Brake', connected: true, step0_eligible: true, variables: [] };
+    const original = { incarnation: 'inc-1', connection_id: 2 };
+    const next = { incarnation: 'inc-2', connection_id: 5 };
+    setLivePeers(front, [{ ...brake, ...original }]);
+    const pending = deferred<PeerStopResult>();
+    front.spies.stopPeer.mockImplementationOnce(() => pending.promise);
+    const el = document.createElement('vsil-peer-controls');
+    el.peer = 'Brake';
+    const result = vi.fn();
+    el.addEventListener('vsil-peer-result', result);
+    scope(front).append(el);
+    await settle();
+
+    const button = () => el.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    button().click();
+    setLivePeers(front, [{ ...brake, ...next }]);
+    await settle();
+    expect(button().disabled).toBe(true);
+    const error = new ActionError('connection-mismatch', 'old-stop', 'refused');
+    pending.reject(error);
+    await settle();
+    expect(result).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ detail: { ok: false, op: 'stop', peer: 'Brake', error } }),
+    );
+    expect(el.querySelector('.vsil-note')!.textContent).toBe('');
+    expect(button().disabled).toBe(false);
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
+    button().click();
+    await settle();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(2);
+    expect(front.spies.stopPeer).toHaveBeenLastCalledWith('Brake', {
+      target: { instance: 'inst-1', run_id: '1' },
+      peerTarget: next,
+    });
+  });
+
   it('suppresses in-flight double-click spam, re-enables immediately after HTTP 200, supports reset/keep/explicit modes and refused/unknown diagnostics, and disables during scenario while keeping global Stop active', async () => {
     const front = fakeFront();
     setRunningSession(front);

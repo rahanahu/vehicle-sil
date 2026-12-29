@@ -1674,6 +1674,7 @@ describe('ParticipantStatus peer controls', () => {
 
     // Legitimate next ops: genuinely reconnected Stop, ended controllable ECU Start, and standby ECU Start.
     await deliver(varsFor({ connected: true, incarnation: 'na-3', connection_id: 5 }));
+    expect(peerNote('NoAgent')).toBeNull();
     expect(toggleButton('NoAgent')?.getAttribute('data-action')).toBe('stop');
     toggleButton('NoAgent')!.click();
     fixture.detectChanges();

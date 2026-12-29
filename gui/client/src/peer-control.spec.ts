@@ -3526,6 +3526,67 @@ describe('PeerOpTracker single-slot anti-spam state machine', () => {
     tracker.close();
   });
 
+  it.each([
+    { status: 409, code: 'connection-mismatch', outcome: 'refused' },
+    { status: 504, code: 'peer-stop-timeout', outcome: 'unknown' },
+  ])(
+    'retires Stop $status on replacement before or after the reply',
+    async ({ status, code, outcome }) => {
+      const rig = await h.running();
+      const tracker = createPeerOpTracker(rig.front);
+      const run = rig.front.status.get().target!;
+      const path = 'api/runs/1/peers/stop';
+      const original = { incarnation: 'inc-1', connection_id: 2 };
+      const show = (target?: typeof original) =>
+        rig.deliver(makePeersVars([{ name: 'Brake', connected: !!target, ...target }]));
+
+      for (const next of [
+        { ...original, connection_id: 5 },
+        { ...original, incarnation: 'inc-2' },
+      ]) {
+        for (const replaceFirst of [false, true]) {
+          await show(original);
+          const stop = tracker.stop('Brake', run, original);
+          const req = rig.http.expectOne(path);
+          expect(req.request.body).toMatchObject({ target: { peer: 'Brake', ...original } });
+          if (replaceFirst) {
+            await show();
+            await show(next);
+            expect(tracker.isBusy('Brake')).toBe(true);
+            expect(await tracker.stop('Brake', run, next)).toBeNull();
+            // Even if the successor disconnects, the old reply must stay retired.
+            await show();
+          }
+          req.flush(
+            { error: { code, message: 'old-stop', detail: { mutated: status === 504 } } },
+            { status, statusText: status === 504 ? 'Gateway Timeout' : 'Conflict' },
+          );
+          await expect(stop).rejects.toMatchObject({ code, outcome });
+          if (!replaceFirst) {
+            const problem = { code, outcome, message: 'old-stop' };
+            expect(tracker.get('Brake').problem).toEqual(problem);
+            await rig.deliver(
+              makePeersVars([{ name: 'Brake', connected: false, ...original, connection_id: 0 }]),
+            );
+            expect(tracker.get('Brake').problem).toEqual(problem);
+            await show(next);
+          }
+          expect(tracker.get('Brake')).toEqual({ phase: 'idle', busy: false, problem: null });
+          rig.http.verify();
+
+          await show(next);
+          const fresh = tracker.stop('Brake', run, next);
+          const retry = rig.http.expectOne(path);
+          expect(retry.request.body).toMatchObject({ target: { peer: 'Brake', ...next } });
+          retry.flush({ ...run, peer: 'Brake', ...next, forced: false });
+          await fresh;
+          rig.http.verify();
+        }
+      }
+      tracker.close();
+    },
+  );
+
   it('distinguishes refused vs unknown diagnostics on Start and Stop with zero auto-retry, and clears on explicit run switch/end/close without stale overwrite', async () => {
     const rig = await h.running(
       stateEvent(1, {}, { write: refusal('scenario-running', 'scenario is running') }),
