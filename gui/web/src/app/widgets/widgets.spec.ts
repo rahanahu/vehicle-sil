@@ -764,6 +764,15 @@ describe('variable widgets', () => {
   for (const input of ['pointer', 'Space']) {
     it(`BusGates rejects a stale ${input} press even if the row redraws before release`, async () => {
       const { fixture, button, target, change } = await renderGate();
+      await deliver(
+        fixture,
+        values(100, false, {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': true,
+        }),
+      );
       const original = button();
       const press = () =>
         original.dispatchEvent(
@@ -784,12 +793,14 @@ describe('variable widgets', () => {
       try {
         rig.fake.last().send({ ...change, stream_seq: rig.nextStreamSeq() });
         await vi.advanceTimersByTimeAsync(BATCH_MS);
+        expect(text(fixture, 'bus-gate-status')).toContain('接続中');
         press();
       } finally {
         fixture.changeDetectorRef.reattach();
       }
       fixture.detectChanges();
       expect(button()).toBe(original);
+      expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
       release();
       expect(writes()).toHaveLength(0);
 
@@ -797,10 +808,44 @@ describe('variable widgets', () => {
       release();
       const fresh = writes();
       expect(fresh).toHaveLength(1);
-      expect(fresh[0].request.body).toMatchObject({ targets: { Engine: target } });
+      expect(fresh[0].request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        targets: { Engine: target },
+        writes: {
+          Engine: {
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': true,
+            'ecu.bus.CAN1.rx': false,
+          },
+        },
+      });
       fresh[0].flush({ run_id: '1', operation: 11 });
     });
   }
+
+  it('BusGates discards a held press across a peer round trip but keeps it across unrelated updates', async () => {
+    const { fixture, button, change } = await renderGate();
+    const original = button();
+    const press = () =>
+      original.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+    const release = () =>
+      original.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+    const same = { ...change, variables: variables() };
+    press();
+    await deliver(fixture, change);
+    await deliver(fixture, same);
+    expect(button()).toBe(original);
+    release();
+    expect(writes()).toHaveLength(0);
+
+    press();
+    await deliver(fixture, same);
+    release();
+    const fresh = writes();
+    expect(fresh).toHaveLength(1);
+    fresh[0].flush({ run_id: '1', operation: 12 });
+  });
 
   it('BusGates isolates pending writes and delayed results across peer restarts', async () => {
     const { fixture, button, target, change } = await renderGate();
