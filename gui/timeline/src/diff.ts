@@ -1,4 +1,5 @@
 import { formatCanIdHex } from './events-can.ts';
+import { isBlockedBySeriesGaps } from './layout.ts';
 import {
   availabilityAt,
   availabilityGapsOf,
@@ -450,15 +451,7 @@ function holdIndex(series: DiffSeries, atMs: number): number {
   const idx = upperBound(series.times, atMs, series.appliedLen) - 1;
   if (idx < 0) return -1;
   const prevMs = series.times[idx];
-  for (const ug of series.unobservedGaps) {
-    if (atMs > ug.after_ms) {
-      if (ug.before_ms === null || ug.before_ms > ug.after_ms) {
-        if (prevMs <= ug.after_ms) return -1;
-      } else if (prevMs < ug.after_ms) {
-        return -1;
-      }
-    }
-  }
+  if (isBlockedBySeriesGaps(series.unobservedGaps, prevMs, atMs)) return -1;
   if (prevMs === atMs) return idx;
   for (const g of series.droppedGaps) {
     if (g.fromMs <= atMs && (g.beforeMs === null || g.beforeMs > prevMs)) {
