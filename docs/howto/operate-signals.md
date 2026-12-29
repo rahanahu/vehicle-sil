@@ -26,7 +26,7 @@ If you only need to pause and resume virtual time, you can also use the stdin of
 | vehicle-sil | Either the prebuilt tools with a project made from the template (see [Create your first ECU](first-ecu.md)), or a build with the `linux-gcc-control` preset, as described in "[Build from the repository](../../README.md#build-from-the-repository)" in the README. |
 | [uv](https://docs.astral.sh/uv/) | Runs the Python client and the CLI. |
 
-The commands in this guide use the paths of a build from the repository, run in the root of the repository (the directory that contains `README.md`). With the template project and the prebuilt tools, read them as in the left-hand column. `$T` in the table is the tools directory, `tools/vehicle-sil-tools-<version>-linux-x86_64`. The 2 ECUs of the template have the same variables as the example in this guide.
+The commands in this guide use the paths of a build from the repository, run in the root of the repository (the directory that contains `README.md`). With the template project and the prebuilt tools, read them as in the left-hand column. `$T` in the table is `tools/current` (created by `get_tools.py` to point to `tools/vehicle-sil-tools-<version>-linux-x86_64`; if you unpacked the archive manually and `tools/current` does not exist, use the actual directory `tools/vehicle-sil-tools-<version>-linux-x86_64`). The 2 ECUs of the template have the same variables as the example in this guide.
 
 | Item | Template project | Built from the repository |
 |---|---|---|
@@ -45,7 +45,7 @@ The commands in this guide use the paths of a build from the repository, run in 
 Nothing needs to be installed or generated: the client package and its generated gRPC stubs are in `$T/python`, and uv installs the pinned packages of `requirements-control.txt` the first time you run Python as in the table above. In the project directory, set `T` in each new shell:
 
 ```sh
-T=tools/vehicle-sil-tools-<version>-linux-x86_64   # <version>: as in the directory name under tools/
+T=tools/current   # if unpacked manually without tools/current, set tools/vehicle-sil-tools-<version>-linux-x86_64
 ```
 
 ### From the repository
