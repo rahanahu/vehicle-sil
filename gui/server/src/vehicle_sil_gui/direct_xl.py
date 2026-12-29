@@ -496,6 +496,7 @@ class DirectXlOwner:
 
     def start(
         self, row: DirectXlRow, executable: Path | str, selection: DirectXlSelection, *,
+        cwd: Path | None = None, recheck: Callable[[], Coroutine[Any, Any, None]] | None = None,
         start_timeout_s: float | None = None, stop_grace_s: float | None = None,
         kill_wait_s: float | None = None, output_grace_s: float | None = None, use_stdin_eof_stop: bool | None = None,
     ) -> DirectXlAccepted:
@@ -545,7 +546,7 @@ class DirectXlOwner:
                 self._finalize_and_release(record)
 
         try:
-            record.task = _schedule(self._supervise(record, argv))
+            record.task = _schedule(self._supervise(record, argv, cwd or self._cwd, recheck))
         except BaseException:
             retire_unstarted()
             raise
@@ -989,16 +990,29 @@ class DirectXlOwner:
         _call_safe(self._on_terminal, settled_snap)
         self._safe_notify_state_changed()
 
-    async def _supervise(self, record: _DirectRecord, argv: list[str]) -> None:
+    async def _supervise(self, record: _DirectRecord, argv: list[str], cwd: Path | None,
+                         recheck: Callable[[], Coroutine[Any, Any, None]] | None) -> None:
         proc: asyncio.subprocess.Process | None = None
         stdout_task = stderr_task = exit_task = None
         try:
             if record.stop_reason is not None or self.is_closing:
                 self._retire_never_spawned(record)
                 return
+            # Publish the reservation before discovery. A stop during the final probes must
+            # cancel this start even when the channel is still available afterwards.
+            if recheck is not None:
+                try:
+                    async with asyncio.timeout(max(0, record.start_deadline - self._now())):
+                        await recheck()
+                except (Refused, TimeoutError, OSError):
+                    record.terminal_reason = "never-spawned"
+                    return
+                if record.stop_reason is not None or self.is_closing or self._now() >= record.start_deadline:
+                    self._retire_never_spawned(record)
+                    return
             record.spawn_started = True
             try:
-                proc = await self._spawner(argv, self._cwd, record.use_stdin_eof_stop, record.use_stdin_eof_stop)
+                proc = await self._spawner(argv, cwd, record.use_stdin_eof_stop, record.use_stdin_eof_stop)
             except Exception as exc:
                 if record.stop_reason is not None or self.is_closing:
                     self._retire_never_spawned(record)
