@@ -388,7 +388,7 @@ struct WatchStack
           notes(ctx, participants),
           scenario(ctx, output, control, samples, can_recorder),
           recorder(ctx, control, samples, can_recorder),
-          start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome),
+          start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome),
           watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
                 std::move(clock),
                 hub_binding == HubBinding::SharedHub
@@ -550,7 +550,7 @@ TEST_CASE(run_watch_orders_accepted_stop_against_final_sync_before_shutdown)
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
         bool first_poll = true;
         RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
                        outcome, [&] {
@@ -679,7 +679,7 @@ TEST_CASE(run_watch_aborts_when_bridge_bus_off_reaches_outside_lost_after)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     // Feed a bridge bus_off link line right before watch() begins. RunOutput::on_line stamps
     // steady_clock::now(), so advancing RunWatch's clock by +1s past steady_clock::now() makes
@@ -775,7 +775,7 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     const auto base = std::chrono::steady_clock::now();
     std::atomic<int> poll_count{0};
@@ -1489,7 +1489,7 @@ void check_stop_rejection(ExitCase path)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
     RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
                    [&] {
                        // Simulate a slow observer returning after the deadline without sleeping.
@@ -1819,7 +1819,7 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
     RunWatch watch(
         ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
         [&] {

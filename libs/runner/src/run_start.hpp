@@ -124,9 +124,6 @@ public:
     RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
              RunRecorder& recorder, RunCanRecorder& can_recorder, RunSamples& samples, RunParticipants& participants,
              RunFaultSimulator& fault_sim, RunOutcome& outcome);
-    RunStart(const RunContext& ctx, RunOutput& out, RunControl& control, RunNotes& notes, RunScenario& scenario,
-             RunRecorder& recorder, RunCanRecorder& can_recorder, RunParticipants& participants,
-             RunFaultSimulator& fault_sim, RunOutcome& outcome);
 
     /// The controller's start window (the controller's thread).
     void window(control_silkit::HubTransport& transport, SimulationController& controller, const StartWindow& window)
@@ -199,7 +196,7 @@ private:
     RunControl& control_;
     RunNotes& notes_;
     RunScenario& scenario_;
-    RunSamples* samples_ = nullptr;
+    RunSamples& samples_;
     RunParticipants& participants_;
     RunFaultSimulator& fault_sim_;
     RunOutcome& outcome_; ///< the main thread's
