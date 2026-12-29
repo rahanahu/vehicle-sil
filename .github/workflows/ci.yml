@@ -32,6 +32,8 @@ concurrency:
 # CMakePresets.json). scripts/verify.py runs no more tests at once than the runner has CPUs.
 env:
   VEHICLE_SIL_TEST_TIMEOUT_SCALE: "3"
+  # Only the participating test drivers read this. Failed jobs already upload build/logs.
+  VEHICLE_SIL_TEST_TRACE: ${{ github.workspace }}/build/logs/test-traces
 
 jobs:
   # A pull request runs fewer jobs than a push to main, so that several open pull requests do not wait for

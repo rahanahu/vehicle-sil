@@ -159,10 +159,15 @@ struct AgentTransport::State
         const auto to = wire::addressed(bytes);
         if (command_closed)
         {
+            if (trace::enabled() && to && to->kind == wire::Kind::Probe && to->session == session)
+            {
+                trace::checkpoint("agent.probe_closed", session);
+            }
             // The transport is closing or has gone: only the hub's answer to the last word is
             // still of interest (the destructor may be waiting for it).
             if (to && to->kind == wire::Kind::LastWordReceived && to->session == session)
             {
+                trace::checkpoint("agent.last_word_ack", session);
                 last_word_received = true;
                 last_word_answer.notify_all();
             }
@@ -187,8 +192,10 @@ struct AgentTransport::State
         hub_heard = true;
         if (to->kind == wire::Kind::Probe)
         {
+            trace::checkpoint("agent.probe_rx", session);
             // The hub's commands arrive here: say so (each time it asks).
             wire::encode_session(wire::Kind::Ready, session, submitted_bytes);
+            trace::checkpoint("agent.ready_tx", session);
             submitted->Publish(detail::span_of(submitted_bytes));
             availability_asked.store(true, std::memory_order_release);
             return;
@@ -294,12 +301,14 @@ AgentTransport::AgentTransport(control::Agent& agent, ParticipantRuntime& runtim
                                          state->on_command(event.data);
                                      });
     // Kept by SIL Kit (history 1) for a hub that subscribes later.
+    trace::checkpoint("agent.hello_tx", state->session);
     state->hello->Publish(detail::span_of(hello_bytes));
 
     lease_ = std::make_unique<control::TransportLease>(agent);
     {
         const std::lock_guard lock(state->command_mutex);
         state->command_closed = false;
+        trace::checkpoint("agent.open", state->session);
     }
     {
         const std::lock_guard lock(state->step_mutex);
@@ -318,6 +327,7 @@ AgentTransport::~AgentTransport()
         // Waits for a command being submitted; later ones are ignored.
         const std::lock_guard lock(state_->command_mutex);
         state_->command_closed = true;
+        trace::checkpoint("agent.close", state_->session);
         wait = state_->hub_heard && last_word_wait_ > std::chrono::milliseconds::zero();
     }
     {

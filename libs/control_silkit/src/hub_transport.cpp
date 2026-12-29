@@ -225,6 +225,7 @@ struct HubTransport::State
                 names[link->info.participant].late_messages = link->info.late_messages;
             }
         }
+        trace::checkpoint(clean ? "hub.ended" : "hub.lost", link->session);
         discard_partial_availability(*link);
         changed.notify_all();
         hub->agent_ended(link->connection, reason, clean);
@@ -374,11 +375,13 @@ struct HubTransport::State
         }
         if (replaced)
         {
+            trace::checkpoint("hub.replaced", replaced->session);
             discard_partial_availability(*replaced);
             // The same name again (the process was started anew): the hub has settled the old
             // incarnation's commands; its connection is only taken off the hub's books.
             hub->agent_disconnected(replaced->connection);
         }
+        trace::checkpoint("hub.hello_accepted", hello.session);
         ++n_hellos;
         changed.notify_all();
         // The participant's lifecycle state is not looked at here: what is known of it may be the
@@ -551,6 +554,7 @@ struct HubTransport::State
         }
         if (const auto ready = wire::addressed(span_of(event)); ready && ready->kind == wire::Kind::Ready)
         {
+            trace::checkpoint("hub.ready_rx", ready->session);
             if (const auto link = find(ready->session))
             {
                 bool is_current = false;
@@ -574,6 +578,7 @@ struct HubTransport::State
                             it != current.end() && it->second == link->session)
                         {
                             link->info.ready = true;
+                            trace::checkpoint("hub.ready_set", ready->session);
                             names[link->info.participant].ready = true;
                         }
                     }
@@ -676,6 +681,7 @@ bool HubTransport::State::Link::probe()
     }
     // On the publisher its commands take: an answer says that they arrive, and in this order.
     wire::encode_session(wire::Kind::Probe, session, sender->bytes);
+    trace::checkpoint("hub.probe_tx", session);
     commands->Publish(detail::span_of(sender->bytes));
     return true;
 }

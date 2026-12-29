@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/process/process.hpp"
+#include "vehicle_sil/trace/trace.hpp"
 
 #ifdef VEHICLE_SIL_ENABLE_PROCESS_TEST_HOOKS
 #include "process_test_hooks.hpp"
@@ -137,6 +138,7 @@ Process::Process(const std::filesystem::path& executable, const std::vector<std:
     in_ = inWrite.release();
     try
     {
+        trace::checkpoint("child.started", static_cast<unsigned>(pid_));
         reader_ = std::thread([this] { read_output(); });
     }
     catch (...)
@@ -307,6 +309,8 @@ std::optional<ExitStatus> Process::wait_for(std::chrono::milliseconds timeout)
     DWORD code = 0;
     GetExitCodeProcess(process_, &code);
     status_ = ExitStatus{static_cast<int>(code), std::nullopt};
+    trace::checkpoint("child.exited", pid_);
+    trace::checkpoint("child.exit_code", code);
     return status_;
 }
 
@@ -316,6 +320,7 @@ bool Process::request_stop() noexcept
     {
         return false;
     }
+    trace::checkpoint("child.stop_requested", pid_);
     return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid_) != 0;
 }
 
@@ -330,6 +335,7 @@ ForceStopResult Process::request_force_stop() noexcept
         abandon_dtor_wait_ = true;
         return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, ERROR_INVALID_HANDLE};
     }
+    trace::checkpoint("child.force_stop_requested", static_cast<unsigned>(pid_));
     force_stop_attempted_ = true;
     DWORD jobErr = 0;
     bool jobTerminated = false;
@@ -400,6 +406,7 @@ ForceStopResult Process::request_force_stop_descendants() noexcept
     {
         return ForceStopResult{ForceStopOutcome::AlreadyExited, status_, 0};
     }
+    trace::checkpoint("child.descendants_stop_requested", static_cast<unsigned>(pid_));
     force_stop_attempted_ = true;
     if (TerminateJobObject(job_, static_cast<UINT>(kWindowsForceStopExitCode)) != 0)
     {
@@ -837,6 +844,7 @@ Process::Process(const std::filesystem::path& executable, const std::vector<std:
     ::close(errWrite);
     try
     {
+        trace::checkpoint("child.started", static_cast<unsigned>(pid_));
         reader_ = std::thread([this] { read_output(); });
     }
     catch (...)
@@ -1009,6 +1017,8 @@ std::optional<ExitStatus> Process::poll()
         status_ = detail::exit_status_of(status);
         if (status_)
         {
+            trace::checkpoint("child.exited", static_cast<unsigned>(pid_));
+            trace::checkpoint("child.exit_code", static_cast<unsigned>(status_->code));
             close_pidfd();
         }
     }
@@ -1058,6 +1068,7 @@ bool Process::request_stop() noexcept
     {
         return false;
     }
+    trace::checkpoint("child.stop_requested", static_cast<unsigned>(pid_));
     return posix_kill(-pid_, SIGTERM) == 0;
 }
 
@@ -1072,6 +1083,7 @@ ForceStopResult Process::request_force_stop() noexcept
         abandon_dtor_wait_ = true;
         return ForceStopResult{ForceStopOutcome::Failed, std::nullopt, EINVAL};
     }
+    trace::checkpoint("child.force_stop_requested", static_cast<unsigned>(pid_));
     force_stop_attempted_ = true;
     int groupErr = 0;
     bool groupKilled = false;
@@ -1143,6 +1155,7 @@ ForceStopResult Process::request_force_stop_descendants() noexcept
     {
         return ForceStopResult{ForceStopOutcome::AlreadyExited, status_, 0};
     }
+    trace::checkpoint("child.descendants_stop_requested", static_cast<unsigned>(pid_));
     force_stop_attempted_ = true;
     if (posix_kill(-pid_, SIGKILL) == 0)
     {
