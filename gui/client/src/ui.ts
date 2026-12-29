@@ -18,6 +18,9 @@ export type {
   MomentaryState,
 } from './momentary';
 
+export { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-state';
+export type { PeerOpPhase, PeerOpProblem, PeerOpState, PeerOpTracker } from './peer-control-state';
+
 export {
   appliedRangeValue,
   IDLE_WRITE_STATUS,

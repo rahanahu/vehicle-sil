@@ -3,6 +3,7 @@ import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { VariableRef } from '@vehicle-sil/gui-client';
 import { RunAction } from '../core/session/run-action';
 import { bindVariable } from './variable-binding';
+import { variableInput } from './variable-state';
 import { VariableFrame } from './variable-frame';
 
 /**
@@ -19,7 +20,7 @@ import { VariableFrame } from './variable-frame';
         data-testid="widget-control"
         [checked]="checked()"
         appRunAction
-        [appRunActionContext]="variable.editContext"
+        [appRunActionContext]="inputScope.actionContext()"
         [disabled]="variable.block() !== null"
         disabledInteractive
         [aria-labelledby]="variable.id + '-name'"
@@ -36,6 +37,7 @@ export class SwitchWidget {
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
   protected readonly variable = bindVariable(this.ref);
+  protected readonly inputScope = variableInput(this.variable);
 
   /** 出す値: 送っていて結果がまだなら送った値、なければ読んだ値。 */
   private readonly shown = computed(

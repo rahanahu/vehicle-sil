@@ -1,6 +1,7 @@
 import { Component, Type, input, viewChild } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { VariableRef } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { Visibility } from './visibility';
 import { VisibleNow } from '../testing/visible-now';
 import {
@@ -16,6 +17,7 @@ import {
 import { numberProblemText } from './labels';
 import { NumberWidget } from './number-widget';
 import { SliderWidget } from './slider-widget';
+import { SwitchWidget } from './switch-widget';
 import { bindVariable } from './variable-binding';
 import { parseNumber } from './variable-state';
 
@@ -48,6 +50,7 @@ const SCHEMA = [
   variable('engine.inverted', { type: 'real', min: 10, max: 5 }),
   variable('engine.count', { type: 'integer', unit: '' }),
   variable('engine.offset', { type: 'real', unit: 'ms' }),
+  variable('engine.enabled', { type: 'bool' }),
 ];
 
 const { variables, hello } = engineProtocol(SCHEMA);
@@ -60,7 +63,7 @@ const REFUSED_SCENARIO = {
 };
 describe('variable numeric validation and draft reset (NumberWidget / SliderWidget)', () => {
   const rig = useWidgetRig();
-  const { deliver, text, element } = rig;
+  const { deliver, text, element, writes } = rig;
 
   async function render<T>(component: Type<T>, name: string, state = 'ready') {
     const fixture = TestBed.createComponent(component);
@@ -323,6 +326,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) => ({ ...v })),
           },
           {
@@ -355,6 +360,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),
@@ -408,6 +415,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) => ({ ...v })),
           },
         ],
@@ -433,6 +442,8 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
             name: 'Engine',
             connected: true,
             step0_eligible: true,
+            incarnation: 'inc-Engine',
+            connection_id: 1,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),
@@ -446,5 +457,170 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
     });
     expect(field.value).toBe('');
     expect(text(fixture, 'widget-error')).toBe('');
+  });
+
+  it('invalidates EditContext drafts/presses and stale samples on same-name peer restart while preserving same-generation reconnects', async () => {
+    const fixture = await render(NumberWidget, 'engine.demand');
+    const peersMsg = (connected: boolean, incarnation?: string, connection_id?: number) => ({
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        initial: { state: 'ready' },
+        peers: [
+          {
+            name: 'Engine',
+            connected,
+            step0_eligible: true,
+            ...(incarnation !== undefined ? { incarnation } : {}),
+            ...(connection_id !== undefined ? { connection_id } : {}),
+            variables: SCHEMA.map((v) => ({ ...v })),
+          },
+        ],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+
+    await deliver(fixture, peersMsg(true, 'inc-1', 1), launcherState(TAKES));
+    await deliver(fixture, values(100, false, { 'engine.demand': 40 }));
+    expect(text(fixture, 'widget-value')).toContain('40');
+
+    // Same-generation disconnect + reconnect keeps cached sample 40 intact.
+    await deliver(fixture, peersMsg(false));
+    expect(text(fixture, 'widget-value')).toContain('40');
+    await deliver(fixture, peersMsg(true, 'inc-1', 3));
+    expect(text(fixture, 'widget-value')).toContain('40');
+
+    // User edits draft and starts pressing Submit on inc-1/3.
+    const field = element<HTMLInputElement>(fixture, 'input[data-testid="widget-control"]');
+    const submit = element<HTMLButtonElement>(fixture, 'button[data-testid="widget-submit"]');
+    field.value = '75';
+    field.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    submit.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
+    );
+
+    // Peer restarts as inc-2/5 while button is held -> stale sample clears to waiting, draft resets, release sends 0 writes!
+    rig.fake.last().send({ ...peersMsg(true, 'inc-2', 5), stream_seq: rig.nextStreamSeq() });
+    vi.advanceTimersByTime(BATCH_MS);
+    // Typing on the previous render must not transfer its draft to the new peer.
+    expect(field.value).toBe('75');
+    field.value = '76';
+    field.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    expect(text(fixture, 'widget-condition')).toContain('値はまだありません');
+    expect(field.value).toBe('');
+
+    submit.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
+    );
+    fixture.detectChanges();
+    expect(writes()).toHaveLength(0);
+
+    // Fresh edit and click on inc-2/5 succeeds with targets pinned to inc-2/5.
+    field.value = '60';
+    field.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    submit.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 2, bubbles: true }),
+    );
+    submit.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 2, bubbles: true }),
+    );
+    fixture.detectChanges();
+    const [writeReq] = writes();
+    expect(writeReq.request.body).toMatchObject({
+      writes: { Engine: { 'engine.demand': 60 } },
+      targets: { Engine: { incarnation: 'inc-2', connection_id: 5 } },
+    });
+    writeReq.flush({ run_id: '1', operation: 1 });
+  });
+
+  it('discards held SwitchWidget press across same-name peer restart and accepts a fresh press on the new generation', async () => {
+    const fixture = await render(SwitchWidget, 'engine.enabled');
+    const peersMsg = (incarnation: string, connection_id: number) => ({
+      type: 'variables',
+      run_id: '1',
+      variables: {
+        state: 'ready',
+        reason: null,
+        initial: { state: 'ready' },
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            incarnation,
+            connection_id,
+            variables: SCHEMA.map((v) => ({ ...v })),
+          },
+        ],
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      },
+    });
+
+    await deliver(fixture, peersMsg('inc-1', 1), launcherState(TAKES));
+    await deliver(fixture, values(100, false, { 'engine.enabled': false }));
+
+    const toggleButton = element<HTMLButtonElement>(fixture, 'button[role="switch"]');
+    toggleButton.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
+    );
+
+    // Restart peer mid-press (inc-1/1 -> inc-2/4) -> release is blocked by RunAction EditContext.
+    await deliver(fixture, peersMsg('inc-2', 4));
+    toggleButton.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
+    );
+    fixture.detectChanges();
+    expect(writes()).toHaveLength(0);
+
+    // The catalog can advance before Angular redraws this same button. Starting
+    // a press in that gap must not adopt the new target, even after redraw.
+    for (const input of ['pointer', 'Space']) {
+      const connection = input === 'pointer' ? 5 : 6;
+      rig.fake.last().send({ ...peersMsg('inc-2', connection), stream_seq: rig.nextStreamSeq() });
+      vi.advanceTimersByTime(BATCH_MS);
+      toggleButton.dispatchEvent(
+        input === 'pointer'
+          ? new PointerEvent('pointerdown', { button: 0, pointerId: 6, bubbles: true })
+          : new KeyboardEvent('keydown', { key: ' ', bubbles: true }),
+      );
+      fixture.detectChanges();
+      expect(element(fixture, 'button[role="switch"]')).toBe(toggleButton);
+      if (input === 'Space') {
+        toggleButton.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      }
+      toggleButton.dispatchEvent(
+        input === 'pointer'
+          ? new PointerEvent('click', { button: 0, detail: 1, pointerId: 6, bubbles: true })
+          : new MouseEvent('click', { detail: 0, bubbles: true }),
+      );
+      fixture.detectChanges();
+      expect(writes()).toHaveLength(0);
+    }
+
+    // Fresh click on inc-2/6 sends write pinned to inc-2/6.
+    toggleButton.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 4, bubbles: true }),
+    );
+    toggleButton.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 4, bubbles: true }),
+    );
+    fixture.detectChanges();
+    const [writeReq] = writes();
+    expect(writeReq.request.body).toMatchObject({
+      writes: { Engine: { 'engine.enabled': true } },
+      targets: { Engine: { incarnation: 'inc-2', connection_id: 6 } },
+    });
+    writeReq.flush({ run_id: '1', operation: 2 });
   });
 });

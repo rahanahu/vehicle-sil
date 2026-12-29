@@ -114,6 +114,8 @@ interface EditContext {
   readonly blocked: boolean;
   readonly staging: boolean;
   readonly file: string | null;
+  readonly incarnation: string | null;
+  readonly connectionId: number | null;
 }
 
 function sameEditContext(a: EditContext, b: EditContext): boolean {
@@ -122,6 +124,8 @@ function sameEditContext(a: EditContext, b: EditContext): boolean {
     a.blocked !== b.blocked ||
     a.staging !== b.staging ||
     a.file !== b.file ||
+    a.incarnation !== b.incarnation ||
+    a.connectionId !== b.connectionId ||
     !sameEditableSchema(a.info, b.info)
   )
     return false;
@@ -239,12 +243,17 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   const editContext = computed<EditContext>(
     () => {
       const staging = stagingMode() === true;
+      const peerRef = current();
+      const peerTarget =
+        staging || showingOtherConfig() ? null : ecuVariables.peerTarget(peerRef.peer);
       return {
-        ref: current(),
+        ref: peerRef,
         info: info(),
         blocked: block() !== null,
         staging,
         file: staging ? ecuVariables.activeConfigFile() : null,
+        incarnation: peerTarget?.incarnation ?? null,
+        connectionId: peerTarget?.connection_id ?? null,
       };
     },
     { equal: sameEditContext },

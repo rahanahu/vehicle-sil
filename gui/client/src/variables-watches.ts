@@ -238,6 +238,37 @@ export class WatchRegistry {
     this.histories.clear();
   }
 
+  /**
+   * Invalidates cached readings and frame provenance for one peer (e.g. after a same-name restart
+   * introduces a new launch `incarnation`) while preserving other peers and histories.
+   */
+  clearPeerReadings(peer: string, touched: Set<string>): boolean {
+    const prefix = `${peer}\u0000`;
+    let changed = false;
+    for (const key of [...this.readings.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.readings.delete(key);
+        touched.add(key);
+        changed = true;
+      }
+    }
+    for (const key of [...this.readingFrameGens.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.readingFrameGens.delete(key);
+        touched.add(key);
+        changed = true;
+      }
+    }
+    for (const key of [...this.awaitingRefresh]) {
+      if (key.startsWith(prefix)) {
+        this.awaitingRefresh.delete(key);
+        touched.add(key);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   deferClearHandleValues(): () => void {
     const notifyWatches = [...this.handles].map((handle) => handle.values.setDeferred({}));
     return () => {

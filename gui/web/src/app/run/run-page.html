@@ -1221,6 +1221,7 @@
                 [launcherGone]="launcherGone()"
                 [ended]="!!session.result"
                 [stays]="manualStays()"
+                [peerControls]="true"
               />
               @if (running() && !session.result) {
                 <app-diagnostic-peer />

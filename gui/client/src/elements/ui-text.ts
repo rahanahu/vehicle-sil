@@ -44,6 +44,14 @@ export const DEFAULT_UI_TEXT = {
   'bus-tx-cut': 'Cut TX (RX-only)',
   'bus-disconnected': 'Disconnect',
   'no-bus-gates': 'No matching bus gates',
+  'peer-starting': 'Starting…',
+  'peer-stopping': 'Stopping…',
+  'peer-connected': 'Connected',
+  'peer-stopped': 'Stopped',
+  'peer-mode-reset': 'Reset inputs',
+  'peer-mode-keep': 'Keep GUI inputs',
+  'peer-mode-explicit': 'Explicit inputs',
+  'no-peers': 'No participants in this run',
 } as const;
 
 /** Known static UI label keys across `<vsil-*>` custom elements. */

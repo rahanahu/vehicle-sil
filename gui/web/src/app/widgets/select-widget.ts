@@ -15,7 +15,7 @@ import { variableInput, type VariableInputPin } from './variable-state';
   imports: [MatSelectModule, VariableFrame],
   template: `
     <app-variable-frame [variable]="variable" [label]="label()" [writable]="true">
-      @for (scope of [selectionInput.scope()]; track scope.run) {
+      @for (scope of [selectionInput.scope()]; track scope.controlKey) {
         <mat-select
           class="select"
           data-testid="widget-control"

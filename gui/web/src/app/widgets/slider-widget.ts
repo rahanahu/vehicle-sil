@@ -28,7 +28,7 @@ import { parseNumber, variableDraft, variableInput, type VariableInputPin } from
           <span class="unit">{{ unit() }}</span>
         }
       </p>
-      @for (scope of [sliderInput.scope()]; track scope.run) {
+      @for (scope of [sliderInput.scope()]; track scope.controlKey) {
         <mat-slider
           class="slider"
           [min]="min()"
@@ -69,9 +69,10 @@ import { parseNumber, variableDraft, variableInput, type VariableInputPin } from
       <form
         class="number-row"
         appRunAction
-        [appRunActionContext]="variable.editContext"
+        [appRunActionContext]="sliderInput.actionContext()"
         (submit)="sendNumber($event)"
       >
+        @let numberScope = sliderInput.scope();
         <input
           #numField
           type="text"
@@ -84,8 +85,8 @@ import { parseNumber, variableDraft, variableInput, type VariableInputPin } from
           [value]="draft()"
           [disabled]="variable.block() !== null"
           [attr.aria-describedby]="variable.id + '-why'"
-          (keydown)="sliderInput.guardRepeat($event)"
-          (input)="draft.set(numField.value)"
+          (keydown)="sliderInput.guardRepeat(numberScope, $event)"
+          (input)="sliderInput.editDraft(numberScope, numField, draft)"
         />
         @if (unit()) {
           <span class="num-unit" aria-hidden="true">{{ unit() }}</span>

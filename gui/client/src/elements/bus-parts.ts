@@ -31,6 +31,7 @@ import type {
   RunTarget,
   VariableRef,
   WriteOutcomePhase,
+  WriteTargetRef,
 } from '../index';
 import type {
   QueuedOperation,
@@ -43,7 +44,12 @@ import type {
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
-import { bindPinnedWriteButton, createStatusPinTracker } from './target-pin';
+import {
+  bindPinnedWriteButton,
+  createStatusPinTracker,
+  sameOptionalPeerTarget,
+  snapshotPeerTarget,
+} from './target-pin';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
@@ -132,6 +138,8 @@ interface RowDom {
   readonly effective: HTMLSpanElement;
   readonly overrideNote: HTMLElement;
   readonly note: HTMLElement;
+  target: WriteTargetRef | null;
+  generation: number;
   sending: PendingWrite | null;
   queued: PendingWrite[];
   shownToken: number;
@@ -292,7 +300,6 @@ export class VsilBusGatesElement extends Part {
     let latestValues: WatchValues | null = null;
 
     let nextToken = 0;
-    let boundaryGen = 0;
     let shownToken = 0;
     let shownStatus: WriteOutcomePhase = 'idle';
     const rowMap = new Map<string, RowDom>();
@@ -323,20 +330,26 @@ export class VsilBusGatesElement extends Part {
       setData(this, 'writeStatus', shownToken > 0 ? shownStatus : 'idle');
     };
 
+    const resetRow = (row: RowDom): void => {
+      if (row.shownToken === shownToken) {
+        shownToken = 0;
+        shownStatus = 'idle';
+      }
+      row.generation++;
+      row.sending = null;
+      row.queued.length = 0;
+      row.shownToken = 0;
+      row.shownStatus = 'idle';
+      row.problem = null;
+    };
+
     const resetPendingAndDisplayed = (): void => {
       if (latestValues !== null) staleWatchValues = latestValues;
-      boundaryGen += 1;
       shownToken = 0;
       shownStatus = 'idle';
       watchNeedsSeed = true;
       latestValues = null;
-      for (const row of rowMap.values()) {
-        row.sending = null;
-        row.queued.length = 0;
-        row.shownToken = 0;
-        row.shownStatus = 'idle';
-        row.problem = null;
-      }
+      for (const row of rowMap.values()) resetRow(row);
       syncHostWriteStatus();
     };
 
@@ -468,7 +481,7 @@ export class VsilBusGatesElement extends Part {
       }
 
       const token = ++nextToken;
-      const gen = boundaryGen;
+      const gen = rowDom.generation;
       shownToken = token;
       shownStatus = 'sending';
       rowDom.sending = { token, mode: targetMode };
@@ -476,12 +489,12 @@ export class VsilBusGatesElement extends Part {
       rowDom.shownStatus = 'sending';
       rowDom.problem = null;
       render();
-      if (!alive() || gen !== boundaryGen) return;
+      if (!alive() || gen !== rowDom.generation) return;
 
       const eventName = `ecu.bus.${net.network}`;
       const handleApplied = (operation: OperationView): void => {
         if (!alive()) return;
-        if (gen === boundaryGen) {
+        if (gen === rowDom.generation) {
           removeQueued(rowDom, token);
           if (rowDom.shownToken === token && !isUnknownPhase(rowDom.shownStatus)) {
             rowDom.shownStatus = 'applied';
@@ -512,7 +525,7 @@ export class VsilBusGatesElement extends Part {
         if (!alive()) return;
         const actionErr = toActionError(error);
         const phase = failurePhaseOf(actionErr);
-        if (gen === boundaryGen) {
+        if (gen === rowDom.generation) {
           removeQueued(rowDom, token);
           if (rowDom.shownToken === token) {
             rowDom.shownStatus = phase;
@@ -564,7 +577,7 @@ export class VsilBusGatesElement extends Part {
         }
         if (rowDom.sending?.token === token) rowDom.sending = null;
         if (!alive()) return;
-        if (gen === boundaryGen) {
+        if (gen === rowDom.generation) {
           rowDom.queued.push({ token, mode: targetMode });
           if (rowDom.shownToken === token && !isUnknownPhase(rowDom.shownStatus)) {
             rowDom.shownStatus = 'queued';
@@ -686,6 +699,8 @@ export class VsilBusGatesElement extends Part {
         effective,
         overrideNote,
         note,
+        target: snapshotPeerTarget(client, row.peer),
+        generation: 0,
         sending: null,
         queued: [],
         shownToken: 0,
@@ -713,6 +728,7 @@ export class VsilBusGatesElement extends Part {
             root,
             tracker,
             alive,
+            peer: row.peer,
             onInvoke: (target) => switchMode(rowDom, mode, target),
           }),
         );
@@ -804,6 +820,7 @@ export class VsilBusGatesElement extends Part {
       const keepKeys = new Set(rows.map((r) => rowKeyOf(r.peer, r.network)));
       for (const [key, dom] of rowMap) {
         if (!keepKeys.has(key)) {
+          resetRow(dom);
           for (const stopPin of dom.unbindPins) stopPin();
           dom.unbindPins.length = 0;
           dom.li.remove();
@@ -820,6 +837,12 @@ export class VsilBusGatesElement extends Part {
         if (!rowDom) {
           rowDom = createRowDom(row);
           rowMap.set(key, rowDom);
+        } else {
+          const target = snapshotPeerTarget(client, row.peer);
+          if (!sameOptionalPeerTarget(rowDom.target, target)) {
+            resetRow(rowDom);
+            rowDom.target = target;
+          }
         }
         if (list.children[index] !== rowDom.li) {
           list.insertBefore(rowDom.li, list.children[index] ?? null);

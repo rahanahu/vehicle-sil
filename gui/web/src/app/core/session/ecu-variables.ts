@@ -6,6 +6,7 @@ import type {
   VariablePeer,
   VariableReading,
   VariableRef,
+  WriteTargetRef,
   WriteValue,
 } from '@vehicle-sil/gui-client';
 import {
@@ -178,6 +179,25 @@ export class EcuVariables {
           .map((peer) => peer.name),
       ),
   );
+  private readonly peerTargets = computed(() => {
+    const targets = new Map<string, WriteTargetRef>();
+    for (const peer of this.peers()) {
+      if (
+        peer.connected &&
+        typeof peer.incarnation === 'string' &&
+        peer.incarnation.length > 0 &&
+        typeof peer.connection_id === 'number' &&
+        Number.isSafeInteger(peer.connection_id) &&
+        peer.connection_id >= 1
+      ) {
+        targets.set(peer.name, {
+          incarnation: peer.incarnation,
+          connection_id: peer.connection_id,
+        });
+      }
+    }
+    return targets;
+  });
 
   /** 変数の定義（いまの実行または照合になければ undefined）。signal を読むので、template と computed の中で使える。 */
   find(ref: VariableRef): VariableInfo | undefined {
@@ -187,6 +207,11 @@ export class EcuVariables {
   /** その participant が、いま Control Server とつながっているか。 */
   peerConnected(peer: string): boolean {
     return this.connectedPeers().has(peer);
+  }
+
+  /** 接続中 participant の現在の起動世代と接続番号（未接続・未取得なら null）。 */
+  peerTarget(peer: string): WriteTargetRef | null {
+    return this.peerTargets().get(peer) ?? null;
   }
 
   /**

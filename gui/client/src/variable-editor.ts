@@ -10,7 +10,7 @@ import {
   type VariableInfo,
   type VariableRef,
 } from './variables';
-import { validateVariableNumber, type WriteValue } from './variable-state';
+import { validateVariableNumber, type WriteStatus, type WriteValue } from './variable-state';
 
 const READBACK_MS = 500;
 const EDITOR_OPTION_FIELDS = new Set(['periodMs', 'visible']);
@@ -106,13 +106,30 @@ export function createVariableEditor(
     ...(opts.periodMs !== undefined ? { periodMs: opts.periodMs } : {}),
   });
   let requested: boolean | null = null;
+  let requestedIncarnation: string | null = null;
+  let requestedBuffered = false;
+  let requestedPriorStatus: WriteStatus | null = null;
   let awaiting: boolean | null = null;
+  let awaitingIncarnation: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let target = client.session.currentTarget();
   let closed = false;
   let isVisible = opts.visible ?? false;
   let infoSource: VariableInfo | undefined;
   let info: VariableEditorState['info'];
+  const currentPeerIncarnation = (): string | null => {
+    const current =
+      binder?.sources.variables.peerIncarnation?.(named.peer) ??
+      client.variables.state.get().peers.find((p) => p.name === named.peer)?.incarnation;
+    return typeof current === 'string' && current.length > 0 ? current : null;
+  };
+  const isSupersededIncarnation = (pinned: string | null): boolean => {
+    if (pinned === null) return false;
+    const current = currentPeerIncarnation();
+    return current !== null && current !== pinned;
+  };
+  const isTargetChanged = (current = client.session.currentTarget()): boolean =>
+    current?.instance !== target?.instance || current?.run_id !== target?.run_id;
   const read = (bound = binding.state.get()): VariableEditorState => {
     const frontView = variable.get();
     const boundView = viewOf(
@@ -120,7 +137,12 @@ export function createVariableEditor(
       binder?.hasActiveWrite(named) ?? frontView.writing,
       binder?.problem(named) ?? frontView.problem,
       { ok: true, reason: null, caution: null },
-      binder ? { writePhase: binder.phase(named) } : undefined,
+      binder
+        ? {
+            writePhase: binder.phase(named),
+            pendingValue: binder.pendingLatestValue(named),
+          }
+        : undefined,
     );
     const view: VariableView = {
       ...boundView,
@@ -134,8 +156,12 @@ export function createVariableEditor(
         enum: infoSource.enum?.map((item) => ({ ...item })) ?? null,
       };
     }
-    const waiting = bound.pending !== null || view.writing || awaiting !== null;
     const current = client.session.currentTarget();
+    const awaitingActive =
+      awaiting !== null &&
+      !isTargetChanged(current) &&
+      !isSupersededIncarnation(awaitingIncarnation);
+    const waiting = bound.pending !== null || view.writing || awaitingActive;
     return {
       info,
       view,
@@ -157,7 +183,11 @@ export function createVariableEditor(
     clearTimeout(timer);
     timer = undefined;
     requested = null;
+    requestedIncarnation = null;
+    requestedBuffered = false;
+    requestedPriorStatus = null;
     awaiting = null;
+    awaitingIncarnation = null;
   };
   const refresh = () => {
     if (closed) return;
@@ -167,24 +197,49 @@ export function createVariableEditor(
     if (closed) return;
     const current = client.session.currentTarget();
     if (
-      current?.instance !== target?.instance ||
-      current?.run_id !== target?.run_id ||
-      !shown.view.can_write
+      isTargetChanged(current) ||
+      !shown.view.can_write ||
+      isSupersededIncarnation(requestedIncarnation) ||
+      isSupersededIncarnation(awaitingIncarnation)
     ) {
       reset();
     } else if (awaiting !== null && shown.view.value === awaiting) {
       reset();
-    } else if (requested !== null && bound.writeStatus.kind === 'applied') {
-      if (shown.view.value !== requested) {
-        awaiting = requested;
-        timer = setTimeout(() => {
+    } else {
+      const stillBuffered =
+        requested !== null &&
+        binder !== undefined &&
+        (requestedBuffered || requestedPriorStatus !== null) &&
+        binder.pendingLatestValue(named) === requested;
+      if (stillBuffered) {
+        requestedBuffered = true;
+      } else {
+        if (requested !== null && (requestedPriorStatus !== null || requestedBuffered)) {
+          const unchanged =
+            bound.writeStatus === requestedPriorStatus ||
+            (requestedBuffered && bound.writeStatus.kind === 'idle');
+          requestedBuffered = false;
+          requestedPriorStatus = null;
+          if (unchanged) {
+            reset();
+          }
+        }
+        if (requested !== null && bound.writeStatus.kind === 'applied') {
+          if (shown.view.value !== requested) {
+            awaiting = requested;
+            awaitingIncarnation = requestedIncarnation;
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              reset();
+              if (!closed) state.set(read());
+            }, READBACK_MS);
+          }
+          requested = null;
+          requestedIncarnation = null;
+        } else if ('message' in bound.writeStatus) {
           reset();
-          if (!closed) state.set(read());
-        }, READBACK_MS);
+        }
       }
-      requested = null;
-    } else if ('message' in bound.writeStatus) {
-      reset();
     }
     target = current;
     if (!closed) state.set(read());
@@ -211,6 +266,16 @@ export function createVariableEditor(
         ),
     },
     write(value) {
+      if (closed) return false;
+      const current = client.session.currentTarget();
+      if (
+        isTargetChanged(current) ||
+        isSupersededIncarnation(requestedIncarnation) ||
+        isSupersededIncarnation(awaitingIncarnation)
+      ) {
+        reset();
+        target = current;
+      }
       const { canWrite, info } = read();
       if (!canWrite || !info) return false;
       let writeValue: WriteValue = value;
@@ -234,8 +299,22 @@ export function createVariableEditor(
         binding.reject('the edit does not match the variable type or range');
         return false;
       }
-      requested = typeof writeValue === 'boolean' ? writeValue : null;
+      const priorStatus = binding.state.get().writeStatus;
+      const nextRequested = typeof writeValue === 'boolean' ? writeValue : null;
+      requested = nextRequested;
+      requestedIncarnation = nextRequested !== null ? currentPeerIncarnation() : null;
+      requestedBuffered = false;
+      requestedPriorStatus = nextRequested !== null ? priorStatus : null;
       binding.write(writeValue);
+      if (
+        requested !== null &&
+        requestedPriorStatus !== null &&
+        !requestedBuffered &&
+        binding.state.get().writeStatus === requestedPriorStatus &&
+        binder?.pendingLatestValue(named) !== requested
+      ) {
+        reset();
+      }
       return true;
     },
     setVisible(visible) {

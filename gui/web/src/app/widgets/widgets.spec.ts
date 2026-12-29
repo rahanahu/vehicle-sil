@@ -746,6 +746,128 @@ describe('variable widgets', () => {
     );
   });
 
+  async function renderGate() {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [busGate()]);
+    fixture.detectChanges();
+    rig.fake.last().open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
+    const button = () =>
+      element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]');
+    const successor = variables();
+    const target = { incarnation: 'next-Engine', connection_id: 2 };
+    Object.assign(successor.peers[0], target);
+    const change = { type: 'variables', run_id: '1', variables: successor };
+    return { fixture, button, target, change };
+  }
+
+  for (const input of ['pointer', 'Space']) {
+    it(`BusGates rejects a stale ${input} press even if the row redraws before release`, async () => {
+      const { fixture, button, target, change } = await renderGate();
+      await deliver(
+        fixture,
+        values(100, false, {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': true,
+        }),
+      );
+      const original = button();
+      const press = () =>
+        original.dispatchEvent(
+          input === 'pointer'
+            ? new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true })
+            : new KeyboardEvent('keydown', { key: ' ', bubbles: true }),
+        );
+      const release = () => {
+        if (input === 'Space') {
+          original.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+        }
+        original.dispatchEvent(
+          new MouseEvent('click', { detail: input === 'pointer' ? 1 : 0, bubbles: true }),
+        );
+      };
+
+      fixture.changeDetectorRef.detach();
+      try {
+        rig.fake.last().send({ ...change, stream_seq: rig.nextStreamSeq() });
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+        expect(text(fixture, 'bus-gate-status')).toContain('接続中');
+        press();
+      } finally {
+        fixture.changeDetectorRef.reattach();
+      }
+      fixture.detectChanges();
+      expect(button()).toBe(original);
+      expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+      release();
+      expect(writes()).toHaveLength(0);
+
+      press();
+      release();
+      const fresh = writes();
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0].request.body).toEqual({
+        run_id: '1',
+        instance: 'x',
+        targets: { Engine: target },
+        writes: {
+          Engine: {
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': true,
+            'ecu.bus.CAN1.rx': false,
+          },
+        },
+      });
+      fresh[0].flush({ run_id: '1', operation: 11 });
+    });
+  }
+
+  it('BusGates discards a held press across a peer round trip but keeps it across unrelated updates', async () => {
+    const { fixture, button, change } = await renderGate();
+    const original = button();
+    const press = () =>
+      original.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+    const release = () =>
+      original.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+    const same = { ...change, variables: variables() };
+    press();
+    await deliver(fixture, change);
+    await deliver(fixture, same);
+    expect(button()).toBe(original);
+    release();
+    expect(writes()).toHaveLength(0);
+
+    press();
+    await deliver(fixture, same);
+    release();
+    const fresh = writes();
+    expect(fresh).toHaveLength(1);
+    fresh[0].flush({ run_id: '1', operation: 12 });
+  });
+
+  it('BusGates isolates pending writes and delayed results across peer restarts', async () => {
+    const { fixture, button, target, change } = await renderGate();
+    button().click();
+    writes()[0].flush({ run_id: '1', operation: 10 });
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-write')).not.toBe('');
+
+    await deliver(fixture, change);
+    expect(text(fixture, 'bus-gate-write')).toBe('');
+    button().click();
+    const fresh = writes();
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0].request.body).toMatchObject({ targets: { Engine: target } });
+    await deliver(fixture, operation(10, 'applied', true, { applied_at_ms: 120 }));
+    expect(text(fixture, 'bus-gate-write')).toContain('送っています');
+    fresh[0].flush({ run_id: '1', operation: 11 });
+    await deliver(fixture, operation(11, 'applied', true, { applied_at_ms: 130 }));
+    expect(text(fixture, 'bus-gate-write')).toContain('✓');
+  });
+
   it('BusGates dispatches one atomic batch write per mode switch, shows RX-safe hint and ecu.connected override, and resets on run switch / disconnect', async () => {
     const fixture = TestBed.createComponent(BusGates);
     fixture.componentRef.setInput('gates', [busGate()]);

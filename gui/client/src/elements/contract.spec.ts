@@ -4,8 +4,10 @@ import type { VehicleSilTimelineContract } from '../../../timeline/vehicle-sil-t
 import { fakeFront, viewOf } from './fake-front';
 import './index';
 import type {
+  PeerControlOutcome,
   VsilConfigSelectEventMap,
   VsilElementContracts,
+  VsilPeerEventMap,
   VsilSessionEventMap,
   VsilWriteEventMap,
   WriteOutcome,
@@ -196,6 +198,13 @@ const _writableVsil: CheckWritable = {
     el.network = p.network;
     el.periodMs = p.periodMs;
   },
+  'vsil-peer-controls': (el, p) => {
+    el.client = p.client;
+    el.peer = p.peer;
+    el.labelStart = p.labelStart;
+    el.labelStop = p.labelStop;
+    el.quiet = p.quiet;
+  },
 };
 
 const _writableTimeline = (
@@ -259,6 +268,10 @@ const _busGatesEventsMatch: AssertExact<
   VsilElementContracts['vsil-bus-gates']['events'],
   VsilWriteEventMap
 > = true;
+const _peerControlsEventsMatch: AssertExact<
+  VsilElementContracts['vsil-peer-controls']['events'],
+  VsilPeerEventMap
+> = true;
 const _typedWriteListeners = (
   slider: VsilElementContracts['vsil-slider']['element'],
   numberEl: VsilElementContracts['vsil-number']['element'],
@@ -320,6 +333,7 @@ void [
   _switchEventsMatch,
   _writeEventsMatch,
   _busGatesEventsMatch,
+  _peerControlsEventsMatch,
   _typedWriteListeners,
 ];
 
@@ -345,6 +359,7 @@ const ALL_VSIL_TAGS: (keyof VsilElementContracts)[] = [
   'vsil-connect',
   'vsil-outside',
   'vsil-bus-gates',
+  'vsil-peer-controls',
 ];
 
 afterEach(() => {
@@ -367,7 +382,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(77);
+    expect(totalObserved).toBe(81);
   });
 
   it('reflects vsil-session, vsil-config-select, and vsil-meter properties to attributes', async () => {
@@ -747,5 +762,33 @@ describe('vsil-* element contracts and property reflection', () => {
     expect(busGates.hasAttribute('peer')).toBe(false);
     expect(busGates.hasAttribute('network')).toBe(false);
     expect(busGates.hasAttribute('period-ms')).toBe(false);
+
+    const peerControls = document.createElement('vsil-peer-controls');
+    peerControls.client = front;
+    peerControls.peer = 'Engine';
+    peerControls.labelStart = 'Boot';
+    peerControls.labelStop = 'Halt';
+    peerControls.quiet = 'not-running';
+    document.body.append(peerControls);
+    await settle();
+    expect([
+      peerControls.peer,
+      peerControls.labelStart,
+      peerControls.labelStop,
+      peerControls.quiet,
+    ]).toEqual(['Engine', 'Boot', 'Halt', 'not-running']);
+    const onPeerResult = (e: CustomEvent<PeerControlOutcome>) => {
+      void e.detail.peer;
+    };
+    peerControls.addEventListener('vsil-peer-result', onPeerResult);
+    peerControls.removeEventListener('vsil-peer-result', onPeerResult);
+    peerControls.peer = '';
+    peerControls.labelStart = null;
+    peerControls.labelStop = null;
+    peerControls.quiet = null;
+    expect(peerControls.hasAttribute('peer')).toBe(false);
+    expect(peerControls.hasAttribute('label-start')).toBe(false);
+    expect(peerControls.hasAttribute('label-stop')).toBe(false);
+    expect(peerControls.hasAttribute('quiet')).toBe(false);
   });
 });
