@@ -22,8 +22,10 @@ permissions:
           `sha256("msys2-first:<run_number>")` so neither can starve the other.
         - Tier 2 / Tier 3: among existing ccache presets that fit remaining
           budget (`t2_fit + t3_fit`), pick `#1` leader via Weyl low-discrepancy
-          rotation (`WEYL_LN2`) for provably bounded inter-grant gaps across all
-          run-number strides, then allocate leftover budget to Tier 2 before Tier 3.
+          rotation (`WEYL_LN2`; verified max gap <= 25 runs on strides 1/2/4/7/9/18,
+          while stateless linear steps can still alias at rational-convergent
+          strides such as 22/44 or multiples of 2^32), then allocate leftover
+          budget to Tier 2 before Tier 3.
       Fails closed (empty allowlists, exit 0) on API errors, pagination drift,
       usage/count mismatch, malformed payloads, stale SHA, or over-budget.
 
@@ -774,8 +776,10 @@ def compute_budget_plan(
          never exhausts the 2 x 390 MB MSYS2 recovery headroom).
       4. Existing ccache presets (Tier 2 non-exact-hit + Tier 3 exact-hit `-${cpp_hash}`):
          pick `#1` leader deterministically across all fitting existing presets (`t2_fit + t3_fit`)
-         via Weyl low-discrepancy rotation (`WEYL_LN2`) for bounded inter-grant gaps across all
-         run-number strides, then allocate any leftover budget to remaining `t2_fit` before `t3_fit`.
+         via Weyl low-discrepancy rotation (`WEYL_LN2`; empirically verified max gap <= 25 runs
+         on strides 1/2/4/7/9/18; stateless linear steps can still alias at rational-convergent
+         strides such as 22/44 or multiples of 2^32), then allocate any leftover budget to
+         remaining `t2_fit` before `t3_fit`.
     """
     if not _is_bounded_int(usage_bytes) or not _is_bounded_int(usage_count):
         print("ci_cache_policy: warning: usage values out of bounds", file=sys.stderr)
