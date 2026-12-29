@@ -9,6 +9,7 @@
 // check_report.cpp.
 #include "format/exit_codes.hpp"
 #include "usecases/check_describe.hpp"
+#include "usecases/local_peer.hpp"
 #include "usecases/sha256.hpp"
 
 #include "vehicle_sil/config/check.hpp"
@@ -521,6 +522,13 @@ SingleDescribeOutcome describe_single_participant(const config::ParticipantConfi
                                                   const std::filesystem::path& default_base,
                                                   const DescribeSource& describe)
 {
+    return describe_approved_peer(participant, default_base, describe, [](const auto&, const auto&) { return true; });
+}
+
+SingleDescribeOutcome describe_approved_peer(const config::ParticipantConfig& participant,
+                                            const std::filesystem::path& default_base,
+                                            const DescribeSource& describe, const PeerApproval& approve)
+{
     SingleDescribeOutcome out;
     const std::string default_working_directory = canonical_directory_utf8(default_base);
     PreparedSingleDescribe prepared =
@@ -543,6 +551,14 @@ SingleDescribeOutcome describe_single_participant(const config::ParticipantConfi
             config::Severity::Error, "executable-changed",
             "participant '" + participant.name + "': cannot confirm executable identity before --describe: " +
                 (id_error.empty() ? std::string("file unavailable") : id_error) + "; retry the operation",
+            participant.command_line, participant.name, ""});
+        out.result.status = config::ParticipantStatus::Failed;
+        return out;
+    }
+    if (!approve || !approve(out.result.executable, *out.identity_before))
+    {
+        out.findings.push_back(config::Finding{config::Severity::Error, "not-authorized",
+            "the selected executable or working directory is not approved for discovery",
             participant.command_line, participant.name, ""});
         out.result.status = config::ParticipantStatus::Failed;
         return out;
