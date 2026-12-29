@@ -691,7 +691,7 @@ def fetch_cache_usage(
 
 
 def _weyl_leader_index(run_number: int, pool_len: int) -> int:
-    """Deterministic low-discrepancy leader index in `[0, pool_len)` (bounded gap across strides)."""
+    """Deterministic low-discrepancy leader index in `[0, pool_len)` (tested strides 1/2/4/7/9/18)."""
     return (((max(0, int(run_number)) * WEYL_LN2) & 0xFFFFFFFF) * pool_len) >> 32
 
 
@@ -904,8 +904,9 @@ def compute_budget_plan(
         _pack_synced_msys2()
 
     # Tier 2 (non-exact-hit existing) and Tier 3 (exact-hit existing): select `#1` leader
-    # across all fitting existing presets via Weyl low-discrepancy sequence (bounded gap <= 25 runs
-    # across all strides), then prioritize remaining Tier 2 ahead of Tier 3 for leftover budget.
+    # across all fitting existing presets via Weyl low-discrepancy sequence (empirically verified
+    # max gap <= 25 runs on strides 1/2/4/7/9/18; stateless linear steps can still alias at
+    # rational-convergent strides such as 22/44), then prioritize remaining Tier 2 ahead of Tier 3.
     t2_fit = [item for item in tier2_ccache if left >= item[1]]
     t3_fit = [item for item in tier3_ccache if left >= item[1]]
     pool = t2_fit + t3_fit
