@@ -10,6 +10,22 @@
 
 namespace vehicle_sil::launch {
 
+bool matches_direct_xl(const std::string& path, const std::string& sha256, const std::string& sil,
+                       const std::string& directory)
+{
+    std::vector<config::Finding> findings;
+    auto peer = detail::read_approved_peer(path, sha256, findings);
+    if (!peer || peer->command.size() != 1)
+    {
+        return false;
+    }
+    peer->enabled = true;
+    const auto probe = detail::prepare_participant_describe(*peer, peer->base_dir,
+                                                            canonical_directory_utf8(peer->base_dir));
+    return probe.should_describe && probe.working_directory == canonical_directory_utf8(process::path_from_utf8(directory)) &&
+           detail::same_launch_executable_path(probe.result.executable, process::path_from_utf8(sil));
+}
+
 std::optional<std::string> describe_direct_xl(const std::string& path, const std::string& sha256,
                                               const std::string& sil, const std::string& sil_sha256,
                                               const std::string& directory)

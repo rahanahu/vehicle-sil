@@ -25,6 +25,10 @@
 
 namespace vehicle_sil::launch {
 
+/// Re-resolve a direct selection after the bridge listing, without running the selected peer.
+[[nodiscard]] bool matches_direct_xl(const std::string& path, const std::string& sha256,
+                                     const std::string& sil, const std::string& directory);
+
 /// Private one-shot GUI query. Only a live description of the selected, approved SIL
 /// executable can establish direct XL capability. No vehicle or Run is created.
 [[nodiscard]] std::optional<std::string> describe_direct_xl(const std::string& path, const std::string& sha256,

@@ -66,7 +66,7 @@ def test_catalog_denies_ambiguous_pairs_and_never_executes_on_list(tmp_path, mon
 
 
 @pytest.mark.parametrize("change", ["sil", "direct", "bridge", "definition", "launcher", "cwd",
-                                    "hw_type", "hw_index", "serial", "hw_channel", "occupancy", "stop"])
+                                    "hw_type", "hw_index", "serial", "hw_channel", "occupancy", "shadow", "stop"])
 def test_start_rechecks_after_wait_before_spawning(tmp_path: Path, monkeypatch, change):
     async def run():
         root = tmp_path / "root"
@@ -84,6 +84,8 @@ def test_start_rechecks_after_wait_before_spawning(tmp_path: Path, monkeypatch, 
             nonlocal listings
             if "--describe-direct-xl-v1" in argv:
                 return 0, b'{"direct_xl":1,"peer":"Diag","feature":"vector-xl-direct"}', b""
+            if "--verify-direct-xl-v1" in argv:
+                return (1, b"", b"") if change == "shadow" else (0, b"verified", b"")
             assert argv == [str(row.bridge), "--list-targets", "--json"]
             listings += 1
             if listings == 2:
@@ -118,8 +120,8 @@ def test_start_rechecks_after_wait_before_spawning(tmp_path: Path, monkeypatch, 
                         while not owner.targets()[0].stop_requested:
                             await asyncio.sleep(0)
                     assert (await client.post(stop, json=batch)).status == 409
-                elif change == "occupancy":
-                    pass  # The second bridge listing reports a new user.
+                elif change in ("occupancy", "shadow"):
+                    pass  # The second listing or final executable resolution reports a change.
                 elif change in can:
                     can[change] += 1
                 elif change == "cwd":
@@ -131,11 +133,33 @@ def test_start_rechecks_after_wait_before_spawning(tmp_path: Path, monkeypatch, 
                     (root / ("peer.yaml" if change == "definition" else change)).write_bytes(b"other")
             finally:
                 resume.set()
-            assert (await task).status in ({409, 502} if change == "stop" else {409})
+            assert (await task).status == 409
             if change == "stop":
                 assert (await pending).status == 200
             spawn.assert_not_called()
             assert not owner.reserved_channels()
+        await server.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("alias", ["peer", "sil"])
+def test_registration_uses_file_identity(tmp_path, alias):
+    row = tools(tmp_path)
+    peer = tmp_path / "other.yaml"
+    sil = tmp_path / "other-sil"
+    original = tmp_path / row.file
+    if alias == "peer":
+        peer.hardlink_to(original)
+        second = Registration(peer.name, row.sil, row.direct, row.direct)
+    else:
+        peer.write_bytes(original.read_bytes())
+        sil.hardlink_to(row.sil)
+        second = Registration(peer.name, sil, row.bridge, row.bridge)
+
+    async def run():
+        server = gui(tmp_path, row, second)
+        assert not await server.direct.candidates()
         await server.shutdown()
 
     asyncio.run(run())

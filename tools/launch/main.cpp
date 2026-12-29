@@ -1441,14 +1441,24 @@ int main(int argc, char** argv)
                                                                                             : cli::kExitSetupFailed;
     }
     // Private GUI probe with a fixed positional wire format. No forwarding of CLI options.
-    if (first == "--describe-direct-xl-v1")
+    if (first == "--describe-direct-xl-v1" || first == "--verify-direct-xl-v1")
     {
-        if (arguments.size() != 6)
-        {
-            return cli::kExitUsage;
-        }
         try
         {
+            if (first == "--verify-direct-xl-v1")
+            {
+                if (arguments.size() != 5)
+                {
+                    return cli::kExitUsage;
+                }
+                return launch::matches_direct_xl(arguments[1], arguments[2], arguments[3], arguments[4])
+                           ? write_or_fail("verified\n", cli::kExitOk)
+                           : cli::kExitSetupFailed;
+            }
+            if (arguments.size() != 6)
+            {
+                return cli::kExitUsage;
+            }
             const auto result = launch::describe_direct_xl(arguments[1], arguments[2], arguments[3], arguments[4],
                                                            arguments[5]);
             return result ? write_or_fail(*result + "\n", cli::kExitOk) : cli::kExitSetupFailed;

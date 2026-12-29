@@ -651,6 +651,9 @@ class DirectXlOwner:
             self._deliver_cooperative_stop(record, record.proc)
         else:
             record.stop_delivery = "spawn-pending" if record.spawn_started else "not-sent"
+            if not record.spawn_started:
+                # Supervision checks stop_reason after its last await before spawn.
+                record.terminal_reason = "never-spawned"
         self._notify_record(record, external=notify)
         return DirectXlStopHandle(self, record.target_id, record=record)
 

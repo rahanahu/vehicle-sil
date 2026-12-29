@@ -14,6 +14,7 @@ from typing import Callable
 from . import process
 from .config_service import ConfigService, ConfigVersion, _canonical_inputs_path
 from .direct_xl import DirectXlOwner, DirectXlRow
+from .paths import PathRejected
 from .refusal import Refused
 from .xl_channels import DirectXlSelection
 from .xl_launch import XlPair, _executable_version, resolve_xl_pair
@@ -61,10 +62,19 @@ class DirectCatalog:
         if not definition:
             raise stale()
         try:
-            sil = row.sil.resolve(strict=True)
-            if (sum(entry.file == row.file for entry in self.rows.values()) != 1
-                    or len({entry.direct.resolve(strict=True) for entry in self.rows.values()
-                            if entry.sil.resolve(strict=True) == sil}) != 1):
+            # Compare actual file identities. Two root-relative names can refer to
+            # the same definition, including through an in-root symbolic link.
+            matches = 0
+            for entry in self.rows.values():
+                if entry.sil.samefile(row.sil) and not entry.direct.samefile(row.direct):
+                    raise stale()
+                try:
+                    other = self.configs.root.resolve(entry.file).absolute
+                except PathRejected:
+                    continue
+                if other.samefile(definition.resolved_path):
+                    matches += 1
+            if matches != 1:
                 raise stale()
             cwd = definition.resolved_path.parent.stat()
             if not cwd.st_ino:
@@ -160,6 +170,17 @@ class DirectCatalog:
             channels = await pair.list_channels(selection_basis=version, timeout_s=5)
             self._check(candidate)
             if choice not in channels:
+                raise stale()
+            # A local file may have shadowed a bare command on PATH while the
+            # bridge was enumerating. Use the launcher's resolver one last time.
+            definition = candidate.definition
+            command = [*self.configs.launcher.prefix, "--verify-direct-xl-v1",
+                       _canonical_inputs_path(definition.resolved_path), definition.sha256,
+                       str(pair.sil), str(candidate.cwd)]
+            code, stdout, _ = await process.run_to_end(command, cwd=candidate.cwd, timeout_s=5,
+                                                      max_output=128, track=self.configs.checks)
+            self._check(candidate)
+            if code or stdout.strip() != b"verified":
                 raise stale()
 
         try:

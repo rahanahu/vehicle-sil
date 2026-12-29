@@ -109,7 +109,7 @@ def test_diagnostic_outcome_fault_stop_and_reopen(fake_pair, tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_real_launcher_direct_discovery_only_runs_the_approved_pair(fake_pair, tmp_path):
+def test_real_launcher_direct_discovery_only_runs_the_approved_pair(fake_pair, tmp_path, monkeypatch):
     """One-shot discovery does not require a simulation, registry, resident or Run."""
     import hashlib
     import json
@@ -138,5 +138,19 @@ def test_real_launcher_direct_discovery_only_runs_the_approved_pair(fake_pair, t
             [launcher, "--describe-direct-xl-v1", *args], cwd=tmp_path, timeout_s=scaled(15))
         assert code == 0, stderr
         assert json.loads(stdout) == {"direct_xl": 1, "feature": "vector-xl-direct", "peer": "Diag"}
+
+        # A bare name on PATH can acquire a different local meaning while the
+        # bridge lists targets. The last probe checks resolution without execution.
+        monkeypatch.setenv("PATH", str(sil.parent) + os.pathsep + os.environ["PATH"])
+        peer.write_text(f"vehicle_sil_peer: 1\nname: Diag\ncommand: [{sil.name}]\n", encoding="utf-8")
+        verify = [launcher, "--verify-direct-xl-v1", args[0], hashlib.sha256(peer.read_bytes()).hexdigest(),
+                  str(sil), str(tmp_path)]
+        code, stdout, stderr = await process.run_to_end(verify, cwd=tmp_path, timeout_s=scaled(10))
+        assert code == 0 and stdout.strip() == b"verified", stderr
+        shadow = tmp_path / sil.name
+        shadow.write_bytes(b"unapproved")
+        shadow.chmod(0o755)
+        code, stdout, _ = await process.run_to_end(verify, cwd=tmp_path, timeout_s=scaled(10))
+        assert code != 0 and not stdout
 
     asyncio.run(run())
