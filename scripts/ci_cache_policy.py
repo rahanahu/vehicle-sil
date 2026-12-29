@@ -783,6 +783,7 @@ def compute_budget_plan(
     msys2_pkg_hashes: dict[str, str] | None = None,
     msys2_env_id: str = "",
     weekly_seed_reserve_bytes: int = 0,
+    ccache_source: str = "cache",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
 ) -> BudgetPlan:
@@ -861,7 +862,8 @@ def compute_budget_plan(
     cache_ages_days: dict[str, float] = {}
     exact_hit_presets: list[str] = []
 
-    for idx, preset in enumerate(PRESET_ORDER):
+    # Existing snapshots still count toward usage after switching ordinary saves to GHCR.
+    for idx, preset in enumerate(PRESET_ORDER if ccache_source == "cache" else ()):
         hard_cap, is_windows = PRESET_SPECS[preset]
         prefix = f"ccache-msys2-v2-{preset}-{msys2_env_id}-" if is_windows and msys2_env_id else f"ccache-{preset}-"
         entries = [c for c in main_caches if str(c["key"]).startswith(prefix)]
@@ -1025,6 +1027,7 @@ def plan_budget(
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
     msys2_config: Path = ci_msys2.CONFIG,
+    ccache_config: Path | None = None,
     msys2_env_id: str = "",
     api_base: str = "https://api.github.com",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
@@ -1049,6 +1052,13 @@ def plan_budget(
         print("ci_cache_policy: warning: missing GITHUB_TOKEN or repository; disabling cache saves", file=sys.stderr)
         return BudgetPlan(reason="missing-token")
 
+    ccache_source = "cache"
+    if ccache_config is not None:
+        from ci_ccache_oci import read_config
+        try:
+            ccache_source = read_config(ccache_config)["ccache_source"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return BudgetPlan(reason="invalid-ccache-config")
     try:
         config = ci_msys2.read_config(msys2_config)
     except (OSError, ValueError, KeyError, TypeError):
@@ -1093,6 +1103,7 @@ def plan_budget(
         msys2_pkg_hashes=msys2_pkg_hashes,
         msys2_env_id=msys2_env_id,
         weekly_seed_reserve_bytes=weekly_seed_reserve,
+        ccache_source=ccache_source,
         budget_bytes=budget_bytes,
         safety_margin_bytes=safety_margin_bytes,
     )
@@ -1269,6 +1280,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         run_number=args.run_number,
         msys2_pkg_hashes=args.msys2_pkg_hashes,
         msys2_config=args.msys2_config,
+        ccache_config=args.ccache_config,
         msys2_env_id=args.msys2_env_id,
         api_base=args.api_base,
         budget_bytes=args.budget_bytes,
@@ -1443,6 +1455,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Current C++ build input hash (demote exact-hit presets to Tier 3 behind Tier 2 with Weyl leader rotation)",
     )
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
+    p_plan.add_argument("--ccache-config", type=Path, help="Optional compiler cache source settings")
     p_plan.add_argument("--msys2-config", type=Path, default=ci_msys2.CONFIG, help="MSYS2 channel settings")
     p_plan.add_argument("--msys2-env-id", default="", help="Adopted GHCR pair ID, empty in legacy cache mode")
     p_plan.add_argument(

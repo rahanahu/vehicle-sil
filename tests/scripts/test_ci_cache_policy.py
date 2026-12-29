@@ -2244,6 +2244,42 @@ class PlanBudgetTests(unittest.TestCase):
             self.assertTrue(adopted.allow_map)
             self.assertEqual(adopted.msys2_allow_map, {})
 
+    def test_ghcr_removes_only_normal_compiler_grants(self):
+        def fake_http(url, *_):
+            if "/actions/caches?" in url:
+                return 200, {"total_count": 0, "actions_caches": []}
+            if url.endswith("/actions/cache/usage"):
+                return 200, {"active_caches_size_in_bytes": 0, "active_caches_count": 0}
+            self.assertIn("/workflows/msys2-weekly.yml/", url)
+            return 200, {"total_count": 0, "workflow_runs": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            compiler = Path(tmp) / "compiler.json"
+            windows = Path(tmp) / "windows.json"
+            defaults = json.loads((ROOT / ".github/ccache-ci.json").read_bytes())
+            msys = json.loads((ROOT / ".github/msys2-ci.json").read_bytes())
+            windows.write_text(json.dumps(dict(msys, publish_enabled=True)))
+
+            def plan(**opts):
+                return policy.plan_budget(repo="owner/repo", ref="refs/heads/main", event="push",
+                                          sha=MAIN_SHA, token="test", remote_main_sha=MAIN_SHA,
+                                          http_get=fake_http, msys2_config=windows, **opts)
+
+            legacy = plan()
+            self.assertTrue(legacy.allow_map)
+            self.assertEqual(plan(ccache_config=ROOT / ".github/ccache-ci.json"), legacy)
+            self.assertEqual(plan(ccache_config=compiler).reason, "invalid-ccache-config")
+            for enabled in (False, True):
+                compiler.write_text(json.dumps(dict(defaults, ccache_source="ghcr", publish_enabled=enabled)))
+                actual = plan(ccache_config=compiler)
+                self.assertEqual(actual.allow_map, {})
+                self.assertEqual(actual.msys2_allow_map, legacy.msys2_allow_map)
+                self.assertEqual(len(actual.msys2_allow_map), 2)
+                self.assertEqual(actual.dynamic_reserve_bytes, legacy.dynamic_reserve_bytes)
+                self.assertEqual(actual.weekly_seed_reserve_bytes, 300_000_000)
+                self.assertEqual(actual.remaining_budget_bytes + actual.dynamic_reserve_bytes
+                                 + actual.weekly_seed_reserve_bytes, 9_800_000_000)
+
     def test_only_adopted_windows_namespace_contributes_to_age_and_exact_hit(self) -> None:
         preset = "windows-mingw-release"
         cpp_hash = "d" * 16

@@ -540,6 +540,81 @@ class WorkflowInvariants(unittest.TestCase):
             launch_hash = eval_hash(repo)
             self.assertNotEqual(launch_hash, libs_hash)
 
+    def test_ccache_channels_and_writer(self):
+        config = json.loads((ROOT / ".github/ccache-ci.json").read_bytes())
+        self.assertEqual((config["ccache_source"], config["publish_enabled"]), ("cache", False))
+        text = (ROOT / ".github/workflows/ccache-publish.yml").read_text(encoding="utf-8")
+        wf = yaml.safe_load(text)
+        events = wf.get("on") or wf[True]
+        self.assertEqual(events["workflow_run"], {"workflows": [WORKFLOW["name"]],
+                                                 "types": ["completed"], "branches": ["main"]})
+        self.assertEqual(wf["concurrency"], {"group": "ccache-publish-main", "cancel-in-progress": False})
+        self.assertEqual(wf["permissions"], {"contents": "read"})
+        preflight, writer = wf["jobs"]["preflight"], wf["jobs"]["publish"]
+        self.assertEqual(preflight["permissions"], {"contents": "read", "actions": "read"})
+        for check in ("event == 'push'", "head_branch == 'main'", "head_repository.full_name == github.repository",
+                      "conclusion == 'success'", "run_attempt == 1"):
+            self.assertIn(check, preflight["if"])
+        self.assertEqual(writer["needs"], ["preflight"])
+        self.assertEqual(writer["if"], "needs.preflight.outputs.should_publish == 'true'")
+        self.assertEqual(writer["permissions"], {**preflight["permissions"], "packages": "write"})
+        lint = []
+        for job in (preflight, writer):
+            checkout = job["steps"][0]["with"]
+            self.assertEqual(checkout["ref"], "refs/heads/main")
+            self.assertFalse(checkout["persist-credentials"])
+            for step in job["steps"]:
+                if "uses" in step:
+                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                lint.append(step)
+        changes = JOBS["changes"]["steps"]
+        resolver = next(s for s in changes if s.get("id") == "ccache-channel")
+        self.assertIn("ccache_source == 'ghcr'", resolver["if"])
+        self.assertIn("ccache_publish_enabled == 'true'", resolver["if"])
+        self.assertEqual(changes[changes.index(resolver) - 1]["if"], resolver["if"])
+        self.assertTrue(resolver["continue-on-error"])
+        self.assertIn("--ccache-config .github/ccache-ci.json", next(
+            s["run"] for s in changes if s.get("id") == "cache-budget"))
+        lint.extend(s for s in changes if s.get("id", "").startswith("ccache-"))
+        for job in ("linux", "linux-tsan", "linux-oldest-cmake", "windows", "windows-mingw-control"):
+            steps = JOBS[job]["steps"]
+            ids = {s.get("id"): s for s in steps}
+            reader = ids["ccache-reader"]
+            self.assertEqual(reader["if"], "needs.changes.outputs.ccache_source == 'ghcr'")
+            self.assertEqual(steps[steps.index(reader) - 1]["if"], reader["if"])
+            self.assertIn("ci_ccache_oci.py restore", reader["run"])
+            self.assertIn("ccache_restore_corrupt=true", reader["run"])
+            self.assertEqual(ids["ccache-restore"]["if"], "needs.changes.outputs.ccache_source == 'cache'")
+            save = next(s for s in steps if s.get("name") == "Save compiler cache")
+            self.assertIn("ccache_source == 'cache'", save["if"])
+            for check in ("success()", "github.event_name == 'push'", "github.ref == 'refs/heads/main'",
+                          "github.repository == 'rahanahu/vehicle-sil'", "ctest_filter == ''",
+                          "ccache_publish_enabled == 'true'", "ccache_restore_corrupt != 'true'"):
+                self.assertIn(check, ids["ccache-decision"]["if"])
+            self.assertIn("should_upload == 'true'", ids["ccache-pack"]["if"])
+            upload = next(s for s in steps if s.get("name", "").startswith("Upload compiler snapshot"))
+            self.assertIn("packed == 'true'", upload["if"])
+            self.assertEqual(upload["with"]["name"], "ccache-candidate-${{ env.CCACHE_PRESET }}")
+            self.assertEqual(upload["with"]["retention-days"], 1)
+            self.assertEqual(upload["with"]["compression-level"], 0)
+            if job.startswith("windows"):
+                seed = ids["weekly-seed"]
+                self.assertTrue(seed["uses"].startswith("actions/cache/restore@"))
+                self.assertEqual(seed["with"], ids["ccache-restore"]["with"])
+                for check in ("ccache_source == 'ghcr'", "msys2_source == 'ghcr'",
+                              "steps.msys2.outputs.env-id == needs.changes.outputs.msys2_env_id",
+                              "seed_allowed == 'true'"):
+                    self.assertIn(check, seed["if"])
+            else:
+                self.assertNotIn("weekly-seed", ids)
+            lint.extend(s for s in steps if s.get("id", "").startswith("ccache-") or
+                        "identity for snapshots" in s.get("name", "") or "weekly seed" in s.get("name", ""))
+        for step in lint:
+            if "run" in step:
+                self.assertNotIn("${{", step["run"])
+                if BASH:
+                    subprocess.run([BASH, "-n", "-c", step["run"]], check=True)
+
     def test_ci_cache_policy_gates_and_least_privilege_permissions(self):
         # Top-level ci.yml permissions stay read-only (`contents: read` only); no actions:write or packages:write anywhere.
         self.assertEqual(WORKFLOW.get("permissions"), {"contents": "read"})
@@ -838,7 +913,7 @@ class WorkflowInvariants(unittest.TestCase):
                     expected = dict(prefix=prefix, key=prefix + cpp)
                     if source == "cache":
                         expected = dict(prefix=f"ccache-{preset}-", key=f"ccache-{preset}-{legacy}-{compiler}-{cpp}")
-                    self.assertEqual(fields, expected)
+                    self.assertEqual(fields, dict(expected, compiler=compiler))
         for job, preset in (("linux", "${{ matrix.preset }}"), ("linux-tsan", "linux-clang-tsan"),
                             ("linux-oldest-cmake", "linux-oldest-cmake")):
             keys = [s["with"]["key"] for s in JOBS[job]["steps"] if s.get("with", {}).get("path") == ".ccache"]
