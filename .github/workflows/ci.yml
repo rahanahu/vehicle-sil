@@ -70,6 +70,9 @@ jobs:
     name: changes (documents only?)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       docs_only: ${{ steps.look.outputs.docs_only }}
       full: ${{ steps.look.outputs.full }}
@@ -83,6 +86,13 @@ jobs:
       presets: ${{ steps.look.outputs.presets }}
       ctest_filter: ${{ steps.look.outputs.ctest_filter }}
       cpp_hash: ${{ steps.cpp-hash.outputs.hash }}
+      ccache_allow_json: ${{ steps.cache-budget.outputs.allow_json }}
+      ccache_ages_json: ${{ steps.cache-budget.outputs.cache_ages_json }}
+      msys2_allow_json: ${{ steps.cache-budget.outputs.msys2_allow_json }}
+      msys2_allow_release: ${{ steps.cache-budget.outputs.msys2_allow_release }}
+      msys2_allow_control: ${{ steps.cache-budget.outputs.msys2_allow_control }}
+      msys2_max_release: ${{ steps.cache-budget.outputs.msys2_max_release }}
+      msys2_max_control: ${{ steps.cache-budget.outputs.msys2_max_control }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +134,7 @@ jobs:
           # Allowlist of scripts/ and script unit tests never executed or imported by gui/gui-server jobs.
           # Scripts shared with GUI jobs (verify-gui.py, verify-web.py, web_i18n.py, busy_machine.py, run-gui.py,
           # verify_common.py, job_summary.py) are intentionally omitted so changes to them still run gui/gui-server.
-          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|doctor|hotspots|mutate|package|trace-report|verify|verify-python|watch-prs)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^\.agents/scripts/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
+          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|ci_cache_policy|doctor|hotspots|mutate|package|trace-report|verify|verify-python|watch-prs)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^\.agents/scripts/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only --no-renames HEAD^1 HEAD)
             echo "$files"
@@ -230,8 +240,10 @@ jobs:
       - name: C++ build input hash
         id: cpp-hash
         run: |
+          # Explicit version marker for workflow-level C++ build flags or cache layout: bump only
+          # when those build inputs change so unrelated ci.yml edits do not rotate all 9 ccache keys.
+          cache_epoch="cpp-build-input-v1"
           trees=$(git rev-parse \
-            HEAD:.github/workflows/ci.yml \
             HEAD:CMakeLists.txt \
             HEAD:CMakePresets.json \
             HEAD:.gitmodules \
@@ -242,12 +254,35 @@ jobs:
             HEAD:libs \
             HEAD:tools \
             HEAD:bridges \
-            HEAD:tests \
             HEAD:examples \
             HEAD:template)
-          hash=$(printf '%s\n' "$trees" | sha256sum | cut -c1-16)
+          test_trees=$(git ls-tree HEAD:tests | awk -F'\t' '$2 != "scripts" { split($1, m, " "); print m[3] " " $2 }' | LC_ALL=C sort)
+          test -n "$test_trees"
+          hash=$(printf '%s\n%s\n%s\n' "$cache_epoch" "$trees" "$test_trees" | sha256sum | cut -c1-16)
           test -n "$hash"
           echo "hash=$hash" | tee -a "$GITHUB_OUTPUT"
+      - name: Plan compiler cache budget
+        id: cache-budget
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          POLICY_REPO: ${{ github.repository }}
+          POLICY_REF: ${{ github.ref }}
+          POLICY_EVENT: ${{ github.event_name }}
+          POLICY_SHA: ${{ github.sha }}
+          POLICY_RUN_NUMBER: ${{ github.run_number }}
+          CPP_HASH: ${{ steps.cpp-hash.outputs.hash }}
+          MSYS2_PKG_HASHES: release=799b0a974204,control=434bfe660160
+        run: >-
+          python3 -S scripts/ci_cache_policy.py plan-budget
+          --repo "$POLICY_REPO"
+          --ref "$POLICY_REF"
+          --event "$POLICY_EVENT"
+          --sha "$POLICY_SHA"
+          --cpp-hash "$CPP_HASH"
+          --run-number "${POLICY_RUN_NUMBER:-0}"
+          --msys2-pkg-hashes "$MSYS2_PKG_HASHES"
+          --github-output "$GITHUB_OUTPUT"
+          --step-summary "$GITHUB_STEP_SUMMARY"
 
   linux:
     needs: changes
@@ -434,7 +469,9 @@ jobs:
           key: ccache-${{ matrix.preset }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-${{ matrix.preset }}-
       - name: Zero compiler cache statistics
-        run: ccache -z
+        run: |
+          ccache -z
+          echo "CCACHE_BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Configure, build and test
         env:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
@@ -552,17 +589,36 @@ jobs:
         run: >-
           python3 scripts/verify-gui.py --skip-web --skip-e2e --no-wait --no-sync -k test_real_ --workers 4 --tag ci
           --launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch
-      - name: Compiler cache statistics and cleanup
+      - name: Compiler cache statistics
         if: ${{ !cancelled() }}
-        run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ steps.ccache-restore.outputs.cache-hit }}" != "true" ]; then
-            ccache --evict-older-than 7d
-            ccache -c
-          fi
-          ccache -s
-      # Only a run on main saves the compiler cache, and only when the C++ input hash missed (so non-C++ merges
-      # do not re-upload 2+ GiB and evict other caches). A pull request reads the newest one of main.
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        run: ccache -s
+      - name: Evaluate compiler cache save and prune
+        id: ccache-policy
+        if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
+        env:
+          POLICY_PRESET: ${{ matrix.preset }}
+          POLICY_REF: ${{ github.ref }}
+          CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
+          CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
+          CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
+          CCACHE_EXACT_HIT: ${{ steps.ccache-restore.outputs.cache-hit }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+        run: >-
+          python3 -S scripts/ci_cache_policy.py prune-and-decide
+          --preset "$POLICY_PRESET"
+          --ref "$POLICY_REF"
+          --allow-json "$CCACHE_ALLOW_JSON"
+          --cache-ages-json "$CCACHE_AGES_JSON"
+          --matched-key "$CCACHE_MATCHED_KEY"
+          --exact-hit "${CCACHE_EXACT_HIT:-false}"
+          --build-start-epoch "${CCACHE_BUILD_START_EPOCH:-0}"
+          --ctest-filter "$CTEST_FILTER"
+          --github-output "$GITHUB_OUTPUT"
+          --step-summary "$GITHUB_STEP_SUMMARY"
+      # Only a passing run on main saves the compiler cache, and only when the budget planner, miss/age gate,
+      # and per-preset size cap allow it. A pull request reads the newest cache of main.
+      - name: Save compiler cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -652,7 +708,9 @@ jobs:
           key: ccache-linux-clang-tsan-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-linux-clang-tsan-
       - name: Zero compiler cache statistics
-        run: ccache -z
+        run: |
+          ccache -z
+          echo "CCACHE_BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       # Enable VEHICLE_SIL_BATCH_UNIT_TESTS=ON on TSan: VehicleSilTestHelpers.cmake restricts TSan
       # batching exclusively to targets/files that opt in via TSAN_BATCHABLE (pure single-threaded
       # suites with no nested/concurrent mutexes), keeping all mutex-using unit suites per-case so
@@ -666,15 +724,34 @@ jobs:
           --cmake-arg="-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version"
           --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON
           --exclude '^(scripts\.|template\.get_tools$|schema\.files_and_launcher$)'
-      - name: Compiler cache statistics and cleanup
+      - name: Compiler cache statistics
         if: ${{ !cancelled() }}
-        run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ steps.ccache-restore.outputs.cache-hit }}" != "true" ]; then
-            ccache --evict-older-than 7d
-            ccache -c
-          fi
-          ccache -s
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        run: ccache -s
+      - name: Evaluate compiler cache save and prune
+        id: ccache-policy
+        if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
+        env:
+          POLICY_PRESET: linux-clang-tsan
+          POLICY_REF: ${{ github.ref }}
+          CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
+          CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
+          CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
+          CCACHE_EXACT_HIT: ${{ steps.ccache-restore.outputs.cache-hit }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+        run: >-
+          python3 -S scripts/ci_cache_policy.py prune-and-decide
+          --preset "$POLICY_PRESET"
+          --ref "$POLICY_REF"
+          --allow-json "$CCACHE_ALLOW_JSON"
+          --cache-ages-json "$CCACHE_AGES_JSON"
+          --matched-key "$CCACHE_MATCHED_KEY"
+          --exact-hit "${CCACHE_EXACT_HIT:-false}"
+          --build-start-epoch "${CCACHE_BUILD_START_EPOCH:-0}"
+          --ctest-filter "$CTEST_FILTER"
+          --github-output "$GITHUB_OUTPUT"
+          --step-summary "$GITHUB_STEP_SUMMARY"
+      - name: Save compiler cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -781,7 +858,9 @@ jobs:
           key: ccache-linux-oldest-cmake-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-linux-oldest-cmake-
       - name: Zero compiler cache statistics
-        run: ccache -z
+        run: |
+          ccache -z
+          echo "CCACHE_BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Configure, build and test
         env:
           VEHICLE_SIL_LOG_ARTIFACT: logs-linux-gcc-release-cmake-${{ env.CMAKE_OLDEST }}
@@ -789,15 +868,34 @@ jobs:
           cmake --version | head -n 1
           cmake --version | grep -qxF "cmake version $CMAKE_OLDEST"
           python3 scripts/verify.py linux-gcc-release --tag ci --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON --exclude '^(scripts\.|template\.get_tools$|schema\.files_and_launcher$|can_log\..*python_unit$)'
-      - name: Compiler cache statistics and cleanup
+      - name: Compiler cache statistics
         if: ${{ !cancelled() }}
-        run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ steps.ccache-restore.outputs.cache-hit }}" != "true" ]; then
-            ccache --evict-older-than 7d
-            ccache -c
-          fi
-          ccache -s
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        run: ccache -s
+      - name: Evaluate compiler cache save and prune
+        id: ccache-policy
+        if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
+        env:
+          POLICY_PRESET: linux-oldest-cmake
+          POLICY_REF: ${{ github.ref }}
+          CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
+          CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
+          CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
+          CCACHE_EXACT_HIT: ${{ steps.ccache-restore.outputs.cache-hit }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+        run: >-
+          python3 -S scripts/ci_cache_policy.py prune-and-decide
+          --preset "$POLICY_PRESET"
+          --ref "$POLICY_REF"
+          --allow-json "$CCACHE_ALLOW_JSON"
+          --cache-ages-json "$CCACHE_AGES_JSON"
+          --matched-key "$CCACHE_MATCHED_KEY"
+          --exact-hit "${CCACHE_EXACT_HIT:-false}"
+          --build-start-epoch "${CCACHE_BUILD_START_EPOCH:-0}"
+          --ctest-filter "$CTEST_FILTER"
+          --github-output "$GITHUB_OUTPUT"
+          --step-summary "$GITHUB_STEP_SUMMARY"
+      - name: Save compiler cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -880,10 +978,28 @@ jobs:
           cache: false
           install: ${{ env.MSYS2_PACKAGES }}
       - name: Clean MSYS2 package cache before saving
-        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true'
         run: rm -rf /var/cache/pacman/pkg/*
+      - name: Check MSYS2 cache size budget
+        id: msys2-size-check
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true'
+        env:
+          MSYS2_MAX_BYTES: ${{ needs.changes.outputs.msys2_max_release }}
+          MSYS2_DIR: ${{ runner.temp }}\msys64
+        run: |
+          out_path=""
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+          summary_path=""
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+          msys2_dir=$(cygpath -m "$MSYS2_DIR")
+          python -S scripts/ci_cache_policy.py check-dir-budget \
+            --label msys2-release \
+            --dir "$msys2_dir" \
+            --max-bytes "${MSYS2_MAX_BYTES:-0}" \
+            --github-output "$out_path" \
+            --step-summary "$summary_path"
       - name: Save MSYS2 environment
-        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_release == 'true' && steps.msys2-size-check.outputs.should_save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\msys64
@@ -921,7 +1037,9 @@ jobs:
           key: ccache-windows-mingw-release-${{ steps.msys2-key.outputs.hash }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-windows-mingw-release-
       - name: Zero compiler cache statistics
-        run: ccache -z
+        run: |
+          ccache -z
+          echo "CCACHE_BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       # What the build takes: the MSYS2 packages first on PATH (path-type minimal). The runner also has a Python for
       # Windows, without PyYAML, that CMake's find_package(Python3) finds first (registry): the build then takes the
       # one on PATH (cmake/VehicleSilPython.cmake).
@@ -967,17 +1085,40 @@ jobs:
             exit 1
           fi
           ctest --test-dir build/windows-mingw-release -R '^launch\.mingw_runtime_dlls_standalone$' --output-on-failure -V
-      - name: Compiler cache statistics and cleanup
+      - name: Compiler cache statistics
         if: ${{ !cancelled() }}
+        run: ccache -s
+      - name: Evaluate compiler cache save and prune
+        id: ccache-policy
+        if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
+        env:
+          POLICY_PRESET: windows-mingw-release
+          POLICY_REF: ${{ github.ref }}
+          CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
+          CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
+          CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
+          CCACHE_EXACT_HIT: ${{ steps.ccache-restore.outputs.cache-hit }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ steps.ccache-restore.outputs.cache-hit }}" != "true" ]; then
-            ccache --evict-older-than 7d
-            ccache -c
-          fi
-          ccache -s
-      # Only a run on main saves the compiler cache, and only when the C++ input hash missed (so non-C++ merges
-      # do not re-upload and evict other caches). A pull request reads the newest one of main.
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+          out_path=""
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+          summary_path=""
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+          python -S scripts/ci_cache_policy.py prune-and-decide \
+            --preset "$POLICY_PRESET" \
+            --ref "$POLICY_REF" \
+            --allow-json "$CCACHE_ALLOW_JSON" \
+            --cache-ages-json "$CCACHE_AGES_JSON" \
+            --matched-key "$CCACHE_MATCHED_KEY" \
+            --exact-hit "${CCACHE_EXACT_HIT:-false}" \
+            --build-start-epoch "${CCACHE_BUILD_START_EPOCH:-0}" \
+            --ctest-filter "$CTEST_FILTER" \
+            --github-output "$out_path" \
+            --step-summary "$summary_path"
+      # Only a passing run on main saves the compiler cache, and only when the budget planner, miss/age gate,
+      # and per-preset size cap allow it. A pull request reads the newest cache of main.
+      - name: Save compiler cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -1062,10 +1203,28 @@ jobs:
           cache: false
           install: ${{ env.MSYS2_PACKAGES }}
       - name: Clean MSYS2 package cache before saving
-        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true'
         run: rm -rf /var/cache/pacman/pkg/*
+      - name: Check MSYS2 cache size budget
+        id: msys2-size-check
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true'
+        env:
+          MSYS2_MAX_BYTES: ${{ needs.changes.outputs.msys2_max_control }}
+          MSYS2_DIR: ${{ runner.temp }}\msys64
+        run: |
+          out_path=""
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+          summary_path=""
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+          msys2_dir=$(cygpath -m "$MSYS2_DIR")
+          python -S scripts/ci_cache_policy.py check-dir-budget \
+            --label msys2-control \
+            --dir "$msys2_dir" \
+            --max-bytes "${MSYS2_MAX_BYTES:-0}" \
+            --github-output "$out_path" \
+            --step-summary "$summary_path"
       - name: Save MSYS2 environment
-        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.msys2-cache.outputs.cache-hit != 'true' && needs.changes.outputs.msys2_allow_control == 'true' && steps.msys2-size-check.outputs.should_save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\msys64
@@ -1103,7 +1262,9 @@ jobs:
           key: ccache-windows-mingw-control-${{ steps.msys2-key.outputs.hash }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-windows-mingw-control-
       - name: Zero compiler cache statistics
-        run: ccache -z
+        run: |
+          ccache -z
+          echo "CCACHE_BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Tools
         run: |
           gcc --version | head -n 1
@@ -1150,15 +1311,38 @@ jobs:
             Write-Error "version --json did not report 'control-server' capability: $jsonText"
             exit 1
           }
-      - name: Compiler cache statistics and cleanup
+      - name: Compiler cache statistics
         if: ${{ !cancelled() }}
+        run: ccache -s
+      - name: Evaluate compiler cache save and prune
+        id: ccache-policy
+        if: ${{ success() && needs.changes.outputs.ctest_filter == '' }}
+        env:
+          POLICY_PRESET: windows-mingw-control
+          POLICY_REF: ${{ github.ref }}
+          CCACHE_ALLOW_JSON: ${{ needs.changes.outputs.ccache_allow_json }}
+          CCACHE_AGES_JSON: ${{ needs.changes.outputs.ccache_ages_json }}
+          CCACHE_MATCHED_KEY: ${{ steps.ccache-restore.outputs.cache-matched-key }}
+          CCACHE_EXACT_HIT: ${{ steps.ccache-restore.outputs.cache-hit }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ steps.ccache-restore.outputs.cache-hit }}" != "true" ]; then
-            ccache --evict-older-than 7d
-            ccache -c
-          fi
-          ccache -s
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+          out_path=""
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+          summary_path=""
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+          python -S scripts/ci_cache_policy.py prune-and-decide \
+            --preset "$POLICY_PRESET" \
+            --ref "$POLICY_REF" \
+            --allow-json "$CCACHE_ALLOW_JSON" \
+            --cache-ages-json "$CCACHE_AGES_JSON" \
+            --matched-key "$CCACHE_MATCHED_KEY" \
+            --exact-hit "${CCACHE_EXACT_HIT:-false}" \
+            --build-start-epoch "${CCACHE_BUILD_START_EPOCH:-0}" \
+            --ctest-filter "$CTEST_FILTER" \
+            --github-output "$out_path" \
+            --step-summary "$summary_path"
+      - name: Save compiler cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache

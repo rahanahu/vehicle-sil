@@ -30,6 +30,9 @@ if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
   add_test(NAME scripts.check_repo_rules
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_check_repo_rules.py)
   set_tests_properties(scripts.check_repo_rules PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
+  add_test(NAME scripts.ci_cache_policy
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_ci_cache_policy.py)
+  set_tests_properties(scripts.ci_cache_policy PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
   add_test(NAME scripts.verify
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_verify.py)
   set_tests_properties(scripts.verify PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
