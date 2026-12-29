@@ -510,6 +510,38 @@ def test_a_participant_state_this_server_does_not_know_passes_through() -> None:
         {"name": "B", "state": "sleeping", "why": {"x": 1}}]
 
 
+@pytest.mark.parametrize("live", ["started", "joined"])
+def test_restart_discards_previous_participant_generation(live: str) -> None:
+    s = new_session()
+    feed_line(s, line("participant", 1, name="A", state="started", pid=7, command=["old"]))
+    feed_line(s, line("participant", 2, name="A", state="failed", reason="process_ended", message="m"))
+    feed_line(s, line("participant", 3, name="A", state="stop_requested"))
+    feed_line(s, line("participant", 4, name="A", state="ended", exit_code=1, signal="SIGTERM"))
+    old = s.summary()["participants"][0]
+    assert old["stop_requested"] and old["reason"] == "process_ended"
+    feed_line(s, line("participant", 5, name="A", state=live, pid=8))
+    assert s.summary()["participants"] == [{"name": "A", "state": live, "pid": 8}]
+    feed_line(s, line("control_link", 6, name="A", state="connected", variables=3))
+    feed_line(s, line("participant", 7, name="A", state="joined"))
+    assert s.summary()["participants"] == [
+        {"name": "A", "state": "joined", "pid": 8, "control_link": {"state": "connected", "variables": 3}}]
+    feed_line(s, line("participant", 8, name="A", state="started", pid=9))
+    assert s.summary()["participants"] == [{"name": "A", "state": "started", "pid": 9}]
+
+
+@pytest.mark.parametrize("terminal", ["ended", "killed", "failed", "not_started", "disabled"])
+def test_terminal_participant_does_not_report_a_live_link(terminal: str) -> None:
+    s = new_session()
+    feed_line(s, line("participant", 1, name="A", state="started", pid=7))
+    feed_line(s, line("control_link", 2, name="A", state="connected", variables=2))
+    feed_line(s, line("participant", 3, name="A", state=terminal))
+    assert "control_link" not in s.summary()["participants"][0]
+    feed_line(s, line("control_link", 4, name="A", state="connected", variables=2))
+    assert "control_link" not in s.summary()["participants"][0]
+    feed_line(s, line("control_link", 5, name="A", state="version_mismatch", version=2))
+    assert s.summary()["participants"][0]["control_link"]["state"] == "version_mismatch"
+
+
 def test_the_control_link_of_a_participant_is_kept_in_its_entry() -> None:
     """The control event (a state of the participant's link to its variables) is laid over the participant's entry
     as one field, so that a screen opened later sees it; a state this server does not know passes through."""
@@ -521,12 +553,13 @@ def test_the_control_link_of_a_participant_is_kept_in_its_entry() -> None:
     assert kinds(out) == ["event"]
     feed_line(s, line("control_link", 4, name="B", state="version_mismatch", version=2))
     feed_line(s, line("control_link", 5, name="C", state="some_new_state"))
-    feed_line(s, line("participant", 6, name="A", state="ended", exit_code=0, signal=None))
     assert s.summary()["participants"] == [
-        {"name": "A", "state": "ended", "pid": 7, "control_link": {"state": "connected", "variables": 17},
-         "exit_code": 0, "signal": None},
+        {"name": "A", "state": "joined", "pid": 7, "control_link": {"state": "connected", "variables": 17}},
         {"name": "B", "control_link": {"state": "version_mismatch", "version": 2}},
         {"name": "C", "control_link": {"state": "some_new_state"}}]
+    feed_line(s, line("participant", 6, name="A", state="ended", exit_code=0, signal=None))
+    assert s.summary()["participants"][0] == {
+        "name": "A", "state": "ended", "pid": 7, "exit_code": 0, "signal": None}
     assert kinds(feed_line(s, line("control_link", 7, name=5, state="connected"))) == ["error:bad-event"]
 
 

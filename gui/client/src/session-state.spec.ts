@@ -268,6 +268,113 @@ describe('applyEvents', () => {
     expect(dropped).toBe(seq - MAX_LOG_LINES);
   });
 
+  it('does not carry a failure into a clean stop after restart', () => {
+    const session = applyEvents(
+      emptySession(),
+      events(
+        { event: 'check', check: check([{ name: 'A', required: false }]) },
+        { event: 'participant', name: 'A', state: 'started', pid: 7 },
+        {
+          event: 'participant',
+          name: 'A',
+          state: 'failed',
+          reason: 'process_ended',
+          message: 'gen1 crash',
+        },
+        { event: 'participant', name: 'A', state: 'ended', exit_code: 1, signal: null },
+        { event: 'participant', name: 'A', state: 'started', pid: 8 },
+        { event: 'participant', name: 'A', state: 'joined', pid: null },
+        { event: 'participant', name: 'A', state: 'stop_requested', pid: null },
+        { event: 'participant', name: 'A', state: 'ended', pid: null, exit_code: 0, signal: null },
+      ),
+    );
+    expect(session.participants[0]).toMatchObject({
+      state: 'ended',
+      required: false,
+      pid: 8,
+      exitCode: 0,
+      failure: null,
+      message: null,
+      stopRequested: true,
+    });
+  });
+
+  it('does not treat a kill after restart as a requested stop', () => {
+    const session = applyEvents(
+      emptySession(),
+      events(
+        { event: 'participant', name: 'A', state: 'stop_requested', pid: 7 },
+        { event: 'participant', name: 'A', state: 'ended', pid: null, exit_code: 0, signal: null },
+        { event: 'participant', name: 'A', state: 'started', pid: 8 },
+        {
+          event: 'participant',
+          name: 'A',
+          state: 'killed',
+          pid: null,
+          exit_code: null,
+          signal: 'SIGKILL',
+        },
+      ),
+    );
+    expect(session.participants[0]).toMatchObject({
+      state: 'killed',
+      pid: 8,
+      signal: 'SIGKILL',
+      stopRequested: false,
+    });
+  });
+
+  for (const state of ['failed', 'ended', 'killed', 'disabled', 'not_started']) {
+    it(`drops a connected link on ${state} even if another link event arrives late`, () => {
+      const link = { event: 'control_link', name: 'A', link: { state: 'connected', variables: 2 } };
+      const session = applyEvents(
+        emptySession(),
+        events({ event: 'participant', name: 'A', state: 'started', pid: 7 }, link, {
+          event: 'participant',
+          name: 'A',
+          state,
+          pid: null,
+        }),
+      );
+      expect(session.participants[0].controlLink).toBeNull();
+      expect(applyEvents(session, eventsFrom(3, [link])).participants[0].controlLink).toBeNull();
+    });
+  }
+
+  for (const [link, restart] of [
+    ['version_mismatch', 'started'],
+    ['not_offered', 'joined'],
+  ]) {
+    it(`keeps ${link} after exit and clears it on ${restart}`, () => {
+      const previous = applyEvents(
+        emptySession(),
+        events(
+          { event: 'participant', name: 'A', state: 'started', pid: 7 },
+          { event: 'control_link', name: 'A', link: { state: link } },
+          {
+            event: 'participant',
+            name: 'A',
+            state: 'ended',
+            pid: null,
+            exit_code: 1,
+            signal: 'SIGTERM',
+          },
+        ),
+      );
+      expect(previous.participants[0].controlLink?.state).toBe(link);
+      const next = applyEvents(
+        previous,
+        eventsFrom(3, [{ event: 'participant', name: 'A', state: restart, pid: null }]),
+      );
+      expect(next.participants[0]).toMatchObject({
+        pid: null,
+        exitCode: null,
+        signal: null,
+        controlLink: null,
+      });
+    });
+  }
+
   it('keeps how each participant is linked to its variables, from the events and from the result', () => {
     const session = applyEvents(
       emptySession(),
@@ -337,7 +444,8 @@ describe('applyEvents', () => {
         },
       ]),
     );
-    expect(ended.participants.find((p) => p.name === 'A')?.controlLink).toEqual({
+    expect(ended.participants.find((p) => p.name === 'A')?.controlLink).toBeNull();
+    expect(ended.result?.participants.find((p) => p.name === 'A')?.control_link).toEqual({
       state: 'connected',
       variables: 17,
       version: null,
@@ -839,6 +947,63 @@ describe('applySummary', () => {
     );
     expect(later.participants[0].omittedFields).toEqual([]);
     expect(later.time?.omittedFields).toEqual([]);
+  });
+
+  it('does not restore cleared participant fields when reconnecting across a restart', () => {
+    const previous = applyEvents(
+      emptySession(),
+      events(
+        {
+          event: 'participant',
+          name: 'A',
+          state: 'failed',
+          pid: 7,
+          reason: 'process_ended',
+          message: 'gen1 crash',
+        },
+        { event: 'participant', name: 'A', state: 'stop_requested', pid: null },
+        { event: 'participant', name: 'A', state: 'ended', pid: null, exit_code: 1, signal: null },
+        { event: 'control_link', name: 'A', link: { state: 'not_offered' } },
+      ),
+    );
+    for (const [state, pid] of [
+      ['started', 7],
+      ['joined', 8],
+      ['killed', 8],
+      ['killed', 7],
+    ] as const) {
+      const next = applySummary(
+        previous,
+        summary({
+          last_seq: 12,
+          participants: [
+            {
+              name: 'A',
+              state,
+              pid,
+              exit_code: null,
+              signal: state === 'killed' ? 'SIGKILL' : null,
+              reason: null,
+              message: null,
+              omitted_fields: [],
+              stop_requested: false,
+              control_link: null,
+              command_line: null,
+              working_directory: null,
+              environment: null,
+            },
+          ],
+        }),
+      );
+      expect(next.participants[0]).toMatchObject({
+        state,
+        pid,
+        message: null,
+        failure: null,
+        stopRequested: false,
+        controlLink: null,
+      });
+    }
   });
 
   it('keeps a participant that was asked to stop out of the failure colour, also from a later summary', () => {

@@ -48,6 +48,7 @@ interface Displayed {
       overflow-wrap: anywhere;
     }
     p {
+      overflow-wrap: anywhere;
       margin-block: 6px;
     }
     strong {
@@ -65,6 +66,14 @@ interface Displayed {
     >
       直結診断（Vector XL）
     </button>
+    @if (current() && status()?.targets?.length; as count) {
+      <span role="status">
+        <strong i18n>接続先 {{ count }} 件</strong>
+        @if (!open()) {
+          <span i18n>（前回確認時）</span>
+        }
+      </span>
+    }
     @if (open()) {
       <section>
         <div class="row">
@@ -116,6 +125,16 @@ interface Displayed {
           <button type="button" matButton (click)="cancel()" i18n>取消</button>
         }
         <p role="status">{{ message() }}</p>
+        @if (instance() && !rows().length) {
+          <p i18n>
+            GUI サーバーの起動時に
+            <code
+              >vehicle-sil-gui --direct-xl &lt;PEER&gt; &lt;SIL&gt; &lt;DIRECT&gt;
+              &lt;BRIDGE&gt;</code
+            >
+            で診断器の YAML と 3 つの実行ファイルを指定してください（認証が必要です）。
+          </p>
+        }
         @if (stale()) {
           <p role="alert" i18n>直結の状態を取得できません。表示を更新してください。</p>
         }
@@ -182,7 +201,7 @@ export class DirectPanel {
   private generation = 0;
   private sequence = 0;
   private timer?: ReturnType<typeof setTimeout>;
-  private readonly instance = signal('');
+  protected readonly instance = signal('');
   readonly current = computed(
     () =>
       this.run.ready() &&

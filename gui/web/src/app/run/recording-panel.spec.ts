@@ -12,12 +12,14 @@ import { RecordingPanel } from './recording-panel';
   imports: [RecordingPanel],
   template: `<app-recording-panel
     [session]="session()"
+    [sessionState]="sessionState()"
     [running]="running()"
     [hasResult]="hasResult()"
   />`,
 })
 class Host {
   readonly session = signal('1');
+  readonly sessionState = signal('running');
   readonly running = signal(true);
   readonly hasResult = signal(false);
 }
@@ -77,6 +79,38 @@ describe('RecordingPanel', () => {
       },
     };
   }
+
+  it('explains missing end_ms after the launcher exits without a result', async () => {
+    http.expectOne('api/recording').flush(recording());
+    await settle();
+    expect(text('recording-guidance')).toContain('実行中');
+    fixture.componentInstance.running.set(false);
+    TestBed.tick();
+    http.expectOne('api/recording').flush(recording({ state: 'ended' }));
+    await settle();
+    const guidance = text('recording-guidance');
+    expect(guidance).not.toContain('実行中');
+    expect(guidance).not.toContain('終わってから');
+    expect(guidance).toContain('end_ms');
+    expect(guidance).toContain('最後の手順');
+    expect(text('recording-save')).toBeTruthy();
+  });
+
+  it('refreshes when the run ends after reconnecting to an exited launcher', async () => {
+    http.expectOne('api/recording').flush(recording());
+    await settle();
+    fixture.componentInstance.running.set(false);
+    TestBed.tick();
+    http.expectOne('api/recording').flush(recording({ state: 'running' }));
+    await settle();
+    // Only the session state changes when the server finishes draining the launcher output.
+    fixture.componentInstance.sessionState.set('ended');
+    TestBed.tick();
+    http.expectOne('api/recording').flush(recording({ state: 'ended' }));
+    await settle();
+    expect(text('recording-guidance')).not.toContain('実行中');
+    expect(text('recording-guidance')).toContain('最後の手順');
+  });
 
   it('omits end_ms notice mid-run and refreshes on result arrival to display end_ms', async () => {
     http.expectOne('api/recording').flush(recording({ end_ms: null }));

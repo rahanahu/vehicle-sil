@@ -45,6 +45,11 @@ import { ServerInfo } from '../core/session/server-info';
             保存したファイルを構成ファイルの隣の scenarios
             に置くと、「シナリオ」で選んで回せます。記録元の終了時刻（end_ms）まで自動で再現します。確かめる手順（expect、wait_until）を足したいときは、エディターで追記できます（ファイルの先頭のコメントに例があります）。一時停止やステップ送りは入りません。
           </p>
+        } @else if (r.state === 'ended') {
+          <p class="hint" data-testid="recording-guidance" i18n>
+            実行は終了しましたが、終了仮想時刻（end_ms）を取得できませんでした。保存したシナリオは最後の手順の時刻で止まります。
+            ファイルを構成ファイルの隣の scenarios に置くと、「シナリオ」で選んで回せます。
+          </p>
         } @else {
           <p class="hint" data-testid="recording-guidance" i18n>
             保存したファイルを構成ファイルの隣の scenarios
@@ -98,8 +103,9 @@ export class RecordingPanel {
   private readonly variables = inject(EcuVariables);
   private readonly document = inject(DOCUMENT);
 
-  /** 実行の番号と、ランチャーが動いているか、結果が出たか（終わったら読み直す）。 */
+  /** ランチャーの終了後に実行の状態だけが変わる場合も、記録を読み直す。 */
   readonly session = input.required<string>();
+  readonly sessionState = input.required<string>();
   readonly running = input(false);
   readonly hasResult = input(false);
 
@@ -117,6 +123,7 @@ export class RecordingPanel {
       !this.auth.rejected()
         ? {
             session: this.session(),
+            sessionState: this.sessionState(),
             running: this.running(),
             hasResult: this.hasResult(),
             settled: this.settled(),

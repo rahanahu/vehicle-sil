@@ -90,6 +90,24 @@ describe('ParticipantStatus', () => {
     expect(control('Old')).toBeNull(); // 口を知らせない古いランチャー
   });
 
+  it('suppresses old exit data on restart and historical connected links on exit', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Engine', {
+        state: 'joined',
+        exitCode: 1,
+        signal: 'SIGTERM',
+        failure: 'process_ended',
+      }),
+      participant('Diag', { state: 'ended', exitCode: 0, controlLink: link('connected') }),
+    ]);
+    await fixture.whenStable();
+    expect(row('Engine')?.getAttribute('data-state')).toBe('good');
+    expect(row('Engine')?.textContent).not.toContain('終了コード');
+    expect(row('Engine')?.textContent).not.toContain('SIGTERM');
+    expect(row('Diag')?.textContent).not.toContain('つながった');
+    expect(row('Diag')?.textContent).toContain('終了コード 0');
+  });
+
   it('shows a participant whose end was never told as unknown once the launcher is gone', async () => {
     fixture.componentInstance.participants.set([
       participant('Engine'),
@@ -514,6 +532,44 @@ describe('ParticipantStatus peer controls', () => {
     }
   });
 
+  it('classifies each restart from the live feed without the previous failure or stop request', async () => {
+    await deliver(makeHello('1', []), { type: 'synced', run_id: '1', last_seq: 1 });
+    let seq = 1;
+    const process = async (...states: Record<string, unknown>[]) => {
+      await deliver(
+        ...states.map((state) => ({
+          type: 'event',
+          run_id: '1',
+          event: { event: 'participant', name: 'Engine', seq: ++seq, t_ms: seq * 10, ...state },
+        })),
+      );
+      fixture.componentInstance.participants.set(
+        TestBed.inject(GUI_CLIENT).session.session.get()!.participants,
+      );
+      fixture.detectChanges();
+      return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="status-Engine"]')!;
+    };
+    const failed = await process(
+      { state: 'started', pid: 7 },
+      { state: 'failed', reason: 'process_ended', message: 'gen1 crash' },
+      { state: 'ended', exit_code: 1 },
+    );
+    expect(failed.getAttribute('data-state')).toBe('bad');
+    const clean = await process(
+      { state: 'started', pid: 8 },
+      { state: 'joined' },
+      { state: 'stop_requested' },
+      { state: 'ended', exit_code: 0 },
+    );
+    expect(clean.getAttribute('data-state')).not.toBe('bad');
+    expect(clean.textContent).toContain('終了コード 0');
+    const killed = await process(
+      { state: 'started', pid: 9 },
+      { state: 'killed', signal: 'SIGKILL' },
+    );
+    expect(killed.getAttribute('data-state')).toBe('bad');
+  });
+
   it('shows individual controls only for controllable participants and keeps manual copy intact', async () => {
     fixture.componentInstance.participants.set([
       participant('Engine', { controlLink: link('connected', { variables: 4 }) }),
@@ -620,6 +676,7 @@ describe('ParticipantStatus peer controls', () => {
     fixture.detectChanges();
     expect(peerNote('Brake')?.getAttribute('data-outcome')).toBe('refused');
     expect(peerNote('Brake')?.textContent).toContain('peer op busy');
+    expect(peerNote('Brake')?.textContent).toContain('操作中');
     expect(peerNote('Brake')?.textContent).not.toContain('成否不明');
     http.verify();
 
@@ -635,6 +692,7 @@ describe('ParticipantStatus peer controls', () => {
       ]),
     });
     expect(btn.getAttribute('data-action')).toBe('stop');
+    expect(peerNote('Brake')).toBeNull();
     btn.click();
     btn.click();
     fixture.detectChanges();
@@ -997,6 +1055,7 @@ describe('ParticipantStatus peer controls', () => {
     expect(toggleButton('Brake')?.getAttribute('aria-disabled')).toBe('true');
     expect(peerNote('Brake')?.getAttribute('data-outcome')).toBe('refused');
     expect(peerNote('Brake')?.textContent).toContain('Brake already started');
+    expect(peerNote('Brake')?.textContent).toContain('すでに起動');
     expect(peerNote('Brake')?.textContent).not.toContain('成否不明:');
     toggleButton('Brake')!.click();
     http.verify();
@@ -1666,10 +1725,8 @@ describe('ParticipantStatus peer controls', () => {
     await deliver(varsFor({ connected: false }));
     expect(peerNote('NoAgent')?.getAttribute('data-outcome')).toBe('unknown');
     expect(peerNote('NoAgent')?.textContent).toContain('成否不明:');
-    expect(toggleButton('NoAgent')?.getAttribute('data-action')).toBe('none');
-    expect(toggleButton('NoAgent')?.getAttribute('aria-disabled')).toBe('true');
+    expect(toggleButton('NoAgent')).toBeNull();
     expect(modeSelect('NoAgent')).toBeNull();
-    toggleButton('NoAgent')!.click();
     http.verify();
 
     // Legitimate next ops: genuinely reconnected Stop, ended controllable ECU Start, and standby ECU Start.
@@ -2073,6 +2130,101 @@ describe('ParticipantStatus peer controls', () => {
         http.verify();
       });
     }
+  }
+
+  it('shows the explicit input format and only writable names of this ECU', async () => {
+    fixture.componentInstance.participants.set([participant('Engine', { state: 'ended' })]);
+    const hello = makeHello('1', [{ name: 'Engine', connected: false }]);
+    const peers = hello.session.variables.peers;
+    Object.assign(peers[0], {
+      variables: [
+        {
+          name: 'engine.demand',
+          type: 'real',
+          role: 'input',
+          writable: true,
+          availability: 'active',
+        },
+        {
+          name: 'engine.rpm',
+          type: 'real',
+          role: 'output',
+          writable: false,
+          availability: 'active',
+        },
+      ],
+    });
+    await deliver(hello, { type: 'synced', run_id: '1', last_seq: 1 });
+    const mode = modeSelect('Engine')!;
+    mode.value = 'explicit';
+    mode.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    const input = explicitInput('Engine')!;
+    expect(input.placeholder).toContain('engine.throttle=85');
+    const hint = document.getElementById(input.getAttribute('aria-describedby')!)?.textContent;
+    expect(hint).toContain('カンマ');
+    expect(hint).toContain('engine.demand');
+    expect(hint).not.toContain('engine.rpm');
+  });
+
+  for (const late of [false, true]) {
+    it(`retires a ${late ? 'late' : 'visible'} busy refusal after a competing Stop`, async () => {
+      const check = makeCheck([makeCheckParticipant('Engine')]);
+      const peers = ['Engine', 'DiagA'].map((name, i) => ({
+        name,
+        connected: true,
+        incarnation: 'boot-' + i,
+        connection_id: i + 1,
+      }));
+      fixture.componentInstance.participants.set(peers.map((p) => participant(p.name)));
+      await deliver(makeHello('1', peers, { check }), { type: 'synced', run_id: '1', last_seq: 1 });
+      const requests = peers.map(({ name }) => {
+        toggleButton(name)!.click();
+        return http.expectOne('api/runs/1/peers/stop');
+      });
+      const refuse = async () => {
+        for (const req of requests) {
+          req.flush(
+            {
+              error: {
+                code: 'peer-op-busy',
+                message: 'FAILED_PRECONDITION: busy',
+                detail: { mutated: false },
+              },
+            },
+            { status: 409, statusText: 'Conflict' },
+          );
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        fixture.detectChanges();
+      };
+      if (!late) {
+        await refuse();
+        expect(peerNote('Engine')?.textContent).toContain('FAILED_PRECONDITION: busy');
+        expect(peerNote('DiagA')?.textContent).toContain('FAILED_PRECONDITION: busy');
+        fixture.componentInstance.participants.set([
+          participant('Engine', { state: 'ended', exitCode: 0 }),
+          participant('DiagA'),
+        ]);
+        fixture.detectChanges();
+        expect(peerNote('Engine')).toBeNull();
+        expect(peerNote('DiagA')?.textContent).toContain('FAILED_PRECONDITION: busy');
+      }
+      fixture.componentInstance.participants.set(
+        peers.map((p) => participant(p.name, { state: 'ended', exitCode: 0 })),
+      );
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeVarsPayload(peers.map(({ name }) => ({ name, connected: false }))),
+      });
+      if (late) await refuse();
+      expect(toggleButton('DiagA')).toBeNull();
+      expect(modeSelect('DiagA')).toBeNull();
+      expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('start');
+      expect(peerNote('Engine')).toBeNull();
+      expect(peerNote('DiagA')).toBeNull();
+    });
   }
 
   it('offers Stop while a dynamically attached diagnostic is connected and hides registered Start once stopped', async () => {

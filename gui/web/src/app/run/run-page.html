@@ -956,6 +956,7 @@
               <mat-card-content>
                 <app-recording-panel
                   [session]="session.id"
+                  [sessionState]="session.state"
                   [running]="runActive(session)"
                   [hasResult]="!!session.result"
                 />

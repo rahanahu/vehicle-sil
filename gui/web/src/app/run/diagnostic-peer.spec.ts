@@ -263,7 +263,17 @@ describe('DiagnosticPeer', () => {
     peerRequest('definitions').flush({ ...TARGET, definitions: [savedB, savedA] });
     await settle();
 
+    await setConnectedPeers([
+      ['Vehicle', 1],
+      ['A', 3],
+      ['B', 4],
+    ]);
     expect(element().textContent).toContain('診断器を追加しました。');
+    await setConnectedPeers([
+      ['Vehicle', 1],
+      ['A', 3],
+    ]);
+    expect(element().textContent).not.toContain('診断器を追加しました。');
     http.verify();
   });
 
@@ -333,6 +343,15 @@ describe('DiagnosticPeer', () => {
       .filter((b) => b.textContent?.includes('この診断器を停止'))
       .map((b) => b.closest('.choices')?.querySelector('code')?.textContent?.trim());
     expect(stopCodes).toEqual(['A #2', 'B #3']);
+    expect(element().textContent).toContain('診断器を追加しました。');
+    // Another tab replaced A while our view stayed open.
+    await setConnectedPeers([
+      ['Vehicle', 1],
+      ['A', 4],
+      ['B', 3],
+    ]);
+    expect(element().textContent).toContain('A #4');
+    expect(element().textContent).not.toContain('診断器を追加しました。');
 
     // Selecting A now uses the fresh server-issued saved id rather than the stale unsaved id.
     const refreshedSelect = definitionSelect();
@@ -440,6 +459,7 @@ describe('DiagnosticPeer', () => {
     );
     await settle();
     expect(element().querySelector('[role="status"]')?.textContent).toContain('stale target');
+    expect(element().textContent).toContain('接続先が変わりました');
 
     // Replacement updated to A #5; fresh click stops A #5 cleanly without touching B #3.
     await setConnectedPeers([
@@ -447,6 +467,7 @@ describe('DiagnosticPeer', () => {
       ['A', 5],
       ['B', 3],
     ]);
+    expect(element().textContent).not.toContain('stale target');
     stopButtonFor('A #5').click();
     const validStop = peerRequest('stop');
     expect(validStop.request.body).toEqual({

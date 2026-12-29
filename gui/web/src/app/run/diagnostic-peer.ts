@@ -1,6 +1,7 @@
 import { Component, DestroyRef, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import {
+  HttpError,
   diagnosticPeers,
   errorMessage,
   type DiagnosticDefinition,
@@ -10,6 +11,7 @@ import {
 import { GUI_CLIENT, readableSignal } from '../core/session/gui-client';
 import { RunAction } from '../core/session/run-action';
 import { RunInputLifetime, type RunInputPin } from '../core/session/run-input-lifetime';
+import { peerErrorMessage } from './diagnostic-peer-errors';
 
 @Component({
   selector: 'app-diagnostic-peer',
@@ -58,7 +60,12 @@ export class DiagnosticPeer {
   protected readonly prepared = signal<DiagnosticPreparation | null>(null);
   protected readonly assignments = signal<Record<string, string>>({});
   protected readonly busy = signal(false);
-  protected readonly message = signal('');
+  private readonly notice = signal<{ text: string; target?: DiagnosticTarget } | null>(null);
+  protected readonly message = computed(() => {
+    const notice = this.notice();
+    if (!notice || (notice.target && !this.isActive(notice.target))) return '';
+    return notice.text;
+  });
   protected readonly revision = signal(0);
   protected readonly ports = computed(() => Object.entries(this.prepared()?.ports ?? {}));
   protected readonly complete = computed(() => {
@@ -84,7 +91,7 @@ export class DiagnosticPeer {
     this.selected.set(null);
     this.prepared.set(null);
     this.assignments.set({});
-    this.message.set('');
+    this.notice.set(null);
   }
   protected cancel() {
     this.reset();
@@ -100,12 +107,15 @@ export class DiagnosticPeer {
     this.revision.update((v) => v + 1);
     this.assignments.update((a) => ({ ...a, [port]: bus }));
   }
-  private async execute(action: (api: ReturnType<typeof diagnosticPeers>) => Promise<() => void>) {
+  private async execute(
+    action: (api: ReturnType<typeof diagnosticPeers>) => Promise<() => void>,
+    target?: DiagnosticTarget,
+  ) {
     const pin = this.pin();
     if (this.busy() || !pin?.target || !this.lifetime.isCurrent(pin)) return;
     const rev = this.revision();
     this.busy.set(true);
-    this.message.set('');
+    this.notice.set(null);
     try {
       const publish = await action(diagnosticPeers(this.client, pin));
       if (!this.destroyed.destroyed && rev === this.revision() && this.lifetime.isCurrent(pin))
@@ -113,7 +123,13 @@ export class DiagnosticPeer {
     } catch (error) {
       if (rev === this.revision() && this.lifetime.isCurrent(pin)) {
         this.prepared.set(null);
-        this.message.set(errorMessage(error));
+        this.notice.set({
+          target,
+          text: peerErrorMessage(
+            error instanceof HttpError ? error.code : undefined,
+            errorMessage(error),
+          ),
+        });
       }
     } finally {
       if (rev === this.revision()) this.busy.set(false);
@@ -161,29 +177,29 @@ export class DiagnosticPeer {
               null,
           );
         }
-        this.message.set($localize`診断器を追加しました。`);
+        this.notice.set({ text: $localize`診断器を追加しました。`, target: joined });
         this.busy.set(false);
       };
     });
   }
+  private isActive(target: DiagnosticTarget) {
+    return this.active().some(
+      (p) =>
+        p.peer === target.peer &&
+        p.incarnation === target.incarnation &&
+        p.connection_id === target.connection_id,
+    );
+  }
   protected stop(target: DiagnosticTarget) {
-    if (
-      !this.active().some(
-        (p) =>
-          p.peer === target.peer &&
-          p.incarnation === target.incarnation &&
-          p.connection_id === target.connection_id,
-      )
-    )
-      return;
+    if (!this.isActive(target)) return;
     void this.execute(async (api) => {
       await api.stop(target);
       return () => {
         this.reset();
         this.definitions.set(null);
-        this.message.set($localize`診断器を停止しました。`);
+        this.notice.set({ text: $localize`診断器を停止しました。` });
         this.busy.set(false);
       };
-    });
+    }, target);
   }
 }

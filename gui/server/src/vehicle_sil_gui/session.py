@@ -90,6 +90,9 @@ __all__ = [
 ]
 
 
+_TERMINAL_PARTICIPANT_STATES = ("ended", "killed", "failed", "not_started", "disabled")
+
+
 @dataclass
 class Session:
     id: str
@@ -438,14 +441,25 @@ class Session:
             name = event["name"]
             if name in self.participants or len(self.participants) < self.limits.participants:
                 fields = {k: v for k, v in event.items() if k not in ENVELOPE}
+                old = self.participants.get(name, {"name": name})
                 if kind == CONTROL_EVENT:
                     # the participant's control link, kept as one field of its entry
                     fields = {"name": name, CONTROL_SUMMARY_FIELD: {k: v for k, v in fields.items() if k != "name"}}
+                elif event["state"] == "started" or (
+                    event["state"] == "joined" and old.get("state") in _TERMINAL_PARTICIPANT_STATES
+                ):
+                    # A new process owns its entire entry, including any omitted fields.
+                    old = {"name": name}
                 elif event["state"] == "stop_requested":
                     # kept after later states: a participant asked to stop that then ends is not a failure
                     fields["stop_requested"] = True
-                kept = self._small("participant", fields, self.participants.get(name, {"name": name}))
+                kept = self._small("participant", fields, old)
                 if kept is not None:
+                    # Preserve link diagnostics, but never report a live connection after termination.
+                    link = kept.get(CONTROL_SUMMARY_FIELD)
+                    if (kept.get("state") in _TERMINAL_PARTICIPANT_STATES
+                            and isinstance(link, dict) and link.get("state") == "connected"):
+                        del kept[CONTROL_SUMMARY_FIELD]
                     self.participants[name] = kept
             else:
                 self.participants_omitted += 1
