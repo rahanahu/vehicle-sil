@@ -92,7 +92,6 @@ public:
 
     /// Drain once on leaving the watch, or on an early exit between opening intake and watching.
     void close_peer_ops(std::exception_ptr& error);
-    void close_peer_stops(std::exception_ptr& error) { close_peer_ops(error); }
 
     /// The simulation that `over` watched is over: ends the scenario, notes its timing and
     /// traffic, ends the time commands, and notes in the outcome how it ended. Returns the stop
