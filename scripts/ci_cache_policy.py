@@ -65,8 +65,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-DEFAULT_BUDGET_BYTES = 10_000_000_000  # Conservative decimal 10 GB
-DEFAULT_SAFETY_MARGIN_BYTES = 200_000_000  # 200 MB headroom
+import ci_msys2
+
+DEFAULT_BUDGET_BYTES = ci_msys2.CACHE_LIMIT_BYTES
+DEFAULT_SAFETY_MARGIN_BYTES = ci_msys2.MIN_HEADROOM_BYTES
 DEFAULT_MIN_MISSES = 20
 DEFAULT_MAX_MISSES_THRESHOLD = 60
 DEFAULT_MISS_RATE_PCT = 5.0
@@ -104,19 +106,7 @@ MSYS2_DEFAULT_SLOT_BYTES = 390_000_000
 MSYS2_HARD_CAP_BYTES = 800_000_000
 _MSYS2_KEY_RE = re.compile(r"^msys64-ucrt64-v\d+-(?P<imgver>.+)-(?P<pkg_hash>[0-9a-fA-F]{12})$")
 
-# Critical non-ccache, non-MSYS2 caches on `refs/heads/main`. Only entries absent
-# from `refs/heads/main` are dynamically reserved (MSYS2 is tracked per-variant above).
-NON_CCACHE_RESERVES: tuple[tuple[str, tuple[str, ...], int], ...] = (
-    ("node-modules", ("node-modules-",), 250_000_000),
-    ("workbench-node-modules", ("workbench-node-modules-",), 180_000_000),
-    ("consumer-fixtures", ("consumer-fixtures-",), 180_000_000),
-    ("apt-pw", ("apt-pw-",), 150_000_000),
-    ("apt-grpc", ("apt-grpc-",), 100_000_000),
-    ("apt-linux-tools", ("apt-linux-tools-",), 60_000_000),
-    ("grpc-src", ("grpc-src-",), 150_000_000),
-    ("cmake-3.21.7", ("cmake-3.21.7-", "cmake-"), 50_000_000),
-    ("setup-uv", ("setup-uv-",), 250_000_000),
-)
+NON_CCACHE_RESERVES = ci_msys2.NON_CCACHE_RESERVES
 
 _SIZE_UNIT_KIB: dict[str, float] = {
     "kib": 1.0,
@@ -157,6 +147,7 @@ class BudgetPlan:
     current_used_bytes: int = 0
     remaining_budget_bytes: int = 0
     dynamic_reserve_bytes: int = 0
+    weekly_seed_reserve_bytes: int = 0
     missing_non_ccache: tuple[str, ...] = ()
     skipped_exact_hit: tuple[str, ...] = ()
 
@@ -763,6 +754,8 @@ def compute_budget_plan(
     cpp_hash: str = "",
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
+    msys2_env_id: str = "",
+    weekly_seed_reserve_bytes: int = 0,
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
 ) -> BudgetPlan:
@@ -819,18 +812,12 @@ def compute_budget_plan(
         return BudgetPlan(reason="api-usage-mismatch", current_used_bytes=max_observed)
 
     main_caches = [c for c in caches if c["ref"] == "refs/heads/main"]
-    main_keys = [str(c["key"]) for c in main_caches]
     pkg_hashes = dict(MSYS2_DEFAULT_PKG_HASHES) if msys2_pkg_hashes is None else msys2_pkg_hashes
 
-    dynamic_reserve = 0
-    missing_non_ccache: list[str] = []
-    for name, prefixes, est_bytes in NON_CCACHE_RESERVES:
-        if not any(k.startswith(prefixes) for k in main_keys):
-            dynamic_reserve += est_bytes
-            missing_non_ccache.append(name)
-
-    remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
-    msys2_urgent, msys2_synced = _inspect_msys2_slots(main_caches, pkg_hashes)
+    dynamic_reserve, missing_non_ccache = ci_msys2.dynamic_cache_reserve(caches)
+    remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes - weekly_seed_reserve_bytes
+    # All old entries still count toward usage. Only the adopted pair can be restored.
+    msys2_urgent, msys2_synced = ([], []) if msys2_env_id else _inspect_msys2_slots(main_caches, pkg_hashes)
 
     # ccache candidates:
     #   tier1_ccache: (sort_key, preset, min_required_bytes, hard_cap_bytes)
@@ -843,7 +830,8 @@ def compute_budget_plan(
 
     for idx, preset in enumerate(PRESET_ORDER):
         hard_cap, is_windows = PRESET_SPECS[preset]
-        entries = [c for c in main_caches if str(c["key"]).startswith(f"ccache-{preset}-")]
+        prefix = f"ccache-msys2-v2-{preset}-{msys2_env_id}-" if is_windows and msys2_env_id else f"ccache-{preset}-"
+        entries = [c for c in main_caches if str(c["key"]).startswith(prefix)]
         if entries:
             newest = max(entries, key=lambda e: parse_iso_timestamp(str(e["created_at"])) or 0.0)
             newest_ts = parse_iso_timestamp(str(newest["created_at"])) or 0.0
@@ -867,7 +855,8 @@ def compute_budget_plan(
             current_used_bytes=max_observed,
             remaining_budget_bytes=remaining_budget,
             dynamic_reserve_bytes=dynamic_reserve,
-            missing_non_ccache=tuple(missing_non_ccache),
+            weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
+            missing_non_ccache=missing_non_ccache,
             skipped_exact_hit=tuple(exact_hit_presets),
         )
 
@@ -932,7 +921,8 @@ def compute_budget_plan(
         current_used_bytes=max_observed,
         remaining_budget_bytes=remaining_budget,
         dynamic_reserve_bytes=dynamic_reserve,
-        missing_non_ccache=tuple(missing_non_ccache),
+        weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
+        missing_non_ccache=missing_non_ccache,
         skipped_exact_hit=tuple(exact_hit_presets),
     )
 
@@ -947,6 +937,8 @@ def plan_budget(
     cpp_hash: str = "",
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
+    msys2_config: Path = ci_msys2.CONFIG,
+    msys2_env_id: str = "",
     api_base: str = "https://api.github.com",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
@@ -970,6 +962,16 @@ def plan_budget(
         print("ci_cache_policy: warning: missing GITHUB_TOKEN or repository; disabling cache saves", file=sys.stderr)
         return BudgetPlan(reason="missing-token")
 
+    try:
+        config = ci_msys2.read_config(msys2_config)
+    except (OSError, ValueError, KeyError, TypeError):
+        return BudgetPlan(reason="invalid-msys2-config")
+    if config["ci_source"] == "ghcr":
+        if not re.fullmatch(r"[a-f0-9]{16}", msys2_env_id):
+            return BudgetPlan(reason="missing-msys2-env-id")
+    elif msys2_env_id:
+        return BudgetPlan(reason="unexpected-msys2-env-id")
+
     caches, caches_status = fetch_all_caches(api_base=api_base, repo=repo, token=token, timeout_seconds=timeout_seconds, http_get=http_get)
     if caches is None:
         return BudgetPlan(reason=caches_status)
@@ -977,6 +979,22 @@ def plan_budget(
     usage, usage_status = fetch_cache_usage(api_base=api_base, repo=repo, token=token, timeout_seconds=timeout_seconds, http_get=http_get)
     if usage is None:
         return BudgetPlan(reason=usage_status)
+
+    # Do not query a workflow which may not even be registered during initial rollout.
+    weekly_seed_reserve = 0
+    if config["publish_enabled"]:
+        # Both run lists may lag. Leave room for the entire measured pair even on zero results.
+        weekly_seed_reserve = config["weekly_seed_cap_bytes"]
+        budget_bytes = min(budget_bytes, config["cache_limit_bytes"])
+        safety_margin_bytes = max(safety_margin_bytes, config["cache_headroom_bytes"])
+        runs_url = f"{api_base.rstrip('/')}/repos/{repo}/actions/workflows/msys2-weekly.yml/runs"
+        for state in ci_msys2.ACTIVE_STATES:
+            try:
+                status, payload = http_get(f"{runs_url}?branch=main&status={state}&per_page=1", token, timeout_seconds)
+            except Exception:
+                return BudgetPlan(reason="weekly-api-error")
+            if status != 200 or not ci_msys2.runs_idle(payload):
+                return BudgetPlan(reason="weekly-busy-or-unknown")
 
     return compute_budget_plan(
         caches=caches,
@@ -986,6 +1004,8 @@ def plan_budget(
         cpp_hash=cpp_hash,
         run_number=run_number,
         msys2_pkg_hashes=msys2_pkg_hashes,
+        msys2_env_id=msys2_env_id,
+        weekly_seed_reserve_bytes=weekly_seed_reserve,
         budget_bytes=budget_bytes,
         safety_margin_bytes=safety_margin_bytes,
     )
@@ -1161,6 +1181,8 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         cpp_hash=args.cpp_hash,
         run_number=args.run_number,
         msys2_pkg_hashes=args.msys2_pkg_hashes,
+        msys2_config=args.msys2_config,
+        msys2_env_id=args.msys2_env_id,
         api_base=args.api_base,
         budget_bytes=args.budget_bytes,
         safety_margin_bytes=args.safety_margin_bytes,
@@ -1187,6 +1209,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             "current_used_bytes": plan.current_used_bytes,
             "remaining_budget_bytes": plan.remaining_budget_bytes,
             "dynamic_reserve_bytes": plan.dynamic_reserve_bytes,
+            "weekly_seed_reserve_bytes": plan.weekly_seed_reserve_bytes,
             "allowed_count": len(plan.allow_map),
         },
     )
@@ -1205,6 +1228,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             f"- Decision: `{plan.reason}` (used `{_format_mb(plan.current_used_bytes)}`, "
             f"remaining `{_format_mb(plan.remaining_budget_bytes, allow_negative=True)}`, "
             f"dynamic reserve `{_format_mb(plan.dynamic_reserve_bytes)}`, "
+            f"weekly seed reserve `{_format_mb(plan.weekly_seed_reserve_bytes)}`, "
             f"exact-hit Tier 3 `{len(plan.skipped_exact_hit)}`)\n"
             f"- Allowed ccache ({len(plan.allow_map)}): `{allow_json}`\n"
             f"- Allowed MSYS2: `release={msys2_rel}` (`{plan.msys2_max_release}` B), "
@@ -1332,6 +1356,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Current C++ build input hash (demote exact-hit presets to Tier 3 behind Tier 2 with Weyl leader rotation)",
     )
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
+    p_plan.add_argument("--msys2-config", type=Path, default=ci_msys2.CONFIG, help="MSYS2 channel settings")
+    p_plan.add_argument("--msys2-env-id", default="", help="Adopted GHCR pair ID, empty in legacy cache mode")
     p_plan.add_argument(
         "--msys2-pkg-hashes",
         type=parse_msys2_pkg_hashes,
