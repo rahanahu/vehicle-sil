@@ -44,6 +44,9 @@ from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequ
                         TimeCommandAck, TimeCommandRequest, WriteRequest, WriteResponse,
                         error_payload, format_validation_error, model_allowed_fields, parse_json_object,
                         validate_model_defer_file)
+from .contracts.direct import (DirectList, DirectPreparation, DirectSelection, DirectStarted, DirectStatus,
+                               DirectStopRequest, DirectStopResponse)
+from .direct_catalog import DirectCatalog, Registration
 from .hub import encode
 from .refusal import Refused
 from .run_manager import Limits, RunManager, SILENT_AFTER_S, VariableLimits
@@ -118,6 +121,24 @@ class RouteSpec:
 
 
 API_ROUTES: tuple[RouteSpec, ...] = (
+    RouteSpec("GET", "/api/direct/candidates", "get_direct_candidates", "listDirectCandidates",
+              "List approved peer versions without executing them",
+              tags=("direct",), response_model=DirectList, error_statuses=(401, 403, 503)),
+    RouteSpec("POST", "/api/direct/prepare", "post_direct_prepare", "prepareDirect",
+              "Describe the explicitly selected diagnostic and list pinned XL channels",
+              tags=("direct",), request_model=DirectSelection, response_model=DirectPreparation,
+              error_statuses=(400, 401, 403, 409, 413, 415, 502, 503, 504)),
+    RouteSpec("POST", "/api/direct/start", "post_direct_start", "startDirect",
+              "Consume one prepared channel selection and start a supervised diagnostic",
+              tags=("direct",), request_model=DirectSelection, response_model=DirectStarted,
+              error_statuses=(400, 401, 403, 409, 413, 415, 502, 503, 504)),
+    RouteSpec("GET", "/api/direct", "get_direct", "listDirect",
+              "List direct diagnostics, including starting, stopping and unreaped children",
+              tags=("direct",), response_model=DirectStatus, error_statuses=(401, 403)),
+    RouteSpec("POST", "/api/direct/stop-all", "post_direct_stop", "stopAllDirect",
+              "Stop exactly the displayed direct diagnostics on this instance",
+              tags=("direct",), request_model=DirectStopRequest, response_model=DirectStopResponse,
+              error_statuses=(400, 401, 403, 409, 413, 415, 503)),
     RouteSpec("GET", "/api/app", "get_app", "getApp",
               "Get GUI server capabilities, launcher status, and limits",
               tags=("server",), response_model=AppResponse, error_statuses=(401, 403)),
@@ -515,6 +536,7 @@ class Options:
     auth: bool = True  # require token authentication on HTTP API and WebSocket (not --no-auth)
     check_runner: CheckRunner | None = None  # injectable stand-in for `check --json` subprocesses in tests
     can_codec_registry_factory: Callable[[], Any] | None = None  # injectable factory for CanCodecService tests
+    direct_xl: tuple[Registration, ...] = ()
     xl_owner: DirectXlOwner | None = None  # shared Vector XL reservation owner (created per instance if omitted)
 
 
@@ -584,6 +606,7 @@ class GuiServer:
             auth=options.auth,
             xl_owner=options.xl_owner,
         )
+        self.direct = DirectCatalog(self.configs, self.runs.xl_owner, options.direct_xl, self.runs.not_closing)
         self.can_codecs = CanCodecService(
             instance=self.instance,
             root=self.configs.root,
@@ -769,6 +792,53 @@ class GuiServer:
                               defer_file=defer_file), body
 
     # ------------------------------------------------------------ thin API route adapters
+
+    def _require_direct_auth(self) -> None:
+        self.runs.not_closing()
+        if not self.o.auth:
+            raise Refused(401, "unauthorized", "direct diagnostics require an authenticated GUI server")
+
+    async def get_direct_candidates(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        candidates = await self.direct.candidates() if self.o.auth else []
+        return web.json_response(dict(instance=self.instance, candidates=candidates))
+
+    async def _direct_selection(self, request: web.Request) -> DirectSelection:
+        req, _ = await self._body_model(request, DirectSelection, endpoint=request.path[1:], max_size=MAX_BODY)
+        self._require_direct_auth()
+        if req.instance != self.instance:
+            raise Refused(409, "session-changed", "the GUI server changed", {"mutated": False})
+        return req
+
+    async def post_direct_prepare(self, request: web.Request) -> web.Response:
+        req = await self._direct_selection(request)
+        return web.json_response(await self.direct.prepare(req.id, req.version))
+
+    async def post_direct_start(self, request: web.Request) -> web.Response:
+        req = await self._direct_selection(request)
+        return web.json_response(await self.direct.start(req.version, req.id))
+
+    async def get_direct(self, request: web.Request) -> web.Response:
+        targets = [
+            dict(target=t.target, peer=t.peer, channel=t.value, state=t.state,
+                 result=t.diagnostic_result.outcome if t.diagnostic_result else None,
+                 shared_bus=t.virtual_bus_crosstalk)
+            for t in self.runs.xl_owner.targets()
+        ]
+        return web.json_response(dict(instance=self.instance, targets=targets))
+
+    async def post_direct_stop(self, request: web.Request) -> web.Response:
+        req, _ = await self._body_model(request, DirectStopRequest, endpoint="api/direct/stop-all",
+                                        max_size=_ROUTE_MAX_BODY["post_direct_stop"])
+        self.runs.not_closing()
+        owner = self.runs.xl_owner
+        if req.instance != self.instance or owner.is_stop_all_active:
+            raise Refused(409, "selection-stale", "refresh the direct diagnostic targets", {"mutated": False})
+        results = await owner.stop_all(expected_targets=tuple(req.targets),
+                                       timeout_s=self.o.participant_stop_timeout_ms / 1000 + 3)
+        return web.json_response(dict(instance=self.instance, results=[
+            dict(target=r.target, request=r.request, release=r.release, reason=r.reason) for r in results
+        ]))
 
     async def get_app(self, request: web.Request) -> web.Response:
         return web.json_response(await self.runs.get_app())

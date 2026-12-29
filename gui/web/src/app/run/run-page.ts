@@ -81,6 +81,7 @@ import {
 } from './run-guidance';
 import { RunSession } from './run-session';
 import { RunStatus } from './run-status';
+import { DirectPanel } from './direct-panel';
 import { RunTimelineCompare } from './run-timeline-compare';
 import { ScenarioParamsPanel } from './scenario-params';
 import { ScenarioPanel, formatRetainedTimelineOption, timelinePageUrl } from './scenario-panel';
@@ -140,6 +141,7 @@ const ANCHOR_TABS: Readonly<Record<string, RunSubTab>> = {
     RecordingPanel,
     ResultPanel,
     RunStatus,
+    DirectPanel,
     ScenarioPanel,
     ScenarioParamsPanel,
     TimePanel,

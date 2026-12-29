@@ -2173,9 +2173,11 @@ class RunManager:
         if self._closing:
             self._hurry.set()
             self.runtime.begin_shutdown(hurry=True)
+            self.xl_owner.begin_shutdown(hurry=True)
             return False
         self._closing = True
         self.runtime.begin_shutdown()
+        self.xl_owner.begin_shutdown()
         self.step_coord.on_shutdown()
         self.time_waiters.on_shutdown()
         self._push_allowed()
@@ -2188,7 +2190,10 @@ class RunManager:
         except TimeoutError:
             log.warning("a run was still starting when the server stopped")
         await self.step_coord.aclose()
-        await self.runtime.shutdown(self._hurry, self._stop_timeout_s)
+        await asyncio.gather(
+            self.runtime.shutdown(self._hurry, self._stop_timeout_s),
+            self.xl_owner.shutdown(timeout_s=self._stop_timeout_s),
+        )
         try:
             async with asyncio.timeout(START_WAIT_S):
                 await self._prepared.wait()
@@ -2198,6 +2203,8 @@ class RunManager:
     def warn_active_pids(self) -> None:
         for pid in self.runtime.active_pids():
             log.warning("the launcher (pid %s) could not be stopped: stop it by hand", pid)
+        for pid in self.xl_owner.active_pids():
+            log.warning("the direct Vector XL diagnostic (pid %s) could not be stopped: stop it by hand", pid)
 
     async def cleanup_timelines(self) -> None:
         await asyncio.to_thread(self.can_exports.shutdown)
@@ -2205,3 +2212,4 @@ class RunManager:
 
     def kill_all(self) -> None:
         self.runtime.kill_all()
+        self.xl_owner.kill_all()
