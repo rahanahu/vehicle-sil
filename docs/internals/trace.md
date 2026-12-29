@@ -27,7 +27,7 @@ On Windows, set the variable in the shell in the same way before you start the l
 
 | Variable | Meaning |
 |---|---|
-| `VEHICLE_SIL_TRACE` | The directory for the files (made when a file is written). Read once, when the process starts. A relative path is taken from the current directory of the process that reads it first, which sets the variable to the absolute path for the processes it starts (the launcher starts the ECUs in the configuration file's directory). Without it, nothing is recorded. |
+| `VEHICLE_SIL_TRACE` | The directory for the files (made when a file is written). Read once, when the process starts. A relative path is taken from the current directory of the process that reads it first, which sets the variable to the absolute path for the processes it starts (the launcher starts the ECUs in the configuration file's directory). Without it, profiling is off. |
 | `VEHICLE_SIL_TRACE_EVENTS` | Records kept per thread, from 1 to 16777216 (default 262144, rounded up to a power of two). Each thread that records keeps the newest ones in a ring of its own, of 48 bytes per record. Another value is reported on stderr and the default is used; a ring that cannot be allocated is reported once per process, and that thread records nothing. |
 
 - Each process writes `trace-<participant>-<pid>.json` when it ends (the launcher's is `SimulationController`). A process that recorded nothing, such as an ECU asked for `--describe`, writes no file. Use an empty directory for each run: `scripts/trace-report.py` reads every `trace-*.json` in it.
@@ -35,6 +35,31 @@ On Windows, set the variable in the shell in the same way before you start the l
 - When a ring overflows, the file keeps the newest records and counts the others as `dropped`. The summary then says so, and covers only the steps that every process still has; raise `VEHICLE_SIL_TRACE_EVENTS`.
 - Trace one run per process: `vehicle_sil_launch run`. `vehicle_sil_launch test` runs every scenario in one process, so its file mixes the runs (their virtual times start from 0 each), and the rings of every run's threads stay allocated until the end. `test` says so on stderr when the trace is on, and `scripts/trace-report.py` refuses such a file.
 - Do not take a speed baseline with the trace on.
+
+### Failure traces in integration tests
+
+CI sets `VEHICLE_SIL_TEST_TRACE` to `build/logs/test-traces` in the workspace.
+To reproduce locally, set it to an empty absolute directory before running CTest.
+The launch control, late join (including gRPC and external CAN), detailed CAN,
+CAN assertion and launch run drivers use it, as does the runner's frozen-link
+reconnect case. A separate `VEHICLE_SIL_TRACE` profile takes precedence.
+
+Only the test process records checkpoints. A passing test or a skip (77) discards
+them. A failure writes one JSON file in the job's log artifact. The case name
+and process ID are in the filename. Child processes do not start profiling from
+the test variable. For a launcher running as a child, the trace shows the
+process boundary, not the child's internal handshake. A crash, a forced kill
+or a CTest timeout can prevent the test from saving its trace.
+
+Each recording thread keeps up to 1,024 checkpoints (48 KiB of records).
+When full, it keeps the first 512 and the latest 512. Check `otherData.dropped`
+for a gap. Periodic steps, spans and write flows use no slots in this mode.
+Open the JSON in a trace viewer or sort its events by `ts`. The step summary
+requires profiling records. For reconnect, match the full integer `args.arg`
+of `case.b2` to the session on either side of that marker. An `agent.probe_pending` before
+`agent.open` means the Agent received a Probe during setup. Look for one
+`agent.ready_tx` on the setup thread just before `agent.open`, then check
+`hub.ready_set` for delivery. Retries for one session share the same argument.
 
 ## Reading the summary
 
@@ -63,6 +88,18 @@ Each record has the steady clock's time, the virtual time of its step (`vt`, ns;
 
 | Name | Kind | Where | `vt` | `arg` |
 |---|---|---|---|---|
+| `test.begin`, `test.failed` | instant | Test capture started, test failure observed | | zero, exit code |
+| `case.b2` | instant | Reconnect test constructed the replacement | | session |
+| `child.started`, `child.exited`, `child.exit_code` | instant | Watched process started and exit observed, followed by its exit code on the same thread | | PID, PID, unsigned 32-bit code |
+| `child.stop_requested`, `child.force_stop_requested`, `child.descendants_stop_requested` | instant | Attempt to stop a process, force its tree to stop or stop descendants during cleanup | | PID |
+| `capture.started`, `capture.exited`, `capture.timeout` | instant | Synchronous child process started and result returned on this thread | | unsigned 32-bit exit code for exited, otherwise zero |
+| `agent.hello_tx`, `agent.open`, `agent.close` | instant | Hello publish attempt, command admission opened and closed | | session |
+| `agent.probe_pending`, `agent.probe_rx`, `agent.probe_closed` | instant | Addressed Probe deferred during setup, handled immediately, or ignored after close | | session |
+| `agent.ready_tx`, `agent.ready_failed` | instant | Ready publish attempt, exception while preparing or publishing Ready | | session |
+| `agent.last_word_ack` | instant | Acknowledgement received during shutdown | | session |
+| `hub.hello_accepted`, `hub.probe_tx` | instant | Hello accepted, Probe publish attempted | | session |
+| `hub.ready_rx`, `hub.ready_set` | instant | Ready decoded and readiness assigned to the current link | | session |
+| `hub.replaced`, `hub.ended`, `hub.lost` | instant | Link replaced, ended or lost | | departing session |
 | `step` | span | `ParticipantRuntime`: the whole step on SIL Kit's thread, up to the hold's decision | the step | 1 when the step was held |
 | `step.handler` | span | The step handler (the participant's own work) | the step | |
 | `step.release` | instant | `release_step()` of a held step | the step | |

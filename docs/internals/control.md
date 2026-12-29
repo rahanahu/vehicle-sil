@@ -512,9 +512,9 @@ A hello is always a single message, because a subscriber that joins later receiv
 
 | Where | What it does |
 |---|---|
-| Constructor | Fixes the Agent's schema (`complete_schema()`) and sends the hello with a publisher of history 1 |
+| Constructor | Fixes the Agent's schema (`complete_schema()`) and sends the hello with a publisher of history 1, then answers any early probes once |
 | Step thread | Sends what the step produced (results of applied writes, events, values read) within the step, right after the values are read (`Agent::set_step_sink()`) |
-| SIL Kit receive handler | Passes a command to `submit()` and sends its answer at once (outside the step) |
+| SIL Kit receive handler | Passes a command to `submit()` and sends its answer at once (outside the step). Answers probes once setup is complete |
 | Destructor | Sends the results not sent yet (after `Peer::stop()`, the cancelled writes) as the "last word", and waits for the Hub's answer before it returns (see "End of a connection" below) |
 
 - Call the constructor on the setup thread, after creating the ECU and before starting it (after the start, it throws `std::logic_error`).
@@ -546,6 +546,8 @@ A hello is always a single message, because a subscriber that joins later receiv
 ### Until commands can be sent
 
 Receiving a hello does not mean that the ECU's subscription to commands is established (each direction connects separately). `HubTransport` sends a probe, and sends commands to an Agent only after it receives the ECU's answer (ready) (`LinkInfo::ready`). It sends a probe when a hello arrives, once every 8 step messages until ready arrives, and in `wait_for_hellos()`. The probe goes out on the same publisher as the Agent's commands, so ready means that the commands that follow arrive, in the order sent.
+
+A probe can reach the Agent while it is still publishing its hello. The Agent remembers only whether it received a probe for its own session. Once the hello publish succeeds and the transport holds its lease, it answers all such probes with one ready, without waiting for a step. It never queues commands during setup. If publishing ready throws, the Agent stays open for commands and subsequent probes. The Hub still retries because either message may be lost before its subscription connects.
 
 `AgentLink::send()` refuses the following writes, and the Hub makes them Invalid at once. This keeps a command that reaches no one from leaving its operation unsettled.
 

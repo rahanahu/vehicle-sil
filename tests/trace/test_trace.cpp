@@ -5,6 +5,7 @@
 // start() or after flush(). Each test case runs in a process of its own, so each starts the trace
 // once. The files written at exit by the launcher and the ECUs are checked end to end by
 // launch_run.trace_files.
+#include "failure_trace.hpp"
 #include "test_harness.hpp"
 
 #include "vehicle_sil/trace/trace.hpp"
@@ -301,4 +302,87 @@ TEST_CASE(started_by_the_environment)
     CHECK(text.find(std::string("\"events_per_thread\":") + std::getenv("TRACE_EXPECT_EVENTS") + ",") != std::string::npos);
     std::error_code ec;
     fs::remove_all(fs::current_path() / "relative", ec);
+}
+
+TEST_CASE(checkpoints_keep_startup_and_the_tail_without_periodic_traffic)
+{
+    TempDir dir;
+    CHECK(trace::start_checkpoints(dir.path, 4));
+    for (std::uint64_t i = 0; i < 11; ++i)
+    {
+        trace::Span step("step");
+        trace::instant("sample");
+        trace::flow_out("command", i);
+        trace::flow_in("answer", i);
+        trace::checkpoint("test.change", i);
+    }
+    const auto path = trace::flush();
+    CHECK(path.has_value());
+    const auto text = read(*path);
+    const auto kept = events_named(text, "test.change");
+    CHECK_EQ(kept.size(), std::size_t{4});
+    CHECK(field(kept[0], "arg") == "0");
+    CHECK(field(kept[1], "arg") == "1");
+    CHECK(field(kept[2], "arg") == "9");
+    CHECK(field(kept[3], "arg") == "10");
+    CHECK(text.find("\"dropped\":7}") != std::string::npos);
+    for (const auto* name : {"step", "sample", "command", "answer"})
+    {
+        CHECK(events_named(text, name).empty());
+    }
+}
+
+TEST_CASE(success_discards_the_test_trace)
+{
+    TempDir dir;
+    vehicle_sil::test::FailureTrace capture("test", "success", dir.path.string().c_str());
+    CHECK(trace::enabled());
+    CHECK_EQ(capture.finish(0), 0);
+    CHECK(!trace::enabled());
+    CHECK(!trace::flush());
+    CHECK(!fs::exists(dir.path));
+}
+
+TEST_CASE(skip_discards_the_test_trace)
+{
+    TempDir dir;
+    vehicle_sil::test::FailureTrace capture("test", "skip", dir.path.string().c_str());
+    CHECK(trace::enabled());
+    CHECK_EQ(capture.finish(77), 77);
+    CHECK(!trace::enabled());
+    CHECK(!trace::flush());
+    CHECK(!fs::exists(dir.path));
+}
+
+TEST_CASE(failure_writes_the_test_trace_once)
+{
+    TempDir dir;
+    vehicle_sil::test::FailureTrace capture("test", "failure", dir.path.string().c_str());
+    trace::checkpoint("test.wait", 42);
+    CHECK_EQ(capture.finish(2), 2);
+    CHECK(!trace::enabled());
+    CHECK(!trace::flush());
+    auto it = fs::directory_iterator(dir.path);
+    CHECK(it != fs::directory_iterator{});
+    const auto text = read(it->path());
+    CHECK_EQ(events_named(text, "test.begin").size(), std::size_t{1});
+    CHECK_EQ(events_named(text, "test.wait").size(), std::size_t{1});
+    const auto failed = events_named(text, "test.failed");
+    CHECK_EQ(failed.size(), std::size_t{1});
+    CHECK(field(failed.front(), "arg") == "2");
+    CHECK(++it == fs::directory_iterator{});
+}
+
+TEST_CASE(test_verdict_leaves_a_profile_to_its_owner)
+{
+    TempDir dir;
+    CHECK(trace::start(dir.path, 8));
+    vehicle_sil::test::FailureTrace capture("test", "external", dir.path.string().c_str());
+    CHECK_EQ(capture.finish(1), 1);
+    CHECK(trace::enabled());
+    trace::instant("test.after");
+    const auto path = trace::flush();
+    CHECK(path.has_value());
+    CHECK(!events_named(read(*path), "test.after").empty());
+    CHECK(events_named(read(*path), "test.failed").empty());
 }

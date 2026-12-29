@@ -7,6 +7,7 @@
 // reached stop_at_ms, the hub has the values of the last steps before it; nothing arrived late.
 //
 // usage: vehicle_sil_launch_control_test <test ECU executable> <scratch directory> <process helper> <part>
+#include "failure_trace.hpp"
 #include "launch_individual_start_test.hpp"
 #include "test_timeout_scale.hpp"
 #include "time_commands_internal.hpp"
@@ -8341,7 +8342,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
 
 } // namespace
 
-int main(int argc, char** argv)
+static int run_case(int argc, char** argv)
 {
     try
     {
@@ -8463,4 +8464,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv)
+{
+    vehicle_sil::test::FailureTrace capture("launch_control", argc > 1 ? argv[argc - 1] : "unknown");
+    return capture.finish(run_case(argc, argv));
 }

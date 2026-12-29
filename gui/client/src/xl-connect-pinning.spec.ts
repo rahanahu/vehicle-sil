@@ -1,4 +1,3 @@
-import { describe, expect, it } from 'vitest';
 import { entriesOf, reconcileConnectChoice, selectConnectChoice } from './front-outside';
 import { ActionError, type ConnectEntry, type XlExpectation } from './front-types';
 import { HttpError } from './http';

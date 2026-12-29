@@ -397,7 +397,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     launch_run_timeline.cpp
     launch_run_variants.cpp)
   target_include_directories(vehicle_sil_launch_run_launcher PRIVATE ${PROJECT_SOURCE_DIR}/tests/process)
-  target_link_libraries(vehicle_sil_launch_run_launcher PRIVATE vehicle_sil_test_process)
+  target_link_libraries(vehicle_sil_launch_run_launcher PRIVATE vehicle_sil::trace vehicle_sil_test_process)
   if(WIN32)
     # CommandLineToArgvW: the scenario manual splits a command line as a person's shell would, and
     # finds a free port for a registry.
@@ -682,7 +682,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   add_executable(vehicle_sil_launch_control_test
     launch_control_test.cpp
     launch_individual_start_test.cpp)
-  target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::launch vehicle_sil::control SilKit::SilKit
+  target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::trace vehicle_sil::launch vehicle_sil::control SilKit::SilKit
                                                           vehicle_sil_test_support)
   if(VEHICLE_SIL_BUILD_CONTROL_SERVER)
     target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::control_proto vehicle_sil::control_grpc)
@@ -752,7 +752,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   set_tests_properties(launch_control.individual_stop_handover_and_boundary_races PROPERTIES COST 35)
 
   add_executable(vehicle_sil_launch_late_join_test launch_late_join_test.cpp)
-  target_link_libraries(vehicle_sil_launch_late_join_test PRIVATE vehicle_sil::launch vehicle_sil::control SilKit::SilKit
+  target_link_libraries(vehicle_sil_launch_late_join_test PRIVATE vehicle_sil::trace vehicle_sil::launch vehicle_sil::control SilKit::SilKit
                                                           vehicle_sil_test_support)
   target_include_directories(vehicle_sil_launch_late_join_test PRIVATE
                              ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
@@ -778,7 +778,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   if(VEHICLE_SIL_BUILD_CONTROL_SERVER)
     add_executable(vehicle_sil_launch_late_join_grpc_test launch_late_join_grpc_test.cpp)
     target_link_libraries(vehicle_sil_launch_late_join_grpc_test PRIVATE
-                          vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
+                          vehicle_sil::trace vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
                           vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
     target_include_directories(vehicle_sil_launch_late_join_grpc_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
@@ -804,7 +804,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
     if(TARGET vehicle_sil_launch_connect_tools AND TARGET vehicle_sil_diagnostic)
       add_executable(vehicle_sil_launch_external_can_late_join_test launch_external_can_late_join_test.cpp)
       target_link_libraries(vehicle_sil_launch_external_can_late_join_test PRIVATE
-                            vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
+                            vehicle_sil::trace vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
                             vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
       target_include_directories(vehicle_sil_launch_external_can_late_join_test PRIVATE
                                  ${PROJECT_SOURCE_DIR}/tests/process
@@ -851,7 +851,7 @@ if(TARGET vehicle_sil::simulation)
 
   add_executable(vehicle_sil_launch_can_assertions_test test_run_can_assertions.cpp)
   target_include_directories(vehicle_sil_launch_can_assertions_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/unit)
-  target_link_libraries(vehicle_sil_launch_can_assertions_test PRIVATE vehicle_sil::launch vehicle_sil::can_log_j1939)
+  target_link_libraries(vehicle_sil_launch_can_assertions_test PRIVATE vehicle_sil::trace vehicle_sil::launch vehicle_sil::can_log_j1939)
   vehicle_sil_target_defaults(vehicle_sil_launch_can_assertions_test)
   vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_can_assertions_test)
   add_dependencies(vehicle_sil_launch_can_assertions_test vehicle_sil_can_assertions_test_ecu)
@@ -877,7 +877,7 @@ endif()
 if(TARGET vehicle_sil_launch_test_ecu)
   add_executable(vehicle_sil_launch_detailed_can_test launch_detailed_can_test.cpp)
   target_link_libraries(vehicle_sil_launch_detailed_can_test PRIVATE
-                        vehicle_sil::launch vehicle_sil::runner vehicle_sil::can_netsim vehicle_sil::can
+                        vehicle_sil::trace vehicle_sil::launch vehicle_sil::runner vehicle_sil::can_netsim vehicle_sil::can
                         vehicle_sil::control vehicle_sil::core SilKit::SilKit vehicle_sil_test_support)
   target_include_directories(vehicle_sil_launch_detailed_can_test PRIVATE
                              ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
