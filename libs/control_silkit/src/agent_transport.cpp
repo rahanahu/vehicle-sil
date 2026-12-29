@@ -153,7 +153,6 @@ struct AgentTransport::State
     {
         hub_heard = true;
         // The hub's commands arrive here: say so (each time it asks).
-        availability_asked.store(true, std::memory_order_release);
         try
         {
             wire::encode_session(wire::Kind::Ready, session, submitted_bytes);
@@ -166,6 +165,8 @@ struct AgentTransport::State
             // in that case, and for the hub's next probe if Ready never arrived.
             trace::checkpoint("agent.ready_failed", session);
         }
+        // A real-time step can run during Publish. Request the refresh after the reply.
+        availability_asked.store(true, std::memory_order_release);
     }
 
     /// SIL Kit's thread, outside the steps.
