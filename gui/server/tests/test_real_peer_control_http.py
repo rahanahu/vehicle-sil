@@ -1440,7 +1440,8 @@ def test_real_launcher_peer_control_lifecycle_and_scenario_exclusion(tmp_path: P
         run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER), env=env)
 
 
-def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path, monkeypatch, lost_reply: bool) -> None:
     """Use the real GUI routes, launcher, registry and autonomous CAN test ECUs."""
     from conftest import until_async
 
@@ -1494,9 +1495,30 @@ def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path) -> None:
             assert selection["ports"] == {"Port": ["CAN0"]} and selection["peer"] == "Diag"
             assert await connected({"B"})
             attach = {"selection_id": selection["selection_id"], "assignments": {"Port": "CAN0"}}
-            joined = await post("attach", **attach)
-            assert await until_async(lambda: connected({"B", "Diag"}))
-            current = {k: joined[k] for k in ("peer", "incarnation", "connection_id")}
+            if lost_reply and not saved:
+                # Drop only the first accepted reply. Recovery must come from the real bound Ping.
+                send = GrpcSource._send_peer_start
+                sent = []
+
+                async def drop(source, request, deadline):
+                    sent.append(await send(source, request, deadline))
+                    raise PeerControlError(504, "peer-start-timeout", "lost reply", mutated=True)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(GrpcSource, "_send_peer_start", drop)
+                    st, failure = await c.post(prefix + "attach", target | attach)
+                    assert st == 504 and failure["error"]["detail"]["mutated"], failure
+                    assert len(sent) == 1
+                path.unlink()
+                recovered, = (await post("definitions"))["definitions"]
+                assert recovered["saved"] and recovered["sha256"] == definition["sha256"]
+                assert recovered["peer"] == "Diag"
+                assert await until_async(lambda: connected({"B", "Diag"}))
+                current = {"peer": "Diag", **(await c.targets(["Diag"]))["Diag"]}
+            else:
+                joined = await post("attach", **attach)
+                assert await until_async(lambda: connected({"B", "Diag"}))
+                current = {k: joined[k] for k in ("peer", "incarnation", "connection_id")}
             if old:
                 assert current["connection_id"] > old["connection_id"] and current["incarnation"] != old["incarnation"]
                 assert (await c.post(prefix + "stop", target | {"target": old}))[0] == 409
@@ -1506,7 +1528,7 @@ def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path) -> None:
             assert (await c.post(prefix + "attach", target | attach))[0] == 409
             assert await c.targets(["B"]) == original and (root / "B.pid").read_bytes() == pid
             old = current
-            if not saved:
+            if not saved and not lost_reply:
                 path.unlink()
         assert (await c.post("api/stop-session", target | {"run_id": run["run_id"]}))[0] == 200
 

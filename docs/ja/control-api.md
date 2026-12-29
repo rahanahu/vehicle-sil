@@ -546,6 +546,7 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `GetCanJ1939MessageDetail` | 正準の 1 始まり `first_seq` に対する完全な再構成ペイロード（`complete` 時 1〜1785 バイト）と時系列の構成生フレームを取得します（`evicted` / `partial_frames_evicted` 報告付き）。 | `get_can_j1939_message_detail()` | `j1939 --detail`（オフラインは `timeline j1939 --detail`） | `viewer` |
 | `Write` | 変数に書き込みます。 | `write()`（通常の全件適用検証）、`low.submit_write()`（受付送信のみ）、`low.submit_write_receipt()`（宛先別の即時受付結果付き送信） | `set` | `operator` |
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
+| `PreparePeer` | 選択した定義を --describe で確認し、各ポートの候補と一度だけ使える selection_id を返します。StartPeer.local_definition にはこの ID と全ポートの割当が必要です。 | — | — | GUI の operator（local-peer-prepare-v1） |
 | `StartPeer` | 定義済みの待機中または停止済み Peer を実行中に起動します（1 回限りの `initial_inputs` 指定可。`PingReply.features` に `"peer-control-v1"` があるときに有効）。 | `start_peer()` | なし | `operator` |
 | `StopPeer` | `WriteTarget`（`peer`、`connection_id`、任意の `incarnation`）で束縛した稼働中 Peer 1 台を停止し、完了後に返します（強制終了時は `forced` が真）。 | `stop_peer()`、`PeerHandle.stop()` | なし | `operator`（実時間ロック中に最後の仮想 ECU を停止して Run 終了となる場合は `admin`） |
 | `Pause` | 即時一時停止、または `at` での停止予約を行います（開始後の一時停止中は再開しません）。 | `sim.pause()`（即時停止＋実停止確認）、`low.pause(at=...)`（受付／予約のみ） | `pause`（`--at-ms`、`--wait`） | `operator` |
@@ -554,6 +555,21 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `RunUntil` | 指定した時刻まで進めて止めます（一時停止中・実行中のどちらでも可）。 | `sim.run_until()`（進行＋実停止確認） | `run-until` | `operator` |
 | `SetSpeed` | 速度を変えます。 | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | シミュレーションを止めます。 | `sim.stop()` | `stop` | `admin` |
+
+### 仮想 CAN への診断器の追加
+
+指定された GUI Operator として実行中の Run を指定して Ping し、local-peer-prepare-v1 と
+local-peer-start-v1 の両方を確認します。許可された定義ファイルを選び、正規化したパスと
+SHA-256 を確認してから PreparePeer を呼び出します。準備では実行体の説明を取得しますが、
+バスや参加枠を確保しません。候補が一つでも、全ポートについて接続先を明示します。
+StartPeer の local_definition に選択 ID、割当、診断器名、パスと SHA-256 を渡し、
+登録済み参加者の指定欄は空にします。同じ元定義を再度準備すると、前の選択は無効になります。
+
+参加が成立した後は、同じ Run で再追加するたびに元の保存版を選び直します。ファイルが
+変更・削除されても、実行体、作業ディレクトリ、ポートの選択と占有は再確認します。
+起動の応答を失ったときは自動再送しません。指定された Operator は Ping の
+accepted_local_definitions（control.proto 参照）と照合して、送信した定義が保存されたかを
+確認できます。現在の接続状態は別に確認し、停止するときは現在の世代と接続 ID を指定します。
 
 `StartPeer` と `StopPeer` の注意（外部 CAN 接続時の対象範囲の全体は [実行中の SIL ECU の途中起動・交換](simulation-connect.md#実行中の-sil-ecu-の途中起動交換)）:
 
