@@ -30,6 +30,7 @@ interface BindRangeInternalOptions {
   readonly attrMax?: number | null | undefined;
   readonly attrStep?: string | null | undefined;
   readonly requireRange?: boolean | undefined;
+  readonly onStaleInput?: (() => void) | undefined;
   readonly onSync?: ((view: VariableView, locked: boolean, ranged: boolean) => void) | undefined;
 }
 
@@ -167,6 +168,8 @@ export function bindRangeControl(
         a.connection_id === b.connection_id;
   // undefined permits standalone input, null consumes an invalid physical gesture.
   let gesturePin: RangeGesturePin | null | undefined;
+  // The thumb can outlive a cancelled gesture, even before the first measurement.
+  let inputPin: RangeGesturePin | undefined;
   let activePointerId: number | null = null;
   const heldSliderKeys = new Set<string>();
   // change can follow release in a microtask. Only the last input can owe a commit.
@@ -267,6 +270,7 @@ export function bindRangeControl(
           : null) ??
         view.display_value;
       if (typeof displayed === 'number' && Number.isFinite(displayed)) {
+        inputPin = undefined;
         input.value = String(displayed);
       }
     }
@@ -383,6 +387,10 @@ export function bindRangeControl(
     if (gesturePin === undefined) {
       schedulePendingCommitExpiry();
     }
+    if (internal?.onStaleInput) {
+      inputPin = pin ?? undefined;
+      if (!valid(pin)) internal.onStaleInput();
+    }
     notifySync(view, ranged);
     if (!valid(pin)) return;
     if (onInputCb) {
@@ -446,6 +454,10 @@ export function bindRangeControl(
   let unsubVar: (() => void) | null = null;
   const stopVarsPeerCheck = low.variables.state.subscribe(() => {
     if (gesturePin && !valid(gesturePin)) gesturePin = null;
+    if (inputPin && !valid(inputPin)) {
+      inputPin = undefined;
+      internal?.onStaleInput?.();
+    }
     if (pending?.pin && !valid(pending.pin)) pending = { ...pending, pin: null };
   });
   const stopPending = manual?.changes.subscribe(() => syncDomFromView(variable.get()));

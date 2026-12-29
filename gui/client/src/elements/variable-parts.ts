@@ -895,6 +895,10 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
         attrMax,
         attrStep,
         requireRange: true,
+        onStaleInput: () => {
+          input.hidden = true;
+          input.disabled = true;
+        },
         onSync: syncDisplay,
       },
       enumerable: false,
