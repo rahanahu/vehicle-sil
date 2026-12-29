@@ -1522,7 +1522,11 @@ describe('stale sample invalidation on peer incarnation change', () => {
         Brake: { incarnation: 'brk-1', connection_id: 2 },
       },
     });
-    expect(engVar.get()).toMatchObject({ display_value: 20, writing: true, write_phase: 'sending' });
+    expect(engVar.get()).toMatchObject({
+      display_value: 20,
+      writing: true,
+      write_phase: 'sending',
+    });
     expect(brkVar.get()).toMatchObject({
       value: null,
       display_value: 44,
@@ -2154,11 +2158,9 @@ describe('stale sample invalidation on peer incarnation change', () => {
       problem: null,
     });
 
-    binder.writeLatest(
-      { peer: 'Brake', name: 'u' },
-      79,
-      { peerTarget: { incarnation: 'brk-1', connection_id: 2 } },
-    );
+    binder.writeLatest({ peer: 'Brake', name: 'u' }, 79, {
+      peerTarget: { incarnation: 'brk-1', connection_id: 2 },
+    });
     rig.http.expectOne('api/write').flush({
       run_id: '1',
       operation: 32,
@@ -2361,11 +2363,9 @@ describe('stale sample invalidation on peer incarnation change', () => {
       problem: { code: 'invalid', message: 'stale target 2' },
     });
 
-    binder.writeLatest(
-      { peer: 'Brake', name: 'u' },
-      81,
-      { peerTarget: { incarnation: 'brk-1', connection_id: 2 } },
-    );
+    binder.writeLatest({ peer: 'Brake', name: 'u' }, 81, {
+      peerTarget: { incarnation: 'brk-1', connection_id: 2 },
+    });
     rig.http.expectOne('api/write').flush({
       run_id: '1',
       operation: 4,
@@ -2523,11 +2523,9 @@ describe('stale sample invalidation on peer incarnation change', () => {
       problem: { code: 'invalid', message: 'current-gen invalid' },
     });
 
-    binder.writeLatest(
-      { peer: 'Brake', name: 'u' },
-      86,
-      { peerTarget: { incarnation: 'brk-1', connection_id: 2 } },
-    );
+    binder.writeLatest({ peer: 'Brake', name: 'u' }, 86, {
+      peerTarget: { incarnation: 'brk-1', connection_id: 2 },
+    });
     rig.http.expectOne('api/write').flush({
       run_id: '1',
       operation: 9,
@@ -2599,11 +2597,9 @@ describe('stale sample invalidation on peer incarnation change', () => {
       problem: { code: 'aborted' },
     });
 
-    binder.writeLatest(
-      { peer: 'Brake', name: 'u' },
-      88,
-      { peerTarget: { incarnation: 'brk-1', connection_id: 2 } },
-    );
+    binder.writeLatest({ peer: 'Brake', name: 'u' }, 88, {
+      peerTarget: { incarnation: 'brk-1', connection_id: 2 },
+    });
     rig.http.expectOne('api/write').flush({
       run_id: '1',
       operation: 12,

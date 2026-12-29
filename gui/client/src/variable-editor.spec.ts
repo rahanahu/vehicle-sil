@@ -90,8 +90,7 @@ const peerValues = (
   peerName: string,
   map: Record<string, number | boolean>,
   runId = 1,
-) =>
-  makeValuesMsg(1, sampleMs, false, { [peerName]: { sample_ms: sampleMs, values: map } }, runId);
+) => makeValuesMsg(1, sampleMs, false, { [peerName]: { sample_ms: sampleMs, values: map } }, runId);
 const operation = (seq: number, state: string, done: boolean, runId = 1) =>
   makeOperationMsg(seq, state, done, { applied_at_ms: state === 'applied' ? 20 : null }, runId);
 
