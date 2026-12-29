@@ -889,7 +889,7 @@ StartTask RunParticipants::assemble_start_task(std::size_t i, std::vector<std::s
     }
     outcome_.participants[i].working_directory = process::utf8_from_path(task.working_directory);
     task.environment.emplace_back(kListenOnNetworkVariable, listen_value);
-    task.environment.emplace_back("VEHICLE_SIL_COOPERATIVE_STOP_STDIN", task.cooperative_stop_stdin ? "1" : "0");
+    task.environment.emplace_back(kCooperativeStopStdinVariable, task.cooperative_stop_stdin ? "1" : "0");
 #ifndef _WIN32
     task.environment.emplace_back(kSocketDirectoryVariable, socket_dir_.path());
 #endif

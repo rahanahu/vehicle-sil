@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "vehicle_sil/core/registry_uri.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <string_view>
@@ -11,7 +13,7 @@ namespace vehicle_sil::detail {
 /// Environment variable set by RunParticipants ("1" iff it provisioned a dedicated cooperative-stop
 /// stdin pipe for this managed autonomous standard ECU; "0" otherwise). Read exclusively by
 /// ecu_main(), never by direct public Simulation(SilKitOptions) callers.
-inline constexpr std::string_view kCooperativeStopStdinVariable = "VEHICLE_SIL_COOPERATIVE_STOP_STDIN";
+using vehicle_sil::kCooperativeStopStdinVariable;
 
 /// True iff kCooperativeStopStdinVariable is explicitly set to "1" in the process environment.
 [[nodiscard]] bool cooperative_stop_stdin_from_environment() noexcept;

@@ -469,7 +469,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     proc_opts.input = true;
     proc_opts.on_line = [gate](process::Stream, std::string_view line) { gate->on_line(line); };
     proc_opts.environment.emplace_back(kListenOnNetworkVariable, listen_value);
-    proc_opts.environment.emplace_back("VEHICLE_SIL_COOPERATIVE_STOP_STDIN", "1");
+    proc_opts.environment.emplace_back(kCooperativeStopStdinVariable, "1");
 #ifndef _WIN32
     proc_opts.environment.emplace_back(kSocketDirectoryVariable, socket_dir);
 #endif
