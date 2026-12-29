@@ -370,4 +370,98 @@ describe('DiagnosticPeer', () => {
     expect(refreshedStops).toEqual(['A #4', 'B #3']);
     http.verify();
   });
+
+  it('rejects stale diagnostic stop presses across replacement and lets the next valid stop succeed', async () => {
+    await setConnectedPeers([
+      ['Vehicle', 1],
+      ['A', 2],
+      ['B', 3],
+    ]);
+
+    const savedA = definitionRow('A', { definition_id: 'saved-a' });
+    const savedB = definitionRow('B', { definition_id: 'saved-b' });
+    buttonByText('診断器の追加可否を確認').click();
+    peerRequest('definitions').flush({ ...TARGET, definitions: [savedA, savedB] });
+    await settle();
+
+    const stopButtonFor = (labelPrefix: string): HTMLButtonElement => {
+      const btn = [...element().querySelectorAll('button')].find(
+        (b) =>
+          b.textContent?.includes('この診断器を停止') &&
+          b.closest('.choices')?.querySelector('code')?.textContent?.trim().startsWith(labelPrefix),
+      );
+      expect(btn).toBeDefined();
+      return btn as HTMLButtonElement;
+    };
+
+    // 1. Held pointer press across replacement (with render) tears down the old button and sends 0 HTTP.
+    const oldBtn = stopButtonFor('A #2');
+    oldBtn.dispatchEvent(
+      new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
+    );
+    await setConnectedPeers([
+      ['Vehicle', 1],
+      ['A', 4],
+      ['B', 3],
+    ]);
+    const replacementBtn = stopButtonFor('A #4');
+    expect(replacementBtn).not.toBe(oldBtn);
+    expect(oldBtn.isConnected).toBe(false);
+    replacementBtn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
+    );
+    await settle();
+    http.verify();
+
+    // 2. Pre-render replacement while the old click fires sends 0 HTTP because active() checks live peers.
+    const comp = fixture.componentInstance as unknown as {
+      stop(target: { peer: string; incarnation: string; connection_id: number }): void;
+    };
+    comp.stop({ peer: 'A', incarnation: 'boot2', connection_id: 2 });
+    await settle();
+    http.verify();
+
+    // 3. A server 409 connection-mismatch keeps definitions open so the next valid stop on A #4 succeeds.
+    replacementBtn.click();
+    const firstStop = peerRequest('stop');
+    expect(firstStop.request.body).toEqual({
+      instance: 'x',
+      target: { peer: 'A', connection_id: 4, incarnation: 'boot4' },
+    });
+    firstStop.flush(
+      {
+        error: {
+          code: 'connection-mismatch',
+          message: 'stale target',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await settle();
+    expect(element().querySelector('[role="status"]')?.textContent).toContain('stale target');
+
+    // Replacement updated to A #5; fresh click stops A #5 cleanly without touching B #3.
+    await setConnectedPeers([
+      ['Vehicle', 1],
+      ['A', 5],
+      ['B', 3],
+    ]);
+    stopButtonFor('A #5').click();
+    const validStop = peerRequest('stop');
+    expect(validStop.request.body).toEqual({
+      instance: 'x',
+      target: { peer: 'A', connection_id: 5, incarnation: 'boot5' },
+    });
+    validStop.flush({
+      ...TARGET,
+      peer: 'A',
+      connection_id: 5,
+      incarnation: 'boot5',
+      forced: false,
+    });
+    await settle();
+    expect(element().textContent).toContain('診断器を停止しました。');
+    http.verify();
+  });
 });

@@ -1683,4 +1683,193 @@ describe('<vsil-peer-controls>', () => {
       vi.useRealTimers();
     }
   });
+
+  it('allows Stop for a connected dynamically attached diagnostic and hides registered Start once stopped', async () => {
+    const front = fakeFront();
+    const controls = document.createElement('vsil-peer-controls');
+    const host = scope(front);
+    host.append(controls);
+    await settle();
+
+    const check = {
+      file: 'sim.yaml',
+      result: 'passed',
+      errors: 0,
+      warnings: 0,
+      notes: 0,
+      stop_at_ms: null,
+      participants: [
+        {
+          name: 'Vehicle',
+          status: 'ok',
+          enabled: true,
+          manual: false,
+          role: 'ecu',
+          variables: [],
+          control: null,
+          raw: { name: 'Vehicle', role: 'ecu', describe: true, command: ['/ecu/vehicle'] },
+        },
+      ],
+      networks: [],
+      findings: [],
+      scenario: null,
+      raw: {},
+    };
+
+    const setSession = (participants: readonly Record<string, unknown>[]) => {
+      front.cells.status.patch({
+        link: 'online',
+        run: 'running',
+        run_id: '1',
+        target: { instance: 'inst-1', run_id: '1' },
+      });
+      front.cells.session.set({
+        id: '1',
+        state: 'running',
+        launcher: {
+          running: true,
+          mode: 'cold',
+          processAlive: true,
+          exitCode: null,
+          signal: null,
+          silentSeconds: null,
+        },
+        participants,
+        check,
+        stopRequests: 0,
+        result: null,
+        lastCommand: null,
+        launcherState: { paused: false, paused_at_ns: null, time_epoch: 1, holding: false },
+      } as unknown as SessionView);
+    };
+
+    setSession([
+      {
+        name: 'Vehicle',
+        state: 'joined',
+        pid: 1,
+        manual: false,
+        required: true,
+        exitCode: null,
+        signal: null,
+        stopRequested: false,
+        failure: null,
+        message: null,
+        controlLink: { state: 'connected', variables: 1 },
+        omittedFields: [],
+        commandLine: null,
+        workingDirectory: null,
+        environment: {},
+      },
+      {
+        name: 'DiagA',
+        state: 'joined',
+        pid: 2,
+        manual: false,
+        required: true,
+        exitCode: null,
+        signal: null,
+        stopRequested: false,
+        failure: null,
+        message: null,
+        controlLink: { state: 'connected', variables: 1 },
+        omittedFields: [],
+        commandLine: null,
+        workingDirectory: null,
+        environment: {},
+      },
+    ]);
+    setLivePeers(front, [
+      {
+        name: 'Vehicle',
+        connected: true,
+        incarnation: 'veh-1',
+        connection_id: 1,
+        step0_eligible: false,
+        variables: [],
+      },
+      {
+        name: 'DiagA',
+        connected: true,
+        incarnation: 'diag-1',
+        connection_id: 2,
+        step0_eligible: false,
+        variables: [],
+      },
+    ]);
+
+    await settle();
+    const stopBtn = controls.querySelector<HTMLButtonElement>('li[data-peer="DiagA"] button');
+    expect(stopBtn).not.toBeNull();
+    expect(stopBtn?.dataset['action']).toBe('stop');
+    expect(stopBtn?.disabled).toBe(false);
+
+    // Once DiagA disconnects, <vsil-peer-controls> must not offer registered Start for it.
+    setSession([
+      {
+        name: 'Vehicle',
+        state: 'joined',
+        pid: 1,
+        manual: false,
+        required: true,
+        exitCode: null,
+        signal: null,
+        stopRequested: false,
+        failure: null,
+        message: null,
+        controlLink: { state: 'connected', variables: 1 },
+        omittedFields: [],
+        commandLine: null,
+        workingDirectory: null,
+        environment: {},
+      },
+      {
+        name: 'DiagA',
+        state: 'ended',
+        pid: 2,
+        manual: false,
+        required: true,
+        exitCode: 0,
+        signal: null,
+        stopRequested: true,
+        failure: null,
+        message: null,
+        controlLink: { state: 'disconnected', variables: 1 },
+        omittedFields: [],
+        commandLine: null,
+        workingDirectory: null,
+        environment: {},
+      },
+    ]);
+    setLivePeers(front, [
+      {
+        name: 'Vehicle',
+        connected: true,
+        incarnation: 'veh-1',
+        connection_id: 1,
+        step0_eligible: false,
+        variables: [],
+      },
+      { name: 'DiagA', connected: false, step0_eligible: false, variables: [] },
+    ]);
+
+    await settle();
+    expect(
+      controls.querySelector('li[data-peer="Vehicle"] button')?.getAttribute('data-action'),
+    ).toBe('stop');
+    expect(controls.querySelector('li[data-peer="DiagA"]')).toBeNull();
+
+    // Even when pinned via peer="DiagA", Start remains disabled while disconnected.
+    const pinned = document.createElement('vsil-peer-controls');
+    pinned.setAttribute('peer', 'DiagA');
+    host.append(pinned);
+    await settle();
+    const pinnedBtn = pinned.querySelector<HTMLButtonElement>('li[data-peer="DiagA"] button');
+    expect(pinnedBtn).not.toBeNull();
+    expect(pinnedBtn?.dataset['action']).toBe('none');
+    expect(pinnedBtn?.disabled).toBe(true);
+    expect(pinned.querySelector<HTMLSelectElement>('li[data-peer="DiagA"] select')?.disabled).toBe(
+      true,
+    );
+  });
 });

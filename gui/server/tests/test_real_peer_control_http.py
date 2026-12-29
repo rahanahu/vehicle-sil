@@ -1538,3 +1538,216 @@ def test_real_diagnostic_selection_on_running_vehicle(tmp_path: Path, monkeypatc
         assert (await c.post("api/stop-session", target | {"run_id": run["run_id"]}))[0] == 200
 
     run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
+
+
+def test_real_same_display_name_diagnostics_two_origins_edit_delete_and_stale_ops(tmp_path: Path) -> None:
+    """Two distinct peer origins added via the same relative symlink keep both saved versions,
+    survive source edit/deletion, reject stale attach/stop, and keep sibling/vehicle CAN + recording live."""
+    from conftest import until_async
+
+    if not LAUNCHER:
+        pytest.skip("requires a Control Server launcher")
+    ecu = Path(LAUNCHER).resolve().parents[2] / "tests/launch/vehicle_sil_launch_test_ecu"
+    if os.name == "nt":
+        ecu = ecu.with_suffix(".exe")
+    if not ecu.is_file():
+        pytest.skip("requires vehicle_sil_launch_test_ecu")
+
+    root = tmp_path / "configs"
+    origin_a = root / "origin-a"
+    origin_b = root / "origin-b"
+    origin_a.mkdir(parents=True)
+    origin_b.mkdir(parents=True)
+    command = json.dumps([str(ecu)])
+    (root / "simulation.yaml").write_text(
+        "vehicle_sil_simulation: 3\nnetworks:\n  - name: CAN0\n    kind: can\n"
+        f"participants:\n  - name: Vehicle\n    command: {command}\n",
+        encoding="utf-8",
+    )
+    (root / "Vehicle.behaviour").write_text(
+        "pid\ntalk CAN0\nhear-log CAN0 Vehicle.heard.log\nstep-variables\n", encoding="utf-8"
+    )
+    (origin_a / "DiagA.behaviour").write_text(
+        "pid\ntalk Port\nhear-log Port DiagA.heard.log\nstep-variables\n", encoding="utf-8"
+    )
+    (origin_b / "DiagB.behaviour").write_text(
+        "pid\ntalk Port\nhear-log Port DiagB.heard.log\nstep-variables\n", encoding="utf-8"
+    )
+    file_a = origin_a / "peer.yaml"
+    file_b = origin_b / "peer.yaml"
+    file_a.write_text(f"vehicle_sil_peer: 1\nname: DiagA\ncommand: {command}\n", encoding="utf-8")
+    file_b.write_text(f"vehicle_sil_peer: 1\nname: DiagB\ncommand: {command}\n", encoding="utf-8")
+    alias = root / "current.yaml"
+
+    def point_alias(target_file: Path) -> None:
+        alias.unlink(missing_ok=True)
+        try:
+            alias.symlink_to(target_file)
+        except OSError as exc:
+            pytest.skip(f"symlinks are unavailable in this environment: {exc}")
+
+    point_alias(file_a)
+
+    async def talk(c: Client) -> None:
+        st, run = await c.post("api/run", {"file": "simulation.yaml", "record": ["Vehicle.step_count"]})
+        assert st == 200, run
+        target = {"instance": run["instance"]}
+        prefix = f"api/runs/{run['run_id']}/peers/"
+
+        async def session_data() -> dict[str, Any]:
+            _, reply = await c.get("api/session")
+            assert reply["session"]["id"] == run["run_id"]
+            return reply["session"]
+
+        async def connected(names: set[str]) -> bool:
+            sess = await session_data()
+            return {p["name"] for p in sess["variables"]["peers"] if p["connected"]} == names
+
+        def heard_count(log_file: Path) -> int:
+            if not log_file.is_file():
+                return 0
+            return len([line for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()])
+
+        async def post(op: str, **fields: Any) -> dict[str, Any]:
+            st_op, result = await c.post(prefix + op, target | fields)
+            assert st_op == 200, (op, result)
+            assert result["run_id"] == run["run_id"] and result["instance"] == run["instance"]
+            return result
+
+        async def pid_and_connected(pid_file: Path, names: set[str]) -> bool:
+            return pid_file.is_file() and await connected(names)
+
+        async def heard_at_least(log_file: Path, minimum: int) -> bool:
+            return heard_count(log_file) >= minimum
+
+        async def both_heard_more(veh_before: int, diag_b_before: int) -> bool:
+            return (
+                heard_count(root / "Vehicle.heard.log") > veh_before
+                and heard_count(origin_b / "DiagB.heard.log") > diag_b_before
+            )
+
+        assert await until_async(lambda: pid_and_connected(root / "Vehicle.pid", {"Vehicle"}))
+        veh_target = (await c.targets(["Vehicle"]))["Vehicle"]
+        veh_pid = (root / "Vehicle.pid").read_bytes()
+        assert int(veh_pid) > 0
+
+        # 1. Attach DiagA via current.yaml -> origin-a/peer.yaml.
+        defs_1 = (await post("definitions"))["definitions"]
+        alias_a = next(d for d in defs_1 if d["file"] == alias.name and not d["saved"])
+        prep_a1 = await post("prepare", definition_id=alias_a["definition_id"], sha256=alias_a["sha256"])
+        assert prep_a1["peer"] == "DiagA" and prep_a1["ports"] == {"Port": ["CAN0"]}
+        join_a1 = await post("attach", selection_id=prep_a1["selection_id"], assignments={"Port": "CAN0"})
+        assert await until_async(lambda: pid_and_connected(origin_a / "DiagA.pid", {"Vehicle", "DiagA"}))
+        diag_a1 = {k: join_a1[k] for k in ("peer", "incarnation", "connection_id")}
+
+        # 2. Retarget current.yaml -> origin-b/peer.yaml and attach DiagB via the exact same display name.
+        point_alias(file_b)
+        defs_2 = (await post("definitions"))["definitions"]
+        assert any(d["file"] == alias.name and d["saved"] and d["peer"] == "DiagA" for d in defs_2)
+        alias_b = next(d for d in defs_2 if d["file"] == alias.name and not d["saved"])
+        assert alias_b["sha256"] != alias_a["sha256"]
+        prep_b1 = await post("prepare", definition_id=alias_b["definition_id"], sha256=alias_b["sha256"])
+        assert prep_b1["peer"] == "DiagB" and prep_b1["ports"] == {"Port": ["CAN0"]}
+        join_b1 = await post("attach", selection_id=prep_b1["selection_id"], assignments={"Port": "CAN0"})
+        assert await until_async(
+            lambda: pid_and_connected(origin_b / "DiagB.pid", {"Vehicle", "DiagA", "DiagB"})
+        )
+        diag_b1 = {k: join_b1[k] for k in ("peer", "incarnation", "connection_id")}
+        diag_b_pid = (origin_b / "DiagB.pid").read_bytes()
+        assert int(diag_b_pid) > 0
+
+        # Both saved definitions share identical display path `current.yaml`, distinct ids & peers.
+        defs_both = (await post("definitions"))["definitions"]
+        assert {(d["file"], d["saved"], d["peer"]) for d in defs_both} == {
+            (alias.name, True, "DiagA"),
+            (alias.name, True, "DiagB"),
+        }
+        saved_ids_before = {d["peer"]: (d["definition_id"], d["sha256"]) for d in defs_both}
+        assert len({d["definition_id"] for d in defs_both}) == 2
+
+        # 3. Edit origin-a/peer.yaml and delete origin-b/peer.yaml and current.yaml.
+        file_a.write_text(f"vehicle_sil_peer: 1\nname: EditedDiagA\ncommand: {command}\n", encoding="utf-8")
+        file_b.unlink()
+        alias.unlink()
+
+        defs_after_fs = (await post("definitions"))["definitions"]
+        assert {(d["file"], d["saved"], d["peer"]) for d in defs_after_fs} == {
+            (alias.name, True, "DiagA"),
+            (alias.name, True, "DiagB"),
+        }
+        assert {d["peer"]: (d["definition_id"], d["sha256"]) for d in defs_after_fs} == saved_ids_before
+        saved_a = next(d for d in defs_after_fs if d["peer"] == "DiagA")
+
+        # Confirm virtual CAN traffic is flowing before stopping DiagA.
+        veh_log = root / "Vehicle.heard.log"
+        diag_b_log = origin_b / "DiagB.heard.log"
+        assert await until_async(lambda: heard_at_least(veh_log, 2))
+        assert await until_async(lambda: heard_at_least(diag_b_log, 2))
+        veh_heard_before = heard_count(veh_log)
+        diag_b_heard_before = heard_count(diag_b_log)
+
+        # 4. Stop ONLY DiagA; DiagB and Vehicle stay connected and keep communicating.
+        await post("stop", target=diag_a1)
+        assert await until_async(lambda: connected({"Vehicle", "DiagB"}))
+        assert (await c.targets(["Vehicle"]))["Vehicle"] == veh_target
+        assert (root / "Vehicle.pid").read_bytes() == veh_pid
+        assert (await c.targets(["DiagB"]))["DiagB"] == {
+            "incarnation": diag_b1["incarnation"],
+            "connection_id": diag_b1["connection_id"],
+        }
+        assert (origin_b / "DiagB.pid").read_bytes() == diag_b_pid
+        assert await until_async(lambda: both_heard_more(veh_heard_before, diag_b_heard_before))
+
+        # 5. Stale selection_id attach is rejected (409 selection-stale) and fresh saved rejoin succeeds.
+        prep_stale = await post("prepare", definition_id=saved_a["definition_id"], sha256=saved_a["sha256"])
+        prep_fresh = await post("prepare", definition_id=saved_a["definition_id"], sha256=saved_a["sha256"])
+        assert prep_fresh["peer"] == "DiagA" and prep_fresh["selection_id"] != prep_stale["selection_id"]
+        st_stale_attach, err_stale_attach = await c.post(
+            prefix + "attach",
+            target | {"selection_id": prep_stale["selection_id"], "assignments": {"Port": "CAN0"}},
+        )
+        assert st_stale_attach == 409 and err_stale_attach["error"]["code"] == "selection-stale"
+        assert err_stale_attach["error"]["detail"]["mutated"] is False
+
+        join_a2 = await post("attach", selection_id=prep_fresh["selection_id"], assignments={"Port": "CAN0"})
+        assert await until_async(lambda: connected({"Vehicle", "DiagA", "DiagB"}))
+        diag_a2 = {k: join_a2[k] for k in ("peer", "incarnation", "connection_id")}
+        assert diag_a2["connection_id"] > diag_a1["connection_id"]
+        assert diag_a2["incarnation"] != diag_a1["incarnation"]
+
+        # 6. Stale stop targeting DiagA gen 1 must not affect DiagA gen 2; next valid stop succeeds.
+        st_stale_stop, err_stale_stop = await c.post(prefix + "stop", target | {"target": diag_a1})
+        assert st_stale_stop == 409 and err_stale_stop["error"]["code"] == "connection-mismatch"
+        assert err_stale_stop["error"]["detail"]["mutated"] is False
+        assert await connected({"Vehicle", "DiagA", "DiagB"})
+        assert (await c.targets(["DiagA"]))["DiagA"] == {
+            "incarnation": diag_a2["incarnation"],
+            "connection_id": diag_a2["connection_id"],
+        }
+
+        veh_heard_mid = heard_count(veh_log)
+        await post("stop", target=diag_a2)
+        assert await until_async(lambda: connected({"Vehicle", "DiagB"}))
+        assert await until_async(lambda: heard_at_least(veh_log, veh_heard_mid + 1))
+        assert (origin_b / "DiagB.pid").read_bytes() == diag_b_pid
+        assert (root / "Vehicle.pid").read_bytes() == veh_pid
+
+        # 7. Stop run cleanly and verify timeline recording spanned Vehicle, DiagB, and both DiagA generations.
+        assert (await c.post("api/stop-session", target | {"run_id": run["run_id"]}))[0] == 200
+        assert await until_async(lambda: session_data_ended(c, run["run_id"]))
+        st_tl, tl_body = await c.get(f"api/timeline/{run['run_id']}")
+        assert st_tl == 200, tl_body
+        series = tl_body.get("series") or []
+        assert any(
+            s.get("variable") == "Vehicle.step_count" and not s.get("gaps") and s.get("points")
+            for s in series
+        ), series
+        gens = tl_body.get("peer_generations") or []
+        assert [g["generation"] for g in gens if g.get("participant") == "DiagA"] == [1, 2], gens
+        assert [g["generation"] for g in gens if g.get("participant") == "DiagB"] == [1], gens
+
+    async def session_data_ended(c: Client, run_id: str) -> bool:
+        _, reply = await c.get("api/session")
+        return reply["session"]["id"] == run_id and reply["session"]["state"] == "ended"
+
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))

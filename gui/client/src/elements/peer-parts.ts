@@ -76,9 +76,11 @@ const UNCONTROLLABLE_LINK_STATES: ReadonlySet<string> = new Set([
 ]);
 
 function sessionMaps(session: SessionView | null | undefined): {
+  readonly hasCheck: boolean;
   readonly checkByName: ReadonlyMap<string, CheckParticipant>;
   readonly participantByName: ReadonlyMap<string, ParticipantView>;
 } {
+  const hasCheck = session?.check != null;
   const checkByName = new Map<string, CheckParticipant>();
   for (const cp of session?.check?.participants ?? []) {
     if (cp.name) checkByName.set(cp.name, cp);
@@ -87,7 +89,7 @@ function sessionMaps(session: SessionView | null | undefined): {
   for (const p of session?.participants ?? []) {
     participantByName.set(p.name, p);
   }
-  return { checkByName, participantByName };
+  return { hasCheck, checkByName, participantByName };
 }
 
 function isPeerControllable(
@@ -95,6 +97,7 @@ function isPeerControllable(
   peers: ReadonlyMap<string, VariablePeer>,
   checkByName: ReadonlyMap<string, CheckParticipant>,
   participantByName: ReadonlyMap<string, ParticipantView>,
+  hasCheck: boolean,
 ): boolean {
   if (name === 'SimulationController') return false;
   const part = participantByName.get(name);
@@ -105,6 +108,7 @@ function isPeerControllable(
     if (!cp || !isPositiveStandbyCheckParticipant(cp)) return false;
   }
   if (peers.get(name)?.connected === true) return true;
+  if (hasCheck && !cp) return false;
   if (part?.controlLink && UNCONTROLLABLE_LINK_STATES.has(part.controlLink.state)) {
     return false;
   }
@@ -129,6 +133,7 @@ function collectPeerNames(
   session: SessionView | null | undefined,
   checkByName: ReadonlyMap<string, CheckParticipant>,
   participantByName: ReadonlyMap<string, ParticipantView>,
+  hasCheck: boolean,
 ): string[] {
   if (filterPeer) return [filterPeer];
   const seen = new Set<string>();
@@ -136,7 +141,7 @@ function collectPeerNames(
   const add = (name: string | null | undefined) => {
     if (!name || seen.has(name)) return;
     const opState = opTracker.get(name);
-    const controllable = isPeerControllable(name, peers, checkByName, participantByName);
+    const controllable = isPeerControllable(name, peers, checkByName, participantByName, hasCheck);
     if (!controllable && !opState.busy && opState.problem === null) return;
     seen.add(name);
     out.push(name);
@@ -432,8 +437,10 @@ export class VsilPeerControlsElement extends Part {
       if (opTracker.isBusy(peerName)) return null;
       const peers = peerMap();
       const session = low?.session.session.get();
-      const { checkByName, participantByName } = sessionMaps(session);
-      if (!isPeerControllable(peerName, peers, checkByName, participantByName)) return null;
+      const { hasCheck, checkByName, participantByName } = sessionMaps(session);
+      if (!isPeerControllable(peerName, peers, checkByName, participantByName, hasCheck)) {
+        return null;
+      }
       const entry = peers.get(peerName);
       const launchingEvent = transientLaunching.get(peerName);
       if (entry?.connected) {
@@ -605,7 +612,7 @@ export class VsilPeerControlsElement extends Part {
       checkRunBoundary();
       const peers = peerMap();
       const session = low?.session.session.get();
-      const { checkByName, participantByName } = sessionMaps(session);
+      const { hasCheck, checkByName, participantByName } = sessionMaps(session);
       const names = collectPeerNames(
         filterPeer,
         opTracker,
@@ -613,6 +620,7 @@ export class VsilPeerControlsElement extends Part {
         session,
         checkByName,
         participantByName,
+        hasCheck,
       );
       const blocked = globalBlockReason();
 
@@ -637,7 +645,13 @@ export class VsilPeerControlsElement extends Part {
         const entry = peers.get(name);
         const connected = entry?.connected === true;
         const launchingBeforeLive = isLaunchingBeforeLive(name);
-        const controllable = isPeerControllable(name, peers, checkByName, participantByName);
+        const controllable = isPeerControllable(
+          name,
+          peers,
+          checkByName,
+          participantByName,
+          hasCheck,
+        );
         const opState = opTracker.get(name);
         const op = currentOpFor(name);
         const canAct = op !== null;

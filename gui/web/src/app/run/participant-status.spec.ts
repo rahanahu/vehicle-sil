@@ -2074,4 +2074,73 @@ describe('ParticipantStatus peer controls', () => {
       });
     }
   }
+
+  it('offers Stop while a dynamically attached diagnostic is connected and hides registered Start once stopped', async () => {
+    const check = makeCheck([makeCheckParticipant('Vehicle')]);
+    fixture.componentInstance.participants.set([
+      participant('Vehicle', { controlLink: link('connected', { variables: 2 }) }),
+      participant('DiagA', { controlLink: link('connected', { variables: 1 }) }),
+    ]);
+
+    await deliver(
+      makeHello(
+        '1',
+        [
+          { name: 'Vehicle', connected: true, incarnation: 'veh-1', connection_id: 1 },
+          { name: 'DiagA', connected: true, incarnation: 'diag-1', connection_id: 2 },
+        ],
+        { check },
+      ),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    expect(toggleButton('Vehicle')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('DiagA')?.getAttribute('data-action')).toBe('stop');
+
+    // Stopping DiagA succeeds and once disconnected, ParticipantStatus hides registered Start
+    // because unregistered diagnostics must rejoin through DiagnosticPeer with explicit bus mapping.
+    toggleButton('DiagA')!.click();
+    const stopReq = http.expectOne('api/runs/1/peers/stop');
+    expect(stopReq.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'DiagA', incarnation: 'diag-1', connection_id: 2 },
+    });
+    stopReq.flush({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'DiagA',
+      incarnation: 'diag-1',
+      connection_id: 2,
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    fixture.componentInstance.participants.set([
+      participant('Vehicle', { controlLink: link('connected', { variables: 2 }) }),
+      participant('DiagA', {
+        state: 'ended',
+        exitCode: 0,
+        stopRequested: true,
+        controlLink: link('disconnected'),
+      }),
+    ]);
+    await deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVarsPayload([
+        { name: 'Vehicle', connected: true, incarnation: 'veh-1', connection_id: 1 },
+        { name: 'DiagA', connected: false },
+      ]),
+    });
+
+    expect(toggleButton('Vehicle')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('DiagA')).toBeNull();
+    expect(modeSelect('DiagA')).toBeNull();
+
+    // Direct programmatic call must not send a registered peers/start for an unlisted diagnostic.
+    const comp = fixture.debugElement.query(By.directive(ParticipantStatus))
+      .componentInstance as unknown as { onTogglePeer(peer: string): void };
+    comp.onTogglePeer('DiagA');
+    http.verify();
+  });
 });
