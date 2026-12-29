@@ -460,7 +460,8 @@ bool RunControls::peer_start_available()
 {
     bool available = false;
     time_.look([&](const TimeFacts& facts) {
-        available = check_peer_start(facts).rejection == PeerStartRejection::None;
+        const auto rejection = check_peer_start(facts).rejection;
+        available = rejection == PeerStartRejection::None || rejection == PeerStartRejection::Busy;
     });
     return available;
 }

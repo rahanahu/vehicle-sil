@@ -299,6 +299,28 @@ class WriteResponse(ContractModel):
     operation_record: Annotated[OperationRecord | None, OmitOnly] = None
 
 
+class PeerDefinition(ContractModel):
+    file: NonEmptyStr
+    definition_id: NonEmptyStr
+    peer: NonEmptyStr | None
+    sha256: StampStr
+    saved: StrictBool
+
+
+class PeerDefinitionsResponse(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    definitions: list[PeerDefinition]
+
+
+class PeerPrepareResponse(ContractModel):
+    instance: NonEmptyStr
+    run_id: NonEmptyStr
+    peer: NonEmptyStr
+    selection_id: NonEmptyStr
+    ports: dict[NonEmptyStr, list[NonEmptyStr]]
+
+
 class PeerStartResponse(ContractModel):
     instance: NonEmptyStr
     run_id: NonEmptyStr

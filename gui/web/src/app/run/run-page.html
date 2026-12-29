@@ -1223,6 +1223,9 @@
                 [stays]="manualStays()"
                 [peerControls]="true"
               />
+              @if (running() && !session.result) {
+                <app-diagnostic-peer />
+              }
             </mat-card-content>
           </mat-card>
           @if (!session.result && session.findings.length > 0) {

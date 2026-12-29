@@ -54,6 +54,7 @@ import { cutShort, failureLine, resultTone } from './labels';
 import { launcherStderr } from './launcher-stderr';
 import { LogView } from './log-view';
 import { OutsideChoice, OutsideRows, connectText } from './outside-connect';
+import { DiagnosticPeer } from './diagnostic-peer';
 import { ParticipantStatus, countParticipantIssues } from './participant-status';
 import { RecordSignals } from './record-signals';
 import { RecordingPanel } from './recording-panel';
@@ -135,6 +136,7 @@ const ANCHOR_TABS: Readonly<Record<string, RunSubTab>> = {
     OutsideChoice,
     OutsideRows,
     ParticipantStatus,
+    DiagnosticPeer,
     RecordSignals,
     RecordingPanel,
     ResultPanel,

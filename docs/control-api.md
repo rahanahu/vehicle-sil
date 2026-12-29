@@ -546,6 +546,7 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 | `GetCanJ1939MessageDetail` | Reads the full reconstructed J1939 payload (1–1785 bytes when `complete`) and chronological constituent raw frames for canonical 1-based `first_seq` (with `evicted` / `partial_frames_evicted` reporting). | `get_can_j1939_message_detail()` | `j1939 --detail` (`timeline j1939 --detail` offline) | `viewer` |
 | `Write` | Writes variables. | `write()` (normal verified write), `low.submit_write()` (submit only), `low.submit_write_receipt()` (submit with immediate per-target intake receipt) | `set` | `operator` |
 | `ForgetPeer` | Removes a disconnected peer. | `forget_peer()` | `forget` | `operator` |
+| `PreparePeer` | Checks the selected definition with --describe and returns per-port choices and a single-use selection_id. StartPeer.local_definition must include that ID and all assignments. | — | — | GUI operator (local-peer-prepare-v1) |
 | `StartPeer` | Starts a defined standby or previously stopped peer mid-run with optional one-shot `initial_inputs` (advertised by `PingReply.features` containing `"peer-control-v1"`). | `start_peer()` | None | `operator` |
 | `StopPeer` | Stops one active peer bound by `WriteTarget` (`peer`, `connection_id`, optional `incarnation`) and returns once stopped (`forced` reports forced termination). | `stop_peer()`, `PeerHandle.stop()` | None | `operator` (`admin` if stopping the last live virtual ECU would end a time-locked run) |
 | `Pause` | Pauses immediately or schedules a pause at `at` (does not resume if already paused after start). | `sim.pause()` (immediate + real stop), `low.pause(at=...)` (acceptance / reservation) | `pause` (`--at-ms`, `--wait`) | `operator` |
@@ -554,6 +555,24 @@ The gRPC calls, the matching methods of the Python client (`Control`; `sim.` mar
 | `RunUntil` | Advances to the given time and stops (whether currently paused or running). | `sim.run_until()` (advances + verifies real stop) | `run-until` | `operator` |
 | `SetSpeed` | Changes the speed. | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | Stops the simulation. | `sim.stop()` | `stop` | `admin` |
+
+### Adding a local diagnostic on virtual CAN
+
+Use a Run-bound Ping as the designated GUI Operator. Require both local-peer-prepare-v1
+and local-peer-start-v1. Select a permitted peer file and confirm its canonical path and
+SHA-256 before PreparePeer. Preparation runs live description but reserves no bus or
+participant. Choose a bus for every port, even when there is only one choice. StartPeer
+takes the returned selection ID, explicit assignments, peer name, path and digest in
+its local definition. Leave the registered peer field empty. A new preparation for
+the same origin replaces the previous selection.
+
+After acceptance, select the saved origin in the same Run for each restart. The original
+file can change or disappear. Executable identity, working directory, port choices and
+occupancy are checked again. If the start response is lost, never automatically retry.
+The designated Operator can reconcile a previously submitted version using Ping's
+accepted_local_definitions receipts (see control.proto). A receipt identifies a saved
+definition, not a live connection. Stop only the currently observed incarnation and
+connection ID.
 
 Notes for `StartPeer` and `StopPeer` (see [Starting and replacing SIL ECUs mid-run](simulation-connect.md#starting-and-replacing-sil-ecus-mid-run) for the full external-CAN scope):
 

@@ -19,6 +19,7 @@ import logging
 import math
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,8 @@ from vehicle_sil_control.can_log import CanLogError
 from vehicle_sil_control.timeline import Timeline, TimelineError
 
 from . import control, process
-from ._local_peer import LocalPeerSelection, start_local_peer
+from ._local_peer import LocalPeers, LocalPeerSelection, start_local_peer
+from .contracts.requests import PeerDefinitionsRequest
 from .allowed import Facts, RunFacts, allowed as allowed_of, allowed_start
 from .can_export import (
     CanExportStore,
@@ -184,6 +186,7 @@ class RunManager:
         self.instance = instance
         self.launcher = launcher
         self._configs = configs
+        self._local_peers: weakref.WeakKeyDictionary[Run, LocalPeers] = weakref.WeakKeyDictionary()
         self._initial_file = initial_file
         self._stop_timeout_s = stop_timeout_s
         self._check_timeout_s = check_timeout_s
@@ -1890,6 +1893,13 @@ class RunManager:
                     {"mutated": False, "peer": req.peer, "name": var_name},
                 )
         return resolved
+
+    async def local_peer(
+        self, run_id: str, req: PeerDefinitionsRequest, *, is_disconnected: Callable[[], bool] = lambda: False,
+    ) -> dict:
+        run, source = self._resolve_peer_control_run(run_id, req.instance, "start_peer")
+        choices = self._local_peers.setdefault(run, LocalPeers())
+        return await choices.handle(self, run, source, self._configs, run_id, req, is_disconnected)
 
     async def start_peer(
         self, run_id: str, req: PeerStartRequest, *, local: LocalPeerSelection | None = None,

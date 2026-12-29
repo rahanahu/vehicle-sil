@@ -22,6 +22,8 @@ from . import client_files, control, timelines
 from .can_codec import CanCodecService, MAX_CODEC_BODY, MAX_DECODE_BATCH_BODY
 from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits, parse_can_decode_param
+from .contracts.requests import PeerAttachRequest, PeerDefinitionsRequest, PeerPrepareRequest
+from .contracts.responses import PeerDefinitionsResponse, PeerPrepareResponse
 from .config_service import CHECK_TIMEOUT_S, MAX_BODY, MAX_TEXT_BODY, CheckRunner, ConfigService
 from .contracts import (AppResponse, CanBucketsResponse, CanCodecDecodeBatchRequest,
                         CanCodecDecodeBatchResponse, CanCodecDecodeJ1939Request, CanCodecDecodeRawRequest,
@@ -282,6 +284,21 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "(`detail.mutated: false`). All structured `4xx`/`5xx` handler errors include "
                   "`StepAndReadErrorDetail` with mandatory `mutated`."
               )),
+    RouteSpec("POST", "/api/runs/{run_id}/peers/definitions", "post_run_peer_definitions", "definitionsRunPeer",
+              "List selectable peer files and saved origins on a supported run without executing them",
+              tags=("control",), path_params=("run_id",),
+              request_model=PeerDefinitionsRequest, response_model=PeerDefinitionsResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 502, 503, 504)),
+    RouteSpec("POST", "/api/runs/{run_id}/peers/prepare", "post_run_peer_prepare", "prepareRunPeer",
+              "Describe the selected peer without joining or reserving a bus",
+              tags=("control",), path_params=("run_id",),
+              request_model=PeerPrepareRequest, response_model=PeerPrepareResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 502, 503, 504)),
+    RouteSpec("POST", "/api/runs/{run_id}/peers/attach", "post_run_peer_attach", "attachRunPeer",
+              "Start one prepared diagnostic with an explicit bus for each port",
+              tags=("control",), path_params=("run_id",),
+              request_model=PeerAttachRequest, response_model=PeerStartResponse,
+              error_statuses=(400, 401, 403, 404, 409, 413, 415, 502, 503, 504)),
     RouteSpec("POST", "/api/runs/{run_id}/peers/start", "post_run_peer_start", "startRunPeer",
               "Start or restart an individual participant in the running simulation",
               tags=("control",), path_params=("run_id",),
@@ -927,6 +944,46 @@ class GuiServer:
             request.match_info["run_id"], req, is_disconnected=_is_disconnected
         )
         return web.Response(text=encode(payload), content_type="application/json")
+
+    async def _local_peer_response(self, request: web.Request, req: PeerDefinitionsRequest) -> web.Response:
+        def disconnected() -> bool:
+            transport = request.transport
+            return transport is None or transport.is_closing()
+
+        # aiohttp keeps handlers alive on disconnect. Limit cancellation to this operation,
+        # including an outstanding gRPC future, without cancelling unrelated run services.
+        operation = asyncio.create_task(self.runs.local_peer(
+            request.match_info["run_id"], req, is_disconnected=disconnected,
+        ))
+        try:
+            while not operation.done():
+                if disconnected():
+                    operation.cancel()
+                    break
+                await asyncio.wait({operation}, timeout=0.05)
+            return web.json_response(await operation)
+        finally:
+            if not operation.done():
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
+
+    async def post_run_peer_definitions(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(request, PeerDefinitionsRequest, endpoint="api/runs/{run_id}/peers/definitions",
+                                        max_size=_ROUTE_MAX_BODY["post_run_peer_definitions"])
+        return await self._local_peer_response(request, req)
+
+    async def post_run_peer_prepare(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(request, PeerPrepareRequest, endpoint="api/runs/{run_id}/peers/prepare",
+                                        max_size=_ROUTE_MAX_BODY["post_run_peer_prepare"])
+        return await self._local_peer_response(request, req)
+
+    async def post_run_peer_attach(self, request: web.Request) -> web.Response:
+        self.runs.not_closing()
+        req, _ = await self._body_model(request, PeerAttachRequest, endpoint="api/runs/{run_id}/peers/attach",
+                                        max_size=_ROUTE_MAX_BODY["post_run_peer_attach"])
+        return await self._local_peer_response(request, req)
 
     async def post_run_peer_start(self, request: web.Request) -> web.Response:
         self.runs.not_closing()

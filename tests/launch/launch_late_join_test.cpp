@@ -535,6 +535,16 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             const auto attach = [&](std::int64_t query_id) {
                 const auto heard = int_value_of(*h, "B", "heard_frames");
                 start.initial_inputs = {control::Write{"query_id", query_id}};
+                launch::PeerPreparation choices;
+                auto& approved = *start.approved_definition;
+                const auto prepared = endpoint.ops->prepare_peer(
+                    approved.resolved_path, approved.sha256, !first_steps.empty(),
+                    {.deadline = std::chrono::steady_clock::now() + scaled_timeout(30s)}, choices);
+                require(prepared.status == launch::PeerControlStatus::Ok && prepared.peer == "Diag" &&
+                            choices.ports.size() == 1 && choices.ports.front().executable_port == "Port" &&
+                            choices.ports.front().candidate_buses == std::vector<std::string>{"CAN0"},
+                        "diagnostic discovery must include the forced bus: " + prepared.message);
+                approved.selection_id = choices.selection_id;
                 const auto join_result = submit();
                 require(join_result.status == launch::PeerControlStatus::Ok, "failed to attach diagnostic: " + join_result.message);
                 eventually([&] {
@@ -579,6 +589,8 @@ void standby_late_join_initial_individual_restart_and_fixed_config_rejection(con
             const auto changed = sync_peer_start(dctx.controls, prepare());
             require(changed.decision && changed.decision->rejection == runner::PeerStartRejection::RevalidationFailed,
                     "stale preparation must not replace an accepted definition");
+            require(submit().reason == "selection-stale", "consumed selection must not restart a diagnostic");
+            start.approved_definition->selection_id.clear();
             start.approved_definition->sha256 = *req.expected_peer_sha256;
             require(submit().reason == "peer-version-mismatch", "replacement definition must be refused");
             start.approved_definition->sha256 = launch::detail::sha256_hex(yaml);

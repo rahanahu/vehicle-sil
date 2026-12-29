@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -637,7 +638,14 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
     // 6. Live --describe of the single target only (never saved descriptions).
     const DescribeSource describe =
         options.describe ? options.describe : describe_by_running(request.describe_timeout, default_base);
-    SingleDescribeOutcome described = describe_single_participant(active_candidate, default_base, describe);
+    SingleDescribeOutcome described = describe_approved_peer(
+        active_candidate, default_base, describe,
+        [&](const std::filesystem::path& executable, const ExecutableIdentity& identity) {
+            return (!request.may_describe || request.may_describe()) &&
+                   (!request.expected_selection ||
+                    (same_launch_executable_path(executable, process::path_from_utf8(request.expected_selection->executable_path)) &&
+                     identity == request.expected_selection->executable_identity));
+        });
     for (Finding& f : described.findings)
     {
         findings.push_back(std::move(f));
@@ -667,7 +675,8 @@ IndividualStartPreparation prepare_start(const IndividualStartRequest& request, 
         findings.push_back(std::move(f));
     }
 
-    if (eval.status == IndividualStartStatus::SelectionRequired)
+    if (eval.status == IndividualStartStatus::SelectionRequired ||
+        (request.request_choices && eval.status == IndividualStartStatus::Ready))
     {
         config::sort_findings(findings);
         SelectionPrerequisite prereq;
@@ -901,6 +910,18 @@ IndividualRevalidationResult revalidate_prepared_individual_start(const Prepared
         {
             const auto& origin = *prepared.unregistered_origin;
             cfg_target.unregistered_resolved_path = origin.resolved_path;
+            if (prepared.verify_origin_file)
+            {
+                std::string problem;
+                const auto read = peer_files_in_directory(std::filesystem::path{});
+                const auto doc = read(origin.resolved_path, problem);
+                if (!doc || canonical_inputs_path(doc->resolved_path) != origin.resolved_path ||
+                    sha256_hex(doc->text) != origin.sha256)
+                {
+                    add_error(out.findings, "peer-version-mismatch", "the selected peer file changed before launch");
+                    return fail();
+                }
+            }
             // Another Start may have fixed this path while we were describing the executable.
             // The name-based eligibility check alone cannot detect a rename or a new revision.
             for (const auto& fixed : ctx.unregistered_history)
@@ -1028,7 +1049,7 @@ IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartReque
         {
             add_error(findings, "run-changed", "adding a peer definition requires an active Run and its bus table");
         }
-        else
+        else if (!request.request_choices)
         {
             const auto& buses = request.run_config->networks;
             const auto selects_can = [&](const config::detail::BusAssignment& assignment) {
@@ -1053,6 +1074,13 @@ IndividualStartPreparation prepare_mid_run_individual_start(IndividualStartReque
     auto result = prepare_start(request, options, /*mid_run=*/true);
     if (result.ready() && !result.prepared->is_registered)
     {
+        if (request.expected_selection &&
+            !std::ranges::is_permutation(result.resolved_assignments, request.explicit_assignments))
+        {
+            std::vector<Finding> findings;
+            add_error(findings, "selection-stale", "the live ports changed; choose a bus for every port again");
+            return finish_rejected(std::move(findings));
+        }
         // Runner commits this obligation only after the new process has joined. Keep the
         // standalone source definition and the vehicle's batch membership unchanged.
         result.prepared->effective_participant.required = true;
@@ -1545,8 +1573,55 @@ public:
         return lease && lease.controls->peer_start_available() && !state_->is_detached();
     }
 
+    [[nodiscard]] std::vector<std::string> accepted_local_definitions() const
+    {
+        std::vector<std::string> receipts;
+        if (occupants_)
+        {
+            for (const auto& origin : occupants_->origins())
+            {
+                if (origin.definition)
+                {
+                    receipts.push_back(sha256_hex(origin.resolved_path + "\n" + origin.sha256));
+                }
+            }
+        }
+        return receipts;
+    }
+
+    PeerControlStartOutcome prepare_peer(const std::string& path, const std::string& sha256, bool saved,
+                                          const PeerControlCallContext& ctx, PeerPreparation& choices) override
+    {
+        choices = {};
+        return evaluate({}, {}, PeerControlStartRequest::ApprovedDefinition{path, sha256, {}, true},
+                        ctx, &choices, saved);
+    }
+
     PeerControlStartOutcome start_peer(const PeerControlStartRequest& request,
                                        const PeerControlCallContext& ctx) override
+    {
+        return evaluate(request.peer, request.initial_inputs, request.approved_definition, ctx, nullptr, false);
+    }
+
+private:
+    struct Selection
+    {
+        SelectionPrerequisite expected;
+        PeerPreparation choices;
+        bool saved;
+    };
+    // One outstanding selection per origin. No controls lease or lock across discovery.
+    std::mutex selections_mutex_;
+    std::map<std::string, Selection> selections_;
+    std::uint64_t next_selection_ = 0;
+    const std::string selection_scope_ = [] {
+        std::random_device random;
+        return std::to_string(random()) + "/" + std::to_string(random()) + "/";
+    }();
+
+    PeerControlStartOutcome evaluate(const std::string& peer, const std::vector<control::Write>& initial_inputs,
+                                     const std::optional<PeerControlStartRequest::ApprovedDefinition>& definition,
+                                     const PeerControlCallContext& ctx, PeerPreparation* choices, bool saved)
     {
         const auto cancelled = []() {
             return PeerControlStartOutcome{PeerControlStatus::Cancelled, {}, "peer start was cancelled", {}, 0, {}};
@@ -1646,17 +1721,64 @@ public:
         prep_req.has_external_registry = context_->has_external_registry;
         prep_req.has_faults = context_->has_faults;
         std::vector<config::detail::UnregisteredPeerOrigin> origins;
-        if (request.approved_definition)
+        if (definition)
         {
-            const auto& approved = *request.approved_definition;
+            const auto& approved = *definition;
             prep_req.authorized = approved.authorized;
-            if (request.peer.empty() || approved.resolved_path.empty() || approved.sha256.empty())
+            if ((!choices && peer.empty()) || approved.resolved_path.empty() || approved.sha256.empty())
             {
                 return refused("peer-version-mismatch", "an approved peer name, path and version are required");
             }
             origins = occupants_->origins();
             prep_req.unregistered_history = origins;
-            prep_req.expected_peer_name = request.peer;
+            if (!choices)
+            {
+                prep_req.expected_peer_name = peer;
+            }
+            prep_req.request_choices = choices != nullptr;
+            if (choices || !approved.selection_id.empty())
+            {
+                if (!approved.authorized || !local_peer_start_available())
+                {
+                    return refused("not-authorized", "this run cannot accept a local definition");
+                }
+                if (!choices)
+                {
+                    const std::lock_guard lock(selections_mutex_);
+                    auto it = selections_.find(approved.resolved_path);
+                    if (it == selections_.end() || it->second.choices.selection_id != approved.selection_id)
+                    {
+                        return refused("selection-stale", "prepare this definition again");
+                    }
+                    Selection selection = std::move(it->second);
+                    selections_.erase(it);
+                    saved = selection.saved;
+                    prep_req.expected_selection = std::move(selection.expected);
+                    const auto& ports = selection.choices.ports;
+                    if (approved.assignments.size() != ports.size() ||
+                        !std::ranges::all_of(ports, [&](const auto& port) {
+                            return std::ranges::any_of(approved.assignments, [&](const auto& assignment) {
+                                return port.executable_port == assignment.executable_port &&
+                                       std::ranges::find(port.candidate_buses, assignment.simulation_bus) !=
+                                           port.candidate_buses.end();
+                            });
+                        }))
+                    {
+                        return refused("bus-selection-required", "choose a listed bus for every port");
+                    }
+                }
+                const bool fixed = std::ranges::any_of(origins, [&](const auto& origin) {
+                    return origin.resolved_path == approved.resolved_path && origin.definition.has_value();
+                });
+                if (saved != fixed)
+                {
+                    return refused("peer-version-mismatch", "select the original definition for this run");
+                }
+                prep_req.may_describe = [&] {
+                    return !ctx.cancelled() && std::chrono::steady_clock::now() < ctx.deadline &&
+                           local_peer_start_available();
+                };
+            }
             prep_req.unregistered_peer_path = approved.resolved_path;
             prep_req.expected_peer_resolved_path = approved.resolved_path;
             prep_req.expected_peer_sha256 = approved.sha256;
@@ -1664,10 +1786,10 @@ public:
         }
         else
         {
-            prep_req.registered_name = request.peer;
+            prep_req.registered_name = peer;
         }
-        prep_req.initial_inputs = request.initial_inputs;
-        prep_req.sample_every_step = should_sample_every_step_for_peer(*context_, request.peer);
+        prep_req.initial_inputs = initial_inputs;
+        prep_req.sample_every_step = should_sample_every_step_for_peer(*context_, peer);
         prep_req.strict = context_->strict;
         prep_req.describe_timeout =
             std::min(context_->describe_timeout, std::max(remaining, std::chrono::milliseconds(1)));
@@ -1689,7 +1811,87 @@ public:
             return timed_out();
         }
 
-        if (!prep.ready())
+        if (choices && prep.selection_prerequisite)
+        {
+            {
+                auto lease = state_->acquire_controls();
+                if (!lease)
+                {
+                    return refused("not-running", "the simulation is no longer active");
+                }
+                if (lease.controls->stops().requested() || lease.controls->phase() != runner::Phase::Running)
+                {
+                    return refused("not-running", "the simulation is not running or a global stop has been requested");
+                }
+                if (const auto wr = lease.controls->write_refusal())
+                {
+                    return refused(wr->reason.empty() ? std::string("scenario-running") : wr->reason, wr->message);
+                }
+                if (const auto ended = lease.controls->time().ended_refusal("start_peer"))
+                {
+                    return refused("not-running", ended->message);
+                }
+                runner::ControlStage control_stage = runner::ControlStage::Detached;
+                bool control_stop_requested = false;
+                bool post_scenario_running = false;
+                lease.controls->time().look([&](const runner::TimeFacts& facts) {
+                    control_stage = facts.situation.stage;
+                    control_stop_requested = facts.situation.stop_requested;
+                    post_scenario_running = (facts.situation.scenario && !facts.situation.handed_over) ||
+                                            facts.situation.dynamic_scenario_running;
+                });
+                if (control_stop_requested || control_stage != runner::ControlStage::Attached)
+                {
+                    return refused("not-running", "the simulation is not running or a global stop has been requested");
+                }
+                if (post_scenario_running)
+                {
+                    return refused("scenario-running",
+                                   "cannot start an individual participant while a scenario is running");
+                }
+                if (lease.controls->peer_op_busy())
+                {
+                    return refused("peer-op-busy", "another individual peer operation is already in progress");
+                }
+            }
+            if (!local_peer_start_available())
+            {
+                return refused("not-running", "the selected run cannot accept a peer");
+            }
+            const auto& buses = context_->run_fixed_config.networks;
+            for (const auto& assignment : prep.resolved_assignments)
+            {
+                const auto bus = std::ranges::find(buses, assignment.simulation_bus, &config::NetworkConfig::name);
+                if (bus == buses.end() || bus->kind != NetworkKind::Can || !bus->valid)
+                {
+                    return refused("no-compatible-bus", "only virtual CAN ports are supported");
+                }
+                choices->ports.push_back({assignment.executable_port, NetworkKind::Can, {assignment.simulation_bus}});
+            }
+            for (auto& port : prep.pending_choices)
+            {
+                if (port.kind != NetworkKind::Can)
+                {
+                    return refused("no-compatible-bus", "only virtual CAN ports are supported");
+                }
+                choices->ports.push_back(std::move(port));
+            }
+            if (choices->ports.empty())
+            {
+                return refused("no-compatible-bus", "a diagnostic requires a CAN port");
+            }
+            const auto& expected = *prep.selection_prerequisite;
+            const std::lock_guard lock(selections_mutex_);
+            if (selections_.size() >= 64 && !selections_.contains(expected.peer_resolved_path))
+            {
+                selections_.erase(selections_.begin());
+            }
+            choices->selection_id = sha256_hex(selection_scope_ + std::to_string(++next_selection_));
+            selections_.insert_or_assign(expected.peer_resolved_path, Selection{expected, *choices, saved});
+            return {PeerControlStatus::Ok, {}, {}, expected.target_name, 0, {}};
+        }
+
+        if (choices || !prep.ready())
         {
             const char* fallback_code =
                 prep.status == config::detail::IndividualStartStatus::SelectionRequired ? "selection-required"
@@ -1698,8 +1900,8 @@ public:
             const std::string msg = first_finding_message(
                 prep.findings, context_->strict,
                 prep.status == config::detail::IndividualStartStatus::SelectionRequired
-                    ? std::string("mid-run start requires explicit bus selection for peer '") + request.peer + "'"
-                    : std::string("mid-run start rejected for peer '") + request.peer + "'");
+                    ? std::string("mid-run start requires explicit bus selection for peer '") + peer + "'"
+                    : std::string("mid-run start rejected for peer '") + peer + "'");
             if (is_invalid_argument_finding_code(code))
             {
                 return PeerControlStartOutcome{PeerControlStatus::InvalidArgument, {}, msg, {}, 0, {}};
@@ -1716,13 +1918,16 @@ public:
         // The returned spans borrow both snapshots until revalidation completes,
         // even if the initiating call has already timed out.
         auto held_occupants = std::make_shared<std::vector<config::detail::ActiveOccupant>>();
-        auto held_origins = request.approved_definition
+        auto held_origins = definition
                                 ? std::make_shared<std::vector<config::detail::UnregisteredPeerOrigin>>()
                                 : nullptr;
         auto state_ptr = state_;
         auto ctx_ptr = context_;
         auto occ_table = occupants_;
-        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants, held_origins]() -> IndividualRevalidationContext {
+        const auto abandoned = std::make_shared<std::atomic<bool>>(false);
+        const bool selected = definition && !definition->selection_id.empty();
+        auto context_provider = [state_ptr, ctx_ptr, occ_table, held_occupants, held_origins,
+                                 abandoned, selected, deadline = ctx.deadline]() -> IndividualRevalidationContext {
             *held_occupants = flatten_occupant_slots(occ_table->snapshot_slots());
             IndividualRevalidationContext rctx;
             if (held_origins)
@@ -1749,6 +1954,10 @@ public:
             {
                 rctx.run_stopping = true;
             }
+            if (selected && (abandoned->load() || std::chrono::steady_clock::now() >= deadline))
+            {
+                rctx.run_stopping = true;
+            }
             rctx.has_fixed_scenario = ctx_ptr->has_fixed_scenario;
             rctx.has_external_registry = ctx_ptr->has_external_registry;
             rctx.has_faults = ctx_ptr->has_faults;
@@ -1771,6 +1980,10 @@ public:
             op->signal->cv.notify_all();
         };
 
+        if (selected && !saved)
+        {
+            prep.prepared->verify_origin_file = true;
+        }
         runner::PeerStartRequest runner_req = make_mid_run_peer_start_request(
             std::move(*prep.prepared), std::move(context_provider), {}, std::move(on_complete));
 
@@ -1800,6 +2013,7 @@ public:
         {
             if (ctx.cancelled())
             {
+                abandoned->store(true);
                 return cancelled();
             }
             if (op->signal->woken_by_detach || state_->is_detached())
@@ -1817,6 +2031,8 @@ public:
         return map_start_outcome(op->outcome, context_->strict);
     }
 
+
+public:
     PeerControlStopOutcome stop_peer(const PeerControlStopRequest& request,
                                      const PeerControlCallContext& ctx) override
     {
@@ -1911,6 +2127,12 @@ private:
 };
 
 } // namespace
+
+std::vector<std::string> accepted_local_definitions(const PeerControlOps& ops)
+{
+    const auto* launch = dynamic_cast<const LaunchPeerControlOps*>(&ops);
+    return launch ? launch->accepted_local_definitions() : std::vector<std::string>{};
+}
 
 bool local_peer_start_available(const PeerControlOps& ops)
 {

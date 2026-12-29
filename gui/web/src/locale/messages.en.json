@@ -4773,6 +4773,58 @@
     "3759965007855499397": {
       "source": "Run",
       "target": "Run"
+    },
+    "5395634622327993811": {
+      "source": " 診断器の追加可否を確認\n",
+      "target": "Check whether a diagnostic can join"
+    },
+    "455601492214762352": {
+      "source": " この診断器を停止 ",
+      "target": "Stop this diagnostic"
+    },
+    "7735905992931527760": {
+      "source": "選択できる診断器の定義がありません。",
+      "target": "No diagnostic definitions are available."
+    },
+    "3393631405341425409": {
+      "source": "診断器の定義",
+      "target": "Diagnostic definition"
+    },
+    "1000268023581529556": {
+      "source": "定義を選択",
+      "target": "Select a definition"
+    },
+    "2376793833172611830": {
+      "source": "（この実行の保存版）",
+      "target": "(saved for this run)"
+    },
+    "5571820111358015622": {
+      "source": " 定義を確認（--describe を実行） ",
+      "target": "Check definition (run --describe)"
+    },
+    "7631846054684440968": {
+      "source": "仮想 CAN を選択",
+      "target": "Select a virtual CAN bus"
+    },
+    "2944746208404568435": {
+      "source": " 診断器を追加 ",
+      "target": "Add diagnostic"
+    },
+    "2561230795473378596": {
+      "source": "応答を待っています。",
+      "target": "Waiting for a reply."
+    },
+    "6249755375878126724": {
+      "source": " 選択を解除 ",
+      "target": "Clear selection"
+    },
+    "7660051051652322896": {
+      "source": "診断器を追加しました。",
+      "target": "Diagnostic added."
+    },
+    "3690095542545738924": {
+      "source": "診断器を停止しました。",
+      "target": "Diagnostic stopped."
     }
   }
 }

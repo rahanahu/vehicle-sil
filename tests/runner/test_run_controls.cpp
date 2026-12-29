@@ -2522,7 +2522,15 @@ TEST_CASE(run_controls_scenario_and_individual_peer_ops_are_mutually_exclusive_w
             PeerStartRequest breq;
             breq.participant = "Standby";
             CHECK(controls.request_peer_start(std::move(breq)).accepted_for_watch);
+            CHECK(controls.peer_op_busy());
+            // Run-level discovery stays eligible while admission still rejects concurrent starts as Busy.
+            CHECK(controls.peer_start_available());
+            PeerStartRequest concurrent_req;
+            concurrent_req.participant = "Standby";
+            const PeerStartIntake concurrent = controls.request_peer_start(std::move(concurrent_req));
+            CHECK(!concurrent.accepted_for_watch && concurrent.rejection == PeerStartRejection::Busy);
             CHECK(RunControlsAccess::take_pending_peer_start(controls).has_value());
+            CHECK(controls.peer_start_available());
 
             const Command busy = controls.submit_dynamic_scenario(dreq, "api");
             CHECK(!busy.accepted && busy.reason == reason::kScenarioBusy);

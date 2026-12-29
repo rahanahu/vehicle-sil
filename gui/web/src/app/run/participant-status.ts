@@ -140,6 +140,7 @@ function isControllableParticipant(
   p: ParticipantView,
   checkByName: ReadonlyMap<string, CheckParticipant>,
   livePeerNames: ReadonlySet<string>,
+  hasCheck: boolean,
 ): boolean {
   if (p.manual || p.name === 'SimulationController') return false;
   const cp = checkByName.get(p.name);
@@ -148,6 +149,7 @@ function isControllableParticipant(
     if (!cp || !isPositiveStandbyCheckParticipant(cp)) return false;
   }
   if (livePeerNames.has(p.name)) return true;
+  if (hasCheck && !cp) return false;
   if (p.controlLink && UNCONTROLLABLE_LINK_STATES.has(p.controlLink.state)) return false;
   return true;
 }
@@ -703,8 +705,9 @@ export class ParticipantStatus implements OnInit {
     if (!this.low) return false;
     const part = this.liveParticipantOf(peer);
     if (!part) return false;
+    const check = this.low.session.session.get()?.check ?? null;
     const checkByName = new Map<string, CheckParticipant>();
-    for (const cp of this.low.session.session.get()?.check?.participants ?? []) {
+    for (const cp of check?.participants ?? []) {
       if (cp.name) checkByName.set(cp.name, cp);
     }
     const livePeerNames = new Set(
@@ -713,7 +716,7 @@ export class ParticipantStatus implements OnInit {
         .peers.filter((entry) => entry.connected)
         .map((entry) => entry.name),
     );
-    return isControllableParticipant(part, checkByName, livePeerNames);
+    return isControllableParticipant(part, checkByName, livePeerNames, check !== null);
   }
 
   private peerActionContextValue(peer: string): string {
@@ -827,6 +830,7 @@ export class ParticipantStatus implements OnInit {
     p: ParticipantView,
     checkByName: ReadonlyMap<string, CheckParticipant>,
     livePeerNames: ReadonlySet<string>,
+    hasCheck: boolean,
     blocked: { code: string; text: string } | null,
   ): PeerRowControl | null {
     if (
@@ -840,7 +844,7 @@ export class ParticipantStatus implements OnInit {
     if (this.ended() || this.launcherGone()) return null;
 
     const opState = this.opTracker.get(p.name);
-    const controllable = isControllableParticipant(p, checkByName, livePeerNames);
+    const controllable = isControllableParticipant(p, checkByName, livePeerNames, hasCheck);
     if (!controllable && !opState.busy && opState.problem === null) return null;
 
     const connected = this.ecuVariables.peerConnected(p.name);
@@ -928,9 +932,10 @@ export class ParticipantStatus implements OnInit {
     const livePeerNames = new Set(
       livePeers.filter((peer) => peer.connected).map((peer) => peer.name),
     );
+    const check = controlsActive ? (this.sessionView()?.check ?? null) : null;
     const checkByName = new Map<string, CheckParticipant>();
     if (controlsActive) {
-      for (const cp of this.sessionView()?.check?.participants ?? []) {
+      for (const cp of check?.participants ?? []) {
         if (cp.name) checkByName.set(cp.name, cp);
       }
     }
@@ -998,7 +1003,7 @@ export class ParticipantStatus implements OnInit {
         failure: decided ? (p.failure ? failureReasonLabel(p.failure) : null) : null,
         failureRaw: decided ? [p.failure, p.message].filter(Boolean).join(': ') : null,
         controlLink,
-        control: this.buildPeerControl(p, checkByName, livePeerNames, blocked),
+        control: this.buildPeerControl(p, checkByName, livePeerNames, check !== null, blocked),
         command:
           waiting && !this.ended() && p.commandLine !== null
             ? {

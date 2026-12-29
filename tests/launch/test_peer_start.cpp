@@ -1986,6 +1986,33 @@ TEST_CASE(peer_start_mid_run_diagnostic_binds_approval_bus_and_run_fixed_origin)
     CHECK(start.before_spawn().ok);
     CHECK_EQ(spy.calls, std::size_t{1});
 
+    // A new port reported on the second --describe must not silently take a forced bus.
+    {
+        auto two_buses = vehicle;
+        two_buses.networks.push_back(NetworkConfig{"Second", NetworkKind::Can, 3, true, std::nullopt, {}});
+        auto select = req;
+        select.run_config = &two_buses;
+        select.request_choices = true;
+        select.explicit_assignments.clear();
+        auto discovery = prepare_mid_run_individual_start(select);
+        CHECK(discovery.selection_prerequisite.has_value());
+        CHECK(discovery.pending_choices.size() == 1 && discovery.pending_choices.front().candidate_buses.size() == 2);
+        const auto one = make_can_ecu_json("Diag", 10, "CAN0", std::nullopt, true, false, true, true);
+        auto two = one;
+        two.insert(two.find("\"networks\":[") + std::string("\"networks\":[").size(),
+                   R"({"name":"Extra","kind":"can","use":"raw","nodes":[]},)");
+        write_text(dir / "desc.json", two);
+        auto changed = req;
+        changed.run_config = &two_buses;
+        changed.expected_selection = discovery.selection_prerequisite;
+        const auto refused = prepare_mid_run_individual_start(changed);
+        CHECK(has_code(refused.findings, "selection-stale", Severity::Error));
+        changed.expected_selection.reset();
+        const auto automatic = prepare_mid_run_individual_start(changed);
+        CHECK(automatic.ready() && automatic.resolved_assignments.size() == 2);
+        write_text(dir / "desc.json", one);
+    }
+
     // Restarting the original standalone peer already carries the Run's approved definition.
     req.expected_peer_resolved_path.reset();
     req.expected_peer_sha256.reset();
@@ -3030,7 +3057,7 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
             CHECK(controls->peer_op_busy());
         }
 
-        CHECK(!local_peer_start_available(*ops));
+        CHECK(local_peer_start_available(*ops));
         // 3b. While busy, a second start_peer fails fast with peer-op-busy and 0 extra describes.
         {
             PeerControlStartRequest req;
@@ -3138,8 +3165,29 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK_EQ(describe_calls.load(), before);
         CHECK(!controls->peer_op_busy());
         diag.approved_definition->assignments = {{"CAN0", "CAN0"}};
-        CHECK(submit().status == PeerControlStatus::TimedOut);
+        PeerPreparation options;
+        const auto discover = [&](bool saved) {
+            const auto& version = *diag.approved_definition;
+            return service->prepare_peer(version.resolved_path, version.sha256, saved,
+                                         {.deadline = std::chrono::steady_clock::now() + scaled_timeout(2s)}, options);
+        };
+        CHECK(discover(true).reason == "peer-version-mismatch");
+        CHECK_EQ(describe_calls.load(), before);
+        CHECK(discover(false).peer == "Diag");
+        CHECK(!options.selection_id.empty());
+        CHECK(options.ports.size() == 1 && options.ports.front().executable_port == "CAN0");
+        CHECK(options.ports.front().candidate_buses == std::vector<std::string>{"CAN0"});
+        CHECK(!controls->peer_op_busy());
+        CHECK(occupants->origins().empty());
+        diag.approved_definition->selection_id = options.selection_id;
+        write_text(path, text + "# edited\n");
+        CHECK(submit().reason == "peer-version-mismatch");
+        write_text(path, text);
+        CHECK(submit().reason == "selection-stale");
         CHECK_EQ(describe_calls.load(), before + 1);
+        diag.approved_definition->selection_id.clear();
+        CHECK(submit().status == PeerControlStatus::TimedOut);
+        CHECK_EQ(describe_calls.load(), before + 2);
         auto pending = RunControlsAccess::take_pending_peer_start(*controls);
         CHECK(pending && pending->unregistered_origin && pending->before_spawn);
         CHECK(pending->before_spawn().ok);
@@ -3149,7 +3197,162 @@ TEST_CASE(launch_peer_control_ops_detach_timeout_cancel_admin_and_occupants_life
         CHECK(!pending->before_spawn().ok);
         RunControlsAccess::finish_peer_op(*controls);
         CHECK(submit().reason == "peer-version-mismatch");
-        CHECK_EQ(describe_calls.load(), before + 1);
+        CHECK_EQ(describe_calls.load(), before + 2);
+
+        // 3e. Transient peer_op_busy keeps local_peer_start_available and accepted_local_definitions
+        //     visible for lost-reply reconciliation, while PreparePeer fails with peer-op-busy
+        //     (both before --describe and if busy arrives mid-describe), and global stop still wins
+        //     with not-running.
+        {
+            const std::string saved_text = "vehicle_sil_peer: 1\nname: DiagSaved\ncommand: [./" +
+                                           exe.filename().string() + ", --out-file, desc.json]\n";
+            const auto saved_path = peer_dir / "peer_saved.yaml";
+            write_text(saved_path, saved_text);
+            const std::string saved_resolved = canonical_inputs_path(fs::canonical(saved_path));
+            const std::string saved_sha = sha256_hex(saved_text);
+            const std::string expected_receipt = sha256_hex(saved_resolved + "\n" + saved_sha);
+
+            config::detail::UnregisteredPeerOrigin remembered;
+            remembered.name = "DiagSaved";
+            remembered.resolved_path = saved_resolved;
+            remembered.sha256 = saved_sha;
+            remembered.definition = base_ctx.run_fixed_config.participants.front();
+            remembered.definition->name = "DiagSaved";
+            remembered.definition->command = {"./" + exe.filename().string(), "--out-file", "desc.json"};
+            remembered.definition->base_dir = peer_dir;
+            occupants->remember(std::move(remembered));
+
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool gate_active = false;
+            bool in_describe = false;
+            bool release_describe = false;
+            std::atomic<int> gated_describes{0};
+
+            IndividualStartOptions gated_opts;
+            gated_opts.describe = [&](const ParticipantConfig& p, const fs::path& e,
+                                      const std::vector<std::string>& a) -> std::optional<DescribeRun> {
+                gated_describes.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::unique_lock lock(gate_mu);
+                    if (gate_active)
+                    {
+                        in_describe = true;
+                        gate_cv.notify_all();
+                        gate_cv.wait(lock, [&] { return release_describe; });
+                    }
+                }
+                std::optional<DescribeRun> out = fast_describe(p, e, a);
+                if (out)
+                {
+                    constexpr std::string_view kDiagName = "\"name\":\"Diag\"";
+                    const auto pos = out->standard_output.find(kDiagName);
+                    if (pos != std::string::npos)
+                    {
+                        out->standard_output.replace(pos, kDiagName.size(), "\"name\":\"" + p.name + "\"");
+                    }
+                }
+                return out;
+            };
+            auto gated_service = make_launch_peer_control_ops(vehicle, *controls, occupants, gated_opts);
+
+            // Already busy: eligibility and accepted receipts stay visible; PreparePeer rejects peer-op-busy with 0 describes.
+            runner::PeerStartRequest hold_busy;
+            hold_busy.participant = "Diag";
+            CHECK(controls->request_peer_start(std::move(hold_busy)).accepted_for_watch);
+            CHECK(controls->peer_op_busy());
+            CHECK(local_peer_start_available(*gated_service));
+            const auto receipts = accepted_local_definitions(*gated_service);
+            CHECK(std::find(receipts.begin(), receipts.end(), expected_receipt) != receipts.end());
+            PeerPreparation busy_choices;
+            const auto busy_prep = gated_service->prepare_peer(
+                saved_resolved, saved_sha, true,
+                {.deadline = std::chrono::steady_clock::now() + scaled_timeout(2s)}, busy_choices);
+            CHECK(busy_prep.status == PeerControlStatus::Refused);
+            CHECK(busy_prep.reason == "peer-op-busy");
+            CHECK(busy_choices.selection_id.empty());
+            CHECK_EQ(gated_describes.load(), 0);
+            CHECK(RunControlsAccess::take_pending_peer_start(*controls).has_value());
+            RunControlsAccess::finish_peer_op(*controls);
+            CHECK(!controls->peer_op_busy());
+
+            // Mid-describe busy race: PreparePeer returns peer-op-busy (not not-running) and stores no selection.
+            {
+                const std::lock_guard lock(gate_mu);
+                gate_active = true;
+                in_describe = false;
+                release_describe = false;
+            }
+            PeerPreparation raced_choices;
+            auto prep_fut = std::async(std::launch::async, [&] {
+                return gated_service->prepare_peer(
+                    saved_resolved, saved_sha, true,
+                    {.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s)}, raced_choices);
+            });
+            {
+                std::unique_lock lock(gate_mu);
+                CHECK(gate_cv.wait_for(lock, scaled_timeout(10s), [&] { return in_describe; }));
+            }
+            runner::PeerStartRequest mid_busy;
+            mid_busy.participant = "Diag";
+            CHECK(controls->request_peer_start(std::move(mid_busy)).accepted_for_watch);
+            CHECK(controls->peer_op_busy());
+            {
+                const std::lock_guard lock(gate_mu);
+                release_describe = true;
+                gate_cv.notify_all();
+            }
+            CHECK(prep_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            const auto mid_out = prep_fut.get();
+            CHECK(mid_out.status == PeerControlStatus::Refused);
+            CHECK(mid_out.reason == "peer-op-busy");
+            CHECK(raced_choices.selection_id.empty());
+            CHECK(RunControlsAccess::take_pending_peer_start(*controls).has_value());
+            RunControlsAccess::finish_peer_op(*controls);
+
+            // Normal control after busy clears: PreparePeer succeeds and issues a selection_id.
+            {
+                const std::lock_guard lock(gate_mu);
+                gate_active = false;
+            }
+            PeerPreparation ok_choices;
+            const auto ok_prep = gated_service->prepare_peer(
+                saved_resolved, saved_sha, true,
+                {.deadline = std::chrono::steady_clock::now() + scaled_timeout(2s)}, ok_choices);
+            CHECK(ok_prep.status == PeerControlStatus::Ok);
+            CHECK(!ok_choices.selection_id.empty());
+
+            // Contrast: global stop arriving mid-describe still rejects as not-running (not peer-op-busy).
+            {
+                const std::lock_guard lock(gate_mu);
+                gate_active = true;
+                in_describe = false;
+                release_describe = false;
+            }
+            PeerPreparation stopped_choices;
+            auto stop_prep_fut = std::async(std::launch::async, [&] {
+                return gated_service->prepare_peer(
+                    saved_resolved, saved_sha, true,
+                    {.deadline = std::chrono::steady_clock::now() + scaled_timeout(15s)}, stopped_choices);
+            });
+            {
+                std::unique_lock lock(gate_mu);
+                CHECK(gate_cv.wait_for(lock, scaled_timeout(10s), [&] { return in_describe; }));
+            }
+            stops.request(runner::stop_source::kStopCommand);
+            {
+                const std::lock_guard lock(gate_mu);
+                release_describe = true;
+                gate_cv.notify_all();
+            }
+            CHECK(stop_prep_fut.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+            const auto stop_out = stop_prep_fut.get();
+            CHECK(stop_out.status == PeerControlStatus::Refused);
+            CHECK(stop_out.reason == "not-running");
+            CHECK(stopped_choices.selection_id.empty());
+            CHECK(!local_peer_start_available(*gated_service));
+            gated_service->detach();
+        }
         service->detach();
         ops->detach();
         controls->time().detach();

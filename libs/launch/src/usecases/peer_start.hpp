@@ -90,6 +90,7 @@ struct InitialInputsHandoff
 struct PreparedIndividualPeer
 {
     bool is_registered = false;
+    bool verify_origin_file = false;
     /// Run-fixed provenance and clean base definition for an unregistered peer (empty if registered).
     /// 07 records this in Run history upon first acceptance so same-Run re-Starts reuse the fixed
     /// definition without re-reading disk (never reusing prior bus wiring, inputs, or samples).
@@ -189,6 +190,8 @@ struct IndividualStartRequest
     // --- Explicit wiring, selection prerequisite, inputs, options ---
     std::vector<config::detail::BusAssignment> explicit_assignments{};
     std::optional<SelectionPrerequisite> expected_selection{};
+    bool request_choices = false;
+    std::function<bool()> may_describe{};
     std::vector<control::Write> initial_inputs{};
     bool sample_every_step = false;
     std::vector<std::string> required_features{};

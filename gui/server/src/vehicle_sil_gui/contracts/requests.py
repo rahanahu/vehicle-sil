@@ -391,6 +391,20 @@ PeerControlTimeoutMs = Annotated[StrictInt, Field(ge=1, le=PEER_CONTROL_TIMEOUT_
 PeerStartInputValue = StrictBool | SignedInt64 | ExactFiniteFloat | NonEmptyStr
 
 
+class PeerDefinitionsRequest(ContractModel):
+    instance: NonEmptyStr
+
+
+class PeerPrepareRequest(PeerDefinitionsRequest):
+    definition_id: NonEmptyStr
+    sha256: StampStr
+
+
+class PeerAttachRequest(PeerDefinitionsRequest):
+    selection_id: NonEmptyStr
+    assignments: Annotated[dict[NonEmptyStr, NonEmptyStr], Field(min_length=1)]
+
+
 class PeerStartRequest(ContractModel):
     instance: NonEmptyStr
     peer: NonEmptyStr

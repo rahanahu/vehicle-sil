@@ -133,6 +133,10 @@ message PingReply {
   // for "bound-write-v1" and/or call WriteBound so older 0.14.0/v1 servers fail loudly instead of
   // silently dropping WriteRequest.targets.
   repeated string features = 5;
+  // Only for the designated Operator bound to this Run. Each receipt identifies
+  // a fixed definition by SHA-256 of canonical path, LF and lowercase content SHA-256.
+  // A client can reconcile a lost StartPeer reply without repeating the command.
+  repeated string accepted_local_definitions = 6;
 }
 
 // Whether an incarnation's unobserved first step defaults to virtual time 0 or is unknown
@@ -537,6 +541,24 @@ message PeerInput {
   Value value = 2;
 }
 
+// Explicit GUI selection only. This may execute --describe, never joins the run.
+message PreparePeerRequest {
+  string resolved_path = 1;
+  string sha256 = 2;
+  bool saved = 3; // Require this run's accepted origin, even after an edit or deletion.
+  uint32 timeout_ms = 4;
+}
+
+message PreparePeerReply {
+  string peer = 1;
+  string selection_id = 2;
+  message Port {
+    string executable_port = 1;
+    repeated string candidate_buses = 2;
+  }
+  repeated Port ports = 3; // Includes uniquely resolved ports.
+}
+
 message StartPeerRequest {
   // Exactly one target. Leave peer empty for a local definition so older
   // servers that ignore field 4 reject the request as an empty name.
@@ -552,6 +574,7 @@ message StartPeerRequest {
       string simulation_bus = 2;
     }
     repeated Assignment assignments = 4;
+    string selection_id = 5; // Single use, from PreparePeer on this run.
   }
   LocalDefinition local_definition = 4;
 }
@@ -861,6 +884,7 @@ service ControlService {
   // Removes a disconnected peer (operator): its open operations become UNKNOWN.
   rpc ForgetPeer(ForgetPeerRequest) returns (ForgetPeerReply);
   // Starts a defined standby or stopped managed ECU peer mid-run (operator).
+  rpc PreparePeer(PreparePeerRequest) returns (PreparePeerReply);
   rpc StartPeer(StartPeerRequest) returns (StartPeerReply);
   // Stops a single running managed ECU peer bound to target (operator; stopping the last live
   // virtual ECU when the run cannot pause at zero ECUs requires admin).

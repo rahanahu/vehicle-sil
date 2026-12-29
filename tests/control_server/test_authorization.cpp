@@ -97,6 +97,7 @@ const std::map<std::string, Expected>& expected()
         {"/vehicle_sil.control.v1.ControlService/WaitOperation", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/Watch", {Role::Viewer, false}},
         {"/vehicle_sil.control.v1.ControlService/ForgetPeer", {Role::Operator, true}},
+        {"/vehicle_sil.control.v1.ControlService/PreparePeer", {Role::Operator, true}},
         {"/vehicle_sil.control.v1.ControlService/StartPeer", {Role::Operator, true}},
         {"/vehicle_sil.control.v1.ControlService/StopPeer", {Role::Operator, true}},
         {"/vehicle_sil.control.v1.ControlService/GetTime", {Role::Viewer, false}},
@@ -208,6 +209,7 @@ std::map<std::string, Call> calls()
     m[p + "GetOperation"] = unary<v1::GetOperationRequest, v1::Operation>(&S::GetOperation);
     m[p + "WaitOperation"] = unary<v1::WaitOperationRequest, v1::Operation>(&S::WaitOperation);
     m[p + "ForgetPeer"] = unary<v1::ForgetPeerRequest, v1::ForgetPeerReply>(&S::ForgetPeer);
+    m[p + "PreparePeer"] = unary<v1::PreparePeerRequest, v1::PreparePeerReply>(&S::PreparePeer);
     m[p + "StartPeer"] = unary<v1::StartPeerRequest, v1::StartPeerReply>(&S::StartPeer);
     m[p + "StopPeer"] = unary<v1::StopPeerRequest, v1::StopPeerReply>(&S::StopPeer);
     m[p + "GetTime"] = unary<v1::GetTimeRequest, v1::TimeState>(&S::GetTime);
@@ -315,7 +317,9 @@ TEST_CASE(control_server_allows_and_audits_every_rpc_by_role)
                 ++refused_on_server;
             }
             const bool audited = server->lines() > before;
-            const bool want_allowed = may(c, rule.need);
+            // This fixture designates no GUI operator. Preparation requires one even on
+            // an otherwise unauthenticated server. The positive case uses a run-bound stub.
+            const bool want_allowed = may(c, rule.need) && !method.ends_with("/PreparePeer");
             const bool want_audited = !want_allowed || rule.audited;
             if (allowed != want_allowed || audited != want_audited)
             {

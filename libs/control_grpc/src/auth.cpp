@@ -115,6 +115,7 @@ const std::vector<RpcRule>& rpc_rules()
         {kControlService, "WaitOperation", Role::Viewer, Effect::Read, false, "wait for operations"},
         {kControlService, "Watch", Role::Viewer, Effect::Read, false, "watch"},
         {kControlService, "ForgetPeer", Role::Operator, Effect::Write, true, "forget a peer"},
+        {kControlService, "PreparePeer", Role::Operator, Effect::Write, true, "prepare a peer"},
         {kControlService, "StartPeer", Role::Operator, Effect::Write, true, "start a peer"},
         {kControlService, "StopPeer", Role::Operator, Effect::Write, true, "stop a peer"},
         {kControlService, "GetTime", Role::Viewer, Effect::Read, false, "read the time"},

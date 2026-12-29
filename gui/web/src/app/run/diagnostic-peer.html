@@ -1,0 +1,117 @@
+<button
+  matButton="outlined"
+  type="button"
+  appRunAction
+  [disabled]="busy() && valid()"
+  (click)="list()"
+  i18n
+>
+  診断器の追加可否を確認
+</button>
+@if (valid()) {
+  @if (definitions(); as rows) {
+    @for (target of active(); track target.incarnation + '/' + target.connection_id) {
+      <div class="choices">
+        <code>{{ target.peer }} #{{ target.connection_id }}</code>
+        <button
+          type="button"
+          matButton="outlined"
+          appRunAction
+          [disabled]="busy()"
+          (click)="stop(target)"
+          i18n
+        >
+          この診断器を停止
+        </button>
+      </div>
+    }
+    @if (rows.length === 0) {
+      <p i18n>選択できる診断器の定義がありません。</p>
+    } @else {
+      <div class="choices">
+        <label>
+          <span i18n>診断器の定義</span>
+          <select
+            #file
+            [disabled]="busy()"
+            [value]="selected()?.definition_id ?? ''"
+            (change)="choose(file.value)"
+          >
+            <option value="" i18n>定義を選択</option>
+            @for (row of rows; track row.definition_id) {
+              <option [value]="row.definition_id">
+                {{ row.saved && row.peer ? row.file + ' — ' + row.peer : row.file }}
+                @if (row.saved) {
+                  <ng-container i18n>（この実行の保存版）</ng-container>
+                }
+              </option>
+            }
+          </select>
+        </label>
+        @if (selected(); as choice) {
+          <code>{{ 'SHA-256 ' + choice.sha256 }}</code>
+          <button
+            type="button"
+            appRunAction
+            [appRunActionContext]="revision"
+            matButton="outlined"
+            [disabled]="busy()"
+            (click)="prepare()"
+            i18n
+          >
+            定義を確認（--describe を実行）
+          </button>
+        }
+      </div>
+      @if (prepared(); as prep) {
+        <div class="choices">
+          <code>{{ prep.peer }}</code>
+          @for (row of ports(); track row[0]) {
+            <label>
+              <span>{{ row[0] }}</span>
+              <select
+                #bus
+                [disabled]="busy()"
+                [value]="assignments()[row[0]] ?? ''"
+                (change)="assign(row[0], bus.value)"
+              >
+                <option value="" i18n>仮想 CAN を選択</option>
+                @for (name of row[1]; track name) {
+                  <option [value]="name">{{ name }}</option>
+                }
+              </select>
+            </label>
+          }
+          <button
+            type="button"
+            matButton="filled"
+            appRunAction
+            [appRunActionContext]="revision"
+            [disabled]="busy() || !complete()"
+            (click)="attach()"
+            i18n
+          >
+            診断器を追加
+          </button>
+        </div>
+      }
+    }
+  }
+  @if (busy()) {
+    <p role="status" i18n>応答を待っています。</p>
+  } @else {
+    <button
+      matButton
+      type="button"
+      appRunAction
+      [appRunActionContext]="revision"
+      (click)="cancel()"
+      i18n
+    >
+      選択を解除
+    </button>
+  }
+  @if (message()) {
+    <p role="status">{{ message() }}</p>
+  }
+}

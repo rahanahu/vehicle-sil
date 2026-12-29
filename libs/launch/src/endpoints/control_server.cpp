@@ -704,6 +704,46 @@ class LaunchPeerControl final : public control_grpc::PeerControl
 public:
     explicit LaunchPeerControl(std::shared_ptr<PeerControlOps> ops) : ops_(std::move(ops)) {}
 
+    control_grpc::PreparePeerResult prepare_peer(const std::string& path, const std::string& sha256, bool saved,
+                                                  const control_grpc::PeerOpContext& ctx) override
+    {
+        if (!ops_ || !ctx.local_peer_authorized)
+        {
+            throw control_grpc::PermissionDenied("not-authorized", "cannot prepare a local peer definition");
+        }
+        if (!process::path_from_utf8(path).is_absolute())
+        {
+            throw std::invalid_argument("a local peer definition requires an absolute resolved path");
+        }
+        PeerPreparation choices;
+        const auto out = ops_->prepare_peer(path, sha256, saved, {ctx.deadline, ctx.is_cancelled}, choices);
+        control_grpc::PreparePeerResult result;
+        switch (out.status)
+        {
+        case PeerControlStatus::Ok:
+            result.peer = out.peer;
+            result.selection_id = std::move(choices.selection_id);
+            for (auto& port : choices.ports)
+            {
+                result.ports.push_back({std::move(port.executable_port), std::move(port.candidate_buses)});
+            }
+            return result;
+        case PeerControlStatus::TimedOut:
+        case PeerControlStatus::Cancelled:
+            result.status = out.status == PeerControlStatus::TimedOut ? control_grpc::PeerOpStatus::TimedOut
+                                                                     : control_grpc::PeerOpStatus::Cancelled;
+            result.detail = out.message;
+            return result;
+        case PeerControlStatus::InvalidArgument:
+            throw std::invalid_argument(out.message);
+        case PeerControlStatus::PermissionDenied:
+            throw control_grpc::PermissionDenied(out.reason, out.message);
+        case PeerControlStatus::Refused:
+            throw control_grpc::Refused(out.reason, out.message);
+        }
+        throw control_grpc::Refused("peer-prepare-failed", out.message);
+    }
+
     control_grpc::StartPeerResult start_peer(const control_grpc::StartPeerRequest& req,
                                              const control_grpc::PeerOpContext& ctx) override
     {
@@ -729,6 +769,7 @@ public:
             approved.authorized = ctx.local_peer_authorized;
             approved.resolved_path = local.resolved_path;
             approved.sha256 = local.sha256;
+            approved.selection_id = local.selection_id;
             for (const auto& a : local.assignments)
             {
                 approved.assignments.push_back({a.executable_port, a.simulation_bus});
@@ -845,6 +886,9 @@ public:
             o.peer_control = std::make_shared<LaunchPeerControl>(peer_control_);
             o.local_peer_start_available = [ops = peer_control_] {
                 return detail::local_peer_start_available(*ops);
+            };
+            o.accepted_local_definitions = [ops = peer_control_] {
+                return detail::accepted_local_definitions(*ops);
             };
         }
         server_ = std::make_unique<control_grpc::ControlServer>(std::move(o));

@@ -144,6 +144,7 @@ struct PeerControlStartRequest
         std::string sha256{};
         std::vector<config::detail::BusAssignment> assignments{};
         bool authorized = false;
+        std::string selection_id{}; // Required by the GUI wire protocol.
     };
     std::optional<ApprovedDefinition> approved_definition{};
 };
@@ -156,6 +157,12 @@ struct PeerControlStartOutcome
     std::string peer{};
     control::ConnectionId connection_id = 0;
     std::string incarnation{};
+};
+
+struct PeerPreparation
+{
+    std::string selection_id;
+    std::vector<config::detail::PortBusChoices> ports;
 };
 
 struct PeerControlStopRequest
@@ -191,6 +198,9 @@ class PeerControlOps
 {
 public:
     virtual ~PeerControlOps() = default;
+    [[nodiscard]] virtual PeerControlStartOutcome prepare_peer(const std::string& path, const std::string& sha256,
+                                                              bool saved, const PeerControlCallContext& ctx,
+                                                              PeerPreparation& choices) = 0;
     [[nodiscard]] virtual PeerControlStartOutcome start_peer(const PeerControlStartRequest& request,
                                                              const PeerControlCallContext& ctx) = 0;
     [[nodiscard]] virtual PeerControlStopOutcome stop_peer(const PeerControlStopRequest& request,

@@ -95,6 +95,9 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
 | `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代・スキーマ遷移は `409 snapshot-inconsistent`、Control Server RPC または Availability 射影の失敗は `502 snapshot-failed` / `504 snapshot-timeout`、正しい形式の未知 `?peer=` 参照は `status: "missing"`・空の `values`/`availability` で全未知時は gRPC 0 回、空文字・不正形式は `400 invalid-field`）または直近終了 1 Run の凍結最終スナップショット（gRPC 0 回、完全な最終読取りを取得できなかった場合は `409 snapshot-unavailable`）の権威変数スナップショット | — |
 | `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, targets?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`writes` 指定時は `writes` と一致するキーの `targets` が必須、未指定時は省略。`at_ms: null` は `at_ms` の省略と同じ扱い。`read` はエイリアスに対し `"<peer>.<variable>"` 文字列と `{peer, name}` オブジェクトの両形式を受理しドット付き peer 名を分割せず保持。正しい形式の未知参照は `status: "missing"` で全未知時は `GetSnapshot` RPC 0 回、不正構文は `400 invalid-field`、`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
+| `POST api/runs/<run_id>/peers/definitions` `{instance}` | `{instance, run_id, definitions[]}` 実行せずに許可範囲の定義と保存版を列挙 | — |
+| `POST api/runs/<run_id>/peers/prepare` `{instance, definition_id, sha256}` | `{instance, run_id, peer, selection_id, ports}` 選んだ診断器を --describe で実行し、仮想 CAN の候補を取得 | — |
+| `POST api/runs/<run_id>/peers/attach` `{instance, selection_id, assignments}` | `{instance, run_id, peer, connection_id, incarnation}` 各ポートのバスを指定して診断器を 1 回追加 | — |
 | `POST api/runs/<run_id>/peers/start` `{instance, peer, keep_inputs?, reset_inputs?, initial_inputs?, timeout_ms?}` | `{instance, run_id, peer, connection_id, incarnation}`: Control Server `StartPeer` により個別 participant を起動・再起動する（下の「個別 peer の起動と停止」） | — |
 | `POST api/runs/<run_id>/peers/stop` `{instance, target: {peer, incarnation, connection_id}, timeout_ms?}` | `{instance, run_id, peer, connection_id, incarnation, forced}`: `{peer, incarnation, connection_id}` で固定した個別 participant を Control Server `StopPeer` で停止する（下の「個別 peer の起動と停止」） | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
@@ -260,6 +263,10 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 - 対象の照合が通った場合に、ランチャーがコマンドを受け取れなければ 409 `not-running` です。実行の終了や開始中、ランチャーの入力が閉じた場合、最後の `state` が `not-running` の場合が該当します。`allowed` にあるほかの理由はすでに変わっていることがあるため、ランチャーがコマンドに答えます。
 - ランチャーが入力を読まないままのときも、リクエストは長くて約 2 秒で返ります（コマンドはランチャーの入力に残ります）。
 - コマンドの意味（一時停止はステップの境目で反映される、ステップ実行は一時停止の間だけ、など）はランチャーのルールです（[docs/simulation-events.md](../../docs/ja/simulation-events.md) の「標準入力のコマンド」）。
+
+### 走行中の診断器の追加
+
+実行中の純 SIL で「診断器の追加可否を確認」を押します。対応するランチャーのときだけ、設定ルート内の定義が表示されます。信頼する定義を選択し、SHA-256 を確認してください。定義の確認では実行体を --describe で起動します。参加やバスの予約は行いません。各ポートの仮想 CAN を明示して追加します。候補が 1 つでも選択が必要です。停止は表示した接続 ID と世代に限ります。同じ実行で再追加するには保存版を選択し、もう一度バスを指定します。元ファイルを編集・削除しても保存版を使用します。実行体と作業先は毎回照合します。
 
 ### 個別 peer の起動と停止（`api/runs/<run_id>/peers/start`、`api/runs/<run_id>/peers/stop`）
 
