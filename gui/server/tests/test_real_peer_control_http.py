@@ -1881,3 +1881,100 @@ def test_real_lost_diagnostic_reply_while_busy_reconciles_definitions_and_reject
         assert (await c.post("api/stop-session", target | {"run_id": run["run_id"]}))[0] == 200
 
     run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))
+
+
+def test_peer_control_shared_constants_and_scalar_validation() -> None:
+    from types import SimpleNamespace
+    from vehicle_sil_control import grpc_helpers
+    from vehicle_sil_gui import control as gui_control
+    from vehicle_sil_gui.run_manager import RunManager
+
+    assert gui_control.PEER_CONTROL_FEATURE == grpc_helpers.PEER_CONTROL_FEATURE == "peer-control-v1"
+    assert gui_control.LOCAL_PEER_START_FEATURE == grpc_helpers.LOCAL_PEER_START_FEATURE == "local-peer-start-v1"
+    assert gui_control.LOCAL_PEER_PREPARE_FEATURE == grpc_helpers.LOCAL_PEER_PREPARE_FEATURE == "local-peer-prepare-v1"
+
+    class _IntSub(int):
+        def __int__(self) -> int:
+            return 999
+
+    class _FloatSub(float):
+        def __float__(self) -> float:
+            return 0.0
+
+    # GrpcSource._peer_inputs: bool-before-int, INT64 bounds, subclass normalization, and PeerControlError mapping.
+    _, pb, _ = load_control_stubs()
+    stub_source = GrpcSource.__new__(GrpcSource)
+    stub_source._pb = pb
+    stub_source._stub = SimpleNamespace(StartPeer=lambda *_a, **_kw: None)
+
+    encoded = stub_source._peer_inputs({
+        "flag": True,
+        "lo": grpc_helpers.INT64_MIN,
+        "hi": grpc_helpers.INT64_MAX,
+        "sub_i": _IntSub(7),
+        "sub_f": _FloatSub(1.25),
+    })
+    by_name = {entry.name: entry.value for entry in encoded}
+    assert by_name["flag"].WhichOneof("kind") == "b" and by_name["flag"].b is True
+    assert by_name["lo"].WhichOneof("kind") == "i" and by_name["lo"].i == grpc_helpers.INT64_MIN
+    assert by_name["hi"].WhichOneof("kind") == "i" and by_name["hi"].i == grpc_helpers.INT64_MAX
+    assert by_name["sub_i"].WhichOneof("kind") == "i" and by_name["sub_i"].i == 7
+    assert by_name["sub_f"].WhichOneof("kind") == "d" and by_name["sub_f"].d == 1.25
+
+    for bad_val in (
+        grpc_helpers.INT64_MIN - 1,
+        grpc_helpers.INT64_MAX + 1,
+        float("nan"),
+        float("inf"),
+        _FloatSub(float("nan")),
+        "enum_str",
+        None,
+    ):
+        with pytest.raises(PeerControlError) as exc_info:
+            stub_source._peer_inputs({"x": bad_val})  # type: ignore[dict-item]
+        assert (exc_info.value.status_code, exc_info.value.code, exc_info.value.mutated, exc_info.value.reason) == (
+            400, "invalid-field", False, "invalid-field",
+        )
+
+    # RunManager._resolve_peer_start_inputs: preserves single-pass enum resolution and Refused detail contract.
+    live_peer = SimpleNamespace(index={
+        "mode": {"type": "enum", "enum": [{"name": "off", "value": 0}, {"name": "on", "value": 1}]},
+    })
+    fake_run = SimpleNamespace(variables=SimpleNamespace(
+        kept_inputs_snapshot=lambda: {"Engine": {
+            "flag": {"value": True},
+            "sub_i": {"value": _IntSub(12)},
+            "sub_f": {"value": _FloatSub(3.5)},
+        }},
+        peers={"Engine": live_peer},
+    ))
+    req = C.PeerStartRequest(
+        instance="inst-1",
+        peer="Engine",
+        keep_inputs="all",
+        initial_inputs={"mode": "on"},
+    )
+    resolved = RunManager._resolve_peer_start_inputs(fake_run, req)  # type: ignore[arg-type]
+    assert resolved == {"flag": True, "sub_i": 12, "sub_f": 3.5, "mode": 1}
+    assert type(resolved["flag"]) is bool
+    assert type(resolved["sub_i"]) is int
+    assert type(resolved["sub_f"]) is float
+
+    for bad_kept in (
+        grpc_helpers.INT64_MIN - 1,
+        grpc_helpers.INT64_MAX + 1,
+        float("nan"),
+        float("-inf"),
+        _FloatSub(float("inf")),
+        None,
+    ):
+        bad_run = SimpleNamespace(variables=SimpleNamespace(
+            kept_inputs_snapshot=lambda v=bad_kept: {"Engine": {"bad_var": {"value": v}}},
+            peers={"Engine": live_peer},
+        ))
+        bad_req = C.PeerStartRequest(instance="inst-1", peer="Engine", keep_inputs="all")
+        with pytest.raises(Refused) as ref_info:
+            RunManager._resolve_peer_start_inputs(bad_run, bad_req)  # type: ignore[arg-type]
+        assert (ref_info.value.status, ref_info.value.code, ref_info.value.detail) == (
+            400, "invalid-field", {"mutated": False, "peer": "Engine", "name": "bad_var"},
+        )

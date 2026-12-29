@@ -45,8 +45,9 @@ from typing import Any
 
 from vehicle_sil_control.grpc_helpers import (
     BOUND_WRITE_FEATURE,
-    INT64_MAX,
-    INT64_MIN,
+    LOCAL_PEER_PREPARE_FEATURE,
+    LOCAL_PEER_START_FEATURE,
+    PEER_CONTROL_FEATURE,
     PROTO,
     REASON_METADATA,
     REASON_RUN_CHANGED,
@@ -72,6 +73,7 @@ from vehicle_sil_control.grpc_helpers import (
     to_proto_value,
     trailing_reason,
 )
+from vehicle_sil_control.protocol import validate_initial_input_scalar
 
 from .preflight import (
     GRPCIO_REQUIRED,
@@ -101,9 +103,6 @@ from .source import (
 
 FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --control and the event below
 INITIAL_CONTROL_FEATURE = "initial-control-v1"  # connection_id + opt-in StartCatalog on Watch
-PEER_CONTROL_FEATURE = "peer-control-v1"  # PingReply.features token for StartPeer / StopPeer
-LOCAL_PEER_START_FEATURE = "local-peer-start-v1"  # PingReply.features token for StartPeer(local_definition)
-LOCAL_PEER_PREPARE_FEATURE = "local-peer-prepare-v1"  # PingReply.features token for PreparePeer
 _PEER_OP_MUTATED_PRECONDITION_REASONS = frozenset({
     "handed-over",
     "peer-start-failed",
@@ -1240,36 +1239,16 @@ class GrpcSource:
                     mutated=False,
                     reason="invalid-field",
                 )
-            if isinstance(raw_val, bool):
-                val: bool | int | float = bool(raw_val)
-            elif isinstance(raw_val, int):
-                if raw_val < INT64_MIN or raw_val > INT64_MAX:
-                    raise PeerControlError(
-                        400,
-                        "invalid-field",
-                        f"initial_inputs[{var_name!r}] is out of signed 64-bit integer range",
-                        mutated=False,
-                        reason="invalid-field",
-                    )
-                val = int(raw_val)
-            elif isinstance(raw_val, float):
-                if not math.isfinite(raw_val):
-                    raise PeerControlError(
-                        400,
-                        "invalid-field",
-                        f"initial_inputs[{var_name!r}] must be a finite number",
-                        mutated=False,
-                        reason="invalid-field",
-                    )
-                val = float(raw_val)
-            else:
+            try:
+                val = validate_initial_input_scalar(raw_val, key=var_name, name="initial_inputs")
+            except (TypeError, ValueError) as exc:
                 raise PeerControlError(
                     400,
                     "invalid-field",
-                    f"initial_inputs[{var_name!r}] must be a bool, int, or finite float",
+                    str(exc),
                     mutated=False,
                     reason="invalid-field",
-                )
+                ) from None
             proto_inputs.append(input_cls(name=var_name, value=to_proto_value(val, self._pb)))
 
         return proto_inputs
