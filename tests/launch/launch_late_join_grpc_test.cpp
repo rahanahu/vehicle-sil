@@ -4,6 +4,7 @@
 // late-join settling (compiled and registered strictly when VEHICLE_SIL_BUILD_CONTROL_SERVER=ON).
 //
 // usage: vehicle_sil_launch_late_join_grpc_test <test ECU executable> <scratch directory> <process helper> <part>
+#include "failure_trace.hpp"
 #include "launch_late_join_support.hpp"
 
 #include "vehicle_sil/control/v1/control.grpc.pb.h"
@@ -1923,7 +1924,7 @@ void real_grpc_peer_control_rejections_timeout_and_scenario_exclusion(const fs::
 
 } // namespace
 
-int main(int argc, char** argv)
+static int run_case(int argc, char** argv)
 {
     if (argc != 5)
     {
@@ -1962,4 +1963,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "FAIL [%s]: %s\n", part.c_str(), e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv)
+{
+    vehicle_sil::test::FailureTrace capture("launch_late_join", argc > 1 ? argv[argc - 1] : "unknown");
+    return capture.finish(run_case(argc, argv));
 }

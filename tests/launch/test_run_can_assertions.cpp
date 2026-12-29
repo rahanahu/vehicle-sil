@@ -5,6 +5,7 @@
 // + real Runner + RunCanRecorder + RunScenarioCanBridge + TransferSniffer + CanLogFileReader.
 //
 // usage: vehicle_sil_launch_can_assertions_test <can assertions test ECU> <scratch dir> <part>
+#include "failure_trace.hpp"
 #include "test_timeout_scale.hpp"
 
 #include "vehicle_sil/can_log/can_log.hpp"
@@ -1778,7 +1779,7 @@ steps:
 
 } // namespace
 
-int main(int argc, char** argv)
+static int run_case(int argc, char** argv)
 {
     if (argc != 4)
     {
@@ -1831,4 +1832,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv)
+{
+    vehicle_sil::test::FailureTrace capture("launch_can_assertions", argc > 1 ? argv[argc - 1] : "unknown");
+    return capture.finish(run_case(argc, argv));
 }

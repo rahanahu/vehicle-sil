@@ -6,6 +6,7 @@
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
 
+#include "command_admission.hpp"
 #include "topics.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
@@ -3037,6 +3038,31 @@ TEST_CASE(link_info_records_session_incarnation_across_reconnect)
     ecu2.reset();
     side.controller->stop("done");
     a.end();
+}
+
+TEST_CASE(only_an_early_probe_for_this_session_needs_a_ready_when_commands_open)
+{
+    using vehicle_sil::control_silkit::detail::CommandAdmission;
+    constexpr std::uint64_t session = 42;
+    const wire::Addressed probe{wire::Kind::Probe, session};
+
+    CommandAdmission quiet;
+    CHECK(!quiet.defer_probe({wire::Kind::Probe, session + 1}, session));
+    CHECK(!quiet.defer_probe({wire::Kind::Command, session}, session));
+    CHECK(!quiet.defer_probe({wire::Kind::LastWordReceived, session}, session));
+    CHECK(!quiet.open());
+
+    // The receive handler can run more than once while the constructor publishes Hello.
+    CommandAdmission early;
+    CHECK(early.defer_probe(probe, session));
+    CHECK(early.defer_probe(probe, session));
+    CHECK(!early.is_open());
+    CHECK(early.open()); // One Ready now, even if the ECU never steps.
+    CHECK(early.is_open());
+    CHECK(!early.defer_probe(probe, session)); // Answer subsequent probes directly.
+    early.close();
+    CHECK(!early.defer_probe(probe, session));
+    CHECK(early.is_closed());
 }
 
 TEST_CASE(hub_transport_probe_recovers_unready_no_step_link)
