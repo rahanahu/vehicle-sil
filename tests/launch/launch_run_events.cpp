@@ -181,8 +181,15 @@ void events(const Options& o)
     expect_code(alone, 0, "serve --once simulation.yaml --disable Dashboard");
     static_cast<void>(check_events(alone.standard_output));
     // Without the heartbeats: how many there are depends on how long the run takes.
+    auto expected = block_after(o.docs, "<!-- vehicle_sil_launch serve --once simulation.yaml -->");
+    const Captured version = launch(o, {"version", "--json"}, dir);
+    expect_code(version, 0, "version --json");
+    if (contains(version.standard_output, "\"control-server\""))
+    {
+        expected.insert(expected.find('}'), R"(,"features":["gui-operator-v1"])");
+    }
     expect_text(without_timing(with_placeholders(without_heartbeats(alone.standard_output), dir)),
-                block_after(o.docs, "<!-- vehicle_sil_launch serve --once simulation.yaml -->"),
+                expected,
                 "serve --once simulation.yaml --disable Dashboard");
     expect_text(alone.standard_error, "", "serve --once: stderr");
 
