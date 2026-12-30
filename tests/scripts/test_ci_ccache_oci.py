@@ -867,7 +867,7 @@ class PublisherBoundaries(unittest.TestCase):
     def test_main_rechecks_preflight_before_and_during_publication(self):
         sha2 = "b" * 40
         sha3 = "c" * 40
-        plan = dict(head=SHA, epoch=1, artifacts={LINUX: 35})
+        plan = dict(head=SHA, epoch=1, artifacts={LINUX: 35}, config=CONFIG)
         forward_plan = dict(plan, head=sha2)
         changed = dict(plan, artifacts={LINUX: 36})
         with mock.patch.object(sys, "argv", ["publisher", "publish"]), \
@@ -1128,7 +1128,8 @@ class PublisherBoundaries(unittest.TestCase):
             workflow_run=dict(id=100, head_sha=SHA, head_branch="main", head_repository_id=123),
         )
         event = {"workflow_run": run_data.copy()}
-        plan = dict(head=SHA, epoch=1, action="publish-from-run", run_id=100, number=17, sha=SHA, artifacts={LINUX: 35})
+        plan = dict(head=SHA, epoch=1, action="publish-from-run", run_id=100, number=17, sha=SHA,
+                    artifacts={LINUX: 35}, config=CONFIG)
         first = oci.build_channel_manifest(CONFIG, None, "", {WINDOWS: entry(WINDOWS, 10)})
         staged = "sha256:" + "5" * 64
 
@@ -1261,6 +1262,80 @@ class PublisherBoundaries(unittest.TestCase):
                 remote_cfg=CONFIG,
                 add_newer_run=True,
             )
+
+    def test_publish_aborts_when_config_changes_between_preflight_and_publish_checkout(self):
+        sha2 = "b" * 40
+        workflow = dict(id=15, path=writer.WORKFLOW)
+        run_data = dict(
+            status="completed", id=100, workflow_id=15, path=writer.WORKFLOW, event="push", head_branch="main",
+            head_repository=dict(full_name=oci.REPO, id=123), head_sha=SHA, conclusion="success",
+            run_number=17, run_attempt=1, created_at="2026-09-01T00:00:00Z",
+        )
+        jobs = [dict(id=n, name=name, run_id=100, head_sha=SHA, conclusion="success", run_attempt=1)
+                for n, name in enumerate(sorted(writer.CHECKS), 1)]
+        artifact = dict(
+            id=35, name=writer.PREFIX + LINUX, expired=False, size_in_bytes=123,
+            workflow_run=dict(id=100, head_sha=SHA, head_branch="main", head_repository_id=123),
+        )
+        event = {"workflow_run": run_data.copy()}
+
+        def fake_api(endpoint):
+            if endpoint == "workflows/ci.yml":
+                return workflow
+            if endpoint == "runs/100":
+                return run_data
+            if endpoint.startswith("runs/100/attempts/1/jobs?"):
+                return dict(total_count=len(jobs), jobs=jobs)
+            if endpoint.startswith("runs/100/artifacts?"):
+                return dict(total_count=1, artifacts=[artifact])
+            if endpoint.startswith("workflows/15/runs?branch=main&event=push&status=success"):
+                return dict(total_count=1, workflow_runs=[run_data])
+            self.fail(endpoint)
+
+        def make_git(tip):
+            def fake_git(*args):
+                if args in (("rev-parse", "HEAD"), ("rev-parse", "origin/main")):
+                    return tip
+                if args == ("ls-remote", "origin", oci.MAIN):
+                    return f"{tip}\t{oci.MAIN}"
+                if args[:2] == ("merge-base", "--is-ancestor"):
+                    return ""
+                self.fail(f"unexpected git call: {args!r}")
+            return fake_git
+
+        # 1. Preflight runs at SHA with CONFIG (retention_count=3, ccache_source="ghcr") and binds full config in plan.
+        with mock.patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
+                             GITHUB_SHA=SHA, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN), \
+                mock.patch.object(writer, "load", return_value=event), \
+                mock.patch.object(writer, "api", side_effect=fake_api), \
+                mock.patch.object(writer, "git", side_effect=make_git(SHA)), \
+                mock.patch.object(oci, "read_config", return_value=dict(CONFIG)):
+            plan = writer.preflight()
+        self.assertEqual(plan["config"], CONFIG)
+
+        # 2. Before publish checkout, main advances to sha2 changing retention_count (3 -> 2) or ccache_source (ghcr -> cache).
+        #    Even though the writer checks out sha2 where local == live config, writer.main() aborts with 0 oras tag calls.
+        for label, mutated_cfg in (
+            ("retention_count", dict(CONFIG, retention_count=2)),
+            ("ccache_source", dict(CONFIG, ccache_source="cache")),
+        ):
+            tag_calls = []
+            registry_ctor = mock.Mock(side_effect=lambda *a, **kw: tag_calls.append((a, kw)))
+            with self.subTest(change=label), \
+                    mock.patch.object(sys, "argv", ["publisher", "publish"]), \
+                    mock.patch.dict(os.environ, PUBLISH_PLAN=json.dumps(plan),
+                                    GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
+                                    GITHUB_SHA=sha2, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN,
+                                    GITHUB_RUN_ID="402", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                    mock.patch.object(writer, "load", return_value=event), \
+                    mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", side_effect=make_git(sha2)), \
+                    mock.patch.object(oci, "read_config", return_value=mutated_cfg), \
+                    mock.patch.object(oci, "Registry", registry_ctor), \
+                    self.assertRaisesRegex(ValueError, "source, configuration or artifacts changed"):
+                writer.main()
+            self.assertEqual(tag_calls, [])
+            registry_ctor.assert_not_called()
 
 
 class Provenance(unittest.TestCase):

@@ -140,8 +140,9 @@ def preflight():
     if action in ("validate", "verify-restore") or (automatic and (preparing or not config["publish_enabled"])):
         return {}
     require(config["publish_enabled"], "publication disabled")
-    plan = dict(head=head, epoch=config["publish_epoch"], action=action)
+    plan = dict(head=head, epoch=config["publish_epoch"], action=action, config=config)
     if action == "rollback":
+        # Emergency rollback intentionally bypasses the newer-successful-CI check while enforcing config parity and :current optimistic locking.
         target = event["inputs"]["target_digest"].removeprefix("@")
         require(matches(DIGEST, target), "invalid rollback request")
         verify_ancestor(os.environ["GITHUB_SHA"], head, reason="invalid rollback request")
@@ -340,7 +341,11 @@ def main():
         oci.write_outputs(dict(should_publish=bool(plan), plan=plan))
         return
     plan = json.loads(os.environ["PUBLISH_PLAN"])
-    seen_head = [plan.get("head", "") if isinstance(plan, dict) else ""]
+    require(isinstance(plan, dict) and isinstance(plan.get("config"), dict),
+            "source, configuration or artifacts changed")
+    config = oci.read_config()
+    require(config == plan["config"], "source, configuration or artifacts changed")
+    seen_head = [plan.get("head", "")]
 
     def guard():
         current_plan = preflight()
@@ -354,12 +359,11 @@ def main():
 
     def check_tip():
         live_tip, live_cfg = live_config()
-        require(live_cfg == config, "main tip or configuration changed")
+        require(live_cfg == plan["config"] and live_cfg == config, "main tip or configuration changed")
         verify_ancestor(seen_head[0], live_tip, reason="main tip or configuration changed")
         seen_head[0] = live_tip
 
     guard()
-    config = oci.read_config()
     with tempfile.TemporaryDirectory() as tmp:
         publish(oci.Registry(config), config, plan, Path(tmp), guard, check_tip=check_tip)
 
