@@ -470,48 +470,46 @@ void wait_pid_exited_or_zombie(long pid, std::chrono::milliseconds timeout = 30s
         throw std::runtime_error("invalid pid " + std::to_string(pid));
     }
     const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
-    while (std::chrono::steady_clock::now() < deadline)
+    while (true)
     {
-        if (!process_alive_posix(pid))
+        // Use waitid(..., WNOWAIT) rather than /proc/<pid>/stat + /proc/<pid>/task: during a
+        // multithreaded exit_group(), Linux can expose state 'Z' and <= 1 task before
+        // delay_group_leader() clears, while ::waitpid(pid, ..., WNOHANG) still returns 0.
+        // waitid(WEXITED | WNOHANG | WNOWAIT) succeeds only once Process::poll() is guaranteed
+        // to reap the child immediately, without consuming the zombie.
+        siginfo_t info{};
+        const int rc = ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0)
         {
-            return;
-        }
-#ifdef __linux__
-        std::ifstream stat_in("/proc/" + std::to_string(pid) + "/stat");
-        if (!stat_in)
-        {
-            return;
-        }
-        std::string stat_line;
-        std::getline(stat_in, stat_line);
-        const auto rparen = stat_line.rfind(')');
-        if (rparen != std::string::npos && rparen + 2 < stat_line.size())
-        {
-            const char state = stat_line[rparen + 2];
-            if (state == 'Z' || state == 'X' || state == 'x')
+            if (info.si_pid == static_cast<pid_t>(pid))
             {
-                std::error_code task_ec;
-                std::size_t task_count = 0;
-                for (const auto& entry :
-                     fs::directory_iterator("/proc/" + std::to_string(pid) + "/task", task_ec))
-                {
-                    (void)entry;
-                    if (task_ec)
-                    {
-                        break;
-                    }
-                    ++task_count;
-                }
-                if (task_ec || task_count <= 1)
-                {
-                    return;
-                }
+                return;
             }
         }
-#endif
+        else if (errno == EINTR)
+        {
+            continue;
+        }
+        else if (errno == ECHILD)
+        {
+            if (!process_alive_posix(pid))
+            {
+                return;
+            }
+            throw std::runtime_error("waitid(P_PID, " + std::to_string(pid) +
+                                     ") returned ECHILD while process is still alive");
+        }
+        else
+        {
+            throw std::runtime_error("waitid(P_PID, " + std::to_string(pid) +
+                                     ") failed: errno=" + std::to_string(errno));
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            throw std::runtime_error("process " + std::to_string(pid) + " did not exit before timeout");
+        }
         std::this_thread::sleep_for(5ms);
     }
-    throw std::runtime_error("process " + std::to_string(pid) + " did not exit before timeout");
 #endif
 }
 
@@ -3301,13 +3299,15 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
 
                 hub_holder = TestThread(
                     [&, live_h, live_inc] {
+                        bool released = false;
                         const bool held = race_hub->with_live_connection("B", live_h, live_inc, [&] {
                             std::unique_lock lk(hold_mu);
                             hub_locked = true;
                             hold_cv.notify_all();
-                            hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return release_hub; });
+                            released = hold_cv.wait_for(lk, scaled_timeout(35s), [&] { return release_hub; });
                         });
                         require(held, "concurrent HubTransport end race: expected with_live_connection true");
+                        require(released, "concurrent HubTransport end race: hub_holder timed out before release_hub");
                     },
                     [&] {
                         {
@@ -3318,7 +3318,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     });
                 {
                     std::unique_lock lk(hold_mu);
-                    require(hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return hub_locked; }),
+                    require(hold_cv.wait_for(lk, scaled_timeout(10s), [&] { return hub_locked; }),
                             "concurrent HubTransport end race: hub_holder did not lock Hub::mutex_");
                 }
                 // Trigger real child ~AgentTransport() final-word message while Hub::mutex_ is held;
@@ -3374,7 +3374,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
             std::condition_variable hold_cv;
             bool hub_locked = false;
             bool release_hub = false;
-            std::atomic<bool> hook_left{false};
+            bool hook_left = false;
             TestThread hub_holder;
             TestThread fault_then_stopper;
 
@@ -3417,13 +3417,15 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 }
                 hub_holder = TestThread(
                     [&, live_h, live_inc] {
+                        bool released = false;
                         const bool held = late_hub->with_live_connection("B", live_h, live_inc, [&] {
                             std::unique_lock lk(hold_mu);
                             hub_locked = true;
                             hold_cv.notify_all();
-                            hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return release_hub; });
+                            released = hold_cv.wait_for(lk, scaled_timeout(35s), [&] { return release_hub; });
                         });
                         require(held, "fault-then-Stop: expected with_live_connection true");
+                        require(released, "fault-then-Stop: hub_holder timed out before release_hub");
                     },
                     [&] {
                         {
@@ -3434,15 +3436,19 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     });
                 {
                     std::unique_lock lk(hold_mu);
-                    require(hold_cv.wait_for(lk, scaled_timeout(5s), [&] { return hub_locked; }),
+                    require(hold_cv.wait_for(lk, scaled_timeout(10s), [&] { return hub_locked; }),
                             "fault-then-Stop: hub_holder did not lock Hub::mutex_");
                 }
                 fault_then_stopper = TestThread(
                     [&, late_pid] {
-                        const auto dl = std::chrono::steady_clock::now() + scaled_timeout(5s);
-                        while (!hook_left.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl)
                         {
-                            std::this_thread::yield();
+                            std::unique_lock lk(hold_mu);
+                            require(hold_cv.wait_for(lk, scaled_timeout(30s), [&] { return hook_left || release_hub; }),
+                                    "fault-then-Stop: timed out waiting for before_startup_commit to return");
+                            if (release_hub)
+                            {
+                                return;
+                            }
                         }
                         write_file_atomic(late_trig, "go\n");
                         wait_pid_exited_or_zombie(late_pid);
@@ -3459,7 +3465,11 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                         }
                         hold_cv.notify_all();
                     });
-                hook_left.store(true, std::memory_order_release);
+                {
+                    const std::lock_guard lk(hold_mu);
+                    hook_left = true;
+                }
+                hold_cv.notify_all();
             };
             struct LateStopTapSink final : RunEventSink
             {
