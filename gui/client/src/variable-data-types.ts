@@ -80,6 +80,8 @@ export interface VariablesState {
 
 /** One value read, and when it is from. */
 export interface VariableReading {
+  /** Hub connection ID that produced this sample (`0` / `null` when absent or disconnected). */
+  readonly sampleConnection?: number | null;
   value: VariableValue;
   /** Virtual time of the step that read this value (ms). */
   sampleMs: number;

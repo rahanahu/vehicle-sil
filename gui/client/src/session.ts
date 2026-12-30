@@ -3,6 +3,7 @@ import {
   AuthMessage,
   LauncherEvent,
   PROTOCOL_VERSION,
+  SAMPLE_PROVENANCE_FEATURE,
   ProtocolError,
   RetainedTimelineSummary,
   RuntimeStatus,
@@ -258,6 +259,7 @@ export class SessionFeed implements ClientSession {
   >();
   private noticeId = 0;
   private stoppedFlag = false;
+  private missingProvenanceFeature = false;
 
   readonly session: Readable<SessionView | null>;
   readonly ready: Readable<boolean>;
@@ -312,6 +314,7 @@ export class SessionFeed implements ClientSession {
     this.incompatible = this.incompatibleValue.readonly();
     this.ready = this.readyValue.readonly();
     connection.state.subscribe((state) => {
+      if (state !== 'open') this.missingProvenanceFeature = false;
       this.readyValue.set(state === 'open' && this.syncedFlag);
     });
     connection.onBatch((batch) => this.receive(batch));
@@ -325,6 +328,22 @@ export class SessionFeed implements ClientSession {
     return this.stoppedFlag;
   }
 
+  /** Permanently marks the session incompatible (e.g. when `/api/app` lacks a required feature). */
+  markIncompatible(message: string): void {
+    if (this.stoppedFlag || this.incompatibleValue.get() !== null) return;
+    const run = () => {
+      if (this.stoppedFlag || this.incompatibleValue.get() !== null) return;
+      this.stoppedFlag = true;
+      const notifyIncompatible = this.incompatibleValue.setDeferred(message);
+      const notifyReady = this.setSyncedDeferred(false);
+      this.connection.close();
+      notifyReady();
+      notifyIncompatible();
+    };
+    if (this.hooks?.runInBatch) this.hooks.runInBatch(run);
+    else run();
+  }
+
   private setSyncedDeferred(value: boolean): () => void {
     this.syncedFlag = value;
     return this.readyValue.setDeferred(this.connection.state.get() === 'open' && value);
@@ -336,6 +355,7 @@ export class SessionFeed implements ClientSession {
    * only inside the library.
    */
   resumeFields(): Pick<AuthMessage, 'instance' | 'run_id' | 'after_stream_seq'> {
+    this.missingProvenanceFeature = false;
     this.setSyncedDeferred(false)();
     const session = this.current.get();
     if (this.instanceId === null || session === null || this.lastStreamSeq < 0) return {};
@@ -459,6 +479,33 @@ export class SessionFeed implements ClientSession {
         continue;
       }
       if (message === null) continue;
+      if (message.type === 'hello') {
+        const hasFeatures =
+          typeof value === 'object' &&
+          value !== null &&
+          (value as Record<string, unknown>)['features'] !== undefined;
+        if (hasFeatures && !message.features.includes(SAMPLE_PROVENANCE_FEATURE)) {
+          incompatible =
+            `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+            `(GUI protocol ${PROTOCOL_VERSION}): update the GUI server to match this client`;
+          stop = 'incompatible';
+          batch.length = 0;
+          accepted.length = 0;
+          break;
+        }
+        this.missingProvenanceFeature = !hasFeatures;
+      } else if (message.type === 'values' && this.missingProvenanceFeature) {
+        if (Object.values(message.peers).some((peer) => peer.sample_connection_id === undefined)) {
+          incompatible =
+            `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+            `and omitted sample_connection_id on values (GUI protocol ${PROTOCOL_VERSION}): ` +
+            `update the GUI server to match this client`;
+          stop = 'incompatible';
+          batch.length = 0;
+          accepted.length = 0;
+          break;
+        }
+      }
       batch.push(message);
       accepted.push(value);
       if (message.type === 'error' && message.code === 'unauthorized') {

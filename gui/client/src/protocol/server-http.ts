@@ -84,6 +84,8 @@ export interface AppInfo {
   root: string;
   /** The configuration file given at start-up (relative to root). null if none. */
   initial_file: string | null;
+  /** Optional GUI server capability features advertised by `GET api/app`. */
+  features: string[];
   launcher: {
     path: string | null;
     /** Whether the launcher has the features the screen needs. */
@@ -130,6 +132,7 @@ export const readAppInfo = (value: unknown): AppInfo => {
     instance: field(f, path, 'instance', string),
     root: field(f, path, 'root', string),
     initial_file: field(f, path, 'initial_file', nullable(string)),
+    features: f['features'] === undefined ? [] : field(f, path, 'features', array(nonEmptyString)),
     launcher: {
       path: field(launcher, lp, 'path', nullable(string)),
       usable: field(launcher, lp, 'usable', boolean),

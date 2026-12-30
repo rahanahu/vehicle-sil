@@ -317,7 +317,7 @@ interface VariablesPacket {
   type: 'variables';
   run_id: string;
   variables: {
-    peers: { name: string; connected: boolean; [key: string]: unknown }[];
+    peers: { name: string; connected: boolean; connection_id?: number; [key: string]: unknown }[];
     [key: string]: unknown;
   };
   [key: string]: unknown;
@@ -579,6 +579,11 @@ test.describe('published Recipe 5 (gui/client/README.md + README.ja.md) under --
         try {
           const sampleMs = Math.max(maxSimMs + 20, 1000);
           maxSimMs = sampleMs;
+          const enginePeer = latestVariables!.variables.peers.find((p) => p.name === 'Engine');
+          const engineConnId =
+            typeof enginePeer?.connection_id === 'number' && enginePeer.connection_id > 0
+              ? enginePeer.connection_id
+              : 1;
           for (const watchId of speedWatchIds) {
             clientSocket!.send(
               JSON.stringify({
@@ -590,6 +595,7 @@ test.describe('published Recipe 5 (gui/client/README.md + README.ja.md) under --
                 peers: {
                   Engine: {
                     sample_ms: sampleMs,
+                    sample_connection_id: engineConnId,
                     values: { 'engine.speed': 42, 'engine.demand': 10 },
                   },
                 },

@@ -237,6 +237,8 @@ export function createVariableGroup<const M extends VariableRefMap>(
       if (binder) {
         const bound = binder.snapshotFor(ref, reading);
         view = viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), fallbackLauncher, {
+          run: status.run,
+          peers: varsState.peers,
           writePhase: binder.phase(ref),
           pendingValue: binder.pendingLatestValue(ref),
           peerConnected: binder.peerConnectedStatus(ref.peer),
@@ -279,6 +281,8 @@ export function createVariableGroup<const M extends VariableRefMap>(
           pending: null,
         };
         view = viewOf(bound, false, null, fallbackLauncher, {
+          run: status.run,
+          peers: varsState.peers,
           peerConnected: peerInRun ? peerConnected : null,
         });
       }

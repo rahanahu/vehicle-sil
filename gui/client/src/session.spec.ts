@@ -420,6 +420,7 @@ describe('SessionFeed', () => {
     socket.send({
       type: 'hello',
       vehicle_sil_gui: 7,
+      features: ['sample-provenance-v1'],
       version: '0.7.0',
       instance: 'inst-1',
       stream_seq: 5,

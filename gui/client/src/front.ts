@@ -20,6 +20,7 @@ import {
 } from './client';
 import type { SocketFactory } from './connection';
 import type { HttpTransport } from './http';
+import { PROTOCOL_VERSION, SAMPLE_PROVENANCE_FEATURE } from './protocol';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
 import { getLowClient, registerFrontLow } from './front-low';
@@ -796,7 +797,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       const key = `${named.peer}\u0000${named.name}`;
       let variable = lookupVariable(named.peer, named.name);
       if (!variable) {
-        const base = makeVariable(low, named, refuseWriteForLink, writeControl);
+        const base = makeVariable(low, named, refuseWriteForLink, writeControl, { run });
         let strongEntry: { variable: FrontVariable; refs: number } | null = null;
         const retain = () => {
           if (!strongEntry) {
@@ -1342,12 +1343,20 @@ async function openSplit(
   const low = getLowClient(front);
   low.connect();
   try {
-    await awaitWithDeadlineAndSignal(
+    const appInfo = await awaitWithDeadlineAndSignal(
       low.loadApp(),
       deadline,
       `connect() did not finish loading /api/app within ${totalBudgetMs / 1000} s`,
       signal,
     );
+    if (!appInfo.features.includes(SAMPLE_PROVENANCE_FEATURE)) {
+      throw new ActionError(
+        'incompatible',
+        `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+          `(GUI protocol ${PROTOCOL_VERSION}): update the GUI server to match this client`,
+        'refused',
+      );
+    }
     if (waitForSync) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -1579,8 +1588,14 @@ function createFrontInternal(
       if (closed || appLoading || low.app.get() !== null) return;
       appLoading = true;
       void low.loadApp().then(
-        () => {
+        (appInfo) => {
           appLoading = false;
+          if (!closed && !appInfo.features.includes(SAMPLE_PROVENANCE_FEATURE)) {
+            clientPartsOf(low)?.sessionFeed.markIncompatible(
+              `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+                `(GUI protocol ${PROTOCOL_VERSION}): update the GUI server to match this client`,
+            );
+          }
         },
         () => {
           appLoading = false;

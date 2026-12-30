@@ -349,6 +349,7 @@ describe('custom HTML/CSS screen example and contracts', () => {
     const makeView = (overrides: Partial<VariableView>): VariableView => ({
       info: null,
       value: 0,
+      current_value: 0,
       display_value: 75,
       pending_value: null,
       text: '0',

@@ -221,6 +221,7 @@ async function installCompactCodecMocks(page: Page) {
           JSON.stringify({
             type: 'hello',
             vehicle_sil_gui: 7,
+            features: ['sample-provenance-v1'],
             version: '0.11.0',
             instance: 'e2e-compact-1440',
             stream_seq: 1,
@@ -886,6 +887,7 @@ test.describe('English locale (en-US)', () => {
             JSON.stringify({
               type: 'hello',
               vehicle_sil_gui: 7,
+              features: ['sample-provenance-v1'],
               version: '0.11.0',
               instance: 'e2e-ring-j1939',
               stream_seq: 1,

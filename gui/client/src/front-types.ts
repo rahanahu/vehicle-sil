@@ -1150,6 +1150,12 @@ export interface FrontTime {
 
 /** What a screen shows for one variable. */
 export interface VariableView {
+  /**
+   * Most recent valid measured value belonging to the observed current run, current ECU generation,
+   * and current ECU connection, or `null` when no valid current measurement applies.
+   * Preserves valid `0` and `false`; never reflects pending or in-flight writes.
+   */
+  readonly current_value: VariableValue;
   /** The variable's metadata from the ECU (`type`, `role`, `writable`, `builtin`, `description`, `enum`, ...), or null if not yet discovered. */
   readonly info: VariableInfo | null;
   readonly value: VariableValue;

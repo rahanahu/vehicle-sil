@@ -1824,6 +1824,7 @@ describe('client.variables.bind', () => {
         {
           type: 'hello',
           vehicle_sil_gui: 7,
+          features: ['sample-provenance-v1'],
           version: '0.1.0',
           instance: 'x',
           runtime: defaultRuntime,
