@@ -58,7 +58,7 @@ def entry(preset=LINUX, number=10):
 
 class Decisions(unittest.TestCase):
     def test_config(self):
-        self.assertEqual(CONFIG, dict(schema=1, ccache_source="cache", publish_enabled=False,
+        self.assertEqual(CONFIG, dict(schema=1, ccache_source="cache", publish_enabled=True,
                          publish_epoch=1, registry="ghcr.io/rahanahu/vehicle-sil-ccache-ci",
                          channel_tag="current", retention_count=3))
         with tempfile.TemporaryDirectory() as tmp:
