@@ -1632,7 +1632,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=str(self.cert), keyfile=str(self.key))
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
 
         def cleanup():
@@ -2613,7 +2613,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 return
 
         proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
-        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
 
         def cleanup():
